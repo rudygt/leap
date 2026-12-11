@@ -21,21 +21,32 @@ namespace Layered.Nbe.Physical
 
 theorem batch_c2_iota_helpers_steps {W : World} {fs : Proof.Core.Functions}
     (hc : CoreContract W fs) :
-    KConstructorSpec W (Proof.Core.k_constructor (Proof.Core.body fs)) ∧
-    StructureEtaLoopSpec W (Proof.Core.structure_eta_loop (Proof.Core.body fs)) ∧
-    StructureEtaSpec W (Proof.Core.structure_eta (Proof.Core.body fs)) ∧
+    KConstructorSpec W
+      (Proof.Core.k_constructor (Proof.Core.body fs)) ∧
+    StructureEtaLoopSpec W
+      (Proof.Core.structure_eta_loop (Proof.Core.body fs)) ∧
+    StructureEtaSpec W
+      (Proof.Core.structure_eta (Proof.Core.body fs)) ∧
     FieldsAreProofsClosureSpec W
-      (Proof.Core.fields_are_proofs.closure.Insts.CoreOpsFunctionFnOncePairMut3EngineVResultBoolFailure.call_once
-        (Proof.Core.body fs)) ∧
-    FieldsAreProofsSpec W (Proof.Core.fields_are_proofs (Proof.Core.body fs)) ∧
-    ProofOnlyLoopSpec W (Proof.Core.proof_only_structure_loop (Proof.Core.body fs)) ∧
-    ProofOnlySpec W (Proof.Core.proof_only_structure (Proof.Core.body fs)) ∧
-    MajorPremiseLoopSpec W (Proof.Core.major_premise_loop (Proof.Core.body fs)) ∧
-    MajorPremiseSpec W (Proof.Core.major_premise (Proof.Core.body fs)) ∧
-    ConstructorOfFamilyLoopSpec W (Proof.Core.constructor_of_family_loop (Proof.Core.body fs)) ∧
-    ConstructorOfFamilySpec W (Proof.Core.constructor_of_family (Proof.Core.body fs)) ∧
-    SameFamilyLoopSpec W (Proof.Core.same_family_instance_loop (Proof.Core.body fs)) ∧
-    SameFamilySpec W (Proof.Core.same_family_instance (Proof.Core.body fs)) :=
+      (Proof.Core.fields_are_proofs.closure.Insts.CoreOpsFunctionFnOncePairMut3EngineVResultBoolFail.call_once (Proof.Core.body fs)) ∧
+    FieldsAreProofsSpec W
+      (Proof.Core.fields_are_proofs (Proof.Core.body fs)) ∧
+    ProofOnlyLoopSpec W
+      (Proof.Core.proof_only_structure_loop (Proof.Core.body fs)) ∧
+    ProofOnlySpec W
+      (Proof.Core.proof_only_structure (Proof.Core.body fs)) ∧
+    MajorPremiseLoopSpec W
+      (Proof.Core.major_premise_loop (Proof.Core.body fs)) ∧
+    MajorPremiseSpec W
+      (Proof.Core.major_premise (Proof.Core.body fs)) ∧
+    ConstructorOfFamilyLoopSpec W
+      (Proof.Core.constructor_of_family_loop (Proof.Core.body fs)) ∧
+    ConstructorOfFamilySpec W
+      (Proof.Core.constructor_of_family (Proof.Core.body fs)) ∧
+    SameFamilyLoopSpec W
+      (Proof.Core.same_family_instance_loop (Proof.Core.body fs)) ∧
+    SameFamilySpec W
+      (Proof.Core.same_family_instance (Proof.Core.body fs)) :=
   ⟨k_constructor_step hc,
    structure_eta_loop_step hc,
    structure_eta_step hc,
@@ -52,8 +63,10 @@ theorem batch_c2_iota_helpers_steps {W : World} {fs : Proof.Core.Functions}
 
 theorem batch_c2_iota_quot_steps {W : World} {fs : Proof.Core.Functions}
     (hc : CoreContract W fs) :
-    IotaSpec W (Proof.Core.iota (Proof.Core.body fs)) ∧
-    QuotSpec W (Proof.Core.quot (Proof.Core.body fs)) :=
+    IotaSpec W
+      (Proof.Core.iota (Proof.Core.body fs)) ∧
+    QuotSpec W
+      (Proof.Core.quot (Proof.Core.body fs)) :=
   ⟨iota_step hc,
    quot_step hc⟩
 

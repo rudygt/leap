@@ -1,6 +1,5 @@
 import Layered.Nbe.TableClearable
-import Layered.Nbe.EnvIndex
-import Layered.Nbe.NeuIndex
+import Layered.Nbe.IdIndex
 import Layered.Nbe.LossyTable
 import Layered.Nbe.Reads
 
@@ -29,17 +28,17 @@ namespace Layered.Nbe
 satisfies its physical clearability invariant. -/
 structure StoreClearable (s : nbe.Store) : Prop where
   imported : TableClearable s.imported
-  frame_ids : EnvIndexReady s.frame_ids
+  frame_ids : IdIndexReady s.frame_ids
   sparse_keys : TableClearable s.sparse_keys
   complete_envs : TableClearable s.complete_envs
   list1 : TableClearable s.list1
   list2 : TableClearable s.list2
-  neus : NeuIndexReady s.neus
+  neus : IdIndexReady s.neus
   heads : TableClearable s.heads
   vars : TableClearable s.vars
   insts : LossyReady s.insts
   sorts : TableClearable s.sorts
-  extended : EnvIndexReady s.extended
+  extended : IdIndexReady s.extended
   subst_ids : TableClearable s.subst_ids
   subst_levels : TableClearable s.subst_levels
   subst_lists : TableClearable s.subst_lists
@@ -56,6 +55,23 @@ structure StoreClearable (s : nbe.Store) : Prop where
   unequal1 : TableClearable s.unequal.val[1]
   incongruent0 : TableClearable s.incongruent.val[0]
   incongruent1 : TableClearable s.incongruent.val[1]
+  valsBound : s.vals.val.length ≤ U32.max
+  envsBound : s.envs.val.length ≤ U32.max
+  listsBound : s.lists.val.length ≤ U32.max
+  substsBound : s.substs.val.length ≤ U32.max
+  initialized : s.spines.val ≠ [] → s.vals.val ≠ [] ∧ s.envs.val ≠ []
+
+theorem StoreClearable.set_val {s : nbe.Store} {i : Usize} {slot : nbe.Slot}
+    (h : StoreClearable s) : StoreClearable { s with vals := s.vals.set i slot } :=
+  { h with
+    valsBound := by simpa [alloc.vec.Vec.set_val_eq] using h.valsBound
+    initialized := fun hs => by
+      obtain ⟨nonempty, envs⟩ := h.initialized hs
+      refine ⟨?_, envs⟩
+      intro empty
+      have size := congrArg List.length empty
+      simp [alloc.vec.Vec.set_val_eq] at size
+      exact nonempty size }
 
 /-- Every cache table, index, and clearable map in `s` is empty (leaving `signatures`,
 `native`, `generation`, and `list_ids` explicit). -/
@@ -95,7 +111,6 @@ structure StoreCachesEmpty (s : nbe.Store) : Prop where
   infer : ∀ k v, ¬ TableHas s.infer k v
   types : s.types.contents.entries = []
   checked : ∀ k v, ¬ TableHas s.checked k v
-  string_types : s.string_types.contents.entries = []
   props : s.props.contents.entries = []
   closed : s.closed.val = []
   equal0 : ∀ k v, ¬ TableHas s.equal.val[0] k v
@@ -110,8 +125,7 @@ structure StoreCachesEmpty (s : nbe.Store) : Prop where
 /-- Canonical root environment node pushed at index `0` by `nbe.Store.init`. -/
 def rootEnvNode : nbe.EnvNode :=
   { parent := nbe.ROOT, value := 0#u32, len := 0#u32, subst := nbe.NONE,
-    frame_start := nbe.NONE, base := nbe.ROOT, presence := 0#u64,
-    pruned := nbe.ROOT, pruned_before := nbe.ROOT }
+    link := nbe.ROOT, pruned := nbe.ROOT, presence := 0#u64 }
 
 /-- Canonical empty slice pushed at index `0` of `s.lists` by `nbe.Store.init`. -/
 def emptyU32Slice : Slice Std.U32 :=
@@ -191,11 +205,14 @@ theorem store_init_spec {s s' : nbe.Store}
   obtain ⟨v3, hv3, h⟩ := bind_eq_ok h
   obtain ⟨⟨_, hm⟩, hhm, h⟩ := bind_eq_ok h
   cases Result.ok_injective h
-  refine ⟨⟨by cases hcl; constructor <;> assumption,
+  refine ⟨⟨?_,
     by cases hemp; constructor <;> assumption,
     vec_push_nil hvals hv, vec_push_nil hspines hv1, hsa,
     vec_push_nil henvs hv2, hfv, vec_push_nil hlists hv3, hnats, hsubsts, hlocals,
     hashmap_insert_empty_entries hlids hhm⟩, rfl, rfl, rfl⟩
+  cases hcl
+  constructor <;> first | assumption | simp [vec_push_nil hvals hv, vec_push_nil henvs hv2,
+    vec_push_nil hlists hv3, U32.max, U32.numBits]
 
 private theorem array2_default_tables {a : Array (table.Table Unit) 2#usize}
     (h : core.default.DefaultArray.default 2#usize
@@ -257,42 +274,58 @@ theorem store_default_spec {s : nbe.Store}
     StorePostInit s ∧
     s.signatures.contents.entries = [] ∧ s.native.contents.entries = [] ∧ s.generation = none := by
   unfold nbe.Store.Insts.CoreDefaultDefault.default at h
-  obtain ⟨u, _, h⟩ := bind_eq_ok h
-  obtain ⟨hm, hhm, h⟩ := bind_eq_ok h
-  obtain ⟨t, ht, h⟩ := bind_eq_ok h
-  obtain ⟨v, hv, h⟩ := bind_eq_ok h
-  obtain ⟨v1, hv1, h⟩ := bind_eq_ok h
-  obtain ⟨v2, hv2, h⟩ := bind_eq_ok h
-  obtain ⟨v3, hv3, h⟩ := bind_eq_ok h
-  obtain ⟨ei, hei, h⟩ := bind_eq_ok h
-  obtain ⟨hm1, hhm1, h⟩ := bind_eq_ok h
-  obtain ⟨hm2, hhm2, h⟩ := bind_eq_ok h
-  obtain ⟨t1, ht1, h⟩ := bind_eq_ok h
-  obtain ⟨t2, ht2, h⟩ := bind_eq_ok h
-  obtain ⟨v4, hv4, h⟩ := bind_eq_ok h
-  obtain ⟨t3, ht3, h⟩ := bind_eq_ok h
-  obtain ⟨hm3, hhm3, h⟩ := bind_eq_ok h
-  obtain ⟨v5, hv5, h⟩ := bind_eq_ok h
-  obtain ⟨hm4, hhm4, h⟩ := bind_eq_ok h
-  obtain ⟨v6, hv6, h⟩ := bind_eq_ok h
-  obtain ⟨v7, hv7, h⟩ := bind_eq_ok h
-  obtain ⟨ni, hni, h⟩ := bind_eq_ok h
-  obtain ⟨t4, ht4, h⟩ := bind_eq_ok h
-  obtain ⟨l, hl, h⟩ := bind_eq_ok h
-  obtain ⟨hm5, hhm5, h⟩ := bind_eq_ok h
-  obtain ⟨hm6, hhm6, h⟩ := bind_eq_ok h
-  obtain ⟨t5, ht5, h⟩ := bind_eq_ok h
-  obtain ⟨hm7, hhm7, h⟩ := bind_eq_ok h
-  obtain ⟨hm8, hhm8, h⟩ := bind_eq_ok h
-  obtain ⟨t6, ht6, h⟩ := bind_eq_ok h
-  obtain ⟨hm9, hhm9, h⟩ := bind_eq_ok h
-  obtain ⟨hm10, hhm10, h⟩ := bind_eq_ok h
-  obtain ⟨hm11, hhm11, h⟩ := bind_eq_ok h
-  obtain ⟨v8, hv8, h⟩ := bind_eq_ok h
-  obtain ⟨a, ha, h⟩ := bind_eq_ok h
-  obtain ⟨hm12, hhm12, h⟩ := bind_eq_ok h
-  obtain ⟨hm13, hhm13, h⟩ := bind_eq_ok h
-  obtain ⟨hm14, hhm14, h⟩ := bind_eq_ok h
+  obtain ⟨_, _, h⟩ := bind_eq_ok h
+  obtain ⟨_, hLevelEqs, h⟩ := bind_eq_ok h
+  obtain ⟨_, hImported, h⟩ := bind_eq_ok h
+  obtain ⟨_, hVals, h⟩ := bind_eq_ok h
+  obtain ⟨_, hSpines, h⟩ := bind_eq_ok h
+  obtain ⟨_, hSpineArgs, h⟩ := bind_eq_ok h
+  obtain ⟨_, hEnvs, h⟩ := bind_eq_ok h
+  obtain ⟨_, hFrameValues, h⟩ := bind_eq_ok h
+  obtain ⟨_, hFrameIds, h⟩ := bind_eq_ok h
+  obtain ⟨_, _, h⟩ := bind_eq_ok h
+  obtain ⟨_, hExactVars, h⟩ := bind_eq_ok h
+  obtain ⟨_, hSparseEnvs, h⟩ := bind_eq_ok h
+  obtain ⟨_, hSparseKeys, h⟩ := bind_eq_ok h
+  obtain ⟨_, hCompleteEnvs, h⟩ := bind_eq_ok h
+  obtain ⟨_, hLists, h⟩ := bind_eq_ok h
+  obtain ⟨_, hList1, h⟩ := bind_eq_ok h
+  obtain ⟨_, hList2, h⟩ := bind_eq_ok h
+  obtain ⟨_, hListIds, h⟩ := bind_eq_ok h
+  obtain ⟨_, hNats, h⟩ := bind_eq_ok h
+  obtain ⟨_, hNatIds, h⟩ := bind_eq_ok h
+  obtain ⟨_, hSubsts, h⟩ := bind_eq_ok h
+  obtain ⟨_, hLocals, h⟩ := bind_eq_ok h
+  obtain ⟨_, hNeus, h⟩ := bind_eq_ok h
+  obtain ⟨_, hHeads, h⟩ := bind_eq_ok h
+  obtain ⟨_, hVars, h⟩ := bind_eq_ok h
+  obtain ⟨_, hInsts, h⟩ := bind_eq_ok h
+  obtain ⟨_, hSorts, h⟩ := bind_eq_ok h
+  obtain ⟨_, hExtended, h⟩ := bind_eq_ok h
+  obtain ⟨_, hSubstIds, h⟩ := bind_eq_ok h
+  obtain ⟨_, hLocalIds, h⟩ := bind_eq_ok h
+  obtain ⟨_, hLiterals, h⟩ := bind_eq_ok h
+  obtain ⟨_, hSubstLevels, h⟩ := bind_eq_ok h
+  obtain ⟨_, hSubstLists, h⟩ := bind_eq_ok h
+  obtain ⟨_, hEval, h⟩ := bind_eq_ok h
+  obtain ⟨_, hConsts, h⟩ := bind_eq_ok h
+  obtain ⟨_, hConstInfer, h⟩ := bind_eq_ok h
+  obtain ⟨_, hConstLists, h⟩ := bind_eq_ok h
+  obtain ⟨_, hConstSubstLists, h⟩ := bind_eq_ok h
+  obtain ⟨_, hConstTypes, h⟩ := bind_eq_ok h
+  obtain ⟨_, hUnfolded, h⟩ := bind_eq_ok h
+  obtain ⟨_, hRules, h⟩ := bind_eq_ok h
+  obtain ⟨_, hInfer, h⟩ := bind_eq_ok h
+  obtain ⟨_, hTypes, h⟩ := bind_eq_ok h
+  obtain ⟨_, hChecked, h⟩ := bind_eq_ok h
+  obtain ⟨_, hProps, h⟩ := bind_eq_ok h
+  obtain ⟨_, hClosed, h⟩ := bind_eq_ok h
+  obtain ⟨_, hEqual, h⟩ := bind_eq_ok h
+  obtain ⟨_, hUnequal, h⟩ := bind_eq_ok h
+  obtain ⟨_, hIncongruent, h⟩ := bind_eq_ok h
+  obtain ⟨_, hScopes, h⟩ := bind_eq_ok h
+  obtain ⟨_, hNative, h⟩ := bind_eq_ok h
+  obtain ⟨_, hSignatures, h⟩ := bind_eq_ok h
   have hdefVec : ∀ {α : Type} {x : alloc.vec.Vec α},
       alloc.vec.Vec.Insts.CoreDefaultDefault.default α = ok x → x.val = [] := by
     intro α x hx
@@ -308,34 +341,39 @@ theorem store_default_spec {s : nbe.Store}
     obtain ⟨_, _, hx⟩ := bind_eq_ok hx
     cases Result.ok_injective hx
     rfl
-  obtain ⟨heiR, heiE⟩ := env_index_default_empty hei
-  obtain ⟨hniR, hniE⟩ := neu_index_default_empty hni
-  obtain ⟨hlR, hlE⟩ := lossy_default_empty _ _ hl
-  obtain ⟨⟨ha0R, ha0E⟩, ⟨ha1R, ha1E⟩⟩ := array2_default_tables ha
+  obtain ⟨hFrameIdsReady, hFrameIdsEmpty⟩ := id_index_default_empty envIdCodec hFrameIds
+  obtain ⟨hExtendedReady, hExtendedEmpty⟩ := id_index_default_empty envIdCodec hExtended
+  obtain ⟨hNeusReady, hNeusEmpty⟩ := id_index_default_empty vCodec hNeus
+  obtain ⟨hInstsReady, hInstsEmpty⟩ := lossy_default_empty hInsts
+  obtain ⟨⟨hEqual0Ready, hEqual0Empty⟩, ⟨hEqual1Ready, hEqual1Empty⟩⟩ := array2_default_tables hEqual
+  obtain ⟨⟨hUnequal0Ready, hUnequal0Empty⟩, ⟨hUnequal1Ready, hUnequal1Empty⟩⟩ := array2_default_tables hUnequal
+  obtain ⟨⟨hIncongruent0Ready, hIncongruent0Empty⟩, ⟨hIncongruent1Ready, hIncongruent1Empty⟩⟩ := array2_default_tables hIncongruent
   have hinit := store_init_spec
-    ⟨TableClearable.default ht, heiR, TableClearable.default ht1, TableClearable.default ht2,
-     TableClearable.default ht3, TableClearable.default ht3, hniR,
-     TableClearable.default ht4, TableClearable.default ht4, hlR,
-     TableClearable.default ht4, heiR, TableClearable.default ht,
-     TableClearable.default ht, TableClearable.default ht3,
-     TableClearable.default ht4, TableClearable.default ht4,
-     TableClearable.default ht5, TableClearable.default ht3,
-     TableClearable.default ht3, TableClearable.default ht6,
-     TableClearable.default ht4, ha0R, ha1R, ha0R, ha1R, ha0R, ha1R⟩
-    ⟨hdefHm hhm, table_default_empty ht, heiE, hdefHm hhm1, hdefHm hhm2,
-     table_default_empty ht1, table_default_empty ht2, rfl,
-     table_default_empty ht3, table_default_empty ht3, hdefHm hhm4, hniE,
-     table_default_empty ht4, table_default_empty ht4, hlE,
-     table_default_empty ht4, rfl, heiE, table_default_empty ht, hdefHm hhm5, rfl,
-     hdefHm hhm6, table_default_empty ht, table_default_empty ht3,
-     table_default_empty ht4, table_default_empty ht4, table_default_empty ht5,
-     table_default_empty ht3, table_default_empty ht3, hdefHm hhm7, hdefHm hhm7,
-     hdefHm hhm8, table_default_empty ht6, hdefHm hhm9, table_default_empty ht4,
-     hdefHm hhm10, hdefHm hhm11, hdefVec hv8, ha0E, ha1E, ha0E, ha1E, ha0E, ha1E,
-     hdefHm hhm12, rfl⟩
-    (hdefVec hv) (hdefVec hv1) (hdefVec hv2) (hdefVec hv3) (hdefVec hv2)
-    (hdefVec hv4) (hdefVec hv5) (hdefVec hv6) (hdefVec hv7) (hdefHm hhm3) h
-  exact ⟨hinit.1, hinit.2.1 ▸ hdefHm hhm14, hinit.2.2.1 ▸ hdefHm hhm13, hinit.2.2.2⟩
+    ⟨TableClearable.default hImported, hFrameIdsReady, TableClearable.default hSparseKeys,
+     TableClearable.default hCompleteEnvs, TableClearable.default hList1, TableClearable.default hList2, hNeusReady,
+     TableClearable.default hHeads, TableClearable.default hVars, hInstsReady,
+     TableClearable.default hSorts, hExtendedReady, TableClearable.default hSubstIds,
+     TableClearable.default hSubstLevels, TableClearable.default hSubstLists, TableClearable.default hEval,
+     TableClearable.default hConsts, TableClearable.default hConstInfer,
+     TableClearable.default hConstLists, TableClearable.default hConstSubstLists,
+     TableClearable.default hInfer, TableClearable.default hChecked, hEqual0Ready, hEqual1Ready,
+     hUnequal0Ready, hUnequal1Ready, hIncongruent0Ready, hIncongruent1Ready, by simp [hdefVec hVals],
+     by simp [hdefVec hEnvs], by simp [hdefVec hLists], by simp [hdefVec hSubsts],
+     fun hs => (hs (hdefVec hSpines)).elim⟩
+    ⟨hdefHm hLevelEqs, table_default_empty hImported, hFrameIdsEmpty, hdefHm hExactVars,
+     hdefHm hSparseEnvs, table_default_empty hSparseKeys, table_default_empty hCompleteEnvs, rfl,
+     table_default_empty hList1, table_default_empty hList2, hdefHm hNatIds, hNeusEmpty, table_default_empty hHeads,
+     table_default_empty hVars, hInstsEmpty, table_default_empty hSorts, rfl, hExtendedEmpty,
+     table_default_empty hSubstIds, hdefHm hLocalIds, rfl, hdefHm hLiterals,
+     table_default_empty hSubstLevels, table_default_empty hSubstLists, table_default_empty hEval,
+     table_default_empty hConsts, table_default_empty hConstInfer, table_default_empty hConstLists,
+     table_default_empty hConstSubstLists, hdefHm hConstTypes, hdefHm hUnfolded, hdefHm hRules,
+     table_default_empty hInfer, hdefHm hTypes, table_default_empty hChecked, hdefHm hProps,
+     hdefVec hClosed, hEqual0Empty, hEqual1Empty, hUnequal0Empty, hUnequal1Empty, hIncongruent0Empty,
+     hIncongruent1Empty, hdefHm hScopes, rfl⟩
+    (hdefVec hVals) (hdefVec hSpines) (hdefVec hSpineArgs) (hdefVec hEnvs) (hdefVec hFrameValues)
+    (hdefVec hLists) (hdefVec hNats) (hdefVec hSubsts) (hdefVec hLocals) (hdefHm hListIds) h
+  exact ⟨hinit.1, hinit.2.1 ▸ hdefHm hSignatures, hinit.2.2.1 ▸ hdefHm hNative, hinit.2.2.2⟩
 
 /-- `nbe.Store.clear` on a clearable store re-establishes `StorePostInit` while preserving
 `signatures`, `native`, and `generation` verbatim (generation-scoped cache retention). -/
@@ -353,6 +391,7 @@ theorem store_clear_spec {s s' : nbe.Store} (hcl : StoreClearable s)
   obtain ⟨envs, henvs, h⟩ := bind_eq_ok h
   obtain ⟨frame_values, hframe_values, h⟩ := bind_eq_ok h
   obtain ⟨frame_ids, hframe_ids, h⟩ := bind_eq_ok h
+  obtain ⟨_, _, h⟩ := bind_eq_ok h
   obtain ⟨exact_vars, hexact_vars, h⟩ := bind_eq_ok h
   obtain ⟨sparse_envs, hsparse_envs, h⟩ := bind_eq_ok h
   obtain ⟨sparse_keys, hsparse_keys, h⟩ := bind_eq_ok h
@@ -387,7 +426,6 @@ theorem store_clear_spec {s s' : nbe.Store} (hcl : StoreClearable s)
   obtain ⟨infer, hinfer, h⟩ := bind_eq_ok h
   obtain ⟨types, htypes, h⟩ := bind_eq_ok h
   obtain ⟨checked, hchecked, h⟩ := bind_eq_ok h
-  obtain ⟨string_types, hstring_types, h⟩ := bind_eq_ok h
   obtain ⟨props, hprops, h⟩ := bind_eq_ok h
   obtain ⟨closed, hclosed, h⟩ := bind_eq_ok h
   obtain ⟨⟨te0, be0⟩, hme0, h⟩ := bind_eq_ok h
@@ -418,10 +456,10 @@ theorem store_clear_spec {s s' : nbe.Store} (hcl : StoreClearable s)
     unfold std.collections.hash.map.HashMap.clear at hxy
     cases Result.ok_injective hxy
     rfl
-  obtain ⟨hfiR, hfiE⟩ := env_index_clear_empty hcl.frame_ids hframe_ids
-  obtain ⟨hextR, hextE⟩ := env_index_clear_empty hcl.extended hextended
-  obtain ⟨hneuR, hneuE⟩ := neu_index_clear_empty hcl.neus hneus
-  obtain ⟨hinstR, hinstE⟩ := lossy_clear_empty _ _ hcl.insts hinsts
+  obtain ⟨hfiR, hfiE⟩ := id_index_clear_empty envIdCodec hcl.frame_ids hframe_ids
+  obtain ⟨hextR, hextE⟩ := id_index_clear_empty envIdCodec hcl.extended hextended
+  obtain ⟨hneuR, hneuE⟩ := id_index_clear_empty vCodec hcl.neus hneus
+  obtain ⟨hinstR, hinstE⟩ := lossy_clear_empty hcl.insts hinsts
   obtain ⟨⟨he0R, he0E⟩, ⟨he1R, he1E⟩⟩ :=
     array2_clear_tables hcl.equal0 hcl.equal1 hme0 hce0 hme1 hce1 rfl
   obtain ⟨⟨hu0R, hu0E⟩, ⟨hu1R, hu1E⟩⟩ :=
@@ -437,7 +475,9 @@ theorem store_clear_spec {s s' : nbe.Store} (hcl : StoreClearable s)
      hcl.eval.clear heval, hcl.consts.clear hconsts, hcl.const_infer.clear hconst_infer,
      hcl.const_lists.clear hconst_lists, hcl.const_subst_lists.clear hconst_subst_lists,
      hcl.infer.clear hinfer, hcl.checked.clear hchecked,
-     he0R, he1R, hu0R, hu1R, hi0R, hi1R⟩
+     he0R, he1R, hu0R, hu1R, hi0R, hi1R,
+     by simp [hclVec hvals], by simp [hclVec henvs], by simp [hclVec hlists],
+     by simp [hclVec hsubsts], fun h => (h (hclVec hspines)).elim⟩
     ⟨hclHm hlevel_eqs, table_clear_empty hcl.imported himported, hfiE,
      hclHm hexact_vars, hclHm hsparse_envs,
      table_clear_empty hcl.sparse_keys hsparse_keys,
@@ -454,51 +494,111 @@ theorem store_clear_spec {s s' : nbe.Store} (hcl : StoreClearable s)
      table_clear_empty hcl.const_subst_lists hconst_subst_lists,
      hclHm hconst_types, hclHm hunfolded, hclHm hrules,
      table_clear_empty hcl.infer hinfer, hclHm htypes,
-     table_clear_empty hcl.checked hchecked, hclHm hstring_types, hclHm hprops,
+     table_clear_empty hcl.checked hchecked, hclHm hprops,
      hclVec hclosed, he0E, he1E, hu0E, hu1E, hi0E, hi1E, hclHm hscopes, rfl⟩
     (hclVec hvals) (hclVec hspines) (hclVec hspine_args) (hclVec henvs) (hclVec hframe_values)
     (hclVec hlists) (hclVec hnats) (hclVec hsubsts) (hclVec hlocals) (hclHm hlist_ids) h
   exact hres
 
-/-- Generation barrier `nbe.Store.for_context` (`nbe.rs:659-665`):
-- If `s.generation = some g` with `g ≠ generation`, discards the store and returns a freshly
-  initialized `StorePostInit` store with empty `signatures` and `native` stamped with `generation`.
-- If `s.generation = none` or `s.generation = some generation`, retains `s` and stamps `generation`. -/
-theorem store_for_context_spec {s s' : nbe.Store} {generation : Std.U64}
-    (h : nbe.Store.for_context s generation = ok s') :
-    s'.generation = some generation ∧
-    (∀ g, s.generation = some g → g ≠ generation →
-      StorePostInit s' ∧ s'.signatures.contents.entries = [] ∧ s'.native.contents.entries = []) ∧
-    ((s.generation = none ∨ s.generation = some generation) →
-      s' = { s with generation := some generation }) := by
+private theorem option_name_eq (x y : Option U32) :
+    core.option.Option.Insts.CoreCmpPartialEqOption.eq core.cmp.PartialEqU32 x y =
+      ok (decide (x = y)) := by
+  cases x <;> cases y <;>
+    simp [core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+      liftFun2, core.cmp.impls.PartialEqU32.eq]
+
+private theorem and_then_decide (p q : Prop) [Decidable p] [Decidable q] :
+    (if p then ok (decide q) else ok false) = ok (decide (p ∧ q)) := by
+  by_cases hp : p <;> simp [hp]
+
+/-- The extracted cache-key comparison examines every field of the resolved builtins. -/
+theorem verdict_known_eq (a b : nbe.Known) :
+    nbe.Known.Insts.CoreCmpPartialEqKnown.eq a b =
+      ok (@decide (a = b) (Classical.propDecidable _)) := by
+  classical
+  cases a
+  cases b
+  simp only [nbe.Known.Insts.CoreCmpPartialEqKnown.eq, option_name_eq, bind_ok,
+    decide_eq_true_eq, and_then_decide, nbe.Known.mk.injEq]
+
+theorem keep_verdicts_for_spec (s : nbe.Store) (k : nbe.Known) :
+    nbe.Store.keep_verdicts_for s k =
+      @ite _ (s.verdict_known = k) (Classical.propDecidable _) (ok s)
+        (do let vs ← std.collections.hash.map.HashMap.clear s.native
+            ok { s with native := vs, verdict_known := k }) := by
+  classical
+  unfold nbe.Store.keep_verdicts_for core.cmp.PartialEq.ne.trait_default
+  change (do let b ← (do let same ← nbe.Known.Insts.CoreCmpPartialEqKnown.eq s.verdict_known k
+                         ok (!same))
+             if b then _ else _) = _
+  rw [verdict_known_eq]
+  by_cases hk : s.verdict_known = k <;> simp [hk]
+
+/-- The key selects the native map independently of the generation that selected the value store. -/
+theorem store_for_context_spec {s s' : nbe.Store} {ctx : synthetic.Context}
+    (h : nbe.Store.for_context s ctx = ok s') :
+    ∃ k base vs, synthetic.Context.impl.known ctx = ok k ∧
+      ((s.generation = none ∨ s.generation = some ctx.generation) → base = s) ∧
+      (∀ g, s.generation = some g → g ≠ ctx.generation →
+        ∃ fresh, nbe.Store.Insts.CoreDefaultDefault.default = ok fresh ∧
+          base = { fresh with native := s.native, verdict_known := s.verdict_known }) ∧
+      (s.verdict_known = k → vs = s.native) ∧
+      (s.verdict_known ≠ k → std.collections.hash.map.HashMap.clear s.native = ok vs) ∧
+      s' = { base with native := vs, generation := some ctx.generation, verdict_known := k } := by
+  classical
+  suffices hbase : ∃ base, ((s.generation = none ∨ s.generation = some ctx.generation) → base = s) ∧
+      (∀ g, s.generation = some g → g ≠ ctx.generation →
+        ∃ fresh, nbe.Store.Insts.CoreDefaultDefault.default = ok fresh ∧
+          base = { fresh with native := s.native, verdict_known := s.verdict_known }) ∧
+      base.native = s.native ∧ base.verdict_known = s.verdict_known ∧
+      (do let k ← synthetic.Context.impl.known ctx
+          let out ← nbe.Store.keep_verdicts_for base k
+          ok { out with generation := some ctx.generation }) = ok s' by
+    obtain ⟨base, same, reset, hn, hk, tail⟩ := hbase
+    obtain ⟨k, hctx, tail⟩ := bind_eq_ok tail
+    obtain ⟨out, hout, tail⟩ := bind_eq_ok tail
+    cases Result.ok_injective tail
+    rw [keep_verdicts_for_spec, hk] at hout
+    by_cases eq : s.verdict_known = k
+    · simp only [eq, ↓reduceIte] at hout
+      cases Result.ok_injective hout
+      exact ⟨k, base, base.native, hctx, same, reset, fun _ => hn, fun ne => (ne eq).elim,
+        by rw [← eq, ← hk]⟩
+    · simp only [ite_eq_right eq] at hout
+      obtain ⟨vs, hm, hout⟩ := bind_eq_ok hout
+      cases Result.ok_injective hout
+      exact ⟨k, base, vs, hctx, same, reset, fun he => (eq he).elim, fun _ => hn ▸ hm, rfl⟩
   unfold nbe.Store.for_context at h
-  obtain ⟨b, hb, h⟩ := bind_eq_ok h
-  unfold core.option.Option.is_some_and at hb
-  cases hgen : s.generation with
-  | none =>
-    rw [hgen] at hb
-    cases Result.ok_injective hb
-    simp only [Bool.false_eq_true, ↓reduceIte] at h
-    cases Result.ok_injective h
-    exact ⟨rfl, (fun g hg _ => by cases hg), fun _ => rfl⟩
-  | some g =>
-    rw [hgen] at hb
-    unfold nbe.Store.for_context.closure.Insts.CoreOpsFunctionFnOnceTupleU64Bool
-      nbe.Store.for_context.closure.Insts.CoreOpsFunctionFnOnceTupleU64Bool.call_once at hb
-    cases Result.ok_injective hb
-    by_cases heq : g = generation
-    · subst heq
-      simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte] at h
-      cases Result.ok_injective h
-      exact ⟨rfl, fun _ hg hne => by cases hg; exact (hne rfl).elim, fun _ => rfl⟩
-    · simp only [bne_iff_ne, ite_eq_left heq] at h
-      obtain ⟨s1, hs1, h⟩ := bind_eq_ok h
-      cases Result.ok_injective h
-      obtain ⟨hpost, hsig, hnat, _⟩ := store_default_spec hs1
-      refine ⟨rfl, fun _ _ _ => ⟨hpost.withGeneration (some generation), hsig, hnat⟩, fun hdisj => ?_⟩
-      rcases hdisj with h1 | h1
-      · cases h1
-      · cases h1; exact (heq rfl).elim
+  obtain ⟨changed, hc, h⟩ := bind_eq_ok h
+  unfold core.option.Option.is_some_and at hc
+  by_cases retained : s.generation = none ∨ s.generation = some ctx.generation
+  · have noChange : changed = false := by
+      rcases retained with hg | hg <;> rw [hg] at hc
+      · exact (Result.ok_injective hc).symm
+      · simpa [nbe.Store.for_context.closure.Insts.CoreOpsFunctionFnOnceTupleU64Bool,
+          nbe.Store.for_context.closure.Insts.CoreOpsFunctionFnOnceTupleU64Bool.call_once] using
+          (Result.ok_injective hc).symm
+    subst changed
+    refine ⟨s, fun _ => rfl, ?_, rfl, rfl, h⟩
+    intro g hg hne
+    rcases retained with he | he <;> rw [hg] at he
+    · cases he
+    · exact (hne (Option.some.inj he)).elim
+  · cases hg : s.generation with
+    | none => exact (retained (.inl hg)).elim
+    | some g =>
+      have hne : g ≠ ctx.generation := fun he => retained (.inr (he ▸ hg))
+      rw [hg] at hc
+      unfold nbe.Store.for_context.closure.Insts.CoreOpsFunctionFnOnceTupleU64Bool
+        nbe.Store.for_context.closure.Insts.CoreOpsFunctionFnOnceTupleU64Bool.call_once at hc
+      cases Result.ok_injective hc
+      simp only [bne_iff_ne, ite_eq_left hne] at h
+      obtain ⟨⟨map, _⟩, htake, h⟩ := bind_eq_ok h
+      unfold core.mem.take at htake
+      obtain ⟨_, _, htake⟩ := bind_eq_ok htake
+      obtain ⟨rfl, _⟩ := Prod.mk.inj (Result.ok_injective htake)
+      obtain ⟨fresh, hf, h⟩ := bind_eq_ok h
+      exact ⟨_, fun hd => (retained (hg ▸ hd)).elim, fun _ _ _ => ⟨fresh, hf, rfl⟩, rfl, rfl, h⟩
 
 /-- `nbe.Store.new_local_context` bumps `context` by 1 and clears `insts`, preserving
 `StoreClearable`, `StoreExtends` on every reading, `signatures`, `native`, and `generation`. -/
@@ -510,17 +610,18 @@ theorem store_new_local_context_spec {s s' : nbe.Store} (hcl : StoreClearable s)
     (∀ env, StoreExtends ⟨s, env⟩ ⟨s', env⟩) ∧
     s'.signatures = s.signatures ∧ s'.native = s.native ∧ s'.generation = s.generation := by
   unfold nbe.Store.new_local_context at h
+  simp only [lift, bind_ok] at h
   obtain ⟨i, hi, h⟩ := bind_eq_ok h
   obtain ⟨l, hl, h⟩ := bind_eq_ok h
   cases Result.ok_injective h
-  obtain ⟨hlR, hlE⟩ := lossy_clear_empty _ _ hcl.insts hl
+  obtain ⟨hlR, hlE⟩ := lossy_clear_empty hcl.insts hl
   have hadd : i.val = s.context.val + 1 := by
-    have hsp := UScalar.add_equiv s.context 1#u32
-    rw [hi] at hsp
-    exact hsp.2.1
+    simpa using Leap.Refinement.Models.uscalar_checked_add_expect_val hi
   refine ⟨{ hcl with insts := hlR }, hlE, hadd, fun env => ?_, rfl, rfl, rfl⟩
   exact ⟨fun _ _ hx => hx, fun _ _ hx => hx, fun _ _ hx => hx, fun _ _ hx => hx,
     fun _ _ hx => hx, fun _ _ hx => hx, fun _ _ hx => hx, fun _ _ hx => hx,
     fun _ _ hx => hx, fun _ _ hx => hx⟩
+
+#print axioms store_new_local_context_spec
 
 end Layered.Nbe

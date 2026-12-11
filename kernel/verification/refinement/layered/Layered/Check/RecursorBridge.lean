@@ -804,22 +804,6 @@ theorem major_read {L : LogicalWorld} {n m : Nat} {Ξ : LocalTele L.ζ L.ps.leng
 
 #print axioms major_read
 
-/-- The subterm a gadget stripping keeps has a handle under any handle of the stripped term. -/
-theorem unannotates_handle {un bin : List (Option U32)} {nodes : Nat → Option expr_ast.Node} {r r' : RawTerm}
-    (hU : Unannotates un bin r r') : ∀ {h : U32}, RawTermDenotes nodes h r → ∃ h', RawTermDenotes nodes h' r' := by
-  induction hU with
-  | refl => exact fun hr => ⟨_, hr⟩
-  | unary _ _ ih =>
-    intro h hr
-    cases hr with
-    | app _ _ ha => exact ih ha
-  | binary _ _ ih =>
-    intro h hr
-    cases hr with
-    | app _ hf _ =>
-      cases hf with
-      | app _ _ hx => exact ih hx
-
 private theorem substBlock_free_not_app {xs : List U32} {d : Nat} {i : Nat} {f a : RawTerm}
     (h : (RawTerm.bound i).substBlock (xs.map RawTerm.free) d = .app f a) : False := by
   simp only [RawTerm.substBlock] at h

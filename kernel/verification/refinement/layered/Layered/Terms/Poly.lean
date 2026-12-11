@@ -12,6 +12,7 @@ set_option autoImplicit false
 
 open Aeneas Aeneas.Std Result Kernel Leap.EndStatement Leap.Refinement.Fixpoint
 open Leap.Refinement.Terms
+open Leap.Refinement.Models
 
 namespace Layered.Terms
 
@@ -70,7 +71,7 @@ private theorem contains_empty {s : Slice U32} {x : U32} {b : Bool} (hs : s.val 
 
 /-- `verified_level_scope::allowed` with no parameters accepts only closed levels. -/
 theorem allowed_closed (source : verified_arena.Arena level_ast.Univ) (params : Slice U32)
-    (hw : InMemoryArenaWF source) (hp : params.val = []) :
+    (hw : ArenaWF source) (hp : params.val = []) :
     ∀ {idx : U32}, verified_level_scope.allowed source idx params = ok true →
       LevelClosedA (arenaCell source) idx := by
   partial_induct verified_level_scope.allowed
@@ -79,7 +80,7 @@ theorem allowed_closed (source : verified_arena.Arena level_ast.Univ) (params : 
   simp only [lift, bind_ok] at h
   obtain ⟨o, ho, h⟩ := bind_eq_ok h
   have hoEq : o = arenaCell source idx.val := by
-    have h1 := arena_try_get ho hw
+    have h1 := (arenaCell_of_try_get ho).symm
     rw [cast_usize_val] at h1
     exact h1
   subst hoEq
@@ -152,7 +153,7 @@ private theorem slice_index_eq {α : Type} {s : Slice α} {i : Usize} {x : α}
     rfl
 
 theorem parameters_loop_closed (source : verified_arena.Arena level_ast.Univ) (params : Slice U32)
-    (levels : Slice U32) (hw : InMemoryArenaWF source) (hp : params.val = []) :
+    (levels : Slice U32) (hw : ArenaWF source) (hp : params.val = []) :
     ∀ (index : Usize), verified_leaf_scope.parameters_loop source params levels index = ok (.inr ()) →
       ∀ l ∈ levels.val.drop index.val, LevelClosedA (arenaCell source) l := by
   partial_induct verified_leaf_scope.parameters_loop
@@ -165,12 +166,9 @@ theorem parameters_loop_closed (source : verified_arena.Arena level_ast.Univ) (p
     obtain ⟨b, hb, h⟩ := bind_eq_ok h
     split at h
     · rename_i hbt
-      obtain ⟨index1, hidx1, h⟩ := bind_eq_ok h
-      have hv1 : index1.val = index.val + 1 := by
-        have := UScalar.add_equiv index 1#usize
-        rw [hidx1] at this
-        exact this.2.1
-      have ih' := ih index1 h
+      simp only [lift, bind_ok] at h
+      have hv1 := usize_wrapping_succ_val index hlt' levels.property
+      have ih' := ih (index.wrapping_add 1#usize) h
       have hget := slice_index_eq hi1
       intro l hl
       rw [List.drop_eq_getElem_cons hlt'] at hl
@@ -193,7 +191,7 @@ private theorem empty_slice_val :
 /-- `verified_leaf_scope::parameters` (`verified_leaf_scope.rs:37-71`): a leaf it reports as not
 polymorphic mentions only closed levels. -/
 theorem parameters_false {node : expr_ast.Node} {source : verified_arena.Arena level_ast.Univ}
-    (hw : InMemoryArenaWF source)
+    (hw : ArenaWF source)
     (h : verified_leaf_scope.parameters node source = ok false) :
     NodeLevelsOK (LevelClosedA (arenaCell source)) node := by
   unfold verified_leaf_scope.parameters at h
@@ -246,11 +244,7 @@ theorem levels_before_loop_lt (length : Usize) (levels : Slice U32) :
         have : ¬ (UScalar.cast .Usize i2).val ≥ length.val := hge
         rw [cast_usize_val] at this
         omega
-      obtain ⟨i4, hi4, h⟩ := bind_eq_ok h
-      have hv4 : i4.val = i.val + 1 := by
-        have := UScalar.add_equiv i 1#usize
-        rw [hi4] at this
-        exact this.2.1
+      have hv4 := usize_wrapping_succ_val i hlt' levels.property
       have hget := slice_index_eq hi2
       intro l hl
       rw [List.drop_eq_getElem_cons hlt'] at hl
@@ -258,7 +252,7 @@ theorem levels_before_loop_lt (length : Usize) (levels : Slice U32) :
       · rw [List.getElem?_eq_getElem hlt'] at hget
         cases Option.some.inj hget
         exact hi2lt
-      · exact ih i4 h l (by rw [hv4]; exact hl)
+      · exact ih (i.wrapping_add 1#usize) h l (by rw [hv4]; exact hl)
   · rename_i hge
     cases Result.ok_injective h
     intro l hl

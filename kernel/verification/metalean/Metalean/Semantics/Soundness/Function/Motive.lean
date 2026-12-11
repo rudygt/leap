@@ -221,7 +221,7 @@ theorem RawSoundR.auxContainer {ζ₀ : Sigs} {E₀ : Env ζ₀} {I₀ : Inducti
           E_a.as ⟶ (E_a.snoc (.inductive I_a)).as) ≫ pre_a) from
     this (E₂.get η).block hblock
   rintro _ rfl
-  obtain ⟨ζ_a, E_a, I_a, pre_a, hhead_a, hE_a, hI_a⟩ := hE₀.inductiveWF (I₀.auxSorts a).head
+  obtain ⟨ζ_a, E_a, I_a, pre_a, hhead_a, hE_a, hI_a, -, -⟩ := hE₀.inductiveWF (I₀.auxSorts a).head
   have hfull : RawSound E₂ ℓ (pre_a ≫ step₀ ≫ pre) :=
     RawSoundR.comap pre_a (fun _ _ _ => trivial) (hsoundF.pred)
   have hhead : ((I₀.map (step₀ ≫ pre).sigs).auxSorts a).head =

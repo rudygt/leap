@@ -14,8 +14,8 @@ open Leap.Refinement.Terms
 
 namespace Layered.Terms
 
-theorem RawOfNode.mono {a b : verified_arena.Arena expr_ast.Node} {n : expr_ast.Node} {r : RawTerm}
-    (he : ArenaExtends a b) (h : RawOfNode (arenaCell a) n r) : RawOfNode (arenaCell b) n r := by
+theorem RawOfNode.mono {f g : Nat → Option expr_ast.Node} {n : expr_ast.Node} {r : RawTerm}
+    (he : ∀ i x, f i = some x → g i = some x) (h : RawOfNode f n r) : RawOfNode g n r := by
   cases n <;> simp only [RawOfNode] at h ⊢
   all_goals first
     | exact h
@@ -24,9 +24,9 @@ theorem RawOfNode.mono {a b : verified_arena.Arena expr_ast.Node} {n : expr_ast.
     | (obtain ⟨rx, rfl, hx⟩ := h; exact ⟨rx, rfl, hx.mono he⟩)
 
 /-- A cell found for node `n` decodes to whatever `n` decodes to one constructor deep. -/
-theorem found_raw {nodes : verified_arena.Arena expr_ast.Node} {n : expr_ast.Node} {i : U32}
-    {r : RawTerm} (hf : Found nodes n i) (hr : RawOfNode (arenaCell nodes) n r) :
-    RawTermDenotes (arenaCell nodes) i r := by
+theorem found_raw {sc : scope_backend.Storage} {n : expr_ast.Node} {i : U32}
+    {r : RawTerm} (hf : Found sc n i) (hr : RawOfNode (termCell sc) n r) :
+    RawTermDenotes (termCell sc) i r := by
   obtain ⟨old, hcell, hs⟩ := hf
   cases n <;> cases old <;> simp only [NodeSame] at hs <;> simp only [RawOfNode] at hr
   case Bound.Bound => subst hr; subst hs; exact .bound hcell
@@ -50,19 +50,19 @@ theorem found_raw {nodes : verified_arena.Arena expr_ast.Node} {n : expr_ast.Nod
 
 /-- `Terms::node` over decoded children: the new handle decodes to the expected raw term. -/
 theorem node_raw {t t' : term.Terms} {n : expr_ast.Node} {i : U32} {r : RawTerm}
-    (hwf : StorageWF t.scope) (hr : RawOfNode (arenaCell t.scope.nodes) n r)
+    (hwf : TermStoreWF t.scope) (hr : RawOfNode (termCell t.scope) n r)
     (h : term.Terms.node t n = ok (i, t')) :
-    StorageWF t'.scope ∧ ArenaExtends t.scope.nodes t'.scope.nodes ∧ t'.u = t.u ∧
-      RawTermDenotes (arenaCell t'.scope.nodes) i r := by
-  obtain ⟨hw, hx, hu, hf, -⟩ := terms_node_spec hwf h
-  exact ⟨hw, hx, hu, found_raw hf (hr.mono hx)⟩
+    TermStoreWF t'.scope ∧ TermArenasExtend t.scope t'.scope ∧ t'.u = t.u ∧
+      RawTermDenotes (termCell t'.scope) i r := by
+  obtain ⟨hu, hw, hx, hf, -⟩ := terms_node_spec hwf h
+  exact ⟨hw, hx, hu, found_raw hf (hr.mono hx.cells)⟩
 
-theorem app_raw {t t' : term.Terms} {f a i : U32} {rf ra : RawTerm} (hwf : StorageWF t.scope)
-    (hf : RawTermDenotes (arenaCell t.scope.nodes) f rf)
-    (ha : RawTermDenotes (arenaCell t.scope.nodes) a ra)
+theorem app_raw {t t' : term.Terms} {f a i : U32} {rf ra : RawTerm} (hwf : TermStoreWF t.scope)
+    (hf : RawTermDenotes (termCell t.scope) f rf)
+    (ha : RawTermDenotes (termCell t.scope) a ra)
     (h : term.Terms.app t f a = ok (i, t')) :
-    StorageWF t'.scope ∧ ArenaExtends t.scope.nodes t'.scope.nodes ∧ t'.u = t.u ∧
-      RawTermDenotes (arenaCell t'.scope.nodes) i (.app rf ra) := by
+    TermStoreWF t'.scope ∧ TermArenasExtend t.scope t'.scope ∧ t'.u = t.u ∧
+      RawTermDenotes (termCell t'.scope) i (.app rf ra) := by
   unfold term.Terms.app at h
   exact node_raw (n := .App f a) hwf ⟨rf, ra, rfl, hf, ha⟩ h
 
@@ -70,10 +70,10 @@ theorem app_raw {t t' : term.Terms} {f a i : U32} {rf ra : RawTerm} (hwf : Stora
 theorem apps_loop_raw :
     ∀ (iter : core.slice.iter.Iter U32) (t : term.Terms) (f : U32) (out : U32 × term.Terms),
       term.Terms.apps_loop iter t f = ok out → ∀ (rf : RawTerm) (ras : List RawTerm),
-      StorageWF t.scope → RawTermDenotes (arenaCell t.scope.nodes) f rf →
-      List.Forall₂ (RawTermDenotes (arenaCell t.scope.nodes)) (iter.slice.val.drop iter.i) ras →
-      StorageWF out.2.scope ∧ ArenaExtends t.scope.nodes out.2.scope.nodes ∧ out.2.u = t.u ∧
-        RawTermDenotes (arenaCell out.2.scope.nodes) out.1 (ras.foldl .app rf) := by
+      TermStoreWF t.scope → RawTermDenotes (termCell t.scope) f rf →
+      List.Forall₂ (RawTermDenotes (termCell t.scope)) (iter.slice.val.drop iter.i) ras →
+      TermStoreWF out.2.scope ∧ TermArenasExtend t.scope out.2.scope ∧ out.2.u = t.u ∧
+        RawTermDenotes (termCell out.2.scope) out.1 (ras.foldl .app rf) := by
   partial_induct term.Terms.apps_loop
   intro loop ih iter t f out h rf ras hwf hf hargs
   obtain ⟨⟨o, iter1⟩, hnext, h⟩ := bind_eq_ok h
@@ -91,7 +91,7 @@ theorem apps_loop_raw :
       obtain ⟨⟨f1, t1⟩, happ, h⟩ := bind_eq_ok h
       obtain ⟨hw1, hx1, hu1, hf1⟩ := app_raw hwf hf ha happ
       obtain ⟨hw2, hx2, hu2, hres⟩ := ih _ _ _ _ h _ _ hw1 hf1
-        (List.Forall₂.imp (fun _ _ hr => hr.mono hx1) hrest)
+        (List.Forall₂.imp (fun _ _ hr => hr.mono hx1.cells) hrest)
       exact ⟨hw2, hx1.trans hx2, hu2.trans hu1, hres⟩
   · rename_i hnlt
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hnext)
@@ -100,15 +100,15 @@ theorem apps_loop_raw :
       List.drop_eq_nil_of_le (by simp [Slice.len] at hnlt; omega)
     rw [hnil] at hargs
     cases hargs
-    exact ⟨hwf, ArenaExtends.refl _, rfl, hf⟩
+    exact ⟨hwf, TermArenasExtend.refl _, rfl, hf⟩
 
 theorem apps_raw {t t' : term.Terms} {f i : U32} {args : Slice U32} {rf : RawTerm}
-    {ras : List RawTerm} (hwf : StorageWF t.scope)
-    (hf : RawTermDenotes (arenaCell t.scope.nodes) f rf)
-    (hargs : List.Forall₂ (RawTermDenotes (arenaCell t.scope.nodes)) args.val ras)
+    {ras : List RawTerm} (hwf : TermStoreWF t.scope)
+    (hf : RawTermDenotes (termCell t.scope) f rf)
+    (hargs : List.Forall₂ (RawTermDenotes (termCell t.scope)) args.val ras)
     (h : term.Terms.apps t f args = ok (i, t')) :
-    StorageWF t'.scope ∧ ArenaExtends t.scope.nodes t'.scope.nodes ∧ t'.u = t.u ∧
-      RawTermDenotes (arenaCell t'.scope.nodes) i (ras.foldl .app rf) := by
+    TermStoreWF t'.scope ∧ TermArenasExtend t.scope t'.scope ∧ t'.u = t.u ∧
+      RawTermDenotes (termCell t'.scope) i (ras.foldl .app rf) := by
   unfold term.Terms.apps SharedSlice.Insts.CoreIterTraitsCollectIntoIteratorSharedIter.into_iter at h
   obtain ⟨iter, hiter, h⟩ := bind_eq_ok h
   cases Result.ok_injective hiter
@@ -127,12 +127,10 @@ private theorem from_slice_loop_val (values : Slice U32) :
     obtain ⟨x, hx, h⟩ := bind_eq_ok h
     obtain ⟨c1, hc1, h⟩ := bind_eq_ok h
     obtain ⟨i3, hi3, h⟩ := bind_eq_ok h
+    simp only [lift] at hi3
     have hi3v : i3.val = i.val + 1 := by
-      have hadd : UScalar.add i 1#usize = ok i3 := hi3
-      unfold UScalar.add UScalar.tryMk UScalar.tryMkOpt at hadd
-      split at hadd
-      · cases Result.ok_injective hadd; rfl
-      · simp at hadd
+      rw [← Result.ok_injective hi3]
+      exact Leap.Refinement.Models.usize_wrapping_succ_val i hlt' (Slice.length_ineq values)
     have hxv : x = values.val[i.val] := by
       have := Slice.index_usize_spec values i hlt'
       rw [hx, WP.spec_ok] at this
@@ -172,10 +170,10 @@ theorem universe_args_toList {us : Slice U32} {ua : expr_ast.universe_args.Unive
     rw [← hcv]
     rfl
 
-theorem constant_raw {t t' : term.Terms} {n i : U32} {us : Slice U32} (hwf : StorageWF t.scope)
+theorem constant_raw {t t' : term.Terms} {n i : U32} {us : Slice U32} (hwf : TermStoreWF t.scope)
     (h : term.Terms.constant t n us = ok (i, t')) :
-    StorageWF t'.scope ∧ ArenaExtends t.scope.nodes t'.scope.nodes ∧ t'.u = t.u ∧
-      RawTermDenotes (arenaCell t'.scope.nodes) i (.const n us.val) := by
+    TermStoreWF t'.scope ∧ TermArenasExtend t.scope t'.scope ∧ t'.u = t.u ∧
+      RawTermDenotes (termCell t'.scope) i (.const n us.val) := by
   unfold term.Terms.constant at h
   obtain ⟨ua, hua, h⟩ := bind_eq_ok h
   have := node_raw (n := .Const n ua) (r := .const n (UniverseArgs.toList ua)) hwf rfl h

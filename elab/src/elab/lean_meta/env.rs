@@ -348,7 +348,7 @@ pub(crate) fn is_cold_entry_ext(name: &str) -> bool {
         )
 }
 
-/// Verified Lean 4.35 core extensions whose `addImportedFn` ignores `importedEntries` (returning an empty local state)
+/// Verified Lean core extensions whose `addImportedFn` ignores `importedEntries` (returning an empty local state)
 /// and whose imported entries are only ever read through `getModuleEntries` / `getModuleIREntries` /
 /// `declaration_entry` / `compiler::lookup` (all overridden natively in O(1)), so `build_state` in file builds can
 /// skip `collect_project_entries` (avoiding cold-entries / IR mmaps across all imports) and `lean_entries`.
@@ -367,8 +367,10 @@ fn ignores_imported_entries(name: &str) -> bool {
             | "Lean.Compiler.LCNF.UnreachableBranches.functionSummariesExt"
             | "_private.Lean.Compiler.LCNF.MonoTypes.0.Lean.Compiler.LCNF.trivialStructureInfoExt"
             | "Lean.Compiler.LCNF.monoTypeExt"
-            | "Lean.Compiler.LCNF.impureTypeExt"
-            | "Lean.Compiler.LCNF.impureTrivialStructureInfoExt"
+            | "_private.Lean.Compiler.LCNF.ToImpureType.0.Lean.Compiler.LCNF.impureTypeExt"
+            | "_private.Lean.Compiler.LCNF.ToImpureType.0.Lean.Compiler.LCNF.impureTrivialStructureInfoExt"
+            | "Lean.Compiler.LCNF.specExtension"
+            | "_private.Lean.Compiler.ModPkgExt.0.Lean.modPkgExt"
             | "Lean.Compiler.LCNF.ctorLayoutExt"
             | "_private.Lean.Compiler.LCNF.ToImpureType.0.Lean.Compiler.LCNF.ctorLayoutExt"
             | "Lean.Compiler.LCNF.postponedCompileDeclsExt"
@@ -6495,7 +6497,11 @@ pub(super) fn differing_extension_states<C: Core>(rt: &mut Rt<H<C>>, env0: Ref<'
     let (exts0, exts) = (checked.exts(), env.exts());
     if lean_states(exts0) || lean_states(exts) { return Ok(indices.to_vec()); }
     let (v0, v) = (exts_version(exts0)?, exts_version(exts)?);
-    let same_epoch = rt.host.exts.retired.is_empty() || checked.epoch() == env.epoch();
+    // The states can differ by retired records only if one environment sees a record the other does not: whether a
+    // record is still kept (some environment, an info tree's or a message's, holds its epoch) must not decide it.
+    let (e0, e1) = (checked.epoch(), env.epoch());
+    let exts_ = &rt.host.exts;
+    let same_epoch = e0 == e1 || exts_.retired.iter().all(|r| exts_.sees_epoch(e0, r.epoch) == exts_.sees_epoch(e1, r.epoch));
     if v == v0 && same_epoch { return Ok(Vec::new()); }
     sync_version(rt, v0)?;
     sync_version(rt, v)?;
@@ -9465,10 +9471,14 @@ pub(super) fn zygote_pack_append(file: &std::fs::File, offset: usize, len: usize
     ZYGOTE_ARENA.with(|cell| {
         let mut slot = cell.borrow_mut();
         let arena = slot.get_or_insert_with(|| {
-            lean_rt::region::RegionArena::open(&super::cache_dir().join("region-packs"), ZYGOTE_PACK_BASE, ZYGOTE_PACK_CAP).map_err(|_| ())
+            lean_rt::region::RegionArena::open(&super::cache_dir().join("region-packs"), ZYGOTE_PACK_BASE, ZYGOTE_PACK_CAP)
+                .map_err(|e| eprintln!("zygote IR pack: not opened, each process maps the build's IR itself: {e}"))
         });
         let Ok(arena) = arena.as_mut() else { return None };
-        arena.append_section(file, offset, len, hash).ok().flatten()
+        arena.append_section(file, offset, len, hash).unwrap_or_else(|e| {
+            eprintln!("zygote IR pack: a section not appended, each process maps it itself: {e}");
+            None
+        })
     })
 }
 

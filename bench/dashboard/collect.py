@@ -492,20 +492,20 @@ def atomic_write(path, content):
 
 
 def qualified():
-    """The qualified speed sessions (bench/qualified/run.sh: balanced rounds on one exclusive VM, raw walls), headline
-    and milestone, each with its readings (score.json), its revisions and its VM cost."""
+    """The qualified speed sessions (bench/qualified/run.sh: four balanced rounds on one exclusive VM, raw walls),
+    headline and milestone, each with its readings (score.json: medians, min–max and verdicts), its revisions and its
+    VM cost."""
     for d in sorted((SCRATCH / 'qualified').glob('*-*')):
         score, host = text(d / 'score.json'), text(d / 'host.json')
         if not score or not host:
             continue
         s, h = json.loads(score), json.loads(host)
         usage = json.loads(text(d / 'usage.json') or '{}')
-        units = {(u['unit'], u['cache']): {k: u[k] for k in ('fast', 'median', 'converged')} for u in s['units']}
-        mathlib = units.get(('mathlib', 'cold'))
+        units = {(u['unit'], u['cache']): {k: u.get(k) for k in ('median', 'min', 'max', 'verdict')} for u in s['units']}
         yield {'run': d.name, 'time': h['started'], 'mode': h['mode'], 'main': h['main'], 'candidate': h['candidate'],
-               'rounds': s['rounds'], 'suite': s['suite'], 'mathlib': mathlib,
+               'rounds': s['rounds'], 'threshold': s['threshold'], 'mathlib': units.get(('mathlib', 'cold')),
+               'suite': {c: {k: s['suite'][c].get(k) for k in ('median', 'min', 'max', 'verdict', 'complete')} for c in ('cold', 'warm')},
                'projects': {u: {c: units[(u, c)] for c in ('cold', 'warm')} for u, c in units if u != 'mathlib'},
-               'conclusive': s['suite']['cold']['conclusive'] and s['suite']['warm']['conclusive'] and bool(mathlib and mathlib['converged']),
                'dollars': usage.get('dollars')}
 
 

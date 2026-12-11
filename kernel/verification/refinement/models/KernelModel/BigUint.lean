@@ -555,3 +555,26 @@ theorem decimalTail_ne_empty (bytes : List Std.U8) (initial : Nat) :
     · simp [parseDecimal, hb, hu, decimalTail_ne_empty]
 
 end num_bigint.biguint.BigUint
+
+/-- Copying the source limbs preserves their natural-number value. -/
+@[rust_fun "num_bigint::biguint::{core::clone::Clone<num_bigint::biguint::BigUint>}::clone_from"]
+def num_bigint.biguint.BigUint.Insts.CoreCloneClone.clone_from (_ src : num_bigint.biguint.BigUint) :
+    Result num_bigint.biguint.BigUint := .ok src
+
+def num_bigint.biguint.BigUint.from_bytes_le (bytes : Slice U8) : Result num_bigint.biguint.BigUint :=
+  ok ⟨bytes.val.foldr (fun b n => b.val + 256 * n) 0⟩
+
+namespace num_bigint.biguint.BigUint
+
+/-- Least-significant byte first. The byte representation of zero has one byte. -/
+def littleEndianBytes (n : Nat) : List Std.U8 :=
+  let byte := Std.U8.ofNatCore (n % 256) (by simpa [UScalarTy.numBits] using Nat.mod_lt n (by decide : 0 < 256))
+  if n < 256 then [byte] else byte :: littleEndianBytes (n / 256)
+termination_by n
+decreasing_by exact Nat.div_lt_self (by omega) (by decide)
+
+def to_bytes_le (n : BigUint) : Result (alloc.vec.Vec Std.U8) :=
+  let bytes := littleEndianBytes n.val
+  if h : bytes.length ≤ Std.Usize.max then .ok (alloc.vec.Vec.from bytes h) else .fail .panic
+
+end num_bigint.biguint.BigUint

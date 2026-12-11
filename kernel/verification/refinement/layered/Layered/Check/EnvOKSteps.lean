@@ -1,4 +1,5 @@
 import Layered.Check.QuotientDeclare
+import Layered.Check.KnownResolutions
 
 /-!
 # Keeping the Environment Invariant
@@ -16,7 +17,7 @@ namespace Layered.Check
 
 theorem resolve_live_get (ev : env.Environment) (ctx : synthetic.Context) (text : Str)
     (hl : ctx.live = true) :
-    synthetic.resolve ev ctx text = (do let o ← nameGet ev text; ok o) := by
+    synthetic.resolve ev ctx text = (do let o ← nameGet ev text; Result.ok o) := by
   obtain ⟨r, hr⟩ := position_ok text
   unfold synthetic.resolve
   rw [hr, bind_ok]
@@ -30,13 +31,13 @@ theorem resolve_dead (ev ev' : env.Environment) (ctx : synthetic.Context) (text 
 
 /-- After interning, a name resolves as before or to a name past the earlier arena. -/
 theorem resolve_grow {ev ev' : env.Environment} {ctx : synthetic.Context} {text : Str} {n : U32}
-    (hg : NamesGrow ev ev') (h : synthetic.resolve ev' ctx text = ok (some n)) :
-    synthetic.resolve ev ctx text = ok (some n) ∨ arenaLen ev.names ≤ n.val := by
+    (hg : NamesGrow ev ev') (hb : arenaLen ev'.names ≤ Usize.max) (h : synthetic.resolve ev' ctx text = Result.ok (some n)) :
+    synthetic.resolve ev ctx text = Result.ok (some n) ∨ arenaLen ev.names ≤ n.val := by
   cases hl : ctx.live
   · rw [resolve_dead ev ev' ctx text hl] at h; exact .inl h
   · rw [resolve_live_get ev' ctx text hl] at h
     rw [resolve_live_get ev ctx text hl]
-    rcases hg.2 text with e | ⟨n', e, hn'⟩
+    rcases hg.2 hb text with e | ⟨n', e, hn'⟩
     · rw [e] at h; exact .inl h
     · rw [e, bind_ok] at h
       cases Result.ok_injective h
@@ -64,8 +65,8 @@ theorem EnvOK.intern (hE : EnvOK t ev ctx rows) (hk : DeclsKept ev ev') (hg : Na
     cases hl : ctx.live
     · rw [resolve_dead ev ev' ctx text hl] at hr
       exact hx _ _ (hE.reservedNamed text m ht hr)
-    · by_cases hold : nameGet ev text = ok (some m)
-      · have hr0 : synthetic.resolve ev ctx text = ok (some m) := by
+    · by_cases hold : nameGet ev text = Result.ok (some m)
+      · have hr0 : synthetic.resolve ev ctx text = Result.ok (some m) := by
           rw [resolve_live_get ev ctx text hl, hold, bind_ok]
         exact hx _ _ (hE.reservedNamed text m ht hr0)
       · rw [resolve_live_get ev' ctx text hl] at hr
@@ -78,24 +79,24 @@ theorem EnvOK.intern (hE : EnvOK t ev ctx rows) (hk : DeclsKept ev ev') (hg : Na
 
 /-- Interning a name keeps the environment invariant. -/
 theorem EnvOK.name (hE : EnvOK t ev ctx rows) {s : Str} {n : U32}
-    (h : env.Environment.name ev s = ok (n, ev')) : EnvOK t ev' ctx rows :=
+    (h : env.Environment.name ev s = Result.ok (n, ev')) : EnvOK t ev' ctx rows :=
   hE.intern (name_kept h) (name_grow h) (name_keep h) (name_cells h)
 
 /-- A larger term store keeps the environment invariant. -/
 theorem EnvOK.grow {t' : term.Terms} (hE : EnvOK t ev ctx rows)
-    (hn : ArenaExtends t.scope.nodes t'.scope.nodes) (hlw : InMemoryArenaWF t.u.levels)
-    (hlw' : InMemoryArenaWF t'.u.levels) (hl : ArenaExtends t.u.levels t'.u.levels) :
+    (hn : TermArenasExtend t.scope t'.scope) (hlw : ArenaWF t.u.levels)
+    (hlw' : ArenaWF t'.u.levels) (hl : ArenaExtends t.u.levels t'.u.levels) :
     EnvOK t' ev ctx rows where
   table := hE.table
   tyClosed n d hd := by
     obtain ⟨raw, hr, h0⟩ := hE.tyClosed n d hd
-    exact ⟨raw, hr.mono hn, h0⟩
+    exact ⟨raw, hr.mono hn.cells, h0⟩
   valueClosed n d val hints hd hk := by
     obtain ⟨raw, hr, h0⟩ := hE.valueClosed n d val hints hd hk
-    exact ⟨raw, hr.mono hn, h0⟩
+    exact ⟨raw, hr.mono hn.cells, h0⟩
   rhsClosed n d np ni nm nmin rules k ind r hd hk hm := by
     obtain ⟨raw, hr, h0⟩ := hE.rhsClosed n d np ni nm nmin rules k ind r hd hk hm
-    exact ⟨raw, hr.mono hn, h0⟩
+    exact ⟨raw, hr.mono hn.cells, h0⟩
   resLevel n d np ni ctors rec refl nst all res idx hd hk :=
     Nat.lt_of_lt_of_le (hE.resLevel n d np ni ctors rec refl nst all res idx hd hk)
       (arenaLen_le_of_extends hlw hlw' hl)
@@ -120,11 +121,11 @@ def RowOK (t : term.Terms) (ev : env.Environment) (d : env.Decl) : Prop :=
   (∀ text, arenaCell ev.names d.name.val = some text → text ∈ reservedTexts →
     d.unsafe_ = false ∧ d.«partial» = false) ∧
   d.name.val < arenaLen ev.names ∧
-  (∀ q, d.kind = .Quot q → ∃ x, StdModel.strOfString q = ok x)
+  (∀ q, d.kind = .Quot q → ∃ x, StdModel.strOfString q = Result.ok x)
 
 /-- Installing an admissible row keeps the environment invariant. -/
 theorem EnvOK.insert (hE : EnvOK t ev ctx rows) {d : env.Decl}
-    (h : env.Environment.insert ev d = ok (.Ok (), ev')) (hrow : RowOK t ev d) :
+    (h : env.Environment.insert ev d = Result.ok (.Ok (), ev')) (hrow : RowOK t ev d) :
     EnvOK t ev' ctx (Function.update rows d.name (some d)) := by
   obtain ⟨hty, hval, hrhs, hres, hfields, hsafe, hnamed, hquot⟩ := hrow
   obtain ⟨hnone, htab, hnames, hmap, -, -⟩ := env_insert_rows hE.table h
@@ -176,9 +177,9 @@ theorem EnvOK.insert (hE : EnvOK t ev ctx rows) {d : env.Decl}
 /-- Installing a closed, safe quotient primitive under a name of the arena keeps the environment
 invariant. -/
 theorem EnvOK.insert_quot (hE : EnvOK t ev ctx rows) {d : env.Decl} {k : String}
-    (h : env.Environment.insert ev d = ok (.Ok (), ev')) (hk : d.kind = .Quot k)
+    (h : env.Environment.insert ev d = Result.ok (.Ok (), ev')) (hk : d.kind = .Quot k)
     (hty : TermClosed t d.ty) (hsafe : d.unsafe_ = false ∧ d.«partial» = false)
-    (hnamed : d.name.val < arenaLen ev.names) (hks : ∃ x, StdModel.strOfString k = ok x) :
+    (hnamed : d.name.val < arenaLen ev.names) (hks : ∃ x, StdModel.strOfString k = Result.ok x) :
     EnvOK t ev' ctx (Function.update rows d.name (some d)) :=
   hE.insert h ⟨hty, (fun _ _ e => by rw [hk] at e; cases e), (fun _ _ _ _ _ _ _ _ e => by rw [hk] at e; cases e),
     (fun _ _ _ _ _ _ _ _ _ e => by rw [hk] at e; cases e), (fun _ _ _ e => by rw [hk] at e; cases e),
@@ -186,14 +187,14 @@ theorem EnvOK.insert_quot (hE : EnvOK t ev ctx rows) {d : env.Decl} {k : String}
 
 /-- An admissible row stays admissible after another row is installed. -/
 theorem RowOK.insert {d d0 : env.Decl} (hrow : RowOK t ev d) (hE : EnvRows ev rows)
-    (h : env.Environment.insert ev d0 = ok (.Ok (), ev')) : RowOK t ev' d := by
+    (h : env.Environment.insert ev d0 = Result.ok (.Ok (), ev')) : RowOK t ev' d := by
   obtain ⟨-, -, hnames, -, -, -⟩ := env_insert_rows hE h
   obtain ⟨h1, h2, h3, h4, h5, hsafe, hnamed, hquot⟩ := hrow
   exact ⟨h1, h2, h3, h4, h5, fun text hc ht => hsafe text (by rw [← hnames]; exact hc) ht,
     by rw [hnames]; exact hnamed, hquot⟩
 
 theorem eq_ok_of_wp {α : Type} {r : Result α} {a : α}
-    (h : r ⦃ fun x => a = x ⦄) : r = ok a := by
+    (h : r ⦃ fun x => a = x ⦄) : r = Result.ok a := by
   cases r with
   | ret x =>
     have hx : a = x := (WP.spec_ok _).mp h
@@ -201,28 +202,28 @@ theorem eq_ok_of_wp {α : Type} {r : Result α} {a : α}
   | vis e k => exact ((WP.spec_vis e k).mp h).elim
   | div => exact (WP.spec_div.mp h).elim
 
-theorem vec_clone_ok {α : Type} {inst : core.clone.Clone α} (hcl : ∀ x : α, inst.clone x = ok x)
-    (v : alloc.vec.Vec α) : alloc.vec.CloneVec.clone inst v = ok v := by
+theorem vec_clone_ok {α : Type} {inst : core.clone.Clone α} (hcl : ∀ x : α, inst.clone x = Result.ok x)
+    (v : alloc.vec.Vec α) : alloc.vec.CloneVec.clone inst v = Result.ok v := by
   have hsp := Slice.clone_spec (s := v.slice) (clone := inst.clone) (fun x _ => hcl x)
-  have hs : Slice.clone inst.clone v.slice = ok v.slice := eq_ok_of_wp hsp
+  have hs : Slice.clone inst.clone v.slice = Result.ok v.slice := eq_ok_of_wp hsp
   unfold alloc.vec.CloneVec.clone
   rw [hs]
   simp
 
-theorem decl_clone_eq {d d' : env.Decl} (h : env.Decl.Insts.CoreCloneClone.clone d = ok d') : d' = d := by
-  have hvec : ∀ {α : Type} {inst : core.clone.Clone α}, (∀ x : α, inst.clone x = ok x) →
-      ∀ (v : alloc.vec.Vec α), alloc.vec.CloneVec.clone inst v = ok v := by
+theorem decl_clone_eq {d d' : env.Decl} (h : env.Decl.Insts.CoreCloneClone.clone d = Result.ok d') : d' = d := by
+  have hvec : ∀ {α : Type} {inst : core.clone.Clone α}, (∀ x : α, inst.clone x = Result.ok x) →
+      ∀ (v : alloc.vec.Vec α), alloc.vec.CloneVec.clone inst v = Result.ok v := by
     intro α inst hcl v
     have hsp := Slice.clone_spec (s := v.slice) (clone := inst.clone) (fun x _ => hcl x)
-    have hs : Slice.clone inst.clone v.slice = ok v.slice := eq_ok_of_wp hsp
+    have hs : Slice.clone inst.clone v.slice = Result.ok v.slice := eq_ok_of_wp hsp
     unfold alloc.vec.CloneVec.clone
     rw [hs]
     simp
-  have hu32 : ∀ v : alloc.vec.Vec U32, alloc.vec.CloneVec.clone core.clone.CloneU32 v = ok v :=
+  have hu32 : ∀ v : alloc.vec.Vec U32, alloc.vec.CloneVec.clone core.clone.CloneU32 v = Result.ok v :=
     hvec (fun _ => rfl)
-  have hrule : ∀ v : alloc.vec.Vec env.Rule, alloc.vec.CloneVec.clone env.Rule.Insts.CoreCloneClone v = ok v :=
+  have hrule : ∀ v : alloc.vec.Vec env.Rule, alloc.vec.CloneVec.clone env.Rule.Insts.CoreCloneClone v = Result.ok v :=
     hvec (fun r => by cases r; simp [env.Rule.Insts.CoreCloneClone.clone, lift])
-  have hkind : ∀ k : env.Kind, env.Kind.Insts.CoreCloneClone.clone k = ok k := by
+  have hkind : ∀ k : env.Kind, env.Kind.Insts.CoreCloneClone.clone k = Result.ok k := by
     intro k
     cases k with
     | Definition a hints =>
@@ -243,7 +244,7 @@ the environment invariant. -/
 theorem declare_loop_envOK :
     ∀ (iter : core.slice.iter.Iter env.Decl) (inp : parse.Input) (res : core.result.Result Unit
       (error_ast.Error error.Diagnostic) × parse.Input),
-      inductive.declare_loop iter inp = ok res → res.1 = .Ok () →
+      inductive.declare_loop iter inp = Result.ok res → res.1 = .Ok () →
       ∀ rows, EnvOK t inp.env ctx rows → (∀ d ∈ iter.slice.val.drop iter.i, RowOK t inp.env d) →
         EnvOK t res.2.env ctx ((iter.slice.val.drop iter.i).foldl
           (fun r d => Function.update r d.name (some d)) rows) := by
@@ -261,15 +262,16 @@ theorem declare_loop_envOK :
     obtain ⟨d1, hd1, h⟩ := bind_eq_ok h
     have := decl_clone_eq hd1
     subst this
-    obtain ⟨⟨r, e⟩, hins, h⟩ := bind_eq_ok h
+    obtain ⟨⟨r, input1⟩, hins, h⟩ := bind_eq_ok h
     cases r with
     | Err _ => cases Result.ok_injective h; cases hok
     | Ok _ =>
+      have hins' := insert_decl_env hins
       have hrow := hrows _ (by rw [hdrop]; exact .head _)
-      have hE' := hE.insert hins hrow
+      have hE' := hE.insert hins' hrow
       rw [hdrop, List.foldl_cons]
-      refine ih _ { inp with env := e } res h hok _ hE' (fun d hd => ?_)
-      exact (hrows d (by rw [hdrop]; exact .tail _ hd)).insert hE.table hins
+      refine ih _ input1 res h hok _ hE' (fun d hd => ?_)
+      exact (hrows d (by rw [hdrop]; exact .tail _ hd)).insert hE.table hins'
   next hnlt =>
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hnext)
     cases Result.ok_injective h
@@ -281,16 +283,38 @@ theorem declare_loop_envOK :
 
 /-- Taking the term store out of its slot yields it. -/
 theorem take_terms {t t' d : term.Terms}
-    (h : core.mem.take term.Terms.Insts.CoreDefaultDefault t = ok (t', d)) : t' = t := by
+    (h : core.mem.take term.Terms.Insts.CoreDefaultDefault t = Result.ok (t', d)) : t' = t := by
   unfold core.mem.take at h
   obtain ⟨_, _, h⟩ := bind_eq_ok h
   exact (Prod.mk.inj (Result.ok_injective h)).1.symm
 
 /-- Taking the checking store out of its slot yields it. -/
 theorem take_store {s s' d : nbe.Store}
-    (h : core.mem.take nbe.Store.Insts.CoreDefaultDefault s = ok (s', d)) : s' = s := by
+    (h : core.mem.take nbe.Store.Insts.CoreDefaultDefault s = Result.ok (s', d)) : s' = s := by
   unfold core.mem.take at h
   obtain ⟨_, _, h⟩ := bind_eq_ok h
   exact (Prod.mk.inj (Result.ok_injective h)).1.symm
+
+/-- Resolution reads the environment only through its name map. -/
+theorem resolve_congr {ev ev' : env.Environment} (hget : ∀ q, nameGet ev' q = nameGet ev q)
+    (ctx : synthetic.Context) (text : Str) : synthetic.resolve ev' ctx text = synthetic.resolve ev ctx text := by
+  cases hl : ctx.live
+  · exact resolve_dead ev ev' ctx text hl
+  · rw [resolve_live_get ev' ctx text hl, resolve_live_get ev ctx text hl, hget]
+
+/-- Resolution keeps every name it finds over a name map that keeps its entries. -/
+theorem resolve_keep {ev ev' : env.Environment} (hget : ∀ q a, nameGet ev q = Result.ok (some a) → nameGet ev' q = Result.ok (some a))
+    (ctx : synthetic.Context) (text : Str) (m : U32) (h : synthetic.resolve ev ctx text = Result.ok (some m)) :
+    synthetic.resolve ev' ctx text = Result.ok (some m) := by
+  cases hl : ctx.live
+  · rw [resolve_dead ev ev' ctx text hl]; exact h
+  · rw [resolve_live_get ev ctx text hl] at h
+    rw [resolve_live_get ev' ctx text hl]
+    obtain ⟨o, ho, h⟩ := bind_eq_ok h
+    cases Result.ok_injective h
+    rw [hget _ _ ho, bind_ok]
+
+theorem arenaExtends_of_cells {α : Type} [Leap.EndStatement.ArenaRecord α] {a b : verified_arena.Arena α} (hc : ∀ k, arenaCell b k = arenaCell a k) :
+    ArenaExtends a b := fun i _ h => (hc i).trans h
 
 end Layered.Check

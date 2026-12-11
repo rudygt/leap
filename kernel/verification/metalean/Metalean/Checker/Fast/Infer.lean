@@ -1168,7 +1168,7 @@ partial def toCtorWhenK (G : FCtx) (pos s : Nat) (maj : FExpr) :
             have htyD : FExpr.Denotes ⟨_, _⟩ 0 ctorTy _ :=
               .ind hls hps' (hcd.instTargetIndices_size) hη rfl hls' hps''
                 (hcd.instTargetIndices hls hls' hpsA hfdsA)
-            have hctorT := Defeq.nullaryCtor (fds := fun f => hfE.elim f)
+            have hctorT := DefeqR.nullaryCtor (fds := fun f => hfE.elim f)
               (recFds := fun r => hrE.elim r) hB hfE hrE hpsT
             have ⟨_, hctorTyT⟩ := hctorT.regular
             have hcc := hc hS (.ind hls hps' his' hη rfl hls' hps'' his'') htyD hindTy hctorTyT

@@ -14,15 +14,15 @@ import Metalean.Syntax.Substitution
 
 namespace Metalean
 
-variable {ζ : Sigs} {E : Env ζ} {ℓ n : Nat} {Γ : Ctx ζ ℓ 0 n}
+variable {ζ : Sigs} {E : Env ζ} {K : HeadRuleSet ζ} {ℓ n : Nat} {Γ : Ctx ζ ℓ 0 n}
 
 namespace Quot
 
 variable {α α' : Expr ζ ℓ n} {u : Level ℓ}
 
 theorem relType_congr :
-    E[Γ] ⊢ α ≡ α' : .sort u →
-    E[Γ] ⊢ relType α ≡ relType α' : .sort (.imax u (.imax u .one)) :=
+    E[Γ] ⊢[K] α ≡ α' : .sort u →
+    E[Γ] ⊢[K] relType α ≡ relType α' : .sort (.imax u (.imax u .one)) :=
   fun hα =>
     .forallEDF hα
       (.forallEDF (hα.wk α) .sortDF .sortDF)

@@ -1,4 +1,4 @@
-import Layered.Terms.Meta
+import Layered.Terms.Build
 
 /-!
 # Packed-Key Caches (`verified_cache.rs`)
@@ -21,14 +21,7 @@ private theorem lt_shift {x k n : Nat} (hx : x < 2 ^ k) : x * 2 ^ n < 2 ^ (k + n
 theorem cache_pack_val {a b c : U32} {k : U128} (h : verified_cache.pack a b c = ok k) :
     k.val = a.val * 2 ^ 64 + b.val * 2 ^ 32 + c.val := by
   unfold verified_cache.pack at h
-  have h64 : (64#i32 : Std.I32).toNat = 64 := rfl
-  have h64' : ((64#i32 : Std.I32) : Int) = 64 := rfl
-  have h32 : (32#i32 : Std.I32).toNat = 32 := rfl
-  have h32' : ((32#i32 : Std.I32) : Int) = 32 := rfl
-  simp only [lift, bind_ok, HShiftLeft.hShiftLeft, UScalar.shiftLeft_IScalar, UScalar.shiftLeft,
-    h64, h64', h32, h32', UScalarTy.numBits] at h
-  simp only [show (64 : Int) ≥ 0 by decide, show (32 : Int) ≥ 0 by decide, show 64 < 128 by decide,
-    show 32 < 128 by decide, ite_true, bind_ok] at h
+  simp only [lift, bind_ok] at h
   rw [← Result.ok_injective h]
   have ha := a.hBounds; have hb := b.hBounds; have hc := c.hBounds
   simp only [UScalarTy.numBits, UScalar.val] at ha hb hc
@@ -43,6 +36,9 @@ theorem cache_pack_val {a b c : U32} {k : U128} (h : verified_cache.pack a b c =
   have e2 : ((UScalar.cast .U128 b).bv.shiftLeft 32).toNat = b.bv.toNat * 2 ^ 32 := by
     rw [BitVec.shiftLeft_eq, BitVec.toNat_shiftLeft, hcb, Nat.shiftLeft_eq,
       Nat.mod_eq_of_lt (lt_trans (lt_shift (n := 32) (k := 32) hb) (by norm_num))]
+  change (((UScalar.cast .U128 a).bv.shiftLeft 64).toNat |||
+    ((UScalar.cast .U128 b).bv.shiftLeft 32).toNat) |||
+    (UScalar.cast .U128 c).bv.toNat = _
   rw [e1, e2, hcc, Nat.lor_assoc]
   have hlo : b.bv.toNat * 2 ^ 32 ||| c.bv.toNat = b.bv.toNat * 2 ^ 32 + c.bv.toNat := by
     rw [← Nat.shiftLeft_eq, Nat.shiftLeft_add_eq_or_of_lt hc]

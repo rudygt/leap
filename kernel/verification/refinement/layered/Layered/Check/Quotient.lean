@@ -52,7 +52,7 @@ def quotSigRaw (kind : Str) (quot mk eq u v : U32) : RawTerm :=
     (Array.to_slice (Array.make n l h)).val = l := by
   simp [Array.val_to_slice, Array.make]
 
-theorem str_eq_ok {a b : Str} {r : Bool} (h : Str.Insts.CoreCmpPartialEqStr.eq a b = ok r) :
+theorem str_eq_ok {a b : Str} {r : Bool} (h : Str.Insts.CoreCmpPartialEqStr.eq a b = Result.ok r) :
     r = decide (a = b) := by
   unfold Str.Insts.CoreCmpPartialEqStr.eq at h
   exact (Result.ok_injective h).symm
@@ -67,25 +67,29 @@ macro "qclose" : tactic => `(tactic|
 
 /-- Two concrete handles' raw terms, for the selected `expected` signature. -/
 private def SigOK (ck0 ck : check.Checker) (ty expected : U32) (T E : RawTerm) : Prop :=
-  Grown ck0 ck ∧ ck.en.locals.val ≠ [] ∧ ArenaExtends ck0.en.t.scope.nodes ck.en.t.scope.nodes ∧
-    ScopeOnly ck0.en.t ck.en.t ∧ StoreOK ck.en.t.u.levels ck.en.t.scope ∧ RawTermDenotes (arenaCell ck.en.t.scope.nodes) ty T ∧
-    RawTermDenotes (arenaCell ck.en.t.scope.nodes) expected E
+  Grown ck0 ck ∧ ck.en.locals.val ≠ [] ∧ TermArenasExtend ck0.en.t.scope ck.en.t.scope ∧
+    ScopeOnly ck0.en.t ck.en.t ∧ StoreOK ck.en.t.u.levels ck.en.t.scope ∧ RawTermDenotes (termCell ck.en.t.scope) ty T ∧
+    RawTermDenotes (termCell ck.en.t.scope) expected E
 
-/-- `check_quotient_type` (`quotient.rs:128-216`): on acceptance, the declared type is the canonical
-quotient signature, and acceptance is the type's `infer_sort` succeeding on the checker that built it. -/
-theorem check_quotient_type_sig {ck ck' : check.Checker} {d : env.Decl} {kind : Str}
-    {quot mk eq u v : U32} {T : RawTerm} (hok : StoreOK ck.en.t.u.levels ck.en.t.scope)
-    (hty : RawTermDenotes (arenaCell ck.en.t.scope.nodes) d.ty T)
-    (h : quotient.check_quotient_type ck d kind quot mk eq u v = ok (.Ok (), ck')) :
-    T = quotSigRaw kind quot mk eq u v ∧
-      ∃ ck6 l, Grown ck ck6 ∧ ck6.en.locals.val ≠ [] ∧ ArenaExtends ck.en.t.scope.nodes ck6.en.t.scope.nodes ∧
-        ScopeOnly ck.en.t ck6.en.t ∧ StoreOK ck6.en.t.u.levels ck6.en.t.scope ∧
-        RawTermDenotes (arenaCell ck6.en.t.scope.nodes) d.ty T ∧
-        check.Checker.infer_sort ck6 d.ty true = ok (.Ok l, ck') := by
+/-- `check_quotient_type` (`quotient.rs:128-216`) on every verdict: the checker builds the expected
+signature by scope writes and locals, then either refuses a type of another shape, returning that checker,
+or the declared type is the canonical quotient signature and the result is the type's `infer_sort` on that
+checker, accepting exactly when `infer_sort` does. -/
+theorem check_quotient_type_frame {ck ck' : check.Checker} {d : env.Decl} {kind : Str}
+    {quot mk eq u v : U32} {T : RawTerm} {r : core.result.Result Unit (error_ast.Error error.Diagnostic)}
+    (hok : StoreOK ck.en.t.u.levels ck.en.t.scope)
+    (hty : RawTermDenotes (termCell ck.en.t.scope) d.ty T)
+    (h : quotient.check_quotient_type ck d kind quot mk eq u v = Result.ok (r, ck')) :
+    ∃ ck6, Grown ck ck6 ∧ ck6.en.locals.val ≠ [] ∧ TermArenasExtend ck.en.t.scope ck6.en.t.scope ∧
+      ScopeOnly ck.en.t ck6.en.t ∧ StoreOK ck6.en.t.u.levels ck6.en.t.scope ∧
+      RawTermDenotes (termCell ck6.en.t.scope) d.ty T ∧
+      ((ck' = ck6 ∧ ∃ e, r = .Err e) ∨
+        (T = quotSigRaw kind quot mk eq u v ∧ ∃ r', check.Checker.infer_sort ck6 d.ty true = Result.ok (r', ck') ∧
+          (r = .Ok () → ∃ l, r' = .Ok l))) := by
   unfold quotient.check_quotient_type at h
   simp only [lift, bind_ok] at h
   have Q0 : QS ck.en.t ck.en.t ck.en.locals [(d.ty, T)] [] := by
-    refine ⟨hok, fun p hp => ?_, fun p hp => ?_, ArenaExtends.refl _, ScopeOnly.refl _⟩
+    refine ⟨hok, fun p hp => ?_, fun p hp => ?_, TermArenasExtend.refl _, ScopeOnly.refl _⟩
     · cases hp with
       | head => exact hty
       | tail _ hp => cases hp
@@ -304,21 +308,38 @@ theorem check_quotient_type_sig {ck ck' : check.Checker} {d : env.Decl} {kind : 
   obtain ⟨hg6, hne6, hxk, hsk, hok6, hT6, hE6⟩ := key
   obtain ⟨b2, hb2, h⟩ := bind_eq_ok h
   unfold term.Terms.same_structure at hb2
-  obtain ⟨s6, hs6, hb2⟩ := bind_eq_ok hb2
-  unfold term.Terms.Insts.CoreOpsDerefDerefStorage.deref at hs6
-  cases Result.ok_injective hs6
   split at h
   · rename_i hb
-    have hTE := same_true _ hok6.terms.nodesWF _ _ _ hb2 hb _ _ hT6 hE6
-    obtain ⟨⟨r, ck7⟩, hinf, h⟩ := bind_eq_ok h
-    refine ⟨hTE, ck6, ?_⟩
-    cases r with
+    have hTE := same_true _ hok6.terms.store _ _ _ hb2 hb _ _ hT6 hE6
+    obtain ⟨⟨r', ck7⟩, hinf, h⟩ := bind_eq_ok h
+    refine ⟨ck6, hg6, hne6, hxk, hsk, hok6, hT6, .inr ⟨hTE, r', ?_⟩⟩
+    cases r' with
     | Ok l =>
-      cases Result.ok_injective h
-      exact ⟨l, hg6, hne6, hxk, hsk, hok6, hT6, hinf⟩
-    | Err e => simp at h
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
+      exact ⟨hinf, fun _ => ⟨l, rfl⟩⟩
+    | Err e =>
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
+      exact ⟨hinf, fun hr => by cases hr⟩
   · obtain ⟨_, _, h⟩ := bind_eq_ok h
-    simp at h
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
+    exact ⟨ck6, hg6, hne6, hxk, hsk, hok6, hT6, .inl ⟨rfl, _, rfl⟩⟩
+
+/-- `check_quotient_type` (`quotient.rs:128-216`): on acceptance, the declared type is the canonical
+quotient signature, and acceptance is the type's `infer_sort` succeeding on the checker that built it. -/
+theorem check_quotient_type_sig {ck ck' : check.Checker} {d : env.Decl} {kind : Str}
+    {quot mk eq u v : U32} {T : RawTerm} (hok : StoreOK ck.en.t.u.levels ck.en.t.scope)
+    (hty : RawTermDenotes (termCell ck.en.t.scope) d.ty T)
+    (h : quotient.check_quotient_type ck d kind quot mk eq u v = Result.ok (.Ok (), ck')) :
+    T = quotSigRaw kind quot mk eq u v ∧
+      ∃ ck6 l, Grown ck ck6 ∧ ck6.en.locals.val ≠ [] ∧ TermArenasExtend ck.en.t.scope ck6.en.t.scope ∧
+        ScopeOnly ck.en.t ck6.en.t ∧ StoreOK ck6.en.t.u.levels ck6.en.t.scope ∧
+        RawTermDenotes (termCell ck6.en.t.scope) d.ty T ∧
+        check.Checker.infer_sort ck6 d.ty true = Result.ok (.Ok l, ck') := by
+  obtain ⟨ck6, hg6, hne6, hxk, hsk, hok6, hT6, hc⟩ := check_quotient_type_frame hok hty h
+  rcases hc with ⟨-, e, he⟩ | ⟨hTE, r', hinf, hr⟩
+  · cases he
+  · obtain ⟨l, rfl⟩ := hr rfl
+    exact ⟨hTE, ck6, l, hg6, hne6, hxk, hsk, hok6, hT6, hinf⟩
 
 /-- `check_quotient_type` (`quotient.rs:128-216`) from a checker whose grown engines satisfy `Inv`
 given their world (`checker_with_safety_grown_inv`): the declared type is the canonical
@@ -327,12 +348,12 @@ of the checker's scope with no locals. -/
 theorem check_quotient_type_sound (W : World)
     {G : Ghost} {Δ : Ctx} {ck ck' : check.Checker} {d : env.Decl} {kind : Str}
     {quot mk eq u v : U32} {T : RawTerm} (hok : StoreOK ck.en.t.u.levels ck.en.t.scope)
-    (hty : RawTermDenotes (arenaCell ck.en.t.scope.nodes) d.ty T)
+    (hty : RawTermDenotes (termCell ck.en.t.scope) d.ty T)
     (hgrown : ∀ (t' : term.Terms) (lv : alloc.vec.Vec (U32 × Option U32))
         (lb : alloc.vec.Vec (U32 × U32)),
       WorldMatches W { ck.en with t := t', locals := lv, local_binders := lb } →
       Inv W G Δ { ck.en with t := t', locals := lv, local_binders := lb })
-    (h : quotient.check_quotient_type ck d kind quot mk eq u v = ok (.Ok (), ck')) :
+    (h : quotient.check_quotient_type ck d kind quot mk eq u v = Result.ok (.Ok (), ck')) :
     T = quotSigRaw kind quot mk eq u v ∧
       ∃ ck6, Grown ck ck6 ∧ ck6.en.locals.val ≠ [] ∧ (WorldMatches W ck6.en → ¬ HasFree W d.ty →
         ∃ τ u', ∃ Δ0 : Ctx, (∀ i, Δ0.locals i = none) ∧ Δ0.depth = Δ.depth ∧

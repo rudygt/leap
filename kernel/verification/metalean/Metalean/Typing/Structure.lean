@@ -35,7 +35,7 @@ theorem projTypeWith_hasType
   have hσ := Ctor.forall_ordinarySubst
     f.isLt.le hps fun prior => by
       simpa [projTypeWith] using hprevious prior
-  simpa [projTypeWith] using ((hB.ordinary s c f).typeExact.instLevel ls).substitution hσ
+  simpa [projTypeWith] using ((hB.ordinary s c f).instLevel ls).substitution hσ
 
 theorem projTypeWith_congr
     (hB : InductiveWF E η)
@@ -57,11 +57,11 @@ theorem projTypeWith_congr
     simpa [projTypeWith] using hprevious prior
   have hsource := hB.params.append
     (by simpa using hB.ordinaryTeleAux s c f.val f.isLt.le)
-  have hfield := (hB.ordinary s c f).typeExact.instLevel ls
+  have hfield := (hB.ordinary s c f).instLevel ls
   rw [Ctx.instL_append] at hfield
   have hsourceInst := hsource.instLevel (Q := fun _ => True) ls fun _ => trivial
   rw [Ctx.instL_append] at hsourceInst
-  have hfield := hsourceInst.substitution_congr hfullEq hfield
+  have hfield := TeleWF.substitution_congr hsourceInst hfullEq hfield
   simpa [projTypeWith] using hfield
 
 structure Projection

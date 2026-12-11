@@ -239,8 +239,10 @@ trap 'status=$?; rm -f "$err"; [ -z "${staging:-}" ] || kill_tree "$staging"; ti
     >> "$HOME/code/leap-scratch/remote/lands.jsonl" || true' EXIT
 # A landing's builds take about 30 GB on the VM: one with less free fails partway, after an hour.
 # (lib.sh in a subshell: its functions would replace land's.)
-# A VM stopped while idle is resumed first (vm-wake's).
-free=$(source "$remote/lib.sh" && { [ ! -e "$R/stopped/$REMOTE_VM" ] || vm_resume "$REMOTE_VM" >&2; } && vm_ssh_config "$REMOTE_VM" > /dev/null &&
+# A stopped VM (stopped while idle, by its owner or by Boat) is resumed first, and its disk made local (vm_resume, as
+# a lease's vm_up does).
+free=$(source "$remote/lib.sh" && state=$(vm_state "$REMOTE_VM") &&
+  { { [ ! -e "$R/stopped/$REMOTE_VM" ] && [ "$state" != stopped ]; } || vm_resume "$REMOTE_VM" >&2; } && vm_ssh_config "$REMOTE_VM" > /dev/null &&
   vm_ssh "$REMOTE_VM" "df -BG --output=avail /home/agent | tail -1 | tr -dc 0-9")
 [ "$free" -ge 30 ] || { echo "land: $REMOTE_VM has $free GB of disk free, below the 30 GB a landing needs: $free_disk" >&2; exit 1; }
 enter merge

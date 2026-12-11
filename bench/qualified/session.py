@@ -5,10 +5,10 @@ on both yardsticks: the verification suite's five full builds (validation's file
 build of the same modules for stock), from cold and then from warm page cache, and the Mathlib user path (a cold build of
 all of Mathlib as a fresh project's dependency, memory-milestone/run.sh user). Each build gets fresh outputs and its
 cache state, and its window (bench/window.py: wall time from exec to exit, user and kernel instructions and cycles of
-its processes, CPU busy and idle time, disk reads). Four rounds first; then balanced blocks of two more, for the units
-whose arms' two fastest builds are not within 5% (score.py), up to eight. OUT/session.json: the machine (topology, CPU),
+its processes, CPU busy and idle time, disk reads). Four rounds, AB BA AB BA: two balanced blocks (score.ROUNDS).
+OUT/session.json: the machine (topology, CPU),
 the inputs (revisions, toolchains, shared generation, project manifests and module lists) and every build, kept whether
-it succeeded or not; OUT/score.json and OUT/score.md (score.py) after each block."""
+it succeeded or not; OUT/score.json and OUT/score.md (score.py) at the end."""
 import hashlib, json, os, platform, shutil, subprocess, sys, time
 from pathlib import Path
 
@@ -17,10 +17,10 @@ repo = here.parent.parent
 out, arms = Path(sys.argv[1]), sys.argv[2:4]
 S = Path.home() / 'code/leap-scratch'
 PROJECTS = ['aeneas', 'comppoly', 'compstark', 'strata', 'veil']
-FIRST, BLOCK, MOST = 4, 2, 8
 out.mkdir(parents=True, exist_ok=True)
 sys.path.insert(0, str(here))
 import score
+from score import ROUNDS
 
 
 def run(*args, **kw):
@@ -134,35 +134,29 @@ def main():
         run('bash', repo / 'bench/stock-deps.sh', p, stdout=open(out / f'stock-deps-{p}.log', 'w'), stderr=subprocess.STDOUT, check=True)
     state = {'arms': arms, 'machine': machine(), 'inputs': manifest(), 'started': time.time(), 'builds': []}
     units = [('suite', p) for p in PROJECTS] + [('mathlib', 'mathlib')]
-    todo, rounds = set(units), 0
-    while todo and rounds < MOST:
-        for _ in range(FIRST if rounds == 0 else BLOCK):
-            rounds += 1
-            order = arms if rounds % 2 else arms[::-1]
-            for kind, p in units:
-                if (kind, p) not in todo:
-                    continue
-                for pos, arm in enumerate(order):
-                    name = f'r{rounds}-{p}-{"a" if arm == arms[0] else "b"}'
-                    started = time.time()
-                    if kind == 'suite':
-                        for cache, rec in suite(arm, p, out / 'builds' / name):
-                            state['builds'].append({'round': rounds, 'unit': p, 'cache': cache, 'arm': arm, 'position': pos,
-                                                    'started': started, 'dir': f'builds/{name}', **rec})
-                    else:
-                        rec = mathlib(arm, out / 'builds' / name)
-                        state['builds'].append({'round': rounds, 'unit': 'mathlib', 'cache': 'cold', 'arm': arm, 'position': pos,
+    for rounds in range(1, ROUNDS + 1):
+        order = arms if rounds % 2 else arms[::-1]
+        for kind, p in units:
+            for pos, arm in enumerate(order):
+                name = f'r{rounds}-{p}-{"a" if arm == arms[0] else "b"}'
+                started = time.time()
+                if kind == 'suite':
+                    for cache, rec in suite(arm, p, out / 'builds' / name):
+                        state['builds'].append({'round': rounds, 'unit': p, 'cache': cache, 'arm': arm, 'position': pos,
                                                 'started': started, 'dir': f'builds/{name}', **rec})
-                    save(state)
-                    # Each build's outputs are fresh: what it wrote goes before the next one, but for its records (the
-                    # files at the top of its output directories: statuses, memory, wall times, logs).
-                    prune(out / 'builds' / name)
-        result = score.score(state)
-        (out / 'score.json').write_text(json.dumps(result, indent=1) + '\n')
-        (out / 'score.md').write_text(score.markdown(result))
-        todo = {(k, p) for k, p in units if any(not u['converged'] for u in result['units'] if u['unit'] == p)}
+                else:
+                    rec = mathlib(arm, out / 'builds' / name)
+                    state['builds'].append({'round': rounds, 'unit': 'mathlib', 'cache': 'cold', 'arm': arm, 'position': pos,
+                                            'started': started, 'dir': f'builds/{name}', **rec})
+                save(state)
+                # Each build's outputs are fresh: what it wrote goes before the next one, but for its records (the
+                # files at the top of its output directories: statuses, memory, wall times, logs).
+                prune(out / 'builds' / name)
+    result = score.score(state)
+    (out / 'score.json').write_text(json.dumps(result, indent=1) + '\n')
+    (out / 'score.md').write_text(score.markdown(result))
     state['ended'] = time.time()
-    state['rounds'] = rounds
+    state['rounds'] = ROUNDS
     save(state)
 
 

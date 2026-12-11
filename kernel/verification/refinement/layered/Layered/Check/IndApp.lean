@@ -1,6 +1,5 @@
 import Layered.Check.HasOcc
 import Layered.Check.Iter
-import Layered.Check.EnvOKSteps
 
 /-!
 # A Constructor's Written Result
@@ -31,7 +30,7 @@ private theorem forall2_mem_right {α β : Type} {R : α → β → Prop} :
 
 private theorem slice_index_from {s s' : Slice U32} {k : Usize}
     (h : core.slice.index.Slice.index (core.slice.index.SliceIndexRangeFromUsizeSlice U32) s { start := k } =
-      ok s') : s'.val = s.val.drop k.val := by
+      Result.ok s') : s'.val = s.val.drop k.val := by
   simp only [Slice.index_SliceIndexRangeFromUsizeSliceInst,
     core.slice.index.SliceIndexRangeFromUsizeSlice.index] at h
   split at h
@@ -40,31 +39,32 @@ private theorem slice_index_from {s s' : Slice U32} {k : Usize}
 
 theorem ind_app_some {ck ck' : check.Checker} {e : U32} {inds : Slice inductive.Ind}
     {params levels : Slice U32} {i : Usize} {idxs : alloc.vec.Vec U32} {raw : RawTerm}
-    (hw : InMemoryArenaWF ck.en.t.scope.nodes) (hr : RawTermDenotes (arenaCell ck.en.t.scope.nodes) e raw)
-    (h : inductive.ind_app ck e inds params levels = ok (some (i, idxs), ck')) :
+    (hw : TermStoreWF ck.en.t.scope) (hr : RawTermDenotes (termCell ck.en.t.scope) e raw)
+    (h : inductive.ind_app ck e inds params levels = Result.ok (some (i, idxs), ck')) :
     ck' = ck ∧ ∃ ind, inds.val[i.val]? = some ind ∧
       (RawTerm.spine raw).1 = .const ind.d.name levels.val ∧
       (RawTerm.spine raw).2.length = params.val.length + ind.indices.val ∧
-      List.Forall₂ (RawTermDenotes (arenaCell ck.en.t.scope.nodes)) params.val
+      List.Forall₂ (RawTermDenotes (termCell ck.en.t.scope)) params.val
         ((RawTerm.spine raw).2.take params.val.length) ∧
-      List.Forall₂ (RawTermDenotes (arenaCell ck.en.t.scope.nodes)) idxs.val
+      List.Forall₂ (RawTermDenotes (termCell ck.en.t.scope)) idxs.val
         ((RawTerm.spine raw).2.drop params.val.length) ∧
       ∃ ns : Slice U32, ns.val = inds.val.map (·.d.name) ∧
         ∀ r ∈ (RawTerm.spine raw).2.drop params.val.length,
           ¬ Occ ns.val
-            (inductive.literal_has_occ ck.en.env ck.en.context (Array.to_slice term.NAT_LITERAL_NAMES) ns = ok true)
-            (inductive.literal_has_occ ck.en.env ck.en.context (Array.to_slice term.STRING_LITERAL_NAMES) ns
-              = ok true) r := by
+            (inductive.literal_has_occ ck.en.env (Array.to_slice term.NAT_LITERAL_NAMES) ns = Result.ok true)
+            (inductive.literal_has_occ ck.en.env (Array.to_slice term.STRING_LITERAL_NAMES) ns
+              = Result.ok true) r := by
   unfold inductive.ind_app at h
   obtain ⟨⟨f, args⟩, hsp, h⟩ := bind_eq_ok h
-  obtain ⟨hargsOK, hfh, hfargs⟩ := terms_spine_spec hw hr hsp
+  obtain ⟨hargsOK, hfh, hfargs⟩ := terms_spine_spec hr hsp
   simp only [Aeneas.Std.uncurry_apply_pair, term.Terms.Insts.CoreOpsDerefDerefStorage.deref, lift,
     bind_ok] at h
-  obtain ⟨n, hn, h⟩ := bind_eq_ok h
-  have hcf := arena_index_cell hw hn
-  rw [cast_usize_val] at hcf
-  cases n with
-  | Const n1 us =>
+  obtain ⟨nv, hn, h⟩ := bind_eq_ok h
+  obtain ⟨n, hcf⟩ := rawTermDenotes_cell hfh
+  have hnv := view_node_cell hn hcf
+  cases nv with
+  | Const n1 empty =>
+    obtain ⟨packed, ls, us, hp, hls, hus, rfl, hemp⟩ := hnv
     dsimp only at h
     simp only [core.slice.Slice.iter, bind_ok] at h
     obtain ⟨⟨o, it1⟩, hpos, h⟩ := bind_eq_ok h
@@ -79,44 +79,57 @@ theorem ind_app_some {ck ck' : check.Checker} {e : U32} {inds : Slice inductive.
         slice_pops (fun x b p' hx => by
           simp only [inductive.ind_app.closure.Insts.CoreOpsFunctionFnMutTupleShared0IndBool.call_mut] at hx
           obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hx)
-          exact ⟨rfl, fun hb => of_decide_eq_true hb⟩) _ _ _ _ _ hpos rfl
+          exact ⟨rfl, fun hb => of_decide_eq_true hb⟩) _ _ _ _ _ hpos rfl (by simp [sliceRest])
       exact ⟨x, by simpa [sliceRest] using hx, hQ⟩
-    obtain ⟨s1, hs1, h⟩ := bind_eq_ok h
-    have hs1v : s1.val = UniverseArgs.toList us := by
-      unfold expr_ast.universe_args.UniverseArgs.Insts.CoreConvertAsRefSliceU32.as_ref at hs1
-      exact universe_args_slice hs1
-    obtain ⟨b, hb, h⟩ := bind_eq_ok h
-    split at h
-    · cases (Prod.mk.inj (Result.ok_injective h)).1
-    rename_i hbf
+    obtain ⟨matched, hm, h⟩ := bind_eq_ok h
+    have hmatch : matched = true := by
+      by_contra hfalse
+      simp only [hfalse, ↓reduceIte] at h
+      cases (Prod.mk.inj (Result.ok_injective h)).1
+    simp only [hmatch, ↓reduceIte] at h
+    rw [hmatch] at hm
     have hlv : UniverseArgs.toList us = levels.val := by
-      rw [← hs1v]; exact slice_u32_ne_false (by rw [← (show b = false by simpa using hbf)]; exact hb)
+      rw [universeArgsOfList_toList hus]
+      by_cases he : empty = true
+      · simp only [he, ↓reduceIte, core.slice.Slice.is_empty] at hm
+        rw [hemp he]
+        have hlen : levels.val.length = 0 := by
+          simpa [Slice.length] using Result.ok_injective hm
+        exact (List.length_eq_zero_iff.mp hlen).symm
+      · simp only [he, ↓reduceIte, term.Terms.Insts.CoreOpsDerefDerefStorage.deref, bind_ok] at hm
+        obtain ⟨source, hsource, hcmp⟩ := with_const_universe_args_spec hw hp hls hm
+        rw [← hsource]
+        apply slice_u32_ne_false
+        change core.slice.cmp.PartialEqSlice.eq core.cmp.PartialEqU32 source levels = Result.ok true at hcmp
+        change (do
+          let b ← core.slice.cmp.PartialEqSlice.eq core.cmp.PartialEqU32 source levels
+          Result.ok (!b)) = Result.ok false
+        simp only [hcmp, bind_ok, Bool.not_true]
     obtain ⟨s2, hs2, h⟩ := bind_eq_ok h
     have hs2v := args_deref hargsOK hs2
     obtain ⟨i4, hi4, h⟩ := bind_eq_ok h
     have hi4' : inds.val[val.val]? = some i4 := Leap.Refinement.Levels.slice_index_val hi4
     rw [hind] at hi4'
     cases hi4'
-    obtain ⟨i5, hi5, h⟩ := bind_eq_ok h
     split at h
     · cases (Prod.mk.inj (Result.ok_injective h)).1
     rename_i hlen
-    have hi5v : i5.val = params.val.length + ind.indices.val := by
-      have hadd : UScalar.add params.len ind.indices = ok i5 := hi5
-      unfold UScalar.add UScalar.tryMk UScalar.tryMkOpt at hadd
-      split at hadd
-      · cases Result.ok_injective hadd; simp [Slice.len]
-      · simp at hadd
-    have hlenv : (argsVal args).length = params.val.length + ind.indices.val := by
-      have : s2.val.length = i5.val := by simpa [Slice.len] using hlen
-      rw [← hs2v, this, hi5v]
+    have hlen5 : s2.val.length = (params.len.wrapping_add ind.indices).val := by
+      simpa using hlen
+    rw [hs2, bind_ok] at h
     obtain ⟨s3, hs3, h⟩ := bind_eq_ok h
-    have hs3v : s3.val = s2.val.take params.val.length := by
+    have hs3Spec : s3.val = s2.val.take params.val.length ∧ params.val.length ≤ s2.val.length := by
       simp only [Slice.index_SliceIndexRangeToUsizeSliceInst,
         core.slice.index.SliceIndexRangeToUsizeSlice.index] at hs3
       split at hs3
-      · cases Result.ok_injective hs3; simp [List.slice, Slice.len]
+      · rename_i hbound
+        cases Result.ok_injective hs3
+        exact ⟨by simp [List.slice, Slice.len], by simpa [Slice.len] using hbound⟩
       · simp at hs3
+    obtain ⟨hs3v, paramsFit⟩ := hs3Spec
+    have hlenv : (argsVal args).length = params.val.length + ind.indices.val := by
+      rw [← hs2v, hlen5]
+      exact Leap.Refinement.Models.usize_wrapping_add_val_of_le _ _ (hlen5 ▸ paramsFit)
     obtain ⟨b1, hb1, h⟩ := bind_eq_ok h
     split at h
     · cases (Prod.mk.inj (Result.ok_injective h)).1
@@ -131,7 +144,7 @@ theorem ind_app_some {ck ck' : check.Checker} {e : U32} {inds : Slice inductive.
       simp only [core.iter.traits.collect.IntoIterator.Blanket.into_iter, bind_ok] at hnames
       obtain ⟨l, hl, hnames⟩ := bind_eq_ok hnames
       have hl' := iterToList_spec (map_pops
-        (f := inductive.ind_app.closure_1.Insts.CoreOpsFunctionFnMutTupleShared0IndU32) slice_pops
+        (f := inductive.ind_app.closure_2.Insts.CoreOpsFunctionFnMutTupleShared0IndU32) slice_pops
         (g := fun _ (x : inductive.Ind) => x.d.name)
         (fun _ _ _ _ hc => ⟨(Prod.mk.inj (Result.ok_injective hc)).1.symm,
           (Prod.mk.inj (Result.ok_injective hc)).2.symm⟩)) _ _ _ hl
@@ -149,14 +162,14 @@ theorem ind_app_some {ck ck' : check.Checker} {e : U32} {inds : Slice inductive.
     rename_i hb2f
     have hb2 : b2 = false := by simpa using hb2f
     subst hb2
-    have hocc : ∀ x ∈ s4.val, inductive.has_occ ck.en.t ck.en.env ck.en.context x
+    have hocc : ∀ x ∈ s4.val, inductive.has_occ ck.en.t ck.en.env x
         (alloc.vec.Vec.deref names) = ok false := by
       intro x hx
       unfold core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.any at hany
-      exact any_false (Q := fun x => inductive.has_occ ck.en.t ck.en.env ck.en.context x
-          (alloc.vec.Vec.deref names) = ok false) (p0 := (ck.en.t, ck.en.env, ck.en.context, names))
+      exact any_false (Q := fun x => inductive.has_occ ck.en.t ck.en.env x
+          (alloc.vec.Vec.deref names) = ok false) (p0 := (ck.en.t, ck.en.env, names))
         slice_pops (fun x b p' hx => by
-          simp only [inductive.ind_app.closure_2.Insts.CoreOpsFunctionFnMutTupleShared0U32Bool.call_mut,
+          simp only [inductive.ind_app.closure_3.Insts.CoreOpsFunctionFnMutTupleShared0U32Bool.call_mut,
             Aeneas.Std.uncurry_apply_pair] at hx
           obtain ⟨b', hb', hx⟩ := bind_eq_ok hx
           obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hx)
@@ -171,10 +184,9 @@ theorem ind_app_some {ck ck' : check.Checker} {e : U32} {inds : Slice inductive.
     obtain ⟨hpair, hck⟩ := Prod.mk.inj (Result.ok_injective h)
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj hpair)
     have hsh : (RawTerm.spine raw).1 = .const ind.d.name levels.val := by
-      generalize (RawTerm.spine raw).1 = H at hfh
-      cases hfh with
-      | const hc => rw [hcf] at hc; cases hc; rw [hname, hlv]
-      | _ => rename_i hc; rw [hcf] at hc; cases hc
+      have hrawHead := raw_inv hcf hfh
+      change (RawTerm.spine raw).1 = .const n1 (UniverseArgs.toList us) at hrawHead
+      simpa only [hname, hlv] using hrawHead
     refine ⟨hck.symm, ind, hind, hsh, by rw [← hfargs.length_eq]; exact hlenv, ?_, ?_,
       alloc.vec.Vec.deref names, by simp [alloc.vec.Vec.deref, hnv], fun r hr' => ?_⟩
     · have ht := List.forall₂_take params.val.length hfargs

@@ -613,10 +613,10 @@ theorem Perm.teleMatch_id {ζ : Sigs} {ℓ a k : Nat} (Δ : Ctx ζ ℓ a (a + k)
 
 /-- `Perm.toSubst` is a well-formed substitution from `Γ ++ Δ'` to `Γ ++ Δ` whenever
 both contexts are well-formed and `p.TeleMatch Δ Δ'`. -/
-theorem Perm.toSubst_wf {ζ : Sigs} {E : Env ζ} {ℓ a k : Nat}
+theorem Perm.toSubst_wf {ζ : Sigs} {E : Env ζ} {K : HeadRuleSet ζ} {ℓ a k : Nat}
     {Γ : Ctx ζ ℓ 0 a} {Δ Δ' : Ctx ζ ℓ a (a + k)} (p : Perm k)
-    (hΓΔ' : E[Γ ++ Δ'] ⊢ ok) (hm : p.TeleMatch Δ Δ') :
-    E[Γ ++ Δ'] ⊢ p.toSubst ⊣ Γ ++ Δ := by
+    (hΓΔ' : E[Γ ++ Δ'] ⊢[K] ok) (hm : p.TeleMatch Δ Δ') :
+    E[Γ ++ Δ'] ⊢[K] p.toSubst ⊣ Γ ++ Δ := by
   intro v
   have hvar := hΓΔ'.var (p.toRen v)
   suffices hty : (Γ ++ Δ').get (p.toRen v) = ((Γ ++ Δ).get v).subst p.toSubst by
@@ -655,10 +655,10 @@ theorem Perm.toSubst_wf {ζ : Sigs} {E : Env ζ} {ℓ a k : Nat}
 
 /-- `Perm.invSubst` is a well-formed substitution from `Γ ++ Δ` to `Γ ++ Δ'` whenever
 both contexts are well-formed and `p.TeleMatch Δ Δ'`. -/
-theorem Perm.invSubst_wf {ζ : Sigs} {E : Env ζ} {ℓ a k : Nat}
+theorem Perm.invSubst_wf {ζ : Sigs} {E : Env ζ} {K : HeadRuleSet ζ} {ℓ a k : Nat}
     {Γ : Ctx ζ ℓ 0 a} {Δ Δ' : Ctx ζ ℓ a (a + k)} (p : Perm k)
-    (hΓΔ : E[Γ ++ Δ] ⊢ ok) (hm : p.TeleMatch Δ Δ') :
-    E[Γ ++ Δ] ⊢ p.invSubst ⊣ Γ ++ Δ' := by
+    (hΓΔ : E[Γ ++ Δ] ⊢[K] ok) (hm : p.TeleMatch Δ Δ') :
+    E[Γ ++ Δ] ⊢[K] p.invSubst ⊣ Γ ++ Δ' := by
   intro v
   have hvar := hΓΔ.var (p.invRen v)
   suffices hty : (Γ ++ Δ).get (p.invRen v) = ((Γ ++ Δ').get v).subst p.invSubst by
@@ -725,29 +725,28 @@ private theorem ctx_entry_castEnd {ζ : Sigs} {ℓ a b₁ b₂ p : Nat} (h : b�
     Ctx.entry (Δ.castEnd h) ha hp = Ctx.entry Δ ha (h ▸ hp) := by
   subst h; rfl
 
-theorem indHeadSpec_wf {ι : IndSig} {η : Head ζ (.inductive ι)}
+theorem indHeadSpec_wfR {K : HeadRuleSet ζ} {ι : IndSig} {η : Head ζ (.inductive ι)}
     {s : Fin ι.nsorts} {ls : Fin ι.nlevels → Level ℓ}
-    (hE : EnvWF E) :
+    (hB : InductiveWF E η K) :
     let H := indHeadSpec E η s ls
-    E[H.tele] ⊢ ok ∧ E[H.tele] ⊢ H.body : H.ret := by
-  have hB := hE.inductiveWF η
-  have hpsTele : TeleWF E (fun _ => True) .nil (E.get η).block.params{ls} := by
+    E[H.tele] ⊢[K] ok ∧ E[H.tele] ⊢[K] H.body : H.ret := by
+  have hpsTele : TeleWFR E K (fun _ => True) .nil (E.get η).block.params{ls} := by
     simpa using hB.params.instLevel (Q := fun _ => True) ls fun _ => trivial
-  have hΓp : E[(E.get η).block.params{ls}] ⊢ ok := by simpa using hpsTele.appendCtxWF .nil
-  have hvarp (p : Fin ι.nparams) : E[(E.get η).block.params{ls}] ⊢ .var p :
+  have hΓp : E[(E.get η).block.params{ls}] ⊢[K] ok := by simpa using hpsTele.appendCtxWF .nil
+  have hvarp (p : Fin ι.nparams) : E[(E.get η).block.params{ls}] ⊢[K] .var p :
       (E.get η).block.paramType ls .var p := by simpa using hΓp.var p
   have hisTele := hB.indexTele (s := s) hvarp
   have hidxEq : (E.get η).block.indexTele ls s .var = ((E.get η).block.indices s){ls} :=
     ctx_substN_id ((E.get η).block.indices s){ls}
-  have hTele : E[((E.get η).block.argTele s){ls}] ⊢ ok := by
+  have hTele : E[((E.get η).block.argTele s){ls}] ⊢[K] ok := by
     have h := hisTele.appendCtxWF hΓp
     simpa [Inductive.argTele, Ctx.instL_append, hidxEq] using h
   refine ⟨hTele, ?_⟩
-  have hps : ∀ p : Fin ι.nparams, E[((E.get η).block.argTele s){ls}] ⊢
+  have hps : ∀ p : Fin ι.nparams, E[((E.get η).block.argTele s){ls}] ⊢[K]
       .var ⟨p.val, by omega⟩ : (E.get η).block.paramType ls (fun q => .var ⟨q.val, by omega⟩) p := fun p => by
     have hv := (hvarp p).wkN (Δ := (E.get η).block.indexTele ls s .var)
     simpa [Inductive.argTele, Ctx.instL_append, hidxEq, Fin.castAdd, Fin.castLE] using hv
-  have his : ∀ i : Fin (ι.nindices s), E[((E.get η).block.argTele s){ls}] ⊢
+  have his : ∀ i : Fin (ι.nindices s), E[((E.get η).block.argTele s){ls}] ⊢[K]
       .var ⟨ι.nparams + i.val, by omega⟩ :
       (E.get η).block.indexType ls s (fun q => .var ⟨q.val, by omega⟩)
         (fun j => .var ⟨ι.nparams + j.val, by omega⟩) i := fun i => by
@@ -767,7 +766,14 @@ theorem indHeadSpec_wf {ι : IndSig} {η : Head ζ (.inductive ι)}
       · rw [Ctx.proj_eq_entry]
     rw [hget] at hv
     simpa [Fin.natAdd] using hv
-  exact Defeq.indDF hps his
+  exact DefeqR.indDF hps his hB.indDF_allow
+
+theorem indHeadSpec_wf {ι : IndSig} {η : Head ζ (.inductive ι)}
+    {s : Fin ι.nsorts} {ls : Fin ι.nlevels → Level ℓ}
+    (hE : EnvWF E) :
+    let H := indHeadSpec E η s ls
+    E[H.tele] ⊢ ok ∧ E[H.tele] ⊢ H.body : H.ret :=
+  indHeadSpec_wfR (hE.inductiveWF η)
 
 /-- Head specification for an inductive constructor `I.c.{ls}` with field permutation `p`. -/
 def ctorHeadSpec {ι : IndSig} (E : Env ζ) (η : Head ζ (.inductive ι))
@@ -789,33 +795,147 @@ def ctorHeadSpec {ι : IndSig} (E : Env ζ) (η : Head ζ (.inductive ι))
     body := .ctor η s c ls ps fds recFds
     ret := .ind η s ls ps fun i => ((E.get η).block.ctors s c).targetIndex ls ps fds i }
 
-theorem ctorHeadSpec_wf {ι : IndSig} {η : Head ζ (.inductive ι)}
+/-- The canonical field telescope of a constructor is well formed after the parameters, and its
+variables are typed at their entries. -/
+theorem ctorCanonVarsR {K : HeadRuleSet ζ} {ι : IndSig} {η : Head ζ (.inductive ι)}
+    {s : Fin ι.nsorts} {c : Fin (ι.nctors s)} {ls : Fin ι.nlevels → Level ℓ}
+    (hB : InductiveWF E η K) :
+    let canonFields : Ctx ζ ℓ ι.nparams (ι.nparams + ((ι.ctors s c).nfields + (ι.ctors s c).nrecFields)) :=
+      (((E.get η).block.ctors s c).fieldTele (E.get η).block η ls .var).castEnd (Nat.add_assoc ..)
+    E[(E.get η).block.params{ls} ++ canonFields] ⊢[K] ok ∧ (∀ q : Fin ι.nparams, E[(E.get η).block.params{ls} ++ canonFields] ⊢[K]
+        .var ⟨q.val, by omega⟩ :
+        (E.get η).block.paramType ls (fun q' => .var ⟨q'.val, by omega⟩) q) ∧
+      (∀ f : Fin (ι.ctors s c).nfields, E[(E.get η).block.params{ls} ++ canonFields] ⊢[K]
+        .var ⟨ι.nparams + f.val, by omega⟩ :
+        (((E.get η).block.ctors s c).ordinary f).type{ls}.subst
+          (Fin.append (fun q => .var ⟨q.val, by omega⟩) fun g : Fin f.val =>
+            .var ⟨ι.nparams + g.val, by omega⟩)) ∧
+      (∀ r : Fin (ι.ctors s c).nrecFields, E[(E.get η).block.params{ls} ++ canonFields] ⊢[K]
+        .var ⟨ι.nparams + (ι.ctors s c).nfields + r.val, by omega⟩ :
+        (((E.get η).block.ctors s c).recursive r).instantiatedType (E.get η).block η ls
+          (fun q => .var ⟨q.val, by omega⟩)
+          (Fin.append (fun q => .var ⟨q.val, by omega⟩) fun f => .var ⟨ι.nparams + f.val, by omega⟩)) := by
+  intro canonFields
+  have hpsTele : TeleWFR E K (fun _ => True) .nil (E.get η).block.params{ls} := by
+    simpa using hB.params.instLevel (Q := fun _ => True) ls fun _ => trivial
+  have hΓp : E[(E.get η).block.params{ls}] ⊢[K] ok := by simpa using hpsTele.appendCtxWF .nil
+  have hvarp (q : Fin ι.nparams) : E[(E.get η).block.params{ls}] ⊢[K] .var q :
+      (E.get η).block.paramType ls .var q := by simpa using hΓp.var q
+  have hcanonWF : E[(E.get η).block.params{ls} ++ canonFields] ⊢[K] ok :=
+    ((hB.fieldTele s c hΓp hvarp).castEnd (Nat.add_assoc ..)).appendCtxWF hΓp
+  have hpsC : ∀ q : Fin ι.nparams, E[(E.get η).block.params{ls} ++ canonFields] ⊢[K]
+      .var ⟨q.val, by omega⟩ :
+      (E.get η).block.paramType ls (fun q' => .var ⟨q'.val, by omega⟩) q := fun q => by
+    have hv := (hvarp q).wkN (Δ := canonFields)
+    simpa [Fin.castAdd, Fin.castLE] using hv
+  have hfdsC : ∀ f : Fin (ι.ctors s c).nfields, E[(E.get η).block.params{ls} ++ canonFields] ⊢[K]
+      .var ⟨ι.nparams + f.val, by omega⟩ :
+      (((E.get η).block.ctors s c).ordinary f).type{ls}.subst
+        (Fin.append (fun q => .var ⟨q.val, by omega⟩) fun g : Fin f.val =>
+          .var ⟨ι.nparams + g.val, by omega⟩) := fun f => by
+    have hv := hcanonWF.var ⟨ι.nparams + f.val, by omega⟩
+    have hget : ((E.get η).block.params{ls} ++ canonFields).get ⟨ι.nparams + f.val, by omega⟩ =
+        (((E.get η).block.ctors s c).ordinary f).type{ls}.subst
+          (Fin.append (fun q => .var ⟨q.val, by omega⟩) fun g : Fin f.val =>
+            .var ⟨ι.nparams + g.val, by omega⟩) := by
+      rw [Ctx.get_eq_entry_rename _ _ (ι.nparams + f.val) (by omega) rfl]
+      rw [Ctx.entry_append_right _ _ (Nat.zero_le _) (by omega) (by omega)]
+      simp only [canonFields]
+      rw [ctx_entry_castEnd, Ctor.fieldTele]
+      rw [Ctx.entry_append_left _ _ (by omega) (by omega) (by omega)]
+      simp only [expr_rename_eq_subst]
+      have hent : ((((E.get η).block.ctors s c).ordinaryFieldTele η ls .var).entry
+          (p := ι.nparams + f.val) (by omega) (by omega)) =
+          (((E.get η).block.ctors s c).ordinary f).type{ls}.subst
+            (Fin.append (fun q => .var ⟨q.val, by omega⟩) fun g : Fin f.val =>
+              .var ⟨ι.nparams + g.val, by omega⟩) := by
+        simp [Ctor.ordinaryFieldTele]
+        congr 1; funext v
+        cases v using Fin.addCases with
+        | left q => rw [Fin.append_left]; simp; rfl
+        | right g => rw [Fin.append_right]; simp; rfl
+      rw [hent, Expr.subst_subst]
+      congr 1; funext v
+      cases v using Fin.addCases with
+      | left q => simp [Subst.comp, Fin.append_left, Fin.castLE]
+      | right g => simp [Subst.comp, Fin.append_right, Fin.castLE]
+    rwa [hget] at hv
+  have hrecC : ∀ r : Fin (ι.ctors s c).nrecFields, E[(E.get η).block.params{ls} ++ canonFields] ⊢[K]
+      .var ⟨ι.nparams + (ι.ctors s c).nfields + r.val, by omega⟩ :
+      (((E.get η).block.ctors s c).recursive r).instantiatedType (E.get η).block η ls
+        (fun q => .var ⟨q.val, by omega⟩)
+        (Fin.append (fun q => .var ⟨q.val, by omega⟩) fun f => .var ⟨ι.nparams + f.val, by omega⟩) := fun r => by
+    have hv := hcanonWF.var ⟨ι.nparams + (ι.ctors s c).nfields + r.val, by omega⟩
+    have hget : ((E.get η).block.params{ls} ++ canonFields).get
+        ⟨ι.nparams + (ι.ctors s c).nfields + r.val, by omega⟩ =
+        (((E.get η).block.ctors s c).recursive r).instantiatedType (E.get η).block η ls
+          (fun q => .var ⟨q.val, by omega⟩)
+          (Fin.append (fun q => .var ⟨q.val, by omega⟩) fun f => .var ⟨ι.nparams + f.val, by omega⟩) := by
+      rw [Ctx.get_eq_entry_rename _ _ (ι.nparams + (ι.ctors s c).nfields + r.val) (by omega) rfl]
+      rw [Ctx.entry_append_right _ _ (Nat.zero_le _) (by omega) (by omega)]
+      simp only [canonFields]
+      rw [ctx_entry_castEnd, Ctor.fieldTele]
+      rw [Ctx.entry_append_right _ _ (by omega) (by omega) (by omega)]
+      rw [Ctor.recursiveFieldTeleAux, Ctx.entry_ofTypes]
+      simp only [expr_rename_eq_subst, Expr.wkN_eq_subst, Expr.subst_subst, RecField.instantiatedType_subst]
+      congr 1; funext v
+      cases v using Fin.addCases with
+      | left q => simp [Fin.append_left, Expr.subst]; rfl
+      | right f => simp [Fin.append_right, Expr.boundVars, Expr.subst]; rfl
+    rwa [hget] at hv
+  exact ⟨hcanonWF, hpsC, hfdsC, hrecC⟩
+
+/-- The return type of a constructor head over fields `fields'` is a type at the block's level when
+the permutation's renaming is a well-typed substitution from the canonical field telescope into `fields'`. -/
+theorem ctorHeadSpec_ret_of_substR {K : HeadRuleSet ζ} {ι : IndSig} {η : Head ζ (.inductive ι)}
     {s : Fin ι.nsorts} {c : Fin (ι.nctors s)} {ls : Fin ι.nlevels → Level ℓ}
     {p : Perm ((ι.ctors s c).nfields + (ι.ctors s c).nrecFields)}
     {fields' : Ctx ζ ℓ ι.nparams (ι.nparams + ((ι.ctors s c).nfields + (ι.ctors s c).nrecFields))}
-    (hE : EnvWF E)
-    (hfields' : E[(E.get η).block.params{ls} ++ fields'] ⊢ ok)
-    (hmatch : p.TeleMatch
-      ((((E.get η).block.ctors s c).fieldTele (E.get η).block η ls .var).castEnd (Nat.add_assoc ..))
-      fields') :
+    (hB : InductiveWF E η K) (hσ : E[(E.get η).block.params{ls} ++ fields'] ⊢[K] p.toSubst ⊣
+      (E.get η).block.params{ls} ++
+        ((((E.get η).block.ctors s c).fieldTele (E.get η).block η ls .var).castEnd (Nat.add_assoc ..))) :
     let H := ctorHeadSpec E η s c ls p fields'
-    E[H.tele] ⊢ ok ∧ E[H.tele] ⊢ H.body : H.ret := by
+    E[H.tele] ⊢[K] H.ret : .sort (E.get η).block.level{ls} := by
+  obtain ⟨-, hpsC, hfdsC, -⟩ := ctorCanonVarsR (s := s) (c := c) (ls := ls) hB
+  have hcanonRet : E[(E.get η).block.params{ls} ++ (((E.get η).block.ctors s c).fieldTele (E.get η).block η ls .var).castEnd (Nat.add_assoc ..)] ⊢[K]
+      .ind η s ls
+        (fun q => .var ⟨q.val, by omega⟩)
+        (fun i => ((E.get η).block.ctors s c).targetIndex ls
+          (fun q => .var ⟨q.val, by omega⟩) (fun f => .var ⟨ι.nparams + f.val, by omega⟩) i) : .sort (E.get η).block.level{ls} :=
+    DefeqR.indDF (hK := hB.indDF_allow) hpsC fun i => hB.targetIndex_congr s c i hpsC hfdsC
+  have hsub := hcanonRet.substitution hσ
+  have hpermRet : (Expr.ind η s ls
+        (fun q => .var ⟨q.val, by omega⟩)
+        (fun i => ((E.get η).block.ctors s c).targetIndex ls
+          (fun q => .var ⟨q.val, by omega⟩) (fun f => .var ⟨ι.nparams + f.val, by omega⟩) i)).subst p.toSubst =
+      (ctorHeadSpec E η s c ls p fields').ret := by
+    simp only [ctorHeadSpec, Expr.subst, Ctor.targetIndex_subst, Perm.toSubst, Perm.toRen]
+    congr 1
+    · funext q; simp [q.isLt]
+    · funext i; congr 1
+      · funext q; simp [q.isLt]
+      · funext f; simp [show ¬ (ι.nparams + f.val < ι.nparams) by omega, Nat.add_sub_cancel_left]; rfl
+  rw [hpermRet] at hsub
+  exact hsub
+
+/-- A constructor head over fields `fields'` is well-typed when the permutation's renaming is a
+well-typed substitution from the canonical field telescope into `fields'`. -/
+theorem ctorHeadSpec_wf_of_substR {K : HeadRuleSet ζ} {ι : IndSig} {η : Head ζ (.inductive ι)}
+    {s : Fin ι.nsorts} {c : Fin (ι.nctors s)} {ls : Fin ι.nlevels → Level ℓ}
+    {p : Perm ((ι.ctors s c).nfields + (ι.ctors s c).nrecFields)}
+    {fields' : Ctx ζ ℓ ι.nparams (ι.nparams + ((ι.ctors s c).nfields + (ι.ctors s c).nrecFields))}
+    (hB : InductiveWF E η K) (hcK : K.allow η .ctorDF)
+    (hfields' : E[(E.get η).block.params{ls} ++ fields'] ⊢[K] ok)
+    (hσ : E[(E.get η).block.params{ls} ++ fields'] ⊢[K] p.toSubst ⊣
+      (E.get η).block.params{ls} ++
+        ((((E.get η).block.ctors s c).fieldTele (E.get η).block η ls .var).castEnd (Nat.add_assoc ..))) :
+    let H := ctorHeadSpec E η s c ls p fields'
+    E[H.tele] ⊢[K] ok ∧ E[H.tele] ⊢[K] H.body : H.ret := by
   refine ⟨hfields', ?_⟩
-  have hB := hE.inductiveWF η
-  have hpsTele : TeleWF E (fun _ => True) .nil (E.get η).block.params{ls} := by
-    simpa using hB.params.instLevel (Q := fun _ => True) ls fun _ => trivial
-  have hΓp : E[(E.get η).block.params{ls}] ⊢ ok := by simpa using hpsTele.appendCtxWF .nil
-  have hvarp (q : Fin ι.nparams) : E[(E.get η).block.params{ls}] ⊢ .var q :
-      (E.get η).block.paramType ls .var q := by simpa using hΓp.var q
+  obtain ⟨-, hpsC, hfdsC, hrecC⟩ := ctorCanonVarsR (s := s) (c := c) (ls := ls) hB
   let canonFields : Ctx ζ ℓ ι.nparams (ι.nparams + ((ι.ctors s c).nfields + (ι.ctors s c).nrecFields)) :=
     (((E.get η).block.ctors s c).fieldTele (E.get η).block η ls .var).castEnd (Nat.add_assoc ..)
-  have hcanonWF : E[(E.get η).block.params{ls} ++ canonFields] ⊢ ok :=
-    ((hB.fieldTele s c hΓp hvarp).castEnd (Nat.add_assoc ..)).appendCtxWF hΓp
-  -- First type the canonical `.ctor` in `params ++ canonFields`, then substitute by `p.toSubst`!
-  have hσ : E[(E.get η).block.params{ls} ++ fields'] ⊢ p.toSubst ⊣
-      (E.get η).block.params{ls} ++ canonFields :=
-    p.toSubst_wf hfields' hmatch
-  have hcanonBody : E[(E.get η).block.params{ls} ++ canonFields] ⊢
+  have hcanonBody : E[(E.get η).block.params{ls} ++ canonFields] ⊢[K]
       .ctor η s c ls
         (fun q => .var ⟨q.val, by omega⟩)
         (fun f => .var ⟨ι.nparams + f.val, by omega⟩)
@@ -823,71 +943,11 @@ theorem ctorHeadSpec_wf {ι : IndSig} {η : Head ζ (.inductive ι)}
       .ind η s ls
         (fun q => .var ⟨q.val, by omega⟩)
         (fun i => ((E.get η).block.ctors s c).targetIndex ls
-          (fun q => .var ⟨q.val, by omega⟩) (fun f => .var ⟨ι.nparams + f.val, by omega⟩) i) := by
-    have hpsC : ∀ q : Fin ι.nparams, E[(E.get η).block.params{ls} ++ canonFields] ⊢
-        .var ⟨q.val, by omega⟩ :
-        (E.get η).block.paramType ls (fun q' => .var ⟨q'.val, by omega⟩) q := fun q => by
-      have hv := (hvarp q).wkN (Δ := canonFields)
-      simpa [Fin.castAdd, Fin.castLE] using hv
-    have hfdsC : ∀ f : Fin (ι.ctors s c).nfields, E[(E.get η).block.params{ls} ++ canonFields] ⊢
-        .var ⟨ι.nparams + f.val, by omega⟩ :
-        (((E.get η).block.ctors s c).ordinary f).type{ls}.subst
-          (Fin.append (fun q => .var ⟨q.val, by omega⟩) fun g : Fin f.val =>
-            .var ⟨ι.nparams + g.val, by omega⟩) := fun f => by
-      have hv := hcanonWF.var ⟨ι.nparams + f.val, by omega⟩
-      have hget : ((E.get η).block.params{ls} ++ canonFields).get ⟨ι.nparams + f.val, by omega⟩ =
-          (((E.get η).block.ctors s c).ordinary f).type{ls}.subst
-            (Fin.append (fun q => .var ⟨q.val, by omega⟩) fun g : Fin f.val =>
-              .var ⟨ι.nparams + g.val, by omega⟩) := by
-        rw [Ctx.get_eq_entry_rename _ _ (ι.nparams + f.val) (by omega) rfl]
-        rw [Ctx.entry_append_right _ _ (Nat.zero_le _) (by omega) (by omega)]
-        simp only [canonFields]
-        rw [ctx_entry_castEnd, Ctor.fieldTele]
-        rw [Ctx.entry_append_left _ _ (by omega) (by omega) (by omega)]
-        simp only [expr_rename_eq_subst]
-        have hent : ((((E.get η).block.ctors s c).ordinaryFieldTele η ls .var).entry
-            (p := ι.nparams + f.val) (by omega) (by omega)) =
-            (((E.get η).block.ctors s c).ordinary f).type{ls}.subst
-              (Fin.append (fun q => .var ⟨q.val, by omega⟩) fun g : Fin f.val =>
-                .var ⟨ι.nparams + g.val, by omega⟩) := by
-          simp [Ctor.ordinaryFieldTele]
-          congr 1; funext v
-          cases v using Fin.addCases with
-          | left q => rw [Fin.append_left]; simp; rfl
-          | right g => rw [Fin.append_right]; simp; rfl
-        rw [hent, Expr.subst_subst]
-        congr 1; funext v
-        cases v using Fin.addCases with
-        | left q => simp [Subst.comp, Fin.append_left, Fin.castLE]
-        | right g => simp [Subst.comp, Fin.append_right, Fin.castLE]
-      rwa [hget] at hv
-    have hrecC : ∀ r : Fin (ι.ctors s c).nrecFields, E[(E.get η).block.params{ls} ++ canonFields] ⊢
-        .var ⟨ι.nparams + (ι.ctors s c).nfields + r.val, by omega⟩ :
-        (((E.get η).block.ctors s c).recursive r).instantiatedType (E.get η).block η ls
-          (fun q => .var ⟨q.val, by omega⟩)
-          (Fin.append (fun q => .var ⟨q.val, by omega⟩) fun f => .var ⟨ι.nparams + f.val, by omega⟩) := fun r => by
-      have hv := hcanonWF.var ⟨ι.nparams + (ι.ctors s c).nfields + r.val, by omega⟩
-      have hget : ((E.get η).block.params{ls} ++ canonFields).get
-          ⟨ι.nparams + (ι.ctors s c).nfields + r.val, by omega⟩ =
-          (((E.get η).block.ctors s c).recursive r).instantiatedType (E.get η).block η ls
-            (fun q => .var ⟨q.val, by omega⟩)
-            (Fin.append (fun q => .var ⟨q.val, by omega⟩) fun f => .var ⟨ι.nparams + f.val, by omega⟩) := by
-        rw [Ctx.get_eq_entry_rename _ _ (ι.nparams + (ι.ctors s c).nfields + r.val) (by omega) rfl]
-        rw [Ctx.entry_append_right _ _ (Nat.zero_le _) (by omega) (by omega)]
-        simp only [canonFields]
-        rw [ctx_entry_castEnd, Ctor.fieldTele]
-        rw [Ctx.entry_append_right _ _ (by omega) (by omega) (by omega)]
-        rw [Ctor.recursiveFieldTeleAux, Ctx.entry_ofTypes]
-        simp only [expr_rename_eq_subst, Expr.wkN_eq_subst, Expr.subst_subst, RecField.instantiatedType_subst]
-        congr 1; funext v
-        cases v using Fin.addCases with
-        | left q => simp [Fin.append_left, Expr.subst]; rfl
-        | right f => simp [Fin.append_right, Expr.boundVars, Expr.subst]; rfl
-      rwa [hget] at hv
-    exact Defeq.ctorDF hpsC hfdsC hrecC
+          (fun q => .var ⟨q.val, by omega⟩) (fun f => .var ⟨ι.nparams + f.val, by omega⟩) i) :=
+    DefeqR.ctorDF (hK := hcK) hpsC hfdsC hrecC
       (fun f => hB.ordinaryFieldExpr_congr s c f hpsC (fun g _ => hfdsC g))
       (fun r => (hB.recursiveFieldExpr_congr s c r hpsC hfdsC).choose_spec)
-      (Defeq.indDF hpsC fun i => hB.targetIndex_congr s c i hpsC hfdsC)
+      (DefeqR.indDF (hK := hB.indDF_allow) hpsC fun i => hB.targetIndex_congr s c i hpsC hfdsC)
   have hsub := hcanonBody.substitution hσ
   have hpermCtor : (Expr.ctor η s c ls
         (fun q => .var ⟨q.val, by omega⟩)
@@ -915,6 +975,45 @@ theorem ctorHeadSpec_wf {ι : IndSig} {η : Head ζ (.inductive ι)}
       · funext f; simp [show ¬ (ι.nparams + f.val < ι.nparams) by omega, Nat.add_sub_cancel_left]; rfl
   rwa [hpermCtor, hpermRet] at hsub
 
+theorem ctorHeadSpec_wf_of_subst {ι : IndSig} {η : Head ζ (.inductive ι)}
+    {s : Fin ι.nsorts} {c : Fin (ι.nctors s)} {ls : Fin ι.nlevels → Level ℓ}
+    {p : Perm ((ι.ctors s c).nfields + (ι.ctors s c).nrecFields)}
+    {fields' : Ctx ζ ℓ ι.nparams (ι.nparams + ((ι.ctors s c).nfields + (ι.ctors s c).nrecFields))}
+    (hE : EnvWF E)
+    (hfields' : E[(E.get η).block.params{ls} ++ fields'] ⊢ ok)
+    (hσ : E[(E.get η).block.params{ls} ++ fields'] ⊢ p.toSubst ⊣
+      (E.get η).block.params{ls} ++
+        ((((E.get η).block.ctors s c).fieldTele (E.get η).block η ls .var).castEnd (Nat.add_assoc ..))) :
+    let H := ctorHeadSpec E η s c ls p fields'
+    E[H.tele] ⊢ ok ∧ E[H.tele] ⊢ H.body : H.ret :=
+  ctorHeadSpec_wf_of_substR (hE.inductiveWF η) trivial hfields' hσ
+
+theorem ctorHeadSpec_wfR {K : HeadRuleSet ζ} {ι : IndSig} {η : Head ζ (.inductive ι)}
+    {s : Fin ι.nsorts} {c : Fin (ι.nctors s)} {ls : Fin ι.nlevels → Level ℓ}
+    {p : Perm ((ι.ctors s c).nfields + (ι.ctors s c).nrecFields)}
+    {fields' : Ctx ζ ℓ ι.nparams (ι.nparams + ((ι.ctors s c).nfields + (ι.ctors s c).nrecFields))}
+    (hB : InductiveWF E η K) (hcK : K.allow η .ctorDF)
+    (hfields' : E[(E.get η).block.params{ls} ++ fields'] ⊢[K] ok)
+    (hmatch : p.TeleMatch
+      ((((E.get η).block.ctors s c).fieldTele (E.get η).block η ls .var).castEnd (Nat.add_assoc ..))
+      fields') :
+    let H := ctorHeadSpec E η s c ls p fields'
+    E[H.tele] ⊢[K] ok ∧ E[H.tele] ⊢[K] H.body : H.ret :=
+  ctorHeadSpec_wf_of_substR hB hcK hfields' (p.toSubst_wf hfields' hmatch)
+
+theorem ctorHeadSpec_wf {ι : IndSig} {η : Head ζ (.inductive ι)}
+    {s : Fin ι.nsorts} {c : Fin (ι.nctors s)} {ls : Fin ι.nlevels → Level ℓ}
+    {p : Perm ((ι.ctors s c).nfields + (ι.ctors s c).nrecFields)}
+    {fields' : Ctx ζ ℓ ι.nparams (ι.nparams + ((ι.ctors s c).nfields + (ι.ctors s c).nrecFields))}
+    (hE : EnvWF E)
+    (hfields' : E[(E.get η).block.params{ls} ++ fields'] ⊢ ok)
+    (hmatch : p.TeleMatch
+      ((((E.get η).block.ctors s c).fieldTele (E.get η).block η ls .var).castEnd (Nat.add_assoc ..))
+      fields') :
+    let H := ctorHeadSpec E η s c ls p fields'
+    E[H.tele] ⊢ ok ∧ E[H.tele] ⊢ H.body : H.ret :=
+  ctorHeadSpec_wfR (hE.inductiveWF η) trivial hfields' hmatch
+
 /-- Head specification for a canonical-order recursor `I.rec.{l, ls}` (primary OR aux sort `s`,
 arbitrary `nnested`). Supports non-identity constructor field orders via `wrapCase` when
 `Perm`s are non-identity, and reduces cleanly to `E.allRecrTele` when identity! -/
@@ -930,18 +1029,20 @@ def recrHeadSpec {ι : IndSig} (E : Env ζ) (η : Head ζ (.inductive ι))
     (.var (IndSig.RecrBinder.major (s := s)).resolve)
   ret := ι.recrBody s
 
-theorem recrHeadSpec_wf {ι : IndSig} {η : Head ζ (.inductive ι)}
+/-- The recursor telescope is well formed and its binders are typed at their entries. -/
+theorem recrHeadVarsR {K : HeadRuleSet ζ} {ι : IndSig} {η : Head ζ (.inductive ι)}
     {s : ι.SortIdx} {ls : Fin ι.nlevels → Level ℓ} {l : Level ℓ}
-    (hE : EnvWF E)
-    (hallow : (E.get η).block.RecAllowed ls l) :
-    let H := recrHeadSpec E η s ls l
-    E[H.tele] ⊢ ok ∧ E[H.tele] ⊢ H.body : H.ret := by
-  have hB := hE.inductiveWF η
-  have hTele : E[E.allRecrTele η s ls l] ⊢ ok := by
-    simpa using (hB.allRecrTele s (ls := ls) (l := l)).appendCtxWF .nil
-  refine ⟨hTele, ?_⟩
+    (hB : InductiveWF E η K) (hcK : K.allow η .ctorDF) :
+    E[E.allRecrTele η s ls l] ⊢[K] ok ∧ (∀ b : IndSig.RecrBinder ι s,
+      E[E.allRecrTele η s ls l] ⊢[K] .var b.resolve :
+        E.recrBinderType η ls l
+          (fun p => .var (IndSig.RecrBinder.param (s := s) p).resolve)
+          (fun t => .var (IndSig.RecrBinder.motive (s := s) t).resolve)
+          (fun i => .var (IndSig.RecrBinder.index (s := s) i).resolve) b) := by
+  have hTele : E[E.allRecrTele η s ls l] ⊢[K] ok := by
+    simpa using (hB.allRecrTele s hcK (ls := ls) (l := l)).appendCtxWF .nil
   have hget : ∀ b : IndSig.RecrBinder ι s,
-      E[E.allRecrTele η s ls l] ⊢ .var b.resolve :
+      E[E.allRecrTele η s ls l] ⊢[K] .var b.resolve :
         E.recrBinderType η ls l
           (fun p => .var (IndSig.RecrBinder.param (s := s) p).resolve)
           (fun t => .var (IndSig.RecrBinder.motive (s := s) t).resolve)
@@ -955,13 +1056,41 @@ theorem recrHeadSpec_wf {ι : IndSig} {η : Head ζ (.inductive ι)}
       (.var (IndSig.RecrBinder.major (s := s)).resolve) b
     rw [Inductive.recrSubst_vars, Expr.subst_id] at hsubst
     rwa [hsubst] at hv
+  exact ⟨hTele, hget⟩
+
+/-- The recursor head's telescope is well formed and its return type is a type at the motive level. -/
+theorem recrHeadSpec_ret_wfR {K : HeadRuleSet ζ} {ι : IndSig} {η : Head ζ (.inductive ι)}
+    {s : ι.SortIdx} {ls : Fin ι.nlevels → Level ℓ} {l : Level ℓ}
+    (hB : InductiveWF E η K) (hcK : K.allow η .ctorDF) :
+    let H := recrHeadSpec E η s ls l
+    E[H.tele] ⊢[K] ok ∧ E[H.tele] ⊢[K] H.ret : .sort l := by
+  obtain ⟨hTele, hget⟩ := recrHeadVarsR (s := s) (ls := ls) (l := l) hB hcK
+  exact ⟨hTele, hB.motiveResult_congr s hTele (fun p => hget (.param p)) (hget (.motive s))
+    (fun i => hget (.index i)) (hget .major)⟩
+
+theorem recrHeadSpec_wfR {K : HeadRuleSet ζ} {ι : IndSig} {η : Head ζ (.inductive ι)}
+    {s : ι.SortIdx} {ls : Fin ι.nlevels → Level ℓ} {l : Level ℓ}
+    (hB : InductiveWF E η K) (hcK : K.allow η .ctorDF) (hrK : K.allow η .recrDF)
+    (hallow : (E.get η).block.RecAllowed ls l) :
+    let H := recrHeadSpec E η s ls l
+    E[H.tele] ⊢[K] ok ∧ E[H.tele] ⊢[K] H.body : H.ret := by
+  obtain ⟨hTele, hget⟩ := recrHeadVarsR (s := s) (ls := ls) (l := l) hB hcK
+  refine ⟨hTele, ?_⟩
   have hps := fun p => hget (.param p)
   have hms := fun t => hget (.motive t)
   have hmins := fun t c => hget (.case t c)
   have his := fun i => hget (.index i)
   have hmaj := hget .major
   have hres := hB.motiveResult_congr s hTele hps (hms s) his hmaj
-  exact Defeq.recrDF hallow hps hms hmins his hmaj hres
+  exact DefeqR.recrDF (hK := hrK) hallow hps hms hmins his hmaj hres
+
+theorem recrHeadSpec_wf {ι : IndSig} {η : Head ζ (.inductive ι)}
+    {s : ι.SortIdx} {ls : Fin ι.nlevels → Level ℓ} {l : Level ℓ}
+    (hE : EnvWF E)
+    (hallow : (E.get η).block.RecAllowed ls l) :
+    let H := recrHeadSpec E η s ls l
+    E[H.tele] ⊢ ok ∧ E[H.tele] ⊢ H.body : H.ret :=
+  recrHeadSpec_wfR (hE.inductiveWF η) trivial trivial hallow
 
 /-- Head specification for any of the four quotient primitives (`Quot`, `Quot.mk`, `Quot.lift`, `Quot.ind`). -/
 def quotHeadSpec (E : Env ζ) (η : Head ζ .quot) :
@@ -1150,21 +1279,27 @@ def canonCtorHeadSpec {ι : IndSig} (E : Env ζ) (η : Head ζ (.inductive ι))
   ctorHeadSpec E η s c ls (Perm.id _)
     ((((E.get η).block.ctors s c).fieldTele (E.get η).block η ls .var).castEnd (Nat.add_assoc ..))
 
+theorem canonCtorHeadSpec_wfR {K : HeadRuleSet ζ} {ι : IndSig} {η : Head ζ (.inductive ι)}
+    {s : Fin ι.nsorts} {c : Fin (ι.nctors s)} {ls : Fin ι.nlevels → Level ℓ}
+    (hB : InductiveWF E η K) (hcK : K.allow η .ctorDF) :
+    let H := canonCtorHeadSpec E η s c ls
+    E[H.tele] ⊢[K] ok ∧ E[H.tele] ⊢[K] H.body : H.ret := by
+  have hpsTele : TeleWFR E K (fun _ => True) .nil (E.get η).block.params{ls} := by
+    simpa using hB.params.instLevel (Q := fun _ => True) ls fun _ => trivial
+  have hΓp : E[(E.get η).block.params{ls}] ⊢[K] ok := by simpa using hpsTele.appendCtxWF .nil
+  have hvarp (q : Fin ι.nparams) : E[(E.get η).block.params{ls}] ⊢[K] .var q :
+      (E.get η).block.paramType ls .var q := by simpa using hΓp.var q
+  have hfields' : E[(E.get η).block.params{ls} ++
+      ((((E.get η).block.ctors s c).fieldTele (E.get η).block η ls .var).castEnd (Nat.add_assoc ..))] ⊢[K] ok :=
+    ((hB.fieldTele s c hΓp hvarp).castEnd (Nat.add_assoc ..)).appendCtxWF hΓp
+  exact ctorHeadSpec_wfR hB hcK hfields' (Perm.teleMatch_id _)
+
 theorem canonCtorHeadSpec_wf {ι : IndSig} {η : Head ζ (.inductive ι)}
     {s : Fin ι.nsorts} {c : Fin (ι.nctors s)} {ls : Fin ι.nlevels → Level ℓ}
     (hE : EnvWF E) :
     let H := canonCtorHeadSpec E η s c ls
-    E[H.tele] ⊢ ok ∧ E[H.tele] ⊢ H.body : H.ret := by
-  have hB := hE.inductiveWF η
-  have hpsTele : TeleWF E (fun _ => True) .nil (E.get η).block.params{ls} := by
-    simpa using hB.params.instLevel (Q := fun _ => True) ls fun _ => trivial
-  have hΓp : E[(E.get η).block.params{ls}] ⊢ ok := by simpa using hpsTele.appendCtxWF .nil
-  have hvarp (q : Fin ι.nparams) : E[(E.get η).block.params{ls}] ⊢ .var q :
-      (E.get η).block.paramType ls .var q := by simpa using hΓp.var q
-  have hfields' : E[(E.get η).block.params{ls} ++
-      ((((E.get η).block.ctors s c).fieldTele (E.get η).block η ls .var).castEnd (Nat.add_assoc ..))] ⊢ ok :=
-    ((hB.fieldTele s c hΓp hvarp).castEnd (Nat.add_assoc ..)).appendCtxWF hΓp
-  exact ctorHeadSpec_wf hE hfields' (Perm.teleMatch_id _)
+    E[H.tele] ⊢ ok ∧ E[H.tele] ⊢ H.body : H.ret :=
+  canonCtorHeadSpec_wfR (hE.inductiveWF η) trivial
 
 end Heads
 

@@ -5,10 +5,10 @@ The public function bodies and their partial-fixpoint equations are unchanged.
 Generic per-body lemmas avoid repeating the full mutual tuple's order search;
 the mutual proofs supply Lean's actual tuple order explicitly.
 
-Updated for origin/main (178-definition nbe mutual block):
-- Keeps `maxHeartbeats 1000000` on the evaluator `mutual` block (200000 times
-  out on the 24-binder `eval_app_loop1_loop0` monotonicity proof even though
-  all 178 `nbe.evaluatorMono{i}` lemmas pass at 20000).
+- Each `nbe.evaluatorMono{i}` lemma runs under `maxHeartbeats 200000`, the file's cap
+  (the monotonicity statement of `eval_app_loop5`'s 16-binder loop exceeds 20000).
+- Keeps `maxHeartbeats 1000000` on the evaluator `mutual` block, whose tuple-order
+  proof for the largest loop exceeds 200000.
 - Optional `--fix-codegen` applies the 4 post-processing fixes needed when
   running an unpatched prebuilt `aeneas@6ada8662` binary (equivalent to
   `patches/04..07` against `zksecurity/aeneas-pp@6ada8662`).
@@ -84,6 +84,18 @@ for chunk in chunks:
     body = signature[equal + 2:].strip()
     functions.append((match[1], chunk[:match.start()], binders, result, body))
 
+usize_literals = set()
+
+
+def usize_constants(text):
+    """`N#usize` proves its bound with `scalar_tac`, once per occurrence; the lemma statements repeat
+    the callees' signatures, so they name each literal through a reducible constant elaborated once."""
+    def replace(match):
+        usize_literals.add(int(match[1]))
+        return f'nbe.evaluatorUsize{match[1]}'
+    return re.sub(r'(?<![\w.])(\d+)#usize\b', replace, text)
+
+
 name_index = {name: i for i, (name, *_) in enumerate(functions)}
 tokens = re.compile(r'"(?:\\.|[^"\\])*"|[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*')
 parts = []
@@ -108,16 +120,17 @@ for i, (name, doc, binders, result, body) in enumerate(functions):
         f'    (mono{j} : @Lean.Order.monotone recursionDomain inferInstance {types[j]} {orders[j]} call{j})'
         for j in used
     )
-    parts.append(
-        f'set_option maxHeartbeats 20000 in\n'
+    parts.append(usize_constants(
+        f'set_option maxHeartbeats 200000 in\n'
         f'theorem nbe.evaluatorMono{i} {{recursionDomain : Type}} [Lean.Order.PartialOrder recursionDomain]\n'
         f'{parameters} :\n'
         f'    @Lean.Order.monotone recursionDomain inferInstance {types[i]} {orders[i]}\n'
         f'      (fun recursion {binders} =>\n'
         f'      {rewritten}) := by\n'
         f'  kernel_monotonicity\n'
-    )
+    ))
 
+parts[:0] = [f'@[reducible] def nbe.evaluatorUsize{n} : Std.Usize := {n}#usize\n' for n in sorted(usize_literals)]
 parts.append('set_option maxHeartbeats 1000000 in\nmutual\n')
 for i, (name, doc, binders, result, body) in enumerate(functions):
     parts.append(
@@ -137,6 +150,21 @@ header = source[:start].replace(
 )
 (root / 'Funs.lean').write_text(header + '\n'.join(parts) + source[b + len('\nend\n'):])
 
+
+def qualify_shadowed_fields(text):
+    """A structure field named like a namespace (`storage`) shadows that namespace in the types
+    of later fields; qualify those later references with `Kernel.`."""
+    def fix(match):
+        lines = match[2].splitlines(keepends=True)
+        for i, line in enumerate(lines):
+            field = re.match(r'^  (\w+) :', line)
+            if field:
+                pattern = re.compile(r'(?<![\w.])' + field[1] + r'(?=\.[A-Za-z])')
+                lines[i + 1:] = [pattern.sub('Kernel.' + field[1], later) for later in lines[i + 1:]]
+        return match[1] + ''.join(lines)
+    return re.sub(r'^(structure \S+ where\n)((?:  .*\n)+)', fix, text, flags=re.M)
+
+
 if args.fix_codegen:
     types_path = root / 'Types.lean'
     t = types_path.read_text()
@@ -150,6 +178,7 @@ if args.fix_codegen:
     )
     # Keep Rust's `mk` field name. Lean accepts it when the structure names its constructor.
     t = t.replace('structure native.Fix where\n', 'structure native.Fix where\n  make ::\n')
+    t = qualify_shadowed_fields(t)
     types_path.write_text(t)
 
     funs_path = root / 'Funs.lean'
@@ -159,10 +188,21 @@ if args.fix_codegen:
         '  markerCopyInst := core.marker.CopyUsize\n  markerCopyInst1 := core.num.niche_types.NonZeroUsizeInner.Insts.CoreMarkerCopy',
     )
     f = f.replace('(core.ops.deref.DerefVec ', '(@core.ops.deref.DerefVec ')
+    # Aeneas prints Rust's `!x` on a bool as `¬ x`. In a later tuple component the tuple's type can be fixed only
+    # after the component elaborates (a `let (a, b) ←` of an `if` whose other branch gives it), so `¬ x` becomes a
+    # proposition; `!x` is the bool negation.
+    f = re.sub(r'(?<=, )¬ ([A-Za-z_«][\w.»]*)(?=[,)])', r'!\1', f)
+    # Inside a method named `decide`, a bare `decide` names the method itself; the Prop decision
+    # Aeneas emits is `Decidable.decide`.
+    f = re.sub(r'(^def \S+\.decide\n(?:.*\n)*?)(?=^/-- |\Z)',
+               lambda m: re.sub(r'(?<![\w.])decide \(', 'Decidable.decide (', m[1]), f, flags=re.M)
     f = f.replace(
         '  next_back :=\n    alloc.vec.into_iter.IntoIter.Insts.CoreIterTraitsDouble_endedDoubleEndedIterator.next_back\n}',
         '  next_back :=\n    @alloc.vec.into_iter.IntoIter.Insts.CoreIterTraitsDouble_endedDoubleEndedIterator.next_back T A\n}',
     )
+    # A structure update passed straight to `Lossy::idx` (the table whose `inserted` an insert just counted) leaves the
+    # update's type parameter unknown; the update names its type.
+    f = re.sub(r'table\.Lossy\.idx \{ (\w+) with ([^}]*) \}', r'table.Lossy.idx ({ \1 with \2 } : table.Lossy BITS)', f)
     funs_path.write_text(f)
 
     for ext_name in ('FunsExternal.lean', 'FunsExternal_Template.lean'):

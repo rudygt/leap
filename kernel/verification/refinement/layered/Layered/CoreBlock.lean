@@ -48,7 +48,7 @@ elab "core_component_body " fn:ident : command => liftTermElabM do
       type := ← mkForallFVars #[fs] (← mkEq applied rhs)
       value := ← mkLambdaFVars #[fs] (← mkEqRefl rhs) })
 
-core_component_body Proof.Core.eval_lam_args_loop
+core_component_body Proof.Core.eval_lam_args_loop0
 core_component_body Proof.Core.iota
 core_component_body Proof.Core.constructor_of_family
 core_component_body Proof.Core.constructor_of_family_loop
@@ -56,8 +56,6 @@ core_component_body Proof.Core.constructor_of_family_loop
 core_component_body Proof.Core.quot
 core_component_body Proof.Core.conv_step
 core_component_body Proof.Core.conv_delta
-core_component_body Proof.Core.delta_step
-core_component_body Proof.Core.delta_step.closure.Insts.CoreOpsFunctionFnOnceTupleMut5EngineResultOptionVFailure.call_once
 
 open Lean Elab Tactic Meta in
 /-- Compare staged bodies without expanding the mutual tuple's function aliases. -/

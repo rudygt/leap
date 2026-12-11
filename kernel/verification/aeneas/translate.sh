@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Translate leap-kernel to Lean with Charon and Aeneas (zksecurity/aeneas-pp, branch leap-kernel,
-# rev 03c159c3; zksecurity/charon-pp, branch leap-kernel, rev 90d3f8dc).
+# Translate leap-kernel to Lean with Charon and Aeneas (zksecurity/aeneas-pp, branch leap-preserve-call-occurrences,
+# rev 2b744668; zksecurity/charon-pp, branch leap-kernel, rev 90d3f8dc).
 #
 # Modes:
 #   --mode=whole  Zero-sorry whole-crate translation of leap-kernel (no --start-from),
@@ -47,37 +47,25 @@ fi
 
 start_from=()
 include=()
-artifact_exclusion=leap_kernel::parse::artifact::io
+exclude=(
+  --exclude=leap_kernel::parse::artifact::io
+  --exclude=leap_kernel::parse::views::bootstrap
+)
 if [[ "$mode" == "whole" ]]; then
-  # Extract the mutable owner overlay and checkpoint journal. Mapped reads use
-  # the packed-storage interfaces, including the immutable owner base's get.
-  artifact_exclusion=leap_kernel::parse::artifact::io::bootstrap
-  packed=leap_kernel::storage::packed
+  # Extract the full kernel including packed storage, producer/page cache,
+  # flat image loader, snapshot codec/bootstrap, and bootstrap registry/views.
+  exclude=()
   include=(
     core::result::_::map_err
     leap_kernel::snapshot::decode
     leap_kernel::snapshot::encode
     leap_kernel::snapshot::thaw
-    "$packed::HashSlots" "$packed::DenseIndex" "$packed::_::new" "$packed::_::as_slice"
-    "$packed::{impl core::clone::Clone for $packed::HashSlots}"
-    "$packed::{impl core::clone::Clone for $packed::DenseIndex}"
-    "$packed::OwnerMap" "$packed::OwnerUndo" "$packed::NO_DECLARATION_ROW"
-    "$packed::_::lookup_entry" "$packed::_::owner" "$packed::_::declaration_row"
-    "$packed::_::contains_key" "$packed::_::len" "$packed::_::insert"
-    "$packed::_::begin" "$packed::_::commit" "$packed::_::rollback"
-    "$packed::{impl core::default::Default for $packed::OwnerMap}"
-    "$packed::{impl core::clone::Clone for $packed::OwnerMap}"
-    "$packed::{impl core::clone::Clone for $packed::OwnerUndo}"
   )
   opaque=(
     leap_kernel::main
-    leap_kernel::ingest::lines
-    leap_kernel::parse::checkers
+    leap_kernel::ingest::blocks
     leap_kernel::parse::catch_worker
     leap_kernel::parse::claim_range
-    leap_kernel::parse::_::ensure_quiescent
-    leap_kernel::parse::transaction::CHECKPOINTS
-    leap_kernel::parse::transaction::next_checkpoint
     leap_kernel::limits::CancelToken
     leap_kernel::limits::NEVER
     leap_kernel::limits::DECLARING
@@ -87,45 +75,24 @@ if [[ "$mode" == "whole" ]]; then
     leap_kernel::limits::_::poll
     "leap_kernel::limits::{core::clone::Clone<leap_kernel::limits::CancelToken>}::_"
     leap_kernel::parse::artifact::io::section_hash
-    leap_kernel::snapshot::pages
-    leap_kernel::snapshot::KEPT_BASES
+    leap_kernel::parse::_::fast_lines_block
+    leap_kernel::parse::_::fast_line_other
     leap_kernel::snapshot::path
-    leap_kernel::snapshot::prune_bases
-    leap_kernel::snapshot::load_mapped
-    leap_kernel::snapshot::from_export_image
-    leap_kernel::snapshot::BOOTSTRAP_SOURCE
-    leap_kernel::snapshot::write_bootstrap
-    leap_kernel::snapshot::load_bootstrap_mapped
-    leap_kernel::snapshot::load_bootstrap_mapped_root
     leap_kernel::snapshot::thaw::refused
-    leap_kernel::snapshot::create
-    leap_kernel::snapshot::load
-    leap_kernel::flat::Mapped
-    "leap_kernel::flat::{core::clone::Clone<leap_kernel::flat::Mapped>}::_"
-    leap_kernel::flat::observe
-    leap_kernel::flat::mapped_bytes
+    leap_kernel::flat::mapped
     leap_kernel::flat::bad
-    leap_kernel::flat::identity
     leap_kernel::flat::fingerprint
-    leap_kernel::flat::_::into_io
-    leap_kernel::flat::_::load
-    leap_kernel::storage::producer
-    leap_kernel::storage::packed
-    leap_kernel::storage::page_cache
   )
 elif [[ "$mode" == "run3" ]]; then
   opaque=(
     leap_kernel::main
-    leap_kernel::ingest::lines
+    leap_kernel::ingest::blocks
     leap_kernel::parse::_::submit
     leap_kernel::parse::_::finish
     leap_kernel::parse::checkers
     leap_kernel::parse::PendingBatch
     leap_kernel::limits
     leap_kernel::snapshot
-    leap_kernel::snapshot::create
-    leap_kernel::snapshot::write
-    leap_kernel::snapshot::load
     leap_kernel::flat
     leap_kernel::storage::producer
     leap_kernel::storage::packed
@@ -170,13 +137,25 @@ fi
 cd "$kernel"
 "${CHARON:?}" cargo --preset=aeneas --no-code-duplication --monomorphize-mut=except-types \
   --rustc-arg=-Cdebug-assertions=no --rustc-arg=-Coverflow-checks=no \
-  "--exclude=$artifact_exclusion" \
-  --exclude=leap_kernel::parse::views::bootstrap \
-  --exclude=leap_kernel::parse::trusted \
+  "${exclude[@]}" \
   "${start_from[@]}" \
   "${include[@]/#/--include=}" \
   "${opaque[@]/#/--opaque=}" \
   --include=core::result::_::and_then --dest-file "$llbc"
+
+if [[ "$mode" == "whole" ]]; then
+  # Every returning path hands its MutexGuard to page_cache::unlock: checked on the drop-elaborated MIR.
+  "${CHARON:?}" cargo --mir elaborated --rustc-arg=-Cdebug-assertions=no --rustc-arg=-Coverflow-checks=no \
+    --dest-file "$llbc.elaborated"
+  python3 "$here/check-guard-drops-identity.py"
+  "$here/check-guard-drops-control.sh"
+  python3 "$here/check-guard-drops.py" "$llbc.elaborated" "$llbc"
+  python3 "$here/check-staged-drops-control.py"
+  python3 "$here/check-staged-drops.py" "$llbc.elaborated"
+  "$here/check-opaque-mapped-control.sh" "$kernel"
+  python3 "$here/check-opaque-sources-control.py"
+  python3 "$here/check-opaque-sources.py" "$llbc"
+fi
 
 # Aeneas translates function bodies sequentially: in parallel the translation takes several times longer
 # and uses significantly more memory (~6 GB RSS single-process).

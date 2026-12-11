@@ -69,3 +69,9 @@ structure core.str.error.Utf8Error where
 @[rust_type "core::str::iter::Bytes"]
 structure core.str.iter.Bytes where
   iter : core.slice.iter.Iter Std.U8
+
+/-- The owned input and first decoding error retained by Rust's UTF-8 conversion. -/
+@[rust_type "alloc::string::FromUtf8Error"]
+structure alloc.string.FromUtf8Error where
+  bytes : alloc.vec.Vec Std.U8
+  error : core.str.error.Utf8Error

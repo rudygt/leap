@@ -8,7 +8,7 @@ public import KernelModel.BigUint
 public import KernelModel.Std
 public import KernelModel.Collections
 public import KernelModel.HashExternal
-public import KernelModel.StdExtra
+public import KernelModel.FlatCast
 @[expose] public section
 open Aeneas Aeneas.Std Result ControlFlow Error
 set_option linter.dupNamespace false
@@ -23,7 +23,7 @@ set_option maxHeartbeats 1000000
 set_option maxRecDepth 2048
 open Kernel
 
-/-! ### Remaining external declarations (111 of 492 template functions) -/
+/-! ### Remaining external declarations -/
 
 /-- [core::alloc::layout::{core::alloc::layout::Layout}::from_size_alignment_unchecked]:
     Source: '/rustc/library/core/src/alloc/layout.rs', lines 156:4-156:96
@@ -68,9 +68,9 @@ axiom core.cmp.Reverse.Insts.CoreCmpPartialEqReverse.eq
     Visibility: public -/
 @[rust_fun
   "core::cmp::{core::cmp::PartialOrd<core::cmp::Reverse<@T>, core::cmp::Reverse<@T>>}::ge"]
-axiom core.cmp.Reverse.Insts.CoreCmpPartialOrdReverse.ge
-  {T : Type _} (PartialOrdInst : core.cmp.PartialOrd T T) :
-  core.cmp.Reverse T → core.cmp.Reverse T → Result Bool
+def core.cmp.Reverse.Insts.CoreCmpPartialOrdReverse.ge
+  {T : Type _} (PartialOrdInst : core.cmp.PartialOrd T T)
+  (x y : core.cmp.Reverse T) : Result Bool := PartialOrdInst.ge y x
 
 /-- [core::cmp::{impl core::cmp::PartialOrd<core::cmp::Reverse<T>> for core::cmp::Reverse<T>}::gt]:
     Source: '/rustc/library/core/src/cmp.rs', lines 718:4-718:38
@@ -78,9 +78,9 @@ axiom core.cmp.Reverse.Insts.CoreCmpPartialOrdReverse.ge
     Visibility: public -/
 @[rust_fun
   "core::cmp::{core::cmp::PartialOrd<core::cmp::Reverse<@T>, core::cmp::Reverse<@T>>}::gt"]
-axiom core.cmp.Reverse.Insts.CoreCmpPartialOrdReverse.gt
-  {T : Type _} (PartialOrdInst : core.cmp.PartialOrd T T) :
-  core.cmp.Reverse T → core.cmp.Reverse T → Result Bool
+def core.cmp.Reverse.Insts.CoreCmpPartialOrdReverse.gt
+  {T : Type _} (PartialOrdInst : core.cmp.PartialOrd T T)
+  (x y : core.cmp.Reverse T) : Result Bool := PartialOrdInst.gt y x
 
 /-- [core::cmp::{impl core::cmp::PartialOrd<core::cmp::Reverse<T>> for core::cmp::Reverse<T>}::le]:
     Source: '/rustc/library/core/src/cmp.rs', lines 714:4-714:38
@@ -88,9 +88,9 @@ axiom core.cmp.Reverse.Insts.CoreCmpPartialOrdReverse.gt
     Visibility: public -/
 @[rust_fun
   "core::cmp::{core::cmp::PartialOrd<core::cmp::Reverse<@T>, core::cmp::Reverse<@T>>}::le"]
-axiom core.cmp.Reverse.Insts.CoreCmpPartialOrdReverse.le
-  {T : Type _} (PartialOrdInst : core.cmp.PartialOrd T T) :
-  core.cmp.Reverse T → core.cmp.Reverse T → Result Bool
+def core.cmp.Reverse.Insts.CoreCmpPartialOrdReverse.le
+  {T : Type _} (PartialOrdInst : core.cmp.PartialOrd T T)
+  (x y : core.cmp.Reverse T) : Result Bool := PartialOrdInst.le y x
 
 /-- [core::cmp::{impl core::cmp::PartialOrd<core::cmp::Reverse<T>> for core::cmp::Reverse<T>}::lt]:
     Source: '/rustc/library/core/src/cmp.rs', lines 710:4-710:38
@@ -98,9 +98,9 @@ axiom core.cmp.Reverse.Insts.CoreCmpPartialOrdReverse.le
     Visibility: public -/
 @[rust_fun
   "core::cmp::{core::cmp::PartialOrd<core::cmp::Reverse<@T>, core::cmp::Reverse<@T>>}::lt"]
-axiom core.cmp.Reverse.Insts.CoreCmpPartialOrdReverse.lt
-  {T : Type _} (PartialOrdInst : core.cmp.PartialOrd T T) :
-  core.cmp.Reverse T → core.cmp.Reverse T → Result Bool
+def core.cmp.Reverse.Insts.CoreCmpPartialOrdReverse.lt
+  {T : Type _} (PartialOrdInst : core.cmp.PartialOrd T T)
+  (x y : core.cmp.Reverse T) : Result Bool := PartialOrdInst.lt y x
 
 /-- [core::cmp::{impl core::cmp::PartialOrd<core::cmp::Reverse<T>> for core::cmp::Reverse<T>}::partial_cmp]:
     Source: '/rustc/library/core/src/cmp.rs', lines 705:4-705:65
@@ -108,18 +108,18 @@ axiom core.cmp.Reverse.Insts.CoreCmpPartialOrdReverse.lt
     Visibility: public -/
 @[rust_fun
   "core::cmp::{core::cmp::PartialOrd<core::cmp::Reverse<@T>, core::cmp::Reverse<@T>>}::partial_cmp"]
-axiom core.cmp.Reverse.Insts.CoreCmpPartialOrdReverse.partial_cmp
-  {T : Type _} (PartialOrdInst : core.cmp.PartialOrd T T) :
-  core.cmp.Reverse T → core.cmp.Reverse T → Result (Option Ordering)
+def core.cmp.Reverse.Insts.CoreCmpPartialOrdReverse.partial_cmp
+  {T : Type _} (PartialOrdInst : core.cmp.PartialOrd T T)
+  (x y : core.cmp.Reverse T) : Result (Option Ordering) := PartialOrdInst.partial_cmp y x
 
 /-- [core::cmp::{impl core::cmp::Ord for core::cmp::Reverse<T>}::cmp]:
     Source: '/rustc/library/core/src/cmp.rs', lines 731:4-731:49
     Name pattern: [core::cmp::{core::cmp::Ord<core::cmp::Reverse<@T>>}::cmp]
     Visibility: public -/
 @[rust_fun "core::cmp::{core::cmp::Ord<core::cmp::Reverse<@T>>}::cmp"]
-axiom core.cmp.Reverse.Insts.CoreCmpOrd.cmp
-  {T : Type _} (OrdInst : core.cmp.Ord T) :
-  core.cmp.Reverse T → core.cmp.Reverse T → Result Ordering
+def core.cmp.Reverse.Insts.CoreCmpOrd.cmp
+  {T : Type _} (OrdInst : core.cmp.Ord T)
+  (x y : core.cmp.Reverse T) : Result Ordering := OrdInst.cmp y x
 
 /-- [core::fmt::{core::fmt::Formatter<'a>}::debug_tuple_field2_finish]:
     Source: '/rustc/library/core/src/fmt/mod.rs', lines 2627:4-2632:15
@@ -260,18 +260,6 @@ axiom core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator.min
   core.ops.function.FnMut F Clause0_Item B) (cmpOrdInst : core.cmp.Ord B) :
   core.iter.adapters.map.Map I F → Result (Option B)
 
-/-- [core::iter::adapters::rev::{impl core::iter::traits::iterator::Iterator<Clause0_Clause0_Item> for core::iter::adapters::rev::Rev<I>}::min]:
-    Source: '/rustc/library/core/src/iter/adapters/rev.rs', lines 45:0-47:27
-    Name pattern: [core::iter::adapters::rev::{core::iter::traits::iterator::Iterator<core::iter::adapters::rev::Rev<@I>, @Clause0_Clause0_Item>}::min] -/
-@[rust_fun
-  "core::iter::adapters::rev::{core::iter::traits::iterator::Iterator<core::iter::adapters::rev::Rev<@I>, @Clause0_Clause0_Item>}::min"]
-axiom core.iter.adapters.rev.Rev.Insts.CoreIterTraitsIteratorIterator.min
-  {I : Type _} {Clause0_Clause0_Item : Type _}
-  (traitsdouble_endedDoubleEndedIteratorInst :
-  core.iter.traits.double_ended.DoubleEndedIterator I Clause0_Clause0_Item)
-  (cmpOrdInst : core.cmp.Ord Clause0_Clause0_Item) :
-  core.iter.adapters.rev.Rev I → Result (Option Clause0_Clause0_Item)
-
 /-- [core::iter::adapters::take_while::{impl core::iter::traits::iterator::Iterator<Clause0_Item> for core::iter::adapters::take_while::TakeWhile<I, P>}::min]:
     Source: '/rustc/library/core/src/iter/adapters/take_while.rs', lines 37:0-39:31
     Name pattern: [core::iter::adapters::take_while::{core::iter::traits::iterator::Iterator<core::iter::adapters::take_while::TakeWhile<@I, @P>, @Clause0_Item>}::min] -/
@@ -343,64 +331,83 @@ axiom core.result.Result.Insts.CoreFmtDebug.fmt
   core.result.Result T E → core.fmt.Formatter → Result ((core.result.Result
     Unit core.fmt.Error) × core.fmt.Formatter)
 
-/-- [core::result::{core::result::Result<T, E>}::map_err::<_, leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>, leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>, leap_kernel::parse::{leap_kernel::parse::Input}::settle_batch::{closure}<_>>]:
-    Source: '/rustc/library/core/src/result.rs', lines 961:4-963:53
-    Name pattern: [core::result::{core::result::Result<@T, @E>}::map_err]
-    Visibility: public -/
-@[rust_fun "core::result::{core::result::Result<@T, @E>}::map_err"]
-axiom
-  core.result.Result.map_errT0ErrorDiagnosticErrorDiagnosticsettle_batchclosure
-  {T0 : Type _} :
-  core.result.Result T0 (error_ast.Error error.Diagnostic) →
-    parse.Input.settle_batch.closure → Result ((core.result.Result T0
-    (error_ast.Error error.Diagnostic)) × parse.Input.settle_batch.closure)
+/-- The value of the sealed stand-in `alloc.sync.Arc.get_mut`. -/
+def alloc.sync.Arc.get_mut.source {T : Type _} (A : Type _) (a : alloc.sync.Arc T) : Result ((Option T) × (Option T → alloc.sync.Arc T)) :=
+  ok (some a, fun o => o.getD a)
 
-/-- [leap_kernel::storage::packed::{leap_kernel::storage::packed::Pages<T>}::get]:
-    Source: 'src/storage/packed.rs', lines 55:4-59:5 -/
-axiom storage.packed.Pages.get
-  {T : Type _} : storage.packed.Pages T → Std.Usize → Result T
+/-- The opaque carrier of `alloc.sync.Arc.get_mut`'s value: the kernel cannot unfold `alloc.sync.Arc.get_mut` past it. -/
+opaque alloc.sync.Arc.get_mut.sealed {T : Type _} (A : Type _) (a : alloc.sync.Arc T) : {r : Result ((Option T) × (Option T → alloc.sync.Arc T)) // r = @alloc.sync.Arc.get_mut.source T A a} := ⟨_, rfl⟩
 
 /-- [alloc::sync::{alloc::sync::Arc<T>}::get_mut]:
     Source: '/rustc/library/alloc/src/sync.rs', lines 2791:4-2791:53
     Name pattern: [alloc::sync::{alloc::sync::Arc<@T>}::get_mut]
-    Visibility: public -/
+    Visibility: public
+    Proof device: always `some a` with the `Option.getD` identity write-back. No trusted object
+    depends on it: `gen-host-graph.py` refuses every generated body core and arm equation that
+    still references it, so every runtime reach of `Arc::get_mut` goes through a wired
+    `.exclusive` host site. -/
 @[rust_fun "alloc::sync::{alloc::sync::Arc<@T>}::get_mut"]
-axiom alloc.sync.Arc.get_mut
-  {T : Type _} (A : Type _) :
-  alloc.sync.Arc T → Result ((Option T) × (Option T → alloc.sync.Arc T))
+def alloc.sync.Arc.get_mut {T : Type _} (A : Type _) (a : alloc.sync.Arc T) : Result ((Option T) × (Option T → alloc.sync.Arc T)) :=
+  (@alloc.sync.Arc.get_mut.sealed T A a).1
 
-/-- [leap_kernel::storage::packed::{leap_kernel::storage::packed::HashSlots}::as_slice]:
-    Source: 'src/storage/packed.rs', lines 126:4-128:5 -/
-axiom storage.packed.HashSlots.as_slice
-  : storage.packed.HashSlots → Result (Slice Std.U64)
+/-- `alloc.sync.Arc.get_mut` is its value, as functions. -/
+theorem alloc.sync.Arc.get_mut.eq_source : @alloc.sync.Arc.get_mut = @alloc.sync.Arc.get_mut.source := by
+  funext T A a
+  exact (@alloc.sync.Arc.get_mut.sealed T A a).2
 
-/-- [leap_kernel::flat::{leap_kernel::flat::Image}::u32s]:
-    Source: 'src/flat.rs', lines 88:4-90:5
-    Visibility: public -/
-axiom flat.Image.u32s : flat.Image → Std.Usize → Result (Slice Std.U32)
+/-- `Arc::get_mut` as modeled: the holder gets the contents, and writing back a value makes it the `Arc`; a `none`
+reply would write back the `Arc` itself. -/
+theorem alloc.sync.Arc.get_mut.law {T : Type _} (A : Type _) (a : alloc.sync.Arc T) (o : Option T)
+    (back : Option T → alloc.sync.Arc T) (h : alloc.sync.Arc.get_mut A a = ok (o, back)) :
+    (o = none ∧ back none = a) ∨ (o = some a ∧ ∀ y, back (some y) = y) := by
+  rw [alloc.sync.Arc.get_mut.eq_source] at h
+  cases Result.ok_injective h
+  exact .inr ⟨rfl, fun _ => rfl⟩
 
-/-- [leap_kernel::flat::HINT_TABLE] -/
-def flat.HINT_TABLE : Result Std.Usize := ok 9#usize
+/-- The value of the sealed stand-in `alloc.vec.Vec.capacity`. -/
+def alloc.vec.Vec.capacity.source {T : Type _} (A : Type _) (v : alloc.vec.Vec T) : Result Std.Usize :=
+  ok (alloc.vec.Vec.len v)
 
-/-- [leap_kernel::flat::HINTS] -/
-def flat.HINTS : Result Std.Usize := ok 8#usize
+/-- The opaque carrier of `alloc.vec.Vec.capacity`'s value: the kernel cannot unfold `alloc.vec.Vec.capacity` past it. -/
+opaque alloc.vec.Vec.capacity.sealed {T : Type _} (A : Type _) (v : alloc.vec.Vec T) : {r : Result Std.Usize // r = @alloc.vec.Vec.capacity.source T A v} := ⟨_, rfl⟩
 
 /-- [alloc::vec::{alloc::vec::Vec<T>}::capacity]:
     Source: '/rustc/library/alloc/src/vec/mod.rs', lines 1444:4-1444:41
     Name pattern: [alloc::vec::{alloc::vec::Vec<@T>}::capacity]
-    Visibility: public -/
+    Visibility: public
+    Proof device: the length. No trusted object depends on it: `gen-host-graph.py` refuses every
+    generated body core and arm equation that still references it, so every runtime read goes
+    through a wired capacity host site. -/
 @[rust_fun "alloc::vec::{alloc::vec::Vec<@T>}::capacity"]
-axiom alloc.vec.Vec.capacity
-  {T : Type _} (A : Type _) : alloc.vec.Vec T → Result Std.Usize
+def alloc.vec.Vec.capacity {T : Type _} (A : Type _) (v : alloc.vec.Vec T) : Result Std.Usize :=
+  (@alloc.vec.Vec.capacity.sealed T A v).1
+
+/-- `alloc.vec.Vec.capacity` is its value, as functions. -/
+theorem alloc.vec.Vec.capacity.eq_source : @alloc.vec.Vec.capacity = @alloc.vec.Vec.capacity.source := by
+  funext T A v
+  exact (@alloc.vec.Vec.capacity.sealed T A v).2
+
+/-- `std::panic::catch_unwind` on a closure given one mutably borrowed value: the closure's return, or a caught panic
+(`Err`, its payload, which no caller reads, as `()`). After a normal return the value is as the closure left it. After
+a caught panic Rust keeps the mutations the closure made before it panicked; the model leaves that value free, which
+admits every such state and more. -/
+axiom std.panic.catch_unwind {F : Type _} {A : Type _} {R : Type _}
+  (inst : core.ops.function.FnOnce F A (R × A)) :
+  F → A → Result ((core.result.Result R Unit) × A)
+axiom_closure_mono std.panic.catch_unwind
 
 /-- [leap_kernel::parse::catch_worker]:
-    Source: 'src/parse.rs', lines 2533:0-2535:1 -/
-axiom parse.catch_worker
+    Source: 'src/parse.rs', lines 3502:0-3504:1
+    Its source, pinned by check-opaque-sources, is
+    `std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || f(state, out))).map_err(|_| ())`: the closure
+    owns `f` and `state` and borrows `out`, and a caught panic's payload is discarded. -/
+noncomputable def parse.catch_worker
   {S : Type _} {O : Type _} {R : Type _} {F : Type _}
   (coreopsfunctionFnOnceFPairSMut0ORInst : core.ops.function.FnOnce F (S × O)
-  (R × O)) :
-  S → O → F → Result ((core.result.Result R Unit) × O)
-axiom_closure_mono parse.catch_worker
+  (R × O)) (state : S) (out : O) (f : F) :
+  Result ((core.result.Result R Unit) × O) :=
+  std.panic.catch_unwind
+    ⟨fun (c : F × S) o => coreopsfunctionFnOnceFPairSMut0ORInst.call_once c.1 (c.2, o)⟩ (f, state) out
 
 /-- [core::str::traits::{impl core::slice::index::SliceIndex<str, str> for core::ops::range::Range<usize>}::get_unchecked_mut]:
     Source: '/rustc/library/core/src/str/traits.rs', lines 227:4-227:75
@@ -436,13 +443,6 @@ def num_traits.cast.ToPrimitive.to_u32.default
       else
         ok none
 
-/-- [leap_kernel::parse::checkers::{leap_kernel::parse::checkers::Handle<T>}::wait]:
-    Source: 'src/parse/checkers.rs', lines 14:4-16:5 -/
-axiom parse.checkers.Handle.wait
-  {T : Type _} :
-  parse.checkers.Handle T → Result (core.result.Result T
-    std.sync.mpsc.RecvError)
-
 /-- [alloc::fmt::format]:
     Source: '/rustc/library/alloc/src/fmt.rs', lines 651:0-651:52
     Name pattern: [alloc::fmt::format]
@@ -450,13 +450,31 @@ axiom parse.checkers.Handle.wait
 @[rust_fun "alloc::fmt::format"]
 axiom alloc.fmt.format : core.fmt.Arguments → Result String
 
-/-- [leap_kernel::limits::{leap_kernel::limits::CancelToken}::is_cancelled]:
-    Source: 'src/limits.rs', lines 44:4-46:5 -/
-axiom limits.CancelToken.is_cancelled : limits.CancelToken → Result Bool
+/-- `AtomicBool::load`: the host's read of the flag's cell, which another thread or a signal handler may set between
+any two reads. -/
+axiom core.sync.atomic.AtomicBoolAlign1U8.load :
+  core.sync.atomic.Atomic Bool (core.sync.atomic.private.Align1 Std.U8) → core.sync.atomic.Ordering → Result Bool
+
+/-- [leap_kernel::limits::{leap_kernel::limits::CancelToken}::poll]:
+    Source: 'src/limits.rs', lines 44:4-46:5
+    `self.0.load(Ordering::Relaxed)`, the token unchanged. -/
+noncomputable def limits.CancelToken.poll (t : limits.CancelToken) : Result (Bool × limits.CancelToken) := do
+  let b ← core.sync.atomic.AtomicBoolAlign1U8.load t.flag core.sync.atomic.Ordering.Relaxed
+  ok (b, t)
+
+/-- [leap_kernel::limits::NEVER]
+    Source: 'src/limits.rs', lines 11:0-11:50
+    `static NEVER: AtomicBool = AtomicBool::new(false)`: the one static flag, which no one sets. Its host cell is 1;
+    cell 0 is the checkpoint counter's (`AtomicU64::new`). -/
+def limits.NEVER : Result (core.sync.atomic.Atomic Bool (core.sync.atomic.private.Align1 Std.U8)) :=
+  ok ⟨1, false⟩
 
 /-- [leap_kernel::limits::{leap_kernel::limits::CancelToken}::never]:
-    Source: 'src/limits.rs', lines 40:4-42:5 -/
-axiom limits.CancelToken.never : Result limits.CancelToken
+    Source: 'src/limits.rs', lines 40:4-42:5
+    `CancelToken(&NEVER)`. -/
+def limits.CancelToken.never : Result limits.CancelToken := do
+  let f ← limits.NEVER
+  ok ⟨f⟩
 
 /-- [core::str::traits::{impl core::slice::index::SliceIndex<str, str> for core::ops::range::RangeFrom<usize>}::get_unchecked_mut]:
     Source: '/rustc/library/core/src/str/traits.rs', lines 518:4-518:75
@@ -479,14 +497,6 @@ axiom
   :
   core.ops.range.RangeFrom Std.Usize → ConstRawPtr Str → Result (ConstRawPtr
     Str)
-
-/-- [std::sync::once_lock::{std::sync::once_lock::OnceLock<T>}::new]:
-    Source: '/rustc/library/std/src/sync/once_lock.rs', lines 140:4-140:37
-    Name pattern: [std::sync::once_lock::{std::sync::once_lock::OnceLock<@T>}::new]
-    Visibility: public -/
-@[rust_fun "std::sync::once_lock::{std::sync::once_lock::OnceLock<@T>}::new"]
-axiom std.sync.once_lock.OnceLock.new
-  (T : Type _) : Result (std.sync.once_lock.OnceLock T)
 
 /-- [leap_kernel::json::{impl core::iter::traits::iterator::Iterator<leap_kernel::json::Value<'a>> for leap_kernel::json::Elements<'a>}::min]:
     Source: 'src/json.rs', lines 367:0-380:1 -/
@@ -555,25 +565,14 @@ axiom alloc.vec.drain.Drain.Insts.CoreIterTraitsIteratorIterator.min
 axiom alloc.string.ToString.Blanket.to_string
   {T : Type _} (corefmtDisplayInst : core.fmt.Display T) : T → Result String
 
-/-- [std::sync::once_lock::{std::sync::once_lock::OnceLock<T>}::get_or_init]:
-    Source: '/rustc/library/std/src/sync/once_lock.rs', lines 346:4-348:25
-    Name pattern: [std::sync::once_lock::{std::sync::once_lock::OnceLock<@T>}::get_or_init]
+/-- [std::sync::mpsc::{impl core::clone::Clone for std::sync::mpsc::Sender<T>}::clone]:
+    Source: '/rustc/library/std/src/sync/mpsc.rs', lines 652:4-652:32
+    Name pattern: [std::sync::mpsc::{core::clone::Clone<std::sync::mpsc::Sender<@T>>}::clone]
     Visibility: public -/
 @[rust_fun
-  "std::sync::once_lock::{std::sync::once_lock::OnceLock<@T>}::get_or_init"]
-axiom std.sync.once_lock.OnceLock.get_or_init
-  {T : Type _} {F : Type _} (coreopsfunctionFnOnceFTupleTInst :
-  core.ops.function.FnOnce F Unit T) :
-  std.sync.once_lock.OnceLock T → F → Result T
-axiom_closure_mono std.sync.once_lock.OnceLock.get_or_init
-
-/-- [leap_kernel::parse::checkers::run]:
-    Source: 'src/parse/checkers.rs', lines 69:0-73:1 -/
-axiom parse.checkers.run
-  {T : Type _} {T1 : Type _} (coreopsfunctionFnOnceT1TuplePairTBoolInst :
-  core.ops.function.FnOnce T1 Unit (T × Bool)) :
-  T1 → Result (core.result.Result (parse.checkers.Handle T)
-    core.io.error.Error)
+  "std::sync::mpsc::{core::clone::Clone<std::sync::mpsc::Sender<@T>>}::clone"]
+axiom std.sync.mpsc.Sender.Insts.CoreCloneClone.clone
+  {T : Type _} : std.sync.mpsc.Sender T → Result (std.sync.mpsc.Sender T)
 
 /-- [leap_kernel::parse::claim_range]:
     Source: 'src/parse.rs', lines 2449:0-2488:1 -/
@@ -582,18 +581,29 @@ axiom parse.claim_range
   Slice (std.sync.poison.mutex.Mutex (Std.Usize × Std.Usize)) → Std.Usize →
     Result (Option (Std.Usize × Std.Usize))
 
-/-- [std::sync::poison::mutex::{std::sync::poison::mutex::Mutex<T>}::new]:
-    Source: '/rustc/library/std/src/sync/poison/mutex.rs', lines 350:4-350:38
-    Name pattern: [std::sync::poison::mutex::{std::sync::poison::mutex::Mutex<@T>}::new]
-    Visibility: public -/
-@[rust_fun
-  "std::sync::poison::mutex::{std::sync::poison::mutex::Mutex<@T>}::new"]
-axiom std.sync.poison.mutex.Mutex.new
-  {T : Type _} : T → Result (std.sync.poison.mutex.Mutex T)
+/-- `LocalKey<Cell<T>>::get` (`T: Copy`): the calling thread's cell of the key. -/
+axiom std.thread.local.LocalKeyCell.get {T : Type} (CopyInst : core.marker.Copy T) :
+  std.thread.local.LocalKey (core.cell.Cell T) → Result T
+
+/-- [leap_kernel::limits::DECLARING]
+    Source: '/rustc/library/std/src/thread/local.rs', lines 284:25-285:100; this code is generated from a macro invocation at: 'src/limits.rs', lines 13:0-16:1
+    `thread_local! { static DECLARING: Cell<Limits> = const { Cell::new(Limits::none()) } }`: the host's key 0, the
+    same on every thread, each thread's cell starting at `Limits::none()`. -/
+def limits.DECLARING : Result (std.thread.local.LocalKey (core.cell.Cell limits.Limits)) :=
+  ok ⟨0⟩
+
+/-- The `Limits: Copy` dictionary `DECLARING.get()` takes (`#[derive(Clone, Copy)]`, a copy is the value); the image
+declares the derived one, `limits.Limits.Insts.CoreMarkerCopy`, after the external functions. -/
+def limits.DECLARING.limitsCopy : core.marker.Copy limits.Limits := {
+  cloneInst := { clone := fun l => ok l }
+}
 
 /-- [leap_kernel::limits::{leap_kernel::limits::Limits}::declaring]:
-    Source: 'src/limits.rs', lines 64:4-66:5 -/
-axiom limits.Limits.declaring : Result limits.Limits
+    Source: 'src/limits.rs', lines 64:4-66:5
+    `DECLARING.get()`. -/
+noncomputable def limits.Limits.declaring : Result limits.Limits := do
+  let k ← limits.DECLARING
+  std.thread.local.LocalKeyCell.get limits.DECLARING.limitsCopy k
 
 /-- [core::slice::{[T]}::sort_unstable_by_key]:
     Source: '/rustc/library/core/src/slice/mod.rs', lines 3257:4-3260:15
@@ -604,82 +614,6 @@ axiom core.slice.Slice.sort_unstable_by_key
   {T : Type _} {K : Type _} {F : Type _} (opsfunctionFnMutFTupleShared0TKInst :
   core.ops.function.FnMut F T K) (cmpOrdInst : core.cmp.Ord K) :
   Slice T → F → Result (Slice T)
-
-/-- [core::tuple::{impl core::cmp::Ord for (W, V, U, T)}::cmp]:
-    Source: '/rustc/library/core/src/tuple.rs', lines 114:16-114:60; this code is generated from a macro invocation at: '/rustc/library/core/src/tuple.rs', lines 238:0-238:37
-    Name pattern: [core::tuple::{core::cmp::Ord<(@W, @V, @U, @T)>}::cmp]
-    Visibility: public -/
-@[rust_fun "core::tuple::{core::cmp::Ord<(@W, @V, @U, @T)>}::cmp"]
-axiom TupleWVUT.Insts.CoreCmpOrd.cmp
-  {W : Type _} {V : Type _} {U : Type _} {T : Type _} (cmpOrdInst :
-  core.cmp.Ord W) (cmpOrdInst1 : core.cmp.Ord V) (cmpOrdInst2 : core.cmp.Ord U)
-  (cmpOrdInst3 : core.cmp.Ord T) :
-  (W × V × U × T) → (W × V × U × T) → Result Ordering
-
-/-- [core::tuple::{impl core::cmp::PartialOrd<(W, V, U, T)> for (W, V, U, T)}::ge]:
-    Source: '/rustc/library/core/src/tuple.rs', lines 81:16-81:55; this code is generated from a macro invocation at: '/rustc/library/core/src/tuple.rs', lines 238:0-238:37
-    Name pattern: [core::tuple::{core::cmp::PartialOrd<(@W, @V, @U, @T), (@W, @V, @U, @T)>}::ge]
-    Visibility: public -/
-@[rust_fun
-  "core::tuple::{core::cmp::PartialOrd<(@W, @V, @U, @T), (@W, @V, @U, @T)>}::ge"]
-axiom TupleWVUT.Insts.CoreCmpPartialOrdTupleWVUT.ge
-  {W : Type _} {V : Type _} {U : Type _} {T : Type _} (cmpPartialOrdInst :
-  core.cmp.PartialOrd W W) (cmpPartialOrdInst1 : core.cmp.PartialOrd V V)
-  (cmpPartialOrdInst2 : core.cmp.PartialOrd U U) (cmpPartialOrdInst3 :
-  core.cmp.PartialOrd T T) :
-  (W × V × U × T) → (W × V × U × T) → Result Bool
-
-/-- [core::tuple::{impl core::cmp::PartialOrd<(W, V, U, T)> for (W, V, U, T)}::gt]:
-    Source: '/rustc/library/core/src/tuple.rs', lines 85:16-85:55; this code is generated from a macro invocation at: '/rustc/library/core/src/tuple.rs', lines 238:0-238:37
-    Name pattern: [core::tuple::{core::cmp::PartialOrd<(@W, @V, @U, @T), (@W, @V, @U, @T)>}::gt]
-    Visibility: public -/
-@[rust_fun
-  "core::tuple::{core::cmp::PartialOrd<(@W, @V, @U, @T), (@W, @V, @U, @T)>}::gt"]
-axiom TupleWVUT.Insts.CoreCmpPartialOrdTupleWVUT.gt
-  {W : Type _} {V : Type _} {U : Type _} {T : Type _} (cmpPartialOrdInst :
-  core.cmp.PartialOrd W W) (cmpPartialOrdInst1 : core.cmp.PartialOrd V V)
-  (cmpPartialOrdInst2 : core.cmp.PartialOrd U U) (cmpPartialOrdInst3 :
-  core.cmp.PartialOrd T T) :
-  (W × V × U × T) → (W × V × U × T) → Result Bool
-
-/-- [core::tuple::{impl core::cmp::PartialOrd<(W, V, U, T)> for (W, V, U, T)}::le]:
-    Source: '/rustc/library/core/src/tuple.rs', lines 77:16-77:55; this code is generated from a macro invocation at: '/rustc/library/core/src/tuple.rs', lines 238:0-238:37
-    Name pattern: [core::tuple::{core::cmp::PartialOrd<(@W, @V, @U, @T), (@W, @V, @U, @T)>}::le]
-    Visibility: public -/
-@[rust_fun
-  "core::tuple::{core::cmp::PartialOrd<(@W, @V, @U, @T), (@W, @V, @U, @T)>}::le"]
-axiom TupleWVUT.Insts.CoreCmpPartialOrdTupleWVUT.le
-  {W : Type _} {V : Type _} {U : Type _} {T : Type _} (cmpPartialOrdInst :
-  core.cmp.PartialOrd W W) (cmpPartialOrdInst1 : core.cmp.PartialOrd V V)
-  (cmpPartialOrdInst2 : core.cmp.PartialOrd U U) (cmpPartialOrdInst3 :
-  core.cmp.PartialOrd T T) :
-  (W × V × U × T) → (W × V × U × T) → Result Bool
-
-/-- [core::tuple::{impl core::cmp::PartialOrd<(W, V, U, T)> for (W, V, U, T)}::lt]:
-    Source: '/rustc/library/core/src/tuple.rs', lines 73:16-73:55; this code is generated from a macro invocation at: '/rustc/library/core/src/tuple.rs', lines 238:0-238:37
-    Name pattern: [core::tuple::{core::cmp::PartialOrd<(@W, @V, @U, @T), (@W, @V, @U, @T)>}::lt]
-    Visibility: public -/
-@[rust_fun
-  "core::tuple::{core::cmp::PartialOrd<(@W, @V, @U, @T), (@W, @V, @U, @T)>}::lt"]
-axiom TupleWVUT.Insts.CoreCmpPartialOrdTupleWVUT.lt
-  {W : Type _} {V : Type _} {U : Type _} {T : Type _} (cmpPartialOrdInst :
-  core.cmp.PartialOrd W W) (cmpPartialOrdInst1 : core.cmp.PartialOrd V V)
-  (cmpPartialOrdInst2 : core.cmp.PartialOrd U U) (cmpPartialOrdInst3 :
-  core.cmp.PartialOrd T T) :
-  (W × V × U × T) → (W × V × U × T) → Result Bool
-
-/-- [core::tuple::{impl core::cmp::PartialOrd<(W, V, U, T)> for (W, V, U, T)}::partial_cmp]:
-    Source: '/rustc/library/core/src/tuple.rs', lines 69:16-69:76; this code is generated from a macro invocation at: '/rustc/library/core/src/tuple.rs', lines 238:0-238:37
-    Name pattern: [core::tuple::{core::cmp::PartialOrd<(@W, @V, @U, @T), (@W, @V, @U, @T)>}::partial_cmp]
-    Visibility: public -/
-@[rust_fun
-  "core::tuple::{core::cmp::PartialOrd<(@W, @V, @U, @T), (@W, @V, @U, @T)>}::partial_cmp"]
-axiom TupleWVUT.Insts.CoreCmpPartialOrdTupleWVUT.partial_cmp
-  {W : Type _} {V : Type _} {U : Type _} {T : Type _} (cmpPartialOrdInst :
-  core.cmp.PartialOrd W W) (cmpPartialOrdInst1 : core.cmp.PartialOrd V V)
-  (cmpPartialOrdInst2 : core.cmp.PartialOrd U U) (cmpPartialOrdInst3 :
-  core.cmp.PartialOrd T T) :
-  (W × V × U × T) → (W × V × U × T) → Result (Option Ordering)
 
 /-- [std::collections::hash::map::{impl core::iter::traits::iterator::Iterator<(&'a K, &'a V)> for std::collections::hash::map::Iter<'a, K, V>}::count]:
     Source: '/rustc/library/std/src/collections/hash/map.rs', lines 2113:4-2113:27
@@ -931,107 +865,6 @@ axiom mimalloc.MiMalloc.Insts.CoreAllocGlobalGlobalAlloc.realloc
   mimalloc.MiMalloc → MutRawPtr Std.U8 → core.alloc.layout.Layout → Std.Usize →
     Result (MutRawPtr Std.U8)
 
-/-- [leap_kernel::storage::packed::{leap_kernel::storage::packed::MappedArtifactRows}::declaration]:
-    Source: 'src/storage/packed.rs', lines 171:4-173:5 -/
-axiom storage.packed.MappedArtifactRows.declaration
-  : storage.packed.MappedArtifactRows → Std.Usize → Result (Option Std.U32)
-
-/-- [leap_kernel::storage::packed::{leap_kernel::storage::packed::MappedArtifactRows}::term]:
-    Source: 'src/storage/packed.rs', lines 166:4-169:5 -/
-axiom storage.packed.MappedArtifactRows.term
-  : storage.packed.MappedArtifactRows → Std.Usize → Result (Option Std.U32)
-
-/-- [leap_kernel::storage::packed::{leap_kernel::storage::packed::MappedArtifactRows}::level]:
-    Source: 'src/storage/packed.rs', lines 157:4-164:5 -/
-axiom storage.packed.MappedArtifactRows.level
-  :
-  storage.packed.MappedArtifactRows → Std.Usize → Result (Option (Std.U32 ×
-    Bool))
-
-/-- [leap_kernel::storage::packed::{leap_kernel::storage::packed::MappedArtifactRows}::name]:
-    Source: 'src/storage/packed.rs', lines 152:4-155:5 -/
-axiom storage.packed.MappedArtifactRows.name
-  : storage.packed.MappedArtifactRows → Std.Usize → Result (Option Std.U32)
-
-/-- [leap_kernel::storage::packed::{leap_kernel::storage::packed::MappedArtifactRows}::address]:
-    Source: 'src/storage/packed.rs', lines 175:4-180:5 -/
-axiom storage.packed.MappedArtifactRows.address
-  :
-  storage.packed.MappedArtifactRows → Std.Usize → Result (Option ((Array Std.U8
-    32#usize) × Std.U32))
-
-/-- [leap_kernel::parse::transaction::next_checkpoint]:
-    Source: 'src/parse/transaction.rs', lines 11:0-14:1 -/
-axiom parse.transaction.next_checkpoint
-  :
-  core.sync.atomic.Atomic Std.U64 (core.sync.atomic.private.Align8 Std.U64) →
-    Result (Option Std.U64)
-
-/-- [leap_kernel::parse::transaction::CHECKPOINTS]
-    Source: 'src/parse/transaction.rs', lines 8:0-8:88 -/
-axiom parse.transaction.CHECKPOINTS
-  :
-  Result (core.sync.atomic.Atomic Std.U64 (core.sync.atomic.private.Align8
-    Std.U64))
-
-/-- [leap_kernel::storage::packed::{leap_kernel::storage::packed::Pages<T>}::trim]:
-    Source: 'src/storage/packed.rs', lines 83:4-109:5 -/
-axiom storage.packed.Pages.trim
-  {T : Type _} :
-  storage.packed.Pages T → Std.Usize → Result (storage.packed.Pages T)
-
-/-- [leap_kernel::storage::packed::{leap_kernel::storage::packed::Pages<T>}::bytes]:
-    Source: 'src/storage/packed.rs', lines 79:4-81:5 -/
-axiom storage.packed.Pages.bytes
-  {T : Type _} : storage.packed.Pages T → Result Std.Usize
-
-/-- [leap_kernel::flat::NODES]
-    Source: 'src/flat.rs', lines 9:0-9:27
-    Visibility: public -/
-axiom flat.NODES : Result Std.Usize
-
-/-- [leap_kernel::flat::NAMES]
-    Source: 'src/flat.rs', lines 12:0-12:27
-    Visibility: public -/
-axiom flat.NAMES : Result Std.Usize
-
-/-- [leap_kernel::flat::{leap_kernel::flat::Image}::records]:
-    Source: 'src/flat.rs', lines 117:4-119:5
-    Visibility: public -/
-axiom flat.Image.records : flat.Image → Std.Usize → Result Std.Usize
-
-/-- [leap_kernel::ingest::lines]:
-    Source: 'src/ingest.rs', lines 363:0-397:1
-    Visibility: public -/
-axiom ingest.lines
-  {T0 : Type _} {T1 : Type _} (allocioreadReadInst : alloc.io.read.Read T0)
-  (coreopsfunctionFnMutT1PairU64SharedSliceU8ResultUsizeErrorDiagnosticInst :
-  core.ops.function.FnMut T1 (Std.U64 × (Slice Std.U8)) (core.result.Result
-  Std.Usize (error_ast.Error error.Diagnostic))) :
-  T0 → T1 → Result (core.result.Result Unit (error_ast.Error error.Diagnostic))
-
-/-- [leap_kernel::ingest::lines::<_, leap_kernel::parse::{leap_kernel::parse::Input}::read_inner::{closure}<_, _, _, _>>]:
-    Source: 'src/ingest.rs', lines 363:0-397:1
-    Visibility: public -/
-axiom ingest.linesT0read_innerclosure
-  {T0 : Type _} (allocioreadReadInst : alloc.io.read.Read T0)
-  (allocioreadReadInst1 : alloc.io.read.Read T0) :
-  T0 → parse.Input.read_inner.closure T0 → Result ((core.result.Result Unit
-    (error_ast.Error error.Diagnostic)) × (parse.Input.read_inner.closure T0) ×
-    (parse.Input.read_inner.closure T0) × (parse.Input.read_inner.closure T0))
-
-/-- [leap_kernel::limits::NEVER]
-    Source: 'src/limits.rs', lines 11:0-11:50 -/
-axiom limits.NEVER
-  :
-  Result (core.sync.atomic.Atomic Bool (core.sync.atomic.private.Align1
-    Std.U8))
-
-/-- [leap_kernel::limits::DECLARING]
-    Source: '/rustc/library/std/src/thread/local.rs', lines 284:25-285:100; this code is generated from a macro invocation at: 'src/limits.rs', lines 13:0-16:1 -/
-axiom limits.DECLARING
-  : Result (std.thread.local.LocalKey (core.cell.Cell limits.Limits))
-
 /-- [leap_kernel::limits::with_limits]:
     Source: 'src/limits.rs', lines 24:0-32:1
     Visibility: public -/
@@ -1044,56 +877,717 @@ axiom limits.with_limits
 /-- [leap_kernel::limits::{impl core::clone::Clone for leap_kernel::limits::CancelToken}::clone]:
     Source: 'src/limits.rs', lines 35:9-35:14
     Visibility: public -/
-axiom limits.CancelToken.Insts.CoreCloneClone.clone
-  : limits.CancelToken → Result limits.CancelToken
+def limits.CancelToken.Insts.CoreCloneClone.clone (t : limits.CancelToken) : Result limits.CancelToken := ok t
 
 /-- [leap_kernel::main]:
     Source: 'src/main.rs', lines 5:0-77:1 -/
 axiom main : Result Unit
 
-/-- [leap_kernel::parse::{leap_kernel::parse::Input}::ensure_quiescent]:
-    Source: 'src/parse.rs', lines 328:4-336:5 -/
-axiom parse.Input.ensure_quiescent
-  : parse.Input → Result (core.result.Result Unit core.io.error.Error)
-
-/-- [leap_kernel::storage::producer::{leap_kernel::storage::Map<K, V>}::iter]:
-    Source: 'src/storage/producer.rs', lines 7:4-23:5
-    Visibility: public -/
-axiom storage.producer.Map.iter
-  {K : Type _} {V : Type _} (corehashHashInst : core.hash.Hash K)
-  (corecmpEqInst : core.cmp.Eq K) (StableHashInst : storage.StableHash K) :
-  storage.Map K V → Result (alloc.vec.into_iter.IntoIter (K × V))
-
-
-axiom core.option.Option.get_or_insert_with
-  {T : Type _} {F : Type _} (opsfunctionFnOnceFTupleTInst :
-  core.ops.function.FnOnce F Unit T) :
-  Option T → F → Result (T × (T → Option T))
-
-axiom core.slice.Slice.partition_point
-  {T : Type _} {P : Type _} (opsfunctionFnMutPTupleShared0TBoolInst :
-  core.ops.function.FnMut P T Bool) :
-  Slice T → P → Result Std.Usize
-
-axiom storage.packed.Pages.is_shared
-  {T : Type _} : storage.packed.Pages T → Result Bool
-
-axiom storage.packed.Pages.share
-  {T : Type _} : storage.packed.Pages T → Result (storage.packed.Pages T)
-
-/-- [leap_kernel::storage::packed::{leap_kernel::storage::packed::Pages<T>}::{impl core::ops::function::FnOnce<(&'_0 leap_kernel::storage::packed::Pages<T>,), leap_kernel::storage::packed::Pages<T>> for for<'_0_1> leap_kernel::storage::packed::{leap_kernel::storage::packed::Pages<T>}::share<'_0_1, T>}::call_once]:
-    Source: 'src/storage/packed.rs', lines 61:4-63:5 -/
-axiom
-  storage.packed.Pages.share.Insts.CoreOpsFunctionFnOnceTupleShared0PagesPages.call_once
-  {T : Type _} :
-  Unit → storage.packed.Pages T → Result (storage.packed.Pages T)
-
-axiom storage.packed.Pages.renewed
-  {T : Type _} : storage.packed.Pages T → Result (storage.packed.Pages T)
-
-axiom storage.packed.HashSlots.Insts.CoreCloneClone.clone
-  : storage.packed.HashSlots → Result storage.packed.HashSlots
-
-
 axiom alloc.sync.Arc.strong_count
   {T : Type _} (A : Type _) : alloc.sync.Arc T → Result Std.Usize
+
+/-- The ABI emitted by the stamped kernel's build script. -/
+def flat.fingerprint : Result Std.U64 := ok 0x70dad0db671ac2e2#u64
+
+axiom flat.invalidDataError : Str → core.io.error.Error
+
+noncomputable def flat.bad (message : Str) : Result core.io.error.Error :=
+  ok (flat.invalidDataError message)
+
+noncomputable def bytemuck.cast_slice {A B : Type _} (_ : bytemuck.no_uninit.NoUninit A)
+    (_ : bytemuck.anybitpattern.AnyBitPattern B) (s : Slice A) : Result (Slice B) :=
+  KernelModel.FlatCast.castSection s
+
+axiom core.array.iter.IntoIter.Insts.CoreIterTraitsIteratorIterator.fold
+  {T : Type _} {Acc : Type _} {Fold : Type _} {N : Std.Usize}
+  (opsfunctionFnMutFoldPairAccInst : core.ops.function.FnMut Fold (Acc × T)
+  Acc) :
+  core.array.iter.IntoIter T N → Acc → Fold → Result Acc
+
+axiom core.iter.adapters.chain.Chain.Insts.CoreIterTraitsIteratorIterator.fold
+  {A : Type _} {B : Type _} {Acc : Type _} {F : Type _} {Clause0_Item : Type _}
+  (traitsiteratorIteratorInst : core.iter.traits.iterator.Iterator A
+  Clause0_Item) (traitsiteratorIteratorInst1 :
+  core.iter.traits.iterator.Iterator B Clause0_Item)
+  (opsfunctionFnMutFPairAccInst : core.ops.function.FnMut F (Acc ×
+  Clause0_Item) Acc) :
+  core.iter.adapters.chain.Chain A B → Acc → F → Result Acc
+
+axiom
+  core.iter.adapters.enumerate.Enumerate.Insts.CoreIterTraitsIteratorIteratorPairUsizeClause0_Item.fold
+  {I : Type _} {Acc : Type _} {Fold : Type _} {Clause0_Item : Type _}
+  (traitsiteratorIteratorInst : core.iter.traits.iterator.Iterator I
+  Clause0_Item) (opsfunctionFnMutFoldPairAccPairUsizeClause0_ItemAccInst :
+  core.ops.function.FnMut Fold (Acc × (Std.Usize × Clause0_Item)) Acc) :
+  core.iter.adapters.enumerate.Enumerate I → Acc → Fold → Result Acc
+
+axiom
+  core.iter.adapters.filter.Filter.Insts.CoreIterTraitsIteratorIterator.fold
+  {I : Type _} {P : Type _} {Acc : Type _} {Fold : Type _} {Clause0_Item :
+  Type _} (traitsiteratorIteratorInst : core.iter.traits.iterator.Iterator I
+  Clause0_Item) (opsfunctionFnMutPTupleSharedClause0_ItemBoolInst :
+  core.ops.function.FnMut P Clause0_Item Bool) (opsfunctionFnMutFoldPairAccInst
+  : core.ops.function.FnMut Fold (Acc × Clause0_Item) Acc) :
+  core.iter.adapters.filter.Filter I P → Acc → Fold → Result Acc
+
+axiom core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator.fold
+  {B : Type _} {I : Type _} {F : Type _} {Acc : Type _} {G : Type _}
+  {Clause0_Item : Type _} (traitsiteratorIteratorInst :
+  core.iter.traits.iterator.Iterator I Clause0_Item)
+  (opsfunctionFnMutFTupleClause0_ItemBInst : core.ops.function.FnMut F
+  Clause0_Item B) (opsfunctionFnMutGPairAccInst : core.ops.function.FnMut G
+  (Acc × B) Acc) :
+  core.iter.adapters.map.Map I F → Acc → G → Result Acc
+
+axiom
+  core.iter.adapters.take_while.TakeWhile.Insts.CoreIterTraitsIteratorIterator.fold
+  {I : Type _} {P : Type _} {AAA : Type _} {FFF : Type _} {Clause0_Item :
+  Type _} (traitsiteratorIteratorInst : core.iter.traits.iterator.Iterator I
+  Clause0_Item) (opsfunctionFnMutPTupleSharedClause0_ItemBoolInst :
+  core.ops.function.FnMut P Clause0_Item Bool) (opsfunctionFnMutFFFPairAAAInst
+  : core.ops.function.FnMut FFF (AAA × Clause0_Item) AAA) :
+  core.iter.adapters.take_while.TakeWhile I P → AAA → FFF → Result AAA
+
+axiom core.iter.adapters.zip.Zip.Insts.CoreIterTraitsIteratorIteratorPair.fold
+  {A : Type _} {B : Type _} {Acc : Type _} {F : Type _} {Clause0_Item : Type _}
+  {Clause1_Item : Type _} (traitsiteratorIteratorInst :
+  core.iter.traits.iterator.Iterator A Clause0_Item)
+  (traitsiteratorIteratorInst1 : core.iter.traits.iterator.Iterator B
+  Clause1_Item) (opsfunctionFnMutFPairAccPairAccInst : core.ops.function.FnMut
+  F (Acc × (Clause0_Item × Clause1_Item)) Acc) :
+  core.iter.adapters.zip.Zip A B → Acc → F → Result Acc
+
+axiom core.iter.traits.iterator.Iterator.fold.default
+  {Self : Type _} {B : Type _} {F : Type _} {Clause0_Item : Type _}
+  (IteratorInst : core.iter.traits.iterator.Iterator Self Clause0_Item)
+  (opsfunctionFnMutFPairBInst : core.ops.function.FnMut F (B × Clause0_Item) B)
+  :
+  Self → B → F → Result B
+
+axiom alloc.vec.drain.Drain.Insts.CoreIterTraitsIteratorIterator.fold
+  {T : Type _} {A : Type _} {B : Type _} {F : Type _}
+  (coreopsfunctionFnMutFPairBInst : core.ops.function.FnMut F (B × T) B) :
+  alloc.vec.drain.Drain T A → B → F → Result B
+
+axiom alloc.vec.into_iter.IntoIter.Insts.CoreIterTraitsIteratorIterator.fold
+  {T : Type _} {A : Type _} {B : Type _} {F : Type _}
+  (coreopsfunctionFnMutFPairBInst : core.ops.function.FnMut F (B × T) B) :
+  alloc.vec.into_iter.IntoIter T → B → F → Result B
+
+axiom
+  std.collections.hash.map.Iter.Insts.CoreIterTraitsIteratorIteratorPairSharedAKSharedAV.fold
+  {K : Type _} {V : Type _} {B : Type _} {F : Type _}
+  (coreopsfunctionFnMutFPairBPairSharedAKSharedAVBInst :
+  core.ops.function.FnMut F (B × (K × V)) B) :
+  std.collections.hash.map.Iter K V → B → F → Result B
+
+axiom alloc.string.FromUtf8Error.Insts.CoreFmtDebug.fmt
+  :
+  alloc.string.FromUtf8Error → core.fmt.Formatter → Result ((core.result.Result
+    Unit core.fmt.Error) × core.fmt.Formatter)
+
+/-- The BLAKE3 digest of these bytes at the artifact format boundary. -/
+axiom parse.artifact.io.blake3Digest : Slice Std.U8 → Array Std.U8 32#usize
+
+noncomputable def parse.artifact.io.section_hash (bytes : Slice Std.U8) : Result (Array Std.U8 32#usize) :=
+  ok (parse.artifact.io.blake3Digest bytes)
+
+axiom json.Elements.Insts.CoreIterTraitsIteratorIteratorValue.fold
+  {B : Type _} {F : Type _} (coreopsfunctionFnMutFPairBValueBInst :
+  core.ops.function.FnMut F (B × json.Value) B) :
+  json.Elements → B → F → Result B
+
+axiom snapshot.path : std.path.Path → Result std.path.PathBuf
+
+/-- The host constructs an io::Error of kind Other with the supplied message. -/
+axiom snapshot.thaw.otherError : Str → core.io.error.Error
+
+noncomputable def snapshot.thaw.refused (message : Str) : Result core.io.error.Error :=
+  ok (snapshot.thaw.otherError message)
+
+axiom alloc.sync.Arc.ptr_eq
+  {T : Type _} (A : Type _) : alloc.sync.Arc T → alloc.sync.Arc T → Result Bool
+
+axiom core.io.write.Write.write_all.default
+  {Self : Type _} (WriteInst : core.io.write.Write Self) :
+  Self → Slice Std.U8 → Result ((core.result.Result Unit core.io.error.Error) ×
+    Self)
+
+/-- [core::slice::{[T]}::sort_unstable]:
+    Source: '/rustc/library/core/src/slice/mod.rs', lines 3150:4-3152:15
+    Name pattern: [core::slice::{[@T]}::sort_unstable]
+    Visibility: public -/
+@[rust_fun "core::slice::{[@T]}::sort_unstable"]
+axiom core.slice.Slice.sort_unstable
+  {T : Type _} (cmpOrdInst : core.cmp.Ord T) : Slice T → Result (Slice T)
+
+/-- [core::slice::{[T]}::sort_unstable_by]:
+    Source: '/rustc/library/core/src/slice/mod.rs', lines 3205:4-3207:37
+    Name pattern: [core::slice::{[@T]}::sort_unstable_by]
+    Visibility: public -/
+@[rust_fun "core::slice::{[@T]}::sort_unstable_by"]
+axiom core.slice.Slice.sort_unstable_by
+  {T : Type _} {F : Type _} (opsfunctionFnMutFPairShared0TSharedTOrderingInst :
+  core.ops.function.FnMut F (T × T) Ordering) :
+  Slice T → F → Result (Slice T)
+
+/-- [leap_kernel::ingest::blocks]:
+    Source: 'src/ingest.rs', lines 393:0-418:1 -/
+axiom ingest.blocks
+  {T0 : Type _} {T1 : Type _} (allocioreadReadInst : alloc.io.read.Read T0)
+  (coreopsfunctionFnMutT1TupleSharedSliceU8ResultTupleErrorDiagnosticInst :
+  core.ops.function.FnMut T1 (Slice Std.U8) (core.result.Result Unit
+  (error_ast.Error error.Diagnostic))) :
+  T0 → T1 → Result (core.result.Result Unit (error_ast.Error error.Diagnostic))
+
+/-- [leap_kernel::ingest::blocks::<_, leap_kernel::parse::{leap_kernel::parse::Input}::read_inner::{closure}<_, _, _, _, _, _, _>>]:
+    Source: 'src/ingest.rs', lines 393:0-418:1 -/
+axiom ingest.blocksT0read_innerclosure
+  {T0 : Type _} (allocioreadReadInst : alloc.io.read.Read T0)
+  (allocioreadReadInst1 : alloc.io.read.Read T0) :
+  T0 → parse.Input.read_inner.closure T0 → Result ((core.result.Result Unit
+    (error_ast.Error error.Diagnostic)) × (parse.Input.read_inner.closure T0) ×
+    (parse.Input.read_inner.closure T0) × (parse.Input.read_inner.closure T0) ×
+    (parse.Input.read_inner.closure T0))
+
+/-- [leap_kernel::parse::{leap_kernel::parse::Input}::fast_lines_block]:
+    Source: 'src/parse.rs', lines 1068:4-1131:5 -/
+axiom parse.Input.fast_lines_block
+  :
+  parse.Input → Slice Std.U8 → Std.U64 → Bool → Bool → String → Result (Bool ×
+    parse.Input × (Slice Std.U8) × Std.U64 × String)
+
+/-- [leap_kernel::parse::{leap_kernel::parse::Input}::fast_line_other]:
+    Source: 'src/parse.rs', lines 1235:4-1441:5 -/
+axiom parse.Input.fast_line_other
+  :
+  parse.Input → Slice Std.U8 → Bool → Bool → String → Result ((Option ((Slice
+    Std.U8) × Bool)) × parse.Input × String)
+
+/-- [std::fs::{std::fs::File}::sync_all]:
+    Source: '/rustc/library/std/src/fs.rs', lines 783:4-783:44
+    Name pattern: [std::fs::{std::fs::File}::sync_all]
+    Visibility: public -/
+@[rust_fun "std::fs::{std::fs::File}::sync_all"]
+axiom std.fs.File.sync_all
+  : std.fs.File → Result (core.result.Result Unit core.io.error.Error)
+
+/-- [std::fs::{impl core::io::write::Write for std::fs::File}::flush]:
+    Source: '/rustc/library/std/src/fs.rs', lines 1531:4-1531:41
+    Name pattern: [std::fs::{core::io::write::Write<std::fs::File>}::flush]
+    Visibility: public -/
+@[rust_fun "std::fs::{core::io::write::Write<std::fs::File>}::flush"]
+axiom std.fs.File.Insts.CoreIoWriteWrite.flush
+  :
+  std.fs.File → Result ((core.result.Result Unit core.io.error.Error) ×
+    std.fs.File)
+
+/-- [std::fs::{impl core::io::write::Write for std::fs::File}::write]:
+    Source: '/rustc/library/std/src/fs.rs', lines 1520:4-1520:56
+    Name pattern: [std::fs::{core::io::write::Write<std::fs::File>}::write]
+    Visibility: public -/
+@[rust_fun "std::fs::{core::io::write::Write<std::fs::File>}::write"]
+axiom std.fs.File.Insts.CoreIoWriteWrite.write
+  :
+  std.fs.File → Slice Std.U8 → Result ((core.result.Result Std.Usize
+    core.io.error.Error) × std.fs.File)
+
+/-- [std::fs::{impl core::io::write::Write for std::fs::File}::write_all]:
+    Source: '/rustc/library/std/src/fs.rs', lines 1519:0-1519:19
+    Name pattern: [std::fs::{core::io::write::Write<std::fs::File>}::write_all] -/
+@[rust_fun "std::fs::{core::io::write::Write<std::fs::File>}::write_all"]
+axiom std.fs.File.Insts.CoreIoWriteWrite.write_all
+  :
+  std.fs.File → Slice Std.U8 → Result ((core.result.Result Unit
+    core.io.error.Error) × std.fs.File)
+
+/-- [std::fs::{impl core::io::seek::Seek for std::fs::File}::stream_position]:
+    Source: '/rustc/library/std/src/fs.rs', lines 1543:4-1543:52
+    Name pattern: [std::fs::{core::io::seek::Seek<std::fs::File>}::stream_position]
+    Visibility: public -/
+@[rust_fun "std::fs::{core::io::seek::Seek<std::fs::File>}::stream_position"]
+axiom std.fs.File.Insts.CoreIoSeekSeek.stream_position
+  :
+  std.fs.File → Result ((core.result.Result Std.U64 core.io.error.Error) ×
+    std.fs.File)
+
+/-- [std::fs::{impl core::io::seek::Seek for std::fs::File}::seek]:
+    Source: '/rustc/library/std/src/fs.rs', lines 1537:4-1537:56
+    Name pattern: [std::fs::{core::io::seek::Seek<std::fs::File>}::seek]
+    Visibility: public -/
+@[rust_fun "std::fs::{core::io::seek::Seek<std::fs::File>}::seek"]
+axiom std.fs.File.Insts.CoreIoSeekSeek.seek
+  :
+  std.fs.File → core.io.seek.SeekFrom → Result ((core.result.Result Std.U64
+    core.io.error.Error) × std.fs.File)
+
+/-- [std::fs::{std::fs::OpenOptions}::new]:
+    Source: '/rustc/library/std/src/fs.rs', lines 1914:4-1914:24
+    Name pattern: [std::fs::{std::fs::OpenOptions}::new]
+    Visibility: public -/
+@[rust_fun "std::fs::{std::fs::OpenOptions}::new"]
+def std.fs.OpenOptions.new : Result std.fs.OpenOptions :=
+  ok ⟨false, false, false, false, false, false⟩
+
+/-- [std::fs::{std::fs::OpenOptions}::write]:
+    Source: '/rustc/library/std/src/fs.rs', lines 1952:4-1952:53
+    Name pattern: [std::fs::{std::fs::OpenOptions}::write]
+    Visibility: public -/
+@[rust_fun "std::fs::{std::fs::OpenOptions}::write"]
+def std.fs.OpenOptions.write (o : std.fs.OpenOptions) (b : Bool) :
+    Result (std.fs.OpenOptions × (std.fs.OpenOptions → std.fs.OpenOptions)) :=
+  ok ({ o with writeFlag := b }, fun o' => o')
+
+/-- [std::fs::{std::fs::OpenOptions}::create_new]:
+    Source: '/rustc/library/std/src/fs.rs', lines 2088:4-2088:63
+    Name pattern: [std::fs::{std::fs::OpenOptions}::create_new]
+    Visibility: public -/
+@[rust_fun "std::fs::{std::fs::OpenOptions}::create_new"]
+def std.fs.OpenOptions.create_new (o : std.fs.OpenOptions) (b : Bool) :
+    Result (std.fs.OpenOptions × (std.fs.OpenOptions → std.fs.OpenOptions)) :=
+  ok ({ o with createNewFlag := b }, fun o' => o')
+
+/-- [std::fs::{std::fs::OpenOptions}::open]:
+    Source: '/rustc/library/std/src/fs.rs', lines 2137:4-2137:67
+    Name pattern: [std::fs::{std::fs::OpenOptions}::open]
+    Visibility: public -/
+@[rust_fun "std::fs::{std::fs::OpenOptions}::open"]
+axiom std.fs.OpenOptions.open
+  {P : Type _} (coreconvertAsRefPPathInst : core.convert.AsRef P std.path.Path)
+  :
+  std.fs.OpenOptions → P → Result (core.result.Result std.fs.File
+    core.io.error.Error)
+
+/-- [std::fs::remove_file]:
+    Source: '/rustc/library/std/src/fs.rs', lines 2923:0-2923:61
+    Name pattern: [std::fs::remove_file]
+    Visibility: public -/
+@[rust_fun "std::fs::remove_file"]
+axiom std.fs.remove_file
+  {P : Type _} (coreconvertAsRefPPathInst : core.convert.AsRef P std.path.Path)
+  :
+  P → Result (core.result.Result Unit core.io.error.Error)
+
+/-- [std::fs::rename]:
+    Source: '/rustc/library/std/src/fs.rs', lines 3055:0-3055:79
+    Name pattern: [std::fs::rename]
+    Visibility: public -/
+@[rust_fun "std::fs::rename"]
+axiom std.fs.rename
+  {P : Type _} {Q : Type _} (coreconvertAsRefPPathInst : core.convert.AsRef P
+  std.path.Path) (coreconvertAsRefQPathInst : core.convert.AsRef Q
+  std.path.Path) :
+  P → Q → Result (core.result.Result Unit core.io.error.Error)
+
+/-- [std::path::{impl core::convert::From<std::ffi::os_str::OsString> for std::path::PathBuf}::from]:
+    Source: '/rustc/library/std/src/path.rs', lines 1999:4-1999:35
+    Name pattern: [std::path::{core::convert::From<std::path::PathBuf, std::ffi::os_str::OsString>}::from]
+    Visibility: public -/
+@[rust_fun
+  "std::path::{core::convert::From<std::path::PathBuf, std::ffi::os_str::OsString>}::from"]
+def std.path.PathBuf.Insts.CoreConvertFromOsString.from (s : std.ffi.os_str.OsString) : Result std.path.PathBuf :=
+  ok ⟨s.bytes⟩
+
+/-- [std::path::{std::path::Path}::as_os_str]:
+    Source: '/rustc/library/std/src/path.rs', lines 2436:4-2436:37
+    Name pattern: [std::path::{std::path::Path}::as_os_str]
+    Visibility: public -/
+@[rust_fun "std::path::{std::path::Path}::as_os_str"]
+def std.path.Path.as_os_str (p : std.path.Path) : Result std.ffi.os_str.OsStr :=
+  ok ⟨p.bytes⟩
+
+/-- [std::path::{impl core::convert::AsRef<std::path::Path> for std::path::Path}::as_ref]:
+    Source: '/rustc/library/std/src/path.rs', lines 3877:4-3877:29
+    Name pattern: [std::path::{core::convert::AsRef<std::path::Path, std::path::Path>}::as_ref]
+    Visibility: public -/
+@[rust_fun
+  "std::path::{core::convert::AsRef<std::path::Path, std::path::Path>}::as_ref"]
+def std.path.Path.Insts.CoreConvertAsRefPath.as_ref (p : std.path.Path) : Result std.path.Path :=
+  ok p
+
+/-- [std::path::{impl core::convert::AsRef<std::path::Path> for std::path::PathBuf}::as_ref]:
+    Source: '/rustc/library/std/src/path.rs', lines 3926:4-3926:29
+    Name pattern: [std::path::{core::convert::AsRef<std::path::PathBuf, std::path::Path>}::as_ref]
+    Visibility: public -/
+@[rust_fun
+  "std::path::{core::convert::AsRef<std::path::PathBuf, std::path::Path>}::as_ref"]
+def std.path.PathBuf.Insts.CoreConvertAsRefPath.as_ref (p : std.path.PathBuf) : Result std.path.Path :=
+  ok ⟨p.bytes⟩
+
+/-- [alloc::io::buffered::bufwriter::{alloc::io::buffered::bufwriter::BufWriter<W>}::with_capacity]:
+    Source: '/rustc/library/alloc/src/io/buffered/bufwriter.rs', lines 131:4-131:67
+    Name pattern: [alloc::io::buffered::bufwriter::{alloc::io::buffered::bufwriter::BufWriter<@W>}::with_capacity]
+    Visibility: public -/
+@[rust_fun
+  "alloc::io::buffered::bufwriter::{alloc::io::buffered::bufwriter::BufWriter<@W>}::with_capacity"]
+axiom alloc.io.buffered.bufwriter.BufWriter.with_capacity
+  {W : Type _} (coreiowriteWriteInst : core.io.write.Write W) :
+  Std.Usize → W → Result (alloc.io.buffered.bufwriter.BufWriter W)
+
+/-- [alloc::io::buffered::bufwriter::{alloc::io::buffered::bufwriter::BufWriter<W>}::into_inner]:
+    Source: '/rustc/library/alloc/src/io/buffered/bufwriter.rs', lines 156:4-156:74
+    Name pattern: [alloc::io::buffered::bufwriter::{alloc::io::buffered::bufwriter::BufWriter<@W>}::into_inner]
+    Visibility: public -/
+@[rust_fun
+  "alloc::io::buffered::bufwriter::{alloc::io::buffered::bufwriter::BufWriter<@W>}::into_inner"]
+axiom alloc.io.buffered.bufwriter.BufWriter.into_inner
+  {W : Type _} (coreiowriteWriteInst : core.io.write.Write W) :
+  alloc.io.buffered.bufwriter.BufWriter W → Result (core.result.Result W
+    (alloc.io.buffered.IntoInnerError (alloc.io.buffered.bufwriter.BufWriter
+    W)))
+
+/-- [alloc::io::buffered::bufwriter::{impl core::io::write::Write for alloc::io::buffered::bufwriter::BufWriter<W>}::flush]:
+    Source: '/rustc/library/alloc/src/io/buffered/bufwriter.rs', lines 680:4-680:41
+    Name pattern: [alloc::io::buffered::bufwriter::{core::io::write::Write<alloc::io::buffered::bufwriter::BufWriter<@W>>}::flush]
+    Visibility: public -/
+@[rust_fun
+  "alloc::io::buffered::bufwriter::{core::io::write::Write<alloc::io::buffered::bufwriter::BufWriter<@W>>}::flush"]
+axiom alloc.io.buffered.bufwriter.BufWriter.Insts.CoreIoWriteWrite.flush
+  {W : Type _} (coreiowriteWriteInst : core.io.write.Write W) :
+  alloc.io.buffered.bufwriter.BufWriter W → Result ((core.result.Result Unit
+    core.io.error.Error) × (alloc.io.buffered.bufwriter.BufWriter W))
+
+/-- [alloc::io::buffered::bufwriter::{impl core::io::write::Write for alloc::io::buffered::bufwriter::BufWriter<W>}::write_all]:
+    Source: '/rustc/library/alloc/src/io/buffered/bufwriter.rs', lines 572:4-572:57
+    Name pattern: [alloc::io::buffered::bufwriter::{core::io::write::Write<alloc::io::buffered::bufwriter::BufWriter<@W>>}::write_all]
+    Visibility: public -/
+@[rust_fun
+  "alloc::io::buffered::bufwriter::{core::io::write::Write<alloc::io::buffered::bufwriter::BufWriter<@W>>}::write_all"]
+axiom alloc.io.buffered.bufwriter.BufWriter.Insts.CoreIoWriteWrite.write_all
+  {W : Type _} (coreiowriteWriteInst : core.io.write.Write W) :
+  alloc.io.buffered.bufwriter.BufWriter W → Slice Std.U8 → Result
+    ((core.result.Result Unit core.io.error.Error) ×
+    (alloc.io.buffered.bufwriter.BufWriter W))
+
+/-- [alloc::io::buffered::bufwriter::{impl core::io::write::Write for alloc::io::buffered::bufwriter::BufWriter<W>}::write]:
+    Source: '/rustc/library/alloc/src/io/buffered/bufwriter.rs', lines 556:4-556:56
+    Name pattern: [alloc::io::buffered::bufwriter::{core::io::write::Write<alloc::io::buffered::bufwriter::BufWriter<@W>>}::write]
+    Visibility: public -/
+@[rust_fun
+  "alloc::io::buffered::bufwriter::{core::io::write::Write<alloc::io::buffered::bufwriter::BufWriter<@W>>}::write"]
+axiom alloc.io.buffered.bufwriter.BufWriter.Insts.CoreIoWriteWrite.write
+  {W : Type _} (coreiowriteWriteInst : core.io.write.Write W) :
+  alloc.io.buffered.bufwriter.BufWriter W → Slice Std.U8 → Result
+    ((core.result.Result Std.Usize core.io.error.Error) ×
+    (alloc.io.buffered.bufwriter.BufWriter W))
+
+/-- [alloc::io::buffered::bufwriter::{impl core::io::seek::Seek for alloc::io::buffered::bufwriter::BufWriter<W>}::seek]:
+    Source: '/rustc/library/alloc/src/io/buffered/bufwriter.rs', lines 704:4-704:56
+    Name pattern: [alloc::io::buffered::bufwriter::{core::io::seek::Seek<alloc::io::buffered::bufwriter::BufWriter<@W>>}::seek]
+    Visibility: public -/
+@[rust_fun
+  "alloc::io::buffered::bufwriter::{core::io::seek::Seek<alloc::io::buffered::bufwriter::BufWriter<@W>>}::seek"]
+axiom alloc.io.buffered.bufwriter.BufWriter.Insts.CoreIoSeekSeek.seek
+  {W : Type _} (coreiowriteWriteInst : core.io.write.Write W)
+  (coreioseekSeekInst : core.io.seek.Seek W) :
+  alloc.io.buffered.bufwriter.BufWriter W → core.io.seek.SeekFrom → Result
+    ((core.result.Result Std.U64 core.io.error.Error) ×
+    (alloc.io.buffered.bufwriter.BufWriter W))
+
+/-- [alloc::io::buffered::bufwriter::{impl core::io::seek::Seek for alloc::io::buffered::bufwriter::BufWriter<W>}::stream_position]:
+    Source: '/rustc/library/alloc/src/io/buffered/bufwriter.rs', lines 700:0-700:52
+    Name pattern: [alloc::io::buffered::bufwriter::{core::io::seek::Seek<alloc::io::buffered::bufwriter::BufWriter<@W>>}::stream_position] -/
+@[rust_fun
+  "alloc::io::buffered::bufwriter::{core::io::seek::Seek<alloc::io::buffered::bufwriter::BufWriter<@W>>}::stream_position"]
+axiom
+  alloc.io.buffered.bufwriter.BufWriter.Insts.CoreIoSeekSeek.stream_position
+  {W : Type _} (coreiowriteWriteInst : core.io.write.Write W)
+  (coreioseekSeekInst : core.io.seek.Seek W) :
+  alloc.io.buffered.bufwriter.BufWriter W → Result ((core.result.Result Std.U64
+    core.io.error.Error) × (alloc.io.buffered.bufwriter.BufWriter W))
+
+/-- [alloc::io::buffered::{alloc::io::buffered::IntoInnerError<W>}::into_error]:
+    Source: '/rustc/library/alloc/src/io/buffered/mod.rs', lines 147:4-147:36
+    Name pattern: [alloc::io::buffered::{alloc::io::buffered::IntoInnerError<@W>}::into_error]
+    Visibility: public -/
+@[rust_fun
+  "alloc::io::buffered::{alloc::io::buffered::IntoInnerError<@W>}::into_error"]
+def alloc.io.buffered.IntoInnerError.into_error {W : Type _} (e : alloc.io.buffered.IntoInnerError W) :
+    Result core.io.error.Error :=
+  ok e.error
+
+/-- [core::iter::traits::exact_size::ExactSizeIterator::len]:
+    Source: '/rustc/library/core/src/iter/traits/exact_size.rs', lines 116:4-116:26
+    Name pattern: [core::iter::traits::exact_size::ExactSizeIterator::len]
+    Visibility: public -/
+@[trait_default, rust_fun
+  "core::iter::traits::exact_size::ExactSizeIterator::len"]
+axiom core.iter.traits.exact_size.ExactSizeIterator.len.default
+  {Self : Type _} {Clause0_Clause0_Item : Type _} (ExactSizeIteratorInst :
+  core.iter.traits.exact_size.ExactSizeIterator Self Clause0_Clause0_Item) :
+  Self → Result Std.Usize
+
+/-! ### `OnceLock` and `Mutex` proof devices
+
+No body core or arm equation calls these symbols: every reach is a host site. A cell's identity is
+the `cell` field of its value; its content lives in the host cell, not in the value. -/
+
+/-- The value of the sealed stand-in `std.sync.once_lock.OnceLock.new`. -/
+def std.sync.once_lock.OnceLock.new.source (T : Type) : Result (std.sync.once_lock.OnceLock T) :=
+  ok ⟨0⟩
+
+/-- The opaque carrier of `std.sync.once_lock.OnceLock.new`'s value: the kernel cannot unfold `std.sync.once_lock.OnceLock.new` past it. -/
+opaque std.sync.once_lock.OnceLock.new.sealed (T : Type) : {r : Result (std.sync.once_lock.OnceLock T) // r = @std.sync.once_lock.OnceLock.new.source T} := ⟨_, rfl⟩
+
+@[rust_fun "std::sync::once_lock::{std::sync::once_lock::OnceLock<@T>}::new"]
+def std.sync.once_lock.OnceLock.new (T : Type) : Result (std.sync.once_lock.OnceLock T) :=
+  (@std.sync.once_lock.OnceLock.new.sealed T).1
+
+/-- `std.sync.once_lock.OnceLock.new` is its value, as functions. -/
+theorem std.sync.once_lock.OnceLock.new.eq_source : @std.sync.once_lock.OnceLock.new = @std.sync.once_lock.OnceLock.new.source := by
+  funext T
+  exact (@std.sync.once_lock.OnceLock.new.sealed T).2
+
+/-- The value of the sealed stand-in `std.sync.once_lock.OnceLock.get_or_init`. -/
+def std.sync.once_lock.OnceLock.get_or_init.source {T F : Type} (coreopsfunctionFnOnceFTupleTInst : core.ops.function.FnOnce F Unit T) (c : std.sync.once_lock.OnceLock T) (f : F) : Result T :=
+  coreopsfunctionFnOnceFTupleTInst.call_once f ()
+
+/-- The opaque carrier of `std.sync.once_lock.OnceLock.get_or_init`'s value: the kernel cannot unfold `std.sync.once_lock.OnceLock.get_or_init` past it. -/
+opaque std.sync.once_lock.OnceLock.get_or_init.sealed {T F : Type} (coreopsfunctionFnOnceFTupleTInst : core.ops.function.FnOnce F Unit T) (c : std.sync.once_lock.OnceLock T) (f : F) : {r : Result T // r = @std.sync.once_lock.OnceLock.get_or_init.source T F coreopsfunctionFnOnceFTupleTInst c f} := ⟨_, rfl⟩
+
+@[rust_fun "std::sync::once_lock::{std::sync::once_lock::OnceLock<@T>}::get_or_init"]
+def std.sync.once_lock.OnceLock.get_or_init {T F : Type} (coreopsfunctionFnOnceFTupleTInst : core.ops.function.FnOnce F Unit T) (c : std.sync.once_lock.OnceLock T) (f : F) : Result T :=
+  (@std.sync.once_lock.OnceLock.get_or_init.sealed T F coreopsfunctionFnOnceFTupleTInst c f).1
+
+/-- `std.sync.once_lock.OnceLock.get_or_init` is its value, as functions. -/
+theorem std.sync.once_lock.OnceLock.get_or_init.eq_source : @std.sync.once_lock.OnceLock.get_or_init = @std.sync.once_lock.OnceLock.get_or_init.source := by
+  funext T F coreopsfunctionFnOnceFTupleTInst c f
+  exact (@std.sync.once_lock.OnceLock.get_or_init.sealed T F coreopsfunctionFnOnceFTupleTInst c f).2
+
+/-- The value of the sealed stand-in `std.sync.once_lock.OnceLock.get_mut`. -/
+def std.sync.once_lock.OnceLock.get_mut.source {T : Type} (c : std.sync.once_lock.OnceLock T) : Result ((Option T) × (Option T → std.sync.once_lock.OnceLock T)) :=
+  ok (none, fun _ => c)
+
+/-- The opaque carrier of `std.sync.once_lock.OnceLock.get_mut`'s value: the kernel cannot unfold `std.sync.once_lock.OnceLock.get_mut` past it. -/
+opaque std.sync.once_lock.OnceLock.get_mut.sealed {T : Type} (c : std.sync.once_lock.OnceLock T) : {r : Result ((Option T) × (Option T → std.sync.once_lock.OnceLock T)) // r = @std.sync.once_lock.OnceLock.get_mut.source T c} := ⟨_, rfl⟩
+
+@[rust_fun "std::sync::once_lock::{std::sync::once_lock::OnceLock<@T>}::get_mut"]
+def std.sync.once_lock.OnceLock.get_mut {T : Type} (c : std.sync.once_lock.OnceLock T) : Result ((Option T) × (Option T → std.sync.once_lock.OnceLock T)) :=
+  (@std.sync.once_lock.OnceLock.get_mut.sealed T c).1
+
+/-- `std.sync.once_lock.OnceLock.get_mut` is its value, as functions. -/
+theorem std.sync.once_lock.OnceLock.get_mut.eq_source : @std.sync.once_lock.OnceLock.get_mut = @std.sync.once_lock.OnceLock.get_mut.source := by
+  funext T c
+  exact (@std.sync.once_lock.OnceLock.get_mut.sealed T c).2
+
+/-- The value of the sealed stand-in `std.sync.once_lock.OnceLock.take`. -/
+def std.sync.once_lock.OnceLock.take.source {T : Type} (c : std.sync.once_lock.OnceLock T) : Result ((Option T) × (std.sync.once_lock.OnceLock T)) :=
+  ok (none, c)
+
+/-- The opaque carrier of `std.sync.once_lock.OnceLock.take`'s value: the kernel cannot unfold `std.sync.once_lock.OnceLock.take` past it. -/
+opaque std.sync.once_lock.OnceLock.take.sealed {T : Type} (c : std.sync.once_lock.OnceLock T) : {r : Result ((Option T) × (std.sync.once_lock.OnceLock T)) // r = @std.sync.once_lock.OnceLock.take.source T c} := ⟨_, rfl⟩
+
+@[rust_fun "std::sync::once_lock::{std::sync::once_lock::OnceLock<@T>}::take"]
+def std.sync.once_lock.OnceLock.take {T : Type} (c : std.sync.once_lock.OnceLock T) : Result ((Option T) × (std.sync.once_lock.OnceLock T)) :=
+  (@std.sync.once_lock.OnceLock.take.sealed T c).1
+
+/-- `std.sync.once_lock.OnceLock.take` is its value, as functions. -/
+theorem std.sync.once_lock.OnceLock.take.eq_source : @std.sync.once_lock.OnceLock.take = @std.sync.once_lock.OnceLock.take.source := by
+  funext T c
+  exact (@std.sync.once_lock.OnceLock.take.sealed T c).2
+
+/-- The value of the sealed stand-in `std.sync.poison.mutex.Mutex.new`. -/
+def std.sync.poison.mutex.Mutex.new.source {T : Type} (v : T) : Result (std.sync.poison.mutex.Mutex T) :=
+  ok ⟨0, v⟩
+
+/-- The opaque carrier of `std.sync.poison.mutex.Mutex.new`'s value: the kernel cannot unfold `std.sync.poison.mutex.Mutex.new` past it. -/
+opaque std.sync.poison.mutex.Mutex.new.sealed {T : Type} (v : T) : {r : Result (std.sync.poison.mutex.Mutex T) // r = @std.sync.poison.mutex.Mutex.new.source T v} := ⟨_, rfl⟩
+
+@[rust_fun "std::sync::poison::mutex::{std::sync::poison::mutex::Mutex<@T>}::new"]
+def std.sync.poison.mutex.Mutex.new {T : Type} (v : T) : Result (std.sync.poison.mutex.Mutex T) :=
+  (@std.sync.poison.mutex.Mutex.new.sealed T v).1
+
+/-- `std.sync.poison.mutex.Mutex.new` is its value, as functions. -/
+theorem std.sync.poison.mutex.Mutex.new.eq_source : @std.sync.poison.mutex.Mutex.new = @std.sync.poison.mutex.Mutex.new.source := by
+  funext T v
+  exact (@std.sync.poison.mutex.Mutex.new.sealed T v).2
+
+/-- The value of the sealed stand-in `std.sync.poison.mutex.Mutex.lock`. -/
+def std.sync.poison.mutex.Mutex.lock.source {T : Type} (m : std.sync.poison.mutex.Mutex T) : Result (core.result.Result (std.sync.poison.mutex.MutexGuard T)
+      (std.sync.poison.PoisonError (std.sync.poison.mutex.MutexGuard T))) :=
+  ok (.Ok ⟨m.cell, m.init⟩)
+
+/-- The opaque carrier of `std.sync.poison.mutex.Mutex.lock`'s value: the kernel cannot unfold `std.sync.poison.mutex.Mutex.lock` past it. -/
+opaque std.sync.poison.mutex.Mutex.lock.sealed {T : Type} (m : std.sync.poison.mutex.Mutex T) : {r : Result (core.result.Result (std.sync.poison.mutex.MutexGuard T)
+      (std.sync.poison.PoisonError (std.sync.poison.mutex.MutexGuard T))) // r = @std.sync.poison.mutex.Mutex.lock.source T m} := ⟨_, rfl⟩
+
+@[rust_fun "std::sync::poison::mutex::{std::sync::poison::mutex::Mutex<@T>}::lock"]
+def std.sync.poison.mutex.Mutex.lock {T : Type} (m : std.sync.poison.mutex.Mutex T) : Result (core.result.Result (std.sync.poison.mutex.MutexGuard T)
+      (std.sync.poison.PoisonError (std.sync.poison.mutex.MutexGuard T))) :=
+  (@std.sync.poison.mutex.Mutex.lock.sealed T m).1
+
+/-- `std.sync.poison.mutex.Mutex.lock` is its value, as functions. -/
+theorem std.sync.poison.mutex.Mutex.lock.eq_source : @std.sync.poison.mutex.Mutex.lock = @std.sync.poison.mutex.Mutex.lock.source := by
+  funext T m
+  exact (@std.sync.poison.mutex.Mutex.lock.sealed T m).2
+
+/-- The guard's value as its holder has it. -/
+@[rust_fun
+  "std::sync::poison::mutex::{core::ops::deref::Deref<std::sync::poison::mutex::MutexGuard<'0, @T>, @T>}::deref"]
+def std.sync.poison.mutex.MutexGuard.Insts.CoreOpsDerefDeref.deref {T : Type}
+    (g : std.sync.poison.mutex.MutexGuard T) : Result T :=
+  ok g.val
+
+/-- Writing through the guard replaces the holder's value. -/
+@[rust_fun
+  "std::sync::poison::mutex::{core::ops::deref::DerefMut<std::sync::poison::mutex::MutexGuard<'0, @T>, @T>}::deref_mut"]
+def std.sync.poison.mutex.MutexGuard.Insts.CoreOpsDerefDerefMut.deref_mut {T : Type}
+    (g : std.sync.poison.mutex.MutexGuard T) :
+    Result (T × (T → std.sync.poison.mutex.MutexGuard T)) :=
+  ok (g.val, fun v => { g with val := v })
+
+/-- [std::sync::poison::{impl core::fmt::Debug for std::sync::poison::PoisonError<T>}::fmt]:
+    Source: '/rustc/library/std/src/sync/poison.rs', lines 244:4-244:60
+    Name pattern: [std::sync::poison::{core::fmt::Debug<std::sync::poison::PoisonError<@T>>}::fmt]
+    Visibility: public -/
+@[rust_fun
+  "std::sync::poison::{core::fmt::Debug<std::sync::poison::PoisonError<@T>>}::fmt"]
+axiom std.sync.poison.PoisonError.Insts.CoreFmtDebug.fmt
+  {T : Type _} :
+  std.sync.poison.PoisonError T → core.fmt.Formatter → Result
+    ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+
+@[rust_fun "std::process::id"]
+axiom std.process.id : Result Std.U32
+
+/-- The value of the sealed stand-in `core.mem.size_of_val`. -/
+def core.mem.size_of_val.source {T : Type _} (x : T) : Result Std.Usize :=
+  ok 0#usize
+
+/-- The opaque carrier of `core.mem.size_of_val`'s value: the kernel cannot unfold `core.mem.size_of_val` past it. -/
+opaque core.mem.size_of_val.sealed {T : Type _} (x : T) : {r : Result Std.Usize // r = @core.mem.size_of_val.source T x} := ⟨_, rfl⟩
+
+/-- [core::mem::size_of_val]:
+    Source: '/rustc/library/core/src/mem/mod.rs', lines 410:0-410:53
+    Name pattern: [core::mem::size_of_val]
+    Visibility: public
+    Proof device: zero. No trusted object depends on it: `gen-host-graph.py` refuses every generated body core and
+    arm equation that reaches it; `decoded_bytes`, its one reader, is the `decodedBytes` site. -/
+@[rust_fun "core::mem::size_of_val"]
+def core.mem.size_of_val {T : Type _} (x : T) : Result Std.Usize :=
+  (@core.mem.size_of_val.sealed T x).1
+
+/-- `core.mem.size_of_val` is its value, as functions. -/
+theorem core.mem.size_of_val.eq_source : @core.mem.size_of_val = @core.mem.size_of_val.source := by
+  funext T x
+  exact (@core.mem.size_of_val.sealed T x).2
+
+/-- The value of the sealed stand-in `alloc.string.String.capacity`. -/
+def alloc.string.String.capacity.source (s : String) : Result Std.Usize :=
+  ok 0#usize
+
+/-- The opaque carrier of `alloc.string.String.capacity`'s value: the kernel cannot unfold `alloc.string.String.capacity` past it. -/
+opaque alloc.string.String.capacity.sealed (s : String) : {r : Result Std.Usize // r = @alloc.string.String.capacity.source s} := ⟨_, rfl⟩
+
+/-- [alloc::string::{alloc::string::String}::capacity]:
+    Source: '/rustc/library/alloc/src/string.rs', lines 1207:4-1207:41
+    Name pattern: [alloc::string::{alloc::string::String}::capacity]
+    Visibility: public
+    Proof device: zero. No trusted object depends on it: `gen-host-graph.py` refuses every generated body core and
+    arm equation that reaches it; `decoded_bytes`, its one reader, is the `decodedBytes` site. -/
+@[rust_fun "alloc::string::{alloc::string::String}::capacity"]
+def alloc.string.String.capacity (s : String) : Result Std.Usize :=
+  (@alloc.string.String.capacity.sealed s).1
+
+/-- `alloc.string.String.capacity` is its value, as functions. -/
+theorem alloc.string.String.capacity.eq_source : @alloc.string.String.capacity = @alloc.string.String.capacity.source := by
+  funext s
+  exact (@alloc.string.String.capacity.sealed s).2
+
+/-- `mem::drop` as a `FnOnce`: the value goes and nothing is returned. -/
+def core.mem.drop.Insts.CoreOpsFunctionFnOnceTupleTTuple.call_once {T : Type _} (_ : Unit) (_ : T) : Result Unit :=
+  ok ()
+
+/-- `Result::unwrap_err`: an `Err`'s error; an `Ok` panics. -/
+def core.result.Result.unwrap_err {T : Type _} {E : Type _} (_ : core.fmt.Debug T) :
+    core.result.Result T E → Result E
+  | .Ok _ => Aeneas.Std.Result.fail .panic
+  | .Err e => Aeneas.Std.Result.ok e
+
+/-- `PoisonError::into_inner`: the value the error carries. -/
+def std.sync.poison.PoisonError.into_inner {T : Type} (e : std.sync.poison.PoisonError T) : Result T :=
+  ok e.inner
+
+/-- `PoisonError::into_inner` as a `FnOnce`. -/
+def std.sync.poison.PoisonError.into_inner.Insts.CoreOpsFunctionFnOnceTuplePoisonErrorT.call_once {T : Type}
+    (_ : Unit) (e : std.sync.poison.PoisonError T) : Result T :=
+  ok e.inner
+
+/-- `Mutex::into_inner`: the host's site that consumes a mutex for its value. -/
+axiom std.sync.poison.mutex.Mutex.into_inner {T : Type} :
+  std.sync.poison.mutex.Mutex T → Result (core.result.Result T (std.sync.poison.PoisonError T))
+
+/-- `mpsc::channel`: the host's site that creates a channel and its two ends. -/
+axiom std.sync.mpsc.channel (T : Type _) : Result ((std.sync.mpsc.Sender T) × (std.sync.mpsc.Receiver T))
+
+/-- `Sender::send`: the host's site that queues a value on a channel. -/
+axiom std.sync.mpsc.Sender.send {T : Type _} :
+  std.sync.mpsc.Sender T → T → Result (core.result.Result Unit (std.sync.mpsc.SendError T))
+
+/-- `Receiver::recv`: the host's site that takes a channel's oldest value. -/
+axiom std.sync.mpsc.Receiver.recv {T : Type _} :
+  std.sync.mpsc.Receiver T → Result (core.result.Result T std.sync.mpsc.RecvError)
+
+/-- `thread::Builder::new`: no name and the default stack size. -/
+def std.thread.builder.Builder.new : Result std.thread.builder.Builder := ok ⟨none, none⟩
+
+/-- `Builder::name`. -/
+def std.thread.builder.Builder.name (b : std.thread.builder.Builder) (n : String) :
+    Result std.thread.builder.Builder :=
+  ok { b with threadName := some n }
+
+/-- `Builder::stack_size`. -/
+def std.thread.builder.Builder.stack_size (b : std.thread.builder.Builder) (n : Std.Usize) :
+    Result std.thread.builder.Builder :=
+  ok { b with stackSize := some n }
+
+/-- `Builder::spawn`: the host's site that starts a thread running the closure. -/
+axiom std.thread.builder.Builder.spawn {F : Type _} {T : Type _}
+  (coreopsfunctionFnOnceFTupleTInst : core.ops.function.FnOnce F Unit T) :
+  std.thread.builder.Builder → F →
+    Result (core.result.Result (std.thread.join_handle.JoinHandle T) core.io.error.Error)
+
+/-- `AtomicU64::new`, which only the checkpoint counter's static (`CHECKPOINTS`) calls: that static's host cell, which
+starts at the value. -/
+def core.sync.atomic.AtomicU64Align8U64.new (v : Std.U64) :
+    Result (core.sync.atomic.Atomic Std.U64 (core.sync.atomic.private.Align8 Std.U64)) :=
+  ok ⟨0, v⟩
+
+/-- `AtomicU64::fetch_update`: the host's atomic read-modify-write site. -/
+axiom core.sync.atomic.AtomicU64Align8U64.fetch_update {F : Type _}
+  (opsfunctionFnMutFTupleU64OptionU64Inst : core.ops.function.FnMut F Std.U64 (Option Std.U64)) :
+  core.sync.atomic.Atomic Std.U64 (core.sync.atomic.private.Align8 Std.U64) →
+    core.sync.atomic.Ordering → core.sync.atomic.Ordering → F → Result (core.result.Result Std.U64 Std.U64)
+
+/-- The error `read_exact` returns when its input ends first. -/
+axiom alloc.io.read.readExactEof : core.io.error.Error
+
+/-- `Read::read_exact` on a byte slice (`impl Read for &[u8]`): the slice's first `buf.len()` bytes are copied into
+`buf` and the slice moves past them; a slice shorter than `buf` is consumed whole, `buf` is left, and the call fails. -/
+noncomputable def Shared0SliceU8.Insts.AllocIoReadRead.read_exact (s buf : Slice Std.U8) :
+    Result ((core.result.Result Unit core.io.error.Error) × (Slice Std.U8) × (Slice Std.U8)) :=
+  if buf.val.length ≤ s.val.length then
+    ok (.Ok (), .from (s.val.drop buf.val.length) (Nat.le_trans (by simp) s.property),
+      .from (s.val.take buf.val.length) (Nat.le_trans (by simp) s.property))
+  else ok (.Err alloc.io.read.readExactEof, .from [] (by simp), buf)
+
+/-- The generic `Read::read_exact`, which no reader the kernel uses takes: the byte slice's own `read_exact` overrides
+it. -/
+axiom alloc.io.read.Read.read_exact.default {Self : Type _} (ReadInst : alloc.io.read.Read Self) :
+  Self → Slice Std.U8 → Result ((core.result.Result Unit core.io.error.Error) × Self × (Slice Std.U8))
+
+/-- `Mapped::new`: the handle holds what the caller's backing gives through its `AsRef`. -/
+def flat.mapped.Mapped.new
+    (backing : alloc.sync.Arc (Dyn (fun _dyn => core.convert.AsRef _dyn (Slice Std.U8)))) :
+    Result flat.mapped.Mapped :=
+  ok ⟨(alloc.sync.Arc.deref backing).inst.as_ref (alloc.sync.Arc.deref backing).value⟩
+
+/-- `Mapped`'s `Clone`: the same handle (the std `Arc` clone). -/
+def flat.mapped.Mapped.Insts.CoreCloneClone.clone (m : flat.mapped.Mapped) : Result flat.mapped.Mapped := ok m
+
+/-- `Mapped::read`: the bytes of the handle's backing. -/
+def flat.mapped.Mapped.read (m : flat.mapped.Mapped) : Result (Slice Std.U8) := m.bytes
+
+/-- `mapped::aligned`: the host's answer (the `mappedAligned` site); equal bytes at two addresses can differ in
+alignment, and an unaligned image is only refused. -/
+axiom flat.mapped.aligned : Slice Std.U8 → Result Bool

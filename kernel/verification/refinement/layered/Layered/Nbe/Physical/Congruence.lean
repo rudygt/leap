@@ -26,31 +26,6 @@ private theorem origin_join_refines_cg {o o₁ o₂ : LocalOrigin}
     (h1 : UsableBy o o₁) (h2 : UsableBy o o₂) : (o₁.join o₂).Refines o := fun Δ' hΔ =>
   (LocalOrigin.join_allows_refines (h1 Δ' hΔ) (h2 Δ' hΔ)).1
 
-private theorem u32_add_val_cg {a b r : U32} (h : a + b = ok r) : r.val = a.val + b.val := by
-  have h1 : UScalar.add a b = ok r := h
-  unfold UScalar.add UScalar.tryMk UScalar.tryMkOpt at h1
-  split at h1
-  · cases Result.ok_injective h1; rfl
-  · simp at h1
-
-private theorem usize_add_val_cg {a b r : Usize} (h : a + b = ok r) : r.val = a.val + b.val := by
-  have h1 : UScalar.add a b = ok r := h
-  unfold UScalar.add UScalar.tryMk UScalar.tryMkOpt at h1
-  split at h1
-  · cases Result.ok_injective h1; rfl
-  · simp at h1
-
-private theorem u32_sub_val_cg {a b r : U32} (h : a - b = ok r) : r.val = a.val - b.val := by
-  have h1 : UScalar.sub a b = ok r := h
-  unfold UScalar.sub at h1
-  split at h1
-  · simp at h1
-  · cases Result.ok_injective h1
-    change (BitVec.ofNat UScalarTy.U32.numBits (a.val - b.val)).toNat = a.val - b.val
-    rw [BitVec.toNat_ofNat]
-    have ha : a.val < 2 ^ 32 := a.hBounds
-    exact Nat.mod_eq_of_lt (by change a.val - b.val < 2 ^ 32; omega)
-
 private theorem usize_cast_u32_val_cg (x : U32) : (UScalar.cast .Usize x).val = x.val := by
   change (BitVec.setWidth System.Platform.numBits x.bv).toNat = x.bv.toNat
   rw [BitVec.toNat_setWidth]
@@ -60,19 +35,12 @@ private theorem usize_cast_u32_val_cg (x : U32) : (UScalar.cast .Usize x).val = 
   have h3 : 2 ^ 32 ≤ 2 ^ System.Platform.numBits := Nat.pow_le_pow_right (by omega) h2
   exact Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le h1 h3)
 
-private theorem u32_sub_one_eq {a b : U32} (hadd : a + 1#u32 = ok b) :
-    ∀ {c : U32}, b - 1#u32 = ok c → c = a := by
-  intro c hsub
-  have h1 := u32_add_val_cg hadd
-  have h2 := u32_sub_val_cg hsub
-  exact UScalar.eq_of_val_eq (by omega)
-
 private theorem range_next_usize_cg {iter iter1 : core.ops.range.Range Usize} {o : Option Usize}
     (h : core.iter.range.IteratorRange.next core.iter.range.StepUsize iter = ok (o, iter1)) :
     (o = none ∧ iter.start.val ≥ iter.«end».val) ∨
     (o = some iter.start ∧ iter.start.val < iter.«end».val ∧
       iter1.start.val = iter.start.val + 1 ∧ iter1.«end» = iter.«end») := by
-  have hs := range_next_usize_spec h
+  have hs := Leap.Refinement.Models.range_next_usize_spec h
   by_cases hlt : iter.start.val < iter.«end».val
   · obtain ⟨ho, hs', he'⟩ := hs.1 hlt
     exact .inr ⟨ho, hlt, hs', he'⟩
@@ -181,15 +149,17 @@ theorem under01Boolcongruent_stepclosure_step {W : World} {fs : Proof.Core.Funct
   unfold UnderCongruentStepSpec
   intro G Δ en en' dom x y isLam budget c' D ax ay o r
     hinv hDR hxR hyR hpi hDB haxB hayB hoA huD huX huY h
+  have hdomV : ValAt G Δ (EngineRd en) en.d dom := ⟨D, hDR, hDB, huD Δ hoA⟩
   rw [Proof.Core.under01Boolcongruent_stepclosure.eq_body] at h
   core_opaque dsimp only [Proof.Core.under01Boolcongruent_stepclosure.body] at h
   obtain ⟨⟨xv, self1⟩, hfresh, h⟩ := bind_eq_ok h
   obtain ⟨G1, hp1, hxvR, hG1xv⟩ := Inv.of_fresh hinv hDR hfresh
   obtain ⟨d1, hd1, h⟩ := bind_eq_ok h
   have hd1Val : d1.val = en.d.val + 1 := by
-    have h1 := u32_add_val_cg hd1
-    rw [hp1.sameD] at h1
-    exact h1
+    rw [← Result.ok_injective hd1]
+    change (self1.d.wrapping_add 1#u32).val = _
+    rw [hp1.sameD]
+    exact Leap.Refinement.Models.u32_wrapping_add_val _ _ (fresh_level_succ_fits hfresh)
   have hinv1d : Inv W G1 Δ { self1 with d := d1 } := Inv.withD hp1.inv d1
   have huX1 : UsableBy o (G1.handles.val x) := by rw [hp1.ghost.valOrigin hxR]; exact huX
   have huY1 : UsableBy o (G1.handles.val y) := by rw [hp1.ghost.valOrigin hyR]; exact huY
@@ -204,18 +174,26 @@ theorem under01Boolcongruent_stepclosure_step {W : World} {fs : Proof.Core.Funct
     haxB1 hayB1 hxvB1 hoA huX1 huY1 huXv1 hcall
   obtain ⟨d2, hd2, h⟩ := bind_eq_ok h
   have hd2Eq : d2 = en.d := by
-    have hsd : self2.d = d1 := hp2.sameD
-    rw [hsd] at hd2
-    have hadd : en.d + 1#u32 = ok d1 := hp1.sameD ▸ hd1
-    exact u32_sub_one_eq hadd hd2
+    have hge : (1#u32 : U32).val ≤ self2.d.val := by
+      change 1 ≤ self2.d.val
+      rw [hp2.sameD, hd1Val]
+      omega
+    rw [← Result.ok_injective hd2]
+    apply UScalar.eq_of_val_eq
+    change (self2.d.wrapping_sub 1#u32).val = en.d.val
+    have hsub := Leap.Refinement.Models.uscalar_wrapping_sub_val self2.d 1#u32 hge
+    calc
+      _ = self2.d.val - 1 := hsub
+      _ = en.d.val := by rw [hp2.sameD, hd1Val]; omega
   have hp2d : EnginePost W G1 Δ self1 { self2 with d := d2 } G2 :=
     { inv := Inv.withD hp2.inv d2
       ext := hp2.ext
       ghost := hp2.ghost
       sameEnv := hp2.sameEnv
       sameT := hp2.sameT
-      sameNodes := hp2.sameNodes
-      sameMeta := hp2.sameMeta
+      samePacked := hp2.samePacked
+      sameExtra := hp2.sameExtra
+      sameDeclMeta := hp2.sameDeclMeta
       sameKnown := hp2.sameKnown
       sameLocalsVec := hp2.sameLocalsVec
       sameContext := hp2.sameContext
@@ -224,29 +202,39 @@ theorem under01Boolcongruent_stepclosure_step {W : World} {fs : Proof.Core.Funct
       sameScope := hp2.sameScope
       sameUnsafe := hp2.sameUnsafe
       sameSynContext := hp2.sameSynContext
-      sameD := hd2Eq.trans hp1.sameD.symm }
+      sameD := hd2Eq.trans hp1.sameD.symm
+      sameNative := hp2.sameNative
+      sameVerdictKnown := hp2.sameVerdictKnown }
   have hp12 := hp1.trans hp2d
+  obtain ⟨bErr, hbErr, h⟩ := bind_eq_ok h
   cases r1 with
   | Ok b =>
+    unfold core.result.Result.is_err at hbErr
+    cases Result.ok_injective hbErr
+    simp only [Bool.false_eq_true, ↓reduceIte] at h
     obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
     exact ⟨G2, hp12, hcallPost⟩
   | Err failure =>
-    obtain ⟨f1, _, h⟩ := bind_eq_ok h
+    unfold core.result.Result.is_err at hbErr
+    cases Result.ok_injective hbErr
+    simp only [↓reduceIte] at h
+    obtain ⟨⟨f1, en3⟩, hbf, h⟩ := bind_eq_ok h
     obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-    exact ⟨G2, hp12, trivial⟩
+    exact ⟨G2, hp12.trans (EnginePost.of_binder_failure hp12.inv hbf),
+      binder_failure_failureOK (en := { self2 with d := d2 }) hcallPost (ValAt.post hp12 hdomV) hbf⟩
 
 /-! ### 2. `congruent_step.closure` -/
 
 theorem congruent_step_closure_step {W : World} {fs : Proof.Core.Functions}
     (ih : CoreContract W fs) :
     CongruentStepClosureSpec W
-      (Proof.Core.congruent_step.closure.Insts.CoreOpsFunctionFnOncePairMut6EngineVResultBoolFailure.call_once
+      (Proof.Core.congruent_step.closure.Insts.CoreOpsFunctionFnOncePairMut6EngineVResultBoolFail.call_once
         (Proof.Core.body fs)) := by
   unfold CongruentStepClosureSpec
   intro G Δ isLam x y xv budget en en' c' ax ay vx o r
     hinv hxR hyR hxvR hpi haxB hayB hvxB hoA huX huY huXv h
-  rw [Proof.Core.congruent_step.closure.Insts.CoreOpsFunctionFnOncePairMut6EngineVResultBoolFailure.call_once.eq_body] at h
-  core_opaque dsimp only [Proof.Core.congruent_step.closure.Insts.CoreOpsFunctionFnOncePairMut6EngineVResultBoolFailure.call_once.body] at h
+  rw [Proof.Core.congruent_step.closure.Insts.CoreOpsFunctionFnOncePairMut6EngineVResultBoolFail.call_once.eq_body] at h
+  core_opaque dsimp only [Proof.Core.congruent_step.closure.Insts.CoreOpsFunctionFnOncePairMut6EngineVResultBoolFail.call_once.body] at h
   cases isLam with
   | true =>
     obtain ⟨s0, hs0, h⟩ := bind_eq_ok h
@@ -257,7 +245,7 @@ theorem congruent_step_closure_step {W : World} {fs : Proof.Core.Functions}
     | Err e1 =>
       cases Result.ok_injective hs0
       obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-      exact ⟨G1, hp1, trivial⟩
+      exact ⟨G1, hp1, (by receipt)⟩
     | Ok bxV =>
       obtain ⟨bx, hbxR, hbxSc, hbxU, hbxEv⟩ := happ1Post
       have huY1 : UsableBy o (G1.handles.val y) := by rw [hp1.ghost.valOrigin hyR]; exact huY
@@ -270,7 +258,7 @@ theorem congruent_step_closure_step {W : World} {fs : Proof.Core.Functions}
       | Err e2 =>
         cases Result.ok_injective hs0
         obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-        exact ⟨G2, hp12, trivial⟩
+        exact ⟨G2, hp12, (by receipt)⟩
       | Ok byV =>
         cases Result.ok_injective hs0
         obtain ⟨by', hbyR, hbySc, hbyU, hbyEv⟩ := happ2Post
@@ -291,7 +279,7 @@ theorem congruent_step_closure_step {W : World} {fs : Proof.Core.Functions}
         have hp13 := hp12.trans hp3
         refine ⟨G3, hp13, ?_⟩
         cases r3 with
-        | Err _ => trivial
+        | Err _ => receipt
         | Ok bRes =>
           intro hbRes
           have hjoinB : ((G2.handles.val bxV).join (G2.handles.val byV)).Refines o :=
@@ -312,7 +300,7 @@ theorem congruent_step_closure_step {W : World} {fs : Proof.Core.Functions}
     | Err e1 =>
       cases Result.ok_injective hs0
       obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-      exact ⟨G1, hp1, trivial⟩
+      exact ⟨G1, hp1, (by receipt)⟩
     | Ok bxV =>
       obtain ⟨bx, hbxR, hbxSc, hbxU, hbxEv⟩ := hinst1Post
       have huY1 : UsableBy o (G1.handles.val y) := by rw [hp1.ghost.valOrigin hyR]; exact huY
@@ -325,7 +313,7 @@ theorem congruent_step_closure_step {W : World} {fs : Proof.Core.Functions}
       | Err e2 =>
         cases Result.ok_injective hs0
         obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-        exact ⟨G2, hp12, trivial⟩
+        exact ⟨G2, hp12, (by receipt)⟩
       | Ok byV =>
         cases Result.ok_injective hs0
         obtain ⟨by', hbyR, hbySc, hbyU, hbyEv⟩ := hinst2Post
@@ -346,7 +334,7 @@ theorem congruent_step_closure_step {W : World} {fs : Proof.Core.Functions}
         have hp13 := hp12.trans hp3
         refine ⟨G3, hp13, ?_⟩
         cases r3 with
-        | Err _ => trivial
+        | Err _ => receipt
         | Ok bRes =>
           intro hbRes
           have hjoinB : ((G2.handles.val bxV).join (G2.handles.val byV)).Refines o :=
@@ -363,7 +351,7 @@ theorem congruent_step_loop_step {W : World} {fs : Proof.Core.Functions}
     (ih : CoreContract W fs) :
     CongruentStepLoopSpec W (Proof.Core.congruent_step_loop (Proof.Core.body fs)) := by
   unfold CongruentStepLoopSpec
-  intro G Δ iter en x y budget hx sx hy sy hx1 sx1 hy1 sy1 ax ay len e c s s1 e1 c1
+  intro G Δ iter en x y budget hx sx hy sy hx1 sx1 hy1 sy1 ax ay len e c s s1 sdm e1 c1
     xVs yVs xs ys o out hinv hle hEndX hEndY hXArgs hYArgs hforX hforY hxB hyB hoA hxU hyU h
   rw [Proof.Core.congruent_step_loop.eq_body] at h
   core_opaque dsimp only [Proof.Core.congruent_step_loop.body] at h
@@ -381,10 +369,12 @@ theorem congruent_step_loop_step {W : World} {fs : Proof.Core.Functions}
     obtain ⟨aV, haIdx, h⟩ := bind_eq_ok h
     obtain ⟨i2, hi2, h⟩ := bind_eq_ok h
     obtain ⟨bV, hbIdx, h⟩ := bind_eq_ok h
-    have hi1Val : i1.val = ax.val + iter.start.val := usize_add_val_cg hi1
-    have hi2Val : i2.val = ay.val + iter.start.val := usize_add_val_cg hi2
     have hltXVs : iter.start.val < xVs.length := by rw [hforX.length_eq]; omega
     have hltYVs : iter.start.val < yVs.length := by rw [hforY.length_eq]; omega
+    have hi1Val := usize_wrapping_add_index_val (slots := en.s.spine_args) hi1
+      (by rw [hXArgs iter.start.val hlt, List.getElem?_eq_getElem hltXVs])
+    have hi2Val := usize_wrapping_add_index_val (slots := en.s.spine_args) hi2
+      (by rw [hYArgs iter.start.val hlt, List.getElem?_eq_getElem hltYVs])
     have hltXs : iter.start.val < xs.length := by omega
     have hltYs : iter.start.val < ys.length := by omega
     have haGet := vec_index_usize_cg haIdx
@@ -407,7 +397,7 @@ theorem congruent_step_loop_step {W : World} {fs : Proof.Core.Functions}
       cases Result.ok_injective hs2
       cases Result.ok_injective h
       exact ⟨(fun _ _ hc => by cases hc),
-        (fun _ _ _ hc => by cases hc; exact ⟨G1, hp1, fun _ h => by cases h⟩)⟩
+        (fun _ _ _ hc => by cases hc; exact ⟨G1, hp1, fun _ h => (by cases h), fun _ hf => (by cases hf; receipt)⟩)⟩
     | Ok eqB =>
       cases eqB with
       | false =>
@@ -415,7 +405,7 @@ theorem congruent_step_loop_step {W : World} {fs : Proof.Core.Functions}
         cases Result.ok_injective hs2
         cases Result.ok_injective h
         exact ⟨(fun _ _ hc => by cases hc),
-          (fun _ _ _ hc => by cases hc; exact ⟨G1, hp1, fun _ h => by cases h; rfl⟩)⟩
+          (fun _ _ _ hc => by cases hc; exact ⟨G1, hp1, fun _ h => (by cases h; rfl), fun _ hf => (by cases hf)⟩)⟩
       | true =>
         simp only [↓reduceIte] at hs2
         cases Result.ok_injective hs2
@@ -470,6 +460,7 @@ theorem congruent_step_step {W : World} {fs : Proof.Core.Functions}
   rw [Proof.Core.congruent_step.eq_body] at h
   core_opaque dsimp only [Proof.Core.congruent_step.body] at h
   obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
+  simp only [hvw, bind_ok] at h
   obtain ⟨v1, hv1, h⟩ := bind_eq_ok h
   obtain ⟨v2, hv2, h⟩ := bind_eq_ok h
   have hslot1 : (EngineRd en).slotVal x = some v1 := view_val_slot hvw hv1
@@ -512,11 +503,13 @@ theorem congruent_step_step {W : World} {fs : Proof.Core.Functions}
                   ∃ n i rx ry, chx = .proj n i rx ∧ chy = .proj n i ry ∧
                     CongruenceEvidence W G1.locals oJoin rx ry)) ∧
             (∀ r' self1 bud1, s2 = .inr (r', self1, bud1) →
-              ∃ G1, EnginePost W G Δ en self1 G1 ∧ (∀ b, r' = .Ok b → b = false)) := by
+              ∃ G1, EnginePost W G Δ en self1 G1 ∧ (∀ b, r' = .Ok b → b = false) ∧
+          (∀ f, r' = .Err f → FailureIn W G1 Δ self1 f)) := by
           have hs1Spec :
               (s1 = .inl () → True) ∧
               (∀ r' self1 bud1, s1 = .inr (.inl (r', self1, bud1)) →
-                ∃ G1, EnginePost W G Δ en self1 G1 ∧ (∀ b, r' = .Ok b → b = false)) ∧
+                ∃ G1, EnginePost W G Δ en self1 G1 ∧ (∀ b, r' = .Ok b → b = false) ∧
+          (∀ f, r' = .Err f → FailureIn W G1 Δ self1 f)) ∧
               (∀ self1 bud1, s1 = .inr (.inr (self1, bud1)) →
                 ∃ G1, EnginePost W G Δ en self1 G1 ∧
                   ∃ n i rx ry, chx = .proj n i rx ∧ chy = .proj n i ry ∧
@@ -549,7 +542,7 @@ theorem congruent_step_step {W : World} {fs : Proof.Core.Functions}
                     | Err eP =>
                       cases Result.ok_injective hs1'; cases Result.ok_injective hs1
                       exact ⟨fun _ => trivial,
-                        (fun _ _ _ hc => by cases hc; exact ⟨G1, hp1, fun _ h => by cases h⟩),
+                        (fun _ _ _ hc => by cases hc; exact ⟨G1, hp1, fun _ h => (by cases h), fun _ hf => (by cases hf; receipt)⟩),
                         fun _ _ hc => by cases hc⟩
                     | Ok bP =>
                       cases bP with
@@ -557,7 +550,7 @@ theorem congruent_step_step {W : World} {fs : Proof.Core.Functions}
                         simp at hs1'
                         cases hs1'; cases Result.ok_injective hs1
                         exact ⟨fun _ => trivial,
-                          (fun _ _ _ hc => by cases hc; exact ⟨G1, hp1, fun _ h => by cases h; rfl⟩),
+                          (fun _ _ _ hc => by cases hc; exact ⟨G1, hp1, fun _ h => (by cases h; rfl), fun _ hf => (by cases hf)⟩),
                           fun _ _ hc => by cases hc⟩
                       | true =>
                         simp at hs1'
@@ -574,13 +567,13 @@ theorem congruent_step_step {W : World} {fs : Proof.Core.Functions}
                     simp only [hneI, ↓reduceIte] at hs1'
                     cases Result.ok_injective hs1'; cases Result.ok_injective hs1
                     exact ⟨fun _ => trivial,
-                      (fun _ _ _ hc => by cases hc; exact ⟨G, EnginePost.refl hinv, fun _ h => by cases h; rfl⟩),
+                      (fun _ _ _ hc => by cases hc; exact ⟨G, EnginePost.refl hinv, (fun _ h => by cases h; rfl), (fun _ hf => by cases hf)⟩),
                       fun _ _ hc => by cases hc⟩
                 · have hneN : (nx != ny) = true := bne_iff_ne.mpr hnx
                   simp only [hneN, ↓reduceIte] at hs1'
                   cases Result.ok_injective hs1'; cases Result.ok_injective hs1
                   exact ⟨fun _ => trivial,
-                    (fun _ _ _ hc => by cases hc; exact ⟨G, EnginePost.refl hinv, fun _ h => by cases h; rfl⟩),
+                    (fun _ _ _ hc => by cases hc; exact ⟨G, EnginePost.refl hinv, (fun _ h => by cases h; rfl), (fun _ hf => by cases hf)⟩),
                     fun _ _ hc => by cases hc⟩
               | _ =>
                 cases Result.ok_injective hs1'; cases Result.ok_injective hs1
@@ -605,7 +598,7 @@ theorem congruent_step_step {W : World} {fs : Proof.Core.Functions}
               cases hs2
               refine ⟨(fun _ _ hc => by cases hc), fun r' _ _ hc => ?_⟩
               cases hc
-              exact ⟨G, hp1, fun b hb => by cases hb; rfl⟩
+              exact ⟨G, hp1, (fun b hb => by cases hb; rfl), (fun _ hf => by cases hf)⟩
           | inr s3 =>
             cases s3 with
             | inl t =>
@@ -626,8 +619,8 @@ theorem congruent_step_step {W : World} {fs : Proof.Core.Functions}
           obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
           refine ⟨G1, hp1, ?_⟩
           cases r' with
-          | Err _ => trivial
-          | Ok b => intro hb; exact absurd (hfalse b rfl) (by rw [hb]; decide)
+          | Err _ => receipt
+          | Ok b => intro hb; exact absurd (hfalse.1 b rfl) (by rw [hb]; decide)
         | inl p =>
           rcases p with ⟨self1, bud1⟩
           obtain ⟨G1, hp1, hhead⟩ := hs2Spec.1 self1 bud1 rfl
@@ -727,8 +720,8 @@ theorem congruent_step_step {W : World} {fs : Proof.Core.Functions}
               obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
               refine ⟨G2, hp1.trans hp2, ?_⟩
               cases r' with
-              | Err _ => trivial
-              | Ok b => intro hb; exact absurd (hfalse b rfl) (by rw [hb]; decide)
+              | Err _ => receipt
+              | Ok b => intro hb; exact absurd (hfalse.1 b rfl) (by rw [hb]; decide)
     | _ =>
       cases Result.ok_injective hs0
       obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
@@ -752,7 +745,7 @@ theorem congruent_step_step {W : World} {fs : Proof.Core.Functions}
       cases r1 with
       | Err e1 =>
         obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-        exact ⟨G1, hp1, trivial⟩
+        exact ⟨G1, hp1, (by receipt)⟩
       | Ok dxV =>
         obtain ⟨dx, hdxR, hdxSc, hdxU, hdxEv⟩ := hdom1Post
         have hyA1 : (G1.handles.val y).Allows Δ := by rw [hp1.ghost.valOrigin hyR]; exact hyA
@@ -763,7 +756,7 @@ theorem congruent_step_step {W : World} {fs : Proof.Core.Functions}
         cases r2 with
         | Err e2 =>
           obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-          exact ⟨G2, hp12, trivial⟩
+          exact ⟨G2, hp12, (by receipt)⟩
         | Ok dyV =>
           obtain ⟨dy, hdyR, hdySc, hdyU, hdyEv⟩ := hdom2Post
           have huDx2 : UsableBy oJoin (G2.handles.val dxV) := by
@@ -780,7 +773,7 @@ theorem congruent_step_step {W : World} {fs : Proof.Core.Functions}
           cases r3 with
           | Err e3 =>
             obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-            exact ⟨G3, hp13, trivial⟩
+            exact ⟨G3, hp13, (by receipt)⟩
           | Ok bDom =>
             cases bDom with
             | false =>
@@ -808,7 +801,7 @@ theorem congruent_step_step {W : World} {fs : Proof.Core.Functions}
               have hp14 := hp13.trans hp4
               refine ⟨G4, hp14, ?_⟩
               cases r4 with
-              | Err _ => trivial
+              | Err _ => receipt
               | Ok bBody =>
                 intro hbBody
                 obtain ⟨bx, by', hbxEv, hbyEv, hcgBody⟩ := hunderPost hbBody
@@ -868,7 +861,7 @@ theorem congruent_step_step {W : World} {fs : Proof.Core.Functions}
       cases r1 with
       | Err e1 =>
         obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-        exact ⟨G1, hp1, trivial⟩
+        exact ⟨G1, hp1, (by receipt)⟩
       | Ok dxV =>
         obtain ⟨dx, hdxR, hdxSc, hdxU, hdxEv⟩ := hdom1Post
         have hyA1 : (G1.handles.val y).Allows Δ := by rw [hp1.ghost.valOrigin hyR]; exact hyA
@@ -879,7 +872,7 @@ theorem congruent_step_step {W : World} {fs : Proof.Core.Functions}
         cases r2 with
         | Err e2 =>
           obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-          exact ⟨G2, hp12, trivial⟩
+          exact ⟨G2, hp12, (by receipt)⟩
         | Ok dyV =>
           obtain ⟨dy, hdyR, hdySc, hdyU, hdyEv⟩ := hdom2Post
           have huDx2 : UsableBy oJoin (G2.handles.val dxV) := by
@@ -896,7 +889,7 @@ theorem congruent_step_step {W : World} {fs : Proof.Core.Functions}
           cases r3 with
           | Err e3 =>
             obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-            exact ⟨G3, hp13, trivial⟩
+            exact ⟨G3, hp13, (by receipt)⟩
           | Ok bDom =>
             cases bDom with
             | false =>
@@ -924,7 +917,7 @@ theorem congruent_step_step {W : World} {fs : Proof.Core.Functions}
               have hp14 := hp13.trans hp4
               refine ⟨G4, hp14, ?_⟩
               cases r4 with
-              | Err _ => trivial
+              | Err _ => receipt
               | Ok bBody =>
                 intro hbBody
                 obtain ⟨bx, by', hbxEv, hbyEv, hcgBody⟩ := hunderPost hbBody
@@ -1065,13 +1058,14 @@ theorem congruent_body_step {W : World} {fs : Proof.Core.Functions}
     · simp only [hbud0, ↓reduceIte] at h
       obtain ⟨bud1, _, h⟩ := bind_eq_ok h
       obtain ⟨⟨r1, self1⟩, hsc, h⟩ := bind_eq_ok h
-      obtain ⟨hself1Eq, hscSound⟩ := Inv.of_same_closure hinv hxR hyR hsc
-      subst hself1Eq
+      obtain ⟨hpSc, hokSc, hfiSc, hscSound⟩ := Inv.of_same_closure hinv hxR hyR hsc
       cases r1 with
       | Err e1 =>
         obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-        exact ⟨G, EnginePost.refl hinv, trivial⟩
+        exact ⟨G, hpSc, hfiSc e1 rfl⟩
       | Ok bSc =>
+        have hself1Eq := hokSc bSc rfl
+        subst hself1Eq
         cases bSc with
         | true =>
           obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
@@ -1131,13 +1125,14 @@ theorem congruent_fn_step {W : World} {fs : Proof.Core.Functions}
       | none =>
         simp only [core.option.Option.is_some] at h
         obtain ⟨⟨r1, self1⟩, hsc, h⟩ := bind_eq_ok h
-        obtain ⟨hself1Eq, hscSound⟩ := Inv.of_same_closure hinv hxR hyR hsc
-        subst hself1Eq
+        obtain ⟨hpSc, hokSc, hfiSc, hscSound⟩ := Inv.of_same_closure hinv hxR hyR hsc
         cases r1 with
         | Err e1 =>
           obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-          exact ⟨G, EnginePost.refl hinv, trivial⟩
+          exact ⟨G, hpSc, hfiSc e1 rfl⟩
         | Ok bSc =>
+          have hself1Eq := hokSc bSc rfl
+          subst hself1Eq
           cases bSc with
           | true =>
             obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
@@ -1155,11 +1150,15 @@ theorem congruent_fn_step {W : World} {fs : Proof.Core.Functions}
               cases r2 with
               | Err e2 =>
                 obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-                exact ⟨G2, hp2, trivial⟩
+                exact ⟨G2, hp2, (by receipt)⟩
               | Ok val1 =>
                 obtain ⟨s', hs', h⟩ := bind_eq_ok h
                 obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-                have hrec := record_congruence_spec hp2.inv hs' (fun hval => by
+                have live : key ≠ core.num.U64.MAX := by
+                  rcases hKeyOrd with ⟨_, hxy⟩ | ⟨_, hyx⟩
+                  · exact table_key_pair_live hxy (.inl (val_read_lt_max hinv.clearable hxR))
+                  · exact table_key_pair_live hyx (.inl (val_read_lt_max hinv.clearable hyR))
+                have hrec := record_congruence_spec hp2.inv live hs' (fun hval => by
                   have hBody := hstepPost hval
                   have hConvXY : ConversionEvidence W G2.locals ((G2.handles.val x).join (G2.handles.val y)) ax ay := by
                     rw [hp2.ghost.valOrigin hxR, hp2.ghost.valOrigin hyR]

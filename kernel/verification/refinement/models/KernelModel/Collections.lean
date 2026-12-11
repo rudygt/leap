@@ -15,7 +15,6 @@ set_option maxRecDepth 2048
 noncomputable section
 open Classical
 
-
 namespace KernelModel
 
 namespace FiniteMap
@@ -171,9 +170,16 @@ def iterPosition (f : core.ops.function.FnMut F T Bool) : F → List T → Resul
       let (p, rest) ← iterPosition f c xs
       match p with
       | none => ok (none, rest)
-      | some n => do let n ← n + 1#usize; ok (some n, rest)
+      | some n => ok (some (Usize.wrapping_add n 1#usize), rest)
 
 end KernelModel
+
+/-- The value of the sealed stand-in `std.collections.hash.map.HashMap.capacity`. -/
+def std.collections.hash.map.HashMap.capacity.source {K : Type _} {V : Type _} {S : Type _} {A : Type _} (m : std.collections.hash.map.HashMap K V S A) : Result Std.Usize :=
+  ok (KernelModel.mapCapacity m)
+
+/-- The opaque carrier of `std.collections.hash.map.HashMap.capacity`'s value: the kernel cannot unfold `std.collections.hash.map.HashMap.capacity` past it. -/
+opaque std.collections.hash.map.HashMap.capacity.sealed {K : Type _} {V : Type _} {S : Type _} {A : Type _} (m : std.collections.hash.map.HashMap K V S A) : {r : Result Std.Usize // r = @std.collections.hash.map.HashMap.capacity.source K V S A m} := ⟨_, rfl⟩
 
 -- External collection entry points.
 /-- [std::collections::hash::map::{std::collections::hash::map::HashMap<K, V, S, A>}::capacity]:
@@ -182,10 +188,13 @@ end KernelModel
     Visibility: public -/
 @[rust_fun
   "std::collections::hash::map::{std::collections::hash::map::HashMap<@K, @V, @S, @A>}::capacity"]
-def std.collections.hash.map.HashMap.capacity
-  {K : Type _} {V : Type _} {S : Type _} {A : Type _} :
-  std.collections.hash.map.HashMap K V S A → Result Std.Usize :=
-  fun m => ok (KernelModel.mapCapacity m)
+def std.collections.hash.map.HashMap.capacity {K : Type _} {V : Type _} {S : Type _} {A : Type _} (m : std.collections.hash.map.HashMap K V S A) : Result Std.Usize :=
+  (@std.collections.hash.map.HashMap.capacity.sealed K V S A m).1
+
+/-- `std.collections.hash.map.HashMap.capacity` is its value, as functions. -/
+theorem std.collections.hash.map.HashMap.capacity.eq_source : @std.collections.hash.map.HashMap.capacity = @std.collections.hash.map.HashMap.capacity.source := by
+  funext K V S A m
+  exact (@std.collections.hash.map.HashMap.capacity.sealed K V S A m).2
 
 /-- [std::collections::hash::map::{std::collections::hash::map::HashMap<K, V, S, A>}::iter]:
     Source: '/rustc/library/std/src/collections/hash/map.rs', lines 675:4-675:40
@@ -564,6 +573,17 @@ def rustc_hash.FxBuildHasher.Insts.CoreHashBuildHasherFxHasher.build_hasher
   : rustc_hash.FxBuildHasher → Result rustc_hash.FxHasher :=
   fun _ => ok ⟨[]⟩
 
+@[rust_fun "rustc_hash::{core::hash::BuildHasher<rustc_hash::FxBuildHasher, rustc_hash::FxHasher>}::hash_one"]
+def rustc_hash.FxBuildHasher.Insts.CoreHashBuildHasherFxHasher.hash_one
+  {T : Type _} (corehashHashInst : core.hash.Hash T)
+  (corehashHasherFxHasherInst : core.hash.Hasher rustc_hash.FxHasher) :
+  rustc_hash.FxBuildHasher → T → Result Std.U64 :=
+  fun bh value => do
+    let h ← rustc_hash.FxBuildHasher.Insts.CoreHashBuildHasherFxHasher.build_hasher bh
+    let h ← corehashHashInst.hash corehashHasherFxHasherInst value h
+    corehashHasherFxHasherInst.finish h
+
+
 /-- [smallvec::{smallvec::SmallVec<A, Clause0_Item>}::new]:
     Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smallvec-1.16.4/src/lib.rs', lines 849:4-849:31
     Name pattern: [smallvec::{smallvec::SmallVec<@A, @Clause0_Item>}::new]
@@ -887,7 +907,6 @@ def ArrayT4.Insts.SmallvecArray.size (T : Type _) : Result Std.Usize :=
 def ArrayT16.Insts.SmallvecArray.size (T : Type _) : Result Std.Usize :=
   ok 16#usize
 
-
 namespace KernelModel
 
 /-- Lawfulness required for the identity-key specifications. It is a hypothesis about the translated Rust comparison, not an axiom about arbitrary Eq dictionaries. -/
@@ -1155,7 +1174,7 @@ namespace KernelModel
 
 @[step] theorem map_capacity_spec (m : std.collections.hash.map.HashMap K V S A) :
     std.collections.hash.map.HashMap.capacity m ⦃ n => m.contents.entries.length ≤ n.val ⦄ := by
-  simpa [std.collections.hash.map.HashMap.capacity] using mapCapacity_bound m
+  simpa [std.collections.hash.map.HashMap.capacity.eq_source, std.collections.hash.map.HashMap.capacity.source] using mapCapacity_bound m
 
 @[step] theorem map_clear_spec (m : std.collections.hash.map.HashMap K V S A) :
     std.collections.hash.map.HashMap.clear m
@@ -1226,3 +1245,96 @@ def std.collections.hash.set.HashSet.Insts.CoreCloneClone.clone
   let map ← std.collections.hash.map.HashMap.Insts.CoreCloneClone.clone
     cloneT { clone := fun x => ok x, clone_from := fun _ source => ok source } cloneS cloneA set.map
   ok ⟨map⟩
+
+@[rust_fun "std::collections::hash::set::{std::collections::hash::set::HashSet<@T, @S, @A>}::len"]
+def std.collections.hash.set.HashSet.len {T S A : Type _} (set : std.collections.hash.set.HashSet T S A) :
+    Result Usize := std.collections.hash.map.HashMap.len set.map
+
+@[rust_fun "std::collections::hash::map::{core::iter::traits::collect::IntoIterator<&'a std::collections::hash::map::HashMap<@K, @V, @S, @A>, (&'a @K, &'a @V), std::collections::hash::map::Iter<'a, @K, @V>>}::into_iter"]
+def SharedAHashMap.Insts.CoreIterTraitsCollectIntoIteratorPairSharedAKSharedAVIter.into_iter
+    {K V S A : Type _} (map : std.collections.hash.map.HashMap K V S A) :
+    Result (std.collections.hash.map.Iter K V) := std.collections.hash.map.HashMap.iter map
+
+@[rust_fun "std::collections::hash::map::{std::collections::hash::map::HashMap<@K, @V, @S, @A>}::keys"]
+def std.collections.hash.map.HashMap.keys
+    {K V S A : Type _} (map : std.collections.hash.map.HashMap K V S A) :
+    Result (std.collections.hash.map.Keys K V) :=
+  ok ⟨(KernelModel.mapOrder map).map Prod.fst⟩
+
+@[rust_fun "std::collections::hash::map::{core::iter::traits::iterator::Iterator<std::collections::hash::map::Keys<'a, @K, @V>, &'a @K>}::next"]
+def std.collections.hash.map.Keys.Insts.CoreIterTraitsIteratorIteratorSharedAK.next
+    {K V : Type _} (it : std.collections.hash.map.Keys K V) :
+    Result ((Option K) × (std.collections.hash.map.Keys K V)) :=
+  match it.remaining with
+  | [] => ok (none, it)
+  | x :: xs => ok (some x, ⟨xs⟩)
+
+@[rust_fun "std::collections::hash::set::{std::collections::hash::set::HashSet<@T, @S, @A>}::clear"]
+def std.collections.hash.set.HashSet.clear
+    {T S A : Type _} (set : std.collections.hash.set.HashSet T S A) :
+    Result (std.collections.hash.set.HashSet T S A) := do
+  let m ← std.collections.hash.map.HashMap.clear set.map
+  ok ⟨m⟩
+
+@[rust_fun "std::collections::hash::set::{core::iter::traits::collect::IntoIterator<&'a std::collections::hash::set::HashSet<@T, @S, @A>, &'a @T, std::collections::hash::set::Iter<'a, @T>>}::into_iter"]
+def SharedAHashSet.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
+    {T S A : Type _} (set : std.collections.hash.set.HashSet T S A) :
+    Result (std.collections.hash.set.Iter T) :=
+  ok ⟨KernelModel.setOrder set⟩
+
+@[rust_fun "std::collections::hash::set::{core::iter::traits::iterator::Iterator<std::collections::hash::set::Iter<'a, @K>, &'a @K>}::next"]
+def std.collections.hash.set.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAK.next
+    {K : Type _} (it : std.collections.hash.set.Iter K) :
+    Result ((Option K) × (std.collections.hash.set.Iter K)) :=
+  match it.remaining with
+  | [] => ok (none, it)
+  | x :: xs => ok (some x, ⟨xs⟩)
+
+@[rust_fun "alloc::collections::vec_deque::{alloc::collections::vec_deque::VecDeque<@T, alloc::alloc::Global>}::new"]
+def alloc.collections.vec_deque.VecDequeTGlobal.new (T : Type _) :
+    Result (alloc.collections.vec_deque.VecDeque T alloc.alloc.Global) :=
+  ok ⟨[]⟩
+
+@[rust_fun "alloc::collections::vec_deque::{alloc::collections::vec_deque::VecDeque<@T, @A>}::push_back"]
+def alloc.collections.vec_deque.VecDeque.push_back
+    {T A : Type _} (q : alloc.collections.vec_deque.VecDeque T A) (x : T) :
+    Result (alloc.collections.vec_deque.VecDeque T A) :=
+  ok ⟨q.items ++ [x]⟩
+
+@[rust_fun "alloc::collections::vec_deque::{alloc::collections::vec_deque::VecDeque<@T, @A>}::pop_front"]
+def alloc.collections.vec_deque.VecDeque.pop_front
+    {T A : Type _} (q : alloc.collections.vec_deque.VecDeque T A) :
+    Result ((Option T) × (alloc.collections.vec_deque.VecDeque T A)) :=
+  match q.items with
+  | [] => ok (none, q)
+  | x :: xs => ok (some x, ⟨xs⟩)
+
+@[rust_fun "smallvec::{smallvec::SmallVec<@A>}::as_slice"]
+def smallvec.SmallVec.as_slice
+    {A Clause0_Item : Type _} (_ : smallvec.Array A Clause0_Item)
+    (v : smallvec.SmallVec A Clause0_Item) : Result (Slice Clause0_Item) :=
+  ok v.data.slice
+
+@[rust_fun "smallvec::{smallvec::SmallVec<@A>}::into_vec"]
+def smallvec.SmallVec.into_vec
+    {A Clause0_Item : Type _} (_ : smallvec.Array A Clause0_Item)
+    (v : smallvec.SmallVec A Clause0_Item) : Result (alloc.vec.Vec Clause0_Item) :=
+  ok v.data
+
+@[rust_fun "alloc::string::{core::convert::AsRef<alloc::string::String, std::ffi::os_str::OsStr>}::as_ref"]
+def alloc.string.String.Insts.CoreConvertAsRefOsStr.as_ref (s : String) :
+    Result std.ffi.os_str.OsStr := do
+  let bytes ← alloc.string.String.as_bytes s
+  ok ⟨bytes.val⟩
+
+@[rust_fun "std::ffi::os_str::{std::ffi::os_str::OsStr}::to_os_string"]
+def std.ffi.os_str.OsStr.to_os_string (s : std.ffi.os_str.OsStr) :
+    Result std.ffi.os_str.OsString :=
+  ok ⟨s.bytes⟩
+
+@[rust_fun "std::ffi::os_str::{std::ffi::os_str::OsString}::push"]
+def std.ffi.os_str.OsString.push
+    {T : Type _} (asRef : core.convert.AsRef T std.ffi.os_str.OsStr)
+    (dst : std.ffi.os_str.OsString) (s : T) : Result std.ffi.os_str.OsString := do
+  let src ← asRef.as_ref s
+  ok ⟨dst.bytes ++ src.bytes⟩

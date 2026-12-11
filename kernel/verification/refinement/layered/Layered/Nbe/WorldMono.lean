@@ -264,7 +264,7 @@ theorem ProjStuck.mono_world (hX : WorldExtends W W') {s : CVal} {n : Std.U32} {
     exact ⟨d, hX.decl _ _ h1, h2⟩
   all_goals exact h
 
-theorem NativeResult.mono_world (hX : WorldExtends W W') {op : nbe.NatOp} {x y : Nat} {r : CVal}
+theorem NativeResult.mono_world (hX : WorldExtends W W') {op : native.Op} {x y : Nat} {r : CVal}
     (h : NativeResult W op x y r) : NativeResult W' op x y r := by
   cases op <;> simp only [NativeResult] at h ⊢ <;> try exact h
   all_goals
@@ -341,10 +341,8 @@ theorem Derives.mono_world {W : World} {Δ : Ctx} {f : Form} (h : Derives W Δ f
   | strCons _ h2 h3 h4 h5 h6 h7 _ _ _ _ _ ih1 ih2 ih3 ih4 ih5 ih6 =>
     intro _ hX; exact .strCons (ih1 hX) (by wm hX h2) (by wm hX h3) (by wm hX h4) (by wm hX h5) (by wm hX h6) (by wm hX h7) (ih2 hX) (ih3 hX) (ih4 hX) (ih5 hX) (fun hc => ih6 hc hX)
   | strCtor h1 _ h3 h4 _ ih1 ih2 => intro _ hX; exact .strCtor (by wm hX h1) (ih1 hX) (by wm hX h3) (by wm hX h4) (ih2 hX)
-  | stringIO h1 h2 => intro _ hX; exact .stringIO (by wm hX h1) (by wm hX h2)
+  | stringIO h1 h2 h3 => intro _ hX; exact .stringIO (by wm hX h1) (by wm hX h2) (by wm hX h3)
   | stringFullSchema h1 h2 h3 => intro _ hX; exact .stringFullSchema (by wm hX h1) (by wm hX h2) (by wm hX h3)
-  | stringFull h1 h2 h3 h4 h5 h6 _ h8 h9 _ _ _ _ ih1 ih2 ih3 ih4 ih5 =>
-    intro _ hX; exact .stringFull (by wm hX h1) (by wm hX h2) (by wm hX h3) (by wm hX h4) (by wm hX h5) (by wm hX h6) (ih1 hX) (by wm hX h8) (by wm hX h9) (ih2 hX) (ih3 hX) (fun hd => ih4 hd hX) (fun hd => ih5 hd hX)
   | asNatLit _ ih => intro _ hX; exact .asNatLit (ih hX)
   | asNatZero _ h2 ih => intro _ hX; exact .asNatZero (ih hX) (by wm hX h2)
   | asNatSucc _ h2 _ ih1 ih2 => intro _ hX; exact .asNatSucc (ih1 hX) (by wm hX h2) (ih2 hX)

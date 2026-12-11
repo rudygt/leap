@@ -76,6 +76,9 @@ for p in lake lean leanc leanchecker leanmake leanpkg; do [ -e $H/.elan/bin/$p ]
 if [ ! -x $H/.cargo/bin/rustup ]; then
   curl -sSf https://sh.rustup.rs | sh -s -- -y -q --default-toolchain 1.100.0 --component llvm-tools --no-modify-path
 fi
+# The clone remote-run, probes and sessions push revisions into: one made shallow (the saved snapshot's) takes a push
+# that moves its shallow boundary.
+[ ! -d $H/code/leap/.git ] || git -C $H/code/leap config receive.shallowUpdate true
 mkdir -p $H/.local/remote-bin $H/code/leap-scratch
 # Lake's artifact cache of the kernel's proof builds (LAKE_CACHE_DIR=$H/.cache/rk-lake on the host): a snapshot drops
 # ~/.cache, so it lives in $H/rk-lake.

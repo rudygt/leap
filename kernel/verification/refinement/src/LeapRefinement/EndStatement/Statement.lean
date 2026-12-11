@@ -166,21 +166,6 @@ inductive PeelTeleDenotes {ζ : Sigs} (E : Env ζ) {pre : punitEnv.as ⟶ E.as}
       ExprDenotes E .all B arenas.nodes arenas.levels ps hnodup Ξ (fun _ => none) v V →
       PeelTeleDenotes E B arenas ps hnodup (bs ++ [.inr (t, v)]) (Ξ.snocLet A V)
 
-/-- Well-formedness of a `LocalTele` under `E`: at each prefix `A[σ]` is a type and a `let`
-has `v[σ] : A[σ]`, with `σ = Ξ.letSubst` at that prefix (§4.1 line 378). -/
-inductive LocalTeleWF {ζ : Sigs} (E : Env ζ) {ℓ : Nat} :
-    {n m : Nat} → LocalTele ζ ℓ n m → Prop where
-  | nil : LocalTeleWF E .nil
-  | snocVar {n m} {Ξ : LocalTele ζ ℓ n m} {A} {u : Level ℓ} :
-      LocalTeleWF E Ξ →
-      E[Ξ.toCtx] ⊢ A.subst Ξ.letSubst : .sort u →
-      LocalTeleWF E (Ξ.snocVar A)
-  | snocLet {n m} {Ξ : LocalTele ζ ℓ n m} {A v} {u : Level ℓ} :
-      LocalTeleWF E Ξ →
-      E[Ξ.toCtx] ⊢ A.subst Ξ.letSubst : .sort u →
-      E[Ξ.toCtx] ⊢ v.subst Ξ.letSubst : A.subst Ξ.letSubst →
-      LocalTeleWF E (Ξ.snocLet A v)
-
 /-- Exact domain-by-domain comparison of the `n` returned Π/λ binder domains `doms` (in
 `postArenas`) against the `n` peeled source binders of `Ξ` (`ideas/kernel-end-statement.md` §4.1).
 Each returned domain `d` is read in `postArenas`
@@ -261,6 +246,67 @@ def QueryPost (W : World) (epoch eventIdx : Nat)
                 W.E[Ξ.toCtx] ⊢ e₁.subst Ξ.letSubst ≡ e₂.subst Ξ.letSubst : T
         | .defEq, .flag false => True
         | _, _ => False
+
+/-! ### Physical equations of the M4 inspections and view naming (§1.3) -/
+
+/-- Physical lookup of key `n` in a `U32`-keyed storage map through the extracted lookup. -/
+noncomputable def lookupU32Key {V : Type} [MapRecord (U32 × V)] (m : Kernel.storage.Map U32 V) (n : U32) :
+    Result (Option V) :=
+  Kernel.storage.Map.get
+    Kernel.U32.Insts.CoreHashHash
+    core.cmp.EqU32
+    Kernel.U32.Insts.Leap_kernelStorageStableHash
+    Kernel.U32.Insts.CoreHashHash
+    core.cmp.EqU32
+    Kernel.U32.Insts.Leap_kernelStorageStableHash
+    (Kernel.core.borrow.Borrow.Blanket U32)
+    MapRecord.record
+    m n
+
+/-- The current view routes display name `n` to `c`: its view-local copy, else `n` itself. -/
+def RoutesTo (inp : Kernel.parse.Input) (n c : U32) : Prop :=
+  lookupU32Key inp.views.«local» n = Result.ok (some c) ∨
+  (lookupU32Key inp.views.«local» n = Result.ok none ∧ c = n)
+
+/-- `n` is neither a recorded nor a minted copy in `inp`'s views. -/
+def NotCopy (inp : Kernel.parse.Input) (n : U32) : Prop :=
+  lookupU32Key inp.views.copy_of n = Result.ok none ∧ lookupU32Key inp.views.minted n = Result.ok none
+
+/-- `r` is the display name of `n` (`parse/views.rs:826-848`): a copy's original, also inside the
+names derived from a copy, read in the views of `inp` with the names keyed by `keys` after the
+call. -/
+inductive DisplayOf (inp : Kernel.parse.Input) (keys : Nat → Option Kernel.env.NameKey) :
+    U32 → U32 → Prop where
+  | copy {n d} : lookupU32Key inp.views.copy_of n = Result.ok (some d) → DisplayOf inp keys n d
+  | minted {n d} : lookupU32Key inp.views.copy_of n = Result.ok none →
+      lookupU32Key inp.views.minted n = Result.ok (some d) → DisplayOf inp keys n d
+  | root {n} : NotCopy inp n → keys n.val = some .Root → DisplayOf inp keys n n
+  | strSame {n p s} : NotCopy inp n → keys n.val = some (.Str p s) → DisplayOf inp keys p p →
+      DisplayOf inp keys n n
+  | strNew {n p s p' r} : NotCopy inp n → keys n.val = some (.Str p s) → DisplayOf inp keys p p' →
+      p' ≠ p → keys r.val = some (.Str p' s) → DisplayOf inp keys n r
+  | numSame {n p k} : NotCopy inp n → keys n.val = some (.Num p k) → DisplayOf inp keys p p →
+      DisplayOf inp keys n n
+  | numNew {n p k p' r} : NotCopy inp n → keys n.val = some (.Num p k) → DisplayOf inp keys p p' →
+      p' ≠ p → keys r.val = some (.Num p' k) → DisplayOf inp keys n r
+
+/-- The value an inspection returns, read from the input's physical cells and maps. -/
+def InspectSpec (inp : Kernel.parse.Input) : (op : InspectOp) → op.Ret → Prop
+  | .getDecl n, .Ok d => lookupDeclInMap inp.env.decls n = Result.ok (some d)
+  | .getDecl n, .Err _ => lookupDeclInMap inp.env.decls n = Result.ok none
+  | .nameKey n, k => arenaCell inp.env.name_keys n.val = some k
+  | .nameText n, t => arenaCell inp.env.names n.val = some t
+  | .nameCount, c => c.val = arenaLen inp.env.names
+  | .getLevel l, u => arenaCell inp.t.u.levels l.val = some u
+  | .getNode e, x => termCell inp.t.scope e.val = some x
+  | .termCounts, c => c.1.val = arenaLen inp.t.scope.packed ∧ c.2.val = arenaLen inp.t.u.levels
+  | .visibleConstant n, c => RoutesTo inp n c
+  | .declared n, r => r = true ↔ ∃ c d, RoutesTo inp n c ∧
+      lookupDeclInMap inp.env.decls c = Result.ok (some d) ∧
+      Kernel.parse.views.ModuleViews.visible inp.views c = Result.ok true
+  | .repeated n, r => r = true ↔ (∃ v, lookupU32Key inp.views.copies n = Result.ok (some v)) ∨
+      ∃ c, lookupU32Key inp.views.«local» n = Result.ok (some c)
+  | .viewGeneration, g => g = inp.views.generation
 
 /-! ### §4.1 Unconditional physical accounting `PhysicalAt` and semantic `ExactAt` (Block 6) -/
 
@@ -393,17 +439,17 @@ Stated directly as the specified structural fold rather than re-invoking the ext
 `Fingerprints.expr` implementation. -/
 inductive SpecFpExpr (preInp : Kernel.parse.Input) : U32 → Nat → Prop where
   | bound {e i} :
-      arenaCell preInp.t.scope.nodes e.val = some (.Bound i) →
+      termCell preInp.t.scope e.val = some (.Bound i) →
       SpecFpExpr preInp e (specFpAbsorb (specFpAbsorb specFpSeed 10) (UInt64.ofNat i.val))
   | free {e i} :
-      arenaCell preInp.t.scope.nodes e.val = some (.Free i) →
+      termCell preInp.t.scope e.val = some (.Free i) →
       SpecFpExpr preInp e (specFpAbsorb (specFpAbsorb specFpSeed 11) (UInt64.ofNat i.val))
   | sort {e l hl} :
-      arenaCell preInp.t.scope.nodes e.val = some (.«Sort» l) →
+      termCell preInp.t.scope e.val = some (.«Sort» l) →
       SpecFpLevel (arenaCell preInp.env.name_keys) (arenaCell preInp.t.u.levels) l hl →
       SpecFpExpr preInp e (specFpAbsorbWide (specFpAbsorb specFpSeed 12) hl)
   | const {e n us hid hls} :
-      arenaCell preInp.t.scope.nodes e.val = some (.Const n us) →
+      termCell preInp.t.scope e.val = some (.Const n us) →
       SpecFpConstId preInp n hid →
       List.Forall₂ (SpecFpLevel (arenaCell preInp.env.name_keys) (arenaCell preInp.t.u.levels))
         (UniverseArgs.toList us) hls →
@@ -412,39 +458,39 @@ inductive SpecFpExpr (preInp : Kernel.parse.Input) : U32 → Nat → Prop where
           (specFpAbsorb (specFpAbsorbWide (specFpAbsorb specFpSeed 13) hid)
             (UInt64.ofNat (UniverseArgs.toList us).length)))
   | app {e a b ha hb} :
-      arenaCell preInp.t.scope.nodes e.val = some (.App a b) →
+      termCell preInp.t.scope e.val = some (.App a b) →
       SpecFpExpr preInp a ha →
       SpecFpExpr preInp b hb →
       SpecFpExpr preInp e (specFpAbsorbWide (specFpAbsorbWide (specFpAbsorb specFpSeed 14) ha) hb)
   | lam {e a b ha hb} :
-      arenaCell preInp.t.scope.nodes e.val = some (.Lam a b) →
+      termCell preInp.t.scope e.val = some (.Lam a b) →
       SpecFpExpr preInp a ha →
       SpecFpExpr preInp b hb →
       SpecFpExpr preInp e (specFpAbsorbWide (specFpAbsorbWide (specFpAbsorb specFpSeed 15) ha) hb)
   | pi {e a b ha hb} :
-      arenaCell preInp.t.scope.nodes e.val = some (.Pi a b) →
+      termCell preInp.t.scope e.val = some (.Pi a b) →
       SpecFpExpr preInp a ha →
       SpecFpExpr preInp b hb →
       SpecFpExpr preInp e (specFpAbsorbWide (specFpAbsorbWide (specFpAbsorb specFpSeed 16) ha) hb)
   | letE {e a b c ha hb hc} :
-      arenaCell preInp.t.scope.nodes e.val = some (.Let a b c) →
+      termCell preInp.t.scope e.val = some (.Let a b c) →
       SpecFpExpr preInp a ha →
       SpecFpExpr preInp b hb →
       SpecFpExpr preInp c hc →
       SpecFpExpr preInp e
         (specFpAbsorbWide (specFpAbsorbWide (specFpAbsorbWide (specFpAbsorb specFpSeed 17) ha) hb) hc)
   | proj {e n i a hid ha} :
-      arenaCell preInp.t.scope.nodes e.val = some (.Proj n i a) →
+      termCell preInp.t.scope e.val = some (.Proj n i a) →
       SpecFpConstId preInp n hid →
       SpecFpExpr preInp a ha →
       SpecFpExpr preInp e
         (specFpAbsorbWide (specFpAbsorb (specFpAbsorbWide (specFpAbsorb specFpSeed 18) hid)
           (UInt64.ofNat i.val)) ha)
   | natLit {e n} :
-      arenaCell preInp.t.scope.nodes e.val = some (.Nat n) →
+      termCell preInp.t.scope e.val = some (.Nat n) →
       SpecFpExpr preInp e (specFpAbsorbNat (specFpAbsorb specFpSeed 19) n.val)
   | strLit {e s} :
-      arenaCell preInp.t.scope.nodes e.val = some (.Str s) →
+      termCell preInp.t.scope e.val = some (.Str s) →
       SpecFpExpr preInp e (specFpAbsorbBytes (specFpAbsorb specFpSeed 20) s.toUTF8.toList)
 
 /-- Independent 128-bit structural fingerprint relation `fingerprint(preInp, v) = some f`
@@ -480,7 +526,7 @@ def PhysicalAt (p : RustPrefix) : Obs → Prop
         arenaCell inp.t.u.levels ret.val = some u
     | ⟨.node iid e, _, ret, post, _⟩ =>
       ∃ inp, post.inputs iid = some inp ∧
-        arenaCell inp.t.scope.nodes ret.val = some e
+        termCell inp.t.scope ret.val = some e
     | ⟨.declare iid _, _, .Ok (), post, obs⟩ =>
       ∃ inp, post.inputs iid = some inp ∧
         obs.removedKeys = [] ∧
@@ -518,6 +564,20 @@ def PhysicalAt (p : RustPrefix) : Obs → Prop
       ∃ inp, post.inputs iid = some inp ∧ drained inp
     | ⟨.defEqUnder iid _ _ _ _, _, .Err _, post, _⟩ =>
       ∃ inp, post.inputs iid = some inp
+    | ⟨.inspect iid op, _, ret, post, _⟩ =>
+      ∃ inp, post.inputs iid = some inp ∧ InspectSpec inp op ret
+    | ⟨.viewOp iid (.declarationName n), _, ret, post, _⟩ =>
+      ∃ inp, post.inputs iid = some inp ∧ RoutesTo inp n ret
+    | ⟨.viewOp iid (.displayName n), pre, ret, post, _⟩ =>
+      ∃ inp0 inp, pre.inputs iid = some inp0 ∧ post.inputs iid = some inp ∧
+        DisplayOf inp0 (arenaCell inp.env.name_keys) n ret
+    | ⟨.releaseMem iid, _, .Ok (), post, _⟩ =>
+      ∃ inp, post.inputs iid = some inp ∧ drained inp
+    | ⟨.releaseMem iid, _, .Err _, post, _⟩ =>
+      ∃ inp, post.inputs iid = some inp
+    | ⟨.takeRelease iid, pre, ret, post, _⟩ =>
+      ∃ inp0 inp, pre.inputs iid = some inp0 ∧ post.inputs iid = some inp ∧
+        ret = inp0.large_checking_release ∧ inp.large_checking_release = false
   | .currentState idx iid H _ failed arenas installedKeys =>
     ∃ ev inp,
       p[idx]? = some ev ∧
@@ -705,25 +765,25 @@ def BadTranscript (p : RustPrefix) : Prop :=
     (∃ arenas, Obs.retainedPrefix 6 iid (.fresh iid) arenas ∈ observations p)
 
 /-- Closed non-vacuity conjunct included in every milestone (`ideas/kernel-end-statement.md` §6). -/
-def M1Witnesses : Prop :=
-  (∃ p, ExecPinnedSlice p ∧ Live p ∧ GoodTranscript p) ∧
-  (∃ p, ExecPinnedSlice p ∧ Live p ∧ BadTranscript p)
+def M1Witnesses (b : BuildIdentity) : Prop :=
+  (∃ p, ExecPinned b p ∧ Live p ∧ GoodTranscript p) ∧
+  (∃ p, ExecPinned b p ∧ Live p ∧ BadTranscript p)
 
 /-! ### §4.2 Headline theorem predicate (`KernelSound`) and named weaker variant (M1–M3) -/
 
 /-- Exact M1–M3 end-statement soundness proposition `KernelSound A` (§4.2, M4 deferred). -/
-def KernelSound (A : Call → Prop) : Prop :=
-  M1Witnesses ∧ ∀ p : RustPrefix, (∀ ev ∈ p, A ev.call) → ExecPinnedSlice p → Live p →
+def KernelSound (b : BuildIdentity) (A : Call → Prop) : Prop :=
+  M1Witnesses b ∧ ∀ p : RustPrefix, (∀ ev ∈ p, A ev.call) → ExecPinned b p → Live p →
     (∀ o ∈ observations p, PhysicalAt p o) ∧
     ∀ (J : Selection p), ∃ D : WorldFamily p J, FamilyOK D
 
 /-- Named weaker positional-only variant `PositionalInductiveOnlySound A` (§3.2 line 345). -/
-def PositionalInductiveOnlySound (A : Call → Prop) : Prop :=
-  M1Witnesses ∧ ∀ p : RustPrefix, (∀ ev ∈ p, A ev.call) → ExecPinnedSlice p → Live p →
+def PositionalInductiveOnlySound (b : BuildIdentity) (A : Call → Prop) : Prop :=
+  M1Witnesses b ∧ ∀ p : RustPrefix, (∀ ev ∈ p, A ev.call) → ExecPinned b p → Live p →
     (∀ o ∈ observations p, PhysicalAt p o) ∧
     ∀ (J : Selection p), ∃ D : WorldFamily p J, FamilyOKCore false D
 
-/-! ### §5 Premises by kind: `ExtractionAndHostPremises` and `InHouseShellOps` -/
+/-! ### §5 Premises: `ExtractionAndHostPremises` -/
 
 /-- Lawfulness of a Rust `PartialEq` instance against Lean's `DecidableEq`, scoping
 `hashMapLaws`, `hashSetLaws`, and `Option.eq` to structural comparators. -/
@@ -741,13 +801,55 @@ def LawfulTotalHasher {K S H : Type} (hashI : core.hash.Hash K)
   (∀ s : S, ∃ h : H, bhI.build_hasher s = Result.ok h) ∧
   (∀ (k : K) (h : H), ∃ h' : H, hashI.hash bhI.HasherInst k h = Result.ok h')
 
+/-- Total preorder predicate on an `Ordering`-valued comparator. -/
+def TotalPreorder {K : Type} (cmp : K → K → Ordering) : Prop :=
+  (∀ a, cmp a a = .eq) ∧
+  (∀ a b, cmp a b = .lt ↔ cmp b a = .gt) ∧
+  (∀ a b c, cmp a b ≠ .gt → cmp b c ≠ .gt → cmp a c ≠ .gt)
+
+/-- Lawfulness of a Rust `Ord` instance against a total preorder `cmp`: every comparison method
+on the `Ord` dictionary and its `PartialOrd` parent (`cmp`, `partial_cmp`, `lt`, `le`, `gt`, `ge`)
+returns the matching result of `cmp`. -/
+def LawfulRustOrd {K : Type} (ord : core.cmp.Ord K) (cmp : K → K → Ordering) : Prop :=
+  TotalPreorder cmp ∧
+  ∀ a b : K,
+    ord.cmp a b = Result.ok (cmp a b) ∧
+    ord.partialOrdInst.partial_cmp a b = Result.ok (some (cmp a b)) ∧
+    ord.partialOrdInst.lt a b = Result.ok (cmp a b == .lt) ∧
+    ord.partialOrdInst.le a b = Result.ok (cmp a b != .gt) ∧
+    ord.partialOrdInst.gt a b = Result.ok (cmp a b == .gt) ∧
+    ord.partialOrdInst.ge a b = Result.ok (cmp a b != .lt)
+
+/-- `core::slice::sort_unstable_by_key`: for any pure total key closure and lawful `Ord K` instance
+over a total preorder `cmp`, a returning sort produces a permutation of the input slice pairwise
+non-descending under `cmp ∘ key` (no stability assumed). -/
+def SortUnstableByKeyLaw : Prop :=
+  ∀ {T K F : Type} (fnInst : core.ops.function.FnMut F T K) (ordInst : core.cmp.Ord K)
+    (cmp : K → K → Ordering) (key : T → K) (f : F) (s out : Slice T),
+    LawfulRustOrd ordInst cmp →
+    (∀ x : T, fnInst.call_mut f x = Result.ok (key x, f)) →
+    _root_.core.slice.Slice.sort_unstable_by_key fnInst ordInst s f = Result.ok out →
+    out.val.Perm s.val ∧ out.val.Pairwise (fun a b => cmp (key a) (key b) ≠ .gt)
+
+/-- `core::slice::sort_unstable_by`: for any pure total-preorder comparator closure `f`, a returning
+sort produces a permutation of the input slice pairwise non-descending under `cmp`. -/
+def SortUnstableByLaw : Prop :=
+  ∀ {T F : Type} (fnInst : core.ops.function.FnMut F (T × T) Ordering)
+    (cmp : T → T → Ordering) (f : F) (s out : Slice T),
+    TotalPreorder cmp →
+    (∀ a b : T, fnInst.call_mut f (a, b) = Result.ok (cmp a b, f)) →
+    _root_.core.slice.Slice.sort_unstable_by fnInst s f = Result.ok out →
+    out.val.Perm s.val ∧ out.val.Pairwise (fun a b => cmp a b ≠ .gt)
+
 /-- Closed set of operational laws for the fixed Aeneas translation and Rust/host primitive
 implementations (`ideas/kernel-end-statement.md` §5).
 
 Every field is lawful against real Rust and contains **no** typing, `EnvWF`, or batch-validity
 premise. Pure deterministic stdlib externals are additionally linked as concrete Lean definitions
 in `KernelModel.*`. -/
-structure ExtractionAndHostPremises : Prop where
+structure ExtractionAndHostPremises (b : BuildIdentity) : Prop where
+  /-- Assumes the kernel of build `b` is the image `Kernel.Funs` was extracted from. -/
+  kernelImage : b.kernel = extractedImage
   /-- Assumes `NonZeroUsize::MIN` evaluates to a `NonZeroUsize` whose `get` returns `1#usize`
   and `NonZeroUsize::get` returns a nonzero `Usize` for every `NonZeroUsize`. -/
   nonZeroUsizeLaws :
@@ -843,241 +945,16 @@ structure ExtractionAndHostPremises : Prop where
         match v.val.reverse with
         | [] => o = none ∧ v'.val = []
         | last :: initRev => o = some last ∧ v'.val = initRev.reverse)
-  /-- Assumes `num_bigint::BigUint` external arithmetic and predicate operations compute the exact
-  mathematical operations on `BigUint.val`. -/
-  bigUintArithLaws :
-    ∀ (a b : BigUint),
-      _root_.num_bigint.biguint.BigUint.Insts.CoreOpsArithAddBigUintBigUint.add a b = Result.ok ⟨a.val + b.val⟩ ∧
-      (b.val ≤ a.val →
-        _root_.num_bigint.biguint.BigUint.Insts.CoreOpsArithSubBigUintBigUint.sub a b = Result.ok ⟨a.val - b.val⟩) ∧
-      _root_.num_bigint.biguint.BigUint.Insts.CoreOpsArithMulBigUintBigUint.mul a b = Result.ok ⟨a.val * b.val⟩ ∧
-      (b.val > 0 →
-        _root_.num_bigint.biguint.BigUint.Insts.CoreOpsArithDivBigUintBigUint.div a b = Result.ok ⟨a.val / b.val⟩ ∧
-        _root_.num_bigint.biguint.BigUint.Insts.CoreOpsArithRemBigUintBigUint.rem a b = Result.ok ⟨a.val % b.val⟩) ∧
-      _root_.num_bigint.biguint.BigUint.Insts.CoreOpsBitBitAndBigUintBigUint.bitand a b = Result.ok ⟨a.val &&& b.val⟩ ∧
-      _root_.num_bigint.biguint.BigUint.Insts.CoreOpsBitBitOrBigUintBigUint.bitor a b = Result.ok ⟨a.val ||| b.val⟩ ∧
-      _root_.num_bigint.biguint.BigUint.Insts.CoreOpsBitBitXorBigUintBigUint.bitxor a b = Result.ok ⟨a.val ^^^ b.val⟩ ∧
-      _root_.num_bigint.biguint.BigUint.Insts.Num_traitsIdentitiesZero.is_zero a = Result.ok (a.val == 0) ∧
-      _root_.num_bigint.biguint.BigUint.Insts.Num_traitsIdentitiesOne.is_one a = Result.ok (a.val == 1)
-  /-- Assumes `Arc::get_mut` preserves content-equivalent copy-on-write writeback (non-pruning:
-  both `some` and `none` branches remain possible). -/
-  arcCowLaw :
-    ∀ {T : Type} (a : alloc.sync.Arc T),
-      ∀ o back, _root_.alloc.sync.Arc.get_mut alloc.alloc.Global a = Result.ok (o, back) →
-        match o with
-        | some x => x = a ∧ ∀ y, back (some y) = y
-        | none => back none = a
-
-/-! ### Interim concurrent shell operational contract (`InHouseShellOps`) -/
-
-/-- Monotone extension of frozen term/level arenas (a worker's forked `Terms` agrees with the
-batch base `tBase` on every existing node and level cell). -/
-def TermsExtend (tBase tWork : Kernel.term.Terms) : Prop :=
-  (∀ i n, arenaCell tBase.scope.nodes i = some n → arenaCell tWork.scope.nodes i = some n) ∧
-  (∀ i u, arenaCell tBase.u.levels i = some u → arenaCell tWork.u.levels i = some u)
-
-/-- Operational execution chain of one worker checking an ordered list of original job indices
-`idxs` in `batch.jobs` sequentially via the extracted `Kernel.check.check_declaration`,
-starting from store `stInit` (allowing store budget resets via `Store.release_values` /
-`Store.default` and stopping at the first error `stopErr`). Contains NO typing or `EnvWF`. -/
-inductive WorkerRunChain (tBase : Kernel.term.Terms) (env : Kernel.env.Environment)
-    (jobs : List Kernel.parse.Job) :
-    Kernel.nbe.Store → List (Fin jobs.length) → Kernel.nbe.Store →
-    Option (Fin jobs.length × KernelError) → Prop where
-  | nil {st : Kernel.nbe.Store} :
-      WorkerRunChain tBase env jobs st List.nil st none
-  | okStep {st₀ stMid stNext stEnd : Kernel.nbe.Store} {idx : Fin jobs.length}
-      {rest : List (Fin jobs.length)} {stopErr : Option (Fin jobs.length × KernelError)}
-      {tPre tPost : Kernel.term.Terms} :
-      TermsExtend tBase tPre →
-      TermsExtend tPre tPost →
-      Kernel.check.check_declaration tPre env (jobs[idx]).context st₀
-        (jobs[idx]).decl (jobs[idx]).value (jobs[idx]).«theorem» (jobs[idx]).limits =
-        Result.ok (tPost, stMid, .Ok ()) →
-      (stNext = stMid ∨
-       Kernel.nbe.Store.release_values stMid = Result.ok stNext ∨
-       Kernel.nbe.Store.Insts.CoreDefaultDefault.default = Result.ok stNext) →
-      WorkerRunChain tBase env jobs stNext rest stEnd stopErr →
-      WorkerRunChain tBase env jobs st₀ (idx :: rest) stEnd stopErr
-  | errStop {st₀ stMid : Kernel.nbe.Store} {idx : Fin jobs.length}
-      {tPre tPost : Kernel.term.Terms} {err : KernelError} :
-      TermsExtend tBase tPre →
-      TermsExtend tPre tPost →
-      Kernel.check.check_declaration tPre env (jobs[idx]).context st₀
-        (jobs[idx]).decl (jobs[idx]).value (jobs[idx]).«theorem» (jobs[idx]).limits =
-        Result.ok (tPost, stMid, .Err err) →
-      WorkerRunChain tBase env jobs st₀ List.nil stMid (some (idx, err))
-
-/-- Logical environment content preserved across `snapshot_for_checking` and `retire_snapshot`
-(`env.rs` leased-arena freeze/fork/retire): exact declaration map, name maps, checking cache,
-and cell-for-cell agreement on `names` and `name_keys` arenas (`O1`). -/
-def EnvCellsEq (e₁ e₂ : Kernel.env.Environment) : Prop :=
-  e₂.decls = e₁.decls ∧
-  e₂.name_map = e₁.name_map ∧
-  e₂.name_intern = e₁.name_intern ∧
-  e₂.checking_cache = e₁.checking_cache ∧
-  (∀ k, arenaCell e₂.names k = arenaCell e₁.names k) ∧
-  (∀ k, arenaCell e₂.name_keys k = arenaCell e₁.name_keys k)
-
-/-- Snapshot-child environment content produced by `snapshot_for_checking` (which populates
-`checking_tables` and forks leased `names`/`name_keys` arenas while preserving `decls`,
-`name_map`, and all `names`/`name_keys` cells, `O1`). -/
-def EnvSnapshotCellsEq (e₁ e₂ : Kernel.env.Environment) : Prop :=
-  e₂.decls = e₁.decls ∧
-  e₂.name_map = e₁.name_map ∧
-  (∀ k, arenaCell e₂.names k = arenaCell e₁.names k) ∧
-  (∀ k, arenaCell e₂.name_keys k = arenaCell e₁.name_keys k)
-
-/-- Operational postcondition of `Kernel.parse.Input.finish inp = Result.ok (res, inp')`
-matching `parse.rs:1983-2035`:
-- Always clears `pending` and `pending_batch` while **preserving** queued `inp.jobs`,
-  `inp.transaction_failed` (poison is set by outer `transaction_result`, never `finish`),
-  logical `inp.env` content (`EnvCellsEq`, accounting for `retire_snapshot` leased-arena
-  retirement), monotone `inp.t` (`TermsExtend`, with `err.import` possibly extending arenas on
-  `.Err`), `inp.views`, and `inp.transaction`.
-- On `.Ok ()`: when `inp.pending_batch = none` (e.g. `submit`'s opening `finish` with queued
-  jobs untouched), imposes no batch check obligation; when `inp.pending_batch = some batch`,
-  every original index `idx : Fin batch.jobs.val.length` is covered by an actual `WorkerRunChain`
-  using `batch.env`, `TermsExtend inp.t`, and stores starting from `inp.stores` or `Store.default`.
-- On `.Err err`: attributes the error to a panic, disconnect, failing `WorkerRunChain`, or cold
-  sequential re-check of earlier unverified indices when `batch.reordered = true`, while still
-  preserving `inp.jobs`, `inp.transaction_failed`, and `EnvCellsEq inp.env inp'.env`. -/
-def FinishBatchPost (inp inp' : Kernel.parse.Input)
-    (res : core.result.Result Unit KernelError) : Prop :=
-  inp'.pending.val = [] ∧
-  inp'.pending_batch = none ∧
-  inp'.jobs = inp.jobs ∧
-  inp'.transaction_failed = inp.transaction_failed ∧
-  EnvCellsEq inp.env inp'.env ∧
-  TermsExtend inp.t inp'.t ∧
-  inp'.views = inp.views ∧
-  inp'.transaction = inp.transaction ∧
-  match res with
-  | .Ok () =>
-    match inp.pending_batch with
-    | none => True
-    | some batch =>
-      ∃ runs : List (Kernel.nbe.Store × List (Fin batch.jobs.val.length) × Kernel.nbe.Store),
-        (∀ r ∈ runs,
-          (r.1 ∈ inp.stores.val ∨ Kernel.nbe.Store.Insts.CoreDefaultDefault.default = Result.ok r.1) ∧
-          WorkerRunChain inp.t batch.env batch.jobs.val r.1 r.2.1 r.2.2 none) ∧
-        (∀ idx : Fin batch.jobs.val.length, ∃ r ∈ runs, idx ∈ r.2.1)
-  | .Err err =>
-    match inp.pending_batch with
-    | none => False
-    | some batch =>
-      -- Worker disconnect/panic OR failing worker run (with optional cold re-check on reordered batch):
-      ∃ (runs : List (Kernel.nbe.Store × List (Fin batch.jobs.val.length) × Kernel.nbe.Store ×
-          Option (Fin batch.jobs.val.length × KernelError))),
-        (∀ r ∈ runs,
-          (r.1 ∈ inp.stores.val ∨ Kernel.nbe.Store.Insts.CoreDefaultDefault.default = Result.ok r.1) ∧
-          WorkerRunChain inp.t batch.env batch.jobs.val r.1 r.2.1 r.2.2.1 r.2.2.2) ∧
-        ((∃ r ∈ runs, ∃ errIdx, r.2.2.2 = some (errIdx, err)) ∨
-         (batch.reordered = true ∧
-          ∃ (st0 st1 : Kernel.nbe.Store) (earlierIdx : Fin batch.jobs.val.length) (passed : List (Fin batch.jobs.val.length)),
-            (st0 ∈ inp.stores.val ∨ Kernel.nbe.Store.Insts.CoreDefaultDefault.default = Result.ok st0) ∧
-            WorkerRunChain inp.t batch.env batch.jobs.val st0 passed st1 (some (earlierIdx, err))) ∨
-         -- Worker thread panic or channel disconnect (`parse.rs:2003-2016`):
-         True)
-
-/-- Operational postcondition of `Kernel.parse.Input.submit inp budget = Result.ok (res, inp')`
-matching `parse.rs:2098-2184`:
-never sets `transaction_failed` (outer `transaction_result` sets poison); preserves logical
-`env` (`EnvCellsEq`), monotone `t` (`TermsExtend`), `views`, and `transaction`; distinguishes
-opening `finish`, dispatching `inp.jobs` into `pending_batch` (with `EnvSnapshotCellsEq`), and
-spawn failure (where `release_batch` retires the snapshot and leaves `pending = []`,
-`pending_batch = none`). -/
-def SubmitBatchPost (inp inp' : Kernel.parse.Input) (budget : Usize)
-    (res : core.result.Result Unit KernelError) : Prop :=
-  inp'.transaction_failed = inp.transaction_failed ∧
-  EnvCellsEq inp.env inp'.env ∧
-  TermsExtend inp.t inp'.t ∧
-  inp'.views = inp.views ∧
-  inp'.transaction = inp.transaction ∧
-  match res with
-  | .Ok () =>
-    ∃ inpMid,
-      FinishBatchPost inp inpMid (.Ok ()) ∧
-      if inp.jobs.val.isEmpty then
-        inp'.jobs.val = [] ∧ inp'.pending.val = [] ∧ inp'.pending_batch = none
-      else
-        inp'.jobs.val = [] ∧
-        ∃ batch,
-          inp'.pending_batch = some batch ∧
-          batch.jobs.val = inp.jobs.val ∧
-          EnvSnapshotCellsEq inp.env batch.env ∧
-          batch.store_budget = budget
-  | .Err err =>
-    -- Either opening `finish` returned `.Err err` (preserving `inp.jobs`), or worker spawn
-    -- failed inside `dispatch` after taking `inp.jobs` and calling `release_batch(batch)`.
-    FinishBatchPost inp inp' (.Err err) ∨
-    (∃ inpMid,
-      FinishBatchPost inp inpMid (.Ok ()) ∧
-      inp'.jobs.val = [] ∧
-      inp'.pending.val = [] ∧
-      inp'.pending_batch = none)
-
-/-- Separate interim operational contract for the in-house concurrent shell and (only when
-`UsesTransactions A`) transaction driver (`ideas/kernel-end-statement.md` §5).
-Contains no `EnvWF`, typed-batch, or accepted-prefix premise. -/
-structure InHouseShellOps (A : Call → Prop) : Prop where
-  /-- Assumes a worker handle created by `parse::checkers::run` and joined via `Handle::wait`
-  delivers an actual return value of the spawned closure `f ()` (never fabricating a completion). -/
-  poolRunAndWaitLaw :
-    ∀ {T F : Type} (inst : core.ops.function.FnOnce F Unit (T × Bool))
-      (f : F) (h : _root_.parse.checkers.Handle T) (res : T),
-      _root_.parse.checkers.run inst f = Result.ok (.Ok h) →
-      _root_.parse.checkers.Handle.wait h = Result.ok (.Ok res) →
-      ∃ b, inst.call_once f () = Result.ok (res, b)
-  /-- Assumes a normal return from `parse::catch_worker` came from executing `f (s, o)`. -/
-  catchWorkerLaw :
-    ∀ {S O R F : Type} (inst : core.ops.function.FnOnce F (S × O) (R × O))
-      (s : S) (o o' : O) (f : F) (r : R),
-      _root_.parse.catch_worker inst s o f = Result.ok (.Ok r, o') →
-      inst.call_once f (s, o) = Result.ok (r, o')
-  /-- Assumes `OnceLock::get_or_init` on `native::reference::LOADED[i]` returns a result of that
-  slot's fixed initializer closure `native.reference.closure(i)`. -/
-  nativeOnceLockBridge :
-    ∀ (a : Array (_root_.std.sync.once_lock.OnceLock Kernel.native.Reference) 3#usize)
-      (i : Usize) (ol : _root_.std.sync.once_lock.OnceLock Kernel.native.Reference)
-      (r : Kernel.native.Reference),
-      Kernel.native.reference.LOADED = Result.ok a →
-      Array.index_usize a i = Result.ok ol →
-      _root_.std.sync.once_lock.OnceLock.get_or_init
-        { call_once := Kernel.native.reference.closure.Insts.CoreOpsFunctionFnOnceTupleReference.call_once }
-        ol i = Result.ok r →
-      Kernel.native.reference.closure.Insts.CoreOpsFunctionFnOnceTupleReference.call_once i () =
-        Result.ok r
-  /-- Exact operational batch attribution and framing for `Input::finish` (`parse.rs:1859-1945`). -/
-  finishBatchLaws :
-    ∀ (inp inp' : Kernel.parse.Input) (res : core.result.Result Unit KernelError),
-      Kernel.parse.Input.finish inp = Result.ok (res, inp') →
-      FinishBatchPost inp inp' res
-  /-- Exact operational dispatch and error framing for `Input::submit` (`parse.rs:1982-2110`). -/
-  submitBatchLaws :
-    ∀ (inp inp' : Kernel.parse.Input) (budget : Usize) (res : core.result.Result Unit KernelError),
-      Kernel.parse.Input.submit inp budget = Result.ok (res, inp') →
-      SubmitBatchPost inp inp' budget res
-  /-- Operational laws for `checkpoint`, `commit_checkpoint`, and `rollback`, triggered **only**
-  when `UsesTransactions A` (never on query-only alphabets), covering both `.Ok` and `.Err`
-  returns (`parse/transaction.rs:460-557`). -/
-  transactionShellLaws :
-    UsesTransactions A →
-    (∀ inp inp' res,
-      Kernel.parse.transaction.Input.checkpoint inp = Result.ok (res, inp') →
-      match res with
-      | .Ok _ => drained inp' ∧ ∀ k, lookupDeclInMap inp'.env.decls k = lookupDeclInMap inp.env.decls k
-      | .Err _ => drained inp' ∨ inp'.transaction_failed = true) ∧
-    (∀ inp cp inp' res,
-      Kernel.parse.transaction.Input.commit_checkpoint inp cp = Result.ok (res, inp') →
-      match res with
-      | .Ok () => drained inp'
-      | .Err _ => inp'.transaction = inp.transaction) ∧
-    (∀ inp cp inp' res,
-      Kernel.parse.transaction.Input.rollback inp cp = Result.ok (res, inp') →
-      match res with
-      | .Ok () => drained inp' ∧ inp'.transaction_failed = false
-      | .Err _ => inp' = inp)
+  /-- Assumes the build targets a 64-bit platform. -/
+  platform64 : System.Platform.numBits = 64
+  /-- Assumes `core::mem::size_of::<T>()` returns, for every `T`: in Rust it is a compile-time constant. -/
+  sizeOfTotal : ∀ T : Type, ∃ n, _root_.core.mem.size_of T = Result.ok n
+  /-- Assumes `core::mem::size_of::<usize>()` is `8`, the 64-bit target. -/
+  sizeOfUsize : _root_.core.mem.size_of Usize = Result.ok 8#usize
+  /-- Assumes `slice::sort_unstable_by_key` sorts into a permutation, non-descending by key. -/
+  sortUnstableByKeyLaw : SortUnstableByKeyLaw
+  /-- Assumes `slice::sort_unstable_by` sorts into a permutation, non-descending by comparator. -/
+  sortUnstableByLaw : SortUnstableByLaw
 
 /-! ### §7 Consistency corollary (`Support`, `Extend`, `ModeledPrefix`, `KernelConsistentStmt`) -/
 
@@ -1108,10 +985,14 @@ inductive ModeledPrefix (S : Support) (ext : Extend S)
 
 /-! ### Exact M1–M3 target theorem statements (types only — no proofs, no `sorry`) -/
 
-/-- Exact statement type of `kernel_entry_points_sound_interim` for an M1–M3 alphabet `A` (§5).
-(The M4 `kernel_entry_points_sound` statement over `FullAlphabet` enters with M4.) -/
-def KernelEntryPointsSoundInterimStmt (A : Call → Prop) : Prop :=
-  (host : ExtractionAndHostPremises) → (ops : InHouseShellOps A) → KernelSound A
+/-- Exact statement type of `kernel_entry_points_sound_interim` for an M1–M3 alphabet `A` (§5). -/
+def KernelEntryPointsSoundInterimStmt (b : BuildIdentity) (A : Call → Prop) : Prop :=
+  (host : ExtractionAndHostPremises b) → KernelSound b A
+
+/-- Exact statement type of `kernel_entry_points_sound` (§4.2) over the consumer alphabet of `b`:
+every entry the two inventories name is modeled by a call, and the build is sound on them. -/
+def KernelEntryPointsSoundStmt (b : BuildIdentity) : Prop :=
+  (host : ExtractionAndHostPremises b) → InventoryModeled b ∧ KernelSound b (LeapAlphabet b)
 
 /-- Exact statement type of `kernel_consistent` (`ideas/kernel-end-statement.md` §7 lines 489–495):
 applies to any selected required cut `h` of `D` whose retained axioms all carry a predecessor-model

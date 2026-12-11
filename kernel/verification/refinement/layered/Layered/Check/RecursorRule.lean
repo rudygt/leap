@@ -20,24 +20,24 @@ namespace Layered.Check
 
 /-- A recursive field `(f, j, is, xs)` decoded over the node arena `N` with checker locals `locals`:
 the recursor name it uses, the field, its indices, its binders and their locals. -/
-def RecDecoded (self : inductive.Recursors) (N : verified_arena.Arena expr_ast.Node)
+def RecDecoded (self : inductive.Recursors) (N : scope_backend.Storage)
     (locals : alloc.vec.Vec (U32 × Option U32))
     (elem : U32 × Usize × alloc.vec.Vec U32 × alloc.vec.Vec U32)
     (dec : U32 × RawTerm × List RawTerm × List RawTerm × List (U32 × RawTerm)) : Prop :=
   self.names.val[elem.2.1.val]? = some dec.1 ∧
-    RawTermDenotes (arenaCell N) elem.1 dec.2.1 ∧
-    List.Forall₂ (RawTermDenotes (arenaCell N)) elem.2.2.1.val dec.2.2.1 ∧
-    List.Forall₂ (RawTermDenotes (arenaCell N)) elem.2.2.2.val dec.2.2.2.1 ∧
+    RawTermDenotes (termCell N) elem.1 dec.2.1 ∧
+    List.Forall₂ (RawTermDenotes (termCell N)) elem.2.2.1.val dec.2.2.1 ∧
+    List.Forall₂ (RawTermDenotes (termCell N)) elem.2.2.2.val dec.2.2.2.1 ∧
     List.Forall₂ (VarOK N locals) elem.2.2.2.val dec.2.2.2.2 ∧
     elem.2.2.2.val.length < 2 ^ 32
 
-theorem RecDecoded.mono {self : inductive.Recursors} {a b : verified_arena.Arena expr_ast.Node}
-    {locals : alloc.vec.Vec (U32 × Option U32)} (hx : ArenaExtends a b)
+theorem RecDecoded.mono {self : inductive.Recursors} {a b : scope_backend.Storage}
+    {locals : alloc.vec.Vec (U32 × Option U32)} (hx : TermArenasExtend a b)
     {elem : U32 × Usize × alloc.vec.Vec U32 × alloc.vec.Vec U32}
     {dec : U32 × RawTerm × List RawTerm × List RawTerm × List (U32 × RawTerm)}
-    (h : RecDecoded self a locals elem dec) : RecDecoded self b locals elem dec :=
-  ⟨h.1, h.2.1.mono hx, h.2.2.1.imp (fun _ _ hr => hr.mono hx), h.2.2.2.1.imp (fun _ _ hr => hr.mono hx),
-    h.2.2.2.2.1.imp (fun _ _ hv => hv.mono hx), h.2.2.2.2.2⟩
+    (h : RecDecoded self a locals elem dec) : RecDecoded self b locals elem dec := by
+  exact ⟨h.1, h.2.1.mono hx.cells, h.2.2.1.imp (fun _ _ hr => hr.mono hx.cells),
+    h.2.2.2.1.imp (fun _ _ hr => hr.mono hx.cells), h.2.2.2.2.1.imp (fun _ _ hv => hv.mono hx), h.2.2.2.2.2⟩
 
 /-- The decoded induction hypothesis of a recursive field: its binders closed over the recursor
 applied to `pre` (parameters, motives, minor premises) and the field's indices, applied to the field
@@ -48,20 +48,20 @@ def ihRaw (us : List U32) (pre : List RawTerm)
     (.app ((pre ++ dec.2.2.1).foldl .app (.const dec.1 us)) (dec.2.2.2.1.foldl .app dec.2.1))
 
 /-- `Recursors::rule` loop (`inductive.rs:1697-1706`): one induction hypothesis per recursive field. -/
-theorem rule_loop_ok (self : inductive.Recursors) (N0 : verified_arena.Arena expr_ast.Node)
+theorem rule_loop_ok (self : inductive.Recursors) (N0 : scope_backend.Storage)
     (locals : alloc.vec.Vec (U32 × Option U32)) (P M Mi : List RawTerm)
-    (hP : List.Forall₂ (RawTermDenotes (arenaCell N0)) self.params.val P)
-    (hM : List.Forall₂ (RawTermDenotes (arenaCell N0)) self.motives.val M)
-    (hMi : List.Forall₂ (RawTermDenotes (arenaCell N0)) self.minors.val Mi) :
+    (hP : List.Forall₂ (RawTermDenotes (termCell N0)) self.params.val P)
+    (hM : List.Forall₂ (RawTermDenotes (termCell N0)) self.motives.val M)
+    (hMi : List.Forall₂ (RawTermDenotes (termCell N0)) self.minors.val Mi) :
     ∀ (iter : core.slice.iter.Iter (U32 × Usize × alloc.vec.Vec U32 × alloc.vec.Vec U32))
       (ck : check.Checker) (ihs : alloc.vec.Vec U32) (res : check.Checker × alloc.vec.Vec U32),
-      inductive.Recursors.rule_loop self iter ck ihs = ok res →
+      inductive.Recursors.rule_loop self iter ck ihs = Result.ok res →
       ∀ D, List.Forall₂ (RecDecoded self N0 locals) (sliceRest iter) D →
-      StoreOK ck.en.t.u.levels ck.en.t.scope → ArenaExtends N0 ck.en.t.scope.nodes → ck.en.locals = locals →
+      StoreOK ck.en.t.u.levels ck.en.t.scope → TermArenasExtend N0 ck.en.t.scope → ck.en.locals = locals →
       res.1 = { ck with en := { ck.en with t := res.1.en.t } } ∧
-        StoreOK res.1.en.t.u.levels res.1.en.t.scope ∧ ArenaExtends ck.en.t.scope.nodes res.1.en.t.scope.nodes ∧
+        StoreOK res.1.en.t.u.levels res.1.en.t.scope ∧ TermArenasExtend ck.en.t.scope res.1.en.t.scope ∧
         res.1.en.t.u = ck.en.t.u ∧ res.2.val.take ihs.val.length = ihs.val ∧
-        List.Forall₂ (RawTermDenotes (arenaCell res.1.en.t.scope.nodes)) (res.2.val.drop ihs.val.length)
+        List.Forall₂ (RawTermDenotes (termCell res.1.en.t.scope)) (res.2.val.drop ihs.val.length)
           (D.map (ihRaw self.levels.val (P ++ M ++ Mi))) := by
   partial_induct inductive.Recursors.rule_loop
   intro loop ih iter ck ihs res h D hD hok hx0 hloc
@@ -77,7 +77,7 @@ theorem rule_loop_ok (self : inductive.Recursors) (N0 : verified_arena.Arena exp
       | cons _ _ => rw [hs] at ho; cases ho
     rw [hnil] at hD
     cases hD
-    exact ⟨rfl, hok, ArenaExtends.refl _, rfl, by simp, by simp⟩
+    exact ⟨rfl, hok, TermArenasExtend.refl _, rfl, by simp, by simp⟩
   | some elem =>
     obtain ⟨f, j, is, xs⟩ := elem
     have hcons : sliceRest iter = (f, j, is, xs) :: sliceRest iter1 := by
@@ -96,9 +96,9 @@ theorem rule_loop_ok (self : inductive.Recursors) (N0 : verified_arena.Arena exp
     rw [hn] at hiv
     cases hiv
     have mono : ∀ {l : List U32} {rs : List RawTerm} {t : term.Terms},
-        ArenaExtends N0 t.scope.nodes → List.Forall₂ (RawTermDenotes (arenaCell N0)) l rs →
-        List.Forall₂ (RawTermDenotes (arenaCell t.scope.nodes)) l rs :=
-      fun hx hl => hl.imp (fun _ _ hr => hr.mono hx)
+        TermArenasExtend N0 t.scope → List.Forall₂ (RawTermDenotes (termCell N0)) l rs →
+        List.Forall₂ (RawTermDenotes (termCell t.scope)) l rs :=
+      fun hx hl => hl.imp (fun _ _ hr => hr.mono hx.cells)
     obtain ⟨⟨r, t1⟩, hc, h⟩ := bind_eq_ok h
     simp only [Aeneas.Std.uncurry_apply_pair] at h
     obtain ⟨hok1, hx1, hu1, hr⟩ := constant_store_ok hok hc
@@ -119,11 +119,11 @@ theorem rule_loop_ok (self : inductive.Recursors) (N0 : verified_arena.Arena exp
     have hx05 := hx04.trans hx5
     obtain ⟨⟨fx, t6⟩, h5, h⟩ := bind_eq_ok h
     simp only [Aeneas.Std.uncurry_apply_pair] at h
-    obtain ⟨hok6, hx6, hu6, hfx⟩ := apps_store_ok hok5 (hF.mono hx05) (by simpa [alloc.vec.Vec.deref] using mono hx05 hXr) h5
+    obtain ⟨hok6, hx6, hu6, hfx⟩ := apps_store_ok hok5 (hF.mono hx05.cells) (by simpa [alloc.vec.Vec.deref] using mono hx05 hXr) h5
     have hx06 := hx05.trans hx6
     obtain ⟨⟨r5, t7⟩, h6, h⟩ := bind_eq_ok h
     simp only [Aeneas.Std.uncurry_apply_pair] at h
-    obtain ⟨hok7, hx7, hu7, hr5⟩ := app_store_ok hok6 (hr4.mono hx6) hfx h6
+    obtain ⟨hok7, hx7, hu7, hr5⟩ := app_store_ok hok6 (hr4.mono hx6.cells) hfx h6
     have hx07 := hx06.trans hx7
     obtain ⟨⟨i1, ck1⟩, hb, h⟩ := bind_eq_ok h
     simp only [Aeneas.Std.uncurry_apply_pair] at h
@@ -135,7 +135,7 @@ theorem rule_loop_ok (self : inductive.Recursors) (N0 : verified_arena.Arena exp
     have hpv := Layered.Nbe.vec_push hpush
     obtain ⟨hres, hokr, hxr, hur, htake, hdrop⟩ :=
       ih _ _ _ _ h D' hD' hok8 (hx07.trans hx8) hloc
-    have hx18 : ArenaExtends ck.en.t.scope.nodes t8.scope.nodes := (hx1.trans (hx2.trans (hx3.trans (hx4.trans
+    have hx18 : TermArenasExtend ck.en.t.scope t8.scope := (hx1.trans (hx2.trans (hx3.trans (hx4.trans
       (hx5.trans (hx6.trans hx7)))))).trans hx8
     refine ⟨?_, hokr, hx18.trans hxr, ?_, ?_, ?_⟩
     · rw [hres]
@@ -156,7 +156,7 @@ theorem rule_loop_ok (self : inductive.Recursors) (N0 : verified_arena.Arena exp
       rw [hsplit]
       refine .cons ?_ hdrop
       have hpre : (P ++ M ++ Mi ++ Is) = (P ++ M ++ Mi) ++ Is := by simp
-      have := hr6.mono hxr
+      have := hr6.mono hxr.cells
       simpa [ihRaw, List.foldl_append] using this
 
 /-- The decoded right-hand side `Recursors::rule` builds for a constructor with fields `Fv`, minor
@@ -170,27 +170,27 @@ def ruleRaw (us : List U32) (Pv Mv Miv : List (U32 × RawTerm)) (P M Mi : List R
 /-- `Recursors::rule` (`inductive.rs:1688-1718`). -/
 theorem rule_ok {self : inductive.Recursors} {ck ck' : check.Checker} {ctor minor : U32}
     {fields : Slice U32} {recursive : Slice (U32 × Usize × alloc.vec.Vec U32 × alloc.vec.Vec U32)}
-    {row : env.Rule} (N0 : verified_arena.Arena expr_ast.Node)
+    {row : env.Rule} (N0 : scope_backend.Storage)
     {P M Mi Fr : List RawTerm} {Pv Mv Miv Fv : List (U32 × RawTerm)} {m : RawTerm}
     {D : List (U32 × RawTerm × List RawTerm × List RawTerm × List (U32 × RawTerm))}
-    (hP : List.Forall₂ (RawTermDenotes (arenaCell N0)) self.params.val P)
-    (hM : List.Forall₂ (RawTermDenotes (arenaCell N0)) self.motives.val M)
-    (hMi : List.Forall₂ (RawTermDenotes (arenaCell N0)) self.minors.val Mi)
+    (hP : List.Forall₂ (RawTermDenotes (termCell N0)) self.params.val P)
+    (hM : List.Forall₂ (RawTermDenotes (termCell N0)) self.motives.val M)
+    (hMi : List.Forall₂ (RawTermDenotes (termCell N0)) self.minors.val Mi)
     (hPv : List.Forall₂ (VarOK N0 ck.en.locals) self.params.val Pv)
     (hMv : List.Forall₂ (VarOK N0 ck.en.locals) self.motives.val Mv)
     (hMiv : List.Forall₂ (VarOK N0 ck.en.locals) self.minors.val Miv)
-    (hF : List.Forall₂ (RawTermDenotes (arenaCell N0)) fields.val Fr)
+    (hF : List.Forall₂ (RawTermDenotes (termCell N0)) fields.val Fr)
     (hFv : List.Forall₂ (VarOK N0 ck.en.locals) fields.val Fv)
-    (hm : RawTermDenotes (arenaCell N0) minor m)
+    (hm : RawTermDenotes (termCell N0) minor m)
     (hD : List.Forall₂ (RecDecoded self N0 ck.en.locals) recursive.val D)
     (hsmall : self.params.val.length < 2 ^ 32 ∧ self.motives.val.length < 2 ^ 32 ∧
       self.minors.val.length < 2 ^ 32 ∧ fields.val.length < 2 ^ 32)
-    (hok : StoreOK ck.en.t.u.levels ck.en.t.scope) (hx0 : ArenaExtends N0 ck.en.t.scope.nodes)
-    (h : inductive.Recursors.rule self ck ctor fields recursive minor = ok (row, ck')) :
+    (hok : StoreOK ck.en.t.u.levels ck.en.t.scope) (hx0 : TermArenasExtend N0 ck.en.t.scope)
+    (h : inductive.Recursors.rule self ck ctor fields recursive minor = Result.ok (row, ck')) :
     row.ctor = ctor ∧ row.nfields = Slice.len fields ∧ ck' = { ck with en := { ck.en with t := ck'.en.t } } ∧
-      StoreOK ck'.en.t.u.levels ck'.en.t.scope ∧ ArenaExtends ck.en.t.scope.nodes ck'.en.t.scope.nodes ∧
+      StoreOK ck'.en.t.u.levels ck'.en.t.scope ∧ TermArenasExtend ck.en.t.scope ck'.en.t.scope ∧
       ck'.en.t.u = ck.en.t.u ∧
-      RawTermDenotes (arenaCell ck'.en.t.scope.nodes) row.rhs (ruleRaw self.levels.val Pv Mv Miv P M Mi Fv Fr m D) := by
+      RawTermDenotes (termCell ck'.en.t.scope) row.rhs (ruleRaw self.levels.val Pv Mv Miv P M Mi Fv Fr m D) := by
   unfold inductive.Recursors.rule at h
   obtain ⟨iter, hit, h⟩ := bind_eq_ok h
   unfold SharedSlice.Insts.CoreIterTraitsCollectIntoIteratorSharedIter.into_iter at hit
@@ -206,21 +206,21 @@ theorem rule_ok {self : inductive.Recursors} {ck ck' : check.Checker} {ctor mino
     simp [alloc.vec.Vec.deref]
   have hx0c := hx0.trans hxc
   have mono : ∀ {l : List U32} {rs : List RawTerm} {t : term.Terms},
-      ArenaExtends N0 t.scope.nodes → List.Forall₂ (RawTermDenotes (arenaCell N0)) l rs →
-      List.Forall₂ (RawTermDenotes (arenaCell t.scope.nodes)) l rs :=
-    fun hx hl => hl.imp (fun _ _ hr => hr.mono hx)
+      TermArenasExtend N0 t.scope → List.Forall₂ (RawTermDenotes (termCell N0)) l rs →
+      List.Forall₂ (RawTermDenotes (termCell t.scope)) l rs :=
+    fun hx hl => hl.imp (fun _ _ hr => hr.mono hx.cells)
   have hlocc : c.en.locals = ck.en.locals := by rw [hc]
   obtain ⟨⟨rhs, t⟩, h1, h⟩ := bind_eq_ok h
   simp only [Aeneas.Std.uncurry_apply_pair] at h
-  obtain ⟨hok1, hx1, hu1, hr1⟩ := apps_store_ok hokc (hm.mono hx0c) (mono hx0c hF) h1
+  obtain ⟨hok1, hx1, hu1, hr1⟩ := apps_store_ok hokc (hm.mono hx0c.cells) (mono hx0c hF) h1
   obtain ⟨⟨rhs1, t1⟩, h2, h⟩ := bind_eq_ok h
   simp only [Aeneas.Std.uncurry_apply_pair] at h
   obtain ⟨hok2, hx2, hu2, hr2⟩ := apps_store_ok hok1 hr1
-    (by rw [hd]; exact hihs.imp (fun _ _ hr => hr.mono hx1)) h2
+    (by rw [hd]; exact hihs.imp (fun _ _ hr => hr.mono hx1.cells)) h2
   have hx02 := (hx0c.trans hx1).trans hx2
   have hvars : ∀ {l : List U32} {vs : List (U32 × RawTerm)} {t : term.Terms},
-      ArenaExtends N0 t.scope.nodes → List.Forall₂ (VarOK N0 ck.en.locals) l vs →
-      List.Forall₂ (VarOK t.scope.nodes ck.en.locals) l vs :=
+      TermArenasExtend N0 t.scope → List.Forall₂ (VarOK N0 ck.en.locals) l vs →
+      List.Forall₂ (VarOK t.scope ck.en.locals) l vs :=
     fun hx hl => hl.imp (fun _ _ hv => hv.mono hx)
   obtain ⟨⟨rhs2, ck1⟩, hb1, h⟩ := bind_eq_ok h
   simp only [Aeneas.Std.uncurry_apply_pair] at h

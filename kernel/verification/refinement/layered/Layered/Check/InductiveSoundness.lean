@@ -1,4 +1,4 @@
-import Layered.Check.FamAxBridge
+import SessionTheory.Inductive.FamAxBridge
 import Layered.Check.QuoteInv
 import Layered.Check.Stage1Bridge
 import Layered.Nbe.Sound.DerivesSound

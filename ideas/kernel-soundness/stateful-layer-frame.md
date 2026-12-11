@@ -56,7 +56,7 @@ State and Lean location: [stateful-layer-plan.md](stateful-layer-plan.md) §4.
 | `NameTablesOK` | `layered/Layered/Check/InternName.lean:88-95` | Parallel `names`/`name_keys`, root `""`/`.Root` at `0`, `name_map` sound, `name_intern` inverse of `name_keys`, display texts exact. The session carries `compactNone` separately. |
 | `NameKeysOK` | `layered/Layered/Session/Core.lean:21-28` | `NameTablesOK`, strict parent ordering `p.val < i`, valid UTF-8 on every `.Str`, fixed spellings mapped in `name_map`. |
 | `EnvRows`, `TermClosed`, `EnvOK` | `layered/Layered/Check/EnvInvariant.lean:65-100` | `decls` lookup agrees with `rows` and optional `checking_cache`; `EnvOK` adds closedness, inductive result levels, constructor field bounds, reserved-name safety. |
-| `InputUnpacked` | `layered/Layered/Check/InputShape.lean:19-28` | `flat = none` on all trimmed arenas/maps (`packed`, `extra`, `level_args`, `wide_masks`, `nats`, `strs`, `free_bounds`, `levels`, `map`, `names`, `name_keys`, `name_map`, `name_intern`, `decls`). |
+| `InputUnpacked` | `layered/Layered/Check/InputPrefix.lean` | `flat = none` on all trimmed arenas/maps (`packed`, `extra`, `level_args`, `wide_masks`, `nats`, `strs`, `free_bounds`, `levels`, `map`, `names`, `name_keys`, `name_map`, `name_intern`, `decls`). |
 | `TermsPrefix`, `NamesPrefix` | `layered/Layered/Session/Reach.lean:137-139`, `layered/Layered/Check/EnvTransaction.lean:140-141` | List-prefix (`<+:`) of `arenaVals` for `(packed, extra, level_args, wide_masks, nats, strs, free_bounds, u.levels)` (with `Storage::unpack` preserved on every prior node index) and `(names, name_keys)`. |
 
 ### 1.2 New Milestone 2 definitions: `TermsPhysOK`, `TermNamesIn`, `EnvNamesIn`, `RepPhys`, `RepPhysFailed`
@@ -141,6 +141,8 @@ structure RepPhysFailed (s : parse.Input) (rows : U32 → Option env.Decl) : Pro
   quotValid : QuotKindValid rows
   unpacked : InputUnpacked s
   freshBase : s.t.scope.hints.packed = none ∧ s.t.scope.base_len = 0#usize
+  hintBasesUnpacked : (alloc.sync.Arc.deref s.t.scope.hints.heads.base).flat = none ∧
+    (alloc.sync.Arc.deref s.t.scope.hints.previous.base).flat = none
   compactNone : s.env.compact_name_intern = none
   unleased : Unleased s
   depsTail : MemoTailClear s.dependencies
@@ -151,7 +153,7 @@ structure RepPhys (s : parse.Input) (rows : U32 → Option env.Decl) : Prop wher
   live : EnvOK s.t s.env synthetic.Context.LIVE rows
 ```
 
-`envNames` bounds name handles stored in rows. `envHandles` bounds the expression and universe handles in those same rows. `compactNone` lets string and numeric interning use the name tables. `depsTail` prevents an unallocated dependency from reading as marked when the memo grows. At a public session boundary `freshBase` fixes the packed hints and base length, and `unleased` accounts for the outstanding saves and leases. A worker fork uses the base length of its own frozen prefix (§4).
+`envNames` bounds name handles stored in rows. `envHandles` bounds the expression and universe handles in those same rows. `compactNone` lets string and numeric interning use the name tables. `depsTail` prevents an unallocated dependency from reading as marked when the memo grows. At a public session boundary `freshBase` fixes the packed hints and base length, and `unleased` accounts for the outstanding saves and leases. `hintBasesUnpacked` supplies the two U32 interner bases that `Storage.find_hinted` reads when a reserved signature builds its expected type. `trim_pass` visits neither hint interner. Each producer of `RepPhysFailed` must establish the field through its own construction or preservation of the hints. A worker fork uses the base length of its own frozen prefix (§4).
 
 *Note on `stateful-layer-rep.md`:* `RepPhys` and `RepPhysFailed` match the 2-argument interface `RepPhys s g.rows` and `RepPhysFailed s g.rows` used in `stateful-layer-rep.md:25,33,49`. `ViewsIdle s g.marks.length` takes the mark count `g.marks.length` and sits alongside `RepMarks` / `Rep` / `RepFailed` (see our cross-check note on `stateful-layer-rep.md`). In `JobOK.closed`, keeping `TermClosed s.t e` (`Check/EnvInvariant.lean:80`) is right because `Layered/Nbe` consumes `TermClosed` directly, and under `RepPhysFailed` it implies `∃ tm, DenotesTerm s e tm ∧ tm.freeBound = 0` by `DenotesTerm.total_of_wf` below.
 

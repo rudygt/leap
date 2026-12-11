@@ -34,10 +34,25 @@ structure std.collections.hash.set.HashSet (T S A : Type) where
 structure std.collections.hash.map.Iter (K V : Type) where
   remaining : List (K × V)
 
+/-- The remaining key sequence, whose initial order is an unspecified permutation of the map's keys. -/
+@[rust_type "std::collections::hash::map::Keys"]
+structure std.collections.hash.map.Keys (K V : Type) where
+  remaining : List K
+
 /-- The remaining sequence, whose initial order is an unspecified permutation of the set's members. -/
 @[rust_type "std::collections::hash::set::IntoIter"]
 structure std.collections.hash.set.IntoIter (K A : Type) where
   remaining : List K
+
+/-- The remaining sequence, whose initial order is an unspecified permutation of the set's members. -/
+@[rust_type "std::collections::hash::set::Iter"]
+structure std.collections.hash.set.Iter (K : Type) where
+  remaining : List K
+
+/-- FIFO double-ended queue represented by its front-to-back sequence of elements. -/
+@[rust_type "alloc::collections::vec_deque::VecDeque"]
+structure alloc.collections.vec_deque.VecDeque (T A : Type) where
+  items : List T
 
 /-- An occupied entry owns the stored representative and its mutable value. -/
 @[rust_type "std::collections::hash::map::OccupiedEntry" (mutRegions := #[0])]

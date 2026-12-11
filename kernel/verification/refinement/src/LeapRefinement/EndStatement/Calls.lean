@@ -2,16 +2,18 @@ module
 
 public import Kernel
 public import LeapRefinement.Decode
+public import LeapRefinement.Statement.KernelAPI
 
 /-!
-# End Statement §1: Concrete M1–M3 Call Alphabet, Host State, `StepPinnedSlice`, `ExecPinnedSlice`, and `Live`
+# End Statement §1: Build Identity, Concrete M1–M3 Call Alphabet, Host State, `StepPinned`, `ExecPinned`, and `Live`
 
 Lean 4.36.0-rc2 transcription of `ideas/kernel-end-statement.md` §§1.1–1.2 and §6 for the
 M1–M3 alphabets (`tier ≤ 3`). M4 calls (views, artifacts, snapshots, inspections, memory
 release) remain specified on the page and are omitted from Lean until M4 roots are extracted.
 
-`StepPinnedSlice` / `ExecPinnedSlice` is the M1–M3 transition graph over the extracted functions
-in `Kernel.Funs`. -/
+`StepGraph` is the M1–M3 transition graph over the extracted functions in `Kernel.Funs`;
+`StepPinned b` / `ExecPinned b` restrict it to a build `b` whose kernel is that extracted image.
+`LeapAlphabet b` is the union of the ABI entries the two consumers of `b` call. -/
 
 @[expose] public section
 
@@ -19,60 +21,26 @@ open Aeneas Aeneas.Std
 
 namespace Leap.EndStatement
 
-/-! ### Core handle and ABI types (§1.1) -/
+/-! ### The extracted functions an inspection and a naming call run -/
 
-/-- Fresh logical identifier assigned to each normally returned `Input::new` creation (§1.1). -/
-abbrev InputId := Nat
+/-- The extracted function an inspection calls. -/
+noncomputable def InspectOp.run (inp : Kernel.parse.Input) : (op : InspectOp) → Result op.Ret
+  | .getDecl n => Kernel.parse.Input.get_decl inp n
+  | .nameKey n => Kernel.parse.Input.name_key inp n
+  | .nameText n => Kernel.parse.Input.name_text inp n
+  | .nameCount => Kernel.parse.Input.name_count inp
+  | .getLevel l => Kernel.parse.Input.get_level inp l
+  | .getNode e => Kernel.parse.Input.get_node inp e
+  | .termCounts => Kernel.parse.Input.term_counts inp
+  | .visibleConstant n => Kernel.parse.views.Input.visible_constant inp n
+  | .declared n => Kernel.parse.views.Input.declared inp n
+  | .repeated n => Kernel.parse.views.Input.repeated inp n
+  | .viewGeneration => Kernel.parse.views.Input.view_generation inp
 
-/-- Fresh logical identifier `(eventIdx, slot)` assigned to each owned checkpoint token (§1.1). -/
-abbrev TokenId := Nat × Nat
-
-/-- Extracted `core::num::NonZeroUsize` type. -/
-abbrev NonZeroUsize :=
-  _root_.core.num.nonzero.NonZero Usize _root_.core.num.niche_types.NonZeroUsizeInner
-
-/-- Extracted `num_bigint::BigUint` type (modelled in `Kernel.TypesExternal` as `{ val : Nat }`). -/
-abbrev BigUint := _root_.num_bigint.biguint.BigUint
-
-/-- Extracted kernel error type `Error<Diagnostic>`. -/
-abbrev KernelError := Kernel.error_ast.Error Kernel.error.Diagnostic
-
-/-! ### Concrete M1–M3 call alphabet (`Call`) and dependent ABI returns (`CallReturn`) -/
-
-/-- Exact M1–M3 call alphabet (`ideas/kernel-end-statement.md` §1.1 & §6). -/
-inductive Call where
-  -- Tier 1 (M1): creation, builders, declaration submission, flush
-  | newInput (threads : NonZeroUsize)
-  | strName (iid : InputId) («prefix» : U32) (s : String)
-  | numName (iid : InputId) («prefix» : U32) (k : BigUint)
-  | level (iid : InputId) (u : Kernel.level_ast.Univ)
-  | node (iid : InputId) (e : Kernel.expr_ast.Node)
-  | declare (iid : InputId) (d : Kernel.declaration.Declaration)
-  | flush (iid : InputId)
-  -- Tier 2 (M2): transactional checkpoints
-  | checkpoint (iid : InputId)
-  | commitCp (iid : InputId) (tid : TokenId)
-  | rollbackCp (iid : InputId) (tid : TokenId)
-  -- Tier 3 (M3): local queries
-  | whnfUnder (iid : InputId) (params : List U32) (e : U32) (n : Usize)
-  | inferUnder (iid : InputId) (params : List U32) (e : U32) (n : Usize)
-  | defEqUnder (iid : InputId) (params : List U32) (a b : U32) (n : Usize)
-
-/-- Dependent ABI return type of every normally returning M1–M3 call (§1.1). -/
-abbrev CallReturn : Call → Type
-  | .newInput _          => InputId
-  | .strName _ _ _       => U32
-  | .numName _ _ _       => U32
-  | .level _ _           => U32
-  | .node _ _            => U32
-  | .declare _ _         => core.result.Result Unit KernelError
-  | .flush _             => core.result.Result Unit KernelError
-  | .checkpoint _        => core.result.Result TokenId KernelError
-  | .commitCp _ _        => core.result.Result Unit KernelError
-  | .rollbackCp _ _      => core.result.Result Unit KernelError
-  | .whnfUnder _ _ _ _   => core.result.Result U32 KernelError
-  | .inferUnder _ _ _ _  => core.result.Result U32 KernelError
-  | .defEqUnder _ _ _ _ _ => core.result.Result Bool KernelError
+/-- The extracted function a naming call runs. -/
+noncomputable def ViewCallOp.run (inp : Kernel.parse.Input) : ViewCallOp → Result (U32 × Kernel.parse.Input)
+  | .declarationName n => Kernel.parse.views.Input.declaration_name inp n
+  | .displayName n => Kernel.parse.views.Input.display_name inp n
 
 /-! ### Host state, host observations, call events, and finite prefixes (§1.1) -/
 
@@ -106,7 +74,7 @@ def HostState.empty : HostState where
 
 /-- Physical between-boundary host observations for one M1–M3 call: caller-owned input/token
 drops, thread limits before the call, and physical declaration-map delta `(installedDelta,
-removedKeys)` constrained against `lookupDeclInMap` in `StepPinnedSlice`. -/
+removedKeys)` constrained against `lookupDeclInMap` in `StepGraph`. -/
 structure HostObs (_c : Call) where
   droppedInputs : List InputId
   droppedTokens : List TokenId
@@ -135,9 +103,9 @@ def endState (p : RustPrefix) : HostState :=
   | some ev => ev.post
 
 /-- Drained predicate on an `Input` (`ideas/kernel-end-statement.md` §1.2):
-neither poisoned nor holding queued jobs or pending worker handles. -/
+neither poisoned nor holding queued jobs. -/
 def drained (r : Kernel.parse.Input) : Prop :=
-  r.transaction_failed = false ∧ r.jobs.val.isEmpty = true ∧ r.pending.val.isEmpty = true
+  r.transaction_failed = false ∧ r.jobs.val.isEmpty = true
 
 /-- Encode a Lean `String` as an Aeneas UTF-8 byte slice `Str` (when its byte length fits in `Usize`). -/
 def stringToStr (s : String) (h : s.toUTF8.size ≤ Usize.max) : Str :=
@@ -161,6 +129,7 @@ noncomputable def lookupDeclInMap (m : Kernel.storage.Map U32 (alloc.sync.Arc Ke
     core.cmp.EqU32
     Kernel.U32.Insts.Leap_kernelStorageStableHash
     (Kernel.core.borrow.Borrow.Blanket U32)
+    Kernel.PairU32ArcDecl.Insts.Leap_kernelStoragePageRecord
     m n
 
 /-- Total number of constructors across all primary families of an `InductiveBlock` (`C = Σ_s c_s`). -/
@@ -331,13 +300,13 @@ def FrameUpdateInput (pre post : HostState) (iid : InputId) (inp' : Kernel.parse
 def OwnsActiveCheckpoint (st : HostState) (iid : InputId) (tid : TokenId) : Prop :=
   ∃ oid rest, st.tokenOwnerIds tid = some oid ∧ st.activeOwnerIds iid = oid :: rest
 
-/-- Single-step M1–M3 slice transition `StepPinnedSlice st ev` (`ideas/kernel-end-statement.md` §1.1):
+/-- Single-step M1–M3 transition `StepGraph st ev` of the extracted image (`ideas/kernel-end-statement.md` §1.1):
 1. `ev.pre` arises from `st` via `HostFrameBetween st ev.hostObs ev.pre`.
 2. `(ev.ret, ev.post)` satisfies the exact graph equation of the fixed Aeneas-extracted function
    in `Kernel.Funs`, framing untouched inputs/tokens, applying by-value moves (`rollbackCp`
    consumes `tid` even on refusal; `commitCp` borrows `tid`), recording physical map deltas on
    `declare`/`commitCp`/`rollbackCp`, and enforcing value-ID M2 ownership (`OwnsActiveCheckpoint`). -/
-def StepPinnedSlice (st : HostState) (ev : CallEvent) : Prop :=
+def StepGraph (st : HostState) (ev : CallEvent) : Prop :=
   HostFrameBetween st ev.hostObs ev.pre ∧
   match ev with
   | ⟨.newInput threads, pre, ret, post, _⟩ =>
@@ -459,12 +428,26 @@ def StepPinnedSlice (st : HostState) (ev : CallEvent) : Prop :=
       pre.inputs iid = some inp ∧
       Kernel.parse.query.Input.is_def_eq_under inp (listToVec params hp) a b n = Result.ok (ret, inp') ∧
       FrameUpdateInput pre post iid inp'
-
-/-- `ExecPinnedSlice p` holds iff `p` is generated inductively from the empty host state by
-`StepPinnedSlice` (the M1–M3 slice graph over `Kernel.Funs`). -/
-inductive ExecPinnedSlice : RustPrefix → Prop where
-  | nil  : ExecPinnedSlice []
-  | snoc {p ev} : ExecPinnedSlice p → StepPinnedSlice (endState p) ev → ExecPinnedSlice (p ++ [ev])
+  | ⟨.inspect iid op, pre, ret, post, _⟩ =>
+    ∃ inp,
+      pre.inputs iid = some inp ∧
+      op.run inp = Result.ok ret ∧
+      FrameUpdateInput pre post iid inp
+  | ⟨.viewOp iid op, pre, ret, post, _⟩ =>
+    ∃ inp inp',
+      pre.inputs iid = some inp ∧
+      op.run inp = Result.ok (ret, inp') ∧
+      FrameUpdateInput pre post iid inp'
+  | ⟨.releaseMem iid, pre, ret, post, _⟩ =>
+    ∃ inp inp',
+      pre.inputs iid = some inp ∧
+      Kernel.parse.Input.release_checking_memory inp = Result.ok (ret, inp') ∧
+      FrameUpdateInput pre post iid inp'
+  | ⟨.takeRelease iid, pre, ret, post, _⟩ =>
+    ∃ inp inp',
+      pre.inputs iid = some inp ∧
+      Kernel.parse.Input.take_large_checking_release inp = Result.ok (ret, inp') ∧
+      FrameUpdateInput pre post iid inp'
 
 /-! ### Physical arena reading via extracted `Arena.try_get` and handle liveness (`Live`) -/
 
@@ -531,7 +514,7 @@ structure ArenaSizes where
 def inputArenaSizes (inp : Kernel.parse.Input) : ArenaSizes where
   nameCount := arenaLen inp.env.name_keys
   levelCount := arenaLen inp.t.u.levels
-  nodeCount := arenaLen inp.t.scope.nodes
+  nodeCount := arenaLen inp.t.scope.packed
 
 /-- Per-event argument liveness & borrow discipline (`ideas/kernel-end-statement.md` §1.1):
 own-arena live argument slots, ABI byte/vector length bounds, canonical `UniverseArgs`, and
@@ -585,6 +568,23 @@ def LiveEvent (ev : CallEvent) : Prop :=
       params.length ≤ Usize.max ∧
       (∀ p ∈ params, p.val < sz.nameCount) ∧
       a.val < sz.nodeCount ∧ b.val < sz.nodeCount
+  | .inspect iid op =>
+    ∃ inp, ev.pre.inputs iid = some inp ∧
+      let sz := inputArenaSizes inp
+      match op with
+      | .getDecl n | .nameKey n | .nameText n | .visibleConstant n | .declared n | .repeated n =>
+        n.val < sz.nameCount
+      | .getLevel l => l.val < sz.levelCount
+      | .getNode e => e.val < sz.nodeCount
+      | .nameCount | .termCounts | .viewGeneration => True
+  | .viewOp iid op =>
+    ∃ inp, ev.pre.inputs iid = some inp ∧
+      match op with
+      | .declarationName n | .displayName n => n.val < (inputArenaSizes inp).nameCount
+  | .releaseMem iid =>
+    ∃ inp, ev.pre.inputs iid = some inp
+  | .takeRelease iid =>
+    ∃ inp, ev.pre.inputs iid = some inp
 
 /-- Prefix-wide liveness predicate `Live p` (§1.1). -/
 def Live (p : RustPrefix) : Prop :=
@@ -592,8 +592,9 @@ def Live (p : RustPrefix) : Prop :=
 
 /-! ### Milestone tiers (`tier`, `Allowed`, `UsesTransactions`, §6) -/
 
-/-- Milestone tier of each M1–M3 call (`ideas/kernel-end-statement.md` §6):
-1 for creation/builders/declare/flush (M1), 2 for transactions (M2), 3 for queries (M3). -/
+/-- Milestone tier of each call (`ideas/kernel-end-statement.md` §6):
+1 for creation/builders/declare/flush (M1), 2 for transactions (M2), 3 for queries (M3), 4 for the
+M4 calls. -/
 def tier : Call → Nat
   | .newInput _          => 1
   | .strName _ _ _       => 1
@@ -608,16 +609,142 @@ def tier : Call → Nat
   | .whnfUnder _ _ _ _   => 3
   | .inferUnder _ _ _ _  => 3
   | .defEqUnder _ _ _ _ _ => 3
+  | .inspect _ _         => 4
+  | .viewOp _ _          => 4
+  | .releaseMem _        => 4
+  | .takeRelease _       => 4
 
-/-- Milestone alphabet `Allowed m` (`m ∈ {1, 2, 3}`): all calls of tier `≤ m`. -/
+/-- Milestone alphabet `Allowed m`: all calls of tier `≤ m`. -/
 def Allowed (m : Nat) (c : Call) : Prop :=
   tier c ≤ m
 
 /-- Whether a call alphabet `A` actually includes any transactional checkpoint call (M2).
-Used to scope `transactionShellLaws` so it never triggers on a query-only alphabet. -/
+Scopes the returned-owners theorem `ReturnedOwners` so it never applies to a query-only alphabet. -/
 def UsesTransactions (A : Call → Prop) : Prop :=
   (∃ iid, A (.checkpoint iid)) ∨
   (∃ iid tid, A (.commitCp iid tid)) ∨
   (∃ iid tid, A (.rollbackCp iid tid))
+
+/-! ### Build identity, ABI entries and the consumer alphabet (§§1.1, 5) -/
+
+/-- Identity of the extracted kernel image: the digests and tools `Generated.stamp` records. -/
+structure KernelImage where
+  commit : String
+  sourceDigest : String
+  generatedDigest : String
+  charon : String
+  aeneas : String
+  lean : String
+  overflowChecks : Bool
+  deriving DecidableEq
+
+/-- The kernel image `Kernel.Funs` is extracted from (`generated/Kernel/Generated.stamp`). -/
+def extractedImage : KernelImage where
+  commit := "fac5a916cbc6eb1ec7ff0446b45525c13a4952c7"
+  sourceDigest := "070359d7ea9921b13341f726028a4da22de4e1953448c9d208c5bffc53fd33ab"
+  generatedDigest := "d4601e15447c01ac7646c2b78a99bcbe603e2dcdb76987097bc166bed25592cd"
+  charon := "0.1.308 (90d3f8dc4cce1bfc0be93af508ead6afee833492)"
+  aeneas := "2b744668"
+  lean := "leanprover/lean4:v4.36.0-rc2"
+  overflowChecks := false
+
+/-- Identity of a deployed executable and its build (§5): source pin, executable digest, Cargo
+manifest and lock, profile, exact build command and environment, compiler and target, panic,
+overflow and debug-assertion settings, LTO and codegen units, and the runtime Lean version. -/
+structure ExecutableIdentity where
+  sourceCommit : String
+  sha256 : String
+  manifestDigest : String
+  profile : String
+  buildCommand : String
+  rustc : String
+  target : String
+  panicAbort : Bool
+  overflowChecks : Bool
+  debugAssertions : Bool
+  fatLto : Bool
+  codegenUnits : Nat
+  runtimeLean : String
+  deriving DecidableEq
+
+/-- A kernel ABI operation, one per public Rust entry point a consumer can call (§1.1). -/
+inductive AbiEntry where
+  | inputNew | strName | numName | level | node | declare | flush
+  | checkpoint | commitCheckpoint | rollback
+  | whnfUnder | inferUnder | isDefEqUnder
+  | inputNewRoot | nameNativeModule
+  | enterRootView | visibleConstant | declarationName | declared | displayName
+  | repeated | viewGeneration
+  | beginModuleArtifact | commitModuleArtifact | rollbackModuleArtifact | importModuleArtifact
+  | snapshotPath
+  | snapshotWriteBootstrap | snapshotLoadBootstrapMapped | snapshotLoadBootstrapMappedRoot
+  | snapshotFreeze | snapshotThaw
+  | getDecl | nameKey | nameText | nameCount | getLevel | getNode | termCounts | count
+  | releaseCheckingMemory | takeLargeCheckingRelease
+  deriving DecidableEq
+
+/-- One consumer of a build in one `argv[0]` mode: its executable and the kernel ABI entries the
+compiler-derived inventory finds it calls, through every supported entry point. -/
+structure ConsumerBuild where
+  mode : String
+  executable : ExecutableIdentity
+  inventory : List AbiEntry
+
+/-- A deployed build (§§1, 5): its kernel image and its two consumers, the elaborator with its
+worker and the `leap` CLI. The two may share an executable. -/
+structure BuildIdentity where
+  kernel : KernelImage
+  elaborator : ConsumerBuild
+  cli : ConsumerBuild
+
+/-- The ABI entry a call invokes. -/
+def Call.entry : Call → AbiEntry
+  | .newInput _ => .inputNew
+  | .strName _ _ _ => .strName
+  | .numName _ _ _ => .numName
+  | .level _ _ => .level
+  | .node _ _ => .node
+  | .declare _ _ => .declare
+  | .flush _ => .flush
+  | .checkpoint _ => .checkpoint
+  | .commitCp _ _ => .commitCheckpoint
+  | .rollbackCp _ _ => .rollback
+  | .whnfUnder _ _ _ _ => .whnfUnder
+  | .inferUnder _ _ _ _ => .inferUnder
+  | .defEqUnder _ _ _ _ _ => .isDefEqUnder
+  | .inspect _ (.getDecl _) => .getDecl
+  | .inspect _ (.nameKey _) => .nameKey
+  | .inspect _ (.nameText _) => .nameText
+  | .inspect _ .nameCount => .nameCount
+  | .inspect _ (.getLevel _) => .getLevel
+  | .inspect _ (.getNode _) => .getNode
+  | .inspect _ .termCounts => .termCounts
+  | .inspect _ (.visibleConstant _) => .visibleConstant
+  | .inspect _ (.declared _) => .declared
+  | .inspect _ (.repeated _) => .repeated
+  | .inspect _ .viewGeneration => .viewGeneration
+  | .viewOp _ (.declarationName _) => .declarationName
+  | .viewOp _ (.displayName _) => .displayName
+  | .releaseMem _ => .releaseCheckingMemory
+  | .takeRelease _ => .takeLargeCheckingRelease
+
+/-- `LeapAlphabet b`: the calls of an entry either consumer of `b` calls (§1.1). -/
+def LeapAlphabet (b : BuildIdentity) (c : Call) : Prop :=
+  c.entry ∈ b.elaborator.inventory ∨ c.entry ∈ b.cli.inventory
+
+/-- Every entry the inventories of `b` name is modeled by some call constructor. -/
+def InventoryModeled (b : BuildIdentity) : Prop :=
+  ∀ e, e ∈ b.elaborator.inventory ∨ e ∈ b.cli.inventory → ∃ c : Call, c.entry = e
+
+/-- One returned call of build `b`: its kernel is the extracted image and the call follows that
+image's graph. -/
+def StepPinned (b : BuildIdentity) (st : HostState) (ev : CallEvent) : Prop :=
+  b.kernel = extractedImage ∧ StepGraph st ev
+
+/-- `ExecPinned b p` holds iff `p` is generated inductively from the empty host state by
+`StepPinned b` (§1.1). -/
+inductive ExecPinned (b : BuildIdentity) : RustPrefix → Prop where
+  | nil : ExecPinned b []
+  | snoc {p ev} : ExecPinned b p → StepPinned b (endState p) ev → ExecPinned b (p ++ [ev])
 
 end Leap.EndStatement

@@ -2713,7 +2713,10 @@ impl Nested {
                             && to != from
                             && ordinary[to]
                         {
-                            waiting[from] += 1;
+                            let Some(count) = waiting[from].checked_add(1) else {
+                                return Err("nested inductive datatype has more dependencies between its nested groups than the kernel can count".into());
+                            };
+                            waiting[from] = count;
                             users[to].push(from);
                         }
                     }

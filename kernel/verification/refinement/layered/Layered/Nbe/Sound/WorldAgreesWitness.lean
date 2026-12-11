@@ -486,11 +486,10 @@ theorem witness_worldAgreesC :
     ⟨(fun _ _ h => by cases h),
      (fun _ _ h => by cases h),
      (fun _ _ h => by cases h),
-     (fun _ _ h => by cases h),
-     (fun _ h => by simp [Leap.EndStatement.litC, witnessLogicalWorld, witnessBinding] at h)⟩
+     (fun _ _ h => by cases h)⟩
   nativeSound := fun _ _ _ _ _ _ _ _ _ hauth => hauth.elim
   propProjMotiveOK := by
-    intro ι η sSort c hi ℓ ls fieldIdx hlv0 _
+    intro ι η dec _ sSort c hi ℓ ls g hlv0 _
     cases η with
     | there η2 =>
       cases η2 with

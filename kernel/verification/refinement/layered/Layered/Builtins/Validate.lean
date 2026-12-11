@@ -30,7 +30,8 @@ def quotientNames : List Str :=
 noncomputable def declName (env1 : env.Environment) (n : U32) : Result Str := do
   let a ← env.Environment.impl.names env1
   let i ← lift (UScalar.cast .Usize n)
-  let a1 ← verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index a i
+  let a1 ← verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index
+    alloc.sync.ArcStr.Insts.Leap_kernelStoragePageRecord a i
   lift (alloc.sync.Arc.as_ref a1)
 
 private theorem peel {α : Type} {nm s : Str} {x : α} {rest : Result (Option α)}

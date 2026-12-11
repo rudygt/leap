@@ -1,8 +1,8 @@
 # The kernel's end statement in leap's terms
 
-This is the kernel's end statement, written for a reader who knows leap's calls into the kernel, Lean terms, and metalean's typing rules, and nothing else. It supersedes the signed statement ([kernel-end-statement.md](kernel-end-statement.md), `KernelSound`, `EndStatement/`), which stays in the repository only until this statement exists as Lean. It does not mention the kernel's state, its journal, cuts, captured arenas or world families, and it does not mention the model the proof uses.
+This is the kernel's end statement, written for a reader who knows leap's calls into the kernel, Lean terms, and metalean's typing rules, and nothing else. In Lean it is `kernel_sound` (`kernel/verification/refinement/layered/Layered/Theorem.lean`), over the notions of `src/LeapRefinement/Statement/`. It supersedes the signed statement `KernelSound` ([kernel-end-statement.md](kernel-end-statement.md)) as the end statement; the definitions of `EndStatement/` remain in use by the proof, as that page lists. It does not mention the kernel's state, its journal, cuts, captured arenas or world families, and it does not mention the model the proof uses.
 
-Part 1 is the statement. Part 2 compares it with the signed statement element by element. Part 3 answers why the signed statement has the shape it has. The Lean text has not been compiled.
+Part 1 is the statement. Part 2 compares it with the signed statement element by element. Part 3 answers why the signed statement has the shape it has. Where the Lean text here and the Lean files differ, the Lean files stand.
 
 ## Part 1. The statement
 
@@ -103,7 +103,7 @@ theorem kernel_sound (b : BuildIdentity) (host : ExtractionAndHostPremises b) :
           EnvExtends (E i₀ hi₀ iid) (ρ i₀ hi₀ iid) (E i hi iid) (ρ i hi iid))
 ```
 
-**Host base (`ExtractionAndHostPremises b`).** Pins `b.kernel = extractedImage` and supplies the Rust library externals of [stateful-layer-premises.md](stateful-layer-premises.md) §0 (`EndStatement/Statement.lean:809-931`). Inventory coverage (`InventoryModeled` / `InventoryModeledM6`) is a separate per-build check on the concrete stamped release build at milestone 6, not a universal conjunct over arbitrary `b : BuildIdentity`.
+**Host base (`ExtractionAndHostPremises b`).** Pins `b.kernel = extractedImage` (`kernelImage`) and extends `StdLibraryLaws`, the Rust library externals and 64-bit target facts of [stateful-layer-premises.md](stateful-layer-premises.md) §0 (`EndStatement/Statement.lean`). `StdLibraryLaws` names no build; pure soundness (`pure_kernel_sound`, [stateful-layer-end.md](stateful-layer-end.md) §1.3 (A)) is proved under it alone. Inventory coverage (`InventoryModeled` / `InventoryModeledM6`) is a separate per-build check on the concrete stamped release build at milestone 6, not a universal conjunct over arbitrary `b : BuildIdentity`.
 
 **0. Non-vacuity (`NonVacuous b`).** There exists a run `Runs b tr₁` that builds `D : Type := Prop`, declares it `Ok`, and flushes `Ok`, and a run `Runs b tr₂` that builds `D : Prop := Prop`, declares it `Ok`, and gets `Err` from `flush`. This rules out a vacuous `Runs` or an always-refusing kernel.
 

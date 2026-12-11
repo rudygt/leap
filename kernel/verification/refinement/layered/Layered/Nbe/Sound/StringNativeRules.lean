@@ -9,7 +9,6 @@ Proves `SoundnessMotive` preservation for 12 `Derives` rules:
 3. `sound_strNil` (`Derives.strNil`)
 4. `sound_strCons` (`Derives.strCons`)
 5. `sound_strCtor` (`Derives.strCtor`)
-6. `sound_stringIO` (`Derives.stringIO`)
 7. `sound_asNatLit` (`Derives.asNatLit`)
 8. `sound_asNatZero` (`Derives.asNatZero`)
 9. `sound_asNatSucc` (`Derives.asNatSucc`)
@@ -920,7 +919,7 @@ theorem sound_strCons {W : World} {g : GenContextC} {Δ : Ctx}
                               (repC_neutral_nil (CHeadRep.const hresCh hcoCh .nil hchL))
                               hChRep htlRep
 
-/-! ### 4. `strCtor` and `stringIO` -/
+/-! ### 4. `strCtor` -/
 
 theorem sound_strCtor {W : World} {g : GenContextC} {Δ : Ctx}
     {e ol : Std.U32} {s : String} {Lval olC r : CVal}
@@ -986,71 +985,6 @@ theorem sound_strCtor {W : World} {g : GenContextC} {Δ : Ctx}
             have hr'Rep : RepC W L Γ ρ r r' := repC_below_zero_any_rigid (ρ₁ := ρ0) (ρ₂ := ρ) rfl hrB0 hr'Rep0
             refine ⟨hrB0, r', hr'Rep, fun T hT => ?_⟩
             simpa [Expr.wkClosed] using hr'Eq T (by simpa [Expr.wkClosed] using hT)
-
-theorem sound_stringIO {W : World} {g : GenContextC} {Δ : Ctx}
-    {e n : Std.U32} {τ : CVal}
-    (hkm : GenKnownMatch W g)
-    (hstrK : W.Known W.known.string n)
-    (hstrN : W.Named n List.nil τ) :
-    SoundnessMotive W g Δ (.stringType .io (.str e) τ) := by
-  obtain ⟨cls, _, rfl⟩ := hstrN
-  refine ⟨fun c hc => ?_, ?_, fun h => by cases h⟩
-  · cases hc with
-    | neuHead hh => cases hh; exact .ofSpelling ⟨`String, fixed_mem_string, hkm.string.symm.trans hstrK.1⟩
-    | neuSpine hm _ => cases hm
-  · intro L hL _ m Γ ρ s' hΓ _ _ hsRep ⟨T, hT⟩
-    cases hsRep with
-    | @str _ strText t_s _ hlitS =>
-      unfold litS at hlitS
-      cases hofL : litC L.E L.B (ℓ := L.ps.length) `String.ofList List.nil with
-      | none => simp [hofL] at hlitS
-      | some ofL_ =>
-        simp only [hofL, Bind.bind, Option.bind] at hlitS
-        cases hlL : litL L.E L.B (ℓ := L.ps.length) strText.toList with
-        | none => simp [hlL] at hlitS
-        | some l_ =>
-          simp only [hlL, Pure.pure, Option.some.injEq] at hlitS
-          subst hlitS
-          obtain ⟨ofL₀, hofL₀, hofLEq⟩ := litC_nil_at_zero hofL
-          obtain ⟨strT₀, A₀, hstrT₀, hofLTy₀⟩ := hL.reservedBuiltins.2.2.2.2 ofL₀ hofL₀
-          let ls0 : Param 0 → Level L.ps.length := fun i => i.elim0
-          have hstrTL : litC L.E L.B (ℓ := L.ps.length) `String List.nil = some (strT₀{ls0}) := by
-            simpa using litC_instL ls0 hstrT₀
-          have hofLTyΓ : L.E[Γ] ⊢ ofL_.wkClosed : .forallE (A₀{ls0}).wkClosed ((strT₀{ls0}).wkClosed).wk := by
-            have h1 := Defeq.wkClosed_defeq (Γ := Γ) hΓ (hofLTy₀.instLevel ls0)
-            have htyEq : ((A₀.forallE strT₀.wk){ls0}).wkClosed (n := m) =
-                .forallE (A₀{ls0}).wkClosed ((strT₀{ls0}).wkClosed).wk := by
-              rw [Expr.wkClosed_eq_rename]
-              change Expr.rename Fin.elim0 (.forallE (A₀{ls0}) ((strT₀.wk){ls0})) = _
-              rw [Expr.rename]
-              congr 1
-              · rw [Expr.wkClosed_eq_rename]
-              · rw [Expr.instL_wk, Expr.wkClosed_eq_rename]
-                simp only [Expr.wk, Expr.wkFrom, Expr.rename_rename]
-                congr 1; funext v; exact v.elim0
-            rw [hofLEq]
-            rwa [htyEq] at h1
-          have hT' : L.E[Γ] ⊢ .app ofL_.wkClosed l_.wkClosed : T := by
-            simpa [Expr.wkClosed] using hT
-          obtain ⟨D', B', hofLTy', hlTy', _⟩ := Defeq.app_inv hT'
-          have hPiEq := Defeq.uniqTy L.hE hΓ hofLTyΓ hofLTy'
-          obtain ⟨hAD, _⟩ := TypeEq.forallE_inj L.hE hΓ hPiEq
-          have hlA : L.E[Γ] ⊢ l_.wkClosed : (A₀{ls0}).wkClosed := hAD.symm.conv hlTy'
-          have hAppStr : L.E[Γ] ⊢ (Expr.app ofL_ l_).wkClosed : (strT₀{ls0}).wkClosed := by
-            have h1 := Defeq.app_typed hofLTyΓ hlA
-            simpa [Expr.wkClosed, Expr.inst_wk] using h1
-          unfold litC at hstrTL
-          cases hsupStr : L.B.support `String with
-          | none => simp [hsupStr] at hstrTL
-          | some occStr =>
-            simp only [hsupStr, Bind.bind, Option.bind] at hstrTL
-            cases hcoStr : L.B.coord occStr with
-            | none => simp [hcoStr] at hstrTL
-            | some rcStr =>
-              simp only [hcoStr] at hstrTL
-              have hresStr := resolve_of_support hL fixed_mem_string hL.knownMatch.string hstrK.1 hsupStr
-              refine ⟨.neutral .const (fun _ h => by cases h), (strT₀{ls0}).wkClosed,
-                repC_neutral_nil (.const hresStr hcoStr .nil hstrTL), hAppStr⟩
 
 /-! ### 5. `asNatLit`, `asNatZero`, `asNatSucc` -/
 
@@ -1276,7 +1210,7 @@ theorem sound_stepProj {W : World} {g : GenContextC} {Δ : Ctx}
           exact hHeadT.trans (hr'Eq T hHeadT.right)
 
 theorem sound_stepNative {W : World} {g : GenContextC} {Δ : Ctx}
-    {n : Std.U32} {us : List Lvl} {a b r : CVal} {op : nbe.NatOp} {x y : Nat}
+    {n : Std.U32} {us : List Lvl} {a b r : CVal} {op : native.Op} {x y : Nat}
     (hkm : GenKnownMatch W g)
     (hcls : W.ClassIs n .Definition)
     (hop : W.natOp n = some op)

@@ -6,8 +6,8 @@
 #
 # Fixed workload (two suites, both built over the published CompPoly dependency set with cold page cache
 # into per-side isolated LEAP_BUILD_CACHE and HOME/.cache/leap directories):
-#   1. comppoly (41 modules): heavy kernel-check/memory modules (BF64.Basic, BF128Ghash certificate,
-#      Montgomery Native64x8) plus the 4 CompPoly guard modules.
+#   1. comppoly (46 modules): heavy kernel-check/memory modules (BF64.Basic, BF128Ghash.Fast.Kernel,
+#      Montgomery Native64x4) plus the 4 CompPoly guard modules.
 #   2. mathlib (29 modules): multi-domain Mathlib slice from bench/mathlib-slices/check-files.txt
 #      sitting directly above deps/comppoly (Algebra, Analysis/Complex, RingTheory, Topology).
 #
@@ -43,8 +43,8 @@ LEAN="$HOME/.elan/toolchains/$LEAN_ELAN/bin/lean"
 
 comppoly_modules=(
   CompPoly.Fields.Binary.BF64.Basic
-  CompPoly.Fields.Binary.BF128Ghash.XPowTwoPowModCertificate
-  CompPoly.Fields.Montgomery.Native64x8
+  CompPoly.Fields.Binary.BF128Ghash.Fast.Kernel
+  CompPoly.Fields.Montgomery.Native64x4
   CompPoly.Univariate.Raw.Proofs
   CompPoly.Fields.Binary.Tower.Concrete.Field
   CompPoly.Data.ExtTreeMap.ExtTreeMap

@@ -19,7 +19,7 @@ set_option linter.internalConstructors false
 set_option maxHeartbeats 1000000
 set_option maxRecDepth 2048
 
-/-! ### Remaining external types (16 of 41 template types) -/
+/-! ### Remaining external types -/
 
 /-- [core::mem::alignment::Alignment]
     Source: '/rustc/library/core/src/mem/alignment.rs', lines 17:0-17:20
@@ -35,45 +35,43 @@ axiom core.mem.alignment.Alignment : Type
 @[rust_type "core::cell::Cell"]
 axiom core.cell.Cell (T : Type _) : Type
 
-/-- [leap_kernel::storage::packed::HashSlots]
-    Source: 'src/storage/packed.rs', lines 119:0-119:34 -/
-axiom storage.packed.HashSlots : Type
-
-/-- [leap_kernel::storage::packed::Pages]
-    Source: 'src/storage/packed.rs', lines 24:0-31:1 -/
-axiom storage.packed.Pages (T : Type _) : Type
-
-/-- [leap_kernel::flat::Image]
-    Source: 'src/flat.rs', lines 60:0-63:1
-    Visibility: public -/
-axiom flat.Image : Type
-
-/-- [leap_kernel::limits::CancelToken]
-    Source: 'src/limits.rs', lines 36:0-36:51 -/
-axiom limits.CancelToken : Type
-
-/-- [leap_kernel::parse::checkers::Handle]
-    Source: 'src/parse/checkers.rs', lines 10:0-10:41
-    Visibility: public -/
-axiom parse.checkers.Handle (T : Type _) : Type
-
-/-- [leap_kernel::storage::packed::MappedArtifactRows]
-    Source: 'src/storage/packed.rs', lines 132:0-141:1 -/
-axiom storage.packed.MappedArtifactRows : Type
 
 /-- [std::sync::once_lock::OnceLock]
     Source: '/rustc/library/std/src/sync/once_lock.rs', lines 109:0-109:22
     Name pattern: [std::sync::once_lock::OnceLock]
-    Visibility: public -/
+    Visibility: public
+    A once-cell is named by its host cell; its content is not part of the value. -/
 @[rust_type "std::sync::once_lock::OnceLock"]
-axiom std.sync.once_lock.OnceLock (T : Type _) : Type
+structure std.sync.once_lock.OnceLock (T : Type) : Type where
+  cell : Nat
 
 /-- [std::sync::poison::mutex::Mutex]
     Source: '/rustc/library/std/src/sync/poison/mutex.rs', lines 227:0-227:27
     Name pattern: [std::sync::poison::mutex::Mutex]
-    Visibility: public -/
+    Visibility: public
+    A mutex is named by its host cell and remembers the value it was created with. -/
 @[rust_type "std::sync::poison::mutex::Mutex"]
-axiom std.sync.poison.mutex.Mutex (T : Type _) : Type
+structure std.sync.poison.mutex.Mutex (T : Type) : Type where
+  cell : Nat
+  init : T
+
+/-- [std::sync::poison::mutex::MutexGuard]
+    Source: '/rustc/library/std/src/sync/poison/mutex.rs', lines 277:0-277:41
+    Name pattern: [std::sync::poison::mutex::MutexGuard]
+    Visibility: public
+    A guard is the holder's view: the cell it holds and the protected value as the holder has it. -/
+@[rust_type "std::sync::poison::mutex::MutexGuard"]
+structure std.sync.poison.mutex.MutexGuard (T : Type) : Type where
+  cell : Nat
+  val : T
+
+/-- [std::sync::poison::PoisonError]
+    Source: '/rustc/library/std/src/sync/poison.rs', lines 194:0-194:25
+    Name pattern: [std::sync::poison::PoisonError]
+    Visibility: public -/
+@[rust_type "std::sync::poison::PoisonError"]
+structure std.sync.poison.PoisonError (T : Type) : Type where
+  inner : T
 
 /-- [core::sync::atomic::private::Align1]
     Source: '/rustc/library/core/src/sync/atomic.rs', lines 261:4-261:24
@@ -92,16 +90,38 @@ axiom core.sync.atomic.private.Align8 (T : Type _) : Type
 /-- [core::sync::atomic::Atomic]
     Source: '/rustc/library/core/src/sync/atomic.rs', lines 384:0-384:37
     Name pattern: [core::sync::atomic::Atomic]
-    Visibility: public -/
+    Visibility: public
+    An atomic is named by its host cell and remembers the value it was created with. -/
 @[rust_type "core::sync::atomic::Atomic"]
-axiom core.sync.atomic.Atomic (T : Type _) (Clause0_Storage : Type _) : Type
+structure core.sync.atomic.Atomic (T : Type) (Clause0_Storage : Type) : Type where
+  /-- The host cell the atomic is. -/
+  cell : Nat
+  /-- The value it was created with, which its cell holds until the first write. -/
+  init : T
+
+/-- [leap_kernel::limits::CancelToken]
+    Source: 'src/limits.rs', lines 36:0-36:51
+    A check's cancellation flag: the `&'static AtomicBool` it polls. -/
+structure limits.CancelToken : Type where
+  flag : core.sync.atomic.Atomic Bool (core.sync.atomic.private.Align1 Std.U8)
+
+/-- [std::sync::mpsc::Sender]
+    Source: '/rustc/library/std/src/sync/mpsc.rs', lines 340:0-340:20
+    Name pattern: [std::sync::mpsc::Sender]
+    Visibility: public
+    A channel end is named by the host's endpoint (`WorkerHeap`); the values sent live in the channel's cell. -/
+@[rust_type "std::sync::mpsc::Sender"]
+structure std.sync.mpsc.Sender (T : Type _) : Type where
+  endpoint : Nat
 
 /-- [std::sync::mpsc::Receiver]
     Source: '/rustc/library/std/src/sync/mpsc.rs', lines 181:0-181:22
     Name pattern: [std::sync::mpsc::Receiver]
-    Visibility: public -/
+    Visibility: public
+    A channel end is named by the host's endpoint (`WorkerHeap`); the values sent live in the channel's cell. -/
 @[rust_type "std::sync::mpsc::Receiver"]
-axiom std.sync.mpsc.Receiver (T : Type _) : Type
+structure std.sync.mpsc.Receiver (T : Type _) : Type where
+  endpoint : Nat
 
 /-- [std::sync::mpsc::SyncSender]
     Source: '/rustc/library/std/src/sync/mpsc.rs', lines 399:0-399:24
@@ -113,6 +133,59 @@ axiom std.sync.mpsc.SyncSender (T : Type _) : Type
 /-- [std::thread::local::LocalKey]
     Source: '/rustc/library/std/src/thread/local.rs', lines 115:0-115:31
     Name pattern: [std::thread::local::LocalKey]
-    Visibility: public -/
+    Visibility: public
+    A thread-local key is named by the host's key; each thread reads its own cell of it. -/
 @[rust_type "std::thread::local::LocalKey"]
-axiom std.thread.local.LocalKey (T : Type _) : Type
+structure std.thread.local.LocalKey.{u} (T : Type u) : Type where
+  key : Nat
+
+/-- The handle of a caller's image backing (`flat::mapped::Mapped`, opaque): what the backing's `AsRef` gives, which
+does not change while the handle lives. -/
+structure flat.mapped.Mapped where
+  bytes : Result (Slice Std.U8)
+
+/-- [std::thread::builder::Builder]: a thread's name and stack size, if set. -/
+@[rust_type "std::thread::builder::Builder"]
+structure std.thread.builder.Builder where
+  threadName : Option String
+  stackSize : Option Std.Usize
+
+/-- [std::thread::join_handle::JoinHandle]: the started thread, named by its host lane. -/
+@[rust_type "std::thread::join_handle::JoinHandle"]
+structure std.thread.join_handle.JoinHandle (T : Type _) where
+  lane : Nat
+
+/-- A Unix path is its bytes. -/
+@[rust_type "std::path::Path"]
+structure std.path.Path where
+  bytes : List Std.U8
+
+@[rust_type "std::path::PathBuf"]
+structure std.path.PathBuf where
+  bytes : List Std.U8
+
+/-- An open file, named by the host's handle (`CellState.files`). -/
+@[rust_type "std::fs::File"]
+structure std.fs.File where
+  handle : Nat
+
+/-- A buffered writer over `inner`, whose pending bytes the host keeps under `buffer` (`CellState.files`). -/
+@[rust_type "alloc::io::buffered::bufwriter::BufWriter"]
+structure alloc.io.buffered.bufwriter.BufWriter (W : Type _) where
+  inner : W
+  buffer : Nat
+
+@[rust_type "alloc::io::buffered::IntoInnerError"]
+structure alloc.io.buffered.IntoInnerError (W : Type _) where
+  writer : W
+  error : core.io.error.Error
+
+/-- The flags of `std::fs::OpenOptions`. -/
+@[rust_type "std::fs::OpenOptions"]
+structure std.fs.OpenOptions where
+  readFlag : Bool
+  writeFlag : Bool
+  appendFlag : Bool
+  truncateFlag : Bool
+  createFlag : Bool
+  createNewFlag : Bool

@@ -28,7 +28,7 @@ Your own stream (from the orchestrator) says which of these you're driving. Spee
 - Definition bodies match up to renaming of auxiliary declarations. Theorem proofs, and proofs inside bodies and types, are anything the kernel accepts. Auxiliary numbering and proof-term shapes are not goals.
 - Everything outside Lean core (Mathlib, Batteries, Aesop, the projects…) runs as its own Lean code, made fast by the meta layer, never reimplemented in Rust. No fallback to stock Lean in the elaboration path.
 - Every module output stays kernel-checked.
-- Heartbeats: leap's count is Lean allocations (1 each, as in stock) plus each native step at its measured cost in allocation-equivalents, deterministic, and at or below stock's for the same elaboration. Costs are measured, never tuned to make a command fit; a command over stock is a speed bug to fix. The Mathlib worker owns the count.
+- Heartbeats: leap's count is Lean allocations (1 each, as in stock) plus each native step at its measured cost in allocation-equivalents, deterministic, and at or below stock's for the same elaboration. Costs are measured, never tuned to make a command fit; a command over stock is a speed bug to fix. The meta worker owns the count.
 
 ## Landing
 
@@ -62,12 +62,12 @@ The host is shared: in your own shell it's for editing, git and light scripts. N
 Message another worker with `t3_thread_send` to its thread below. Send with `mode: "steer"` first; only if no turn is running, use `"auto"`. Never queue. Message only when the recipient must act or decide: no acknowledgements, thanks or progress updates. Talk to the owner of a problem directly. Report to the orchestrator when you land something, when you're blocked, or when a decision isn't yours. Don't start delegates or subagents, except short-lived helpers a team lead spawns for a bounded batch of mechanical work: they run as the lead's own children, and the lead steers and retires them (Gregor, 12-11).
 
 - orchestrator (Leap main): 5599ed93-b4a1-48b8-8747-8840d73bf56a
-- meta layer: thread:delegated-task:command%3Amcp%3A503f89a0-0699-4590-adc9-233e16923eff%3Adelegate-task%3A0a6dca50-cf7c-4cee-8f94-abdf1a30f2e1
-- language server and elaborator: thread:delegated-task:command%3Amcp%3A44e85707-a3ca-4117-86c6-79f3e1061dee%3Adelegate-task%3Aae7e5e8b-0687-4096-8e6c-dd93db141c5f
-- Mathlib and heartbeats: thread:delegated-task:command%3Amcp%3A85b67c49-6848-42be-a3ae-98c7091f793e%3Adelegate-task%3A5d01e2a2-fc10-4c1d-a9e2-cd06ab29135a
-- Lean package, releases and Lean versions: thread:delegated-task:command%3Amcp%3A606ea925-4daf-46c8-91a3-41a56e5f4392%3Adelegate-task%3A47a2b5de-f347-48d5-b0d1-5ec3aab93d2d
-- module artifacts and memory: thread:delegated-task:command%3Amcp%3Ab9099e6c-f58f-4296-9c82-5e65c6a4affa%3Adelegate-task%3A9fe577a1-5223-47fc-a672-f4c92cd5f98f
-- infra (land and the CI): thread:delegated-task:command%3Amcp%3A2aa1cfcb-ab8a-4536-adba-4cd531137ea7%3Adelegate-task%3Ac4d20a47-8da1-4433-baa3-bd5e44dcf63c
+- meta layer, JIT and heartbeats: thread:delegated-task:command%3Amcp%3A503f89a0-0699-4590-adc9-233e16923eff%3Adelegate-task%3A0a6dca50-cf7c-4cee-8f94-abdf1a30f2e1
+- language server, elaborator and M2c: thread:delegated-task:command%3Amcp%3A44e85707-a3ca-4117-86c6-79f3e1061dee%3Adelegate-task%3Aae7e5e8b-0687-4096-8e6c-dd93db141c5f
+- Mathlib and M2a: thread:delegated-task:command%3Amcp%3A85b67c49-6848-42be-a3ae-98c7091f793e%3Adelegate-task%3A5d01e2a2-fc10-4c1d-a9e2-cd06ab29135a
+- Lean package (retired 12-11; runs only the 4.36-0.6 release): thread:delegated-task:command%3Amcp%3A606ea925-4daf-46c8-91a3-41a56e5f4392%3Adelegate-task%3A47a2b5de-f347-48d5-b0d1-5ec3aab93d2d
+- module artifacts, memory and M1: thread:delegated-task:command%3Amcp%3Ab9099e6c-f58f-4296-9c82-5e65c6a4affa%3Adelegate-task%3A9fe577a1-5223-47fc-a672-f4c92cd5f98f
+- infra (land and the CI; on demand): thread:delegated-task:command%3Amcp%3A2aa1cfcb-ab8a-4536-adba-4cd531137ea7%3Adelegate-task%3Ac4d20a47-8da1-4433-baa3-bd5e44dcf63c
 
 ## Checked by land
 

@@ -591,11 +591,15 @@ fn zygote_const_append(file: &std::fs::File, offset: usize, len: usize) -> Optio
     static ARENA: OnceLock<std::sync::Mutex<Result<lean_rt::region::RegionArena, ()>>> = OnceLock::new();
     let mu = ARENA.get_or_init(|| {
         let dir = crate::elab::lean_meta::cache_dir().join("region-packs");
-        std::sync::Mutex::new(lean_rt::region::RegionArena::open_bytes(&dir, ZYGOTE_CONST_BASE, ZYGOTE_CONST_CAP).map_err(|_| ()))
+        std::sync::Mutex::new(lean_rt::region::RegionArena::open_bytes(&dir, ZYGOTE_CONST_BASE, ZYGOTE_CONST_CAP)
+            .map_err(|e| eprintln!("zygote constant pack: not opened, each process maps the build's constants itself: {e}")))
     });
     let mut guard = mu.lock().ok()?;
     let Ok(arena) = guard.as_mut() else { return None };
-    arena.append_bytes(file, offset, len).ok().flatten()
+    arena.append_bytes(file, offset, len).unwrap_or_else(|e| {
+        eprintln!("zygote constant pack: a section not appended, each process maps it itself: {e}");
+        None
+    })
 }
 
 enum MappedSlice {

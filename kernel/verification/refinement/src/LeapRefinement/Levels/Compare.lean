@@ -1,5 +1,6 @@
 module
 
+public import LeapRefinement.Terms.ArenaWF
 public import LeapRefinement.Fixpoint
 public import LeapRefinement.Terms.Arena
 import all Aeneas.Std.Scalar.CheckedOps.Add
@@ -15,6 +16,28 @@ Pin-independent and `EndStatement`-independent proofs for `Kernel.verified_unive
 @[expose] public section
 
 open Aeneas Aeneas.Std Result Leap.EndStatement Leap.Refinement.Fixpoint Leap.Refinement.Terms
+
+namespace Leap.Refinement.Terms
+
+open Kernel in
+/-- A successful `verified_arena.Arena.get` at `i` reads the arena's cell at `i`. -/
+theorem arenaCell_of_get {α : Type} [ArenaRecord α] {a : Kernel.verified_arena.Arena α}
+    {i : Usize} {x : α} (h : Kernel.verified_arena.Arena.get ArenaRecord.record a i = ok x) :
+    arenaCell a i.val = some x := by
+  unfold Kernel.verified_arena.Arena.get at h
+  simp only [alloc.sync.Arc.deref, lift, bind_ok] at h
+  obtain ⟨o, ho, h⟩ := bind_eq_ok h
+  have ho' : arenaCell a i.val = o := arenaCell_of_try_get (by
+    unfold Kernel.verified_arena.Arena.try_get
+    simpa [alloc.sync.Arc.deref, lift] using ho)
+  cases o with
+  | none => simp [core.option.Option.expect] at h
+  | some v =>
+    simp [core.option.Option.expect] at h
+    cases h
+    exact ho'
+
+end Leap.Refinement.Terms
 
 namespace Leap.Refinement.Levels
 
@@ -86,23 +109,19 @@ theorem has_dominator_spec (key : Option U32) (offset : U32) (rhs : alloc.vec.Ve
     simp [heq']
   · obtain ⟨⟨other, value⟩, hx, h⟩ := bind_eq_ok h
     have hx' := vec_index_val hx
+    simp only [lift, bind_ok] at h
     change (do let b ← Kernel.verified_level.monomial_le key offset other value
                if b then ok true else do
-                 let next ← start + 1#usize
-                 f next) = ok out at h
+                 f (Usize.wrapping_add start 1#usize)) = ok out at h
     simp only [monomial_le_spec, bind_ok] at h
     rw [drop_of_get hx']
     split at h
     · cases Result.ok_injective h
       simp_all
-    · obtain ⟨next, hn, h⟩ := bind_eq_ok h
-      have hs := UScalar.add_equiv start 1#usize
-      rw [hn] at hs
-      simp only [Result.match.ok] at hs
-      have hnext : next.val ≤ rhs.val.length := by
-        have := (List.getElem_of_getElem? hx').choose
-        scalar_tac
-      have hi := ih next out hnext h
+    · have hlt := (List.getElem?_eq_some_iff.mp hx').1
+      have hs := Models.usize_wrapping_succ_val start hlt (alloc.vec.Vec.len_ineq rhs)
+      have hnext : (Usize.wrapping_add start 1#usize).val ≤ rhs.val.length := by omega
+      have hi := ih _ out hnext h
       simp_all
 
 /-- A returning polynomial comparison decides pointwise domination of every remaining monomial. -/
@@ -121,10 +140,10 @@ theorem polynomial_le_spec (lhs rhs : alloc.vec.Vec Mono) :
     simp [heq']
   · obtain ⟨⟨key, value⟩, hx, h⟩ := bind_eq_ok h
     have hx' := vec_index_val hx
+    simp only [lift, bind_ok] at h
     change (do let head ← Kernel.verified_level.has_dominator key value rhs 0#usize
                if head then do
-                 let next ← start + 1#usize
-                 f next
+                 f (Usize.wrapping_add start 1#usize)
                else ok false) = ok out at h
     obtain ⟨head, hh, h⟩ := bind_eq_ok h
     have hhead := has_dominator_spec key value rhs 0#usize head (by simp) hh
@@ -133,14 +152,10 @@ theorem polynomial_le_spec (lhs rhs : alloc.vec.Vec Mono) :
     cases head
     · cases Result.ok_injective h
       simp_all
-    · obtain ⟨next, hn, h⟩ := bind_eq_ok h
-      have hs := UScalar.add_equiv start 1#usize
-      rw [hn] at hs
-      simp only [Result.match.ok] at hs
-      have hnext : next.val ≤ lhs.val.length := by
-        have := (List.getElem_of_getElem? hx').choose
-        scalar_tac
-      have hi := ih next out hnext h
+    · have hlt := (List.getElem?_eq_some_iff.mp hx').1
+      have hs := Models.usize_wrapping_succ_val start hlt (alloc.vec.Vec.len_ineq lhs)
+      have hnext : (Usize.wrapping_add start 1#usize).val ≤ lhs.val.length := by omega
+      have hi := ih _ out hnext h
       simp_all
 
 /-- Natural evaluation of a normalized monomial. -/
@@ -307,15 +322,12 @@ theorem find_key_loop_spec (poly : Slice Mono) (key : Option U32) :
   dsimp only at h
   split at h
   · obtain ⟨⟨k, v⟩, hx, h⟩ := bind_eq_ok h
-    simp only [option_eq_u32, bind_ok, decide_eq_true_eq] at h
-    change (if k = key then ok (some i) else do
-      let next ← i + 1#usize
-      f next) = ok (some j) at h
+    simp only [option_eq_u32, lift, bind_ok, decide_eq_true_eq] at h
+    change (if k = key then ok (some i) else f (Usize.wrapping_add i 1#usize)) = ok (some j) at h
     split at h
     · cases Option.some.inj (Result.ok_injective h)
       exact ⟨_, slice_index_val hx, by simpa using ‹(k, v).1 = key›⟩
-    · obtain ⟨next, _, h⟩ := bind_eq_ok h
-      exact ih next j h
+    · exact ih _ j h
   · simp at h
 
 private theorem polyEval_set {φ : U32 → Nat} {xs : List Mono} {i : Nat} {old new : Mono}
@@ -408,16 +420,13 @@ theorem merge_loop_spec (rhs : Slice Mono) :
     | none => simp at h
     | some u =>
       cases u
-      obtain ⟨next, hn, h⟩ := bind_eq_ok h
-      have hs := UScalar.add_equiv i 1#usize
-      rw [hn] at hs
-      simp only [Result.match.ok] at hs
-      have hi := ih lhs' next out h
+      simp only [lift, bind_ok] at h
+      have hi := ih lhs' _ out h
       have hp' := poly_insert_spec hp
       have hx := slice_index_val hm
       obtain ⟨hb, he⟩ := List.getElem?_eq_some_iff.mp hx
       rw [List.drop_eq_getElem_cons hb, he]
-      have hnext : next.val = i.val + 1 := by scalar_tac
+      have hnext := Models.usize_wrapping_succ_val i hb (Slice.length_ineq rhs)
       rw [hnext] at hi
       refine ⟨?_, fun _ => hi.2.1 hp'.1, ?_⟩
       · intro x hx
@@ -444,21 +453,19 @@ theorem increment_loop_spec :
   dsimp only at h
   split at h
   · obtain ⟨⟨key, offset⟩, hx, h⟩ := bind_eq_ok h
+    simp only [hx, lift, bind_ok] at h
     change (do
-      let o ← lift (U32.checked_add offset 1#u32)
-      match o with
+      match U32.checked_add offset 1#u32 with
       | some val => do
         let s ← Slice.update poly i (key, val)
-        let next ← i + 1#usize
-        f s next
+        f s (Usize.wrapping_add i 1#usize)
       | none => ok (none, poly)) = ok (some (), out) at h
-    simp only [lift, bind_ok] at h
     cases hc : U32.checked_add offset 1#u32 with
     | none => simp [hc] at h
     | some val =>
       rw [hc] at h
       obtain ⟨s, hu, h⟩ := bind_eq_ok h
-      obtain ⟨next, hn, h⟩ := bind_eq_ok h
+      let next := Usize.wrapping_add i 1#usize
       have hx' := slice_index_val hx
       have hu' : s.val = poly.val.set i.val (key, val) := by
         unfold Slice.update at hu
@@ -472,10 +479,8 @@ theorem increment_loop_spec :
           split at hc <;> simp_all
         rw [he] at hs
         exact hs.2.1
-      have hs := UScalar.add_equiv i 1#usize
-      rw [hn] at hs
-      simp only [Result.match.ok] at hs
-      have hnext : next.val = i.val + 1 := hs.2.1
+      have hnext : next.val = i.val + 1 := Models.usize_wrapping_succ_val i
+        (List.getElem?_eq_some_iff.mp hx').1 (Slice.length_ineq poly)
       have hi := ih s next out h
       refine ⟨by simpa [hu'] using hi.1, ?_⟩
       intro j m hm
@@ -624,18 +629,16 @@ theorem choice_lookup_spec (cs : Slice (U32 × Bool)) (p : U32) :
     have he' : i.val = cs.val.length := by simpa using congrArg UScalar.val he
     simp [he', decision]
   · obtain ⟨⟨q, b⟩, hx, h⟩ := bind_eq_ok h
-    change (if q = p then ok (some b) else do
-      let next ← i + 1#usize
-      f next) = ok out at h
-    rw [drop_of_get (slice_index_val hx), decision]
+    simp only [hx, lift, bind_ok] at h
+    change (if q = p then ok (some b) else f (Usize.wrapping_add i 1#usize)) = ok out at h
+    have hx' := slice_index_val hx
+    rw [drop_of_get hx', decision]
     split at h
     · cases Result.ok_injective h; simp_all
-    · obtain ⟨next, hn, h⟩ := bind_eq_ok h
-      have hs := UScalar.add_equiv i 1#usize
-      rw [hn] at hs
-      simp only [Result.match.ok] at hs
-      have hi := ih next out h
-      simp [hs.2.1, *]
+    · have hs := Models.usize_wrapping_succ_val i
+        (List.getElem?_eq_some_iff.mp hx').1 (Slice.length_ineq cs)
+      have hi := ih _ out h
+      simp [*]
 
 /-- The generated copy loop appends precisely the remaining choice suffix. -/
 theorem extend_loop_spec (cs : Slice (U32 × Bool)) :
@@ -647,11 +650,11 @@ theorem extend_loop_spec (cs : Slice (U32 × Bool)) :
   split at h
   · obtain ⟨p, hp, h⟩ := bind_eq_ok h
     obtain ⟨acc', ha, h⟩ := bind_eq_ok h
-    obtain ⟨next, hn, h⟩ := bind_eq_ok h
-    have hs := UScalar.add_equiv i 1#usize
-    rw [hn] at hs
-    simp only [Result.match.ok] at hs
-    rw [ih acc' next out h, vec_push_val ha, drop_of_get (slice_index_val hp), hs.2.1]
+    simp only [lift, bind_ok] at h
+    have hp' := slice_index_val hp
+    have hs := Models.usize_wrapping_succ_val i
+      (List.getElem?_eq_some_iff.mp hp').1 (Slice.length_ineq cs)
+    rw [ih acc' _ out h, vec_push_val ha, drop_of_get hp', hs]
     simp [List.append_assoc]
   · cases Result.ok_injective h
     have hb : cs.val.length ≤ i.val := by scalar_tac
@@ -694,11 +697,12 @@ private theorem classify_loop_spec (poly : Slice Mono) :
   dsimp only at h
   split at h
   · obtain ⟨⟨key, offset⟩, hx, h⟩ := bind_eq_ok h
+    simp only [hx, lift, bind_ok] at h
     change (if offset > 0#u32 then ok (Sum.inl ()) else do
       let w ← if core.option.Option.is_some key then ok key else ok v
-      let next ← i + 1#usize
-      f w next) = ok out at h
-    rw [drop_of_get (slice_index_val hx)]
+      f w (Usize.wrapping_add i 1#usize)) = ok out at h
+    have hx' := slice_index_val hx
+    rw [drop_of_get hx']
     split at h
     · cases Result.ok_injective h
       exact ⟨(key, offset), List.mem_cons_self, by scalar_tac⟩
@@ -708,12 +712,10 @@ private theorem classify_loop_spec (poly : Slice Mono) :
         simp only [core.option.Option.is_some, Option.isSome, Bool.false_eq_true, bind_ok,
           ↓reduceIte] at h
       all_goals
-        obtain ⟨next, hn, h⟩ := bind_eq_ok h
-        have hs := UScalar.add_equiv i 1#usize
-        rw [hn] at hs
-        simp only [Result.match.ok] at hs
-        have hi := ih _ next out h
-        rw [hs.2.1] at hi
+        have hs := Models.usize_wrapping_succ_val i
+          (List.getElem?_eq_some_iff.mp hx').1 (Slice.length_ineq poly)
+        have hi := ih _ _ out h
+        rw [hs] at hi
         apply classify_cons
         simpa [Option.isSome] using hi
   · cases Result.ok_injective h
@@ -792,7 +794,7 @@ private theorem merge_choices {cs lhs rhs out}
 
 /-- The generated normalizer is sound under every zero/positive branch assignment. -/
 theorem normalize_spec (source : Kernel.verified_arena.Arena Kernel.level_ast.Univ)
-    (cs : Slice (U32 × Bool)) (hw : InMemoryArenaWF source) :
+    (cs : Slice (U32 × Bool)) (hw : ArenaWF source) :
     ∀ id out, Kernel.verified_universe.normalize source id cs = ok out →
       NormalizePost source id cs.val out := by
   partial_induct Kernel.verified_universe.normalize
@@ -800,7 +802,7 @@ theorem normalize_spec (source : Kernel.verified_arena.Arena Kernel.level_ast.Un
   dsimp only at h
   simp only [lift, bind_ok] at h
   obtain ⟨node, hn, h⟩ := bind_eq_ok h
-  have hn' := arena_try_get hn hw
+  have hn' := (arenaCell_of_try_get hn).symm
   simp only [U32.cast_Usize_val_eq] at hn'
   cases node with
   | none => cases Result.ok_injective h; trivial

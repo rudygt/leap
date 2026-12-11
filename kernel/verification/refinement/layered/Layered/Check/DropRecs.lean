@@ -1,4 +1,5 @@
 import Layered.Check.SuppliedRows
+import Layered.Check.RowClausesMapHead
 import Layered.Check.NameScoping
 
 /-!
@@ -262,8 +263,11 @@ theorem rowReadsAsC_drop {L : LogicalWorld} {D : U32 → Prop} {S : Lean.Name �
     refine ⟨ι, η, sSort, dec, h1, h2, h3, h4, h5, ⟨hct, fun j hj => ?_⟩, h7⟩
     obtain ⟨occC, hr, hc⟩ := hcs j hj
     exact ⟨occC, (drop_resolve (B := L.B) (S := S) (hind _ _ _ _ _ _ _ _ _ hk _ (List.getElem_mem hj))).trans hr, hc⟩
-  · obtain ⟨ι, η, sSort, c, occInd, h1, h2, h3⟩ := hctorC ind np nf hk
-    exact ⟨ι, η, sSort, c, occInd, h1, (drop_resolve (B := L.B) (S := S) (hctor _ _ _ hk)).trans h2, h3⟩
+  · obtain ⟨ι, η, sSort, c, occInd, h1, h2, h3, h4, h5, h6⟩ := hctorC ind np nf hk
+    refine ⟨ι, η, sSort, c, occInd, h1, (drop_resolve (B := L.B) (S := S) (hctor _ _ _ hk)).trans h2, h3, h4, h5,
+      fun hl hu hi dec hdec => ?_⟩
+    obtain ⟨hEq, hw⟩ := h6 hl hu hi dec hdec
+    exact ⟨hEq, writtenCtorTele_table _ hw⟩
   · obtain ⟨ι, η, sSort, dec, occInd, hpsLen, h1, h2, h3, h4, h5, h6, h7, h8, h9, hrs⟩ :=
       hrecC np ni nm nmin rules k ind hk
     obtain ⟨hindD, hrulesD⟩ := hrec np ni nm nmin rules k ind hk
@@ -407,7 +411,7 @@ theorem worldAgreesC_drop {W W' : Layered.Nbe.World} {g : GenContextC} {K : U32 
   · intro l u h
     rw [hlev] at h
     exact hL.levelsAgree l u h
-  · obtain ⟨h1, h2, h3, h4, h5⟩ := hL.reservedBuiltins
+  · obtain ⟨h1, h2, h3, h4⟩ := hL.reservedBuiltins
     have hW : ∀ n d, W'.decl n = some d → d.Safe → ∃ d₀, W.decl n = some d₀ ∧ d₀.Safe := by
       intro n d hd hs
       rcases hrel n with ⟨-, hnone⟩ | ⟨-, ⟨-, hnone⟩ | ⟨d₀, d', hd₀, hd', hsf, -⟩⟩
@@ -418,8 +422,7 @@ theorem worldAgreesC_drop {W W' : Layered.Nbe.World} {g : GenContextC} {K : U32 
         `String.ofList] → sp ∈ builtinSpellings := by
       intro sp hsp; simp only [List.mem_cons, List.not_mem_nil, or_false] at hsp
       rcases hsp with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [builtinSpellings, litSpellings]
-    refine ⟨fun n d hg hd hs => ?_, fun n d hg hd hs => ?_, fun n d hg hd hs => ?_, fun n d hg hd hs => ?_,
-      fun ofL hofL => ?_⟩
+    refine ⟨fun n d hg hd hs => ?_, fun n d hg hd hs => ?_, fun n d hg hd hs => ?_, fun n d hg hd hs => ?_⟩
     · obtain ⟨d₀, hd₀, hs₀⟩ := hW n d hd hs
       obtain ⟨natT, hnat, hk⟩ := h1 n d₀ hg hd₀ hs₀
       refine ⟨natT, (hlitC `Nat List.nil (hmem _ (by simp))).trans hnat, fun k => ?_⟩
@@ -436,9 +439,6 @@ theorem worldAgreesC_drop {W W' : Layered.Nbe.World} {g : GenContextC} {K : U32 
       exact ⟨boolT, bt, bf, (hlitC `Bool List.nil (hmem _ (by simp))).trans hb,
         (hlitC `Bool.true List.nil (hmem _ (by simp))).trans htr, (hlitC `Bool.false List.nil (hmem _ (by simp))).trans hfl,
         ht1, ht2⟩
-    · obtain ⟨strT, A, hstr, hty⟩ :=
-        h5 ofL ((hlitC `String.ofList List.nil (hmem _ (by simp))).symm.trans hofL)
-      exact ⟨strT, A, (hlitC `String List.nil (hmem _ (by simp))).trans hstr, hty⟩
   · intro cname op x y r occ rc hcl hop hau hnr hocc hco
     obtain ⟨hnD, hocc'⟩ := hresD cname occ hocc
     have hcl' : W.ClassIs cname .Definition := by

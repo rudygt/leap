@@ -1,5 +1,6 @@
 module
 
+public import LeapRefinement.Terms.ArenaWF
 public import LeapRefinement.Levels.Universe
 
 /-!
@@ -22,7 +23,7 @@ namespace Leap.Refinement.Levels
 /-- Combined well-formedness of a live universe arena: in-memory, topologically ordered, and
 canonical `.Zero` at slot `0`. -/
 structure LevelArenaWF (a : Kernel.verified_arena.Arena Kernel.level_ast.Univ) : Prop where
-  mem : InMemoryArenaWF a
+  mem : ArenaWF a
   earlier : LevelArenaEarlier a
   zeroAt0 : arenaCell a 0 = some .Zero
 
@@ -32,14 +33,14 @@ theorem LevelArenaWF.zero_denotes {a : Kernel.verified_arena.Arena Kernel.level_
   ⟨.zero, .zero hw.zeroAt0, rfl⟩
 
 /-- Pushing onto an in-memory arena extends all old cells and writes `value` at `arenaLen a`. -/
-theorem level_arena_push_spec {α : Type} {a a' : Kernel.verified_arena.Arena α} {value : α}
-    (hw : InMemoryArenaWF a) (hbound : arenaLen a ≤ Usize.max)
+theorem level_arena_push_spec {α : Type} [ArenaRecord α] {a a' : Kernel.verified_arena.Arena α} {value : α}
+    (hw : ArenaWF a) (hbound : arenaLen a < Usize.max)
     (h : Kernel.verified_arena.Arena.push a value = ok a') :
-    InMemoryArenaWF a' ∧
+    ArenaWF a' ∧
     ArenaExtends a a' ∧
     arenaCell a' (arenaLen a) = some value ∧
     (∀ i x, arenaCell a' i = some x → i = arenaLen a ∧ x = value ∨ arenaCell a i = some x) := by
-  obtain ⟨hw', hext, _, hnew, hother⟩ := arena_push_spec hw (by omega) h
+  obtain ⟨hw', hext, _, hnew, hother⟩ := arena_push_wf hw hbound h
   refine ⟨hw', hext, hnew, fun i x hx => ?_⟩
   by_cases heq : i = arenaLen a
   · subst heq
@@ -98,7 +99,7 @@ theorem intern_spec {source source' : Kernel.verified_arena.Arena Kernel.level_a
     arenaCell source' idx.val = some node := by
   unfold Kernel.verified_level_store.intern at h
   obtain ⟨len, hlen, h⟩ := bind_eq_ok h
-  have hlen' := arena_len_spec hlen
+  have hlen' := arena_len_of_bounded hw.mem.bounded hlen
   obtain ⟨bf, hbf, h⟩ := bind_eq_ok h
   cases bf with
   | false => simp at h
@@ -115,7 +116,7 @@ theorem intern_spec {source source' : Kernel.verified_arena.Arena Kernel.level_a
       | some hit =>
         simp only [lift, bind_ok] at hs
         obtain ⟨o1, ho1, hs⟩ := bind_eq_ok hs
-        have ho1' := arena_try_get ho1 hw.mem
+        have ho1' := (arenaCell_of_try_get ho1).symm
         simp only [U32.cast_Usize_val_eq] at ho1'
         cases o1 with
         | none => simp at hs
@@ -142,10 +143,13 @@ theorem intern_spec {source source' : Kernel.verified_arena.Arena Kernel.level_a
           obtain ⟨source1, hpush, h⟩ := bind_eq_ok h
           obtain ⟨hints1, _, h⟩ := bind_eq_ok h
           cases Result.ok_injective h
-          have hbound : arenaLen source ≤ Usize.max := by
-            have := len.hBounds
+          have hbound : arenaLen source < Usize.max := by
             rw [← hlen']
-            scalar_tac
+            have hmax : core.num.Usize.MAX.val = Usize.max := by simp [core.num.Usize.MAX]
+            have hle : len.val ≤ Usize.max := by scalar_tac
+            have hne : len.val ≠ Usize.max := fun heq =>
+              hneMax (UScalar.eq_of_val_eq (heq.trans hmax.symm))
+            omega
           obtain ⟨hw1, hext, hnew, hcases⟩ := level_arena_push_spec hw.mem hbound hpush
           have hidxVal : (UScalar.cast .U32 len).val = arenaLen source := by
             have hle : len.val ≤ U32.max := by
@@ -301,7 +305,7 @@ theorem substitute_spec {ps qs : List U32} {hps : ps.Nodup} {hqs : qs.Nodup}
       rw [Kernel.verified_level_subst.substitute.eq_def] at h
       simp only [lift, bind_ok] at h
       obtain ⟨node, hget, h⟩ := bind_eq_ok h
-      have hcell := arena_get hget hw.mem
+      have hcell := arenaCell_of_get hget
       simp only [U32.cast_Usize_val_eq, hi] at hcell
       cases Option.some.inj hcell
       simp only [bind_ok] at h
@@ -313,7 +317,7 @@ theorem substitute_spec {ps qs : List U32} {hps : ps.Nodup} {hqs : qs.Nodup}
       rw [Kernel.verified_level_subst.substitute.eq_def] at h
       simp only [lift, bind_ok] at h
       obtain ⟨node, hget, h⟩ := bind_eq_ok h
-      have hcell := arena_get hget hw.mem
+      have hcell := arenaCell_of_get hget
       simp only [U32.cast_Usize_val_eq, hi] at hcell
       cases Option.some.inj hcell
       simp only [Aeneas.Std.bind_assoc] at h
@@ -330,7 +334,7 @@ theorem substitute_spec {ps qs : List U32} {hps : ps.Nodup} {hqs : qs.Nodup}
       rw [Kernel.verified_level_subst.substitute.eq_def] at h
       simp only [lift, bind_ok] at h
       obtain ⟨node, hget, h⟩ := bind_eq_ok h
-      have hcell := arena_get hget hw.mem
+      have hcell := arenaCell_of_get hget
       simp only [U32.cast_Usize_val_eq, hi] at hcell
       cases Option.some.inj hcell
       simp only [Aeneas.Std.bind_assoc] at h
@@ -355,7 +359,7 @@ theorem substitute_spec {ps qs : List U32} {hps : ps.Nodup} {hqs : qs.Nodup}
       rw [Kernel.verified_level_subst.substitute.eq_def] at h
       simp only [lift, bind_ok] at h
       obtain ⟨node, hget, h⟩ := bind_eq_ok h
-      have hcell := arena_get hget hw.mem
+      have hcell := arenaCell_of_get hget
       simp only [U32.cast_Usize_val_eq, hi] at hcell
       cases Option.some.inj hcell
       simp only [bind_ok] at h
@@ -389,7 +393,7 @@ theorem substitute_spec {ps qs : List U32} {hps : ps.Nodup} {hqs : qs.Nodup}
       rw [Kernel.verified_level_subst.substitute.eq_def] at h
       simp only [lift, bind_ok] at h
       obtain ⟨node, hget, h⟩ := bind_eq_ok h
-      have hcell := arena_get hget hw.mem
+      have hcell := arenaCell_of_get hget
       simp only [U32.cast_Usize_val_eq, hi] at hcell
       cases Option.some.inj hcell
       simp only [bind_ok] at h

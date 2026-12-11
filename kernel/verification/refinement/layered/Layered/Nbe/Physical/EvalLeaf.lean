@@ -67,19 +67,25 @@ private theorem eval_leaf_consts_hit {W G Δ} {en : nbe.Engine} {env1 : nbe.EnvI
 /-- Physical-gate step theorem for `nbe.Engine.eval_leaf` on `Proof.Core`. -/
 theorem eval_leaf_step {W : World} {fs : Proof.Core.Functions}
     (hc : CoreContract W fs) :
-    EvalFnSpec W (Proof.Core.eval_leaf (Proof.Core.body fs)) := by
+    EvalPackedSpec W (Proof.Core.eval_leaf (Proof.Core.body fs)) := by
   rw [Proof.Core.eval_leaf.eq_body]
-  intro G Δ en en' env1 e σ r hinv hrep _hbel hallow h
+  intro G Δ en en' env1 e p σ r hinv hrep _hbel hallow hpat h
   core_opaque dsimp only [Proof.Core.eval_leaf.body] at h
-  obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
-  obtain ⟨nd, hnd, h⟩ := bind_eq_ok h
-  have hndW : W.node e = some nd := hinv.world.node vw e nd hvw hnd
-  cases nd with
-  | Free i =>
+  obtain ⟨vw, hvw, hpAt⟩ := hpat
+  obtain ⟨nd, hndW, _, hF, hS, hC, _, _, _, _, _, hN, hStr⟩ := hinv.world.packed vw e p hvw hpAt
+  obtain ⟨pk, hpk, h⟩ := bind_eq_ok h
+  have hpkEq : pk = p.kind := (Result.ok_injective hpk).symm
+  subst hpkEq
+  cases hkd : p.kind with
+  | Free =>
+    rw [hkd] at h; dsimp only at h
+    have hndEq := hF hkd; subst hndEq
+    obtain ⟨i, hi, h⟩ := bind_eq_ok h
+    have hiEq : i = p.a := (Result.ok_injective hi).symm; subst hiEq
     obtain ⟨G', hpost, hloc⟩ := hc.local_ hinv h
     refine ⟨G', hpost, ?_⟩
     cases r with
-    | Err _ => trivial
+    | Err _ => receipt
     | Ok v =>
       obtain ⟨lid, l, hGl, hidx, hread, hcl, hGv⟩ := hloc
       have hhf : HasFree W e := .free hndW
@@ -90,10 +96,14 @@ theorem eval_leaf_step {W : World} {fs : Proof.Core.Functions}
         have hloc' : Δ'.locals lid = some l := by
           rw [hcur lid, hΔ']; exact hGl
         exact .free hndW hloc' hidx
-  | «Sort» l =>
-    core_opaque dsimp only at h
+  | «Sort» =>
+    rw [hkd] at h; dsimp only at h
+    have hndEq := hS hkd; subst hndEq
+    obtain ⟨l, hl, h⟩ := bind_eq_ok h
+    have hlEq : p.a = l := Result.ok_injective hl; rw [hlEq] at hndW
     split at h
     · -- `Sort 0` (`prop_val` fast path)
+      rename_i hl0Eq; subst hl0Eq
       have hl0 : W.level 0#u32 = some Lvl.zero := world_level_zero hinv.world
       obtain ⟨b, hb, h⟩ := bind_eq_ok h
       have hbEq : b = decide (en.s.prop_val ≠ nbe.UNUSED) := by
@@ -157,7 +167,7 @@ theorem eval_leaf_step {W : World} {fs : Proof.Core.Functions}
           obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
           have hsr3 : (EngineRd self3).SubstReads envNd.subst σ.subst :=
             hp13.ext.subst (envRep_subst_reads hrep hgetE)
-          have hp4 := hp3.inv.setConsts ht' (pack_val hkey) hsr3 hr3 (fun _ => .sort) hGv3 hevAll
+          have hp4 := hp3.inv.setConsts ht' (pack_val hkey) (hinv.world.nodeBound hndW) hsr3 hr3 (fun _ => .sort) hGv3 hevAll
           refine ⟨G3, hp13.trans hp4, .sort (u.under σ), hr3.mono hp4.ext, fun _ _ => .sort,
             by rw [hGv3]; exact LocalOrigin.Refines.independent _,
             fun Δ' hcur _ => hevAll σ rfl Δ' hcur trivial⟩
@@ -165,15 +175,21 @@ theorem eval_leaf_step {W : World} {fs : Proof.Core.Functions}
           refine ⟨G3, hp13, .sort (u.under σ), hr3, fun _ _ => .sort,
             by rw [hGv3]; exact LocalOrigin.Refines.independent _,
             fun Δ' hcur _ => hevAll σ rfl Δ' hcur trivial⟩
-  | Const n1 us =>
-    obtain ⟨sl, hsl, h⟩ := bind_eq_ok h
+  | Const =>
+    rw [hkd] at h; dsimp only at h
+    obtain ⟨us, hndEq, hemp, _⟩ := hC hkd; subst hndEq
+    obtain ⟨n1, hn1, h⟩ := bind_eq_ok h
+    have hn1Eq : p.a = n1 := Result.ok_injective hn1; rw [hn1Eq] at hndW
     obtain ⟨b, hb, h⟩ := bind_eq_ok h
-    cases b with
+    have hbEq : b = decide (p.b = 0#u32) := (Result.ok_injective hb).symm; subst hbEq
+    cases hbe : decide (p.b = 0#u32) with
     | true =>
+      rw [hbe] at h
       change (do let (v1, self1) ← en.constant n1 0#u32; _) = ok (r, en') at h
       obtain ⟨⟨v1, self1⟩, hconst, h⟩ := bind_eq_ok h
       obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-      have hargs : W.args us = some [] := world_args_empty hsl hb
+      have hargs : W.args us = some [] := by
+        simp [World.args, hemp (of_decide_eq_true hbe)]
       have hl0 : (EngineRd en).LvlsReads 0#u32 [] :=
         ⟨emptyU32Slice, hinv.cache.lists0, by
           have hem : emptyU32Slice.val = [] := by decide
@@ -185,6 +201,7 @@ theorem eval_leaf_step {W : World} {fs : Proof.Core.Functions}
       intro Δ' _ _
       exact .const hndW hargs hfit rfl
     | false =>
+      rw [hbe] at h
       change (do let i ← lift _; _) = ok (r, en') at h
       simp only [lift, bind_ok] at h
       obtain ⟨envNd, henvNd, h⟩ := bind_eq_ok h
@@ -224,7 +241,7 @@ theorem eval_leaf_step {W : World} {fs : Proof.Core.Functions}
             obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
             have hsr3 : (EngineRd self3).SubstReads envNd.subst σ.subst :=
               hp13.ext.subst (envRep_subst_reads hrep hgetE)
-            have hp4 := hp3.inv.setConsts ht' (pack_val hkey) hsr3 hr3 hclA hGv3 hevAll
+            have hp4 := hp3.inv.setConsts ht' (pack_val hkey) (hinv.world.nodeBound hndW) hsr3 hr3 hclA hGv3 hevAll
             refine ⟨G3, hp13.trans hp4, _, hr3.mono hp4.ext,
               fun k _ => hclA k,
               by rw [hGv3]; exact LocalOrigin.Refines.independent _,
@@ -237,7 +254,9 @@ theorem eval_leaf_step {W : World} {fs : Proof.Core.Functions}
           refine ⟨G3, hp13, _, hr3, fun k _ => hclA k,
             by rw [hGv3]; exact LocalOrigin.Refines.independent _,
             fun Δ' hcur _ => hevAll σ rfl Δ' hcur trivial⟩
-  | Nat k =>
+  | Nat =>
+    rw [hkd] at h; dsimp only at h
+    obtain ⟨k, hndEq, _⟩ := hN hkd; subst hndEq
     obtain ⟨⟨v1, self1⟩, hlit, h⟩ := bind_eq_ok h
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
     obtain ⟨G1, a, hp1, hr1, hcases, hGv1⟩ := hinv.of_literal (.inl ⟨k, hndW⟩) hlit
@@ -250,7 +269,9 @@ theorem eval_leaf_step {W : World} {fs : Proof.Core.Functions}
       by rw [hGv1]; exact LocalOrigin.Refines.independent _, ?_⟩
     intro Δ' _ _
     exact .nat hndW
-  | Str s =>
+  | Str =>
+    rw [hkd] at h; dsimp only at h
+    obtain ⟨s, hndEq, _⟩ := hStr hkd; subst hndEq
     obtain ⟨⟨v1, self1⟩, hlit, h⟩ := bind_eq_ok h
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
     obtain ⟨G1, a, hp1, hr1, hcases, hGv1⟩ := hinv.of_literal (.inr ⟨s, hndW⟩) hlit
@@ -263,7 +284,8 @@ theorem eval_leaf_step {W : World} {fs : Proof.Core.Functions}
       by rw [hGv1]; exact LocalOrigin.Refines.independent _, ?_⟩
     intro Δ' _ _
     exact .str hndW
-  | Bound _ | App _ _ | Lam _ _ | Pi _ _ | Let _ _ _ | Proj _ _ _ =>
+  | Bound | App | Lam | Pi | Let | Proj =>
+    rw [hkd] at h; dsimp only at h
     exact absurd h (by simp)
 
 end Layered.Nbe.Physical

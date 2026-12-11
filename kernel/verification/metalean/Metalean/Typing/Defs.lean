@@ -842,4 +842,30 @@ structure InductiveBlockWF (E : Env ζ) (I : Inductive ζ ι) : Prop where
     CtorWF E I (I.ctors s c)
   auxSorts : ∀ a : Fin ι.nnested, AuxSortWF E I a
 
+namespace HeadRuleSet
+
+/-- A head-rule set allows every rule at every quotient head. -/
+def QuotAll {ζ : Sigs} (K : HeadRuleSet ζ) : Prop :=
+  ∀ (η : Head ζ .quot) (k : HeadRuleKind), K.allow η k
+
+theorem all_quotAll {ζ : Sigs} : (all (ζ := ζ)).QuotAll :=
+  fun _ _ => trivial
+
+theorem MapsTo.comp {ζ₁ ζ₂ ζ₃ : Sigs} {p₁ : ζ₁ ⟶ ζ₂} {p₂ : ζ₂ ⟶ ζ₃} {K₁ : HeadRuleSet ζ₁}
+    {K₂ : HeadRuleSet ζ₂} {K₃ : HeadRuleSet ζ₃} (h₁ : MapsTo p₁ K₁ K₂) (h₂ : MapsTo p₂ K₂ K₃) :
+    MapsTo (p₁ ≫ p₂) K₁ K₃ := by
+  intro sig η k hk
+  have hmap := ConcreteCategory.congr_hom ((Head.functor sig).map_comp p₁ p₂) η
+  dsimp at hmap
+  rw [hmap]
+  exact h₂ _ _ (h₁ _ _ hk)
+
+end HeadRuleSet
+
+notation:65 E "[" Γ "]" " ⊢[" K "] " t₁:51 " ≡ " t₂:51 " typ" => TypeEqR E K Γ t₁ t₂
+notation:65 E "[" Γ₂ "]" " ⊢[" K "] " σ₁:51 " ≡ " σ₂:51 " ⊣ " Γ₁:51 => SubstEqR E K Γ₁ Γ₂ σ₁ σ₂
+notation:65 E "[" Γ₂ "]" " ⊢[" K "] " σ:51 " ⊣ " Γ₁:51 => SubstWFR E K Γ₁ Γ₂ σ
+notation:65 E "[" Γ "]" " ⊢[" K "] " t:51 " typ" => IsTypeR E K Γ t
+notation:65 E "[" Γ "]" " ⊢[" K "] " "ok" => CtxWFR E K Γ
+
 end Metalean

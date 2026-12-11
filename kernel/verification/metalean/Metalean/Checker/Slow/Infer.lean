@@ -466,7 +466,7 @@ partial def kLikeStep (hE : EnvWF E) {n : Nat} {Γ : Ctx ζ ℓ 0 n}
       infer_instance
     have hctor : E[Γ] ⊢ .ctor η s c ls ps fds recFds :
         .ind η s ls ps fun i => ((E.get η).block.ctors s c).targetIndex ls ps fds i :=
-      Defeq.nullaryCtor (hE.inductiveWF η) hfields hrecFields hps
+      DefeqR.nullaryCtor (hE.inductiveWF η) hfields hrecFields hps
     let ⟨hidx⟩ ← checkTypeEq hE hΓ
       (.ind η s ls ps fun i => ((E.get η).block.ctors s c).targetIndex ls ps fds i)
       (.ind η s ls ps is) hctor.regular ⟨_, .indDF hps his⟩

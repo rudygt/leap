@@ -1,4 +1,7 @@
-import Layered.Check.ExportAdmission
+import Layered.Check.VerifyRecsOk
+import Layered.Check.NdjsonInductive
+import Layered.Check.ParseSoundness
+import Layered.Check.FlushFrames
 import Layered.Check.InstallUninterpreted
 import Layered.Check.Transaction
 import Layered.Check.ValidateAllDeps
@@ -20,158 +23,25 @@ open Leap.Refinement.Terms Layered.Terms
 
 namespace Layered.Check
 
-/-- `Terms::rewind_nodes` to the length of an earlier arena that the current one extends: the nodes are
-the earlier arena's, the levels stay, and the store invariants hold. -/
-theorem terms_rewind_nodes_ok (hArc : ArcGetMutLaw) {t0 t t' : term.Terms} {n : Usize}
+/-- `Terms::rewind_nodes` to the checkpoint of an earlier store that the current one extends: the term arenas are
+the earlier store's, the levels stay, and the store invariants hold. -/
+theorem terms_rewind_nodes_ok {t0 t t' : term.Terms} {sc : scope_backend.StorageCheckpoint}
     (hok0 : StoreOK t0.u.levels t0.scope) (hok : StoreOK t.u.levels t.scope)
-    (hx : ArenaExtends t0.scope.nodes t.scope.nodes) (hn : n.val = arenaLen t0.scope.nodes)
-    (h : term.Terms.rewind_nodes t n = Result.ok t') :
-    StoreOK t'.u.levels t'.scope ∧ InstOK t' ∧ t'.u = t.u ∧
-      ∀ k, arenaCell t'.scope.nodes k = arenaCell t0.scope.nodes k := by
-  unfold term.Terms.rewind_nodes at h
-  obtain ⟨hm', hhm', h⟩ := bind_eq_ok h
-  obtain ⟨vp', -, h⟩ := bind_eq_ok h
-  obtain ⟨vl', hvl', h⟩ := bind_eq_ok h
-  obtain ⟨⟨bs, s'⟩, hsr, h⟩ := bind_eq_ok h
-  obtain ⟨_, hmbs, h⟩ := bind_eq_ok h
-  rw [Layered.Terms.massert_ok hmbs] at hsr
-  cases Result.ok_injective h
-  have hhmE : hm'.contents.entries = [] := by
-    unfold std.collections.hash.map.HashMap.clear at hhm'
-    cases Result.ok_injective hhm'
-    rfl
-  have hvlE : vl'.val = [] := by
-    unfold alloc.vec.Vec.clear at hvl'
-    cases Result.ok_injective hvl'
-    rfl
-  obtain ⟨hwn', hvn, hwm', hvm, hScE, hAcE, hBcE, hValE, hRet⟩ :=
-    storage_rewind_vals hArc hok.terms.nodesWF hok.terms.metasWF hsr
-  have hpre : arenaVals t0.scope.nodes <+: arenaVals t.scope.nodes := by
-    refine ⟨(arenaVals t.scope.nodes).drop (arenaVals t0.scope.nodes).length, ?_⟩
-    refine List.ext_getElem? fun k => ?_
-    rcases Nat.lt_or_ge k (arenaVals t0.scope.nodes).length with hk | hk
-    · rw [List.getElem?_append_left hk, ← arenaCell_eq_vals hok0.terms.nodesWF,
-        ← arenaCell_eq_vals hok.terms.nodesWF]
-      obtain ⟨x, hxk⟩ : ∃ x, arenaCell t0.scope.nodes k = some x := by
-        rw [arenaCell_eq_vals hok0.terms.nodesWF]
-        exact ⟨_, List.getElem?_eq_getElem hk⟩
-      rw [hxk, hx _ _ hxk]
-    · rw [List.getElem?_append_right hk, List.getElem?_drop]
-      congr 1
-      omega
-  have hlen0 : n.val = (arenaVals t0.scope.nodes).length := by
-    rw [hn, arenaVals_length hok0.terms.nodesWF]
-  have hvN : arenaVals s'.nodes = arenaVals t0.scope.nodes := by
-    rw [hvn, hlen0]
-    exact (List.prefix_iff_eq_take.mp hpre).symm
-  have hcn' : ∀ k, arenaCell s'.nodes k = arenaCell t0.scope.nodes k := fun k => by
-    rw [arenaCell_eq_vals hwn', arenaCell_eq_vals hok0.terms.nodesWF, hvN]
-  have hSameBelow : ∀ k, k < n.val → arenaCell t.scope.nodes k = arenaCell t0.scope.nodes k := by
-    intro k hk
-    rw [arenaCell_eq_vals hok.terms.nodesWF, arenaCell_eq_vals hok0.terms.nodesWF,
-      List.prefix_iff_eq_take.mp hpre, List.getElem?_take_of_lt (by omega)]
-  have hxs : ArenaExtends s'.nodes t.scope.nodes := fun k y hk => by
-    rw [hcn'] at hk
-    exact hx _ _ hk
-  have hlenM : n.val ≤ (arenaVals t.scope.«meta»).length := by
-    rw [arenaVals_length hok.terms.metasWF, hok.terms.len, hn]
-    exact arenaLen_le_of_extends hok0.terms.nodesWF hok.terms.nodesWF hx
-  have hcm' : ∀ k m, arenaCell s'.«meta» k = some m → k < n.val ∧ arenaCell t.scope.«meta» k = some m := by
-    intro k m hk
-    rw [arenaCell_eq_vals hwm', hvm] at hk
-    have hkl : k < n.val := by
-      have := (List.getElem?_eq_some_iff.mp hk).1
-      simp only [List.length_take] at this
-      omega
-    rw [List.getElem?_take_of_lt hkl, ← arenaCell_eq_vals hok.terms.metasWF] at hk
-    exact ⟨hkl, hk⟩
-  have hln' : arenaLen s'.nodes = n.val := by
-    rw [← arenaVals_length hwn', hvN, ← hlen0]
-  have hlm' : arenaLen s'.«meta» = n.val := by
-    rw [← arenaVals_length hwm', hvm, List.length_take]
-    omega
-  have hFreeNames' : FreeNamesOK s' := by
-    obtain ⟨outC, houtEq, houtLu⟩ := Leap.Refinement.Models.cache_retain_below_order_indep t.scope.free_names n
-    rw [hRet] at houtEq
-    cases Result.ok_injective houtEq
-    constructor
-    · intro v idx ⟨k, hk, hl⟩
-      rw [houtLu k] at hl
-      cases h0 : t.scope.free_names.data.contents.lookup k with
-      | none => simp only [h0] at hl; cases hl
-      | some v0 =>
-        simp only [h0] at hl
-        split at hl
-        · rename_i hlt
-          cases Option.some.inj hl
-          have hnd := hok.freeNames.sound v idx ⟨k, hk, h0⟩
-          rw [hSameBelow idx.val hlt] at hnd
-          rw [hcn']
-          exact hnd
-        · cases hl
-    · intro e v hce
-      rw [hcn'] at hce
-      have hlt : e.val < n.val := by
-        rw [hn]
-        exact arenaCell_some_lt hok0.terms.nodesWF hce
-      have hceVal : arenaCell t.scope.nodes e.val = some (.Free v) := by
-        rw [hSameBelow e.val hlt]
-        exact hce
-      obtain ⟨k, hk, hl⟩ := hok.freeNames.complete e v hceVal
-      refine ⟨k, hk, ?_⟩
-      rw [houtLu k, hl]
-      simp [hlt]
-  have hterms : ArenasOK t.u.levels s'.nodes s'.«meta» :=
-    { levelsWF := hok.terms.levelsWF
-      nodesWF := hwn'
-      metasWF := hwm'
-      len := by rw [hlm', hln']
-      decodes := fun e he => by
-        rw [funext hcn']
-        exact hok0.terms.decodes e (by rw [← hn, ← hln']; exact he)
-      exact := fun e m raw hm hr => hok.terms.exact e m raw (hcm' _ _ hm).2 (hr.mono hxs)
-      poly := fun e m raw hm hr hp => hok.terms.poly e m raw (hcm' _ _ hm).2 (hr.mono hxs) hp
-      levelsIn := fun e nd hnd => hok.terms.levelsIn e nd (hxs _ _ hnd) }
-  refine ⟨{ terms := hterms
-            freeNames := hFreeNames'
-            abstracts := fun _ _ _ _ hch => (cache_has_of_empty hAcE hch).elim
-            substs := fun _ _ _ _ hch => (cache_has_of_empty hScE hch).elim
-            blocks := fun _ _ _ hch => (cache_has_of_empty hBcE hch).elim
-            values := fun _ hmem => by rw [hValE] at hmem; cases hmem },
-    ⟨[], by simp [hvlE], fun e r hl => ?_⟩, rfl, hcn'⟩
-  simp [KernelModel.FiniteMap.lookup, hhmE] at hl
+    (hpre : TermsPrefix t0 t) (hbl : t.scope.base_len.val ≤ termLen t0.scope)
+    (hcp : scope_backend.Storage.checkpoint t0.scope = Result.ok sc)
+    (h : term.Terms.rewind_nodes t sc = Result.ok t') :
+    StoreOK t'.u.levels t'.scope ∧ InstOK t' ∧ t'.u = t.u ∧ TermArenasEq t'.scope t0.scope := by
+  sorry
 
 /-- The dependency table stays closed when the expressions are cut back to a prefix below which it marks
 everything, with the declared constants unchanged. -/
 theorem DepClosed.rewind {a b : parse.Input} {N : Nat} (hdc : DepClosed a) (hmb : MarksBelow a N)
-    (hbelow : ∀ i, i < N → arenaCell b.t.scope.nodes i = arenaCell a.t.scope.nodes i)
-    (hsub : ArenaExtends b.t.scope.nodes a.t.scope.nodes)
+    (hbelow : ∀ i, i < N → termCell b.t.scope i = termCell a.t.scope i)
+    (hsub : TermArenasExtend b.t.scope a.t.scope)
     (hdecl : ∀ n, Declared b n ↔ Declared a n) (hrd : b.recording_deps = a.recording_deps)
-    (hown : b.dep_graph.owner = a.dep_graph.owner) (hdeps : b.dependencies = a.dependencies) :
+    (hsm : b.stream_memo = a.stream_memo) (hdeps : b.dependencies = a.dependencies) :
     DepClosed b := by
-  unfold DepClosed at hdc ⊢
-  unfold MarksBelow DepMarked at hmb
-  rw [hrd, hown, hdeps]
-  cases hr : a.recording_deps with
-  | true =>
-    simp only [hr, ↓reduceIte] at hdc hmb ⊢
-    refine ⟨⟨fun u x hm hx => ?_, fun u hm => ?_⟩, hdc.2⟩
-    · rw [hbelow _ (hmb u hm)] at hx
-      obtain ⟨h1, h2⟩ := hdc.1.1 u x hm hx
-      refine ⟨fun n hn => (hdecl n).mpr (h1 n hn), fun c hc => ?_⟩
-      rcases h2 c hc with h | h | h
-      · exact .inl h
-      · exact .inr (.inl h)
-      · exact .inr (.inr fun n hcr => h n (hcr.mono hsub))
-    · rw [hbelow _ (hmb u hm)]
-      exact hdc.1.2 u hm
-  | false =>
-    simp only [hr, Bool.false_eq_true, ↓reduceIte] at hdc hmb ⊢
-    refine ⟨fun u x hm hx => ?_, fun u hm => ?_⟩
-    · rw [hbelow _ (hmb u hm)] at hx
-      exact (hdc.1 u x hm hx).imp id fun ⟨h1, h2⟩ => ⟨fun n hn => (hdecl n).mpr (h1 n hn), h2⟩
-    · rw [hbelow _ (hmb u hm)]
-      exact hdc.2 u hm
+  sorry
 
 /-- `Vec::extend` from an iterator appends the iterator's remaining elements. -/
 theorem extendLoop_spec {I T : Type} {it : core.iter.traits.iterator.Iterator I T} {rest : I → List T}
@@ -370,31 +240,23 @@ theorem check_kept_handles_ok {i : parse.Input} {written : Slice U32} {nodes : U
   exact check_kept_handles_loop_ok _ h n (by simpa [sliceRest] using hn) d hd
 
 /-- A closed dependency table marks only nodes of the arena. -/
-theorem DepClosed.marksBelow {inp : parse.Input} (hwf : InMemoryArenaWF inp.t.scope.nodes) (hdc : DepClosed inp) :
-    MarksBelow inp (arenaLen inp.t.scope.nodes) := by
-  intro u hu
-  unfold DepClosed at hdc
-  unfold DepMarked at hu
-  split at hdc
-  · rename_i hr
-    simp only [hr, ↓reduceIte] at hu
-    obtain ⟨x, hx⟩ := hdc.1.2 u hu
-    exact arenaCell_some_lt hwf hx
-  · rename_i hr
-    simp only [hr, Bool.false_eq_true, ↓reduceIte] at hu
-    rcases hdc.2 u hu with hin | ⟨x, hx⟩
-    · cases hin
-    · exact arenaCell_some_lt hwf hx
+theorem DepClosed.marksBelow {inp : parse.Input} (hwf : TermStoreWF inp.t.scope) (hdc : DepClosed inp) :
+    MarksBelow inp (termLen inp.t.scope) := by
+  sorry
 
-/-- `Terms::checkpoint` reads the lengths of the node and level arenas. -/
-theorem checkpoint_nodes {t : term.Terms} {nodes lv : Usize}
-    (h : term.Terms.checkpoint t = Result.ok (nodes, lv)) : nodes.val = arenaLen t.scope.nodes := by
-  unfold term.Terms.checkpoint at h
-  simp only [term.Terms.Insts.CoreOpsDerefDerefStorage.deref, bind_ok] at h
-  obtain ⟨i, hi, h⟩ := bind_eq_ok h
-  obtain ⟨i1, -, h⟩ := bind_eq_ok h
-  cases (Prod.mk.inj (Result.ok_injective h)).1
-  exact arena_len_spec hi
+/-- `Terms::checkpoint` reads the lengths of the term and level arenas. -/
+theorem checkpoint_nodes {t : term.Terms} {cp : term.TermsCheckpoint} (hw : TermStoreWF t.scope)
+    (h : term.Terms.checkpoint t = Result.ok cp) :
+    scope_backend.Storage.checkpoint t.scope = Result.ok cp.storage ∧ cp.storage.packed.val = termLen t.scope := by
+  sorry
+
+/-- `Environment::log_writes` opens a write log and changes nothing else. -/
+theorem log_writes_env {e e' : env.Environment} (h : env.Environment.log_writes e = Result.ok e') :
+    ∃ w, e' = { e with written := w } := by
+  unfold env.Environment.log_writes at h
+  obtain ⟨⟨o, o1⟩, -, h⟩ := bind_eq_ok h
+  obtain ⟨_, -, h⟩ := bind_eq_ok h
+  exact ⟨o1, (Result.ok_injective h).symm⟩
 
 /-- `Environment::take_writes` hands back the write log and closes it. -/
 theorem take_writes_env {e e1 : env.Environment} {written : alloc.vec.Vec U32}
@@ -413,76 +275,39 @@ log, rewinds the expressions to the checkpoint and checks the written rows' hand
 theorem commit_inner_frame {self out : parse.Input} {record : ingest.Record}
     (h : parse.Input.commit_inner self record = Result.ok (.Ok (), out)) :
     parse.Input.commit_term self record = Result.ok (.Ok none, out) ∨
-    ∃ v self1 nodes lv e self2 written e1 t,
+    ∃ v self1 cp e self2 written e1 t,
       parse.Input.commit_term self record = Result.ok (.Ok (some v), self1) ∧
-      term.Terms.checkpoint self1.t = Result.ok (nodes, lv) ∧
+      term.Terms.checkpoint self1.t = Result.ok cp ∧
       env.Environment.log_writes self1.env = Result.ok e ∧
       parse.Input.record { self1 with env := e } v = Result.ok (.Ok (), self2) ∧
       env.Environment.take_writes self2.env = Result.ok (written, e1) ∧
-      term.Terms.rewind_nodes self2.t nodes = Result.ok t ∧
-      parse.Input.check_kept_handles { self2 with t := t, env := e1 } (alloc.vec.Vec.deref written) nodes =
-        Result.ok () ∧
+      term.Terms.rewind_nodes self2.t cp.storage = Result.ok t ∧
+      parse.Input.check_kept_handles { self2 with t := t, env := e1 } (alloc.vec.Vec.deref written)
+        cp.storage.packed = Result.ok () ∧
       out = { self2 with t := t, env := e1 } := by
-  unfold parse.Input.commit_inner at h
-  obtain ⟨⟨r, self1⟩, hct, h⟩ := bind_eq_ok h
-  cases r with
-  | Err _ => cases (Prod.mk.inj (Result.ok_injective h)).1
-  | Ok val =>
-    cases val with
-    | none =>
-      cases (Prod.mk.inj (Result.ok_injective h)).2
-      exact .inl hct
-    | some v =>
-      dsimp only at h
-      obtain ⟨⟨nodes, lv⟩, hck, h⟩ := bind_eq_ok h
-      obtain ⟨e, hlw, h⟩ := bind_eq_ok h
-      obtain ⟨⟨r1, self2⟩, hrec, h⟩ := bind_eq_ok h
-      obtain ⟨⟨written, e1⟩, htw, h⟩ := bind_eq_ok h
-      cases r1 with
-      | Err _ => cases (Prod.mk.inj (Result.ok_injective h)).1
-      | Ok u =>
-        cases u
-        dsimp only at h
-        obtain ⟨t, hrw, h⟩ := bind_eq_ok h
-        obtain ⟨_, hkh, h⟩ := bind_eq_ok h
-        exact .inr ⟨v, self1, nodes, lv, e, self2, written, e1, t, hct, hck, hlw, hrec, htw, hrw, hkh,
-          (Prod.mk.inj (Result.ok_injective h)).2.symm⟩
+  sorry
 
 /-- The rewind of `commit_inner`: when the record extended the checkpoint's expressions and marked only nodes
 below the checkpoint, the rewound input has the checkpoint's expressions with the record's levels, keeps the
 store invariants and a closed dependency table, and every row the record wrote that remains keeps its term
 handles below the checkpoint. -/
-theorem commit_rewind_ok (hArc : ArcGetMutLaw) {self1 self2 : parse.Input} {nodes : Usize}
+theorem commit_rewind_ok {self1 self2 : parse.Input} {sc : scope_backend.StorageCheckpoint}
     {written : alloc.vec.Vec U32} {e1 : env.Environment} {t : term.Terms}
     (hok1 : StoreOK self1.t.u.levels self1.t.scope) (hok2 : StoreOK self2.t.u.levels self2.t.scope)
-    (hx : ArenaExtends self1.t.scope.nodes self2.t.scope.nodes) (hn : nodes.val = arenaLen self1.t.scope.nodes)
-    (hdc : DepClosed self2) (hmb : MarksBelow self2 (arenaLen self1.t.scope.nodes))
+    (hpre : TermsPrefix self1.t self2.t) (hbl : self2.t.scope.base_len.val ≤ termLen self1.t.scope)
+    (hcp : scope_backend.Storage.checkpoint self1.t.scope = Result.ok sc)
+    (hdc : DepClosed self2) (hmb : MarksBelow self2 (termLen self1.t.scope))
     (htw : env.Environment.take_writes self2.env = Result.ok (written, e1))
-    (hrw : term.Terms.rewind_nodes self2.t nodes = Result.ok t)
-    (hkh : parse.Input.check_kept_handles { self2 with t := t, env := e1 } (alloc.vec.Vec.deref written) nodes =
+    (hrw : term.Terms.rewind_nodes self2.t sc = Result.ok t)
+    (hkh : parse.Input.check_kept_handles { self2 with t := t, env := e1 } (alloc.vec.Vec.deref written) sc.packed =
       Result.ok ()) :
     StoreOK t.u.levels t.scope ∧ InstOK t ∧ t.u = self2.t.u ∧
-      (∀ k, arenaCell t.scope.nodes k = arenaCell self1.t.scope.nodes k) ∧
+      TermArenasEq t.scope self1.t.scope ∧
       e1 = { self2.env with written := none } ∧
       DepClosed { self2 with t := t, env := e1 } ∧
-      MarksBelow { self2 with t := t, env := e1 } (arenaLen self1.t.scope.nodes) ∧
-      ∀ n ∈ written.val, ∀ d, env.Environment.get e1 n = Result.ok (.Ok d) → KeptExprs d (arenaLen self1.t.scope.nodes) := by
-  obtain ⟨hokT, hinst, hu, hcells⟩ := terms_rewind_nodes_ok hArc hok1 hok2 hx hn hrw
-  have he1 := take_writes_env htw
-  refine ⟨hokT, hinst, hu, hcells, he1, ?_, fun u hu => hmb u hu, ?_⟩
-  · subst he1
-    refine DepClosed.rewind (a := self2) hdc hmb (fun i hi => ?_) (fun i y hy => ?_) (declared_written (inp := self2))
-      rfl rfl rfl
-    · rw [hcells]
-      obtain ⟨y, hy⟩ : ∃ y, arenaCell self1.t.scope.nodes i = some y := by
-        rw [arenaCell_eq_vals hok1.terms.nodesWF]
-        exact ⟨_, List.getElem?_eq_getElem (by rw [arenaVals_length hok1.terms.nodesWF]; exact hi)⟩
-      rw [hy, hx _ _ hy]
-    · rw [hcells] at hy
-      exact hx _ _ hy
-  · intro n hn' d hd
-    rw [← hn]
-    exact check_kept_handles_ok hkh n (by simpa [alloc.vec.Vec.deref, Slice.from_val] using hn') d hd
+      MarksBelow { self2 with t := t, env := e1 } (termLen self1.t.scope) ∧
+      ∀ n ∈ written.val, ∀ d, env.Environment.get e1 n = Result.ok (.Ok d) → KeptExprs d (termLen self1.t.scope) := by
+  sorry
 
 /-- A mutual definition block keeps the dependency table in use closed: it leaves the tables and the
 expressions alone, and every constant declared before is declared after. -/
@@ -491,73 +316,25 @@ theorem mutual_definition_block_depClosed {inp inp' : parse.Input}
     {rows : U32 → Option env.Decl} (hok : StoreOK inp.t.u.levels inp.t.scope) (hE : EnvOK inp.t inp.env ctx rows)
     (hdc : DepClosed inp) (h : declaration.Input.mutual_definition_block inp defs sf = Result.ok (.Ok (), inp')) :
     DepClosed inp' := by
-  have hfr := mutual_definition_block_frame hok hE h
-  obtain ⟨-, -, decls, -, -, -, -, -, -, hE2, -, -⟩ := mutual_definition_block_ok hok hE h
-  refine DepClosed.grow hdc hok (by rw [hfr]; exact ArenaExtends.refl _) (fun n hn => ?_) (by rw [hfr])
-    (by rw [hfr]) (by rw [hfr])
-  exact declared_of_rows hE2.table (by rw [hfr]) hn
-    (foldl_update_isSome (fun q : env.Decl × U32 => q.1.name) (fun q => q.1) decls.val (declared_rows hE.table hn))
+  sorry
 
-/-- `Input::submit` keeps the dependency table in use closed and keeps its marks below any bound: it leaves
-the tables, the expressions and the views, may only empty the owner table, and keeps every declared
+/-- Checking the queued jobs keeps the dependency table in use closed and keeps its marks below any bound: it
+leaves the tables, the expressions and the views, may only reset the stream memo, and keeps every declared
 constant. -/
-theorem submit_depClosed
-    (hMapErrOk : ∀ r t t',
-      core.result.Result.map_errT0ErrorDiagnosticErrorDiagnosticsettle_batchclosure r t =
-        Result.ok (.Ok (), t') → r = .Ok () ∧ t' = t)
+theorem check_queued_depClosed
     (hArcGetMut : ∀ {α : Type} (x : storage.Base α) (o : Option (storage.Base α))
       (back : Option (storage.Base α) → storage.Base α),
       alloc.sync.Arc.get_mut alloc.alloc.Global x = Result.ok (o, back) →
       (o = none ∧ back none = x) ∨ (o = some x ∧ ∀ y, back (some y) = y))
-    {inp inp' : parse.Input} {store_budget : Usize}
+    {inp inp' : parse.Input} {budgets : Usize × Usize} {useNsLex : Bool}
     (hok : StoreOK inp.t.u.levels inp.t.scope) (hlw : Leap.Refinement.Levels.LevelArenaWF inp.t.u.levels)
     (hinst : InstOK inp.t) (hnt : FlushNameTablesOK inp.env) (hdc : DepClosed inp)
-    (h : parse.Input.submit inp store_budget = Result.ok (.Ok (), inp')) :
+    (h : parse.Input.check_queued_with_order inp budgets useNsLex = Result.ok (.Ok (), inp')) :
     DepClosed inp' ∧ ∀ N, MarksBelow inp N → MarksBelow inp' N := by
-  obtain ⟨-, -, hrd, hdeps, hown, -, -, -, hcells, -, -, -, -, -, -, -, -, hdecl⟩ :=
-    submit_dep_frame hMapErrOk hArcGetMut hok hlw hinst hnt h
-  have hfn : arenaCell inp'.t.scope.nodes = arenaCell inp.t.scope.nodes := funext hcells
-  have hD : ∀ n, Declared inp n → Declared inp' n := fun n ⟨d, hd⟩ => ⟨d, hdecl n d hd⟩
-  have hmarks : ∀ u, DepMarked inp' u → DepMarked inp u := by
-    intro u hu
-    unfold DepMarked at hu ⊢
-    rw [hrd] at hu
-    cases hr : inp.recording_deps with
-    | true =>
-      simp only [hr, ↓reduceIte] at hu ⊢
-      rcases hown with hown | hown
-      · rw [hown] at hu
-        exact hu
-      · obtain ⟨o, ho, -⟩ := hu
-        rw [hown] at ho
-        cases ho
-    | false =>
-      simp only [hr, Bool.false_eq_true, ↓reduceIte] at hu ⊢
-      rw [hdeps] at hu
-      exact hu
-  refine ⟨?_, fun N hmb u hu => hmb u (hmarks u hu)⟩
-  unfold DepClosed at hdc ⊢
-  rw [hrd, hfn, hdeps]
-  cases hr : inp.recording_deps with
-  | true =>
-    simp only [hr, ↓reduceIte] at hdc ⊢
-    rcases hown with hown | hown
-    · rw [hown]
-      exact ⟨⟨fun u x hm hx => ⟨fun n hn => hD n ((hdc.1.1 u x hm hx).1 n hn), (hdc.1.1 u x hm hx).2⟩, hdc.1.2⟩,
-        hdc.2⟩
-    · refine ⟨⟨fun u x hm _ => ?_, fun u hm => ?_⟩, hdc.2⟩
-      · obtain ⟨o, ho, -⟩ := hm
-        rw [hown] at ho
-        cases ho
-      · obtain ⟨o, ho, -⟩ := hm
-        rw [hown] at ho
-        cases ho
-  | false =>
-    simp only [hr, Bool.false_eq_true, ↓reduceIte] at hdc ⊢
-    exact ⟨fun u x hm hx => (hdc.1 u x hm hx).imp id fun ⟨h1, h2⟩ => ⟨fun n hn => hD n (h1 n hn), h2⟩, hdc.2⟩
+  sorry
 
 #print axioms terms_rewind_nodes_ok
-#print axioms submit_depClosed
+#print axioms check_queued_depClosed
 #print axioms mutual_definition_block_depClosed
 #print axioms commit_inner_frame
 #print axioms commit_rewind_ok

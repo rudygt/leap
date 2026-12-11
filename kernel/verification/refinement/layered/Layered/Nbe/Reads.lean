@@ -219,7 +219,7 @@ theorem Reads.functional {R : Rd} {k h a b} (ha : Reads R k h a) (hb : Reads R k
     | dense he' hf' => rw [he] at he'; cases he'; exact absurd hf hf'
     | frame he' hf' => rw [he] at he'; cases he'; exact absurd hf hf'
     | chain he' hf' => rw [he] at he'; cases he'; exact absurd hf hf'
-  | dense he hf hd _ hs hvlen hlen hvals _ ih =>
+  | dense he hf hd _ hs hvlen hlen hvals _ _ ih =>
     cases hb with
     | root he' hf' => rw [he] at he'; cases he'; exact absurd hf' hf
     | cons he' hf' => rw [he] at he'; cases he'; exact absurd hf' hf
@@ -331,8 +331,11 @@ theorem StoreExtends.substOpt {R R' : Rd} (hx : StoreExtends R R') {s f} (h : R.
   · exact Or.inr ⟨hs, sb, us, hx.substs _ _ hsb, hx.lvls hus, hf⟩
 
 theorem StoreExtends.frameValue {R R' : Rd} (hx : StoreExtends R R') {fr i v}
-    (h : frameValue R.s fr i = some v) : frameValue R'.s fr i = some v :=
-  hx.frame_values _ _ h
+    (h : frameValue R.s fr i = some v) : frameValue R'.s fr i = some v := by
+  unfold Layered.Nbe.frameValue at h ⊢
+  split_ifs at h ⊢
+  · exact h
+  · exact hx.frame_values _ _ h
 
 theorem StoreExtends.denseFrameValue {R R' : Rd} (hx : StoreExtends R R') {fs i v}
     (h : denseFrameValue R.s fs i = some v) : denseFrameValue R'.s fs i = some v :=
@@ -360,9 +363,9 @@ theorem Reads.mono {R R' : Rd} (hx : StoreExtends R R') {k h a} (ha : Reads R k 
     exact .spine (hx.spines _ _ hsp) hvlen hlen (fun i hi => hx.spine_args _ _ (hargs i hi)) ih
   | root he hf hl hs => exact .root (hx.envs _ _ he) hf hl (hx.substOpt hs)
   | cons he hf hl hs _ _ iha ihp => exact .cons (hx.envs _ _ he) hf hl (hx.substOpt hs) iha ihp
-  | dense he hf hd hm hs hvlen hlen hvals _ ih =>
+  | dense he hf hd hm hs hvlen hlen hvals _ fit ih =>
     exact .dense (hx.envs _ _ he) hf hd hm (hx.substOpt hs) hvlen hlen
-      (fun i hi => hx.denseFrameValue (hvals i hi)) ih
+      (fun i hi => hx.denseFrameValue (hvals i hi)) ih fit
   | frame he hf hd hfr hm hs hl hn hsome _ cap ih =>
     refine .frame (hx.envs _ _ he) hf hd hfr hm (hx.substOpt hs) hl hn ?_ ?_ cap
     · intro i a ha
@@ -402,5 +405,16 @@ theorem EnvRep.node {R : Rd} {env : nbe.EnvId} {σ : CEnv} (h : EnvRep R env σ)
     ∃ n, R.envAt env = some n ∧ R.SubstReads n.subst σ.subst ∧ n.len.val = σ.cells.length := by
   obtain ⟨n, he, hs, hl⟩ := h.nodeOpt
   exact ⟨n, he, hs.toSubstReads, hl⟩
+
+theorem EnvRep.denseBound {R : Rd} {env : nbe.EnvId} {σ : CEnv} {node : Rd.EnvCore}
+    (h : EnvRep R env σ) (read : R.envAt env = some node)
+    (dense : isDenseFrameWord node.frame_start = true) :
+    node.frame_start.val - DENSE_FRAME_MASK.val + node.len.val < DENSE_FRAME_MASK.val := by
+  cases h with
+  | root at0 frame _ _ => rw [read] at at0; cases at0; simp [frame, isDenseFrameWord] at dense
+  | cons at0 frame _ _ _ _ => rw [read] at at0; cases at0; simp [frame, isDenseFrameWord] at dense
+  | dense at0 _ _ _ _ _ _ _ _ bound => rw [read] at at0; cases at0; exact bound
+  | frame at0 _ sparse => rw [read] at at0; cases at0; rw [sparse] at dense; cases dense
+  | chain at0 _ sparse => rw [read] at at0; cases at0; rw [sparse] at dense; cases dense
 
 end Layered.Nbe

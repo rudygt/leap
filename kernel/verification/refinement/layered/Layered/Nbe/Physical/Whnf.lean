@@ -105,18 +105,18 @@ private theorem vec_resize_eval_mem {v v' : alloc.vec.Vec nbe.reduction.Evaluati
   · exact .inr (List.eq_of_mem_replicate hr)
 
 private theorem whnf_in_whnf_toggle {W G Δ} {en en' : nbe.Engine} {v : nbe.V} {a : CVal}
-    {r : core.result.Result nbe.V nbe.Failure}
+    {r : core.result.Result nbe.V nbe.Fail}
     (hinv : Inv W G Δ en)
     (hbody : WhnfResult W G Δ { en with in_whnf := true } en' v a r) :
     WhnfResult W G Δ en { en' with in_whnf := false } v a r := by
   have hpA : EnginePost W G Δ en { en with in_whnf := true } G :=
-    hinv.of_control rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl hinv.trialEvals
+    hinv.of_control rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl hinv.trialEvals
   obtain ⟨G', hpB, hres⟩ := hbody
   have hpC : EnginePost W G' Δ en' { en' with in_whnf := false } G' :=
-    hpB.inv.of_control rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl hpB.inv.trialEvals
+    hpB.inv.of_control rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl hpB.inv.trialEvals
   refine ⟨G', (hpA.trans hpB).trans hpC, ?_⟩
   cases r with
-  | Err _ => trivial
+  | Err _ => receipt
   | Ok out => exact hres
 
 /-- Physical-gate step theorem for `nbe.Engine.whnf_walk_loop0` on `Proof.Core`. -/
@@ -172,7 +172,7 @@ theorem whnf_walk_loop0_step {W : World} {fs : Proof.Core.Functions}
       have houtEq : out = .inr (.Err e2, self1) := (Result.ok_injective h2).symm
       subst houtEq
       constructor
-      · intro res en' hc'; cases hc'; exact ⟨G1, e2, rfl, hp1⟩
+      · intro res en' hc'; cases hc'; exact ⟨G1, e2, rfl, hp1, by receipt⟩
       · intro _ _ _ _ hc'; cases hc'
     | Ok val =>
       obtain ⟨s2, hs2, hs1⟩ := bind_eq_ok hs1
@@ -242,8 +242,8 @@ theorem whnf_walk_loop0_step {W : World} {fs : Proof.Core.Functions}
             hp1.inv hgetR1 hslR1Val hb1R (hp1.sameD.symm ▸ hsc1 _ hbel) (hu1 Δ hallow) htrail1 h2
           constructor
           · intro res en' hout
-            obtain ⟨G2, err, rfl, hp2⟩ := hrecErr res en' hout
-            exact ⟨G2, err, rfl, hp1.trans hp2⟩
+            obtain ⟨G2, err, rfl, hp2, hf2⟩ := hrecErr res en' hout
+            exact ⟨G2, err, rfl, hp1.trans hp2, hf2⟩
           · intro en' res trail' u hout
             obtain ⟨G2, b2, hp2, hresR, hsc2, hu2, hwhnf2, htrail2⟩ := hrecOk en' res trail' u hout
             refine ⟨G2, b2, hp1.trans hp2, hresR, fun k hk => hsc2 k (hsc1 k hk),
@@ -295,8 +295,8 @@ theorem whnf_walk_step {W : World} {fs : Proof.Core.Functions}
   | inr p =>
     obtain ⟨res, e1⟩ := p
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h2)
-    obtain ⟨G1, err, rfl, hp1⟩ := hErr res e1 rfl
-    exact ⟨G1, hp1, trivial⟩
+    obtain ⟨G1, err, rfl, hp1, hf1⟩ := hErr res e1 rfl
+    exact ⟨G1, hp1, hf1⟩
   | inl t =>
     obtain ⟨e, cur, trail1, u⟩ := t
     obtain ⟨G1, b, hp1, hcurR, hsc1, hu1, hwhnf1, htrail1⟩ := hOk e cur trail1 u rfl
@@ -331,7 +331,7 @@ theorem scoped_whnf_step {W : World} {fs : Proof.Core.Functions}
     · exact hinv.trialEvals entry hold hne
     · subst hfill; exact absurd rfl hne
   have hpPrep : EnginePost W G Δ en { en with first_trial_env := i1, trial_evals := v1 } G :=
-    hinv.of_control rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl htrial1
+    hinv.of_control rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl htrial1
   obtain ⟨⟨result, self1⟩, hwalk, h5⟩ := bind_eq_ok h4
   obtain ⟨G1, hpWalk, hwalkOut⟩ := hc.whnf_walk
     hpPrep.inv hget hneu hread hbel hallow hwalk
@@ -340,7 +340,7 @@ theorem scoped_whnf_step {W : World} {fs : Proof.Core.Functions}
   obtain ⟨adm, _, h7⟩ := bind_eq_ok h6
   obtain ⟨s, hs, h8⟩ := bind_eq_ok h7
   -- Helper for the `Sum.inl (self1.s, result)` drain path (shared by commit `Ok` and error `Err`).
-  have hdrain : ∀ (s1 : nbe.Store) (result1 : core.result.Result nbe.V nbe.Failure),
+  have hdrain : ∀ (s1 : nbe.Store) (result1 : core.result.Result nbe.V nbe.Fail),
       s1 = self1.s → result1 = result →
       (do
         let (iter, v2) ← alloc.vec.Vec.drain alloc.alloc.Global
@@ -359,12 +359,12 @@ theorem scoped_whnf_step {W : World} {fs : Proof.Core.Functions}
       scoped_whnf_loop_spec hpWalk.inv (hrem ▸ hpWalk.inv.trialEvals) hloop
     have hpTail : EnginePost W G1 Δ { self1 with s := s2 }
         { self1 with s := s2, admission := adm, first_trial_env := nbe.NONE, trial_evals := v2 } G1 :=
-      hpLoop.inv.of_control rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl
+      hpLoop.inv.of_control rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl
         (fun _ hmem => by rw [hv2Empty] at hmem; cases hmem)
     have hpAll := hp01.trans (hpLoop.trans hpTail)
     refine ⟨G1, hpAll, ?_⟩
     cases result with
-    | Err _ => trivial
+    | Err _ => exact FailureIn.post (hpLoop.trans hpTail) rfl hwalkOut
     | Ok out =>
       obtain ⟨bOut, hbOut, hsc, hu, hev⟩ := hwalkOut
       exact ⟨bOut, hbOut.mono (hpLoop.trans hpTail).ext, hsc, hu, hev⟩
@@ -411,7 +411,7 @@ theorem scoped_whnf_step {W : World} {fs : Proof.Core.Functions}
           obtain ⟨hpRest, hbOut2⟩ := checkpoint_restore_spec
             (en1' := { self1 with admission := adm, first_trial_env := nbe.NONE, trial_evals := v2 })
             hinv hcp hp01
-            ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, hv2Empty⟩
+            ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, hv2Empty⟩
             hget hneu hread houtLt hlocLen hbOut hsc (hvOrig1.symm ▸ hu) (hvOrig1.symm ▸ hev) hrest
           exact ⟨G1, hpRest, bOut, hbOut2, hsc, hu, hev⟩
         · cases Result.ok_injective hs1
@@ -440,10 +440,10 @@ theorem observe_whnf_step {W : World} {fs : Proof.Core.Functions}
       obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h4)
       have hpAdm : EnginePost W G1 Δ self1
           { self1 with admission := { self1.admission with head := some nm } } G1 :=
-        hp1.inv.of_control rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl hp1.inv.trialEvals
+        hp1.inv.of_control rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl hp1.inv.trialEvals
       refine ⟨G1, hp1.trans hpAdm, ?_⟩
       cases result with
-      | Err _ => trivial
+      | Err _ => receipt
       | Ok out => exact hwalkOut
   | inr p =>
     have hpEq : p = (r, en') := Result.ok_injective h2
@@ -459,8 +459,7 @@ theorem observe_whnf_step {W : World} {fs : Proof.Core.Functions}
           have hp1Eq : p1 = (r, en') := Sum.inr.inj (Result.ok_injective hs)
           subst hp1Eq
           split at hs1
-          · obtain ⟨_, _, hs1⟩ := bind_eq_ok hs1
-            obtain ⟨s2, hs2, hs1⟩ := bind_eq_ok hs1
+          · obtain ⟨s2, hs2, hs1⟩ := bind_eq_ok hs1
             cases s2 with
             | inl _ => cases Result.ok_injective hs1
             | inr p2 =>
@@ -468,8 +467,6 @@ theorem observe_whnf_step {W : World} {fs : Proof.Core.Functions}
               subst hp2Eq
               split at hs2
               · obtain ⟨_, _, hs2⟩ := bind_eq_ok hs2
-                obtain ⟨_, _, hs2⟩ := bind_eq_ok hs2
-                obtain ⟨_, _, hs2⟩ := bind_eq_ok hs2
                 split at hs2
                 · obtain ⟨⟨res, self1⟩, hsc, hs2⟩ := bind_eq_ok hs2
                   obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Sum.inr.inj (Result.ok_injective hs2))
@@ -525,7 +522,7 @@ theorem whnf_step {W : World} {fs : Proof.Core.Functions}
       · simp only [hin, Bool.false_eq_true, ↓reduceIte] at h4
         have hinvT : Inv W G Δ { en with in_whnf := true } :=
           (hinv.of_control (en' := { en with in_whnf := true })
-            rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl hinv.trialEvals).inv
+            rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl hinv.trialEvals).inv
         have hwalkTail : ∀ (hcall : (do
             let (result, self1) ← Proof.Core.whnf_walk fs { en with in_whnf := true } v
             ok (result, { self1 with in_whnf := false })) = ok (r, en')),
