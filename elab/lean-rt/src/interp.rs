@@ -711,28 +711,45 @@ impl<T: Copy + 'static> ChunkedOverlay<T> {
             next.resize_with(new_len, || None);
             let old = std::mem::replace(&mut self.root, next.into_boxed_slice());
             if !same_epoch_grow && leap_sys::allocator::zygote_routing() {
+                let old_ptr = old.as_ptr() as usize;
+                let old_bytes = std::mem::size_of_val(&*old);
                 std::mem::forget(old);
+                leap_sys::allocator::retire_published_generation(old_ptr, old_bytes, false);
             }
             self.root_epoch = epoch;
         }
         if !matches!(self.root[d], Some(OverlayDir::Open(_))) {
+            let mut retired_dir = None;
             let fresh: Box<[Option<OverlayChunk<T>>; 64]> = match &self.root[d] {
-                Some(OverlayDir::Frozen(r)) => Box::new(std::array::from_fn(|i| r[i].as_ref().map(OverlayChunk::clone_frozen))),
+                Some(OverlayDir::Frozen(r)) => {
+                    retired_dir = Some(*r as *const [Option<OverlayChunk<T>>; 64]);
+                    Box::new(std::array::from_fn(|i| r[i].as_ref().map(OverlayChunk::clone_frozen)))
+                }
                 Some(OverlayDir::Open(_)) => unreachable!(),
                 None => Box::new(std::array::from_fn(|_| None)),
             };
             self.root[d] = Some(OverlayDir::Open(fresh));
+            if let Some(p) = retired_dir {
+                leap_sys::allocator::retire_published(p, false);
+            }
             let _priv = leap_sys::allocator::enter_zygote_private();
             self.open_dirs.push(d);
         }
         let Some(OverlayDir::Open(dir)) = &mut self.root[d] else { unreachable!() };
         if !matches!(dir[l], Some(OverlayChunk::Open(_))) {
+            let mut retired_chunk = None;
             let fresh = match &dir[l] {
-                Some(OverlayChunk::Frozen(r)) => Box::new(**r),
+                Some(OverlayChunk::Frozen(r)) => {
+                    retired_chunk = Some(*r as *const [Option<T>; 64]);
+                    Box::new(**r)
+                }
                 Some(OverlayChunk::Open(_)) => unreachable!(),
                 None => Box::new([None; 64]),
             };
             dir[l] = Some(OverlayChunk::Open(fresh));
+            if let Some(p) = retired_chunk {
+                leap_sys::allocator::retire_published(p, false);
+            }
             let _priv = leap_sys::allocator::enter_zygote_private();
             self.open_leaves.push((d, l));
         }

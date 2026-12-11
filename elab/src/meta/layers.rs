@@ -74,6 +74,11 @@ impl Meta {
 
     /// Take record `r` of layer `layer` in force.
     pub(crate) fn take_entry(&mut self, layer: RecordLayer, r: &Record) {
+        if layer == MODULE_LAYER && !self.entry_journals.last().is_some_and(|j| j.depth == self.overlay_entries.len()) {
+            self.promote_simp_only();
+            self.apply_entry(r);
+            return;
+        }
         self.take(layer, Take::Entry(r.clone()));
     }
 

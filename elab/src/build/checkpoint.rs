@@ -760,6 +760,7 @@ impl<'a> Zygote<'a> {
         self.cx.e.m.env.freeze_incremental();
         self.cx.e.m.xcands.freeze_incremental();
         self.cx.e.m.xcache.freeze_incremental();
+        self.cx.artifacts.freeze_for_fork();
         crate::elab::lean_meta::freeze_incremental(&mut self.cx.e);
         lean_rt::obj::freeze_tls_for_fork();
         leap_sys::allocator::collect_default_heap(false);

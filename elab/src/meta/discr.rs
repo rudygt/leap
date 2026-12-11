@@ -974,6 +974,16 @@ impl InstTrie {
         if crate::shared::in_zygote_mode() {
             let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             mapped.backing.freeze_in_lane();
+            if let Some(ref b) = old_base {
+                crate::shared::retire_published_slice(b.backing.as_bytes(), false);
+            }
+            if let Some(first) = old_added.nodes.get(0) {
+                crate::shared::retire_published_generation(
+                    first as *const Node as usize,
+                    old_added.nodes.len() * std::mem::size_of::<Node>(),
+                    false,
+                );
+            }
             std::mem::forget((old_base, old_added));
         }
         self.base = Some(mapped);
@@ -1004,6 +1014,16 @@ impl InstTrie {
         if crate::shared::in_zygote_mode() {
             let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             mapped.backing.freeze_in_lane();
+            if let Some(ref b) = old_base {
+                crate::shared::retire_published_slice(b.backing.as_bytes(), false);
+            }
+            if let Some(first) = old_added.nodes.get(0) {
+                crate::shared::retire_published_generation(
+                    first as *const Node as usize,
+                    old_added.nodes.len() * std::mem::size_of::<Node>(),
+                    false,
+                );
+            }
             std::mem::forget((old_base, old_added));
         }
         self.base = Some(mapped);

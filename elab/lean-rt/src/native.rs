@@ -884,6 +884,8 @@ impl<H: Host> Rt<H> {
                     let old_lt = std::mem::replace(&mut st.lane_tables, fresh_lt);
                     let fresh_lbt = st.lane_by_table.clone();
                     let old_lbt = std::mem::replace(&mut st.lane_by_table, fresh_lbt);
+                    leap_sys::allocator::retire_published_slice(&old_tables, false);
+                    leap_sys::allocator::retire_published(&*old_ctx_rc as *const NativeCtx, false);
                     std::mem::forget((old_tables, old_ctx_rc, old_lt, old_lbt));
                     st.maps_epoch = epoch;
                 }
@@ -892,6 +894,10 @@ impl<H: Host> Rt<H> {
                 st.tables[mod_index].set(ptr);
                 st.lane_by_table.insert(ptr as usize, m_idx);
                 if let Some(old_t) = st.lane_tables.insert(m_idx, SlotBuf::Open(cloned)) && in_pub {
+                    match &old_t {
+                        SlotBuf::Open(b) => leap_sys::allocator::retire_published_slice(b, false),
+                        SlotBuf::Frozen(s) => leap_sys::allocator::retire_published_slice(s, false),
+                    }
                     std::mem::forget(old_t);
                 }
                 if in_pub {

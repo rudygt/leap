@@ -2212,16 +2212,22 @@ impl Views {
     }
 
     fn retire_layer(&mut self, slot: usize) {
-        if self.layers[slot].take().is_some() {
+        if let Some(old_view) = self.layers[slot].take() {
+            if let Some(r) = old_view.frozen_ref() {
+                crate::shared::retire_published(r as *const View, false);
+            }
             self.free_layers.push(slot);
         }
     }
 
     fn evict_project_views(&mut self, target: usize) {
         if self.project_views.len() <= target { return; }
-        let mut by_age: Vec<(u64, u128, usize)> = self.project_views.iter()
-            .map(|(&prefix, &(slot, tick))| (tick, prefix, slot))
-            .collect();
+        let mut by_age: Vec<(u64, u128, usize)> = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            self.project_views.iter()
+                .map(|(&prefix, &(slot, tick))| (tick, prefix, slot))
+                .collect()
+        };
         let drop_count = by_age.len() - target;
         by_age.select_nth_unstable_by_key(drop_count, |&(tick, _, _)| tick);
         for &(_, prefix, slot) in &by_age[..drop_count] {
@@ -2237,12 +2243,19 @@ impl Views {
         self.reader = reader;
         // A deeper resident checkpoint supersedes its ancestors for this chain.
         let remaining = self.dependency_chains.partition_point(|&(last, _)| last < reader);
-        let needed: FxHashSet<u64> = self.dependency_chains[remaining..].iter()
-            .filter_map(|(_, chain)| chain.iter().rev().find(|key| self.bases.contains_key(key)))
-            .copied().collect();
-        let mut retired = Vec::new();
+        let needed: FxHashSet<u64> = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            self.dependency_chains[remaining..].iter()
+                .filter_map(|(_, chain)| chain.iter().rev().find(|key| self.bases.contains_key(key)))
+                .copied().collect()
+        };
+        let mut retired = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            Vec::new()
+        };
         self.bases.retain(|key, layer| {
             if needed.contains(key) { return true; }
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
             retired.push(*layer);
             false
         });
@@ -2591,6 +2604,14 @@ impl Info {
             let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             mapped.freeze();
             if leap_sys::allocator::zygote_routing() {
+                if let Some(r) = old_sets.frozen_ref() {
+                    crate::shared::retire_published(r as *const SimpSets, false);
+                }
+                for set in old_data.values() {
+                    if let Some(r) = set.frozen_ref() {
+                        crate::shared::retire_published(r as *const SimpSet, false);
+                    }
+                }
                 std::mem::forget((old_sets, old_data));
             }
         }
@@ -2645,6 +2666,14 @@ impl Info {
             let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             mapped.freeze();
             if leap_sys::allocator::zygote_routing() {
+                if let Some(r) = old_sets.frozen_ref() {
+                    crate::shared::retire_published(r as *const SimpSets, false);
+                }
+                for set in old_data.values() {
+                    if let Some(r) = set.frozen_ref() {
+                        crate::shared::retire_published(r as *const SimpSet, false);
+                    }
+                }
                 std::mem::forget((old_sets, old_data));
             }
         }

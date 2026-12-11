@@ -1229,18 +1229,25 @@ impl Parsers {
         self.ensure_zygote_epoch();
         let Some(em) = export.get(m) else { return false };
         if em.entries.is_empty() || self.module_get(m).is_some() { return false; }
-        let mut cats: FxHashSet<Name> = self.builtin.cats.keys().copied().collect();
-        for n in export.public_closure(m) {
-            cats.extend(export.get(n).into_iter().flat_map(|im| &im.entries).filter_map(|(ns, e)| match e {
-                Entry::Category { cat, .. } if ns.is_none() => Some(*cat),
-                _ => None,
-            }));
-        }
+        let mut cats: FxHashSet<Name> = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            let mut set: FxHashSet<Name> = self.builtin.cats.keys().copied().collect();
+            for n in export.public_closure(m) {
+                set.extend(export.get(n).into_iter().flat_map(|im| &im.entries).filter_map(|(ns, e)| match e {
+                    Entry::Category { cat, .. } if ns.is_none() => Some(*cat),
+                    _ => None,
+                }));
+            }
+            set
+        };
         let failures = self.failures.len();
         let mut out = Vec::with_capacity(em.entries.len());
         let complete = em.entries.iter().all(|(ns, e)| match self.read(src, &cats, e) {
             Ok(x) => {
-                if let Scoped::Category(c, _) = &x { cats.insert(*c); }
+                if let Scoped::Category(c, _) = &x {
+                    let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                    cats.insert(*c);
+                }
                 out.push((*ns, x));
                 true
             }

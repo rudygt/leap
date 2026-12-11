@@ -30,7 +30,7 @@ pub(super) struct Artifacts {
     partial_axioms: crate::shared::AppendVec<(u32, WireName)>,
 }
 
-const ARTIFACT_CHUNK: usize = 64;
+const ARTIFACT_CHUNK: usize = 128;
 
 fn make_chunks<T: Clone + 'static>(n: usize, init: T) -> crate::shared::Shared<Vec<crate::shared::Shared<Vec<T>>>> {
     let mut chunks = Vec::with_capacity(n.div_ceil(ARTIFACT_CHUNK));
@@ -109,18 +109,12 @@ impl Artifacts {
     pub(super) fn set(&mut self, k: usize, hash: Hash, origin: Origin) {
         let chunk = &mut self.present[k / ARTIFACT_CHUNK];
         chunk[k % ARTIFACT_CHUNK] = Some((hash, origin == Origin::StandIn));
-        if crate::shared::in_zygote_mode() {
-            chunk.freeze();
-        }
     }
 
     /// Module `k`'s kernel section, of hash `hash`, is installed in the kernel.
     pub(super) fn set_kernel(&mut self, k: usize, hash: Hash) {
         let chunk = &mut self.kernel[k / ARTIFACT_CHUNK];
         chunk[k % ARTIFACT_CHUNK] = Some(hash);
-        if crate::shared::in_zygote_mode() {
-            chunk.freeze();
-        }
     }
 
     pub(super) fn kernel_hash(&self, k: usize) -> Option<Hash> {
