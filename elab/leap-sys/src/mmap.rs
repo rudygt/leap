@@ -418,6 +418,29 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         self.published.set(self.published.get().max(frozen_len));
     }
 
+    /// A module thread's array over `sealed`'s values as sealed: those read through `sealed`'s mappings, appends
+    /// in a mapping of its own. Panics on a pub-chunked `sealed` (a frozen zygote's), whose chunk table is the
+    /// publisher's `RefCell`.
+    pub fn view(sealed: &'static Self) -> Self {
+        assert!(sealed.zygote.is_none(), "a view of a lane's array");
+        assert!(
+            !sealed.base.as_ref().is_some_and(|b| Arc::ptr_eq(b, &sealed.mapping)),
+            "a pub-chunked array at the seal"
+        );
+        let len = sealed.len.get();
+        let own = MapAllocation::reserve(CAP.saturating_sub(len).max(1));
+        let ptr = own.ptr;
+        let (base, base_ptr, base_len, zygote, zygote_ptr) = match &sealed.base {
+            None => (Some(sealed.mapping.clone()), sealed.ptr as *const T, len, None, std::ptr::null()),
+            Some(b) => (Some(b.clone()), sealed.base_ptr, sealed.base_len, Some(sealed.mapping.clone()), sealed.ptr as *const T),
+        };
+        Self {
+            base, base_ptr, base_len, zygote, zygote_ptr, zygote_len: len,
+            pub_chunks: Default::default(),
+            mapping: own, ptr, len: Cell::new(len), published: Cell::new(sealed.published.get().max(len)),
+        }
+    }
+
     #[inline]
     pub fn base_len(&self) -> usize {
         self.zygote_len
