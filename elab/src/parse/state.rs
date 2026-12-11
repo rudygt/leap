@@ -297,6 +297,7 @@ impl Export {
 
     /// The modules every importer of module `m` sees before it: those `m` imports publicly, and theirs, transitively.
     pub fn public_closure(&self, m: &str) -> Vec<&str> {
+        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
         let graph = &self.graph;
         let Some(root) = graph.index_of(m) else { return Vec::new() };
         let mut seen = vec![false; graph.len()];

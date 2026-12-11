@@ -702,7 +702,7 @@ impl ArtifactTable {
                     let old = std::mem::replace(&mut self.chunks, fresh);
                     std::mem::forget(old);
                 }
-                if self.by_hash.len() >= 512 {
+                if self.by_hash.len() >= 32 {
                     let old_m = std::mem::take(&mut self.by_hash);
                     let mut fresh_layers = self.pub_by_hash.clone();
                     if fresh_layers.last().is_some_and(|top| top.len() <= old_m.len()) {

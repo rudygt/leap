@@ -624,7 +624,28 @@ impl<T: Copy + 'static> ChunkedOverlay<T> {
             let _priv = leap_sys::allocator::enter_zygote_private();
             (std::mem::take(&mut self.open_leaves), std::mem::take(&mut self.open_dirs))
         };
-        if leap_sys::allocator::zygote_routing() && self.root_epoch < leap_sys::allocator::publish_epoch() {
+        let cur = leap_sys::allocator::publish_epoch();
+        if leap_sys::allocator::zygote_routing() && self.root_epoch < cur {
+            // `self.root` was already published in an earlier epoch; re-seal into a fresh root once
+            // so its `Open` entries don't stay `Open` and get deep-cloned on every future epoch.
+            let _shared = leap_sys::allocator::enter_zygote_shared();
+            let next: Vec<Option<OverlayDir<T>>> = self.root.iter().map(|slot| {
+                slot.as_ref().map(|d| match d {
+                    OverlayDir::Frozen(r) => OverlayDir::Frozen(*r),
+                    OverlayDir::Open(b) => {
+                        let frozen_chunks: Box<[Option<OverlayChunk<T>>; 64]> = Box::new(std::array::from_fn(|i| {
+                            b[i].as_ref().map(|c| match c {
+                                OverlayChunk::Frozen(r) => OverlayChunk::Frozen(*r),
+                                OverlayChunk::Open(cb) => OverlayChunk::Frozen(Box::leak(cb.clone())),
+                            })
+                        }));
+                        OverlayDir::Frozen(Box::leak(frozen_chunks))
+                    }
+                })
+            }).collect();
+            let old = std::mem::replace(&mut self.root, next.into_boxed_slice());
+            std::mem::forget(old);
+            self.root_epoch = cur;
             return;
         }
         for (d, l) in leaves {
@@ -661,17 +682,35 @@ impl<T: Copy + 'static> ChunkedOverlay<T> {
         let d = id >> 12;
         let l = (id >> 6) & 63;
         let epoch = leap_sys::allocator::publish_epoch();
+        let same_epoch_grow = d >= self.root.len()
+            && !(leap_sys::allocator::zygote_routing() && self.root_epoch < epoch);
         let need_new_root = d >= self.root.len()
             || (leap_sys::allocator::zygote_routing() && self.root_epoch < epoch);
         if need_new_root {
             let new_len = if d >= self.root.len() { (d + 1).next_power_of_two().max(16) } else { self.root.len() };
             let mut next = Vec::with_capacity(new_len);
-            for slot in self.root.iter() {
-                next.push(slot.as_ref().map(OverlayDir::clone_frozen));
+            if same_epoch_grow {
+                let old_root = std::mem::take(&mut self.root);
+                next.extend(old_root.into_vec());
+            } else {
+                for slot in self.root.iter() {
+                    next.push(slot.as_ref().map(|dir| match dir {
+                        OverlayDir::Frozen(r) => OverlayDir::Frozen(*r),
+                        OverlayDir::Open(b) => {
+                            let frozen_chunks: Box<[Option<OverlayChunk<T>>; 64]> = Box::new(std::array::from_fn(|i| {
+                                b[i].as_ref().map(|c| match c {
+                                    OverlayChunk::Frozen(r) => OverlayChunk::Frozen(*r),
+                                    OverlayChunk::Open(cb) => OverlayChunk::Frozen(Box::leak(cb.clone())),
+                                })
+                            }));
+                            OverlayDir::Frozen(Box::leak(frozen_chunks))
+                        }
+                    }));
+                }
             }
             next.resize_with(new_len, || None);
             let old = std::mem::replace(&mut self.root, next.into_boxed_slice());
-            if leap_sys::allocator::zygote_routing() {
+            if !same_epoch_grow && leap_sys::allocator::zygote_routing() {
                 std::mem::forget(old);
             }
             self.root_epoch = epoch;

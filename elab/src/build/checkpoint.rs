@@ -758,6 +758,8 @@ impl<'a> Zygote<'a> {
         self.cx.e.m.info.freeze_incremental();
         if let Some(m) = self.cx.e.m.modules.as_mut() { m.freeze_incremental(); }
         self.cx.e.m.env.freeze_incremental();
+        self.cx.e.m.xcands.freeze_incremental();
+        self.cx.e.m.xcache.freeze_incremental();
         crate::elab::lean_meta::freeze_incremental(&mut self.cx.e);
         lean_rt::obj::freeze_tls_for_fork();
         leap_sys::allocator::collect_default_heap(false);
@@ -1461,6 +1463,8 @@ impl<'a> Zygote<'a> {
                 self.cx.e.m.info.freeze_for_share();
                 if let Some(m) = self.cx.e.m.modules.as_mut() { m.freeze_incremental(); }
                 self.cx.e.m.env.freeze_incremental();
+                self.cx.e.m.xcands.freeze_incremental();
+                self.cx.e.m.xcache.freeze_incremental();
             }
             let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
             let _ow = leap_sys::allocator::zygote_routing().then(|| leap_sys::allocator::enter_pub_owner(leap_sys::allocator::PUB_OWNER_ABSORB_LEARNED));
@@ -1717,11 +1721,12 @@ impl<'a> Zygote<'a> {
                 }
             }
             if !needed.is_empty() {
-                let _shared = leap_sys::allocator::enter_zygote_shared();
+                let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
                 for (native, at, from_cache, published) in tail.iter_mut() {
                     if needed.contains(&native.index) {
+                        let k = native.index as usize;
                         let entry = *published.get_or_insert_with(|| {
-                            Box::leak(Box::new((native.clone(), at.clone(), *from_cache)))
+                            Box::leak(Box::new((k, at.clone(), *from_cache)))
                         });
                         self.cx.e.m.kernel_lane_extra.push(entry);
                     }

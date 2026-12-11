@@ -158,6 +158,11 @@ impl Meta {
 }
 
 impl XCands {
+    /// Freeze `lparams` in place so subsequent `environment()` clones copy a pointer (0 bytes).
+    pub(crate) fn freeze_incremental(&mut self) {
+        self.lparams.freeze();
+    }
+
     pub(super) fn environment(&self, instances: usize) -> Self {
         let mut lparams = self.lparams.clone();
         if lparams.len() > instances { lparams.truncate(instances); }

@@ -742,16 +742,20 @@ fn build_with(
             match crate::kernel::worker::BuildKernel::connect(&name) {
                 Ok(mut kernel) => {
                     let extra = std::mem::take(&mut cx.e.m.kernel_lane_extra);
-                    for entry in &extra {
-                        let (native, at, from_cache) = *entry;
-                        let res = if *from_cache {
-                            kernel.import_cached_section(native.clone(), at.clone())
-                        } else {
-                            kernel.import_section(native.clone(), at.clone())
-                        };
-                        res.unwrap_or_else(|reason| {
-                            panic!("{}: replaying pending kernel import: {reason}", crate::kernel::worker::LOST_IDLE);
-                        });
+                    if !extra.is_empty() {
+                        let modules = cx.e.m.modules.as_ref().expect("the build's modules");
+                        for entry in &extra {
+                            let &(k, ref at, from_cache) = *entry;
+                            let native = cx.artifacts.native(k, modules);
+                            let res = if from_cache {
+                                kernel.import_cached_section(native, at.clone())
+                            } else {
+                                kernel.import_section(native, at.clone())
+                            };
+                            res.unwrap_or_else(|reason| {
+                                panic!("{}: replaying pending kernel import: {reason}", crate::kernel::worker::LOST_IDLE);
+                            });
+                        }
                     }
                     std::mem::forget(extra);
                     cx.e.m.kernel = Some(kernel);

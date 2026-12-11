@@ -348,6 +348,16 @@ impl Meta {
                 set.remove(current);
             }
         }
+        if crate::shared::in_zygote_mode() {
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+            self.xcands.freeze_incremental();
+            self.xcache.freeze_incremental();
+            if let Some(m) = self.modules.as_mut() {
+                m.freeze_incremental();
+            }
+            self.env.wf.freeze();
+            self.env.structural.freeze();
+        }
         let aux = if imported { super::aux::Snapshot::default() } else { self.aux.snapshot(&mut self.st) };
         let mut info = if imported && let (Some(modules), Some(visible)) = (&self.modules, &visible) {
             self.info.clone_module_view(&self.st.names, modules, visible, self.local.base)

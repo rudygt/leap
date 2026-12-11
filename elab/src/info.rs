@@ -2724,7 +2724,10 @@ impl Info {
         )
     }
     fn capture_view(&mut self) -> View {
-        if crate::shared::in_zygote_mode() && leap_sys::allocator::zygote_routing() && leap_sys::allocator::in_publish_mode() {
+        if crate::shared::in_zygote_mode()
+            && !self.in_lane
+            && (!leap_sys::allocator::zygote_routing() || leap_sys::allocator::in_publish_mode())
+        {
             self.red.layer_for_lane();
             self.default_instances.layer_for_lane();
             self.custom_eliminators.layer_for_lane();
@@ -2808,7 +2811,10 @@ impl Info {
         if build_instance_view {
             let rank = match shared_rank {
                 Some(r) => r.clone(),
-                None => modules.current.map_or_else(Vec::new, |m| modules.import_rank(m)).into(),
+                None => {
+                    let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                    modules.current.map_or_else(Vec::new, |m| modules.import_rank(m)).into()
+                }
             };
             self.entry_rank = EntryRank { current: modules.current, rank };
         }
@@ -2828,14 +2834,20 @@ impl Info {
         let split = views.base_sources.min(sources.len());
         use std::hash::{Hash, Hasher};
         let mut hash = rustc_hash::FxHasher::default();
-        let mut dependencies = Vec::new();
+        let mut dependencies = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            Vec::new()
+        };
         let (mut prefix, mut layer) = (0, 0);
         let mut saved = None;
         for &m in sources.iter().take(split) {
             if !views.has_source(m) || (m != ALWAYS && !visible.contains(m)) { continue; }
             (m, m == ALWAYS || modules.sees_entry(visible, m, || true)).hash(&mut hash);
             let key = hash.finish();
-            dependencies.push((m, key));
+            {
+                let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                dependencies.push((m, key));
+            }
             let count = dependencies.len();
             if let Some(&cached) = views.bases.get(&key) { (prefix, layer) = (count, cached); }
             if count.is_power_of_two() && views.disk_keys.contains(&key) { saved = Some((count, key)); }

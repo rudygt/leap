@@ -76,6 +76,13 @@ impl LayeredSet {
         self.base.freeze();
     }
 
+    fn freeze_incremental(&mut self) {
+        if let Some(z) = &mut self.zygote {
+            z.freeze();
+        }
+        self.base.freeze();
+    }
+
     fn freeze_for_lane(&mut self) {
         self.frozen = true;
         if let Some(z) = &mut self.zygote {
@@ -901,6 +908,10 @@ impl XCache {
     pub(crate) fn freeze_for_fork(&mut self) {
         self.inst_prefixes.freeze_for_fork();
         self.scoped.freeze_for_fork();
+    }
+    pub(crate) fn freeze_incremental(&mut self) {
+        self.inst_prefixes.freeze_incremental();
+        self.scoped.freeze_incremental();
     }
     pub(crate) fn freeze_for_lane(&mut self) {
         self.inst_prefixes.freeze_for_lane();

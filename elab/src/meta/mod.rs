@@ -1846,10 +1846,10 @@ pub struct Meta {
         crate::kernel::worker::NativeModule,
         crate::kernel::worker::SectionAt,
         bool,
-        Option<&'static (crate::kernel::worker::NativeModule, crate::kernel::worker::SectionAt, bool)>,
+        Option<&'static (usize, crate::kernel::worker::SectionAt, bool)>,
     )>,
     /// Delta kernel sections after the session's frozen snapshot that a forked lane replays on connect.
-    pub(crate) kernel_lane_extra: Vec<&'static (crate::kernel::worker::NativeModule, crate::kernel::worker::SectionAt, bool)>,
+    pub(crate) kernel_lane_extra: Vec<&'static (usize, crate::kernel::worker::SectionAt, bool)>,
     /// The records `add_entry` added since each open overlay (`Core::enter_entries`) began, innermost last, each with
     /// its layer: what the native run itself added, which stays when the overlay's entries go.
     pub overlay_entries: Vec<Vec<(crate::record::RecordLayer, crate::record::Record)>>,

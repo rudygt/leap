@@ -485,7 +485,7 @@ impl Memo {
 impl<'a, 'b> Eval<'a, 'b> {
     pub fn new(src: &'a mut Src<'b>, g: &'a mut Graph, k: &'a Kinds, memo: &'a mut Memo) -> Eval<'a, 'b> {
         let builtins = memo.builtins.get_or_init(|| Builtins::new(src.names_mut()));
-        Eval { src, g, k, prims: &builtins.prims, kn: &builtins.known, consts: &mut memo.consts, stack: Vec::new(), trail: Vec::new(), partials: Vec::new(), failures: Vec::new(), text: "".into(), empty_env: crate::shared::Shared::from(Vec::new()) }
+        Eval { src, g, k, prims: &builtins.prims, kn: &builtins.known, consts: &mut memo.consts, stack: Vec::new(), trail: Vec::new(), partials: Vec::new(), failures: Vec::new(), text: "".into(), empty_env: crate::shared::Shared::immutable(Vec::new()) }
     }
 
     fn val(v: V) -> Th {
@@ -554,7 +554,7 @@ impl<'a, 'b> Eval<'a, 'b> {
             E::Let(_, _, val, body, _) => {
                 let mut env2 = (**env).clone();
                 env2.push(Self::lazy(env, val));
-                self.eval(&crate::shared::Shared::from(env2), body)
+                self.eval(&crate::shared::Shared::immutable(env2), body)
             }
             E::Nat(k) => Ok(V::Nat(k)),
             E::BigNat(_) => Err("big literal".into()),
@@ -825,14 +825,14 @@ impl<'a, 'b> Eval<'a, 'b> {
                 let E::Lam(_, _, _, body) = self.src.ex().get(lam) else { unreachable!() };
                 let mut env2 = (*env).clone();
                 env2.push(a);
-                self.eval(&crate::shared::Shared::from(env2), body)
+                self.eval(&crate::shared::Shared::immutable(env2), body)
             }
             V::App(h, args) => {
                 let mut args = (*args).clone();
                 args.push(a);
                 match h {
                     Head::Prim(p, arity) => {
-                        if args.len() == arity as usize { self.prim(p, args) } else { Ok(V::App(h, crate::shared::Shared::from(args))) }
+                        if args.len() == arity as usize { self.prim(p, args) } else { Ok(V::App(h, crate::shared::Shared::immutable(args))) }
                     }
                     Head::Rec(r) => self.recursor(r, args),
                     Head::Partial(imp, k) => {
@@ -840,10 +840,10 @@ impl<'a, 'b> Eval<'a, 'b> {
                             let value = self.src.env_get(imp).and_then(|c| c.ready_value()).ok_or("partial def without a value")?;
                             self.partial_app(imp, value, args)
                         } else {
-                            Ok(V::App(h, crate::shared::Shared::from(args)))
+                            Ok(V::App(h, crate::shared::Shared::immutable(args)))
                         }
                     }
-                    Head::Ctor(_) => Ok(V::App(h, crate::shared::Shared::from(args))),
+                    Head::Ctor(_) => Ok(V::App(h, crate::shared::Shared::immutable(args))),
                 }
             }
             V::Erased => Ok(V::Erased),
@@ -898,7 +898,7 @@ impl<'a, 'b> Eval<'a, 'b> {
         let (np, nmot, nmin) = (*nparams as usize, *nmotives as usize, *nminors as usize);
         let major = np + nmot + nmin + *nindices as usize;
         if args.len() <= major {
-            return Ok(V::App(Head::Rec(r), crate::shared::Shared::from(args)));
+            return Ok(V::App(Head::Rec(r), crate::shared::Shared::immutable(args)));
         }
         let (rules, k) = (rules.clone(), *k);
         let value = self.force(&args[major])?;
@@ -947,7 +947,7 @@ impl<'a, 'b> Eval<'a, 'b> {
     /// A syntax tree as a `Syntax` constructor application.
     fn stx_view(&mut self, x: &Stx) -> (Name, Vec<Th>) {
         let src = self.text.clone();
-        let ctor = |e: &mut Self, n: &str, args: Vec<V>| -> V { V::App(Head::Ctor(e.src.names_mut().of(n)), crate::shared::Shared::from(args.into_iter().map(Self::val).collect::<Vec<_>>())) };
+        let ctor = |e: &mut Self, n: &str, args: Vec<V>| -> V { V::App(Head::Ctor(e.src.names_mut().of(n)), crate::shared::Shared::immutable(args.into_iter().map(Self::val).collect::<Vec<_>>())) };
         let pos = |e: &mut Self, p: u32| ctor(e, "String.Pos.Raw.mk", vec![V::Nat(p as u64)]);
         let substr = |e: &mut Self, a: u32, b: u32| {
             let (pa, pb) = (pos(e, a), pos(e, b));
@@ -1065,7 +1065,7 @@ impl<'a, 'b> Eval<'a, 'b> {
                     V::PInfo(q) if q == f => return Ok(f),
                     V::PInfo(q) => (*self.g.info(q)).clone(),
                     V::App(Head::Ctor(_), ia) if ia.len() == 3 => {
-                        let nil = Self::val(V::App(Head::Ctor(self.kn.list_nil), crate::shared::Shared::from(vec![Self::val(V::Erased)])));
+                        let nil = Self::val(V::App(Head::Ctor(self.kn.list_nil), crate::shared::Shared::immutable(vec![Self::val(V::Erased)])));
                         let ct = self.force(&ia[0])?;
                         let toks = self.apply(ct, nil)?;
                         let toks = self.list(&Self::val(toks))?;
@@ -1099,7 +1099,7 @@ impl<'a, 'b> Eval<'a, 'b> {
     }
     /// A decision: `Decidable.intro` (`Decidable` is a structure of the Boolean and its reflection proof).
     fn decide(&self, b: bool) -> V {
-        V::App(Head::Ctor(self.kn.decidable_intro), crate::shared::Shared::from(vec![Self::val(V::Erased), Self::val(self.of_bool(b)), Self::val(V::Erased)]))
+        V::App(Head::Ctor(self.kn.decidable_intro), crate::shared::Shared::immutable(vec![Self::val(V::Erased), Self::val(self.of_bool(b)), Self::val(V::Erased)]))
     }
 
     /// The parser the definition of combinator `c` applied to `args` unfolds to.
