@@ -814,11 +814,8 @@ pub struct Functions<H: Host> {
     zygote_changed_bits: ChunkedOverlay<u64>,
     zygote_code: ChunkedOverlay<&'static Prog>,
     zygote_const_failed: ChunkedOverlay<bool>,
-    /// Flat 2-level index + append-only sealed slabs for post-freeze zygote function changes (no Bentley-Saxe merges).
-    zygote_changed_idx: ChunkedOverlay<(u32, u32)>,
-    zygote_changed_blocks: Vec<&'static [&'static [Fun<H>]]>,
-    zygote_changed_tail: Vec<&'static [Fun<H>]>,
-    zygote_changed_tail_epoch: u64,
+    /// Direct 1-level radix overlay mapping function id -> immutable leaked `&'static Fun<H>` in `pub_dense`.
+    zygote_changed_ptr: ChunkedOverlay<&'static Fun<H>>,
     zygote_changed: FxHashMap<u32, Box<Fun<H>>>,
     changed: FxHashMap<u32, Box<Fun<H>>>,
     pub_added: Vec<&'static [Fun<H>]>,
@@ -834,8 +831,7 @@ impl<H: Host> Functions<H> {
     fn new() -> Self { Self { imported: std::sync::Arc::new(ImportedFunctions { fns: Box::default(), shared_heads: Vec::new() }),
         changed_bits: Box::default(), zygote_changed_bits: ChunkedOverlay::empty(),
         zygote_code: ChunkedOverlay::empty(), zygote_const_failed: ChunkedOverlay::empty(),
-        zygote_changed_idx: ChunkedOverlay::empty(), zygote_changed_blocks: Vec::new(),
-        zygote_changed_tail: Vec::new(), zygote_changed_tail_epoch: 0,
+        zygote_changed_ptr: ChunkedOverlay::empty(),
         zygote_changed: FxHashMap::default(), changed: FxHashMap::default(),
         pub_added: Vec::new(), pub_added_len: 0, zygote_added: &[], added: Vec::new(),
         added_epoch: 0, changed_epoch: 0, lane_frozen: false } }
@@ -845,7 +841,6 @@ impl<H: Host> Functions<H> {
         let cur = leap_sys::allocator::publish_epoch();
         self.added_epoch = cur;
         self.changed_epoch = cur;
-        self.zygote_changed_tail_epoch = cur;
         // Leave `changed_bits` frozen; post-freeze zygote changes record bits in `zygote_changed_bits`.
         if leap_sys::allocator::zygote_routing() {
             let fresh_changed = self.changed.clone();
@@ -861,7 +856,7 @@ impl<H: Host> Functions<H> {
         self.zygote_changed_bits.forget_private_in_lane();
         self.zygote_code.forget_private_in_lane();
         self.zygote_const_failed.forget_private_in_lane();
-        self.zygote_changed_idx.forget_private_in_lane();
+        self.zygote_changed_ptr.forget_private_in_lane();
         let words = self.len().div_ceil(64).max(self.changed_bits.len());
         let mut fresh_bits = vec![0u64; words].into_boxed_slice();
         fresh_bits[..self.changed_bits.len()].copy_from_slice(&self.changed_bits);
@@ -908,7 +903,8 @@ impl<H: Host> Functions<H> {
         }
     }
 
-    /// Flush all modified functions in `self.changed` into an immutable flat slab indexed by `zygote_changed_idx`.
+    /// Flush all modified functions in `self.changed` into an immutable flat slab in `pub_dense`,
+    /// indexed directly by `zygote_changed_ptr`.
     fn flush_changed_to_dir(&mut self) {
         if !(self.lane_frozen && leap_sys::allocator::zygote_routing()) || self.changed.is_empty() {
             return;
@@ -935,67 +931,16 @@ impl<H: Host> Functions<H> {
             slab.push(*fun_box);
         }
         let sealed: &'static [Fun<H>] = Box::leak(slab.into_boxed_slice());
-        if self.zygote_changed_tail.len() == 64 {
-            let mut old_tail = std::mem::take(&mut self.zygote_changed_tail);
-            let old_tail_ptr = old_tail.as_ptr() as usize;
-            let old_tail_bytes = old_tail.capacity() * std::mem::size_of::<&'static [Fun<H>]>();
-            let sealed_block: &'static [&'static [Fun<H>]] = {
-                let mut v = Vec::with_capacity(old_tail.len());
-                v.extend(old_tail.drain(..));
-                std::mem::forget(old_tail);
-                if old_tail_bytes > 0 {
-                    leap_sys::allocator::retire_published_generation(old_tail_ptr, old_tail_bytes, true);
-                }
-                Box::leak(v.into_boxed_slice())
-            };
-            let mut old_blocks = std::mem::take(&mut self.zygote_changed_blocks);
-            let old_ptr = old_blocks.as_ptr() as usize;
-            let old_bytes = old_blocks.capacity() * std::mem::size_of::<&'static [&'static [Fun<H>]]>();
-            let next_cap = old_blocks.len() + 1;
-            let mut fresh_blocks = {
-                let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
-                Vec::with_capacity(next_cap)
-            };
-            fresh_blocks.extend(old_blocks.drain(..));
-            std::mem::forget(old_blocks);
-            if old_bytes > 0 {
-                leap_sys::allocator::retire_published_generation(old_ptr, old_bytes, true);
-            }
-            fresh_blocks.push(sealed_block);
-            self.zygote_changed_blocks = fresh_blocks;
-            self.zygote_changed_tail_epoch = cur;
-        } else if self.zygote_changed_tail_epoch < cur && !self.zygote_changed_tail.is_empty() {
-            let mut old_tail = std::mem::take(&mut self.zygote_changed_tail);
-            let old_ptr = old_tail.as_ptr() as usize;
-            let old_bytes = old_tail.capacity() * std::mem::size_of::<std::mem::ManuallyDrop<Box<[Fun<H>]>>>();
-            let mut fresh_tail = {
-                let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
-                Vec::with_capacity(old_tail.len() + 1)
-            };
-            fresh_tail.extend(old_tail.drain(..));
-            std::mem::forget(old_tail);
-            if old_bytes > 0 {
-                leap_sys::allocator::retire_published_generation(old_ptr, old_bytes, true);
-            }
-            self.zygote_changed_tail = fresh_tail;
-            self.zygote_changed_tail_epoch = cur;
-        }
-        let slab_idx = ((self.zygote_changed_blocks.len() << 6) + self.zygote_changed_tail.len()) as u32;
-        {
-            let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
-            self.zygote_changed_tail.push(sealed);
-        }
-        self.zygote_changed_tail_epoch = cur;
         for (item_idx, id32) in ids.into_iter().enumerate() {
-            self.zygote_changed_idx.set(id32 as usize, Some((slab_idx, item_idx as u32)));
+            self.zygote_changed_ptr.set(id32 as usize, Some(&sealed[item_idx]));
         }
         self.changed_epoch = cur;
     }
 
     fn seal_changed_for_fork(&mut self) {
         self.flush_changed_to_dir();
-        self.zygote_changed_idx.seal_open();
-        let _ = self.zygote_changed_idx.drain_dirty();
+        self.zygote_changed_ptr.seal_open();
+        let _ = self.zygote_changed_ptr.drain_dirty();
     }
 
     fn ensure_changed_epoch(&mut self) {
@@ -1114,20 +1059,12 @@ impl<H: Host> Functions<H> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn get_changed_dir(&self, id32: u32) -> Option<&Fun<H>> {
-        let (slab_idx, item_idx) = self.zygote_changed_idx.get(id32 as usize)?;
-        let blk = (slab_idx >> 6) as usize;
-        let off = (slab_idx & 63) as usize;
-        let slab: &[Fun<H>] = if blk < self.zygote_changed_blocks.len() {
-            &self.zygote_changed_blocks[blk][off]
-        } else {
-            &self.zygote_changed_tail[off]
-        };
-        Some(&slab[item_idx as usize])
+        self.zygote_changed_ptr.get(id32 as usize)
     }
 
-    #[inline]
+    #[inline(always)]
     fn get_changed(&self, id32: u32) -> Option<&Fun<H>> {
         if !self.changed.is_empty() && let Some(f) = self.changed.get(&id32) {
             return Some(f.as_ref());
@@ -1135,7 +1072,7 @@ impl<H: Host> Functions<H> {
         if !self.zygote_changed.is_empty() && let Some(f) = self.zygote_changed.get(&id32) {
             return Some(f.as_ref());
         }
-        self.get_changed_dir(id32)
+        self.zygote_changed_ptr.get(id32 as usize)
     }
 
     /// Give function `id` native code `n`. An imported function of a directory no other runtime shares yet takes it in
@@ -1211,10 +1148,16 @@ impl<H: Host> Functions<H> {
 
 impl<H: Host> std::ops::Index<usize> for Functions<H> {
     type Output = Fun<H>;
-    #[inline]
+    #[inline(always)]
     fn index(&self, id: usize) -> &Fun<H> {
         let n = self.imported_len();
         if id < n {
+            if self.changed.is_empty() && self.zygote_changed.is_empty() {
+                if let Some(f) = self.zygote_changed_ptr.get(id) {
+                    return f;
+                }
+                return &self.imported.fns[id];
+            }
             if !self.is_changed(id) {
                 &self.imported.fns[id]
             } else {
@@ -1224,6 +1167,12 @@ impl<H: Host> std::ops::Index<usize> for Functions<H> {
             let off = id - n;
             let pa = self.pub_added_len;
             if off < pa {
+                if self.changed.is_empty() && self.zygote_changed.is_empty() {
+                    if let Some(f) = self.zygote_changed_ptr.get(id) {
+                        return f;
+                    }
+                    return &self.pub_added[off >> 6][off & 63];
+                }
                 if !self.is_changed(id) {
                     &self.pub_added[off >> 6][off & 63]
                 } else {
@@ -1233,6 +1182,12 @@ impl<H: Host> std::ops::Index<usize> for Functions<H> {
                 let off2 = off - pa;
                 let za = self.zygote_added.len();
                 if off2 < za {
+                    if self.changed.is_empty() && self.zygote_changed.is_empty() {
+                        if let Some(f) = self.zygote_changed_ptr.get(id) {
+                            return f;
+                        }
+                        return &self.zygote_added[off2];
+                    }
                     if !self.is_changed(id) {
                         &self.zygote_added[off2]
                     } else {

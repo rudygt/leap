@@ -1066,7 +1066,14 @@ void* leap_allocator_pub_alloc(size_t size, size_t align) {
     bool use_ded = (tls_mode == 3 && size >= 4096ULL && align <= 4096ULL);
     bool use_eph = (tls_mode == 4 || (tls_mode == 3 && !use_ded));
     if (use_ded) {
-        uintptr_t p_page = (st->pub_ded_cursor + 4095ULL) & ~4095ULL;
+        // Large replaceable tables (>= 2 MiB, e.g. Exprs PersistedIndex, Published, Persistent)
+        // align to 2 MiB and opt their whole 2 MiB prefix into THP so random probes avoid 4 KiB
+        // dTLB misses, while keeping smaller dedicated allocations on 4 KiB pages.
+        const uintptr_t huge = 2ULL << 20;
+        bool huge_ded = (size >= huge);
+        uintptr_t p_page = huge_ded
+            ? ((st->pub_ded_cursor + huge - 1ULL) & ~(huge - 1ULL))
+            : ((st->pub_ded_cursor + 4095ULL) & ~4095ULL);
         if (store_hdr) {
             size_t hdr = align > 16ULL ? align : 16ULL;
             p = p_page + hdr;
@@ -1091,6 +1098,12 @@ void* leap_allocator_pub_alloc(size_t size, size_t align) {
                 abort();
             }
             st->pub_ded_committed = target;
+        }
+        if (huge_ded) {
+            size_t huge_len = ded_page_len & ~(huge - 1ULL);
+            if (huge_len >= huge) {
+                (void)madvise((void*)ded_start, huge_len, MADV_HUGEPAGE);
+            }
         }
         if (store_hdr) {
             ((size_t*)p)[-1] = size;
@@ -2076,11 +2089,24 @@ void* calloc(size_t nmemb, size_t size) {
 static inline void pub_retire_unsealed(SlabState* st, uintptr_t a) {
     if (a >= st->pub_eph_sealed && a < pub_simp_base) {
         pub_eph_retire(st, a);
-    } else if (a >= st->pub_ded_sealed && a < pub_eph_base && pub_can_release_epoch(st->publish_epoch)) {
+    } else if (a >= st->pub_ded_sealed && a < pub_eph_base) {
         PubDedAlloc* e = pub_find_dedicated(st, a);
         if (e != NULL && !e->released) {
             e->released = 1;
-            leap_allocator_pub_release_pages(e->start, e->page_len);
+            if (!pub_shared_addr_space) {
+                leap_allocator_pub_release_pages(e->start, e->page_len);
+            } else {
+                // Allocated after the last seal: no reader thread can observe it. Queue for
+                // batch reclamation (epoch 0 < any reader epoch) to avoid per-realloc TLB IPIs.
+                pub_ensure_deferred_meta(st);
+                if (st->pending_ded_count < st->pending_ded_cap) {
+                    st->pending_ded[st->pending_ded_count].start = e->start;
+                    st->pending_ded[st->pending_ded_count].len = e->page_len;
+                    st->pending_ded[st->pending_ded_count].retire_epoch = 0;
+                    st->pending_ded_count++;
+                    st->pending_reclaim_bytes += e->page_len;
+                }
+            }
         }
     }
 }

@@ -268,6 +268,7 @@ impl Published {
     }
 
     #[inline(always)]
+    #[inline(always)]
     fn contains_id(&self, id: ObjId) -> bool {
         if !self.nodes.is_empty() && self.nodes.contains(&id) {
             return true;
@@ -276,6 +277,11 @@ impl Published {
         if leap_sys::allocator::is_lane_ptr(id.addr() as *const u8) {
             return false;
         }
+        self.contains_id_inherited(id)
+    }
+
+    #[inline(never)]
+    fn contains_id_inherited(&self, id: ObjId) -> bool {
         (!self.base_nodes.is_empty() && self.base_nodes.contains(&id))
             || self.sealed_base_nodes.is_some_and(|l| l.contains(&id))
             || self.pub_nodes[0].is_some_and(|l| l.contains(&id))

@@ -7041,20 +7041,24 @@ fn ensure_project_ext_index<C: Core>(rt: &mut Rt<H<C>>) {
         if Some(m) == main_module {
             continue;
         }
-        if rt.host.exts.module_entries.get(&m).is_none() {
-            ensure_module_entries_by_id(rt, m);
-        }
-        let level = OLeanLevel::declaration(private) as usize;
-        if let Some(parts) = rt.host.exts.module_entries.get(&m) {
-            for &(ext_id, arr) in parts[level].iter() {
-                if non_empty_array(arr) {
-                    let idx = ext_id as usize;
-                    if idx >= by_ext.len() {
-                        by_ext.resize_with(idx + 1, Vec::new);
-                    }
-                    by_ext[idx].push((m, arr));
+        let parts = match rt.host.exts.module_entries.get(&m) {
+            Some(p) => p,
+            None => {
+                ensure_module_entries_by_id(rt, m);
+                match rt.host.exts.module_entries.get(&m) {
+                    Some(p) => p,
+                    None => continue,
                 }
             }
+        };
+        let level = OLeanLevel::declaration(private) as usize;
+        // `compact_entries` already drops empty arrays, so avoid touching every cold `.oleap` array header here.
+        for &(ext_id, arr) in parts[level].iter() {
+            let idx = ext_id as usize;
+            if idx >= by_ext.len() {
+                by_ext.resize_with(idx + 1, Vec::new);
+            }
+            by_ext[idx].push((m, arr));
         }
     }
     rt.host.exts.project_ext_index = Some(ProjectExtIndex { project, main_module, entries_revision, by_ext });

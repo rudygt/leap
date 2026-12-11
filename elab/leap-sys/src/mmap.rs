@@ -11,10 +11,10 @@ use std::sync::{Arc, Once};
 /// The default capacity of a [`MapVec`].
 pub const MAPVEC_CAP: usize = 1 << 30;
 
-const MAX_POOLED_MAPS_PER_BUCKET: usize = 64;
-const MAX_POOLED_MAPS_TOTAL: usize = 256;
-const MAP_POOL_WARM_BYTES: usize = 512 * 1024;
-const SLAB_POOL_WARM_BYTES: usize = 512 * 1024;
+const MAX_POOLED_MAPS_PER_BUCKET: usize = 32;
+const MAX_POOLED_MAPS_TOTAL: usize = 128;
+const MAP_POOL_WARM_BYTES: usize = 128 * 1024;
+const SLAB_POOL_WARM_BYTES: usize = 128 * 1024;
 
 struct MapAllocPool {
     buckets: Vec<((usize, usize), Vec<usize>)>,
@@ -327,6 +327,9 @@ struct PubChunks<T: Copy> {
     chunk_len: usize,
     epoch: u64,
     active: bool,
+    /// True when the active tail chunk (`chunk_count - 1`) lives in `pub_ded`/`pub_eph` so
+    /// copy-on-epoch replacements reclaim it; promoted to `pub_dense` (2 MiB THP) once completed.
+    tail_in_ded: bool,
 }
 
 impl<T: Copy> Default for PubChunks<T> {
@@ -339,6 +342,7 @@ impl<T: Copy> Default for PubChunks<T> {
             chunk_len: 0,
             epoch: 0,
             active: false,
+            tail_in_ded: false,
         }
     }
 }
@@ -408,18 +412,6 @@ impl<T: Copy> PubChunks<T> {
         out.into_boxed_slice()
     }
 
-    fn flatten_ptrs_and_lens(&self) -> Box<[(*const T, u32)]> {
-        let mut out = Vec::with_capacity(self.chunk_count);
-        for l1 in &self.root {
-            for l2 in l1 {
-                for (b, u) in l2 {
-                    out.push((b.as_ptr().cast::<T>(), *u));
-                }
-            }
-        }
-        out.into_boxed_slice()
-    }
-
     fn flatten_oversized(&self) -> Box<[(usize, *const T, usize)]> {
         if self.oversized.is_empty() {
             return Box::default();
@@ -460,19 +452,48 @@ impl<T: Copy> PubChunks<T> {
                 }
                 let entry = &mut self.root[t0][t1][t2];
                 let keep = (entry.1 as usize).max(copy_tail_rem).min(clen);
-                let mut copy: Box<[std::mem::MaybeUninit<T>]> = vec![std::mem::MaybeUninit::uninit(); clen].into_boxed_slice();
+                let routing = crate::allocator::zygote_routing();
+                let mut copy: Box<[std::mem::MaybeUninit<T>]> = {
+                    let _ded = routing.then(crate::allocator::enter_zygote_dedicated_pages);
+                    vec![std::mem::MaybeUninit::uninit(); clen].into_boxed_slice()
+                };
                 copy[..keep].copy_from_slice(&entry.0[..keep]);
                 let old_ch = std::mem::replace(&mut entry.0, copy);
                 let old_ptr = old_ch.as_ptr() as usize;
                 let old_bytes = old_ch.len() * std::mem::size_of::<T>();
                 std::mem::forget(old_ch);
-                crate::allocator::retire_published_generation(old_ptr, old_bytes, false);
+                if target_ci + 1 == self.chunk_count {
+                    self.tail_in_ded = routing;
+                }
+                crate::allocator::retire_published_generation(old_ptr, old_bytes, true);
             }
         }
         self.epoch = cur;
     }
 
     fn push_chunk(&mut self) {
+        let routing = crate::allocator::zygote_routing();
+        // Promote the just-completed tail chunk from reclaimable `pub_ded`/`pub_eph` into
+        // immortal 2 MiB THP `pub_dense` so completed chunks stay THP-backed with zero waste.
+        if self.tail_in_ded && self.chunk_count > 0 && routing {
+            let prev_ci = self.chunk_count - 1;
+            let p0 = prev_ci >> (PUB_L1_BITS + PUB_L2_BITS);
+            let p1 = (prev_ci >> PUB_L2_BITS) & PUB_L1_MASK;
+            let p2 = prev_ci & PUB_L2_MASK;
+            let entry = &mut self.root[p0][p1][p2];
+            let keep = (entry.1 as usize).min(self.chunk_len);
+            let mut dense: Box<[std::mem::MaybeUninit<T>]> = {
+                let _dense = crate::allocator::enter_zygote_dense();
+                vec![std::mem::MaybeUninit::uninit(); self.chunk_len].into_boxed_slice()
+            };
+            dense[..keep].copy_from_slice(&entry.0[..keep]);
+            let old_ch = std::mem::replace(&mut entry.0, dense);
+            let old_ptr = old_ch.as_ptr() as usize;
+            let old_bytes = old_ch.len() * std::mem::size_of::<T>();
+            std::mem::forget(old_ch);
+            crate::allocator::retire_published_generation(old_ptr, old_bytes, true);
+            self.tail_in_ded = false;
+        }
         let need_l0 = match self.root.last() {
             None => true,
             Some(l1) => l1.len() == PUB_L1_LEN && l1.last().is_some_and(|l2| l2.len() == PUB_L2_LEN),
@@ -482,6 +503,7 @@ impl<T: Copy> PubChunks<T> {
                 let next_cap = (self.root.len() * 2).max(4);
                 clone_vec_retiring_old(&mut self.root, next_cap);
             }
+            let _eph = routing.then(crate::allocator::enter_zygote_ephemeral);
             self.root.push(Vec::with_capacity(4));
         }
         let l1 = self.root.last_mut().unwrap();
@@ -491,6 +513,7 @@ impl<T: Copy> PubChunks<T> {
                 let next_cap = (l1.len() * 2).max(4).min(PUB_L1_LEN);
                 clone_vec_retiring_old(l1, next_cap);
             }
+            let _eph = routing.then(crate::allocator::enter_zygote_ephemeral);
             l1.push(Vec::with_capacity(4));
         }
         let l2 = l1.last_mut().unwrap();
@@ -498,8 +521,13 @@ impl<T: Copy> PubChunks<T> {
             let next_cap = (l2.len() * 2).max(4).min(PUB_L2_LEN);
             clone_vec_retiring_old(l2, next_cap);
         }
-        l2.push((vec![std::mem::MaybeUninit::uninit(); self.chunk_len].into_boxed_slice(), 0));
+        let chunk = {
+            let _ded = routing.then(crate::allocator::enter_zygote_dedicated_pages);
+            vec![std::mem::MaybeUninit::uninit(); self.chunk_len].into_boxed_slice()
+        };
+        l2.push((chunk, 0));
         self.chunk_count += 1;
+        self.tail_in_ded = routing;
     }
 
     #[inline]
@@ -581,7 +609,7 @@ impl<T: Copy + 'static, const CAP: usize> MapVec<T, CAP> {
         let frozen_len = self.len.get();
         if self.base.is_none() {
             if crate::allocator::zygote_routing() {
-                let raw = (1024 / std::mem::size_of::<T>().max(1)).max(1);
+                let raw = (16384 / std::mem::size_of::<T>().max(1)).max(1);
                 let clen = raw.next_power_of_two();
                 let mut pc = self.pub_chunks.borrow_mut();
                 pc.chunk_len = clen;
@@ -623,6 +651,7 @@ impl<T: Copy + 'static, const CAP: usize> MapVec<T, CAP> {
                 self.lane_pub_chunks = pc.flatten_ptrs();
                 self.lane_pub_oversized = pc.flatten_oversized();
             }
+            self.pub_chunks_active = false;
             self.zygote_len = frozen_len;
             std::mem::forget(old);
         } else {
@@ -679,7 +708,7 @@ impl<T: Copy + 'static, const CAP: usize> MapVec<T, CAP> {
         Self {
             base, base_ptr, base_len, zygote, zygote_ptr, zygote_len: len,
             pub_chunks: Default::default(), sealed_pub,
-            pub_chunks_active: sealed.pub_chunks_active,
+            pub_chunks_active: false,
             pub_chunk_shift: sealed.pub_chunk_shift,
             pub_chunk_mask: sealed.pub_chunk_mask,
             lane_pub_chunks, lane_pub_oversized,
@@ -791,6 +820,12 @@ impl<T: Copy + 'static, const CAP: usize> MapVec<T, CAP> {
         unsafe { std::slice::from_raw_parts(ptr.add(off), len) }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn get_slow(&self, i: usize) -> &T {
+        &self.slice_range(i, i + 1)[0]
+    }
+
     #[inline(always)]
     pub fn get(&self, i: usize) -> Option<&T> {
         if i >= self.len.get() {
@@ -803,12 +838,12 @@ impl<T: Copy + 'static, const CAP: usize> MapVec<T, CAP> {
                 let s = i - self.base_len;
                 (self.lane_pub_chunks[s >> self.pub_chunk_shift], s & self.pub_chunk_mask)
             } else {
-                return Some(&self.slice_range(i, i + 1)[0]);
+                return Some(self.get_slow(i));
             }
         } else if !self.pub_chunks_active {
             (self.ptr as *const T, i - self.zygote_len)
         } else {
-            return Some(&self.slice_range(i, i + 1)[0]);
+            return Some(self.get_slow(i));
         };
         Some(&self.raw_slice(ptr, off, 1)[0])
     }
@@ -834,7 +869,7 @@ impl<T: Copy + 'static, const CAP: usize> MapVec<T, CAP> {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn slice_range(&self, start: usize, end: usize) -> &[T] {
         assert!(start <= end && end <= self.len.get());
         if start == end {
@@ -984,8 +1019,8 @@ impl<T: Copy + 'static, const CAP: usize> std::ops::Index<usize> for MapVec<T, C
     }
 }
 
-const SLAB_PUB_CHUNK_SHIFT: usize = 7;
-const SLAB_PUB_CHUNK_LEN: usize = 1 << SLAB_PUB_CHUNK_SHIFT; // 128 elems (~2 KiB for StoredNode, 512 B for u32)
+const SLAB_PUB_CHUNK_SHIFT: usize = 11;
+const SLAB_PUB_CHUNK_LEN: usize = 1 << SLAB_PUB_CHUNK_SHIFT; // 2048 elems (32 KiB for StoredNode, 8 KiB for u32)
 const SLAB_PUB_CHUNK_MASK: usize = SLAB_PUB_CHUNK_LEN - 1;
 
 /// A two-segment reserved mapping: a local segment at `0..LOCAL_CAP` that can be truncated and
@@ -1017,7 +1052,7 @@ pub struct Slab<T: Copy + 'static, const LOCAL_CAP: usize> {
     sealed_pub: Option<&'static PubChunks<T>>,
     pub_persisted_active: bool,
     /// Flat read-only `(chunk_ptr, init_end)` built once in `layer_for_lane` inside a forked lane.
-    lane_pub_chunks: Box<[(*const T, u32)]>,
+    lane_pub_chunks: Box<[*const T]>,
 }
 
 /// A read-only prefix of the entries persisted at the time it was taken.
@@ -1132,7 +1167,8 @@ impl<T: Copy + 'static, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         } else {
             assert!(self.zygote_mapping.is_none(), "a lane forked from a lane");
             if self.pub_persisted_active {
-                self.lane_pub_chunks = self.pub_persisted.borrow().flatten_ptrs_and_lens();
+                self.lane_pub_chunks = self.pub_persisted.borrow().flatten_ptrs();
+                self.pub_persisted_active = false;
                 self.zygote_plen = frozen_plen;
                 std::mem::forget(old);
             } else {
@@ -1169,7 +1205,7 @@ impl<T: Copy + 'static, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         // The `Arc` clones below write the mappings' counts: atomic, to become `&'static` borrows with the read-only base.
         let (base_mapping, base_ptr, base_plen, zygote_mapping, zygote_ptr, sealed_pub, lane_pub_chunks) = if sealed.pub_persisted_active {
             let chunks = crate::generation::sealed_ref(&sealed.pub_persisted);
-            (sealed.base_mapping.clone(), sealed.base_ptr, sealed.base_plen, None, std::ptr::null(), Some(chunks), chunks.flatten_ptrs_and_lens())
+            (sealed.base_mapping.clone(), sealed.base_ptr, sealed.base_plen, None, std::ptr::null(), Some(chunks), chunks.flatten_ptrs())
         } else {
             match &sealed.base_mapping {
                 None => (Some(sealed.mapping.clone()), sealed.mapping.ptr as *const T, plen, None, std::ptr::null(), None, Box::default()),
@@ -1180,7 +1216,7 @@ impl<T: Copy + 'static, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
             base_mapping, base_ptr, base_plen, zygote_mapping, zygote_ptr, zygote_plen: plen,
             mapping, ptr, len: sealed.len, plen: Cell::new(plen), persistent_capacity: sealed.persistent_capacity,
             truncated: 0, base_local_len: sealed.base_local_len, priv_local: None,
-            pub_persisted: Default::default(), sealed_pub, pub_persisted_active: sealed.pub_persisted_active,
+            pub_persisted: Default::default(), sealed_pub, pub_persisted_active: false,
             lane_pub_chunks,
         }
     }
@@ -1206,6 +1242,18 @@ impl<T: Copy + 'static, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         unsafe { std::slice::from_raw_parts(ptr.add(off), len) }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn persisted_at_slow(&self, from: usize) -> &T {
+        &self.persisted_from(from)[0]
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn priv_local_at(&self, i: usize) -> &T {
+        &self.priv_local.as_ref().expect("priv_local")[i]
+    }
+
     #[inline(always)]
     pub fn persisted_at(&self, from: usize) -> &T {
         debug_assert!(from < self.plen.get());
@@ -1214,16 +1262,16 @@ impl<T: Copy + 'static, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         } else if from < self.zygote_plen {
             if !self.lane_pub_chunks.is_empty() {
                 let idx = from - self.base_plen;
-                (self.lane_pub_chunks[idx >> SLAB_PUB_CHUNK_SHIFT].0, idx & SLAB_PUB_CHUNK_MASK)
+                (self.lane_pub_chunks[idx >> SLAB_PUB_CHUNK_SHIFT], idx & SLAB_PUB_CHUNK_MASK)
             } else if !self.pub_persisted_active {
                 (self.zygote_ptr, LOCAL_CAP + (from - self.base_plen))
             } else {
-                return &self.persisted_from(from)[0];
+                return self.persisted_at_slow(from);
             }
-        } else if !self.pub_persisted_active || !crate::allocator::zygote_routing() {
+        } else if !self.pub_persisted_active {
             (self.ptr as *const T, LOCAL_CAP + (from - self.zygote_plen))
         } else {
-            return &self.persisted_from(from)[0];
+            return self.persisted_at_slow(from);
         };
         &self.raw_slice(ptr, off, 1)[0]
     }
@@ -1232,10 +1280,10 @@ impl<T: Copy + 'static, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
     pub fn at(&self, i: usize) -> &T {
         debug_assert!(i < self.len || (i >= LOCAL_CAP && i < LOCAL_CAP + self.plen.get()));
         if i < LOCAL_CAP {
-            if let Some(pl) = &self.priv_local {
-                return &pl[i];
+            if self.priv_local.is_none() {
+                return &self.raw_slice(self.ptr as *const T, i, 1)[0];
             }
-            return &self.raw_slice(self.ptr as *const T, i, 1)[0];
+            return self.priv_local_at(i);
         }
         self.persisted_at(i - LOCAL_CAP)
     }
@@ -1313,7 +1361,7 @@ impl<T: Copy + 'static, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
 
     /// A slice covering persisted entries starting at global persisted index `from`, lying wholly in
     /// one segment (`base`, `zygote`, or `own`).
-    #[inline(always)]
+    #[inline]
     pub fn persisted_from(&self, from: usize) -> &[T] {
         let plen = self.plen.get();
         if from >= plen {
@@ -1322,20 +1370,7 @@ impl<T: Copy + 'static, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         let (ptr, off, len) = if from < self.base_plen {
             (self.base_ptr, LOCAL_CAP + from, self.base_plen - from)
         } else if from < self.zygote_plen {
-            if !self.lane_pub_chunks.is_empty() {
-                let idx = from - self.base_plen;
-                let ci = idx >> SLAB_PUB_CHUNK_SHIFT;
-                let co = idx & SLAB_PUB_CHUNK_MASK;
-                let Some(&(ch_ptr, init_end)) = self.lane_pub_chunks.get(ci) else {
-                    return &[];
-                };
-                let chunk_end = (ci << SLAB_PUB_CHUNK_SHIFT) + init_end as usize;
-                let end = (self.zygote_plen - self.base_plen).min(chunk_end);
-                if idx >= end {
-                    return &[];
-                }
-                (ch_ptr, co, end - idx)
-            } else if self.pub_persisted_active {
+            if !self.lane_pub_chunks.is_empty() || self.pub_persisted_active {
                 let pp = pub_read(&self.pub_persisted, self.sealed_pub);
                 let idx = from - self.base_plen;
                 let ci = idx >> SLAB_PUB_CHUNK_SHIFT;
@@ -1644,28 +1679,35 @@ impl StrTable {
     }
 
     #[inline(always)]
+    #[cold]
+    #[inline(never)]
+    fn get_zygote(&self, i: usize) -> &str {
+        if self.lane_base > 0 {
+            if i >= self.lane_base {
+                return self.lane_strs.borrow()[i - self.lane_base];
+            }
+            let j = i - self.zygote_base;
+            let c = j >> ZYGOTE_STR_CHUNK_SHIFT;
+            return if c < self.lane_zygote_chunks.len() {
+                self.lane_zygote_chunks[c][j & ZYGOTE_STR_CHUNK_MASK]
+            } else {
+                self.lane_zygote_tail[j & ZYGOTE_STR_CHUNK_MASK]
+            };
+        }
+        match self.sealed_strs {
+            Some(z) => z.get(i - self.zygote_base),
+            None => self.zygote_strs.borrow().get(i - self.zygote_base),
+        }
+    }
+
+    #[inline(always)]
     pub fn get(&self, id: u32) -> &str {
         let i = id as usize;
         if self.zygote_active {
             if i < self.zygote_base {
                 return unchecked_entry(self.bytes.as_slice(), self.ends.as_slice(), id);
             }
-            if self.lane_base > 0 {
-                if i >= self.lane_base {
-                    return self.lane_strs.borrow()[i - self.lane_base];
-                }
-                let j = i - self.zygote_base;
-                let c = j >> ZYGOTE_STR_CHUNK_SHIFT;
-                return if c < self.lane_zygote_chunks.len() {
-                    self.lane_zygote_chunks[c][j & ZYGOTE_STR_CHUNK_MASK]
-                } else {
-                    self.lane_zygote_tail[j & ZYGOTE_STR_CHUNK_MASK]
-                };
-            }
-            return match self.sealed_strs {
-                Some(z) => z.get(i - self.zygote_base),
-                None => self.zygote_strs.borrow().get(i - self.zygote_base),
-            };
+            return self.get_zygote(i);
         }
         let start = if id == 0 { 0 } else { self.ends[i - 1] } as usize;
         let end = self.ends[i] as usize;

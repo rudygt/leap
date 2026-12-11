@@ -198,6 +198,8 @@ thread_local! {
     static TLS_ZYGOTE_ROUTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// True in a forked lane or inside a module thread's arena (`after_fork` or `ModuleArena::enter`).
     static TLS_IN_LANE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `(base, size)` of the current forked lane or module thread arena for 2-instruction `is_lane_ptr`.
+    static TLS_LANE_RANGE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     /// File mappings opened by threads working for the current module, unmapped in [`ModuleArena::drop`].
     static MODULE_MAPPINGS: std::cell::RefCell<Option<std::sync::Arc<std::sync::Mutex<Vec<(usize, usize)>>>>> =
         const { std::cell::RefCell::new(None) };
@@ -321,6 +323,7 @@ impl ModuleArena {
         };
         leap_allocator_module_arena_enter(self.base, self.end);
         MODULE_ARENA.with(|a| a.set((self.base, self.end)));
+        TLS_LANE_RANGE.with(|r| r.set((self.base, self.end - self.base)));
         TLS_IN_LANE.with(|l| l.set(true));
         MODULE_MAPPINGS.with(|m| {
             let prev = m.borrow_mut().replace(mappings);
@@ -395,6 +398,7 @@ impl Drop for ModuleArenaGuard {
             *m.borrow_mut() = None;
         });
         MODULE_ARENA.with(|a| a.set((0, 0)));
+        TLS_LANE_RANGE.with(|r| r.set((LANE_BASE.load(Ordering::Relaxed), LANE_SIZE.load(Ordering::Relaxed))));
         TLS_IN_LANE.with(|l| l.set(IN_FORKED_LANE.load(Ordering::Relaxed)));
         leap_allocator_module_arena_leave();
         self.threads.fetch_sub(1, Ordering::AcqRel);
@@ -517,6 +521,7 @@ pub fn after_fork() {
     assert!(llo != 0 && lhi > llo, "post-fork lane arena reservation failed");
     LANE_BASE.store(llo, Ordering::Release);
     LANE_SIZE.store(lhi - llo, Ordering::Release);
+    TLS_LANE_RANGE.with(|r| r.set((llo, lhi - llo)));
     IN_FORKED_LANE.store(true, Ordering::Release);
     TLS_IN_LANE.with(|l| l.set(true));
 }
@@ -723,11 +728,12 @@ pub fn in_forked_lane() -> bool {
 /// arena.
 #[inline(always)]
 pub fn is_lane_ptr(ptr: *const u8) -> bool {
-    let base = LANE_BASE.load(Ordering::Relaxed);
-    let size = LANE_SIZE.load(Ordering::Relaxed);
-    if base != 0 { return (ptr as usize).wrapping_sub(base) < size; }
-    let (base, end) = MODULE_ARENA.with(|a| a.get());
-    base != 0 && (ptr as usize).wrapping_sub(base) < end - base
+    let (base, size) = TLS_LANE_RANGE.with(|r| r.get());
+    if base != 0 {
+        return (ptr as usize).wrapping_sub(base) < size;
+    }
+    let gbase = LANE_BASE.load(Ordering::Relaxed);
+    gbase != 0 && (ptr as usize).wrapping_sub(gbase) < LANE_SIZE.load(Ordering::Relaxed)
 }
 
 /// Fast-path check whether `ptr` belongs to the `MADV_DONTFORK` zygote-private arena.
