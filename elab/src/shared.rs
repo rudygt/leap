@@ -2525,6 +2525,12 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
     }
 }
 
+impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash::BuildHasher + Default + Clone + 'static> From<std::collections::HashMap<K, V, S>> for FrozenMap<K, V, S> {
+    fn from(map: std::collections::HashMap<K, V, S>) -> Self {
+        map.into_iter().collect()
+    }
+}
+
 impl<K: Eq + std::hash::Hash + Clone + serde::Serialize + 'static, V: Clone + serde::Serialize + 'static, S: std::hash::BuildHasher + Default + Clone + 'static> serde::Serialize for FrozenMap<K, V, S> {
     fn serialize<Ser: serde::Serializer>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error> {
         use serde::ser::SerializeMap;
