@@ -394,47 +394,6 @@ void* leap_allocator_pub_alloc(size_t size, size_t align) {
     }
     st->pub_cursor = next;
     st->pub_payload_bytes += size;
-    {
-        static int pub_big_trace = -1;
-        if (pub_big_trace < 0) {
-            pub_big_trace = getenv("LEAP_PUB_TRACE") != NULL ? 1 : 0;
-        }
-        if (pub_big_trace) {
-            static size_t next_sample = (16ULL << 20);
-            static int in_pub_big = 0;
-            size_t used_now = (size_t)(st->pub_cursor - pub_base);
-            if (!in_pub_big && used_now >= next_sample) {
-                in_pub_big = 1;
-                uint8_t saved_mode = tls_mode;
-                tls_mode = 1;
-                if (next_sample == (16ULL << 20)) {
-                    fprintf(stderr, "[pub-big-base] pub_alloc=%p\n", (void*)&leap_allocator_pub_alloc);
-                }
-                while (next_sample <= used_now) {
-                    next_sample += (16ULL << 20);
-                }
-                void* fp = __builtin_frame_address(0);
-                uintptr_t pcs[10] = {0};
-                int n = 0;
-                uintptr_t sp_lo = (uintptr_t)&fp;
-                uintptr_t sp_hi = sp_lo + (16ULL << 20);
-                while (fp != NULL && n < 10) {
-                    uintptr_t f = (uintptr_t)fp;
-                    if (f < sp_lo || f + 16 > sp_hi || (f & 7) != 0) break;
-                    uintptr_t ret = ((uintptr_t*)f)[1];
-                    uintptr_t prev = ((uintptr_t*)f)[0];
-                    if (ret == 0) break;
-                    pcs[n++] = ret;
-                    if (prev <= f) break;
-                    fp = (void*)prev;
-                }
-                fprintf(stderr, "[pub-big] size=%zu align=%zu used=%zu pcs=%#zx,%#zx,%#zx,%#zx,%#zx,%#zx,%#zx,%#zx\n",
-                        size, align, used_now >> 20, pcs[0], pcs[1], pcs[2], pcs[3], pcs[4], pcs[5], pcs[6], pcs[7]);
-                tls_mode = saved_mode;
-                in_pub_big = 0;
-            }
-        }
-    }
     return (void*)p;
 }
 

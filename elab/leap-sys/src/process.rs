@@ -143,10 +143,16 @@ pub fn dup2(oldfd: i32, newfd: i32) -> Result<(), i32> {
     if unsafe { libc::dup2(oldfd, newfd) } < 0 { Err(errno()) } else { Ok(()) }
 }
 
-fn configure_process_prctl(parent: Option<libc::pid_t>, disable_dumpable: bool) -> bool {
+fn configure_process_prctl(parent: Option<libc::pid_t>, disable_dumpable: bool, comm: Option<&str>) -> bool {
     #[cfg(target_os = "linux")]
-    // SAFETY: `prctl(PR_SET_DUMPABLE / PR_SET_PDEATHSIG)` and `getppid` are async-signal-safe and touch no memory.
+    // SAFETY: `prctl(PR_SET_DUMPABLE / PR_SET_PDEATHSIG / PR_SET_NAME)` and `getppid` are async-signal-safe; `buf` is a NUL-terminated stack array.
     unsafe {
+        if let Some(name) = comm {
+            let mut buf = [0u8; 16];
+            let n = name.len().min(15);
+            buf[..n].copy_from_slice(&name.as_bytes()[..n]);
+            let _ = libc::prctl(libc::PR_SET_NAME, buf.as_ptr(), 0, 0, 0);
+        }
         if disable_dumpable && libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
             return false;
         }
@@ -157,20 +163,20 @@ fn configure_process_prctl(parent: Option<libc::pid_t>, disable_dumpable: bool) 
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (parent, disable_dumpable);
+        let _ = (parent, disable_dumpable, comm);
         true
     }
 }
 
 /// Ask Linux to terminate this child with `SIGKILL` if `parent` dies; returns `false` if `prctl` failed or `parent` already died.
 pub fn set_pdeathsig_kill(parent: libc::pid_t) -> bool {
-    configure_process_prctl(Some(parent), false)
+    configure_process_prctl(Some(parent), false, None)
 }
 
 /// Harden the kernel worker process: disable dumpability (`PR_SET_DUMPABLE = 0`) so same-user processes cannot attach
 /// via `ptrace` or read/write its memory, and arm `PR_SET_PDEATHSIG(SIGKILL)` when `parent` is provided.
 pub fn harden_kernel_worker(parent: Option<libc::pid_t>) -> bool {
-    configure_process_prctl(parent, true)
+    configure_process_prctl(parent, true, None)
 }
 
 fn configure_child_cmd(cmd: &mut std::process::Command, new_pgrp: bool) {
@@ -303,7 +309,8 @@ pub fn fork_child_pidfd(what: &str) -> io::Result<Option<(libc::pid_t, OwnedFd)>
     let main = std::process::id() as libc::pid_t;
     match fork_process()? {
         None => {
-            if !set_pdeathsig_kill(main) {
+            let comm = matches!(what, "simp-restage" | "inst-restage").then_some(what);
+            if !configure_process_prctl(Some(main), false, comm) {
                 exit_now(1);
             }
             Ok(None)

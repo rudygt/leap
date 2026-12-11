@@ -976,7 +976,7 @@ pub(super) fn with_query_scope<C: Core, T>(rt: &mut Rt<H<C>>, env: super::Env<'_
 
 /// Snapshot a currently-active live `run_in_command_scope` context into its `body` before temporarily switching
 /// `active` to another scope, so reads of its frozen handles or nested re-entry see its live state.
-fn suspend_live_scope<C: Core>(rt: &mut Rt<H<C>>) -> Option<Rc<Context>> {
+fn suspend_live_scope<C: Core>(rt: &mut Rt<H<C>>) -> Option<CtxRef> {
     let prev = rt.host.exts.realizations.active;
     if prev == 0 { return None; }
     let ctx = rt.host.exts.realizations.context(prev);

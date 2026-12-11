@@ -125,6 +125,7 @@ def main():
 
     forked_children = set()
     execed_children = set()
+    renamed_comm = {}
     child_comm = {}
     lost_events = 0
     lost_lines = []
@@ -146,6 +147,7 @@ def main():
         r"^\s*(.+?)\s+(\d+)(?:/(\d+))?\s+sched:sched_process_fork:\s+.*?child_comm=(.*?)\s+child_pid=(\d+)"
     )
     re_exec = re.compile(r"PERF_RECORD_COMM\s+exec:\s+\S+:(\d+)/(\d+)")
+    re_comm = re.compile(r"PERF_RECORD_COMM:\s+([^:\s]+):(\d+)/(\d+)")
     re_pf = re.compile(
         r"^\s*(.+?)\s+(\d+)(?:/(\d+))?\s+.*?(exceptions:page_fault_(?:user|kernel)):\s+.*?"
         r"address=(0x[0-9a-fA-F]+)\S*\s+ip=(0x[0-9a-fA-F]+)\S*\s+error_code=(0x[0-9a-fA-F]+)"
@@ -180,6 +182,12 @@ def main():
             if me:
                 epid = int(me.group(1))
                 execed_children.add(epid)
+            continue
+        if "PERF_RECORD_COMM:" in line:
+            mc = re_comm.search(line)
+            if mc:
+                rcomm, rpid = mc.group(1), int(mc.group(2))
+                renamed_comm[rpid] = rcomm
             continue
         mp = re_pf.match(line)
         if not mp:
@@ -224,16 +232,24 @@ def main():
             per_lab[pid][f"{cls}: {lab}"] += 1
             per_ev[pid][ev] += 1
             ips_by_lab[f"{cls}: {lab}"][(ip, ev)] += 1
+            if comm in ("simp-restage", "inst-restage"):
+                renamed_comm[pid] = comm
         else:
             other_procs[comm] += 1
 
     # If `--show-task-events` was not passed, fall back to `sched:sched_process_fork` children.
     if not saw_perf_fork:
         forked_children |= sched_forked_children
-    # Reconcile every non-exec forked child (lanes + in-process helpers), including 0-fault children!
+    # Reconcile every non-exec forked child (module lanes + in-process restage helpers), including 0-fault children!
     execed_from_zygote = forked_children & execed_children
     all_pids = sorted(forked_children - execed_from_zygote)
-    inherited_totals = []
+    helper_names = {"simp-restage", "inst-restage"}
+    helper_pids = [pid for pid in all_pids if renamed_comm.get(pid) in helper_names or child_comm.get(pid) in helper_names]
+    helper_set = set(helper_pids)
+    lane_pids = [pid for pid in all_pids if pid not in helper_set]
+
+    lane_inherited = []
+    helper_inherited = []
     class_max = collections.Counter()
     class_sum = collections.Counter()
     lab_totals = collections.Counter()
@@ -241,7 +257,10 @@ def main():
     for pid in all_pids:
         c = per_cls[pid]
         inh = sum(v for k, v in c.items() if k != "lane_own")
-        inherited_totals.append((inh, pid))
+        if pid in helper_set:
+            helper_inherited.append((inh, pid))
+        else:
+            lane_inherited.append((inh, pid))
         for k, v in c.items():
             class_sum[k] += v
             if v > class_max[k]:
@@ -249,8 +268,9 @@ def main():
         for lab, v in per_lab[pid].items():
             lab_totals[lab] += v
 
-    inherited_vals = sorted(x[0] for x in inherited_totals)
-    zero_fault_children = sum(1 for x in inherited_vals if x == 0)
+    inherited_vals = sorted(x[0] for x in lane_inherited)
+    helper_vals = sorted(x[0] for x in helper_inherited)
+    zero_fault_children = sum(1 for x in inherited_vals + helper_vals if x == 0)
 
     expected_built = None
     if args.status:
@@ -260,7 +280,7 @@ def main():
 
     print(f"=== M1 Count 2: Ordinary-Build Kernel Write Faults (zpid={zpid}) ===")
     print(f"Events: page_fault_user={total_user}, page_fault_kernel(user-va)={total_kernel}, lost={lost_events}")
-    print(f"Forked children reconciled: {len(all_pids)} (execed_helpers={len(execed_from_zygote)}, 0-fault={zero_fault_children})"
+    print(f"Forked children reconciled: {len(all_pids)} (module_lanes={len(lane_pids)}, restage_helpers={len(helper_pids)}, execed_helpers={len(execed_from_zygote)}, 0-fault={zero_fault_children})"
           + (f", expected_built={expected_built}" if expected_built is not None else ""))
 
     if inherited_vals:
@@ -268,20 +288,27 @@ def main():
         p90 = inherited_vals[len(inherited_vals) * 9 // 10]
         mn, mx = inherited_vals[0], inherited_vals[-1]
         spread = mx - mn
-        print(f"Inherited write faults per child: min={mn} median={med} p90={p90} max={mx} spread={spread} sum={sum(inherited_vals)}")
+        print(f"Inherited write faults per module lane: min={mn} median={med} p90={p90} max={mx} spread={spread} sum={sum(inherited_vals)}")
     else:
         spread = 0
-        print("Inherited write faults per child: NONE")
+        print("Inherited write faults per module lane: NONE")
 
-    print("\n--- Per-class summary (children) ---")
-    print(f"{'class':18s} {'sum':>10s} {'max/lane':>10s} {'ceiling':>10s} {'status':>8s}")
+    if helper_vals:
+        hmn, hmx = helper_vals[0], helper_vals[-1]
+        hspread = hmx - hmn
+        print(f"Inherited write faults per restage helper: count={len(helper_vals)} min={hmn} max={hmx} spread={hspread} sum={sum(helper_vals)}")
+    else:
+        hspread = 0
+
+    print("\n--- Per-class summary (all non-exec children: lanes + helpers) ---")
+    print(f"{'class':18s} {'sum':>10s} {'max/child':>10s} {'ceiling':>10s} {'status':>8s}")
     failures = []
     if lost_events > 0:
         failures.append(f"lost_events={lost_events}")
-    if expected_built is not None and len(all_pids) < expected_built:
-        failures.append(f"reconciled_children={len(all_pids)} < expected_built={expected_built}")
-    if not all_pids:
-        failures.append("zero forked children observed")
+    if expected_built is not None and len(lane_pids) != expected_built:
+        failures.append(f"reconciled_lanes={len(lane_pids)} != expected_built={expected_built}")
+    if not lane_pids:
+        failures.append("zero forked module lanes observed")
 
     for cls in ["stack_tls", "binary_dso_data", "allocator_meta", "frozen_base", "unexplained", "lane_own"]:
         ceil = ceilings.get(cls)
@@ -293,12 +320,14 @@ def main():
             st = "PASS"
         else:
             st = "FAIL"
-            failures.append(f"{cls}: max/lane={mx} > ceiling={ceil}")
+            failures.append(f"{cls}: max/child={mx} > ceiling={ceil}")
         ceil_s = "-" if ceil is None else str(ceil)
         print(f"{cls:18s} {sm:10d} {mx:10d} {ceil_s:>10s} {st:>8s}")
 
     if inherited_vals and spread > args.max_spread:
-        failures.append(f"spread={spread} > max_spread={args.max_spread}")
+        failures.append(f"lane_spread={spread} > max_spread={args.max_spread}")
+    if helper_vals and hspread > args.max_spread:
+        failures.append(f"helper_spread={hspread} > max_spread={args.max_spread}")
 
     print("\n--- Child faults by (class, mapping) ---")
     for lab, cnt in lab_totals.most_common(40):

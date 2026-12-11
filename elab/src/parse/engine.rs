@@ -80,7 +80,7 @@ pub enum P {
     /// `hygieneInfoNoAntiquot`, its node kind (`hygieneInfo`) given for its info.
     HygieneInfoNoAntiquot(Name),
     FieldIdxFn,
-    DocCommentOpen(Rc<str>),
+    DocCommentOpen(TokenStr),
     CommentBody,
     CheckWsBefore(Rc<str>),
     CheckNoWsBefore(Rc<str>),
@@ -888,11 +888,7 @@ impl Graph {
             P::Error(_) | P::CheckPrec(_) | P::CheckLhsPrec(_) | P::SetLhsPrec(_) | P::CheckWsBefore(_) | P::CheckNoWsBefore(_) | P::CheckLinebreakBefore(_) | P::CheckColGe(_) | P::Skip => return Shared::from(PInfo::eps()),
             // `nodeInfo hygieneInfoKind epsilonInfo`.
             P::HygieneInfoNoAntiquot(k) => return Shared::from(PInfo::eps().node(*k)),
-            P::SymbolNoAntiquot(s) => return Shared::from(PInfo::new(First::Tokens(vec![*s]), vec![*s])),
-            P::DocCommentOpen(s) => {
-                let s = TokenStr::new(s);
-                return Shared::from(PInfo::new(First::Tokens(vec![s]), vec![s]));
-            }
+            P::SymbolNoAntiquot(s) | P::DocCommentOpen(s) => return Shared::from(PInfo::new(First::Tokens(vec![*s]), vec![*s])),
             P::NonReservedSymbolNoAntiquot(s, include_ident) => {
                 let s = TokenStr::new(s);
                 return Shared::from(PInfo::new(First::Tokens(if *include_ident { vec![s, "ident".into()] } else { vec![s] }), Vec::new()));
@@ -1712,7 +1708,7 @@ impl<'a> Engine<'a> {
             }
             P::DocCommentOpen(sym) => {
                 let start = s.pos as usize;
-                let sym = sym.clone();
+                let sym = *sym;
                 let ex: Rc<str> = format!("'{sym}'").into();
                 self.satisfy_symbol(|v| **v == *sym, vec![ex], c, s);
                 if !s.has_error()

@@ -26,6 +26,7 @@ pub(super) fn freeze_tls_for_fork(visited: &mut rustc_hash::FxHashSet<usize>) {
     INHERITED.with(|i| { let _ = i.borrow().is_some(); });
     let _ = SNAPSHOTS.get();
     SMART_UNFOLDING.with(|k| lean_rt::obj::freeze_ref(k.borrow(), visited));
+    IGNORE_BORROW_ANNOTATION.with(|k| lean_rt::obj::freeze_ref(k.borrow(), visited));
 }
 
 /// The options Lean code's snapshot installs while native work runs, with where its source scope starts.
