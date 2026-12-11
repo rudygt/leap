@@ -6958,3 +6958,56 @@ unsafe fn call_export_from_c<H: Host>(rt: *mut (), name: *const u8, args: &[u64]
     rt.call(f, args)
 }
 
+
+impl<H: Host> Rt<H> {
+    /// Per field, the entries it holds (none for a type the census does not know).
+    #[allow(unused_imports)]
+    pub fn seal_census(&self) -> Vec<(&'static str, Option<usize>)> {
+        use crate::census_probe::{Probe, Known, Opaque};
+        vec![
+            ("fns", (&Probe(&self.fns)).census()),
+            ("signature_errors", (&Probe(&self.signature_errors)).census()),
+            ("calls", (&Probe(&self.calls)).census()),
+            ("by_name", (&Probe(&self.by_name)).census()),
+            ("by_name_epoch", (&Probe(&self.by_name_epoch)).census()),
+            ("pub_by_name", (&Probe(&self.pub_by_name)).census()),
+            ("base_by_name", (&Probe(&self.base_by_name)).census()),
+            ("inherited_by_name", (&Probe(&self.inherited_by_name)).census()),
+            ("imported_names", (&Probe(&self.imported_names)).census()),
+            ("registered_suffixes", (&Probe(&self.registered_suffixes)).census()),
+            ("prims", (&Probe(&self.prims)).census()),
+            ("overrides", (&Probe(&self.overrides)).census()),
+            ("specialized", (&Probe(&self.specialized)).census()),
+            ("reduced_original", (&Probe(&self.reduced_original)).census()),
+            ("exported_original", (&Probe(&self.exported_original)).census()),
+            ("inits", (&Probe(&self.inits)).census()),
+            ("uninitialized", (&Probe(&self.uninitialized)).census()),
+            ("stack", (&Probe(&self.stack)).census()),
+            ("entry", (&Probe(&self.entry)).census()),
+            ("host", (&Probe(&self.host)).census()),
+            ("externs_reached", (&Probe(&self.externs_reached)).census()),
+            ("trace", (&Probe(&self.trace)).census()),
+            ("check_ownership", (&Probe(&self.check_ownership)).census()),
+            ("trace_frames", (&Probe(&self.trace_frames)).census()),
+            ("profile", (&Probe(&self.profile)).census()),
+            ("meter", (&Probe(&self.meter)).census()),
+            ("categories", (&Probe(&self.categories)).census()),
+            ("inline_bodies", (&Probe(&self.inline_bodies)).census()),
+            ("primitive_builtins", (&Probe(&self.primitive_builtins)).census()),
+            ("frames", (&Probe(&self.frames)).census()),
+            ("trapped_frames", (&Probe(&self.trapped_frames)).census()),
+            ("initializing", (&Probe(&self.initializing)).census()),
+            ("init_order", (&Probe(&self.init_order)).census()),
+            ("init_origins", (&Probe(&self.init_origins)).census()),
+            ("io", (&Probe(&self.io)).census()),
+            ("tasks", (&Probe(&self.tasks)).census()),
+            ("background_tasks", (&Probe(&self.background_tasks)).census()),
+            ("native", (&Probe(&self.native)).census()),
+            ("fallback_native", (&Probe(&self.fallback_native)).census()),
+            ("prepared", (&Probe(&self.prepared)).census()),
+            ("taken", (&Probe(&self.taken)).census()),
+            ("learning", (&Probe(&self.learning)).census()),
+            ("directory_key", (&Probe(&self.directory_key)).census()),
+        ]
+    }
+}

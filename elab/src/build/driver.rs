@@ -725,6 +725,12 @@ fn build_with(
         cx.artifacts.layer_for_lane();
         held.layer_for_lane();
         cx.renamed.layer_for_lane();
+        if std::env::var_os("LEAP_SEAL_CENSUS").is_some() {
+            let mut rows: Vec<(&str, &str, Option<usize>)> = cx.e.seal_census().into_iter().map(|(f, n)| ("Elab", f, n)).collect();
+            rows.extend(cx.e.m.seal_census().into_iter().map(|(f, n)| ("Meta", f, n)));
+            rows.extend(crate::elab::lean_meta::seal_census(&mut cx.e));
+            std::fs::write(lane_out.join("seal-census.json"), serde_json::to_string(&rows).expect("census")).expect("seal census");
+        }
         if save_lane_learning {
             crate::elab::lean_meta::begin_learning();
         }

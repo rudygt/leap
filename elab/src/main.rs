@@ -4,6 +4,7 @@ mod cli;
 mod launch;
 mod lsp;
 mod shared;
+mod census_probe;
 mod elab;
 mod env;
 mod expr;
