@@ -686,7 +686,7 @@ impl Recovery {
         let panic_file = dir.join("panic.txt");
         let report = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            let _ = fs::write(&panic_file, info.to_string());
+            let _ = fs::write(&panic_file, format!("{info}\n{}", std::backtrace::Backtrace::force_capture()));
             report(info);
         }));
         Self { dir: Some(dir), failures }
