@@ -1,19 +1,17 @@
 //! Operations the interpreter ran per program, in `op-stats` builds: the measure of the interpreter's own work per
-//! function that compiled code would replace.
-use std::cell::RefCell;
+//! function that compiled code would replace, on every thread of the process.
+use std::sync::Mutex;
 
-thread_local! {
-    static RAN: RefCell<rustc_hash::FxHashMap<usize, u64>> = RefCell::new(Default::default());
-}
+static RAN: Mutex<Option<rustc_hash::FxHashMap<usize, u64>>> = Mutex::new(None);
 
 /// `n` operations run in the program at `prog`.
 pub(crate) fn add(prog: usize, n: u64) {
     if n != 0 {
-        RAN.with_borrow_mut(|m| *m.entry(prog).or_insert(0) += n);
+        *RAN.lock().unwrap().get_or_insert_with(Default::default).entry(prog).or_insert(0) += n;
     }
 }
 
-/// The operations run on this thread per program address since the last call.
+/// The operations run per program address since the last call.
 pub fn take() -> Vec<(usize, u64)> {
-    RAN.with_borrow_mut(|m| std::mem::take(m).into_iter().collect())
+    RAN.lock().unwrap().take().map(|m| m.into_iter().collect()).unwrap_or_default()
 }

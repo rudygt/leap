@@ -102,7 +102,7 @@ impl<H: Host> Rt<H> {
         out
     }
 
-    /// The operations the interpreter ran per function on this thread since the last call, with the number of operations
+    /// The operations the interpreter ran per function on every thread since the last call, with the number of operations
     /// in its program, in `op-stats` builds; none in others.
     pub fn op_stats(&self) -> Option<Vec<(String, u64, usize)>> {
         #[cfg(feature = "op-stats")]
