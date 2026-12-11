@@ -81,12 +81,13 @@ unsafe extern "C" {
     safe fn leap_allocator_after_fork();
     safe fn leap_allocator_join_fresh_heap();
     safe fn leap_allocator_hold_published_pages();
+    safe fn leap_allocator_threads_mode() -> bool;
     safe fn leap_allocator_module_arena_new(out_base: *mut usize, out_end: *mut usize) -> bool;
     safe fn leap_allocator_module_arena_enter(base: usize, end: usize);
     safe fn leap_allocator_module_arena_leave();
     safe fn leap_allocator_module_arena_destroy(base: usize, end: usize);
     safe fn leap_allocator_module_arena_used(base: usize) -> usize;
-    safe fn leap_allocator_proc_heap_enter();
+    safe fn leap_allocator_proc_heap_enter() -> bool;
     safe fn leap_allocator_proc_heap_leave();
     unsafe fn leap_allocator_check_no_private_words(ptr: *const u8, len: usize);
     safe fn mi_collect(force: bool);
@@ -196,6 +197,11 @@ extern "C" fn leap_allocator_module_free_foreign_report(addr: usize) {
 /// what replaces the release.
 pub fn hold_published_pages() {
     leap_allocator_hold_published_pages();
+}
+
+/// Whether this process is running a threaded build (`LEAP_BUILD_THREADS`).
+pub fn threads_mode() -> bool {
+    leap_allocator_threads_mode()
 }
 
 /// A module's arena: every allocation of the threads that work for the module, unmapped whole when it is dropped,
@@ -315,17 +321,20 @@ impl Drop for ModuleArenaGuard {
 /// publisher-private `priv_arena`) while mutating process-global tables or calling `dlopen`.
 /// `in_module_thread()` stays unchanged while held; nestable.
 pub struct ProcessHeapGuard {
+    active: bool,
     _thread: std::marker::PhantomData<*mut ()>,
 }
 
 pub fn enter_process_heap() -> ProcessHeapGuard {
-    leap_allocator_proc_heap_enter();
-    ProcessHeapGuard { _thread: std::marker::PhantomData }
+    let active = leap_allocator_proc_heap_enter();
+    ProcessHeapGuard { active, _thread: std::marker::PhantomData }
 }
 
 impl Drop for ProcessHeapGuard {
     fn drop(&mut self) {
-        leap_allocator_proc_heap_leave();
+        if self.active {
+            leap_allocator_proc_heap_leave();
+        }
     }
 }
 

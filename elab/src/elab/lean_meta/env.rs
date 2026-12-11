@@ -10356,6 +10356,12 @@ pub(super) fn ensure_module_ir_by_id<C: Core>(rt: &mut Rt<H<C>>, id: ModuleId) {
         if !rt.host.exts.lane_mode && region.begin == region.base {
             rt.host.exts.mapped_build_regions.push(region);
         }
+    } else if !rt.host.exts.lane_mode && crate::shared::in_zygote_mode() {
+        let mut visited = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            rustc_hash::FxHashSet::default()
+        };
+        lean_rt::obj::freeze_ref(region.root(), &mut visited);
     }
     let part = compact_entries(&mut rt.host.exts.ext_names, region.root());
     let was_unknown = rt.host.exts.pending_module_ir_unknown.contains(&id)
@@ -10364,6 +10370,9 @@ pub(super) fn ensure_module_ir_by_id<C: Core>(rt: &mut Rt<H<C>>, id: ModuleId) {
         index_ir_decls_owners(rt, id, &part);
     }
     rt.host.exts.module_ir_entries.insert(id, part);
+    if immutable && !rt.host.exts.lane_mode && region.begin == region.base {
+        region.release_pages();
+    }
 }
 
 /// Fallback for legacy artifacts without `ModuleData.ir_decls`: map pending unknown modules until `key` is found.
@@ -10495,9 +10504,18 @@ pub(super) fn ensure_module_entries_by_id<C: Core>(rt: &mut Rt<H<C>>, id: Module
         if !rt.host.exts.lane_mode && region.begin == region.base {
             rt.host.exts.mapped_build_regions.push(region);
         }
+    } else if !rt.host.exts.lane_mode && crate::shared::in_zygote_mode() {
+        let mut visited = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            rustc_hash::FxHashSet::default()
+        };
+        lean_rt::obj::freeze_ref(region.root(), &mut visited);
     }
     let parts = compact_module_entries_parts(&mut rt.host.exts.ext_names, region.root());
     rt.host.exts.module_entries.insert(id, parts);
+    if immutable && !rt.host.exts.lane_mode && region.begin == region.base {
+        region.release_pages();
+    }
 }
 
 /// Map module `id`'s deferred `Section::ColdEntries` if it has not been mapped yet, without mutating inherited zygote maps.
@@ -10524,9 +10542,18 @@ pub(super) fn ensure_module_cold_entries_by_id<C: Core>(rt: &mut Rt<H<C>>, id: M
         if !rt.host.exts.lane_mode && region.begin == region.base {
             rt.host.exts.mapped_build_regions.push(region);
         }
+    } else if !rt.host.exts.lane_mode && crate::shared::in_zygote_mode() {
+        let mut visited = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            rustc_hash::FxHashSet::default()
+        };
+        lean_rt::obj::freeze_ref(region.root(), &mut visited);
     }
     let parts = compact_module_entries_parts(&mut rt.host.exts.ext_names, region.root());
     rt.host.exts.module_cold_entries.insert(id, parts);
+    if immutable && !rt.host.exts.lane_mode && region.begin == region.base {
+        region.release_pages();
+    }
 }
 
 /// Look up a cold extension in module `id`'s `Section::ColdEntries`.
@@ -10628,6 +10655,13 @@ pub fn install_pending_module_entries<C: Core>(
     if let Some(pending) = pending_ir {
         install_pending_ir(rt, id, pending);
     }
+    // In threaded builds, pack pending sections once into the publisher's shared read-only `ZYGOTE_ARENA`
+    // so concurrent module threads never collide on fixed `.oleap` bases and dirty private copies via relocation.
+    if !rt.host.exts.lane_mode && leap_sys::allocator::threads_mode() {
+        ensure_module_entries_by_id(rt, id);
+        ensure_module_cold_entries_by_id(rt, id);
+        ensure_module_ir_by_id(rt, id);
+    }
 }
 
 fn install_pending_ir<C: Core>(rt: &mut Rt<H<C>>, id: ModuleId, pending: PendingModuleIr) {
@@ -10713,6 +10747,10 @@ fn index_module_entries<C: Core>(
         false
     };
     rt.host.exts.build_has_regular_init.insert(id, init_in_entries || init_in_ir);
+    if !rt.host.exts.lane_mode && leap_sys::allocator::threads_mode() {
+        ensure_module_cold_entries_by_id(rt, id);
+        ensure_module_ir_by_id(rt, id);
+    }
     if !rt.host.exts.lane_mode && super::is_multi_module_build() {
         prepopulate_build_header_entries(rt, module, id);
     }

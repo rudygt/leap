@@ -917,11 +917,19 @@ thread_local! {
     /// `TERM_ELAB_KINDS`'s answers by kind, until the set changes.
     static TERM_ELAB_KIND_CACHE: std::cell::RefCell<rustc_hash::FxHashMap<crate::name::Name, bool>> = std::cell::RefCell::new(Default::default());
     static TERM_ELAB_KINDS_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// Publisher's last published `TERM_ELAB_KINDS` snapshot, reused while `(epoch, len)` is unchanged.
-    static SEALED_TERM_ELAB_CACHE: std::cell::Cell<Option<(u64, usize, &'static rustc_hash::FxHashSet<String>)>> =
+    /// Whether layer 0 of `TERM_ELAB_PUB_LAYERS` has been seeded from `TERM_ELAB_KINDS`.
+    static TERM_ELAB_SEEDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `[term_elab]` kinds noted on the publisher since the last `seal_term_elab_kinds()` (in `priv_arena`).
+    static TERM_ELAB_DELTA: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Publisher's immutable size-doubling published `TERM_ELAB_KINDS` layers (largest first, O(log N) layers).
+    static TERM_ELAB_PUB_LAYERS: std::cell::RefCell<Vec<&'static rustc_hash::FxHashSet<String>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static TERM_ELAB_PUB_REV: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Publisher's last published `TERM_ELAB_KINDS` layer slice, reused while `TERM_ELAB_PUB_REV` is unchanged.
+    static SEALED_TERM_ELAB_CACHE: std::cell::Cell<Option<(u64, &'static [&'static rustc_hash::FxHashSet<String>])>> =
         const { std::cell::Cell::new(None) };
-    /// Read-only sealed `TERM_ELAB_KINDS` inherited by a module thread (checked before local additions).
-    static MODULE_TERM_ELAB_KINDS: std::cell::Cell<Option<&'static rustc_hash::FxHashSet<String>>> =
+    /// Read-only sealed `TERM_ELAB_KINDS` layers inherited by a module thread (largest first, checked before local additions).
+    static MODULE_TERM_ELAB_KINDS: std::cell::Cell<Option<&'static [&'static rustc_hash::FxHashSet<String>]>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -930,10 +938,12 @@ static SEALED_BUILD_CONFIG: std::sync::OnceLock<BuildConfig> = std::sync::OnceLo
 
 #[inline]
 fn has_term_elab_kind(kind: &str) -> bool {
-    if let Some(sealed) = MODULE_TERM_ELAB_KINDS.get()
-        && sealed.contains(kind)
-    {
-        return true;
+    if let Some(layers) = MODULE_TERM_ELAB_KINDS.get() {
+        for layer in layers {
+            if layer.contains(kind) {
+                return true;
+            }
+        }
     }
     TERM_ELAB_KINDS.with(|t| t.borrow().contains(kind))
 }
@@ -949,24 +959,36 @@ pub fn note_record(names: &crate::name::Names, r: &crate::record::Record) {
         };
         let already = has_term_elab_kind(&kind);
         if !already {
-            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
-            if leap_sys::allocator::in_publish_mode() {
-                let cur = leap_sys::allocator::publish_epoch();
-                if TERM_ELAB_KINDS_EPOCH.with(|e| e.get()) < cur {
-                    TERM_ELAB_KINDS.with(|t| {
-                        let fresh = t.borrow().clone();
-                        let old = t.replace(fresh);
-                        std::mem::forget(old);
-                    });
-                    TERM_ELAB_KIND_CACHE.with(|c| {
-                        let old = c.replace(Default::default());
-                        std::mem::forget(old);
-                    });
-                    TERM_ELAB_KINDS_EPOCH.with(|e| e.set(cur));
+            if leap_sys::allocator::threads_mode() && !leap_sys::allocator::in_module_thread() {
+                // On the threaded publisher, module threads read `TERM_ELAB_PUB_LAYERS` rather than the
+                // publisher's `TERM_ELAB_KINDS`, so keep the live set and delta in `priv_arena`.
+                let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                if TERM_ELAB_KINDS.with(|t| t.borrow_mut().insert(kind.clone())) {
+                    TERM_ELAB_KIND_CACHE.with(|c| c.borrow_mut().clear());
+                    if TERM_ELAB_SEEDED.get() {
+                        TERM_ELAB_DELTA.with_borrow_mut(|d| d.push(kind));
+                    }
                 }
-            }
-            if TERM_ELAB_KINDS.with(|t| t.borrow_mut().insert(kind.clone())) {
-                TERM_ELAB_KIND_CACHE.with(|c| c.borrow_mut().clear());
+            } else {
+                let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+                if leap_sys::allocator::in_publish_mode() {
+                    let cur = leap_sys::allocator::publish_epoch();
+                    if TERM_ELAB_KINDS_EPOCH.with(|e| e.get()) < cur {
+                        TERM_ELAB_KINDS.with(|t| {
+                            let fresh = t.borrow().clone();
+                            let old = t.replace(fresh);
+                            std::mem::forget(old);
+                        });
+                        TERM_ELAB_KIND_CACHE.with(|c| {
+                            let old = c.replace(Default::default());
+                            std::mem::forget(old);
+                        });
+                        TERM_ELAB_KINDS_EPOCH.with(|e| e.set(cur));
+                    }
+                }
+                if TERM_ELAB_KINDS.with(|t| t.borrow_mut().insert(kind.clone())) {
+                    TERM_ELAB_KIND_CACHE.with(|c| c.borrow_mut().clear());
+                }
             }
         }
     }
@@ -7877,7 +7899,7 @@ mod region_header_cache_tests {
 pub(crate) struct SealedRuntime {
     shell: leap_sys::generation::Shell<Meta<crate::meta::Meta>>,
     heads: lean_rt::ir::SealedHeads,
-    term_elab_kinds: &'static rustc_hash::FxHashSet<String>,
+    term_elab_kinds: &'static [&'static rustc_hash::FxHashSet<String>],
     record_revision: usize,
     log_epoch: usize,
 }
@@ -7894,6 +7916,10 @@ struct BuildConfig {
 
 impl BuildConfig {
     fn of_thread() -> Self {
+        assert!(
+            TOOLCHAIN.with(|t| t.get().is_some()),
+            "BuildConfig::of_thread called before toolchain_set() initialized TOOLCHAIN_RENAMES",
+        );
         let _host = leap_sys::allocator::enter_process_heap();
         BuildConfig {
             imports: IMPORTS.with(|v| v.borrow().clone()),
@@ -7906,24 +7932,76 @@ impl BuildConfig {
     }
 }
 
-fn seal_term_elab_kinds() -> &'static rustc_hash::FxHashSet<String> {
-    let epoch = TERM_ELAB_KINDS_EPOCH.get();
-    TERM_ELAB_KINDS.with(|m| {
-        let set = m.borrow();
-        let len = set.len();
-        if let Some((e, l, cached)) = SEALED_TERM_ELAB_CACHE.get()
-            && e == epoch
-            && l == len
-        {
-            return cached;
+fn seal_term_elab_kinds() -> &'static [&'static rustc_hash::FxHashSet<String>] {
+    if !TERM_ELAB_SEEDED.get() {
+        TERM_ELAB_KINDS.with(|m| {
+            let set = m.borrow();
+            let base: &'static rustc_hash::FxHashSet<String> = Box::leak(Box::new(set.clone()));
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            TERM_ELAB_PUB_LAYERS.with_borrow_mut(|l| {
+                l.clear();
+                if !base.is_empty() {
+                    l.push(base);
+                }
+            });
+            TERM_ELAB_DELTA.with_borrow_mut(|d| d.clear());
+        });
+        TERM_ELAB_SEEDED.set(true);
+        TERM_ELAB_PUB_REV.set(TERM_ELAB_PUB_REV.get() + 1);
+    } else {
+        let delta = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            TERM_ELAB_DELTA.with_borrow_mut(|d| (!d.is_empty()).then(|| std::mem::take(d)))
+        };
+        if let Some(delta) = delta {
+            TERM_ELAB_PUB_LAYERS.with_borrow_mut(|layers| {
+                let mut to_merge: Vec<&'static rustc_hash::FxHashSet<String>> = {
+                    let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                    Vec::new()
+                };
+                let mut total = delta.len();
+                while let Some(&top) = layers.last()
+                    && top.len() <= total
+                {
+                    layers.pop();
+                    total += top.len();
+                    let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                    to_merge.push(top);
+                }
+                let mut merged = rustc_hash::FxHashSet::with_capacity_and_hasher(total, Default::default());
+                for k in delta {
+                    // Clone into `pub_arena` (`k` came from `priv_arena`).
+                    merged.insert(k.as_str().to_owned());
+                }
+                for top in to_merge {
+                    for k in top {
+                        merged.insert(k.clone());
+                    }
+                }
+                let layer: &'static rustc_hash::FxHashSet<String> = Box::leak(Box::new(merged));
+                let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                layers.push(layer);
+            });
+            TERM_ELAB_PUB_REV.set(TERM_ELAB_PUB_REV.get() + 1);
         }
-        let published: &'static rustc_hash::FxHashSet<String> = Box::leak(Box::new(set.clone()));
-        SEALED_TERM_ELAB_CACHE.set(Some((epoch, len, published)));
-        published
-    })
+    }
+    let rev = TERM_ELAB_PUB_REV.get();
+    if let Some((cached_rev, cached)) = SEALED_TERM_ELAB_CACHE.get()
+        && cached_rev == rev
+    {
+        return cached;
+    }
+    let published: &'static [&'static rustc_hash::FxHashSet<String>] = TERM_ELAB_PUB_LAYERS.with_borrow(|layers| {
+        Box::leak(layers.as_slice().to_vec().into_boxed_slice())
+    });
+    SEALED_TERM_ELAB_CACHE.set(Some((rev, published)));
+    published
 }
 
-pub(crate) fn seal_runtime(publisher: &leap_sys::generation::Publisher, e: &mut Elab<crate::meta::Meta>) -> SealedRuntime {
+pub(crate) fn seal_runtime(
+    publisher: &leap_sys::generation::Publisher,
+    e: &mut Elab<crate::meta::Meta>,
+) -> (SealedRuntime, usize, usize) {
     SEALED_BUILD_CONFIG.get_or_init(BuildConfig::of_thread);
     precompiled::seal_config_once();
     let meta = Meta::<crate::meta::Meta>::enter(e).expect("the publisher's meta layer");
@@ -7932,13 +8010,22 @@ pub(crate) fn seal_runtime(publisher: &leap_sys::generation::Publisher, e: &mut 
             assert!(log.entries.is_empty(), "sealed module {m} still holds uncollected records");
         }
     });
-    SealedRuntime {
-        shell: publisher.sealed(&*meta),
-        heads: lean_rt::ir::seal_heads(publisher),
-        term_elab_kinds: seal_term_elab_kinds(),
-        record_revision: RECORD_REVISION.get(),
-        log_epoch: LOG_EPOCH.get(),
-    }
+    let p0 = leap_sys::allocator::pub_used_bytes();
+    let heads = lean_rt::ir::seal_heads(publisher);
+    let p1 = leap_sys::allocator::pub_used_bytes();
+    let term_elab_kinds = seal_term_elab_kinds();
+    let p2 = leap_sys::allocator::pub_used_bytes();
+    (
+        SealedRuntime {
+            shell: publisher.sealed(&*meta),
+            heads,
+            term_elab_kinds,
+            record_revision: RECORD_REVISION.get(),
+            log_epoch: LOG_EPOCH.get(),
+        },
+        p1.saturating_sub(p0),
+        p2.saturating_sub(p1),
+    )
 }
 
 /// Release Lean objects held in thread-local caches before a module thread tears down.

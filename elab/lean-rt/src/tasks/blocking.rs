@@ -260,7 +260,22 @@ pub fn blocking<H: Host, T: Send + 'static>(rt: &mut Rt<H>, f: impl FnOnce() -> 
         };
         let _host = leap_sys::allocator::enter_process_heap();
         std::thread::Builder::new().spawn(run).map(|handle| {
-            m_for_handle.handles.lock().expect("module worker handles").push(handle);
+            let mut finished = Vec::new();
+            {
+                let mut guard = m_for_handle.handles.lock().expect("module worker handles");
+                let mut i = 0;
+                while i < guard.len() {
+                    if guard[i].is_finished() {
+                        finished.push(guard.swap_remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+                guard.push(handle);
+            }
+            for h in finished {
+                let _ = h.join();
+            }
         })
     } else {
         let run = move || {

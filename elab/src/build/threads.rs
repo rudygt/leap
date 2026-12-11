@@ -22,15 +22,47 @@ pub(super) struct Sealed {
     stx_tmpl: crate::elab::stx_tmpl::Sealed,
 }
 
+static DISPATCH_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static DISPATCH_PUB_HEADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static DISPATCH_PUB_TERM_ELAB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static DISPATCH_PUB_TOKENS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static DISPATCH_PUB_SHELLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(super) fn report_dispatch_stats() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = DISPATCH_COUNT.load(Relaxed);
+    let heads = DISPATCH_PUB_HEADS.load(Relaxed);
+    let term_elab = DISPATCH_PUB_TERM_ELAB.load(Relaxed);
+    let tokens = DISPATCH_PUB_TOKENS.load(Relaxed);
+    let shells = DISPATCH_PUB_SHELLS.load(Relaxed);
+    let total = heads + term_elab + tokens + shells;
+    eprintln!(
+        "[threads-dispatch] dispatches={n} pub_bytes={total} ({:.1} B/dispatch; heads={heads} term_elab={term_elab} tokens={tokens} shells={shells})",
+        if n > 0 { total as f64 / n as f64 } else { 0.0 },
+    );
+}
+
 /// The publisher's side of a dispatch, right before the seal that makes what it captures part of the generation.
 pub(super) fn capture(publisher: &Publisher, cx: &mut Cx, held: &Held) -> Sealed {
+    use std::sync::atomic::Ordering::Relaxed;
     let _shared = leap_sys::allocator::enter_zygote_shared();
-    let runtime = crate::elab::lean_meta::seal_runtime(publisher, &mut cx.e);
+    let (runtime, heads_b, term_elab_b) = crate::elab::lean_meta::seal_runtime(publisher, &mut cx.e);
+    let p_tok0 = leap_sys::allocator::pub_used_bytes();
+    let tokens = crate::parse::tokens::TokenStr::seal();
+    let p_tok1 = leap_sys::allocator::pub_used_bytes();
+    let cx_shell = publisher.snapshot(&*cx);
+    let held_shell = publisher.snapshot(held);
+    let p_sh1 = leap_sys::allocator::pub_used_bytes();
+    DISPATCH_COUNT.fetch_add(1, Relaxed);
+    DISPATCH_PUB_HEADS.fetch_add(heads_b, Relaxed);
+    DISPATCH_PUB_TERM_ELAB.fetch_add(term_elab_b, Relaxed);
+    DISPATCH_PUB_TOKENS.fetch_add(p_tok1.saturating_sub(p_tok0), Relaxed);
+    DISPATCH_PUB_SHELLS.fetch_add(p_sh1.saturating_sub(p_tok1), Relaxed);
     Sealed {
-        cx: publisher.snapshot(&*cx),
-        held: publisher.snapshot(held),
+        cx: cx_shell,
+        held: held_shell,
         runtime,
-        tokens: crate::parse::tokens::TokenStr::seal(),
+        tokens,
         hygiene: crate::elab::hygiene::seal(),
         stx_tmpl: crate::elab::stx_tmpl::seal(),
     }

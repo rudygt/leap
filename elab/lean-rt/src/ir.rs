@@ -547,9 +547,52 @@ pub(crate) fn freeze_heads_for_lane() {
 }
 
 thread_local! {
-    /// Cached slice of sealed head layers on the publisher thread, reused across dispatches when unchanged.
-    static SEALED_HEADS_CACHE: std::cell::Cell<Option<(usize, &'static [leap_sys::generation::Shell<rustc_hash::FxHashMap<usize, &'static DeclHead>>])>> =
+    /// Monotonic revision bumped whenever `ZYGOTE_HEAD_PUB_LAYERS` changes (even if merging keeps `len` equal).
+    static ZYGOTE_HEAD_PUB_REV: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Cached slice of sealed head layers on the publisher thread, reused across dispatches while `rev` is unchanged.
+    static SEALED_HEADS_CACHE: std::cell::Cell<Option<(u64, &'static [leap_sys::generation::Shell<rustc_hash::FxHashMap<usize, &'static DeclHead>>])>> =
         const { std::cell::Cell::new(None) };
+}
+
+/// Promote `old_map` into `ZYGOTE_HEAD_PUB_LAYERS` using Bentley-Saxe size-doubling merges so the
+/// number of layers stays O(log N) and every miss walks only a handful of layers.
+fn push_head_layer(old_map: rustc_hash::FxHashMap<usize, &'static DeclHead>) {
+    let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+    ZYGOTE_HEAD_PUB_LAYERS.with(|layers| {
+        let mut layers = layers.borrow_mut();
+        let mut fresh_layers = layers.clone();
+        if fresh_layers.last().is_some_and(|top| top.len() <= old_map.len()) {
+            let mut to_merge: Vec<&'static rustc_hash::FxHashMap<usize, &'static DeclHead>> = {
+                let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                Vec::new()
+            };
+            let mut total = old_map.len();
+            while let Some(&top) = fresh_layers.last()
+                && top.len() <= total
+            {
+                fresh_layers.pop();
+                total += top.len();
+                let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                to_merge.push(top);
+            }
+            let mut merged = rustc_hash::FxHashMap::with_capacity_and_hasher(total, Default::default());
+            for (&k, &v) in &old_map {
+                merged.insert(k, v);
+            }
+            for top in to_merge {
+                for (&k, &v) in top {
+                    merged.entry(k).or_insert(v);
+                }
+            }
+            std::mem::forget(old_map);
+            fresh_layers.push(Box::leak(Box::new(merged)));
+        } else {
+            fresh_layers.push(Box::leak(Box::new(old_map)));
+        }
+        let old_layers = std::mem::replace(&mut *layers, fresh_layers);
+        std::mem::forget(old_layers);
+    });
+    ZYGOTE_HEAD_PUB_REV.set(ZYGOTE_HEAD_PUB_REV.get() + 1);
 }
 
 /// The publisher's frozen signature caches as sealed at a generation, for module threads to read.
@@ -558,28 +601,27 @@ pub struct SealedHeads {
     layers: &'static [leap_sys::generation::Shell<rustc_hash::FxHashMap<usize, &'static DeclHead>>],
 }
 
-/// Capture the publisher's frozen signature caches right before a seal, promoting any new tail into an
-/// immutable published layer once and reusing the layer slice while unchanged.
+/// Capture the publisher's frozen signature caches right before a seal, promoting any new tail via
+/// size-doubling merges and reusing the layer slice while unchanged.
 pub fn seal_heads(publisher: &leap_sys::generation::Publisher) -> SealedHeads {
-    ZYGOTE_HEAD_CACHE.with(|c| {
+    let tail = ZYGOTE_HEAD_CACHE.with(|c| {
         let mut tail = c.borrow_mut();
-        if !tail.is_empty() {
-            let promoted: &'static rustc_hash::FxHashMap<usize, &'static DeclHead> =
-                Box::leak(Box::new(std::mem::take(&mut *tail)));
-            ZYGOTE_HEAD_PUB_LAYERS.with(|l| l.borrow_mut().push(promoted));
-        }
+        (!tail.is_empty()).then(|| std::mem::take(&mut *tail))
     });
+    if let Some(tail) = tail {
+        push_head_layer(tail);
+    }
+    let rev = ZYGOTE_HEAD_PUB_REV.get();
     ZYGOTE_HEAD_PUB_LAYERS.with(|l| {
-        let layers = l.borrow();
-        let len = layers.len();
-        if let Some((cached_len, cached)) = SEALED_HEADS_CACHE.get()
-            && cached_len == len
+        if let Some((cached_rev, cached)) = SEALED_HEADS_CACHE.get()
+            && cached_rev == rev
         {
             return SealedHeads { layers: cached };
         }
+        let layers = l.borrow();
         let published: &'static [leap_sys::generation::Shell<rustc_hash::FxHashMap<usize, &'static DeclHead>>] =
             Box::leak(layers.iter().map(|&m| publisher.sealed(m)).collect::<Vec<_>>().into_boxed_slice());
-        SEALED_HEADS_CACHE.set(Some((len, published)));
+        SEALED_HEADS_CACHE.set(Some((rev, published)));
         SealedHeads { layers: published }
     })
 }
@@ -641,36 +683,7 @@ impl std::ops::Deref for Head {
                     let mut map = cache.borrow_mut();
                     if map.len() >= 64 {
                         let old_map = std::mem::take(&mut *map);
-                        ZYGOTE_HEAD_PUB_LAYERS.with(|layers| {
-                            let mut layers = layers.borrow_mut();
-                            let mut fresh_layers = layers.clone();
-                            if fresh_layers.last().is_some_and(|top| top.len() <= old_map.len()) {
-                                let mut to_merge: Vec<&'static rustc_hash::FxHashMap<usize, &'static DeclHead>> = Vec::new();
-                                let mut total = old_map.len();
-                                while let Some(&top) = fresh_layers.last()
-                                    && top.len() <= total
-                                {
-                                    fresh_layers.pop();
-                                    total += top.len();
-                                    to_merge.push(top);
-                                }
-                                let mut merged = rustc_hash::FxHashMap::with_capacity_and_hasher(total, Default::default());
-                                for (&k, &v) in &old_map {
-                                    merged.insert(k, v);
-                                }
-                                for top in to_merge {
-                                    for (&k, &v) in top {
-                                        merged.entry(k).or_insert(v);
-                                    }
-                                }
-                                std::mem::forget(old_map);
-                                fresh_layers.push(Box::leak(Box::new(merged)));
-                            } else {
-                                fresh_layers.push(Box::leak(Box::new(old_map)));
-                            }
-                            let old_layers = std::mem::replace(&mut *layers, fresh_layers);
-                            std::mem::forget(old_layers);
-                        });
+                        push_head_layer(old_map);
                     } else if map.capacity() > 0 {
                         let fresh = map.clone();
                         let old = std::mem::replace(&mut *map, fresh);

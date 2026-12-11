@@ -666,6 +666,9 @@ fn build_with(
         // Route supervisor bookkeeping, I/O buffers, and scratch allocations to the zygote's
         // `MADV_DONTFORK` private heap; only published updates into `cx` enter the shared heap.
         leap_sys::allocator::set_zygote_default_private();
+        // The publisher, when the build builds its modules on threads of this process rather than in lanes' processes.
+        // Created before `publish_cached()` so threads-mode region packing and `proc_arena` cover cached restores too.
+        let publisher = (!*startup_only).then(|| super::threads::threads().map(|_| leap_sys::generation::Publisher::new())).flatten();
         let mut zygote = super::checkpoint::Zygote::new(&mut cx, &layout, &selected, lanes, &mut held, cached, cache_keys);
         zygote.publish_cached();
         let shared = (crate::instr::count_with_workers() - startup, crate::instr::cycles_with_workers() - startup_cycles);
@@ -678,8 +681,6 @@ fn build_with(
             return Some(0);
         }
         let track_mem = std::env::var_os("LEAP_PROFILE_BUILD").is_some() || !matches!(inputs, super::Inputs::Plan { .. });
-        // The publisher, when the build builds its modules on threads of this process rather than in lanes' processes.
-        let publisher = super::threads::threads().map(|_| leap_sys::generation::Publisher::new());
         let module_shared = ModuleShared {
             app: &app,
             base: &base,
@@ -704,6 +705,9 @@ fn build_with(
                 zygote.save_persisted_learned(&crate::artifact::hex(&set.key()));
                 if code == 0 && matches!(inputs, super::Inputs::Plan { .. }) && !toolchain && parser_bootstrap.is_none() {
                     zygote.save_dependency_kernel_image(&set, cache_source, layout.dep_end);
+                }
+                if publisher.is_some() {
+                    super::threads::report_dispatch_stats();
                 }
                 crate::elab::lean_meta::finish_run::<crate::meta::Meta>();
                 drop(zygote);

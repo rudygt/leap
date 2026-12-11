@@ -11,20 +11,30 @@ pub struct TokenStr(&'static str);
 thread_local! {
     static TOKENS: std::cell::RefCell<rustc_hash::FxHashSet<&'static str>> = Default::default();
     static TOKENS_PRIVATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Publisher's last sealed token table, reused across dispatches while `TOKENS.len()` is unchanged.
-    static SEALED_CACHE: std::cell::Cell<Option<(usize, &'static rustc_hash::FxHashSet<&'static str>)>> =
+    /// Whether layer 0 of `TOKEN_PUB_LAYERS` has been seeded from `TOKENS`.
+    static TOKEN_SEEDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tokens interned on the publisher since the last `seal()` (in `priv_arena`).
+    static TOKEN_DELTA: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Publisher's immutable size-doubling published token layers (largest first, O(log N) layers).
+    static TOKEN_PUB_LAYERS: std::cell::RefCell<Vec<&'static rustc_hash::FxHashSet<&'static str>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static TOKEN_PUB_REV: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Publisher's last published layer slice, reused across dispatches while `TOKEN_PUB_REV` is unchanged.
+    static SEALED_CACHE: std::cell::Cell<Option<(u64, &'static [&'static rustc_hash::FxHashSet<&'static str>])>> =
         const { std::cell::Cell::new(None) };
-    /// Read-only sealed token table inherited by a module thread (no per-module clone).
-    static MODULE_SEALED: std::cell::Cell<Option<&'static rustc_hash::FxHashSet<&'static str>>> =
+    /// Read-only sealed token layers inherited by a module thread (largest first, no per-module clone).
+    static MODULE_SEALED: std::cell::Cell<Option<&'static [&'static rustc_hash::FxHashSet<&'static str>]>> =
         const { std::cell::Cell::new(None) };
 }
 
 impl TokenStr {
     pub fn new(s: &str) -> TokenStr {
-        if let Some(sealed) = MODULE_SEALED.get()
-            && let Some(&t) = sealed.get(s)
-        {
-            return TokenStr(t);
+        if let Some(layers) = MODULE_SEALED.get() {
+            for layer in layers {
+                if let Some(&t) = layer.get(s) {
+                    return TokenStr(t);
+                }
+            }
         }
         TOKENS.with_borrow_mut(|set| match set.get(s) {
             Some(&t) => TokenStr(t),
@@ -35,6 +45,9 @@ impl TokenStr {
                 };
                 let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
                 set.insert(t);
+                if leap_sys::allocator::threads_mode() && !leap_sys::allocator::in_module_thread() && TOKEN_SEEDED.get() {
+                    TOKEN_DELTA.with_borrow_mut(|d| d.push(t));
+                }
                 TokenStr(t)
             }
         })
@@ -62,23 +75,74 @@ impl TokenStr {
         });
     }
 
-    /// The tokens interned on the publisher's thread at the seal, reused while unchanged.
+    /// The tokens interned on the publisher's thread at the seal, maintained as Bentley-Saxe size-doubling
+    /// layers in `pub_arena` and reused across dispatches while unchanged.
     #[allow(dead_code)]
     pub(crate) fn seal() -> SealedTokens {
-        TOKENS.with_borrow(|set| {
-            let len = set.len();
-            if let Some((cached_len, cached)) = SEALED_CACHE.get()
-                && cached_len == len
-            {
-                return SealedTokens(cached);
+        if !TOKEN_SEEDED.get() {
+            TOKENS.with_borrow(|set| {
+                let base: &'static rustc_hash::FxHashSet<&'static str> = Box::leak(Box::new(set.clone()));
+                let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                TOKEN_PUB_LAYERS.with_borrow_mut(|l| {
+                    l.clear();
+                    if !base.is_empty() {
+                        l.push(base);
+                    }
+                });
+                TOKEN_DELTA.with_borrow_mut(|d| d.clear());
+            });
+            TOKEN_SEEDED.set(true);
+            TOKEN_PUB_REV.set(TOKEN_PUB_REV.get() + 1);
+        } else {
+            let delta = {
+                let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                TOKEN_DELTA.with_borrow_mut(|d| (!d.is_empty()).then(|| std::mem::take(d)))
+            };
+            if let Some(delta) = delta {
+                TOKEN_PUB_LAYERS.with_borrow_mut(|layers| {
+                    let mut to_merge: Vec<&'static rustc_hash::FxHashSet<&'static str>> = {
+                        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                        Vec::new()
+                    };
+                    let mut total = delta.len();
+                    while let Some(&top) = layers.last()
+                        && top.len() <= total
+                    {
+                        layers.pop();
+                        total += top.len();
+                        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                        to_merge.push(top);
+                    }
+                    let mut merged = rustc_hash::FxHashSet::with_capacity_and_hasher(total, Default::default());
+                    for t in delta {
+                        merged.insert(t);
+                    }
+                    for top in to_merge {
+                        for &t in top {
+                            merged.insert(t);
+                        }
+                    }
+                    let layer: &'static rustc_hash::FxHashSet<&'static str> = Box::leak(Box::new(merged));
+                    let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                    layers.push(layer);
+                });
+                TOKEN_PUB_REV.set(TOKEN_PUB_REV.get() + 1);
             }
-            let published: &'static rustc_hash::FxHashSet<&'static str> = Box::leak(Box::new(set.clone()));
-            SEALED_CACHE.set(Some((len, published)));
-            SealedTokens(published)
-        })
+        }
+        let rev = TOKEN_PUB_REV.get();
+        if let Some((cached_rev, cached)) = SEALED_CACHE.get()
+            && cached_rev == rev
+        {
+            return SealedTokens(cached);
+        }
+        let published: &'static [&'static rustc_hash::FxHashSet<&'static str>] = TOKEN_PUB_LAYERS.with_borrow(|layers| {
+            Box::leak(layers.as_slice().to_vec().into_boxed_slice())
+        });
+        SEALED_CACHE.set(Some((rev, published)));
+        SealedTokens(published)
     }
 
-    /// The module thread's tokens: borrows the publisher's sealed table with a fresh local delta.
+    /// The module thread's tokens: borrows the publisher's sealed layers with a fresh local delta.
     #[allow(dead_code)]
     pub(crate) fn enter_module(sealed: &SealedTokens) {
         assert!(MODULE_SEALED.get().is_none(), "a module thread's tokens before it enters its module");
@@ -86,9 +150,9 @@ impl TokenStr {
     }
 }
 
-/// The read-only sealed token table published for module threads.
+/// The read-only sealed token layers published for module threads.
 #[derive(Clone, Copy)]
-pub(crate) struct SealedTokens(&'static rustc_hash::FxHashSet<&'static str>);
+pub(crate) struct SealedTokens(&'static [&'static rustc_hash::FxHashSet<&'static str>]);
 
 impl std::ops::Deref for TokenStr {
     type Target = str;

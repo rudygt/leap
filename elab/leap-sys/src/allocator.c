@@ -550,6 +550,7 @@ void* leap_allocator_pub_alloc_pages(size_t size) {
 static bool pub_pages_held = false;
 
 void leap_allocator_hold_published_pages(void) { pub_pages_held = true; }
+bool leap_allocator_threads_mode(void) { return pub_pages_held; }
 
 void leap_allocator_pub_release_pages(uintptr_t addr, size_t size) {
     if (size == 0 || pub_pages_held) return;
@@ -750,6 +751,10 @@ void leap_allocator_after_fork(void) {
     uintptr_t old_priv_end = priv_end;
     priv_base = 0;
     priv_end = 0;
+    pub_pages_held = false;
+    proc_base = 0;
+    proc_end = 0;
+    tls_proc_heap_depth = 0;
     tls_mode = 0;
     if (old_priv_base != 0 && old_priv_end > old_priv_base) {
         size_t span = old_priv_end - old_priv_base;
@@ -836,9 +841,13 @@ static void ensure_proc_arena(void) {
     pthread_mutex_unlock(&proc_init_lock);
 }
 
-void leap_allocator_proc_heap_enter(void) {
-    if (priv_base != 0) ensure_proc_arena();
+bool leap_allocator_proc_heap_enter(void) {
+    // Fork builds and forked lanes do not use `proc_arena`; keep the guard a no-op there
+    // so lanes never allocate or free into inherited zygote pages.
+    if (!pub_pages_held && tls_arena_base == 0) return false;
+    if (pub_pages_held && priv_base != 0) ensure_proc_arena();
     tls_proc_heap_depth++;
+    return true;
 }
 
 void leap_allocator_proc_heap_leave(void) {
