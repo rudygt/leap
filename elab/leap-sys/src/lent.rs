@@ -140,6 +140,7 @@ impl<E> PeerSlot<E> {
 /// Reallocate a `Box<T>` onto a fresh lane heap after `fork()`, deliberately leaking the
 /// inherited zygote allocation so its page is neither mutated nor freed.
 pub fn rebox_for_lane<T>(slot: &mut Box<T>) {
+    let old_ptr = &**slot as *const T as usize;
     let old = std::mem::replace(slot, unsafe {
         // SAFETY: we immediately replace `*slot` with a freshly allocated `Box<T>` containing
         // a shallow bitwise copy of the old `T`, and `forget` the old `Box<T>` without dropping
@@ -147,6 +148,9 @@ pub fn rebox_for_lane<T>(slot: &mut Box<T>) {
         Box::new(std::ptr::read(&**slot as *const T))
     });
     std::mem::forget(old);
+    if crate::allocator::zygote_routing() {
+        crate::allocator::retire_published_generation(old_ptr, std::mem::size_of::<T>(), true);
+    }
 }
 
 pub struct MutualSlot {

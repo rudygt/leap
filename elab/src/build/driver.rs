@@ -1797,7 +1797,7 @@ impl<T> Lent<T> {
         if leap_sys::allocator::zygote_routing() {
             let cur = leap_sys::allocator::publish_epoch();
             if self.epoch < cur {
-                let _shared = leap_sys::allocator::enter_zygote_shared();
+                let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
                 self.rebox_for_lane();
             }
         }

@@ -238,12 +238,16 @@ fn collect_excluded_intervals() -> Vec<(usize, usize)> {
     if priv_hi > priv_lo {
         ex.push((priv_lo, priv_hi));
     }
-    // Exclude only the unsealed tail of `pub_arena` (`[pub_sealed, pub_end)`). The sealed prefix
-    // `[pub_base, pub_sealed)` and ALL base mimalloc arenas + `_mi_page_map` stay watched (`PROT_READ`),
-    // because forked lanes allocate exclusively from their own post-fork `lane_arena`.
-    let (pub_base, pub_sealed, pub_end) = allocator::publish_arena_bounds();
-    if pub_base != 0 && pub_end > pub_sealed {
-        ex.push((pub_sealed, pub_end));
+    // Exclude only the unsealed tails of the dense (`[pub_sealed, pub_ded_base)`) and dedicated-page
+    // (`[pub_ded_sealed, pub_end)`) publish sub-regions. Both sealed prefixes and ALL base mimalloc
+    // arenas + `_mi_page_map` stay watched (`PROT_READ`), because forked lanes allocate exclusively
+    // from their own post-fork `lane_arena`.
+    let ((dense_lo, dense_hi), (ded_lo, ded_hi)) = allocator::publish_arena_unsealed_tails();
+    if dense_hi > dense_lo {
+        ex.push((dense_lo, dense_hi));
+    }
+    if ded_hi > ded_lo {
+        ex.push((ded_lo, ded_hi));
     }
     merge_intervals(ex)
 }

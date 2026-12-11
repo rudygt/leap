@@ -214,35 +214,39 @@ pub enum First {
 }
 
 impl First {
-    fn seq(self, q: First) -> First {
+    fn seq_ref(&self, q: &First) -> First {
         match (self, q) {
-            (First::Epsilon, q) => q,
-            (First::Opt(a), First::Opt(b)) => First::Opt(cat(a, b)),
-            (First::Opt(a), First::Tokens(b)) => First::Tokens(cat(a, b)),
+            (First::Epsilon, q) => q.clone(),
+            (First::Opt(a), First::Opt(b)) => First::Opt(cat_slices(a, b)),
+            (First::Opt(a), First::Tokens(b)) => First::Tokens(cat_slices(a, b)),
             (First::Opt(_), First::Unknown) => First::Unknown,
-            (p, _) => p,
+            (p, _) => p.clone(),
         }
     }
-    fn to_optional(self) -> First {
+    fn to_optional_ref(&self) -> First {
         match self {
-            First::Tokens(t) => First::Opt(t),
-            t => t,
+            First::Tokens(t) => First::Opt(t.clone()),
+            t => t.clone(),
         }
     }
-    fn merge(self, q: First) -> First {
+    fn merge_ref(&self, q: &First) -> First {
         match (self, q) {
-            (First::Epsilon, q) => q.to_optional(),
-            (p, First::Epsilon) => p.to_optional(),
-            (First::Tokens(a), First::Tokens(b)) => First::Tokens(cat(a, b)),
-            (First::Opt(a) | First::Tokens(a), First::Opt(b)) | (First::Opt(a), First::Tokens(b)) => First::Opt(cat(a, b)),
+            (First::Epsilon, q) => q.to_optional_ref(),
+            (p, First::Epsilon) => p.to_optional_ref(),
+            (First::Tokens(a), First::Tokens(b)) => First::Tokens(cat_slices(a, b)),
+            (First::Opt(a) | First::Tokens(a), First::Opt(b)) | (First::Opt(a), First::Tokens(b)) => {
+                First::Opt(cat_slices(a, b))
+            }
             _ => First::Unknown,
         }
     }
 }
 
-fn cat<T>(mut a: Vec<T>, b: Vec<T>) -> Vec<T> {
-    a.extend(b);
-    a
+fn cat_slices<T: Clone>(a: &[T], b: &[T]) -> Vec<T> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    out.extend_from_slice(a);
+    out.extend_from_slice(b);
+    out
 }
 
 /// Lean's `ParserInfo`: the first tokens, the tokens the parser uses (`collectTokens []`), and the node kinds in the
@@ -439,9 +443,15 @@ impl Graph {
                     let nodes_len = old_layer.nodes.len();
                     let closures_len = old_layer.closures.len();
                     let sealed: &'static GraphLayer = Box::leak(Box::new(old_layer));
-                    let mut fresh_layers = self.zygote_layers.clone();
-                    fresh_layers.push((sealed, self.zygote_nodes_base, self.zygote_closures_base));
+                    let fresh_layers = {
+                        let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+                        let mut v = Vec::with_capacity(self.zygote_layers.len() + 1);
+                        v.extend_from_slice(&self.zygote_layers);
+                        v.push((sealed, self.zygote_nodes_base, self.zygote_closures_base));
+                        v
+                    };
                     let old_layers = std::mem::replace(&mut self.zygote_layers, fresh_layers);
+                    crate::shared::retire_published_slice(&old_layers, true);
                     std::mem::forget(old_layers);
                     self.zygote_nodes_base += nodes_len;
                     self.zygote_closures_base += closures_len;
@@ -903,26 +913,46 @@ impl Graph {
             P::FieldIdxFn => return Shared::immutable(PInfo::atomic("fieldIdx")),
             P::WithoutInfo(_) | P::RawIdentNoAntiquot | P::ErrorAtSavedPos(..) | P::NotFollowedBy(..) | P::CheckColEq(_) | P::CheckColGt(_) | P::CheckLineEq(_) | P::CheckNoImmediateColon | P::Eoi | P::Category(..) | P::PushNone | P::CommentBody | P::Unsupported(_) | P::TakeUntil(_) | P::TakeWhile(_) | P::Ch(..) | P::Raw(..) | P::FinishCommentBlock(..) | P::CheckStackTop(..) | P::InterpolatedStr(_) | P::ParserOfStack(..) => return Shared::immutable(PInfo::unknown()),
         };
-        let same = |g: &mut Graph, q: Pid| (*g.info(q)).clone();
         let info = match rec {
             Recurse::Forward(q) => return self.info(q),
-            Recurse::Node(n, q) => same(self, q).node(n),
+            Recurse::Node(n, q) => {
+                let inner = self.info(q);
+                let mut kinds = Vec::with_capacity(inner.kinds.len() + 1);
+                kinds.extend_from_slice(&inner.kinds);
+                kinds.push(n);
+                PInfo { first: inner.first.clone(), tokens: inner.tokens.clone(), kinds }
+            }
             Recurse::Seq(a, b) => {
-                let (a, b) = (same(self, a), same(self, b));
-                PInfo { first: a.first.seq(b.first), tokens: cat(a.tokens, b.tokens), kinds: cat(b.kinds, a.kinds) }
+                let (a, b) = (self.info(a), self.info(b));
+                PInfo {
+                    first: a.first.seq_ref(&b.first),
+                    tokens: cat_slices(&a.tokens, &b.tokens),
+                    kinds: cat_slices(&b.kinds, &a.kinds),
+                }
             }
             Recurse::Alt(a, b) => {
-                let (a, b) = (same(self, a), same(self, b));
-                PInfo { first: a.first.merge(b.first), tokens: cat(a.tokens, b.tokens), kinds: cat(b.kinds, a.kinds) }
+                let (a, b) = (self.info(a), self.info(b));
+                PInfo {
+                    first: a.first.merge_ref(&b.first),
+                    tokens: cat_slices(&a.tokens, &b.tokens),
+                    kinds: cat_slices(&b.kinds, &a.kinds),
+                }
             }
             Recurse::Optional(q) => {
-                let i = same(self, q);
-                PInfo { first: i.first.to_optional(), ..i }
+                let i = self.info(q);
+                PInfo { first: i.first.to_optional_ref(), tokens: i.tokens.clone(), kinds: i.kinds.clone() }
             }
-            Recurse::Many(q) => PInfo { first: First::Unknown, ..same(self, q) },
+            Recurse::Many(q) => {
+                let i = self.info(q);
+                PInfo { first: First::Unknown, tokens: i.tokens.clone(), kinds: i.kinds.clone() }
+            }
             Recurse::SepBy(p, sep, one) => {
-                let (a, b) = (same(self, p), same(self, sep));
-                PInfo { first: if one { a.first } else { First::Unknown }, tokens: cat(a.tokens, b.tokens), kinds: cat(b.kinds, a.kinds) }
+                let (a, b) = (self.info(p), self.info(sep));
+                PInfo {
+                    first: if one { a.first.clone() } else { First::Unknown },
+                    tokens: cat_slices(&a.tokens, &b.tokens),
+                    kinds: cat_slices(&b.kinds, &a.kinds),
+                }
             }
         };
         Shared::immutable(info)

@@ -87,11 +87,17 @@ typedef struct {
     uint32_t small_avail[SLAB_NUM_SMALL];
     uint32_t large_free_idx[SLAB_NUM_LARGE];
     // Publish-arena cursors (used only on `priv_base` so zygote publishes never dirty `.bss`).
+    // Dense region: `[pub_base, pub_ded_base)` (2 MiB huge pages, monotonic append-only, never split).
+    // Dedicated-page region: `[pub_ded_base, pub_end)` (4 KiB pages, `MADV_DONTNEED` on retire, no THP).
     uintptr_t pub_cursor;
     uintptr_t pub_committed;
     uintptr_t pub_sealed;
     uintptr_t pub_collapsed;
+    uintptr_t pub_ded_cursor;
+    uintptr_t pub_ded_committed;
+    uintptr_t pub_ded_sealed;
     uint64_t publish_epoch;
+    uint8_t debug_ret_prot_none;
     size_t pub_payload_bytes;
     size_t pub_seal_slack_bytes;
     size_t pub_released_bytes;
@@ -127,6 +133,7 @@ static uintptr_t priv_end = 0;
 static uintptr_t lane_base = 0;
 static uintptr_t lane_end = 0;
 static uintptr_t pub_base = 0;
+static uintptr_t pub_ded_base = 0;
 static uintptr_t pub_end = 0;
 
 // Thread-local allocation routing mode inside a frozen zygote:
@@ -477,10 +484,15 @@ void leap_allocator_prepare_publish_arena(void) {
         if (rlo + req > hi) {
             (void)munmap((void*)hi, (rlo + req) - hi);
         }
-        // Huge pages: a fork copies one page-table entry per 2 MiB of the arena rather than 512, so fork time does not
-        // grow with what the zygote has published.
-        (void)madvise((void*)lo, sizes[i], MADV_HUGEPAGE);
+        // Split reservation into dense 2 MiB huge-page region `[pub_base, pub_ded_base)` (75%) and
+        // 4 KiB reclaimable dedicated-page region `[pub_ded_base, pub_end)` (25%, no THP / no collapse).
+        // Keeping ephemeral retired generations out of the dense region preserves whole 2 MiB huge pages
+        // and keeps both regions as a single VMA each (zero VMA splitting, flat fork time).
+        size_t dense_size = ((sizes[i] * 3ULL) / 4ULL) & ~mask;
+        uintptr_t ded_lo = lo + dense_size;
+        (void)madvise((void*)lo, dense_size, MADV_HUGEPAGE);
         pub_base = lo;
+        pub_ded_base = ded_lo;
         pub_end = hi;
         if (priv_base != 0) {
             SlabState* st = (SlabState*)priv_base;
@@ -488,7 +500,11 @@ void leap_allocator_prepare_publish_arena(void) {
             st->pub_committed = lo;
             st->pub_sealed = lo;
             st->pub_collapsed = lo;
+            st->pub_ded_cursor = ded_lo;
+            st->pub_ded_committed = ded_lo;
+            st->pub_ded_sealed = ded_lo;
             st->publish_epoch = 0;
+            st->debug_ret_prot_none = getenv("LEAP_DEBUG_RET_PROT_NONE") != NULL ? 1 : 0;
             const char* sample = getenv("LEAP_PUB_SAMPLE");
             if (sample != NULL) {
                 st->sample_every = (size_t)strtoull(sample, NULL, 10);
@@ -610,8 +626,9 @@ void* leap_allocator_pub_alloc(size_t size, size_t align) {
     uintptr_t ded_start = 0;
     size_t ded_page_len = 0;
     bool store_hdr = align < 4096ULL;
-    if (tls_mode == 3 && size >= 4096ULL && align <= 4096ULL) {
-        uintptr_t p_page = (st->pub_cursor + 4095ULL) & ~4095ULL;
+    bool use_ded = (tls_mode == 3 && size >= 4096ULL && align <= 4096ULL);
+    if (use_ded) {
+        uintptr_t p_page = (st->pub_ded_cursor + 4095ULL) & ~4095ULL;
         if (store_hdr) {
             size_t hdr = align > 16ULL ? align : 16ULL;
             p = p_page + hdr;
@@ -622,39 +639,60 @@ void* leap_allocator_pub_alloc(size_t size, size_t align) {
         }
         ded_start = p_page;
         next = p_page + ded_page_len;
-    } else if (store_hdr) {
-        // Store exact allocation size immediately before `p` so `malloc_usable_size`/`realloc`
-        // work for `pub_arena` allocations under `std::alloc::System`, while ensuring `(p & 4095) != 0`
-        // and `p - sizeof(size_t) >= st->pub_cursor >= st->pub_sealed` (never touching a sealed page).
-        p = (st->pub_cursor + sizeof(size_t) + mask) & ~mask;
-        if ((p & 4095ULL) == 0) {
-            p += (align > sizeof(size_t) ? align : 16ULL);
-        }
-        next = p + size;
-    } else {
-        p = (st->pub_cursor + mask) & ~mask;
-        next = p + size;
-    }
-    if (next < p || next > pub_end) {
-        fprintf(stderr, "leap: zygote publish arena exhausted (used %zu MiB, req %zu)\n",
-                (size_t)((st->pub_cursor - pub_base) >> 20), size);
-        abort();
-    }
-    if (next > st->pub_committed) {
-        // Committed in whole huge pages, which first touch then maps as such.
-        const uintptr_t chunk = 2ULL * 1024 * 1024;
-        uintptr_t target = (next + chunk - 1) & ~(chunk - 1);
-        if (target > pub_end) target = pub_end;
-        if (mprotect((void*)st->pub_committed, target - st->pub_committed, PROT_READ | PROT_WRITE) != 0) {
-            fprintf(stderr, "leap: publish arena mprotect failed\n");
+        if (next < p || next > pub_end) {
+            fprintf(stderr, "leap: zygote dedicated publish arena exhausted (used %zu MiB, req %zu)\n",
+                    (size_t)((st->pub_ded_cursor - pub_ded_base) >> 20), size);
             abort();
         }
-        st->pub_committed = target;
+        if (next > st->pub_ded_committed) {
+            const uintptr_t chunk = 64ULL * 1024;
+            uintptr_t target = (next + chunk - 1) & ~(chunk - 1);
+            if (target > pub_end) target = pub_end;
+            if (mprotect((void*)st->pub_ded_committed, target - st->pub_ded_committed, PROT_READ | PROT_WRITE) != 0) {
+                fprintf(stderr, "leap: dedicated publish arena mprotect failed\n");
+                abort();
+            }
+            st->pub_ded_committed = target;
+        }
+        if (store_hdr) {
+            ((size_t*)p)[-1] = size;
+        }
+        st->pub_ded_cursor = next;
+    } else {
+        if (store_hdr) {
+            // Store exact allocation size immediately before `p` so `malloc_usable_size`/`realloc`
+            // work for `pub_arena` allocations under `std::alloc::System`, while ensuring `(p & 4095) != 0`
+            // and `p - sizeof(size_t) >= st->pub_cursor >= st->pub_sealed` (never touching a sealed page).
+            p = (st->pub_cursor + sizeof(size_t) + mask) & ~mask;
+            if ((p & 4095ULL) == 0) {
+                p += (align > sizeof(size_t) ? align : 16ULL);
+            }
+            next = p + size;
+        } else {
+            p = (st->pub_cursor + mask) & ~mask;
+            next = p + size;
+        }
+        if (next < p || next > pub_ded_base) {
+            fprintf(stderr, "leap: zygote publish arena exhausted (used %zu MiB, req %zu)\n",
+                    (size_t)((st->pub_cursor - pub_base) >> 20), size);
+            abort();
+        }
+        if (next > st->pub_committed) {
+            // Committed in whole huge pages, which first touch then maps as such.
+            const uintptr_t chunk = 2ULL * 1024 * 1024;
+            uintptr_t target = (next + chunk - 1) & ~(chunk - 1);
+            if (target > pub_ded_base) target = pub_ded_base;
+            if (mprotect((void*)st->pub_committed, target - st->pub_committed, PROT_READ | PROT_WRITE) != 0) {
+                fprintf(stderr, "leap: publish arena mprotect failed\n");
+                abort();
+            }
+            st->pub_committed = target;
+        }
+        if (store_hdr) {
+            ((size_t*)p)[-1] = size;
+        }
+        st->pub_cursor = next;
     }
-    if (store_hdr) {
-        ((size_t*)p)[-1] = size;
-    }
-    st->pub_cursor = next;
     st->pub_payload_bytes += size;
     if (ded_page_len != 0) {
         pub_record_dedicated(st, ded_start, ded_page_len);
@@ -692,9 +730,11 @@ void* leap_allocator_pub_alloc_pages(size_t size) {
     return p;
 }
 
-// Memory rule 1: release unreachable whole dedicated pages in `pub_arena` back to the OS via
-// `MADV_DONTNEED` + `PROT_NONE`, retiring them from write-watch tracking first. Existing forked
-// lanes retain their own page-table mappings of the old physical pages until they exit.
+// Memory rule 1: release unreachable whole dedicated pages in the dedicated-page publish region
+// back to the OS via `MADV_DONTNEED`. Does NOT call `mprotect(PROT_NONE)` or split write-watch
+// ranges by default, keeping the region a single VMA and single write-watch range (no `max_map_count`
+// or `WW_MAX_RANGES` growth, and `MADV_DONTNEED` works on `PROT_READ` pages without THP collapse).
+// Existing forked lanes retain their own page-table mappings of the old physical pages until exit.
 void leap_allocator_pub_release_pages(uintptr_t addr, size_t size) {
     if (size == 0) return;
     if (pub_base == 0 || priv_base == 0) {
@@ -707,18 +747,22 @@ void leap_allocator_pub_release_pages(uintptr_t addr, size_t size) {
                 (size_t)addr, (size_t)(addr + page_len), (size_t)pub_base, (size_t)pub_end);
         abort();
     }
-    leap_ww_retire_range(addr, page_len);
+    SlabState* st = (SlabState*)priv_base;
+    if (st->debug_ret_prot_none) {
+        leap_ww_retire_range(addr, page_len);
+    }
     if (madvise((void*)addr, page_len, MADV_DONTNEED) != 0) {
         fprintf(stderr, "leap: pub_release_pages madvise(MADV_DONTNEED, 0x%zx, %zu) failed: %s\n",
                 (size_t)addr, page_len, strerror(errno));
         abort();
     }
-    if (mprotect((void*)addr, page_len, PROT_NONE) != 0) {
-        fprintf(stderr, "leap: pub_release_pages mprotect(PROT_NONE, 0x%zx, %zu) failed: %s\n",
-                (size_t)addr, page_len, strerror(errno));
-        abort();
+    if (st->debug_ret_prot_none) {
+        if (mprotect((void*)addr, page_len, PROT_NONE) != 0) {
+            fprintf(stderr, "leap: pub_release_pages mprotect(PROT_NONE, 0x%zx, %zu) failed: %s\n",
+                    (size_t)addr, page_len, strerror(errno));
+            abort();
+        }
     }
-    SlabState* st = (SlabState*)priv_base;
     st->pub_released_bytes += page_len;
     if (st->census_enabled && st->census_rel_count < st->census_rel_cap) {
         st->census_rel[st->census_rel_count].start = addr;
@@ -791,25 +835,36 @@ void leap_allocator_seal_publish_for_fork(void) {
     SlabState* st = (SlabState*)priv_base;
     leap_trim_unused_stack(st);
     st->publish_epoch++;
-    if (st->pub_cursor == st->pub_sealed) return;
-    uintptr_t aligned = (st->pub_cursor + 4095ULL) & ~4095ULL;
-    if (aligned > pub_end) aligned = pub_end;
-    st->pub_seal_slack_bytes += (aligned - st->pub_cursor);
-    if (st->pub_committed > aligned) {
-        (void)mprotect((void*)aligned, st->pub_committed - aligned, PROT_NONE);
-        st->pub_committed = aligned;
+    if (st->pub_cursor != st->pub_sealed) {
+        uintptr_t aligned = (st->pub_cursor + 4095ULL) & ~4095ULL;
+        if (aligned > pub_ded_base) aligned = pub_ded_base;
+        st->pub_seal_slack_bytes += (aligned - st->pub_cursor);
+        if (st->pub_committed > aligned) {
+            (void)mprotect((void*)aligned, st->pub_committed - aligned, PROT_NONE);
+            st->pub_committed = aligned;
+        }
+        st->pub_cursor = aligned;
+        st->pub_sealed = aligned;
+        // Every 2 MiB chunk the seal completes in the dense region becomes a huge page, so that a
+        // fork copies one page-table entry for it rather than 512. Because dedicated-page retirements
+        // live in `[pub_ded_base, pub_end)`, every completed dense chunk collapses cleanly.
+        const uintptr_t huge = 2ULL * 1024 * 1024;
+        uintptr_t collapse_to = st->pub_sealed & ~(huge - 1ULL);
+        for (uintptr_t chunk = st->pub_collapsed; chunk < collapse_to; chunk += huge) {
+            (void)madvise((void*)chunk, huge, MADV_COLLAPSE);
+        }
+        if (collapse_to > st->pub_collapsed) st->pub_collapsed = collapse_to;
     }
-    st->pub_cursor = aligned;
-    st->pub_sealed = aligned;
-    // Every 2 MiB chunk the seal completes becomes a huge page, so that a fork copies one page-table entry for it rather
-    // than 512 (fork time grows with the arena's mapped pages otherwise). Lanes forked before keep the chunk's 4 KiB
-    // pages until they exit; a chunk the collapse refuses (one with released pages) stays as it is.
-    const uintptr_t huge = 2ULL * 1024 * 1024;
-    uintptr_t collapse_to = st->pub_sealed & ~(huge - 1ULL);
-    for (uintptr_t chunk = st->pub_collapsed; chunk < collapse_to; chunk += huge) {
-        (void)madvise((void*)chunk, huge, MADV_COLLAPSE);
+    if (st->pub_ded_cursor != st->pub_ded_sealed) {
+        uintptr_t aligned = (st->pub_ded_cursor + 4095ULL) & ~4095ULL;
+        if (aligned > pub_end) aligned = pub_end;
+        if (st->pub_ded_committed > aligned) {
+            (void)mprotect((void*)aligned, st->pub_ded_committed - aligned, PROT_NONE);
+            st->pub_ded_committed = aligned;
+        }
+        st->pub_ded_cursor = aligned;
+        st->pub_ded_sealed = aligned;
     }
-    if (collapse_to > st->pub_collapsed) st->pub_collapsed = collapse_to;
 }
 
 uint64_t leap_allocator_publish_epoch(void) {
@@ -818,11 +873,13 @@ uint64_t leap_allocator_publish_epoch(void) {
 }
 
 uintptr_t leap_allocator_pub_base(void) { return pub_base; }
+uintptr_t leap_allocator_pub_ded_base(void) { return pub_ded_base; }
 size_t leap_allocator_pub_size(void) { return pub_end - pub_base; }
 
 size_t leap_allocator_pub_used(void) {
     if (priv_base == 0 || pub_base == 0) return 0;
-    return ((SlabState*)priv_base)->pub_cursor - pub_base;
+    SlabState* st = (SlabState*)priv_base;
+    return (st->pub_cursor - pub_base) + (st->pub_ded_cursor - pub_ded_base);
 }
 
 size_t leap_allocator_pub_payload(void) {
@@ -848,6 +905,11 @@ size_t leap_allocator_priv_used(void) {
 uintptr_t leap_allocator_pub_sealed(void) {
     if (priv_base == 0) return pub_base;
     return ((SlabState*)priv_base)->pub_sealed;
+}
+
+uintptr_t leap_allocator_pub_ded_sealed(void) {
+    if (priv_base == 0) return pub_ded_base;
+    return ((SlabState*)priv_base)->pub_ded_sealed;
 }
 
 uint8_t leap_allocator_mode(void) { return tls_mode; }
@@ -1330,6 +1392,26 @@ static bool read_cgroup_stat(CgroupStat* out) {
     return true;
 }
 
+static int census_alloc_cmp(const void* a, const void* b) {
+    uint32_t oa = ((const CensusAlloc*)a)->off_div8;
+    uint32_t ob = ((const CensusAlloc*)b)->off_div8;
+    return (oa > ob) - (oa < ob);
+}
+
+static inline bool census_in_pub(uintptr_t addr, uintptr_t pub_cur, uintptr_t ded_cur) {
+    return (addr >= pub_base && addr < pub_cur) || (addr >= pub_ded_base && addr < ded_cur);
+}
+
+static inline int64_t census_page_idx(uintptr_t addr, uintptr_t pub_cur, uintptr_t ded_cur, size_t n_dense) {
+    if (addr >= pub_base && addr < pub_cur) return (int64_t)((addr - pub_base) >> 12);
+    if (addr >= pub_ded_base && addr < ded_cur) return (int64_t)(n_dense + ((addr - pub_ded_base) >> 12));
+    return -1;
+}
+
+static inline uintptr_t census_page_addr(size_t pg, size_t n_dense) {
+    return pg < n_dense ? (pub_base + (pg << 12)) : (pub_ded_base + ((pg - n_dense) << 12));
+}
+
 static int64_t census_find_alloc(const CensusAlloc* arr, size_t n, uintptr_t addr) {
     if (n == 0 || addr < pub_base) return -1;
     uint64_t off_div8 = (uint64_t)(addr - pub_base) >> 3;
@@ -1352,8 +1434,8 @@ static int64_t census_find_alloc(const CensusAlloc* arr, size_t n, uintptr_t add
     return -1;
 }
 
-static void census_scan_range(uintptr_t lo, uintptr_t hi, uintptr_t pub_cur,
-                              const CensusAlloc* arr, size_t n,
+static void census_scan_range(uintptr_t lo, uintptr_t hi, uintptr_t pub_cur, uintptr_t ded_cur,
+                              size_t n_dense, const CensusAlloc* arr, size_t n,
                               const uint8_t* pg_rel, size_t n_pages,
                               uint8_t* live, uint32_t* queue, size_t* qtail,
                               uint8_t mark_val, uint64_t* scanned_res_bytes, uint64_t* hits) {
@@ -1376,11 +1458,12 @@ static void census_scan_range(uintptr_t lo, uintptr_t hi, uintptr_t pub_cur,
             if (w_end > w) *scanned_res_bytes += (uint64_t)(w_end - w);
             for (; w < w_end; w += 8) {
                 uintptr_t val = *(const uintptr_t*)w;
-                if (val >= pub_base && val < pub_cur) {
+                if (census_in_pub(val, pub_cur, ded_cur)) {
                     int64_t idx = census_find_alloc(arr, n, val);
                     if (idx >= 0 && live[idx] == 0) {
-                        size_t apg = ((uintptr_t)arr[idx].off_div8 << 3) >> 12;
-                        if (apg < n_pages && pg_rel[apg]) continue;
+                        uintptr_t ap = pub_base + ((uintptr_t)arr[idx].off_div8 << 3);
+                        int64_t apg = census_page_idx(ap, pub_cur, ded_cur, n_dense);
+                        if (apg >= 0 && (size_t)apg < n_pages && pg_rel[apg]) continue;
                         live[idx] = mark_val;
                         queue[(*qtail)++] = (uint32_t)idx;
                         (*hits)++;
@@ -1407,15 +1490,19 @@ void leap_allocator_pub_census_run(
 
     uintptr_t pub_cur = st->pub_cursor;
     uintptr_t pub_com = st->pub_committed;
-    size_t cursor_bytes = (size_t)(pub_cur - pub_base);
-    size_t committed_bytes = (size_t)(pub_com - pub_base);
+    uintptr_t ded_cur = st->pub_ded_cursor;
+    uintptr_t ded_com = st->pub_ded_committed;
+    size_t dense_cursor_bytes = (size_t)(pub_cur - pub_base);
+    size_t ded_cursor_bytes = (size_t)(ded_cur - pub_ded_base);
+    size_t cursor_bytes = dense_cursor_bytes + ded_cursor_bytes;
+    size_t committed_bytes = (size_t)(pub_com - pub_base) + (size_t)(ded_com - pub_ded_base);
     size_t payload_bytes = st->pub_payload_bytes;
     size_t seal_slack_bytes = st->pub_seal_slack_bytes;
     size_t hdr_align_bytes = cursor_bytes > (payload_bytes + seal_slack_bytes)
                                  ? (cursor_bytes - payload_bytes - seal_slack_bytes)
                                  : 0;
     size_t released_bytes = st->pub_released_bytes;
-    size_t pub_res_bytes = census_mincore_bytes(pub_base, pub_com);
+    size_t pub_res_bytes = census_mincore_bytes(pub_base, pub_com) + census_mincore_bytes(pub_ded_base, ded_com);
     size_t priv_cur_bytes = (size_t)(st->cursor - priv_base);
     size_t priv_res_bytes = census_mincore_bytes(priv_base, st->cursor);
     size_t census_diag_res = 0;
@@ -1521,7 +1608,9 @@ void leap_allocator_pub_census_run(
     uint64_t root_regions = 0, root_res_bytes = 0, root_hits = 0, priv_hits = 0;
     uint64_t live_allocs = 0, live_bytes = 0, priv_only_allocs = 0, priv_only_bytes = 0;
     uint64_t dead_allocs = 0, dead_bytes = 0;
-    uint64_t n_pages = (cursor_bytes + 4095ULL) >> 12;
+    size_t n_dense = (dense_cursor_bytes + 4095ULL) >> 12;
+    size_t n_ded = (ded_cursor_bytes + 4095ULL) >> 12;
+    uint64_t n_pages = (uint64_t)(n_dense + n_ded);
     uint64_t pg_cnt_live_only = 0, pg_cnt_mixed = 0, pg_cnt_dead_whole = 0, pg_cnt_slack_only = 0, pg_cnt_released = 0;
     uint64_t pg_res_live_only = 0, pg_res_mixed = 0, pg_res_dead_whole = 0, pg_res_slack_only = 0;
     uint64_t mixed_live_bytes = 0, mixed_dead_bytes = 0, dead_whole_bytes = 0;
@@ -1561,25 +1650,35 @@ void leap_allocator_pub_census_run(
         if (live != MAP_FAILED && queue != MAP_FAILED && pg_live != MAP_FAILED &&
             pg_dead != MAP_FAILED && pg_rel != MAP_FAILED && pg_res != MAP_FAILED) {
             did_reach = true;
+            if (n > 1) {
+                qsort(st->census_log, n, sizeof(CensusAlloc), census_alloc_cmp);
+            }
             // Mark released pages.
             for (size_t r = 0; r < st->census_rel_count; r++) {
                 uintptr_t rs = st->census_rel[r].start;
                 uintptr_t re = st->census_rel[r].end;
-                if (rs < pub_base) rs = pub_base;
-                if (re > pub_cur) re = pub_cur;
                 for (uintptr_t p = rs; p < re; p += 4096ULL) {
-                    size_t pg = (size_t)((p - pub_base) >> 12);
-                    if (pg < n_pages) pg_rel[pg] = 1;
+                    int64_t pg = census_page_idx(p, pub_cur, ded_cur, n_dense);
+                    if (pg >= 0 && (size_t)pg < n_pages) pg_rel[pg] = 1;
                 }
             }
-            // Capture per-page residency on [pub_base, pub_cur).
-            for (size_t pg = 0; pg < n_pages; pg += 1024) {
-                size_t cnt = (n_pages - pg) > 1024 ? 1024 : (n_pages - pg);
+            // Capture per-page residency on `[pub_base, pub_cur)` and `[pub_ded_base, ded_cur)`.
+            for (size_t pg = 0; pg < n_dense; pg += 1024) {
+                size_t cnt = (n_dense - pg) > 1024 ? 1024 : (n_dense - pg);
                 uintptr_t addr = pub_base + (pg << 12);
                 if (addr < pub_com) {
                     size_t max_pg = (size_t)((pub_com - addr) >> 12);
                     if (cnt > max_pg) cnt = max_pg;
                     if (cnt > 0) (void)mincore((void*)addr, cnt << 12, pg_res + pg);
+                }
+            }
+            for (size_t pg = 0; pg < n_ded; pg += 1024) {
+                size_t cnt = (n_ded - pg) > 1024 ? 1024 : (n_ded - pg);
+                uintptr_t addr = pub_ded_base + (pg << 12);
+                if (addr < ded_com) {
+                    size_t max_pg = (size_t)((ded_com - addr) >> 12);
+                    if (cnt > max_pg) cnt = max_pg;
+                    if (cnt > 0) (void)mincore((void*)addr, cnt << 12, pg_res + n_dense + pg);
                 }
             }
 
@@ -1620,7 +1719,7 @@ void leap_allocator_pub_census_run(
                     if (strcmp(name, "[vvar]") == 0 || strcmp(name, "[vdso]") == 0 || strcmp(name, "[vsyscall]") == 0) continue;
                     if (cur_sp >= lo && cur_sp < hi) lo = cur_sp;
                     root_regions++;
-                    census_scan_range(lo, hi, pub_cur, st->census_log, n, pg_rel, n_pages,
+                    census_scan_range(lo, hi, pub_cur, ded_cur, n_dense, st->census_log, n, pg_rel, n_pages,
                                       live, queue, &qtail, 1, &root_res_bytes, &root_hits);
                 }
                 fclose(mf);
@@ -1634,14 +1733,15 @@ void leap_allocator_pub_census_run(
                 uintptr_t w = (p + 7ULL) & ~7ULL;
                 uintptr_t w_end = (p + sz) & ~7ULL;
                 for (; w < w_end; w += 8) {
-                    size_t wpg = (size_t)((w - pub_base) >> 12);
-                    if (wpg >= n_pages || pg_rel[wpg]) continue;
+                    int64_t wpg = census_page_idx(w, pub_cur, ded_cur, n_dense);
+                    if (wpg < 0 || (size_t)wpg >= n_pages || pg_rel[wpg]) continue;
                     uintptr_t val = *(const uintptr_t*)w;
-                    if (val >= pub_base && val < pub_cur) {
+                    if (census_in_pub(val, pub_cur, ded_cur)) {
                         int64_t child = census_find_alloc(st->census_log, n, val);
                         if (child >= 0 && live[child] == 0) {
-                            size_t cpg = ((uintptr_t)st->census_log[child].off_div8 << 3) >> 12;
-                            if (cpg < n_pages && pg_rel[cpg]) continue;
+                            uintptr_t cp = pub_base + ((uintptr_t)st->census_log[child].off_div8 << 3);
+                            int64_t cpg = census_page_idx(cp, pub_cur, ded_cur, n_dense);
+                            if (cpg >= 0 && (size_t)cpg < n_pages && pg_rel[cpg]) continue;
                             live[child] = 1;
                             queue[qtail++] = (uint32_t)child;
                         }
@@ -1652,8 +1752,8 @@ void leap_allocator_pub_census_run(
             // Phase 3: Cross-check priv_arena roots for pub_arena allocations reachable ONLY from priv_arena.
             size_t pqhead = qtail;
             uint64_t priv_scanned = 0;
-            census_scan_range(priv_base + SLAB_STATE_BYTES, st->cursor, pub_cur, st->census_log, n,
-                              pg_rel, n_pages, live, queue, &qtail, 2, &priv_scanned, &priv_hits);
+            census_scan_range(priv_base + SLAB_STATE_BYTES, st->cursor, pub_cur, ded_cur, n_dense,
+                              st->census_log, n, pg_rel, n_pages, live, queue, &qtail, 2, &priv_scanned, &priv_hits);
             while (pqhead < qtail) {
                 uint32_t idx = queue[pqhead++];
                 uintptr_t p = pub_base + ((uintptr_t)st->census_log[idx].off_div8 << 3);
@@ -1661,14 +1761,15 @@ void leap_allocator_pub_census_run(
                 uintptr_t w = (p + 7ULL) & ~7ULL;
                 uintptr_t w_end = (p + sz) & ~7ULL;
                 for (; w < w_end; w += 8) {
-                    size_t wpg = (size_t)((w - pub_base) >> 12);
-                    if (wpg >= n_pages || pg_rel[wpg]) continue;
+                    int64_t wpg = census_page_idx(w, pub_cur, ded_cur, n_dense);
+                    if (wpg < 0 || (size_t)wpg >= n_pages || pg_rel[wpg]) continue;
                     uintptr_t val = *(const uintptr_t*)w;
-                    if (val >= pub_base && val < pub_cur) {
+                    if (census_in_pub(val, pub_cur, ded_cur)) {
                         int64_t child = census_find_alloc(st->census_log, n, val);
                         if (child >= 0 && live[child] == 0) {
-                            size_t cpg = ((uintptr_t)st->census_log[child].off_div8 << 3) >> 12;
-                            if (cpg < n_pages && pg_rel[cpg]) continue;
+                            uintptr_t cp = pub_base + ((uintptr_t)st->census_log[child].off_div8 << 3);
+                            int64_t cpg = census_page_idx(cp, pub_cur, ded_cur, n_dense);
+                            if (cpg >= 0 && (size_t)cpg < n_pages && pg_rel[cpg]) continue;
                             live[child] = 2;
                             queue[qtail++] = (uint32_t)child;
                         }
@@ -1685,10 +1786,11 @@ void leap_allocator_pub_census_run(
                 else if (lv == 2) { priv_only_allocs++; priv_only_bytes += sz; }
                 else { dead_allocs++; dead_bytes += sz; }
                 uintptr_t end_p = p + sz;
-                size_t first_pg = (size_t)((p - pub_base) >> 12);
-                size_t last_pg = (size_t)(((end_p - 1) - pub_base) >> 12);
-                for (size_t pg = first_pg; pg <= last_pg && pg < n_pages; pg++) {
-                    uintptr_t ps = pub_base + (pg << 12);
+                int64_t first_pg = census_page_idx(p, pub_cur, ded_cur, n_dense);
+                int64_t last_pg = census_page_idx(end_p - 1, pub_cur, ded_cur, n_dense);
+                if (first_pg < 0 || last_pg < 0) continue;
+                for (size_t pg = (size_t)first_pg; pg <= (size_t)last_pg && pg < n_pages; pg++) {
+                    uintptr_t ps = census_page_addr(pg, n_dense);
                     uintptr_t pe = ps + 4096ULL;
                     uintptr_t ol = p > ps ? p : ps;
                     uintptr_t oh = end_p < pe ? end_p : pe;
@@ -1747,10 +1849,11 @@ void leap_allocator_pub_census_run(
                     if (lv == 2) ow_priv[ow][kb] += sz;
                     else ow_dead[ow][kb] += sz;
                     uintptr_t end_p = p + sz;
-                    size_t first_pg = (size_t)((p - pub_base) >> 12);
-                    size_t last_pg = (size_t)(((end_p - 1) - pub_base) >> 12);
-                    for (size_t pg = first_pg; pg <= last_pg && pg < n_pages; pg++) {
-                        uintptr_t ps = pub_base + (pg << 12);
+                    int64_t first_pg = census_page_idx(p, pub_cur, ded_cur, n_dense);
+                    int64_t last_pg = census_page_idx(end_p - 1, pub_cur, ded_cur, n_dense);
+                    if (first_pg < 0 || last_pg < 0) continue;
+                    for (size_t pg = (size_t)first_pg; pg <= (size_t)last_pg && pg < n_pages; pg++) {
+                        uintptr_t ps = census_page_addr(pg, n_dense);
                         uintptr_t pe = ps + 4096ULL;
                         uintptr_t ol = p > ps ? p : ps;
                         uintptr_t oh = end_p < pe ? end_p : pe;

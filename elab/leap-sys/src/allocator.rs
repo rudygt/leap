@@ -66,6 +66,7 @@ unsafe extern "C" {
         do_reachability: bool,
     );
     safe fn leap_allocator_pub_base() -> usize;
+    safe fn leap_allocator_pub_ded_base() -> usize;
     safe fn leap_allocator_pub_size() -> usize;
     safe fn leap_allocator_pub_used() -> usize;
     safe fn leap_allocator_pub_payload() -> usize;
@@ -73,6 +74,7 @@ unsafe extern "C" {
     safe fn leap_allocator_pub_released() -> usize;
     safe fn leap_allocator_priv_used() -> usize;
     safe fn leap_allocator_pub_sealed() -> usize;
+    safe fn leap_allocator_pub_ded_sealed() -> usize;
     safe fn leap_allocator_lane_start() -> usize;
     safe fn leap_allocator_lane_end() -> usize;
     safe fn leap_allocator_in_publish() -> bool;
@@ -169,8 +171,8 @@ pub fn old_private_arena() -> (usize, usize) {
 }
 
 /// The zygote's publish arena as `(base, sealed_end, arena_end)`.
-/// `[base, sealed_end)` is frozen and shared with live lanes; `[sealed_end, arena_end)` is the
-/// unsealed tail available for future zygote publishes.
+/// `[base, sealed_end)` is the sealed dense region; `[sealed_end, ded_base)` and
+/// `[ded_sealed, arena_end)` are the unsealed tails available for future zygote publishes.
 pub fn publish_arena_bounds() -> (usize, usize, usize) {
     let base = leap_allocator_pub_base();
     if base == 0 {
@@ -179,6 +181,18 @@ pub fn publish_arena_bounds() -> (usize, usize, usize) {
     let sealed = leap_allocator_pub_sealed();
     let end = base.saturating_add(leap_allocator_pub_size());
     (base, sealed, end)
+}
+
+/// Unsealed tail ranges `((dense_sealed, ded_base), (ded_sealed, pub_end))` excluded from
+/// write-watch protection while the sealed dense and dedicated prefixes stay `PROT_READ`.
+pub fn publish_arena_unsealed_tails() -> ((usize, usize), (usize, usize)) {
+    let base = leap_allocator_pub_base();
+    if base == 0 {
+        return ((0, 0), (0, 0));
+    }
+    let ded_base = leap_allocator_pub_ded_base();
+    let end = base.saturating_add(leap_allocator_pub_size());
+    ((leap_allocator_pub_sealed(), ded_base), (leap_allocator_pub_ded_sealed(), end))
 }
 
 /// Whether this process is a zygote that froze its base ([`freeze_base`]).
@@ -934,6 +948,12 @@ mod tests {
                     (ptr, bytes)
                 };
                 assert_ne!(interior_ptr, 0);
+                let ded_base = leap_allocator_pub_ded_base();
+                assert!(
+                    interior_ptr >= ded_base,
+                    "dedicated-page alloc should reside in dedicated region >= {ded_base:#x}, got {interior_ptr:#x}"
+                );
+                seal_publish_for_fork();
                 let rel_before = pub_released_bytes();
                 retire_published_generation(interior_ptr, map_bytes, true);
                 let rel_after = pub_released_bytes();
@@ -945,11 +965,12 @@ mod tests {
                 retire_published_generation(interior_ptr, map_bytes, true);
                 assert_eq!(pub_released_bytes(), rel_after);
                 // Retiring a page-aligned interior pointer of a small non-dedicated dense allocation
-                // with `dedicated_pages = true` must NOT PROT_NONE the shared dense page.
+                // with `dedicated_pages = true` must NOT release or disturb the shared dense page.
                 let (dense_aligned, probe) = {
                     let _sh = enter_zygote_shared();
                     let mut v: Vec<u64> = vec![0xDEAD_BEEF; 1024]; // 8 KiB in dense mode (not dedicated)
                     let base = v.as_ptr() as usize;
+                    assert!(base < ded_base, "dense alloc should reside below ded_base");
                     let aligned = (base + 4095) & !4095;
                     let idx = (aligned - base) / 8;
                     v[idx] = 0xCAFE_BABE;

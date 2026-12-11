@@ -481,12 +481,28 @@ impl<T: 'static, A> FromIterator<A> for Shared<T> where T: FromIterator<A> {
     fn from_iter<I: IntoIterator<Item = A>>(iter: I) -> Self { T::from_iter(iter).into() }
 }
 
+#[cfg(test)]
 const APPEND_CHUNK_SHIFT: usize = 6;
+#[cfg(test)]
 const APPEND_CHUNK_LEN: usize = 1 << APPEND_CHUNK_SHIFT;
-const APPEND_CHUNK_MASK: usize = APPEND_CHUNK_LEN - 1;
 const APPEND_DIR_SHIFT: usize = 6;
 const APPEND_DIR_LEN: usize = 1 << APPEND_DIR_SHIFT;
 const APPEND_DIR_MASK: usize = APPEND_DIR_LEN - 1;
+
+/// Choose chunk shift based on `size_of::<T>()` so large elements (such as `discr::Node`, ~72-88 B)
+/// use small 8-element chunks (~640 B instead of 5 KiB) to slash epoch-boundary CoW amplification,
+/// while small elements (`u32`, `Name`, etc.) stay compact at 64 elements per chunk.
+#[inline(always)]
+const fn chunk_shift_for<T>() -> usize {
+    let sz = std::mem::size_of::<T>();
+    if sz >= 48 {
+        3
+    } else if sz >= 24 {
+        4
+    } else {
+        6
+    }
+}
 
 /// Two-level copy-on-write directory of full leaf chunks (`64 × 64 = 4,096` elements per top-level
 /// directory entry) so epoch-boundary clones in a frozen zygote stay O(1) (~1–4 KiB) even for
@@ -659,6 +675,10 @@ impl<T: Clone + 'static> From<Vec<T>> for AppendVec<T> {
     }
 }
 impl<T: Clone + 'static> AppendVec<T> {
+    const CHUNK_SHIFT: usize = chunk_shift_for::<T>();
+    const CHUNK_LEN: usize = 1 << Self::CHUNK_SHIFT;
+    const CHUNK_MASK: usize = Self::CHUNK_LEN - 1;
+
     /// Freeze all backing buffers so post-fork clones/drops perform zero refcount writes.
     pub fn freeze(&mut self) where T: 'static {
         self.base.freeze();
@@ -675,7 +695,7 @@ impl<T: Clone + 'static> AppendVec<T> {
     }
     #[inline]
     pub fn len(&self) -> usize {
-        self.base.len() + (self.chunks.len() << APPEND_CHUNK_SHIFT) + self.tail.len()
+        self.base.len() + (self.chunks.len() << Self::CHUNK_SHIFT) + self.tail.len()
     }
     #[inline]
     pub fn is_empty(&self) -> bool {
@@ -688,12 +708,12 @@ impl<T: Clone + 'static> AppendVec<T> {
             return self.base.get(i);
         }
         let j = i - b;
-        let c = j >> APPEND_CHUNK_SHIFT;
+        let c = j >> Self::CHUNK_SHIFT;
         let n = self.chunks.len();
         if c < n {
-            self.chunks.get(c)?.get(j & APPEND_CHUNK_MASK)
+            self.chunks.get(c)?.get(j & Self::CHUNK_MASK)
         } else if c == n {
-            self.tail.get(j & APPEND_CHUNK_MASK)
+            self.tail.get(j & Self::CHUNK_MASK)
         } else {
             None
         }
@@ -705,12 +725,12 @@ impl<T: Clone + 'static> AppendVec<T> {
             return self.base.get_mut(i);
         }
         let j = i - b;
-        let c = j >> APPEND_CHUNK_SHIFT;
+        let c = j >> Self::CHUNK_SHIFT;
         let n = self.chunks.len();
         if c < n {
-            self.chunks.get_mut(c)?.get_mut(j & APPEND_CHUNK_MASK)
+            self.chunks.get_mut(c)?.get_mut(j & Self::CHUNK_MASK)
         } else if c == n {
-            self.tail.get_mut(j & APPEND_CHUNK_MASK)
+            self.tail.get_mut(j & Self::CHUNK_MASK)
         } else {
             None
         }
@@ -736,7 +756,7 @@ impl<T: Clone + 'static> AppendVec<T> {
     pub fn push(&mut self, value: T) {
         let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         self.tail.push(value);
-        if self.tail.len() == APPEND_CHUNK_LEN {
+        if self.tail.len() == Self::CHUNK_LEN {
             let mut full = std::mem::take(&mut self.tail);
             if in_zygote_mode() {
                 full.freeze();
@@ -750,7 +770,7 @@ impl<T: Clone + 'static> AppendVec<T> {
     pub fn push_nested(&mut self, value: T) {
         let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         self.tail.push(value);
-        if self.tail.len() == APPEND_CHUNK_LEN {
+        if self.tail.len() == Self::CHUNK_LEN {
             let full = std::mem::take(&mut self.tail);
             self.chunks.push_nested(full);
         }
@@ -800,8 +820,8 @@ impl<T: Clone + 'static> AppendVec<T> {
             self.tail.clear();
         } else {
             let rem = len - b;
-            let full = rem >> APPEND_CHUNK_SHIFT;
-            let tail_len = rem & APPEND_CHUNK_MASK;
+            let full = rem >> Self::CHUNK_SHIFT;
+            let tail_len = rem & Self::CHUNK_MASK;
             if full < self.chunks.len() {
                 if tail_len == 0 {
                     self.chunks.truncate(full);
@@ -831,11 +851,11 @@ impl<T: Clone + 'static> std::ops::IndexMut<usize> for AppendVec<T> {
             return &mut self.base[i];
         }
         let j = i - b;
-        let c = j >> APPEND_CHUNK_SHIFT;
+        let c = j >> Self::CHUNK_SHIFT;
         if c < self.chunks.len() {
-            &mut self.chunks.get_mut(c).expect("chunk")[j & APPEND_CHUNK_MASK]
+            &mut self.chunks.get_mut(c).expect("chunk")[j & Self::CHUNK_MASK]
         } else {
-            &mut self.tail[j & APPEND_CHUNK_MASK]
+            &mut self.tail[j & Self::CHUNK_MASK]
         }
     }
 }
@@ -2875,12 +2895,12 @@ impl<'de, K: Eq + std::hash::Hash + Clone + serde::Deserialize<'de> + 'static, S
 }
 
 /// Two-level radix sparse chunk overlay for [`FrozenVec`]'s post-base zygote overrides.
-/// Frozen 64-entry chunks from earlier epochs live as `&'static [Option<T>]` slices under a
-/// 64-slot directory slice, so updating elements in a new epoch copies only the touched chunks
-/// and their parent directory slice instead of cloning the whole override map.
+/// Uses adaptive chunk sizes (`8` for large types like `discr::Node`, `16` for medium, `64` for
+/// small) and stores chunks as `Shared<Box<[Option<T>]>>` in both `open` and `dirs` so promoting
+/// an open epoch's chunks into `dirs` moves frozen handles in O(1) without cloning chunk elements.
 struct SparseOv<T: Clone + 'static> {
-    dirs: &'static [Option<&'static [Option<&'static [Option<T>]>]>],
-    open: Shared<rustc_hash::FxHashMap<usize, Vec<Option<T>>>>,
+    dirs: &'static [Option<&'static [Option<Shared<Box<[Option<T>]>>>]>],
+    open: Shared<rustc_hash::FxHashMap<usize, Shared<Box<[Option<T>]>>>>,
     epoch: u64,
     non_empty: bool,
 }
@@ -2911,14 +2931,18 @@ impl<T: Clone + 'static> Default for SparseOv<T> {
 }
 
 impl<T: Clone + 'static> SparseOv<T> {
+    const CHUNK_SHIFT: usize = chunk_shift_for::<T>();
+    const CHUNK_LEN: usize = 1 << Self::CHUNK_SHIFT;
+    const CHUNK_MASK: usize = Self::CHUNK_LEN - 1;
+
     #[inline]
     fn is_empty(&self) -> bool {
         !self.non_empty
     }
 
     #[inline]
-    fn frozen_chunk(&self, c: usize) -> Option<&'static [Option<T>]> {
-        self.dirs.get(c >> 6)?.as_ref()?.get(c & 63).copied().flatten()
+    fn frozen_chunk(&self, c: usize) -> Option<&Shared<Box<[Option<T>]>>> {
+        self.dirs.get(c >> 6)?.as_ref()?.get(c & 63)?.as_ref()
     }
 
     #[inline]
@@ -2926,8 +2950,8 @@ impl<T: Clone + 'static> SparseOv<T> {
         if !self.non_empty {
             return None;
         }
-        let c = i >> 6;
-        let off = i & 63;
+        let c = i >> Self::CHUNK_SHIFT;
+        let off = i & Self::CHUNK_MASK;
         if !self.open.is_empty()
             && let Some(ch) = self.open.get(&c)
         {
@@ -2950,7 +2974,7 @@ impl<T: Clone + 'static> SparseOv<T> {
                 std::mem::replace(&mut self.open, Shared::from(rustc_hash::FxHashMap::default()))
             };
             let mut max_dir = self.dirs.len();
-            let mut by_dir: rustc_hash::FxHashMap<usize, Vec<(usize, &'static [Option<T>])>> = {
+            let mut by_dir: rustc_hash::FxHashMap<usize, Vec<(usize, Shared<Box<[Option<T>]>>)>> = {
                 let _priv = leap_sys::allocator::enter_zygote_private();
                 Default::default()
             };
@@ -2959,39 +2983,50 @@ impl<T: Clone + 'static> SparseOv<T> {
                 if d + 1 > max_dir {
                     max_dir = d + 1;
                 }
-                let leaked: &'static [Option<T>] = {
+                let mut frozen_ch = {
                     let _shared = leap_sys::allocator::enter_zygote_shared();
-                    Box::leak(ch.clone().into_boxed_slice())
+                    let mut h = ch.clone();
+                    h.freeze();
+                    h
                 };
+                let _ = &mut frozen_ch;
                 let _priv = leap_sys::allocator::enter_zygote_private();
-                by_dir.entry(d).or_default().push((c & 63, leaked));
+                by_dir.entry(d).or_default().push((c & 63, frozen_ch));
+            }
+            if let Some(map_ref) = old_open.frozen_ref() {
+                let ptr = map_ref.iter().next().map_or(0, |(k, _)| k as *const usize as usize);
+                let bytes = map_ref.capacity() * std::mem::size_of::<(usize, Shared<Box<[Option<T>]>>)>();
+                retire_published_generation(ptr, bytes, true);
             }
             std::mem::forget(old_open);
-            let _shared = leap_sys::allocator::enter_zygote_shared();
+            let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
             let old_dirs = self.dirs;
-            let mut new_dirs: Vec<Option<&'static [Option<&'static [Option<T>]>]>> = Vec::with_capacity(max_dir);
+            let mut new_dirs: Vec<Option<&'static [Option<Shared<Box<[Option<T>]>>>]>> =
+                Vec::with_capacity(max_dir);
             new_dirs.extend_from_slice(old_dirs);
             new_dirs.resize(max_dir, None);
             for (d, updates) in by_dir {
                 let old_dir = new_dirs[d];
-                let mut dir_slots: Vec<Option<&'static [Option<T>]>> = match old_dir {
+                let mut dir_slots: Vec<Option<Shared<Box<[Option<T>]>>>> = match old_dir {
                     Some(prev) => prev.to_vec(),
                     None => vec![None; 64],
                 };
                 for (slot, chunk) in updates {
-                    if let Some(prev_ch) = dir_slots[slot] {
-                        retire_published_slice(prev_ch, false);
+                    if let Some(prev_ch) = dir_slots[slot].take() {
+                        if let Some(prev_box) = prev_ch.frozen_ref() {
+                            retire_published_slice(prev_box, false);
+                        }
                     }
                     dir_slots[slot] = Some(chunk);
                 }
                 new_dirs[d] = Some(Box::leak(dir_slots.into_boxed_slice()));
                 if let Some(prev) = old_dir {
-                    retire_published_slice(prev, false);
+                    retire_published_slice(prev, true);
                 }
             }
             self.dirs = Box::leak(new_dirs.into_boxed_slice());
             if !old_dirs.is_empty() {
-                retire_published_slice(old_dirs, false);
+                retire_published_slice(old_dirs, true);
             }
         }
         self.epoch = cur;
@@ -3000,49 +3035,60 @@ impl<T: Clone + 'static> SparseOv<T> {
     fn insert(&mut self, i: usize, value: T) {
         let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         self.promote_epoch();
-        let c = i >> 6;
-        let off = i & 63;
-        let frozen = self.frozen_chunk(c);
+        let c = i >> Self::CHUNK_SHIFT;
+        let off = i & Self::CHUNK_MASK;
+        let frozen = self.frozen_chunk(c).cloned();
         let open = self.open.make_mut();
         let ch = open.entry(c).or_insert_with(|| match frozen {
-            Some(prev) => prev.to_vec(),
-            None => vec![None; 64],
+            Some(prev) => prev,
+            None => Shared::from(vec![None; Self::CHUNK_LEN].into_boxed_slice()),
         });
-        ch[off] = Some(value);
+        ch.make_mut()[off] = Some(value);
         self.non_empty = true;
     }
 
     fn get_mut_or_seed(&mut self, i: usize, seed: impl FnOnce() -> Option<T>) -> Option<&mut T> {
         let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         self.promote_epoch();
-        let c = i >> 6;
-        let off = i & 63;
-        let frozen = self.frozen_chunk(c);
+        let c = i >> Self::CHUNK_SHIFT;
+        let off = i & Self::CHUNK_MASK;
+        let frozen = self.frozen_chunk(c).cloned();
         let open = self.open.make_mut();
         let ch = open.entry(c).or_insert_with(|| match frozen {
-            Some(prev) => prev.to_vec(),
-            None => vec![None; 64],
+            Some(prev) => prev,
+            None => Shared::from(vec![None; Self::CHUNK_LEN].into_boxed_slice()),
         });
-        if ch[off].is_none() {
-            ch[off] = Some(seed()?);
+        let slots = ch.make_mut();
+        if slots[off].is_none() {
+            slots[off] = Some(seed()?);
         }
         self.non_empty = true;
-        ch[off].as_mut()
+        slots[off].as_mut()
     }
 
     fn freeze_open_with(&mut self, mut f: impl FnMut(&mut T)) {
         if let Some(open) = self.open.unique_mut() {
             for ch in open.values_mut() {
-                for slot in ch.iter_mut() {
-                    if let Some(v) = slot.as_mut() {
-                        f(v);
+                if let Some(slots) = ch.unique_mut() {
+                    for slot in slots.iter_mut() {
+                        if let Some(v) = slot.as_mut() {
+                            f(v);
+                        }
                     }
+                    ch.freeze();
                 }
             }
         }
     }
 
     fn layer_for_lane(&mut self) {
+        if in_zygote_mode()
+            && let Some(open) = self.open.unique_mut()
+        {
+            for ch in open.values_mut() {
+                ch.freeze();
+            }
+        }
         self.open.freeze_in_lane();
     }
 }
