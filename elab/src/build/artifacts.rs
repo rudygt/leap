@@ -107,12 +107,20 @@ impl Artifacts {
 
     /// Module `k` is in the environment, from the artifact `hash` of origin `origin`.
     pub(super) fn set(&mut self, k: usize, hash: Hash, origin: Origin) {
-        self.present[k / ARTIFACT_CHUNK][k % ARTIFACT_CHUNK] = Some((hash, origin == Origin::StandIn));
+        let chunk = &mut self.present[k / ARTIFACT_CHUNK];
+        chunk[k % ARTIFACT_CHUNK] = Some((hash, origin == Origin::StandIn));
+        if crate::shared::in_zygote_mode() {
+            chunk.freeze();
+        }
     }
 
     /// Module `k`'s kernel section, of hash `hash`, is installed in the kernel.
     pub(super) fn set_kernel(&mut self, k: usize, hash: Hash) {
-        self.kernel[k / ARTIFACT_CHUNK][k % ARTIFACT_CHUNK] = Some(hash);
+        let chunk = &mut self.kernel[k / ARTIFACT_CHUNK];
+        chunk[k % ARTIFACT_CHUNK] = Some(hash);
+        if crate::shared::in_zygote_mode() {
+            chunk.freeze();
+        }
     }
 
     pub(super) fn kernel_hash(&self, k: usize) -> Option<Hash> {

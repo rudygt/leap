@@ -3111,6 +3111,7 @@ fn indexed_info<C: Core>(h: &mut H<C>, i: usize, axiom: bool) -> State {
         Some(source) => {
             let (c, ty_node, node) = { let e = &h.elab_ref().m; e.env().decode_lazy_shell(e.st_ref(), source) };
             let c = if axiom { c.exported_axiom() } else { c };
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             let ty = super::lazy_value::make(h, (source.0, ty_node), super::lazy_value::TYPE);
             let value = match node {
                 _ if axiom => None,
@@ -3128,7 +3129,16 @@ fn indexed_info<C: Core>(h: &mut H<C>, i: usize, axiom: bool) -> State {
             encode_constant_info(h, &c)
         }
     };
-    let o = State::from(o);
+    let o = if leap_sys::allocator::zygote_routing() {
+        let mut visited = {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            rustc_hash::FxHashSet::default()
+        };
+        lean_rt::obj::freeze_ref(o.borrow(), &mut visited);
+        State::from(o)
+    } else {
+        State::from(o)
+    };
     h.elab_held().m.import_work_end(mark);
     h.exts.imported_consts.insert((i, axiom), o.clone());
     o

@@ -309,7 +309,11 @@ fn restore_artifact_with_trust(
     let t2 = crate::instr::count_with_workers();
     cx.e.restore_recursion(&output.recursion);
     let meta = &mut cx.e.m;
-    crate::record_bin::decode_each_ref(meta, |m| &mut m.st.names, section(Section::Records), |m, record| {
+    let rec_bytes = {
+        let _priv = is_zygote.then(leap_sys::allocator::enter_zygote_private);
+        section(Section::Records)
+    };
+    crate::record_bin::decode_each_ref(meta, |m| &mut m.st.names, rec_bytes, |m, record| {
         m.install_entry(record);
     }).expect("checkpoint records");
     let pa5 = leap_sys::allocator::pub_used_bytes();

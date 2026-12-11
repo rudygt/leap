@@ -577,8 +577,8 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
                 zygote_after_fork_parent();
                 drop(done_write);
                 running.insert(pid, LaneProcess { lane: i, pidfd, done: Some(done_read) });
-                if attempt_id % 1000 == 0 {
-                    log_zygote_memory(attempt_id);
+                if lane_forks > 0 && lane_forks % 1000 == 0 {
+                    log_zygote_memory(lane_forks);
                 }
                 None
             }
