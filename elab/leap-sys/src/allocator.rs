@@ -944,6 +944,23 @@ mod tests {
                 // Second retire of the same pointer must be an idempotent no-op (no double-release).
                 retire_published_generation(interior_ptr, map_bytes, true);
                 assert_eq!(pub_released_bytes(), rel_after);
+                // Retiring a page-aligned interior pointer of a small non-dedicated dense allocation
+                // with `dedicated_pages = true` must NOT PROT_NONE the shared dense page.
+                let (dense_aligned, probe) = {
+                    let _sh = enter_zygote_shared();
+                    let mut v: Vec<u64> = vec![0xDEAD_BEEF; 1024]; // 8 KiB in dense mode (not dedicated)
+                    let base = v.as_ptr() as usize;
+                    let aligned = (base + 4095) & !4095;
+                    let idx = (aligned - base) / 8;
+                    v[idx] = 0xCAFE_BABE;
+                    let probe_addr = &v[idx] as *const u64 as usize;
+                    std::mem::forget(v);
+                    (aligned, probe_addr)
+                };
+                assert_eq!(dense_aligned & 4095, 0);
+                retire_published_generation(dense_aligned, 4096, true);
+                assert_eq!(pub_released_bytes(), rel_after, "must not release non-dedicated dense page");
+                assert_eq!(leap_allocator_test_read_u64(probe), 0xCAFE_BABE);
                 crate::process::exit_now(0);
             }
         };

@@ -682,13 +682,13 @@ void* leap_allocator_pub_alloc_pages(size_t size) {
     if (size == 0) size = 4096;
     size_t page_len = (size + 4095ULL) & ~4095ULL;
     SlabState* st = priv_base ? (SlabState*)priv_base : NULL;
-    uint16_t prev = st ? st->pub_owner : 0;
-    if (st) st->pub_owner = (uint16_t)(prev | 0x0800u);
+    uint16_t prev_owner = st ? st->pub_owner : 0;
+    uint8_t prev_mode = tls_mode;
+    if (st) st->pub_owner = (uint16_t)(prev_owner | 0x0800u);
+    tls_mode = 3;
     void* p = leap_allocator_pub_alloc(page_len, 4096ULL);
-    if (st) {
-        st->pub_owner = prev;
-        if (p != NULL) pub_record_dedicated(st, (uintptr_t)p, page_len);
-    }
+    tls_mode = prev_mode;
+    if (st) st->pub_owner = prev_owner;
     return p;
 }
 
@@ -740,18 +740,9 @@ void leap_allocator_retire_published(uintptr_t addr, size_t size, bool dedicated
     st->pub_retired_bytes += size;
     if (dedicated_pages) {
         PubDedAlloc* e = pub_find_dedicated(st, addr);
-        if (e != NULL) {
-            if (!e->released) {
-                e->released = 1;
-                leap_allocator_pub_release_pages(e->start, e->page_len);
-            }
-            return;
-        }
-        if ((addr & 4095ULL) == 0) {
-            size_t page_len = (size + 4095ULL) & ~4095ULL;
-            if (addr + page_len >= addr && addr + page_len <= pub_end) {
-                leap_allocator_pub_release_pages(addr, page_len);
-            }
+        if (e != NULL && !e->released) {
+            e->released = 1;
+            leap_allocator_pub_release_pages(e->start, e->page_len);
         }
     }
 }
