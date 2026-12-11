@@ -3523,6 +3523,12 @@ pub fn absorb_learned<C: Core>(e: &mut Elab<C>, learned: &[lean_rt::learned::Lea
 /// step after the fork, before it maps any of its own. Both only grow, so the first ones are the inherited ones.
 pub fn note_inherited_images() {
     Meta::<crate::meta::Meta>::rebox_for_lane();
+    count_inherited_images();
+}
+
+/// Count the images and mapped build regions the thread's runtime has now as the inherited ones ([`note_inherited_images`]):
+/// a module thread's, whose runtime is its own over the publisher's sealed one.
+pub fn count_inherited_images() {
     let Some(meta) = Meta::<crate::meta::Meta>::enter_alone() else { return };
     INHERITED.set((meta.rt.host.im.modules().len(), meta.rt.host.exts.mapped_build_regions().len()));
     if INHERITED_EXTERNS.get() == usize::MAX - 1 {
@@ -7811,6 +7817,43 @@ mod region_header_cache_tests {
 pub(crate) struct SealedRuntime {
     shell: leap_sys::generation::Shell<Meta<crate::meta::Meta>>,
     term_elab_kinds: rustc_hash::FxHashSet<String>,
+    config: BuildConfig,
+}
+
+/// The file build's configuration the publisher's thread holds in its thread-locals, which a module thread takes.
+struct BuildConfig {
+    imports: Option<Vec<String>>,
+    startup_roots: Option<Vec<String>>,
+    running_program: bool,
+    build_modules: rustc_hash::FxHashSet<String>,
+    toolchain_renames: Vec<(String, serde_json::Value, serde_json::Value)>,
+    dependency_images: FxHashMap<String, DependencyImage>,
+    precompiled: (rustc_hash::FxHashSet<String>, FxHashMap<String, std::path::PathBuf>),
+}
+
+impl BuildConfig {
+    fn of_thread() -> Self {
+        BuildConfig {
+            imports: IMPORTS.with(|v| v.borrow().clone()),
+            startup_roots: STARTUP_ROOTS.with(|v| v.borrow().clone()),
+            running_program: RUNNING_PROGRAM.with(|v| v.get()),
+            build_modules: BUILD_MODULES.with(|v| v.borrow().clone()),
+            toolchain_renames: TOOLCHAIN_RENAMES.with(|v| v.borrow().clone()),
+            dependency_images: DEPENDENCY_IMAGES.with(|v| v.borrow().clone()),
+            precompiled: precompiled::config(),
+        }
+    }
+
+    fn install(&self) {
+        IMPORTS.with(|v| *v.borrow_mut() = self.imports.clone());
+        STARTUP_ROOTS.with(|v| *v.borrow_mut() = self.startup_roots.clone());
+        RUNNING_PROGRAM.with(|v| v.set(self.running_program));
+        BUILD_MODULES.with(|v| *v.borrow_mut() = self.build_modules.clone());
+        TOOLCHAIN_RENAMES.with(|v| *v.borrow_mut() = self.toolchain_renames.clone());
+        DEPENDENCY_IMAGES.with(|v| *v.borrow_mut() = self.dependency_images.clone());
+        precompiled::set_precompiled(self.precompiled.0.iter().cloned());
+        precompiled::set_natives(self.precompiled.1.iter().map(|(m, f)| (m.clone(), f.clone())));
+    }
 }
 
 pub(crate) fn seal_runtime(publisher: &leap_sys::generation::Publisher, e: &mut Elab<crate::meta::Meta>) -> SealedRuntime {
@@ -7818,12 +7861,14 @@ pub(crate) fn seal_runtime(publisher: &leap_sys::generation::Publisher, e: &mut 
     SealedRuntime {
         shell: publisher.sealed(&*meta),
         term_elab_kinds: TERM_ELAB_KINDS.with(|m| m.borrow().clone()),
+        config: BuildConfig::of_thread(),
     }
 }
 
 /// The calling module thread's runtime over the publisher's sealed one, installed for the thread until the lifetime is
 /// dropped; as a lane's after `layer_for_lane`.
 pub(crate) fn install_module_runtime(sealed: &'static SealedRuntime) -> lend::WorkerRuntimeLifetime {
+    sealed.config.install();
     TERM_ELAB_KINDS.with(|m| *m.borrow_mut() = sealed.term_elab_kinds.clone());
     let rt = &sealed.shell.get().rt;
     let meta = Meta { rt: Rt::view_at(rt, MetaHost::view(&rt.host)) };

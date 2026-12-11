@@ -151,6 +151,7 @@ impl<T: 'static> Shell<T> {
 
 impl Publisher {
     pub fn new() -> Self {
+        crate::allocator::hold_published_pages();
         Self { generations: Generations::new(), _thread: std::marker::PhantomData }
     }
 

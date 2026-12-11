@@ -536,8 +536,14 @@ void* leap_allocator_pub_alloc_pages(size_t size) {
 // Memory rule 1: release unreachable whole dedicated pages in `pub_arena` back to the OS via
 // `MADV_DONTNEED` + `PROT_NONE`, retiring them from write-watch tracking first. Existing forked
 // lanes retain their own page-table mappings of the old physical pages until they exit.
+// Set once a publisher dispatches modules to threads ([`leap_allocator_hold_published_pages`]): a module thread in this
+// address space may still read a page the publisher no longer reaches, so no page is released immediately.
+static bool pub_pages_held = false;
+
+void leap_allocator_hold_published_pages(void) { pub_pages_held = true; }
+
 void leap_allocator_pub_release_pages(uintptr_t addr, size_t size) {
-    if (size == 0) return;
+    if (size == 0 || pub_pages_held) return;
     if (pub_base == 0 || priv_base == 0) {
         fprintf(stderr, "leap: pub_release_pages called before publish arena init\n");
         abort();
@@ -806,10 +812,12 @@ size_t leap_allocator_module_arena_used(uintptr_t base) {
 }
 
 // A module thread freeing what is not its own: a pointer of the publisher's private arena is a stale one.
+// Reports where, with the stack (Rust), and aborts.
+void leap_allocator_module_free_foreign_report(uintptr_t addr);
+
 static void module_free_foreign(uintptr_t a) {
     if (priv_base != 0 && a >= priv_base && a < priv_end) {
-        fprintf(stderr, "leap: a module thread frees the publisher's private %p\n", (void*)a);
-        abort();
+        leap_allocator_module_free_foreign_report(a);
     }
 }
 

@@ -80,6 +80,7 @@ unsafe extern "C" {
     safe fn leap_allocator_after_fork_parent();
     safe fn leap_allocator_after_fork();
     safe fn leap_allocator_join_fresh_heap();
+    safe fn leap_allocator_hold_published_pages();
     safe fn leap_allocator_module_arena_new(out_base: *mut usize, out_end: *mut usize) -> bool;
     safe fn leap_allocator_module_arena_enter(base: usize, end: usize);
     safe fn leap_allocator_module_arena_leave();
@@ -174,6 +175,20 @@ thread_local! {
 #[inline(always)]
 pub fn in_module_thread() -> bool {
     MODULE_ARENA.with(|a| a.get().0 != 0)
+}
+
+/// A module thread freeing the publisher's private `addr`: a stale pointer, reported with the stack that freed it.
+#[unsafe(no_mangle)]
+extern "C" fn leap_allocator_module_free_foreign_report(addr: usize) {
+    eprintln!("leap: a module thread frees the publisher's private {addr:#x}\n{}", std::backtrace::Backtrace::force_capture());
+    std::process::abort();
+}
+
+/// From now on, publish-arena pages are kept when released ([`pub_release_pages`]): threads of this process read sealed
+/// generations, which a page the publisher no longer reaches may still belong to. Reclamation of retired storage is
+/// what replaces the release.
+pub fn hold_published_pages() {
+    leap_allocator_hold_published_pages();
 }
 
 /// A module's arena: every allocation of the threads that work for the module, unmapped whole when it is dropped,

@@ -28,6 +28,12 @@ thread_local! {
 /// The shared library of the link inputs of each module's library (`moreLinkObjs`, `moreLinkLibs`, `extern_lib`s), which
 /// its native code links as Lake links them into the library's shared library: loaded, its symbols global, before the
 /// module's code.
+/// The modules Lake precompiles and their native files, as this thread has them: what a module thread takes from the
+/// publisher's.
+pub(crate) fn config() -> (FxHashSet<String>, rustc_hash::FxHashMap<String, std::path::PathBuf>) {
+    (PRECOMPILED.with(|p| p.borrow().clone()), NATIVES.with(|n| n.borrow().clone()))
+}
+
 pub fn set_natives(files: impl IntoIterator<Item = (String, std::path::PathBuf)>) {
     NATIVES.with(|n| *n.borrow_mut() = files.into_iter().collect());
 }

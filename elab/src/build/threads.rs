@@ -72,15 +72,24 @@ impl Cx {
     }
 }
 
+/// A value the publisher made, as the module thread's own: a copy in the module's arena. The publisher's stays in its
+/// heap, which no module thread frees into.
+fn adopt<T: Clone>(value: T) -> T {
+    let own = value.clone();
+    std::mem::forget(value);
+    own
+}
+
 /// Build the dispatched module on the calling thread, which works for it (its arena and overlay entered).
 pub(super) fn run(d: Dispatch, shared: &ModuleShared<'_>) {
     let Dispatch { lane, lanes, module, kernel, work, out, checkpoints, sealed } = d;
+    let (kernel, work, out, checkpoints) = (kernel.map(adopt), adopt(work), adopt(out), adopt(checkpoints));
     sealed.enter(|s| {
         crate::parse::tokens::TokenStr::enter_module(&s.tokens);
         crate::elab::hygiene::enter_module(&s.hygiene);
         crate::elab::stx_tmpl::enter_module(&s.stx_tmpl);
         let _runtime = crate::elab::lean_meta::install_module_runtime(&s.runtime);
-        crate::elab::lean_meta::note_inherited_images();
+        crate::elab::lean_meta::count_inherited_images();
         let layout = shared.layout;
         let mut cx = Cx::view(s.cx.get(), out.clone(), &layout.names[module], layout.stock[module]);
         let mut held = Held::view(s.held.get());

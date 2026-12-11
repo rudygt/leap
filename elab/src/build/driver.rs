@@ -679,7 +679,7 @@ fn build_with(
         }
         let track_mem = std::env::var_os("LEAP_PROFILE_BUILD").is_some() || !matches!(inputs, super::Inputs::Plan { .. });
         // The publisher, when the build builds its modules on threads of this process rather than in lanes' processes.
-        let publisher = leap_sys::generation::Publisher::new();
+        let publisher = super::threads::threads().map(|_| leap_sys::generation::Publisher::new());
         let module_shared = ModuleShared {
             app: &app,
             base: &base,
@@ -696,7 +696,7 @@ fn build_with(
             toolchain,
             top_out,
         };
-        let threads = super::threads::threads().map(|_| recovery::Threads { publisher: &publisher, shared: &module_shared });
+        let threads = publisher.as_ref().map(|publisher| recovery::Threads { publisher, shared: &module_shared });
         let (index, save_learning) = match recovery::fork_lanes(lanes, out, shared, track_mem, &mut zygote, threads) {
             recovery::Fork::Parent(code) => {
                 leap_sys::allocator::set_zygote_default_shared();
