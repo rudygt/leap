@@ -300,7 +300,7 @@ fn build_with(
     let targets: Vec<_> = (full_deps..layout.names.len()).filter(|&k| selected[k]).map(|k| layout.names[k].as_str()).collect();
     let deps = out.join("deps");
     std::fs::create_dir_all(&deps).expect("create OUT/deps");
-    let (mut settings, leap_only, olean_only) = match inputs {
+    let (settings, leap_only, olean_only) = match inputs {
         super::Inputs::Stock { project, .. } => (super::options::resolve(project, lake_workspace, &targets), false, false),
         super::Inputs::Plan { plan, .. } => {
             let rows = super::plan::Plan::load(plan);

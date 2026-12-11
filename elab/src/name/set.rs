@@ -95,11 +95,6 @@ impl NameSet {
         }
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn view(sealed: &'static Self) -> Self {
-        Self { dir: Shared::view(&sealed.dir), overflow: sealed.overflow.as_ref().map(|o| Box::new(FrozenMap::view(o))) }
-    }
-
     #[inline]
     fn get_page(&self, page_idx: u32) -> Option<&Shared<BitPage>> {
         if page_idx < DENSE_PAGE_LIMIT {
