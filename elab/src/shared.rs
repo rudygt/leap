@@ -47,9 +47,9 @@ impl<T: Clone + 'static> Clone for Shared<T> {
     fn clone(&self) -> Self {
         match self {
             Self::Live(rc) => {
-                if leap_sys::allocator::zygote_routing() {
-                    let _shared = leap_sys::allocator::enter_zygote_shared();
-                    let _kind = leap_sys::allocator::enter_pub_kind(leap_sys::allocator::PUB_KIND_CLONE);
+                if leap_sys::allocator::zygote_routing() || in_zygote_mode() {
+                    let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+                    let _kind = leap_sys::allocator::zygote_routing().then(|| leap_sys::allocator::enter_pub_kind(leap_sys::allocator::PUB_KIND_CLONE));
                     let p0 = if leap_sys::allocator::pub_trace() { leap_sys::allocator::pub_used_bytes() } else { 0 };
                     let out = Self::Frozen(Box::leak(Box::new((**rc).clone())));
                     if leap_sys::allocator::pub_trace() {
@@ -221,11 +221,11 @@ impl<T: 'static> From<T> for Shared<T> {
     }
 }
 impl<T: 'static> Shared<T> {
-    /// Create an immutable `Shared` value that is frozen directly in `pub_arena` when publishing
-    /// in zygote mode, so subsequent DAG/tree clones copy only a reference (0 bytes).
+    /// Create an immutable `Shared` value that is frozen directly when publishing in zygote mode
+    /// (both with `zygote_routing()` on and in M1a with routing off), so subsequent clones copy only a reference.
     #[inline]
     pub fn immutable(value: T) -> Self {
-        if in_zygote_mode() && leap_sys::allocator::in_publish_mode() {
+        if in_zygote_mode() && (!leap_sys::allocator::zygote_routing() || leap_sys::allocator::in_publish_mode()) {
             Self::Frozen(Box::leak(Box::new(value)))
         } else {
             Self::from(value)
@@ -273,11 +273,11 @@ impl<T: 'static> Shared<T> {
     /// In the zygote, before the value is handed out by `clone`: frozen in the publish arena, so that its clones copy a
     /// reference and a live value's count, on a page lanes map, is not written again. Elsewhere it changes nothing.
     pub fn publish(&mut self) where T: Clone {
-        if !in_zygote_mode() || !leap_sys::allocator::zygote_routing() { return; }
+        if !in_zygote_mode() { return; }
         match self {
             Self::Live(rc) => {
                 let frozen: &'static T = {
-                    let _shared = leap_sys::allocator::enter_zygote_shared();
+                    let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
                     Box::leak(Box::new((**rc).clone()))
                 };
                 let Self::Live(rc) = std::mem::replace(self, Self::Frozen(frozen)) else { unreachable!() };

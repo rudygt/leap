@@ -2443,14 +2443,15 @@ impl Info {
     pub fn freeze_for_share(&mut self) {
         self.big_lits.freeze();
         self.simp_sets.freeze();
-        if let Some(m) = self.simp_data.unique_mut() {
-            for s in m.values_mut() {
-                if !s.is_frozen() {
-                    s.freeze_with(SimpSet::layer_for_publish);
+        if !self.simp_data.is_frozen() {
+            self.simp_data.freeze_with(|m| {
+                for s in m.values_mut() {
+                    if !s.is_frozen() {
+                        s.freeze_with(SimpSet::layer_for_publish);
+                    }
                 }
-            }
+            });
         }
-        self.simp_data.freeze_in_lane();
         self.saved_simp.freeze();
         self.simprocs.freeze();
         self.red.layer_for_lane();

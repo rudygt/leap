@@ -1029,6 +1029,9 @@ pub struct LazyStructural {
 }
 
 const CONSTANT_CHUNK: usize = 256;
+const CONSTANT_BLOCK_SHIFT: usize = 6;
+const CONSTANT_BLOCK_LEN: usize = 1 << CONSTANT_BLOCK_SHIFT;
+const CONSTANT_BLOCK_MASK: usize = CONSTANT_BLOCK_LEN - 1;
 
 #[derive(Clone)]
 enum ConstChunk {
@@ -1047,11 +1050,31 @@ impl std::ops::Deref for ConstChunk {
     }
 }
 
+#[derive(Clone)]
+enum ConstBlock {
+    Live(Arc<[OnceLock<ConstChunk>]>),
+    Frozen(&'static [OnceLock<ConstChunk>]),
+}
+
+impl std::ops::Deref for ConstBlock {
+    type Target = [OnceLock<ConstChunk>];
+    #[inline]
+    fn deref(&self) -> &[OnceLock<ConstChunk>] {
+        match self {
+            Self::Live(a) => a,
+            Self::Frozen(s) => s,
+        }
+    }
+}
+
+/// 2-level constant chunk directory: full 64-chunk blocks stay frozen (`&'static`), so epoch
+/// transitions copy at most `< 64` tail slots (~2 KiB) instead of the entire 2,300+ slot vector.
 #[derive(Clone, Default)]
 struct ConstantPrefix {
-    chunks: Arc<Vec<OnceLock<ConstChunk>>>,
+    blocks: Vec<ConstBlock>,
+    tail: Arc<Vec<OnceLock<ConstChunk>>>,
     len: usize,
-    frozen_chunks: usize,
+    frozen_tail: usize,
 }
 
 impl ConstantPrefix {
@@ -1059,39 +1082,92 @@ impl ConstantPrefix {
         ConstChunk::Live((0..CONSTANT_CHUNK).map(|_| OnceLock::new()).collect::<Vec<_>>().into())
     }
     #[inline]
+    fn chunk_cell(&self, chunk_idx: usize) -> &OnceLock<ConstChunk> {
+        let blk = chunk_idx >> CONSTANT_BLOCK_SHIFT;
+        let off = chunk_idx & CONSTANT_BLOCK_MASK;
+        if blk < self.blocks.len() {
+            &self.blocks[blk][off]
+        } else {
+            &self.tail[off]
+        }
+    }
+    #[inline]
     fn get_slot(&self, index: usize) -> Option<&OnceLock<Box<Const>>> {
         assert!(index < self.len, "constant outside the published prefix");
-        let chunk = self.chunks[index / CONSTANT_CHUNK].get()?;
+        let chunk = self.chunk_cell(index / CONSTANT_CHUNK).get()?;
         Some(&chunk[index % CONSTANT_CHUNK])
     }
     #[inline]
     fn slot(&self, index: usize) -> &OnceLock<Box<Const>> {
         assert!(index < self.len, "constant outside the published prefix");
-        let chunk = self.chunks[index / CONSTANT_CHUNK].get_or_init(Self::alloc_chunk);
+        let chunk = self.chunk_cell(index / CONSTANT_CHUNK).get_or_init(Self::alloc_chunk);
         &chunk[index % CONSTANT_CHUNK]
     }
     #[inline]
     fn at(&self, index: usize) -> &Const {
         self.get_slot(index).and_then(|s| s.get()).expect("published constant")
     }
+    fn push_chunk_slot(&mut self) {
+        if self.tail.len() == CONSTANT_BLOCK_LEN {
+            let mut old_tail = std::mem::take(&mut self.tail);
+            let mut cells: Vec<OnceLock<ConstChunk>> = Vec::with_capacity(CONSTANT_BLOCK_LEN);
+            if let Some(vec) = Arc::get_mut(&mut old_tail) {
+                cells.append(vec);
+            } else {
+                for cell in old_tail.iter() {
+                    let next = OnceLock::new();
+                    if let Some(chunk) = cell.get() {
+                        let _ = next.set(chunk.clone());
+                    }
+                    cells.push(next);
+                }
+            }
+            for cell in &mut cells {
+                if let Some(ConstChunk::Live(a)) = cell.get() {
+                    let leaked: &'static Arc<[OnceLock<Box<Const>>]> = Box::leak(Box::new(Arc::clone(a)));
+                    *cell = OnceLock::from(ConstChunk::Frozen(&leaked[..]));
+                }
+            }
+            let block = if leap_sys::allocator::zygote_routing() || crate::shared::in_zygote_mode() {
+                let leaked: &'static [OnceLock<ConstChunk>] = Box::leak(cells.into_boxed_slice());
+                ConstBlock::Frozen(leaked)
+            } else {
+                ConstBlock::Live(cells.into())
+            };
+            self.blocks.push(block);
+            self.frozen_tail = 0;
+        }
+        Arc::make_mut(&mut self.tail).push(OnceLock::new());
+    }
+    fn iter_chunk_cells(&self) -> impl Iterator<Item = &OnceLock<ConstChunk>> {
+        self.blocks.iter().flat_map(|b| b.iter()).chain(self.tail.iter())
+    }
     fn freeze_for_fork(&mut self) {
-        let start = self.frozen_chunks.min(self.chunks.len());
-        let has_live = self.chunks[start..].iter().any(|c| matches!(c.get(), Some(ConstChunk::Live(_))));
+        for block in &mut self.blocks {
+            if let ConstBlock::Live(a) = block {
+                let leaked: &'static Arc<[OnceLock<ConstChunk>]> = Box::leak(Box::new(Arc::clone(a)));
+                *block = ConstBlock::Frozen(&leaked[..]);
+            }
+        }
+        let start = self.frozen_tail.min(self.tail.len());
+        let has_live = self.tail[start..].iter().any(|c| matches!(c.get(), Some(ConstChunk::Live(_))));
         if has_live {
-            let chunks = Arc::make_mut(&mut self.chunks);
-            for cell in &mut chunks[start..] {
+            let tail = Arc::make_mut(&mut self.tail);
+            for cell in &mut tail[start..] {
                 if let Some(ConstChunk::Live(a)) = cell.get() {
                     let leaked: &'static Arc<[OnceLock<Box<Const>>]> = Box::leak(Box::new(Arc::clone(a)));
                     *cell = OnceLock::from(ConstChunk::Frozen(&leaked[..]));
                 }
             }
         }
-        while self.frozen_chunks < self.chunks.len() && matches!(self.chunks[self.frozen_chunks].get(), Some(ConstChunk::Frozen(_))) {
-            self.frozen_chunks += 1;
+        while self.frozen_tail < self.tail.len() && matches!(self.tail[self.frozen_tail].get(), Some(ConstChunk::Frozen(_))) {
+            self.frozen_tail += 1;
         }
     }
     fn layer_for_lane(&mut self) {
-        let mut fresh_chunks: Vec<OnceLock<ConstChunk>> = self.chunks.iter().map(|cell| {
+        let fresh_blocks = self.blocks.clone();
+        let old_blocks = std::mem::replace(&mut self.blocks, fresh_blocks);
+        let mut fresh_tail: Vec<OnceLock<ConstChunk>> = self.tail.iter().map(|cell| {
             let next = OnceLock::new();
             if let Some(chunk) = cell.get() {
                 let _ = next.set(chunk.clone());
@@ -1100,8 +1176,10 @@ impl ConstantPrefix {
         }).collect();
         let rem = self.len % CONSTANT_CHUNK;
         if rem > 0 {
-            let last_idx = self.len / CONSTANT_CHUNK;
-            if let Some(old_chunk) = fresh_chunks[last_idx].get() {
+            let last_chunk = self.len / CONSTANT_CHUNK;
+            let blk = last_chunk >> CONSTANT_BLOCK_SHIFT;
+            let off = last_chunk & CONSTANT_BLOCK_MASK;
+            if blk == self.blocks.len() && let Some(old_chunk) = fresh_tail[off].get() {
                 let new_chunk: Arc<[OnceLock<Box<Const>>]> = (0..CONSTANT_CHUNK).map(|i| {
                     let slot = OnceLock::new();
                     if i < rem && let Some(c) = old_chunk[i].get() {
@@ -1109,11 +1187,12 @@ impl ConstantPrefix {
                     }
                     slot
                 }).collect::<Vec<_>>().into();
-                fresh_chunks[last_idx] = OnceLock::from(ConstChunk::Live(new_chunk));
+                fresh_tail[off] = OnceLock::from(ConstChunk::Live(new_chunk));
+                self.frozen_tail = self.frozen_tail.min(off);
             }
         }
-        let old = std::mem::replace(&mut self.chunks, Arc::new(fresh_chunks));
-        std::mem::forget(old);
+        let old_tail = std::mem::replace(&mut self.tail, Arc::new(fresh_tail));
+        std::mem::forget((old_blocks, old_tail));
     }
 }
 
@@ -1156,21 +1235,30 @@ impl LocalMeta {
 #[derive(Default)]
 struct LocalConstants {
     prefix: ConstantPrefix,
-    /// Fixed-size chunks of packed 12-byte `LocalMeta` records (eliminates doubling slack).
-    meta_chunks: Vec<Vec<LocalMeta>>,
-    wide_lparams: rustc_hash::FxHashMap<usize, u32>,
+    /// Fixed-size 64-entry persistent chunks of packed 12-byte `LocalMeta` records (zero-copy across forks and epochs).
+    meta: crate::shared::AppendVec<LocalMeta>,
+    wide_lparams: crate::shared::FrozenMap<usize, u32>,
     epoch: u64,
 }
 
 impl LocalConstants {
+    fn freeze_for_fork(&mut self) {
+        self.prefix.freeze_for_fork();
+        self.meta.freeze();
+        self.wide_lparams.freeze();
+    }
+
+    fn freeze_incremental(&mut self) {
+        self.prefix.freeze_for_fork();
+        self.meta.layer_for_lane();
+        self.wide_lparams.layer_for_lane();
+    }
+
     fn layer_for_lane(&mut self) {
         self.prefix.layer_for_lane();
-        let fresh_meta: Vec<Vec<LocalMeta>> = self.meta_chunks.clone();
-        let old_meta = std::mem::replace(&mut self.meta_chunks, fresh_meta);
-        let fresh_wide = self.wide_lparams.clone();
-        let old_wide = std::mem::replace(&mut self.wide_lparams, fresh_wide);
+        self.meta.layer_for_lane();
+        self.wide_lparams.layer_for_lane();
         self.epoch = leap_sys::allocator::publish_epoch();
-        std::mem::forget((old_meta, old_wide));
     }
 
     fn ensure_epoch(&mut self) {
@@ -1179,26 +1267,6 @@ impl LocalConstants {
             if self.epoch < cur {
                 let _shared = leap_sys::allocator::enter_zygote_shared();
                 self.prefix.layer_for_lane();
-                if self.meta_chunks.capacity() > 0 {
-                    let cap = self.meta_chunks.len() + 1;
-                    let mut old_outer = std::mem::replace(&mut self.meta_chunks, Vec::with_capacity(cap));
-                    let last = old_outer.len().saturating_sub(1);
-                    for (i, chunk) in old_outer.drain(..).enumerate() {
-                        if i == last && chunk.len() < LOCAL_META_CHUNK {
-                            let cloned = chunk.clone();
-                            self.meta_chunks.push(cloned);
-                            std::mem::forget(chunk);
-                        } else {
-                            self.meta_chunks.push(chunk);
-                        }
-                    }
-                    std::mem::forget(old_outer);
-                }
-                if self.wide_lparams.capacity() > 0 {
-                    let fresh_wide = self.wide_lparams.clone();
-                    let old_wide = std::mem::replace(&mut self.wide_lparams, fresh_wide);
-                    std::mem::forget(old_wide);
-                }
                 self.epoch = cur;
             }
         }
@@ -1208,7 +1276,7 @@ impl LocalConstants {
         self.ensure_epoch();
         let index = self.prefix.len;
         if index % CONSTANT_CHUNK == 0 {
-            Arc::make_mut(&mut self.prefix.chunks).push(OnceLock::new());
+            self.prefix.push_chunk_slot();
         }
         self.prefix.len += 1;
         index
@@ -1216,20 +1284,16 @@ impl LocalConstants {
 
     #[inline]
     fn push_meta(&mut self, index: usize, name: Name, mod_idx: u32, const_idx: u32, lparams: u32) {
-        self.ensure_epoch();
         let (meta, wide) = LocalMeta::new(name, mod_idx, const_idx, lparams);
         if wide {
             self.wide_lparams.insert(index, lparams);
         }
-        if index % LOCAL_META_CHUNK == 0 {
-            self.meta_chunks.push(Vec::new());
-        }
-        self.meta_chunks[index / LOCAL_META_CHUNK].push(meta);
+        self.meta.push(meta);
     }
 
     #[inline]
     fn meta_at(&self, index: usize) -> LocalMeta {
-        self.meta_chunks[index / LOCAL_META_CHUNK][index % LOCAL_META_CHUNK]
+        self.meta[index]
     }
 
     fn push(&mut self, constant: Const) {
@@ -1518,7 +1582,7 @@ impl Env {
     /// the local constants, and in the lane's own cache; and the bytes of one.
     pub fn census_decoded(&self) -> ([usize; 3], usize) {
         let imported = self.imported.decoded.iter().filter(|p| p.get().is_some()).count();
-        let local = self.consts.prefix.chunks.iter().flat_map(|c| c.get().into_iter().flat_map(|c| c.iter())).take(self.consts.prefix.len)
+        let local = self.consts.prefix.iter_chunk_cells().flat_map(|c| c.get().into_iter().flat_map(|c| c.iter())).take(self.consts.prefix.len)
             .filter(|c| c.get().is_some()).count();
         let lane = self.lane_decoded.as_ref().map_or(0, |l| l.filled.get());
         ([imported, local, lane], std::mem::size_of::<Const>())
@@ -1555,7 +1619,7 @@ impl Env {
     /// Enable per-lane side caches for lazy decoding after `fork()` so lanes do not CoW inherited zygote slot arrays.
     /// Freeze shared metadata maps in the zygote before `fork()`.
     pub fn freeze_for_fork(&mut self) {
-        self.consts.prefix.freeze_for_fork();
+        self.consts.freeze_for_fork();
         for i in self.frozen_mapped..self.mapped.len() {
             self.mapped[i].freeze();
         }
@@ -1582,17 +1646,20 @@ impl Env {
 
     /// Freeze only newly appended write-once constant chunks and mapped modules in the zygote.
     pub fn freeze_incremental(&mut self) {
-        self.consts.prefix.freeze_for_fork();
+        self.consts.freeze_incremental();
         for i in self.frozen_mapped..self.mapped.len() {
             self.mapped[i].freeze();
         }
         self.frozen_mapped = self.mapped.len();
-        if let Some(vec) = self.zygote_index.unique_mut() {
-            for slot in vec.iter_mut().flatten() {
-                slot.freeze();
-            }
+        if !self.zygote_index.is_frozen() {
+            self.zygote_index.freeze_with(|vec| {
+                for slot in vec.iter_mut().flatten() {
+                    if !slot.is_frozen() {
+                        slot.freeze();
+                    }
+                }
+            });
         }
-        self.zygote_index.freeze();
         self.lane_index_overrides.layer_for_lane();
         self.repeated.layer_for_publish_values(|v| v.layer_for_lane());
         self.kernel_only.layer_for_lane();
@@ -3213,7 +3280,6 @@ mod structural_source_tests {
             lc.push_lazy(Name(i as u32 + 1), ((i % 999) as u32, i as u32), lparams);
         }
         assert_eq!(lc.len(), LOCAL_META_CHUNK + 17);
-        assert_eq!(lc.meta_chunks.len(), 2);
         assert_eq!(lc.name_at(0), Name(1));
         assert_eq!(lc.lparam_count(3), 0);
         assert_eq!(lc.lparam_count(5), 254);

@@ -628,8 +628,25 @@ mod tests {
         None
     }
 
+    fn run_in_single_thread_subproc(test_name: &str) -> bool {
+        if std::env::var_os("LEAP_SYS_FORK_TEST_CHILD").is_some() {
+            return false;
+        }
+        let exe = std::env::current_exe().expect("current test exe");
+        let status = std::process::Command::new(exe)
+            .env("LEAP_SYS_FORK_TEST_CHILD", "1")
+            .args(["--exact", test_name, "--test-threads=1"])
+            .status()
+            .expect("spawn single-threaded fork test");
+        assert!(status.success(), "{test_name} failed in single-threaded subprocess: {status}");
+        true
+    }
+
     #[test]
     fn pub_release_pages_preserves_parked_lane_and_publishes_replacement() {
+        if run_in_single_thread_subproc("allocator::tests::pub_release_pages_preserves_parked_lane_and_publishes_replacement") {
+            return;
+        }
         // Isolate `freeze_base()` in a forked child so other tests in this process stay untouched.
         let zpid = match crate::process::fork_child_pidfd("mem-rule1-zygote").expect("fork zygote") {
             Some((pid, _pidfd)) => pid,
@@ -730,6 +747,9 @@ mod tests {
 
     #[test]
     fn pub_census_tracks_live_mixed_and_dead_pages() {
+        if run_in_single_thread_subproc("allocator::tests::pub_census_tracks_live_mixed_and_dead_pages") {
+            return;
+        }
         #[inline(never)]
         fn alloc_dead_and_released() {
             {
