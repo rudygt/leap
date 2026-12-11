@@ -2655,22 +2655,36 @@ impl Info {
             std::mem::forget((old_sets, old_data));
         }
         self.simp_sets = mapped;
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         let delta = self.simp_restage_delta.take().unwrap_or_default();
-        for item in delta {
+        for item in &delta {
             match item {
                 SimpDelta::Thm(set, thm) => {
                     let simp_sets = self.simp_sets.clone();
-                    let flat = simp_sets.get(&set);
-                    self.simp_data.entry(set).or_default().add_thm(flat, thm);
+                    let flat = simp_sets.get(set);
+                    // `delta` entries were cloned under `enter_zygote_private` (`MADV_DONTFORK`), so re-clone
+                    // into `pub_arena` before storing in published `simp_data`.
+                    let pub_thm = thm.clone();
+                    assert!(
+                        !leap_sys::allocator::is_priv_ptr(pub_thm.keys.as_ptr() as *const u8),
+                        "finish_async_restage_simp: SimpThm.keys points into priv_arena"
+                    );
+                    self.simp_data.entry(*set).or_default().add_thm(flat, pub_thm);
                 }
                 SimpDelta::Unfold(set, entry) => {
-                    self.simp_data.entry(set).or_default().unfold.push_back(entry);
+                    self.simp_data.entry(*set).or_default().unfold.push_back(*entry);
                 }
                 SimpDelta::UnfoldThms(set, unfold, thms, module) => {
-                    self.simp_data.entry(set).or_default().unfold_thms.entry_or_default(unfold).push((thms, module));
+                    let pub_thms = thms.clone();
+                    assert!(
+                        !leap_sys::allocator::is_priv_ptr(pub_thms.as_ptr() as *const u8),
+                        "finish_async_restage_simp: SimpUnfoldThms points into priv_arena"
+                    );
+                    self.simp_data.entry(*set).or_default().unfold_thms.entry_or_default(*unfold).push((pub_thms, *module));
                 }
             }
         }
+        drop(delta);
     }
 
     pub fn abort_async_restage_simp(&mut self) {
