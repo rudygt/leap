@@ -348,12 +348,12 @@ fn lowering_inlines_a_matcher_lean_code_registers() {
 }
 
 /// A build module's declarations reach the interpreter only of modules whose environment holds them, however many lanes
-/// used them before. Module `A` declares `Shared.f`; its importer `L` runs it, so the zygote maps `A`'s IR before it forks
-/// the rest into its read-only pack, and the importer `I` runs it from there, mapping none of its own. `O`, which imports neither, declares a `Shared.f` of its own and
-/// runs it and a caller of it, and `N` finds no `Shared.f`; each as stock, whose compile of each module holds only the
-/// modules it imports, as no one environment holds `A` and `O`. `L` and `I` run first, so `O`'s process inherits what
-/// the zygote took from `I`'s: a zygote that bound `A`'s `Shared.f` by name would run it in `O`. The functions are
-/// `noinline`, so their calls go by name.
+/// used them before. Module `A` declares `Shared.f`; its importer `L` runs it, so the zygote maps `A`'s IR before it
+/// forks the rest into its read-only pack, and the importer `I` runs it from there, mapping none of its own. `O`, which
+/// imports neither, declares a `Shared.f` of its own and runs it and a caller of it, and `N` finds no `Shared.f`; each
+/// as stock, whose compile of each module holds only the modules it imports, as no one environment holds `A` and `O`.
+/// `L` and `I` run first, so `O`'s process inherits what the zygote took from `I`'s: a zygote that bound `A`'s
+/// `Shared.f` by name would run it in `O`. The functions are `noinline`, so their calls go by name.
 #[test]
 fn a_build_module_s_declarations_reach_only_its_importers() {
     // A lane takes the ready module that heads the most source: `L` and `I` before the others.
