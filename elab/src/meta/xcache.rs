@@ -90,6 +90,16 @@ impl LayeredSet {
         }
         std::mem::forget(std::mem::take(&mut self.own));
     }
+
+    /// A module thread's set over the publisher's as sealed.
+    fn view(sealed: &'static Self) -> Self {
+        Self {
+            base: crate::shared::Shared::view(&sealed.base),
+            zygote: sealed.zygote.as_ref().map(crate::shared::Shared::view),
+            own: Default::default(),
+            frozen: true,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -926,6 +936,22 @@ impl XCache {
             std::mem::take(&mut self.shape_toks),
         );
         std::mem::forget(old);
+    }
+    /// A module thread's cache over the publisher's as sealed: its instance tables, none of its answers.
+    #[allow(dead_code)]
+    pub(crate) fn view(sealed: &'static Self) -> Self {
+        Self {
+            stored: sealed.stored,
+            red_version: sealed.red_version,
+            hidden_inst: sealed.hidden_inst,
+            inst_prefixes: LayeredSet::view(&sealed.inst_prefixes),
+            shape_generation: sealed.shape_generation,
+            scoped: LayeredSet::view(&sealed.scoped),
+            hits: sealed.hits,
+            stores: sealed.stores,
+            refused: sealed.refused,
+            ..Self::default()
+        }
     }
     /// Drop the answers stored after the first `stored` ones.
     pub(crate) fn keep_stored_by(&mut self, stored: u64) {

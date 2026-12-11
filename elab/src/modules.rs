@@ -1124,6 +1124,15 @@ impl Axioms {
         }
         std::mem::forget(self.lane.replace(fresh));
     }
+    /// A module thread's axioms over the publisher's as sealed, with a side cache of its own.
+    fn view(sealed: &'static Self) -> Self {
+        Self {
+            base: crate::shared::Shared::view(&sealed.base),
+            deferred: sealed.deferred.as_ref().map(crate::shared::FrozenRc::view),
+            cache: crate::shared::FrozenRc::view(&sealed.cache),
+            lane: Some(crate::shared::FrozenRc::from(AxiomCache::default())),
+        }
+    }
     /// Return the cached axiom view of constant `i`, or materialize `c.exported_axiom()` lazily without
     /// mutating inherited zygote pages in a forked lane. Callers must already have confirmed `Exported::Axiom`.
     #[inline]
@@ -1839,6 +1848,28 @@ impl Modules {
             (std::mem::take(&mut self.closures), std::mem::take(&mut self.headers))
         };
         std::mem::forget((old_closures, old_headers));
+    }
+    /// A module thread's modules over the publisher's as sealed, with closure caches of its own.
+    #[allow(dead_code)]
+    pub(crate) fn view(sealed: &'static Self) -> Self {
+        use crate::shared::{AppendVec, FrozenMap, Shared};
+        Self {
+            current: sealed.current,
+            closures: Default::default(),
+            headers: Default::default(),
+            server: Shared::view(&sealed.server),
+            names: Shared::view(&sealed.names),
+            by_name: Shared::view(&sealed.by_name),
+            imports: Shared::view(&sealed.imports),
+            is_module: Shared::view(&sealed.is_module),
+            of_const: AppendVec::view(&sealed.of_const),
+            by_module: FrozenMap::view(&sealed.by_module),
+            form: AppendVec::view(&sealed.form),
+            axioms: Axioms::view(&sealed.axioms),
+            adopted: Shared::view(&sealed.adopted),
+            adopted_bits: Shared::view(&sealed.adopted_bits),
+            state_gen: sealed.state_gen,
+        }
     }
     /// The declaration view of a file, including the declarations added by the file itself.
     pub fn visible(&self, m: u32) -> ModuleSet {
