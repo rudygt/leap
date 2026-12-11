@@ -217,15 +217,15 @@ pub struct Handles {
     applications: FxHashMap<(u32, u32), usize>,
     /// The slots of handles by store id: lasting terms', the declaration's terms' (with [`LOCAL`] set). A lasting id
     /// whose term two handles persisted to has the newer one's.
-    lasting: FxHashMap<u32, usize>,
+    lasting: crate::shared::FrozenMap<u32, usize>,
     local: FxHashMap<u32, usize>,
     term_front: TermFront,
-    lasting_lv: FxHashMap<u32, usize>,
+    lasting_lv: crate::shared::FrozenMap<u32, usize>,
     local_lv: FxHashMap<u32, usize>,
     /// `List Level` objects of level lists, owned by the cache. Projections and info trees own separate references.
-    lists: FxHashMap<u32, Obj>,
+    lists: crate::shared::FrozenMap<u32, Obj>,
     /// Literal objects of literal terms, owned likewise.
-    lits: FxHashMap<u32, Obj>,
+    lits: crate::shared::FrozenMap<u32, Obj>,
     /// Cached Lean `Expr.data` / `Level.data` words by store id, and `Name.hash` by native name,
     /// so `expr_data` / `level_data` never need to materialize child handles via `proj`.
     expr_data_cache: crate::meta::memo::IdMemo<u64>,
@@ -244,7 +244,7 @@ pub struct Handles {
     /// The slots of lasting handles and of the declaration's (index with [`LOCAL`] set), and their handles with the
     /// object fields once projected (none while the slot is free). The sweeps walk the fields' children before
     /// releasing them.
-    slots: Vec<Slot>,
+    slots: crate::shared::FrozenVec<Slot>,
     entries: Vec<Option<ExternalEntry>>,
     lane_mode: bool,
     zygote_epoch: u64,
@@ -321,6 +321,12 @@ impl Handles {
         for entry in self.entries.iter().flatten() {
             entry.freeze_for_fork(visited);
         }
+        for obj in self.lits.values() {
+            lean_rt::obj::freeze_ref(obj.borrow(), visited);
+        }
+        for obj in self.lists.values() {
+            lean_rt::obj::freeze_ref(obj.borrow(), visited);
+        }
     }
 
     pub(super) fn freeze_incremental(&mut self, visited: &mut rustc_hash::FxHashSet<usize>) {
@@ -331,17 +337,16 @@ impl Handles {
         for entry in self.lane_entries.values().flatten() {
             entry.freeze_for_fork(visited);
         }
-        for obj in self.lits.values() {
-            lean_rt::obj::freeze_ref(obj.borrow(), visited);
-        }
-        for obj in self.lists.values() {
-            lean_rt::obj::freeze_ref(obj.borrow(), visited);
-        }
     }
 
     pub(super) fn freeze_base(&mut self) {
         self.frozen_entries = self.entries.len();
         self.zygote_epoch = leap_sys::allocator::publish_epoch();
+        self.lasting.freeze();
+        self.lasting_lv.freeze();
+        self.lists.freeze();
+        self.lits.freeze();
+        self.slots.freeze();
         self.images.layer_for_lane();
         self.durable.freeze_base();
         self.reseat_for_layer();
@@ -360,27 +365,17 @@ impl Handles {
                     let old_pub = std::mem::replace(&mut self.pub_entries, fresh_pub);
                     std::mem::forget(old_pub);
                 }
-                let (lasting, lasting_lv, slots, lits, lists) = (
-                    self.lasting.clone(),
-                    self.lasting_lv.clone(),
-                    self.slots.clone(),
-                    self.lits.clone(),
-                    self.lists.clone(),
-                );
-                let old = (
-                    std::mem::replace(&mut self.lasting, lasting),
-                    std::mem::replace(&mut self.lasting_lv, lasting_lv),
-                    std::mem::replace(&mut self.slots, slots),
-                    std::mem::replace(&mut self.lits, lits),
-                    std::mem::replace(&mut self.lists, lists),
-                );
-                std::mem::forget(old);
                 self.zygote_epoch = cur;
             }
         }
     }
 
     pub(super) fn layer_for_lane(&mut self) {
+        self.lasting.layer_for_lane();
+        self.lasting_lv.layer_for_lane();
+        self.lists.layer_for_lane();
+        self.lits.layer_for_lane();
+        self.slots.layer_for_lane();
         self.images.layer_for_lane();
         self.durable.layer_for_lane();
         self.reseat_for_layer();
@@ -405,16 +400,12 @@ impl Handles {
         };
         self.lane_mode = true;
         let old_lane_entries = std::mem::replace(&mut self.lane_entries, fresh_lane_entries);
-        let (edc, ldc, nhc, lasting, lasting_lv, slots) = (
+        let (edc, ldc, nhc) = (
             self.expr_data_cache.clone(), self.level_data_cache.clone(), self.name_hash_cache.clone(),
-            self.lasting.clone(), self.lasting_lv.clone(), self.slots.clone(),
         );
         let old_edc = std::mem::replace(&mut self.expr_data_cache, edc);
         let old_ldc = std::mem::replace(&mut self.level_data_cache, ldc);
         let old_nhc = std::mem::replace(&mut self.name_hash_cache, nhc);
-        let old_lasting = std::mem::replace(&mut self.lasting, lasting);
-        let old_lasting_lv = std::mem::replace(&mut self.lasting_lv, lasting_lv);
-        let old_slots = std::mem::replace(&mut self.slots, slots);
         // Leave inherited free_lasting_slots untouched so new lasting handles allocate at fresh indices.
         let old_fls = std::mem::take(&mut self.free_lasting_slots);
         let old_term_front = std::mem::replace(&mut self.term_front, {
@@ -424,7 +415,7 @@ impl Handles {
         std::mem::forget((
             old_lane_entries, old_ld, old_apps, old_local, old_local_lv, old_conv, old_conv_held, old_alpha,
             old_lslots, old_lentries, old_fslots, old_retired, old_edc, old_ldc, old_nhc,
-            old_lasting, old_lasting_lv, old_slots, old_fls, old_term_front,
+            old_fls, old_term_front,
         ));
     }
     pub(super) fn register_export(&mut self, region: lean_rt::region::Region) {
@@ -941,7 +932,7 @@ impl Handles {
                 self.slots[i] = s;
                 i
             } else {
-                self.slots.push(s);
+                self.slots.push_back(s);
                 if !self.lane_mode {
                     self.entries.push(None);
                 }
@@ -1179,10 +1170,7 @@ fn term_slot<C: Core>(h: &mut MetaHost<C>, e: Expr) -> usize {
     }
     let lasting = h.elab_held().m.st_ref().ex.is_lasting(e);
     if !lasting { lean_rt::obj::mark_impure(); }
-    let cached = {
-        let map = if lasting { &h.hs.lasting } else { &h.hs.local };
-        map.get(&e.0).copied()
-    };
+    let cached = if lasting { h.hs.lasting.get(&e.0).copied() } else { h.hs.local.get(&e.0).copied() };
     match cached {
         Some(d) if h.hs.term_slot_cache_hit(d) => {
             if lasting || (d & LOCAL != 0) { h.hs.term_front.put(e.0, d); }
@@ -1226,10 +1214,7 @@ pub fn level<C: Core>(h: &mut MetaHost<C>, l: Level) -> Obj<lean_rt::views::Leve
     if l == crate::level::LevelStore::ZERO { return Obj::<lean_rt::views::Level>::zero_impl(); }
     let _meter = super::meters::enter(super::meters::Kind::Terms);
     let lasting = h.elab_held().m.st_ref().lv.is_lasting(l);
-    let cached = {
-        let map = if lasting { &h.hs.lasting_lv } else { &h.hs.local_lv };
-        map.get(&l.0).copied()
-    };
+    let cached = if lasting { h.hs.lasting_lv.get(&l.0).copied() } else { h.hs.local_lv.get(&l.0).copied() };
     let d = match cached {
         Some(d) if h.hs.slot_ok_for_mode(d) => d,
         _ => level_uncached(h, l, lasting),
@@ -1265,6 +1250,13 @@ fn levels<C: Core>(h: &mut MetaHost<C>, ls: Levels) -> Obj {
         l = uncounted(|| Obj::ctor(1, [u, l], 0));
     }
     if is_lasting {
+        if leap_sys::allocator::zygote_routing() {
+            let mut visited = {
+                let _priv = leap_sys::allocator::enter_zygote_private();
+                FxHashSet::default()
+            };
+            lean_rt::obj::freeze_ref(l.borrow(), &mut visited);
+        }
         h.hs.ensure_zygote_epoch();
         h.hs.lists.insert(ls.0, l.clone());
     }
@@ -1584,6 +1576,13 @@ pub(super) fn literal<C: Core>(h: &mut MetaHost<C>, e: Expr, n: E) -> Obj {
         Obj::ctor(t, [v], 0)
     });
     if lasting {
+        if leap_sys::allocator::zygote_routing() {
+            let mut visited = {
+                let _priv = leap_sys::allocator::enter_zygote_private();
+                FxHashSet::default()
+            };
+            lean_rt::obj::freeze_ref(o.borrow(), &mut visited);
+        }
         h.hs.ensure_zygote_epoch();
         h.hs.lits.insert(e.0, o.clone());
     }

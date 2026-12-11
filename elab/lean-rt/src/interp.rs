@@ -3409,7 +3409,7 @@ impl<H: Host> Rt<H> {
         }
         let routing = leap_sys::allocator::zygote_routing();
         let use_priv = routing && !self.inits.contains_key(&f);
-        let pub_before = if routing && !use_priv && leap_sys::allocator::pub_trace() {
+        let pub_before = if routing && leap_sys::allocator::pub_trace() {
             leap_sys::allocator::pub_used_bytes()
         } else {
             0
@@ -3536,6 +3536,16 @@ impl<H: Host> Rt<H> {
         );
         self.entry.set(f as usize, if shared { Entry::ConstShared(v) } else { Entry::Const(v) });
         self.learn_constant(f);
+        if routing && leap_sys::allocator::pub_trace() {
+            let delta = leap_sys::allocator::pub_used_bytes().saturating_sub(pub_before);
+            if delta >= 1024 * 1024 {
+                eprintln!(
+                    "[pub-const-big] {} (use_priv={use_priv}) +{:.2} MiB",
+                    self.fns[f as usize].name.to_string(),
+                    delta as f64 / (1024.0 * 1024.0),
+                );
+            }
+        }
         Ok(Ok(v))
     }
 
