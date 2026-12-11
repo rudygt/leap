@@ -928,6 +928,11 @@ impl<H: Host> Rt<H> {
                     .unwrap_or_else(|| self.fun_id_of(decode_name(encoded)))
             }
         };
+        // In the post-freeze zygote, avoid cloning 128+ KiB slot tables per epoch for one-off
+        // zygote-side native calls; `absorb_slots` batches slot table updates across modules.
+        if leap_sys::allocator::zygote_routing() {
+            return f;
+        }
         let native = self.fns[f as usize].native;
         let (table, i, zygote_slot) = self.slot_table_mut(slot);
         table[i + 1] = f as u64 + 1;
@@ -970,6 +975,7 @@ impl<H: Host> Rt<H> {
 
     /// Cache the constant value `v` of the slot at `slot`'s function.
     pub(crate) fn cache_constant(&mut self, slot: usize, v: u64) {
+        if leap_sys::allocator::zygote_routing() { return; }
         let (table, i, _) = self.slot_table_mut(slot);
         table[i + 2] = v;
         table[i + 3] = 1;
@@ -977,6 +983,7 @@ impl<H: Host> Rt<H> {
 
     /// Cache the callee's arity in bits 32..47 of `slot[1]` for inline `Pap`.
     pub(crate) fn cache_pap_arity(&mut self, slot: usize, arity: usize) {
+        if leap_sys::allocator::zygote_routing() { return; }
         if arity > 0 && arity <= 0xffff {
             let (table, i, _) = self.slot_table_mut(slot);
             if ((table[i + 1] >> 32) & 0xffff) == 0 {
@@ -987,6 +994,7 @@ impl<H: Host> Rt<H> {
 
     /// Mark the slot at `slot` as having run its stub once, and optionally as calling a primitive ([`PRIM_BIT`]).
     pub(crate) fn mark_slot_ran(&mut self, slot: usize, is_prim: bool) {
+        if leap_sys::allocator::zygote_routing() { return; }
         let (table, i, _) = self.slot_table_mut(slot);
         table[i + 3] = 1;
         if is_prim {

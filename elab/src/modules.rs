@@ -1527,6 +1527,7 @@ impl Modules {
     /// at (`processHeaderCore`: private for a file that is not a `module`, else server when `Elab.inServer` is set,
     /// else exported), in the order it gives them (`header.modules`).
     pub fn effective_imports(&self, m: u32) -> Vec<EffectiveImport> {
+        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
         let private_level = !self.is_module[m as usize];
         let above_exported = private_level || self.server.contains(&m);
         let mut out: Vec<EffectiveImport> = Vec::new();

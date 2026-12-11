@@ -342,6 +342,7 @@ fn restore_artifact_with_trust(
     if load_entries && !super::recovery::in_lane() {
         let entered_meta = crate::elab::lean_meta::needs_warm_module_decodes(&mut cx.e, module, has_parser_entries);
         let warmed = if entered_meta {
+            let _priv = is_zygote.then(leap_sys::allocator::enter_zygote_private);
             super::driver::enter_module_lean_meta(cx);
             cx.e.lean_meta_warm_module_parser_decodes(module, has_parser_entries)
         } else {

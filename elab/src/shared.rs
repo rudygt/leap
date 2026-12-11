@@ -1426,59 +1426,106 @@ impl<'de, K: Clone + Eq + std::hash::Hash + serde::Deserialize<'de> + 'static, V
     }
 }
 
-#[inline(always)]
-fn name_bit_has(bits: &[u64], n: crate::name::Name) -> bool {
-    let idx = n.0 as usize;
-    let w = idx >> 6;
-    w < bits.len() && (bits[w] & (1u64 << (idx & 63))) != 0
+const NAME_BIT_CHUNK_WORDS: usize = 64;
+const NAME_BIT_CHUNK_SHIFT: usize = 12; // 64 * 64 = 4096 names per 512-byte chunk
+static EMPTY_NAME_BIT_CHUNK: [u64; NAME_BIT_CHUNK_WORDS] = [0u64; NAME_BIT_CHUNK_WORDS];
+
+/// Chunked copy-on-write bitset over [`Name`] indices: setting a bit in a new publish epoch copies
+/// only one 512-byte chunk plus the small chunk-pointer directory (~1–2 KiB), rather than cloning
+/// a flat 75–400 KiB `Vec<u64>` every epoch.
+#[derive(Clone)]
+struct NameBits {
+    chunks: Shared<Vec<Shared<[u64; NAME_BIT_CHUNK_WORDS]>>>,
 }
 
-#[inline]
-fn name_bit_set(bits: &mut Shared<Vec<u64>>, n: crate::name::Name) {
-    let idx = n.0 as usize;
-    let w = idx >> 6;
-    let bit = 1u64 << (idx & 63);
-    if w < bits.len() && (bits[w] & bit) != 0 {
-        return;
+impl Default for NameBits {
+    fn default() -> Self {
+        Self { chunks: Shared::from(Vec::new()) }
     }
-    let v: &mut Vec<u64> = bits;
-    if w >= v.len() {
-        v.resize(w + 1, 0);
-    }
-    v[w] |= bit;
 }
 
-fn name_bits_from(keys: impl Iterator<Item = crate::name::Name>) -> Rc<Vec<u64>> {
-    let mut v: Vec<u64> = Vec::new();
-    for n in keys {
-        let idx = n.0 as usize;
-        let w = idx >> 6;
-        if w >= v.len() {
-            v.resize(w + 1, 0);
+impl NameBits {
+    fn from_keys(keys: impl Iterator<Item = crate::name::Name>) -> Self {
+        let mut raw: Vec<Option<[u64; NAME_BIT_CHUNK_WORDS]>> = Vec::new();
+        for n in keys {
+            let idx = n.0 as usize;
+            let c = idx >> NAME_BIT_CHUNK_SHIFT;
+            if c >= raw.len() {
+                raw.resize(c + 1, None);
+            }
+            let chunk = raw[c].get_or_insert([0u64; NAME_BIT_CHUNK_WORDS]);
+            chunk[(idx >> 6) & (NAME_BIT_CHUNK_WORDS - 1)] |= 1u64 << (idx & 63);
         }
-        v[w] |= 1u64 << (idx & 63);
+        let chunks: Vec<Shared<[u64; NAME_BIT_CHUNK_WORDS]>> = raw
+            .into_iter()
+            .map(|opt| match opt {
+                Some(arr) => Shared::from(arr),
+                None => Shared::Frozen(&EMPTY_NAME_BIT_CHUNK),
+            })
+            .collect();
+        Self { chunks: Shared::from(chunks) }
     }
-    Rc::new(v)
+
+    fn freeze_for_fork(&mut self) {
+        self.chunks.freeze_with(|chunks| {
+            for c in chunks.iter_mut() {
+                c.freeze();
+            }
+        });
+    }
+
+    fn freeze_for_lane(&mut self) {
+        self.chunks.freeze_in_lane();
+    }
+
+    #[inline(always)]
+    fn has(&self, n: crate::name::Name) -> bool {
+        let idx = n.0 as usize;
+        let c = idx >> NAME_BIT_CHUNK_SHIFT;
+        c < self.chunks.len()
+            && (self.chunks[c][(idx >> 6) & (NAME_BIT_CHUNK_WORDS - 1)] & (1u64 << (idx & 63))) != 0
+    }
+
+    #[inline]
+    fn set(&mut self, n: crate::name::Name) {
+        if self.has(n) {
+            return;
+        }
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        let idx = n.0 as usize;
+        let c = idx >> NAME_BIT_CHUNK_SHIFT;
+        let w = (idx >> 6) & (NAME_BIT_CHUNK_WORDS - 1);
+        let bit = 1u64 << (idx & 63);
+        let chunks: &mut Vec<Shared<[u64; NAME_BIT_CHUNK_WORDS]>> = &mut self.chunks;
+        if c >= chunks.len() {
+            chunks.resize_with(c + 1, || Shared::Frozen(&EMPTY_NAME_BIT_CHUNK));
+        }
+        let chunk = &mut chunks[c];
+        chunk[w] |= bit;
+        if in_zygote_mode() {
+            chunk.freeze();
+        }
+    }
 }
 
-/// A [`LayeredMap`] keyed by [`Name`] with a conservative dense bitset pre-filter (~75 KiB for 600K names),
-/// rejecting the common ~98% miss probes in one bit test without hashing or probing the underlying `FxHashMap`.
+/// A [`LayeredMap`] keyed by [`Name`] with a conservative chunked bitset pre-filter,
+/// rejecting the common ~98% miss probes in two loads without hashing or probing the underlying `FxHashMap`.
 #[derive(Clone)]
 pub struct NameBitMap<V: Clone + 'static> {
     map: LayeredMap<crate::name::Name, V>,
-    bits: Shared<Vec<u64>>,
+    bits: NameBits,
 }
 
 impl<V: Clone + 'static> Default for NameBitMap<V> {
     fn default() -> Self {
-        Self { map: LayeredMap::default(), bits: Shared::from(Vec::new()) }
+        Self { map: LayeredMap::default(), bits: NameBits::default() }
     }
 }
 
 impl<V: Clone + 'static> From<rustc_hash::FxHashMap<crate::name::Name, V>> for NameBitMap<V> {
     fn from(base: rustc_hash::FxHashMap<crate::name::Name, V>) -> Self {
-        let bits = name_bits_from(base.keys().copied());
-        Self { map: LayeredMap::from(base), bits: Shared::from((*bits).clone()) }
+        let bits = NameBits::from_keys(base.keys().copied());
+        Self { map: LayeredMap::from(base), bits }
     }
 }
 
@@ -1487,26 +1534,26 @@ impl<V: Clone + 'static> NameBitMap<V> {
     pub fn reserve_imported(&mut self) { self.map.reserve_imported(); }
     pub fn freeze_for_fork(&mut self) {
         self.map.freeze_for_fork();
-        self.bits.freeze();
+        self.bits.freeze_for_fork();
     }
-    pub fn freeze_for_lane(&mut self) { self.map.freeze_for_lane(); self.bits.freeze_in_lane(); }
+    pub fn freeze_for_lane(&mut self) { self.map.freeze_for_lane(); self.bits.freeze_for_lane(); }
     #[inline(always)]
     pub fn get(&self, key: &crate::name::Name) -> Option<&V> {
-        if !name_bit_has(&self.bits, *key) {
+        if !self.bits.has(*key) {
             return None;
         }
         self.map.get(key)
     }
     #[inline(always)]
     pub fn contains_key(&self, key: &crate::name::Name) -> bool {
-        name_bit_has(&self.bits, *key) && self.map.contains_key(key)
+        self.bits.has(*key) && self.map.contains_key(key)
     }
     pub fn insert(&mut self, key: crate::name::Name, value: V) -> Option<V> {
-        name_bit_set(&mut self.bits, key);
+        self.bits.set(key);
         self.map.insert(key, value)
     }
     pub fn remove(&mut self, key: &crate::name::Name) -> Option<V> {
-        if !name_bit_has(&self.bits, *key) {
+        if !self.bits.has(*key) {
             return None;
         }
         self.map.remove(key)
@@ -1532,42 +1579,42 @@ impl<'de, V: Clone + serde::Deserialize<'de> + 'static> serde::Deserialize<'de> 
     }
 }
 
-/// A [`LayeredSet`] of [`Name`]s with a conservative dense bitset pre-filter.
+/// A [`LayeredSet`] of [`Name`]s with a conservative chunked bitset pre-filter.
 #[derive(Clone, Default)]
 pub struct NameBitSet {
     set: LayeredSet<crate::name::Name>,
-    bits: Shared<Vec<u64>>,
+    bits: NameBits,
 }
 
 impl From<rustc_hash::FxHashSet<crate::name::Name>> for NameBitSet {
     fn from(s: rustc_hash::FxHashSet<crate::name::Name>) -> Self {
-        let bits = name_bits_from(s.iter().copied());
-        Self { set: LayeredSet::from(s), bits: Shared::from((*bits).clone()) }
+        let bits = NameBits::from_keys(s.iter().copied());
+        Self { set: LayeredSet::from(s), bits }
     }
 }
 
 impl NameBitSet {
     pub fn freeze_for_fork(&mut self) {
         self.set.freeze_for_fork();
-        self.bits.freeze();
+        self.bits.freeze_for_fork();
     }
-    pub fn freeze_for_lane(&mut self) { self.set.freeze_for_lane(); self.bits.freeze_in_lane(); }
+    pub fn freeze_for_lane(&mut self) { self.set.freeze_for_lane(); self.bits.freeze_for_lane(); }
     pub fn identity(&self) -> LayeredSetIdentity<crate::name::Name> { self.set.identity() }
     pub fn same_identity(&self, id: &LayeredSetIdentity<crate::name::Name>) -> bool { self.set.same_identity(id) }
     pub fn reserve_imported(&mut self) { self.set.reserve_imported(); }
     pub fn insert(&mut self, key: crate::name::Name) -> bool {
-        name_bit_set(&mut self.bits, key);
+        self.bits.set(key);
         self.set.insert(key)
     }
     pub fn remove(&mut self, key: &crate::name::Name) -> bool {
-        if !name_bit_has(&self.bits, *key) {
+        if !self.bits.has(*key) {
             return false;
         }
         self.set.remove(key)
     }
     #[inline(always)]
     pub fn contains(&self, key: &crate::name::Name) -> bool {
-        name_bit_has(&self.bits, *key) && self.set.contains(key)
+        self.bits.has(*key) && self.set.contains(key)
     }
     pub fn len(&self) -> usize { self.set.len() }
     pub fn is_empty(&self) -> bool { self.set.is_empty() }
