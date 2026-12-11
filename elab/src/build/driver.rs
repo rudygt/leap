@@ -658,7 +658,10 @@ fn build_with(
         let cached = cache.as_ref().map(|cache| super::checkpoint::CacheInputs { cache, base, set_hashes: &set_hashes, settings: &settings, leap_only });
         let cache_keys = super::checkpoint::Zygote::precompute_cache_keys(&layout, &selected, cached.as_ref());
         super::checkpoint::Zygote::freeze_base(&mut cx, &lanes.root, multi);
-        held.freeze_for_fork();
+        {
+            let _shared = leap_sys::allocator::enter_zygote_shared();
+            held.freeze_for_fork();
+        }
         // Route supervisor bookkeeping, I/O buffers, and scratch allocations to the zygote's
         // `MADV_DONTFORK` private heap; only published updates into `cx` enter the shared heap.
         leap_sys::allocator::set_zygote_default_private();

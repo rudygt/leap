@@ -501,6 +501,7 @@ pub fn after_base_freeze() {
         f.permanent = Permanent::new();
     });
     if let Ok(mut ranges) = IMMUTABLE_RANGES.write() {
+        let _shared = leap_sys::allocator::enter_zygote_shared();
         let fresh = ranges.clone();
         let old = std::mem::replace(&mut *ranges, fresh);
         std::mem::forget(old);
@@ -2886,7 +2887,25 @@ pub fn register_immutable_range(begin: usize, size: usize) {
     let end = begin.saturating_add(size);
     let mut ranges = IMMUTABLE_RANGES.write().expect("immutable ranges lock");
     let pos = ranges.partition_point(|r| r.0 < begin);
-    ranges.insert(pos, (begin, end));
+    if leap_sys::allocator::zygote_routing() {
+        let _shared = leap_sys::allocator::enter_zygote_shared();
+        let p = ranges.as_ptr() as usize;
+        let stale = ranges.capacity() == 0
+            || !leap_sys::allocator::is_pub_ptr(p as *const u8)
+            || p < leap_sys::allocator::pub_sealed();
+        if stale || ranges.len() == ranges.capacity() {
+            let mut fresh = Vec::with_capacity((ranges.len() + 1).max(ranges.capacity() * 2).max(16));
+            fresh.extend_from_slice(&ranges[..pos]);
+            fresh.push((begin, end));
+            fresh.extend_from_slice(&ranges[pos..]);
+            let old = std::mem::replace(&mut *ranges, fresh);
+            std::mem::forget(old);
+        } else {
+            ranges.insert(pos, (begin, end));
+        }
+    } else {
+        ranges.insert(pos, (begin, end));
+    }
     let _ = IMMUTABLE_MIN.fetch_min(begin, Ordering::Release);
     let _ = IMMUTABLE_MAX.fetch_max(end, Ordering::Release);
     IMMUTABLE_EPOCH.fetch_add(1, Ordering::Release);
