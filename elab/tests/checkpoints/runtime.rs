@@ -448,3 +448,41 @@ def main (args : List String) : IO UInt32 := do
         eprintln!("DEPTH jit={jit}: completes {lo}, overflows by {hi}");
     }
 }
+
+/// The heartbeats each command charges, interpreted and with every interpreted function compiled on its first call
+/// (`LEAP_JIT`), from the same prefix: one module of the pinned project, built alone, twice without compiled code and
+/// once with. Reports the commands whose heartbeats differ between the tiers, and between the two interpreted runs.
+#[test]
+#[ignore = "a measurement: per-command heartbeats in each tier"]
+fn heartbeats_per_command_in_each_tier() {
+    let module = std::env::var("LEAP_TEST_TIER_MODULE").unwrap_or_else(|_| "CompPoly.Bivariate.Bytes".into());
+    let project = fixture_on_stock(&[(module.as_str(), "")], &[module.as_str()]);
+    let beats = |name: &str, vars: &[(&str, PathBuf)]| -> std::collections::BTreeMap<String, u64> {
+        let out = project.0.join(name);
+        let mut all = vec![("LEAP_PROFILE_BUILD", PathBuf::from("1"))];
+        all.extend(vars.iter().cloned());
+        let stderr = run_build(&project, &out, &module, &all);
+        let (mut begin, mut beats) = (std::collections::BTreeMap::new(), std::collections::BTreeMap::new());
+        for line in stderr.lines() {
+            let Some(rest) = line.strip_prefix("command profile: ") else { continue };
+            let words: Vec<&str> = rest.split_whitespace().collect();
+            let Some(h) = words.iter().position(|w| *w == "heartbeats").and_then(|i| words.get(i + 1)?.parse::<u64>().ok()) else { continue };
+            match words.get(1) {
+                Some(&"begin") => { begin.insert(words[2].to_string(), h); }
+                Some(&"end") => if let Some(b) = begin.remove(words[2]) { beats.insert(words[2].to_string(), h - b); },
+                _ => {}
+            }
+        }
+        assert!(!beats.is_empty(), "no command profile\n{stderr}");
+        beats
+    };
+    let a = beats("off-a", &[]);
+    let b = beats("off-b", &[]);
+    let jit = beats("jit", &[("LEAP_JIT", "speed".into()), ("LEAP_JIT_THRESHOLD", "1".into())]);
+    let differ = |x: &std::collections::BTreeMap<String, u64>, y: &std::collections::BTreeMap<String, u64>| -> Vec<(String, u64, Option<u64>)> {
+        x.iter().filter(|(k, v)| y.get(*k) != Some(v)).map(|(k, v)| (k.clone(), *v, y.get(k).copied())).collect()
+    };
+    let (repeat, tier) = (differ(&a, &b), differ(&a, &jit));
+    eprintln!("TIERS {module}: {} commands; interpreted twice differ in {}; compiled differs in {}", a.len(), repeat.len(), tier.len());
+    for d in tier.iter().take(20) { eprintln!("TIERS   {} interpreted {} compiled {:?}", d.0, d.1, d.2); }
+}
