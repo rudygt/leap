@@ -48,13 +48,18 @@ Design, revised after Astra's and Fable's reviews, before the build-out. It stac
 - **A heap per module**: arenas of the module's own, destroyed whole at the module's end. Results cross as bytes (§5), so nothing published points into them. By role, no allocation and no free by a module thread ever lands in the base's arenas; today a lane never frees into the base either (`in_forked_lane && is_base_mimalloc`). The per-module peak that status rows report and admission estimates comes from this allocator, since `/proc` no longer separates modules.
 - **Mapped regions**: every region modules share is mapped by the publisher before the generation is sealed. A module maps nothing another module could map, since regions sit at fixed addresses (`MAP_FIXED_NOREPLACE`, `region.rs:284`). So no module registers or unregisters shared ranges in `IMMUTABLE_RANGES` (`obj.rs:2866`; `region.rs:325,333,1474,1678`), whose every change would also invalidate every thread's span cache, and `LANE_MAPPED_SLICES` and `LANE_MAPPED_LAYOUTS` go. `PROCESS_MULTITHREADED` is always set under threads: what that costs is measured in instructions per module against the lanes build.
 - **Limits**: the CPU limit per module (1,800 s, `recovery.rs:128`), a module's memory limit and the OOM killer each end one lane today; a thread cannot be killed. Under threads the supervisor kills the build process and the module goes to the build-alone path (§1). The price is every module in flight, and the base rebuilt at the restart. How often each limit fires on Mathlib and the suite today is counted before the policy is final.
-- **Runtime**: one `Rt` per module thread, bootstrapped as M2c's compiler worker is (`Meta::from_initialized_images`, `lean_meta/compiler_worker.rs`). That bootstrap shares only the imported directory's prefix (`interp.rs:1892-1905,1927`). The module's runtime also needs, at its record's generation:
-  - the built modules' declarations;
-  - their registration order;
-  - the learned functions;
-  - the per-runtime identifiers.
-
-  Each comes from the snapshot or is rebuilt from it in the same order a lane sees today. Spelling this out per item is the first piece of work, before any thread runs a module.
+- **Runtime**: the module's runtime is a view of the publisher's runtime at the record's generation (the record's `lean_meta` part), not a runtime bootstrapped from images. A lane today runs on the zygote's runtime, and its identifiers and orders are the zygote's.
+  - A runtime made by `from_initialized_images` (M2c's compiler worker) shares only the imported directory's prefix (`interp.rs:1892-1944`). It would hand out per-runtime identifiers again, in its own order, and lacks everything the zygote acquired after startup:
+    - the extension indices (`ExtNames`, `env.rs:176`) and the persistent-extension registry (`:752`);
+    - the module ids (`intern_module`, `:1583`) and IR owners (`index_ir_decls_owners`);
+    - the function ids past the imported prefix;
+    - absorbed learning and the native slots (`Rt::absorb`, `absorb_slots`);
+    - the prepared store and the host name tables;
+    - the image caches (`build_image_caches`, the zygote's only);
+    - the pending initializers (`Reuse` skips them).
+  - M1 already keeps these as layers sealed for copy-on-write lanes (`Rt::layer_for_zygote`, `interp.rs:2604`, with `fns`, `entry`, native, `by_name`, `prepared`; `lean_meta::layer_for_zygote`, `lean_meta.rs:3222`, with the host tables and `exts`). The module's runtime borrows them from the record and adds a private delta, as a lane's copy does, so its identifiers are the publisher's.
+  - Each module's runtime has its own stacks, task scheduler (Lean tasks stay fibers on its thread, `lean-rt/src/tasks/mod.rs`) and small-object allocator, and its runtime id is its own.
+  - The thread-locals a lane gets only through the main thread's TLS (`precompiled.rs`'s `PRECOMPILED`, `LOADED`, `NATIVES`, `NATIVES_LOADED`) become process-wide values the publisher fills. `dlopen` is process-wide already.
 - **Overlay for the base's mutable cells**: `LANE_OVERLAY` (`obj.rs:372`), a process-wide `OnceLock` set by `after_fork`, becomes the module's. It is reached through the module context, which native and interpreted access share, and the module's blocking workers use it too. Admission follows published ownership for the module's snapshot:
   - Admitted are cells in three kinds of range: the pre-freeze heap, the sealed publish generations up to the module's, and the registered immutable ranges. Thunks inside mapped images go through the overlay too. That covers the heap objects made persistent before the arena existed and the `ConstShared` cells (`interp.rs:1927-1944`).
   - Neither a publish-arena range nor `rc == 0` alone decides it.
@@ -93,7 +98,7 @@ Design, revised after Astra's and Fable's reviews, before the build-out. It stac
 
 ## 7. The first slice
 
-1. **Runtime bootstrap.** Spell out, item by item, how the record's generation reaches a module runtime: declarations, registration order, learned functions, identifiers. Test it on one module against a lane-built one, and measure its cost per module.
+1. **Runtime view.** For each per-runtime table above, show that its sealed layer exists or add it, and build a module runtime as a view at a generation. Test that view on one module against a lane-built one (hashes, messages, heartbeats), and measure its cost per module.
 2. **`LEAP_BUILD_THREADS=N`.**
    - The publisher is today's zygote loop, with dispatch records in place of forks.
    - In: thread roles; the sealed snapshot with module-side shells; the module overlay with ownership admission; shared configuration with module-local `QUOT`; a fresh thread per module under the cap; per-module blocking jobs.
