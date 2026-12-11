@@ -1394,6 +1394,7 @@ impl LocalConstants {
         self.prefix.freeze_for_fork();
         self.meta.freeze();
         self.wide_lparams.freeze();
+        self.wide_lparams.enable_reclaim();
     }
 
     fn freeze_incremental(&mut self) {
@@ -1698,6 +1699,124 @@ impl<V> LaneSlotCache<V> {
     }
 }
 
+const ZYGOTE_IDX_CHUNK_SHIFT: usize = 7;
+const ZYGOTE_IDX_CHUNK: usize = 1 << ZYGOTE_IDX_CHUNK_SHIFT;
+const ZYGOTE_IDX_CHUNK_MASK: usize = ZYGOTE_IDX_CHUNK - 1;
+
+/// Flat 2-level post-base name->constant index owned uniquely by [`Env`].
+/// In the zygote, writes stage in `priv_arena` (`cur_chunks`) and flush before fork into
+/// `pub_eph` 512-byte chunks + a `pub_ded` directory slice, retiring every superseded chunk
+/// and directory. In forked lanes, `cur_chunks` is empty and lookups are two flat array loads.
+#[derive(Default)]
+struct ZygoteNameIndex {
+    pub_dir: Option<&'static [Option<&'static [u32; ZYGOTE_IDX_CHUNK]>]>,
+    cur_chunks: rustc_hash::FxHashMap<usize, Box<[u32; ZYGOTE_IDX_CHUNK]>>,
+    len_chunks: usize,
+}
+
+impl ZygoteNameIndex {
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.pub_dir.is_none() && self.cur_chunks.is_empty()
+    }
+
+    #[inline(always)]
+    fn get(&self, off: usize) -> Option<u32> {
+        let c = off >> ZYGOTE_IDX_CHUNK_SHIFT;
+        let i = off & ZYGOTE_IDX_CHUNK_MASK;
+        if !self.cur_chunks.is_empty()
+            && let Some(chunk) = self.cur_chunks.get(&c)
+        {
+            let v = chunk[i];
+            return (v != u32::MAX).then_some(v);
+        }
+        let dir = self.pub_dir?;
+        let chunk = (*dir.get(c)?)?;
+        let v = chunk[i];
+        (v != u32::MAX).then_some(v)
+    }
+
+    #[inline]
+    fn set(&mut self, off: usize, value: u32) {
+        let c = off >> ZYGOTE_IDX_CHUNK_SHIFT;
+        let i = off & ZYGOTE_IDX_CHUNK_MASK;
+        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+        if c >= self.len_chunks {
+            self.len_chunks = c + 1;
+        }
+        let pub_dir = self.pub_dir;
+        let chunk = self.cur_chunks.entry(c).or_insert_with(|| {
+            if let Some(dir) = pub_dir
+                && let Some(Some(existing)) = dir.get(c)
+            {
+                Box::new(**existing)
+            } else {
+                Box::new([u32::MAX; ZYGOTE_IDX_CHUNK])
+            }
+        });
+        chunk[i] = value;
+    }
+
+    fn flush(&mut self) {
+        if self.cur_chunks.is_empty() {
+            return;
+        }
+        let old_dir = self.pub_dir;
+        let mut next_dir: Vec<Option<&'static [u32; ZYGOTE_IDX_CHUNK]>> = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            let mut v = Vec::with_capacity(self.len_chunks);
+            if let Some(d) = old_dir {
+                v.extend_from_slice(d);
+            }
+            if v.len() < self.len_chunks {
+                v.resize(self.len_chunks, None);
+            }
+            v
+        };
+        let drained: Vec<(usize, Box<[u32; ZYGOTE_IDX_CHUNK]>)> = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            self.cur_chunks.drain().collect()
+        };
+        for (c, chunk_box) in drained {
+            let fresh: &'static [u32; ZYGOTE_IDX_CHUNK] = {
+                let _eph = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_ephemeral);
+                Box::leak(Box::new(*chunk_box))
+            };
+            if let Some(old_chunk) = next_dir[c].replace(fresh) {
+                crate::shared::retire_published(old_chunk as *const [u32; ZYGOTE_IDX_CHUNK], true);
+            }
+        }
+        let new_dir: &'static [Option<&'static [u32; ZYGOTE_IDX_CHUNK]>] = {
+            let _ded = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dedicated_pages);
+            let mut pub_vec = Vec::with_capacity(next_dir.len());
+            pub_vec.extend_from_slice(&next_dir);
+            Box::leak(pub_vec.into_boxed_slice())
+        };
+        self.pub_dir = Some(new_dir);
+        if let Some(d) = old_dir && !d.is_empty() {
+            crate::shared::retire_published_generation(
+                d.as_ptr() as usize,
+                std::mem::size_of_val(d),
+                true,
+            );
+        }
+    }
+
+    fn layer_for_lane(&mut self) {
+        let old = std::mem::take(&mut self.cur_chunks);
+        std::mem::forget(old);
+    }
+
+    fn view(sealed: &'static Self) -> Self {
+        assert!(sealed.cur_chunks.is_empty(), "unflushed ZygoteNameIndex chunks at the seal");
+        Self {
+            pub_dir: sealed.pub_dir,
+            cur_chunks: rustc_hash::FxHashMap::default(),
+            len_chunks: sealed.len_chunks,
+        }
+    }
+}
+
 pub struct Env {
     imported: Arc<ImportedConstants>,
     consts: LocalConstants,
@@ -1707,8 +1826,8 @@ pub struct Env {
     /// The constant of each name id, `u32::MAX` for names without one: the snapshot's, mapped, then those
     /// [`Env::push`] adds.
     index: MapVec<u32>,
-    /// Post-base 1 KiB-chunked name->constant index in the zygote (`n >= zygote_index_base`), copy-on-epoch.
-    zygote_index: crate::shared::AppendVec<Option<crate::shared::Shared<Box<[u32; 256]>>>>,
+    /// Post-base flat 2-level name->constant index in the zygote (`n >= zygote_index_base`).
+    zygote_index: ZygoteNameIndex,
     zygote_index_base: usize,
     index_base: Arc<IndexBase>,
     /// The functions defined by well-founded recursion, outside the constant index.
@@ -1722,7 +1841,7 @@ pub struct Env {
     lane_memos: Option<LaneMemos>,
     lane_wf: Option<LaneCache<Name, WfEqnInfo>>,
     lane_structural: Option<LaneCache<Name, StructuralEqnInfo>>,
-    lane_index_overrides: crate::shared::Shared<rustc_hash::FxHashMap<usize, u32>>,
+    lane_index_overrides: crate::shared::LaneMap<usize, u32>,
     revisions: MapVec<ConstantRevision>,
     revision: usize,
     /// The latest walk [`Env::enter`] took, which the next entry with the same revisions takes again.
@@ -1785,17 +1904,16 @@ impl Env {
         self.wf.freeze();
         self.structural.freeze();
         self.wf_lazy.freeze();
+        self.wf_lazy.enable_reclaim();
         self.structural_lazy.freeze();
-        self.zygote_index.freeze_open_with(|slot| {
-            if let Some(chunk) = slot {
-                chunk.freeze();
-            }
-        });
-        self.zygote_index.freeze();
-        self.lane_index_overrides.freeze();
+        self.structural_lazy.enable_reclaim();
+        self.zygote_index.flush();
+        self.lane_index_overrides.freeze_base();
         self.repeated.freeze_values(|v| v.freeze());
         self.repeated.freeze();
+        self.repeated.enable_reclaim();
         self.kernel_only.freeze();
+        self.kernel_only.enable_reclaim();
         if self.zygote_index_base == usize::MAX {
             self.zygote_index_base = self.index.len();
         }
@@ -1808,18 +1926,12 @@ impl Env {
             self.mapped[i].freeze();
         }
         self.frozen_mapped = self.mapped.len();
-        self.zygote_index.freeze_open_with(|slot| {
-            if let Some(chunk) = slot && !chunk.is_frozen() {
-                chunk.freeze();
-            }
-        });
-        self.zygote_index.layer_for_lane();
-        self.lane_index_overrides.layer_for_lane();
+        self.zygote_index.flush();
         self.repeated.layer_for_publish_values(|v| v.layer_for_lane());
         self.kernel_only.layer_for_lane();
     }
 
-    #[inline]
+    #[inline(always)]
     fn index_get(&self, n: usize) -> Option<u32> {
         if !self.lane_index_overrides.is_empty()
             && let Some(&v) = self.lane_index_overrides.get(&n)
@@ -1827,12 +1939,8 @@ impl Env {
             return Some(v);
         }
         if n >= self.zygote_index_base && !self.zygote_index.is_empty() {
-            let off = n - self.zygote_index_base;
-            if let Some(Some(chunk)) = self.zygote_index.get(off >> 8) {
-                let v = chunk[off & 255];
-                if v != u32::MAX {
-                    return Some(v);
-                }
+            if let Some(v) = self.zygote_index.get(n - self.zygote_index_base) {
+                return Some(v);
             }
         }
         self.index.get(n).copied()
@@ -1841,17 +1949,10 @@ impl Env {
     #[inline]
     fn index_set(&mut self, n: usize, value: u32) {
         if leap_sys::allocator::zygote_routing() && self.zygote_index_base != usize::MAX {
-            let _shared = leap_sys::allocator::enter_zygote_shared();
             if n < self.zygote_index_base {
                 self.lane_index_overrides.insert(n, value);
             } else {
-                let off = n - self.zygote_index_base;
-                let c = off >> 8;
-                while self.zygote_index.len() <= c {
-                    self.zygote_index.push_nested(None);
-                }
-                let chunk = self.zygote_index[c].get_or_insert_with(|| crate::shared::Shared::from(Box::new([u32::MAX; 256])));
-                chunk[off & 255] = value;
+                self.zygote_index.set(n - self.zygote_index_base, value);
             }
             return;
         }
@@ -1887,10 +1988,8 @@ impl Env {
         self.mapped.layer_for_lane();
         self.repeated.layer_for_lane();
         self.kernel_only.layer_for_lane();
-        let fresh_idx_ov = self.lane_index_overrides.clone();
-        let old_idx_ov = std::mem::replace(&mut self.lane_index_overrides, fresh_idx_ov);
         self.zygote_index.layer_for_lane();
-        self.lane_index_overrides.freeze_in_lane();
+        self.lane_index_overrides.layer_for_lane();
         let (old_lw, old_ld, old_lm, old_lwf, old_lst) = {
             let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
             (
@@ -1905,7 +2004,7 @@ impl Env {
         self.structural.layer_for_lane();
         self.wf_lazy.layer_for_lane();
         self.structural_lazy.layer_for_lane();
-        std::mem::forget((old_idx_ov, old_lw, old_ld, old_lm, old_lwf, old_lst));
+        std::mem::forget((old_lw, old_ld, old_lm, old_lwf, old_lst));
     }
 
     /// A module thread's environment over the publisher's as sealed. The thread-local mapped-section tables and the
@@ -1913,8 +2012,7 @@ impl Env {
     #[allow(dead_code)]
     pub(crate) fn view(sealed: &'static Self) -> Self {
         LANE_MAPPED_FROZEN.with(|f| f.set(true));
-        let mut lane_index_overrides = sealed.lane_index_overrides.clone();
-        lane_index_overrides.freeze_in_lane();
+        let lane_index_overrides = crate::shared::LaneMap::view(&sealed.lane_index_overrides);
         Env {
             // An atomic count write on the publisher's allocation, to become a &'static borrow with the read-only base.
             imported: Arc::clone(&sealed.imported),
@@ -1922,7 +2020,7 @@ impl Env {
             mapped: crate::shared::AppendVec::view(&sealed.mapped),
             frozen_mapped: sealed.frozen_mapped,
             index: MapVec::view(&sealed.index),
-            zygote_index: crate::shared::AppendVec::view(&sealed.zygote_index),
+            zygote_index: ZygoteNameIndex::view(&sealed.zygote_index),
             zygote_index_base: sealed.zygote_index_base,
             // An atomic count write on the publisher's allocation, to become a &'static borrow with the read-only base.
             index_base: Arc::clone(&sealed.index_base),

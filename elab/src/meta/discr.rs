@@ -517,6 +517,8 @@ pub fn parse_key(names: &mut Names, big_lits: &mut FxHashMap<num_bigint::BigUint
         }
         return match r.parse::<num_bigint::BigUint>() {
             Ok(b) => {
+                let _dense = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dense);
+                let b = if leap_sys::allocator::zygote_routing() { b.clone() } else { b };
                 let n = big_lits.len() as u32;
                 Key::BigLit(*big_lits.entry(b).or_insert(n))
             }

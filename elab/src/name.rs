@@ -113,6 +113,12 @@ pub struct Names {
     lean_hashes: std::cell::RefCell<FxHashMap<Name, u64>>,
     zygote_epoch: std::cell::Cell<u64>,
     lean_hashes_epoch: std::cell::Cell<u64>,
+    /// Monotonic node/symbol upper bounds at `freeze_base()` and `layer_for_lane()` (`0` = unset).
+    /// A lookup whose prefix or symbol id is at or above a layer's bound cannot exist in that layer.
+    base_nodes_lim: u32,
+    base_syms_lim: u32,
+    zygote_nodes_lim: u32,
+    zygote_syms_lim: u32,
 }
 
 /// A read-only table layer: a table frozen for good, or none.
@@ -195,6 +201,8 @@ impl Names {
     /// under fresh ones the lane adds to, so that its interning writes no page it shares with the zygote.
     pub(crate) fn freeze_base(&mut self) {
         assert!(self.base_map.is_empty() && self.base_str_map.is_empty() && self.zygote_map.is_empty(), "base already frozen");
+        self.base_nodes_lim = self.nodes.len() as u32;
+        self.base_syms_lim = self.syms.len() as u32;
         self.nodes.layer_for_lane();
         self.depth.layer_for_lane();
         self.syms.layer_for_lane();
@@ -207,10 +215,10 @@ impl Names {
         self.lean_hashes_epoch.set(ep);
     }
     fn ensure_zygote_epoch(&self) {
-        const SMALL_CAP: usize = 128;
+        const SMALL_CAP: usize = 256;
         #[inline]
         fn mid_cap(big_len: usize) -> usize {
-            1024usize.max(big_len.isqrt().saturating_mul(8))
+            2048usize.max(big_len / 12)
         }
         fn retire_name_table(t: &'static HashTable<Name>) {
             if let Some(first) = t.iter().next() {
@@ -400,6 +408,10 @@ impl Names {
         assert!(sealed.zygote_map.is_empty() && sealed.zygote_str_map.is_empty(), "a view of a lane's names");
         Names {
             base: Base { ..sealed.base },
+            base_nodes_lim: sealed.base_nodes_lim,
+            base_syms_lim: sealed.base_syms_lim,
+            zygote_nodes_lim: sealed.nodes.len() as u32,
+            zygote_syms_lim: sealed.syms.len() as u32,
             nodes: MapVec::view(&sealed.nodes),
             depth: MapVec::view(&sealed.depth),
             map: Default::default(),
@@ -421,6 +433,8 @@ impl Names {
     }
     pub(crate) fn layer_for_lane(&mut self) {
         assert!(self.zygote_map.is_empty() && self.zygote_str_map.is_empty(), "a lane forked from a lane");
+        self.zygote_nodes_lim = self.nodes.len() as u32;
+        self.zygote_syms_lim = self.syms.len() as u32;
         self.nodes.layer_for_lane();
         self.depth.layer_for_lane();
         self.syms.layer_for_lane();
@@ -563,12 +577,22 @@ impl Names {
     }
     pub fn mk(&mut self, pre: Name, p: Part) -> Name {
         let hash = part_hash(pre, p);
-        if let Some(n) = self.base_find(pre, p, hash) { return n; }
-        if !self.base_map.is_empty() && let Some(&n) = self.base_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
-        for slot in &self.pub_maps {
-            if let Some(layer) = slot.get() && let Some(&n) = layer.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
+        let in_zygote_range = self.zygote_nodes_lim == 0
+            || (pre.0 < self.zygote_nodes_lim && !matches!(p, Part::Str(s) if s >= self.zygote_syms_lim));
+        if in_zygote_range {
+            if let Some(n) = self.base_find(pre, p, hash) { return n; }
+            let in_base_range = self.base_nodes_lim == 0
+                || (pre.0 < self.base_nodes_lim && !matches!(p, Part::Str(s) if s >= self.base_syms_lim));
+            if in_base_range && !self.base_map.is_empty()
+                && let Some(&n) = self.base_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p))
+            {
+                return n;
+            }
+            for slot in &self.pub_maps {
+                if let Some(layer) = slot.get() && let Some(&n) = layer.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
+            }
+            if !self.zygote_map.is_empty() && let Some(&n) = self.zygote_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
         }
-        if !self.zygote_map.is_empty() && let Some(&n) = self.zygote_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
         if let Some(&n) = self.map.get_mut().find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
         let _ded = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dedicated_pages);
         self.ensure_zygote_epoch();
@@ -592,12 +616,22 @@ impl Names {
     }
     pub(crate) fn mk_shared(&self, pre: Name, p: Part) -> Name {
         let hash = part_hash(pre, p);
-        if let Some(n) = self.base_find(pre, p, hash) { return n; }
-        if !self.base_map.is_empty() && let Some(&n) = self.base_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
-        for slot in &self.pub_maps {
-            if let Some(layer) = slot.get() && let Some(&n) = layer.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
+        let in_zygote_range = self.zygote_nodes_lim == 0
+            || (pre.0 < self.zygote_nodes_lim && !matches!(p, Part::Str(s) if s >= self.zygote_syms_lim));
+        if in_zygote_range {
+            if let Some(n) = self.base_find(pre, p, hash) { return n; }
+            let in_base_range = self.base_nodes_lim == 0
+                || (pre.0 < self.base_nodes_lim && !matches!(p, Part::Str(s) if s >= self.base_syms_lim));
+            if in_base_range && !self.base_map.is_empty()
+                && let Some(&n) = self.base_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p))
+            {
+                return n;
+            }
+            for slot in &self.pub_maps {
+                if let Some(layer) = slot.get() && let Some(&n) = layer.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
+            }
+            if !self.zygote_map.is_empty() && let Some(&n) = self.zygote_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
         }
-        if !self.zygote_map.is_empty() && let Some(&n) = self.zygote_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
         if let Some(&n) = self.map.borrow().find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
         let _ded = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dedicated_pages);
         self.ensure_zygote_epoch();

@@ -456,19 +456,22 @@ fn log_zygote_memory(forks: u64) {
     let pub_rel_mib = leap_sys::allocator::pub_released_bytes() as f64 / (1024.0 * 1024.0);
     let priv_mib = leap_sys::allocator::priv_used_bytes() as f64 / (1024.0 * 1024.0);
     let rs = leap_sys::allocator::pub_region_stats();
+    let vmas: usize = fs::read_to_string("/proc/self/maps").map_or(0, |m| m.lines().count());
     let mb = |b: usize| b as f64 / (1024.0 * 1024.0);
     let (cpu_user, cpu_sys) = self_cpu_seconds();
     eprintln!(
-        "[zygote-mem] forks={forks} rss_mib={:.2} anon_mib={:.2} thp_mib={:.2} pub_mib={pub_mib:.2} pub_payload_mib={pub_payload_mib:.2} pub_slack_mib={pub_slack_mib:.2} pub_released_mib={pub_rel_mib:.2} priv_mib={priv_mib:.2} dense={:.1} ded={:.1}/{:.1} eph={:.1}(live={:.1},rel={:.1}) simp={:.1}/{:.1} inst={:.1}/{:.1} views={:.1}/{:.1} cpu_user_s={cpu_user:.3} cpu_sys_s={cpu_sys:.3} cpu_total_s={:.3}",
+        "[zygote-mem] forks={forks} rss_mib={:.2} anon_mib={:.2} thp_mib={:.2} pub_mib={pub_mib:.2} pub_payload_mib={pub_payload_mib:.2} pub_slack_mib={pub_slack_mib:.2} pub_released_mib={pub_rel_mib:.2} priv_mib={priv_mib:.2} priv_sm={:.1}/{:.1} priv_lg={:.1} dense={:.1} ded={:.1}/{:.1} eph={:.1}(live={:.1},rel={:.1}) simp={:.1}/{:.1} inst={:.1}/{:.1} views={:.1}/{:.1} pins={} vmas={vmas} cpu_user_s={cpu_user:.3} cpu_sys_s={cpu_sys:.3} cpu_total_s={:.3}",
         rss_kib as f64 / 1024.0,
         anon_kib as f64 / 1024.0,
         thp_kib as f64 / 1024.0,
+        mb(rs.priv_small_live), mb(rs.priv_small_chunks_bytes), mb(rs.priv_large_bytes),
         mb(rs.dense_used),
         mb(rs.ded_used), mb(rs.ded_released),
         mb(rs.eph_used), mb(rs.eph_live), mb(rs.eph_released),
         mb(rs.simp_used), mb(rs.simp_released),
         mb(rs.inst_used), mb(rs.inst_released),
         mb(rs.views_used), mb(rs.views_released),
+        rs.bulk_pins,
         cpu_user + cpu_sys,
     );
 }

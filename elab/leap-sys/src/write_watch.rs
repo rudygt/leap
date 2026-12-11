@@ -270,6 +270,12 @@ fn is_pthread_cached_stack(guard_len: usize, vma_len: usize) -> bool {
 
 fn scan_rw_vmas(exe_str: Option<&str>) -> (Vec<WwRange>, usize, usize) {
     let maps = std::fs::read_to_string("/proc/self/maps").expect("/proc/self/maps");
+    let (pub_lo, _, pub_hi) = allocator::publish_arena_bounds();
+    let (priv_lo, priv_hi) = allocator::private_arena();
+    let overlaps_arena = |s: usize, e: usize| -> bool {
+        (pub_hi > pub_lo && s < pub_hi && e > pub_lo)
+            || (priv_hi > priv_lo && s < priv_hi && e > priv_lo)
+    };
     let mut raw = Vec::with_capacity(256);
     let mut excluded_vmas = 0usize;
     let mut excluded_bytes = 0usize;
@@ -310,7 +316,7 @@ fn scan_rw_vmas(exe_str: Option<&str>) -> (Vec<WwRange>, usize, usize) {
         prev_dso_rw_end = if is_dso_file { end } else { 0 };
 
         if matches!(path, "[stack]" | "[vvar]" | "[vdso]" | "[vsyscall]" | "[vvar_vclock]")
-            || (path.is_empty() && is_pthread_cached_stack(guard_len, len))
+            || (path.is_empty() && !overlaps_arena(start, end) && is_pthread_cached_stack(guard_len, len))
         {
             excluded_vmas += 1;
             excluded_bytes += len;
@@ -694,6 +700,45 @@ impl Drop for LaneReportGuard {
 mod tests {
     use super::*;
 
+    fn smaps_perms(addr: usize) -> Option<String> {
+        let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+        for line in maps.lines() {
+            let mut parts = line.split_whitespace();
+            let range = parts.next()?;
+            let perms = parts.next()?;
+            let (a, b) = range.split_once('-')?;
+            let start = usize::from_str_radix(a, 16).ok()?;
+            let end = usize::from_str_radix(b, 16).ok()?;
+            if addr >= start && addr < end {
+                return Some(perms.to_string());
+            }
+        }
+        None
+    }
+
+    fn run_in_single_thread_subproc(test_name: &str) -> bool {
+        const ENV_KEY: &str = "LEAP_WW_SINGLE_THREAD_TEST";
+        if std::env::var_os(ENV_KEY).is_some() {
+            return false;
+        }
+        let exe = std::env::current_exe().expect("current test binary");
+        let out = std::process::Command::new(exe)
+            .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+            .env(ENV_KEY, "1")
+            .env("LEAP_WRITE_WATCH", "all")
+            .env("LEAP_DEBUG_RET_PROT_NONE", "1")
+            .output()
+            .expect("spawn single-thread write_watch test");
+        assert!(
+            out.status.success(),
+            "single-thread subproc failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        true
+    }
+
     #[test]
     fn pthread_cached_stack_filter_is_exact() {
         assert!(is_pthread_cached_stack(PAGE_SIZE, 0x20_0000));
@@ -702,5 +747,187 @@ mod tests {
         assert!(!is_pthread_cached_stack(PAGE_SIZE * 2, 0x20_0000));
         assert!(!is_pthread_cached_stack(PAGE_SIZE, 0x40_0000));
         assert!(!is_pthread_cached_stack(PAGE_SIZE, 0x1_0000));
+    }
+
+    #[test]
+    fn write_watch_six_regions_and_prot_none_fault_path() {
+        if run_in_single_thread_subproc("write_watch::tests::write_watch_six_regions_and_prot_none_fault_path") {
+            return;
+        }
+        let zpid = match crate::process::fork_child_pidfd("ww-six-regions").expect("fork ww test") {
+            Some((pid, _fd)) => pid,
+            None => {
+                allocator::leap_ww_install_test_segv_handler();
+                register_current_thread();
+                allocator::freeze_base();
+                allocator::set_zygote_default_private();
+
+                // Allocate one item in each of the 6 publish sub-regions and write to its
+                // unsealed tail before sealing: must incur zero faults.
+                let dense_p = {
+                    let _g = allocator::enter_zygote_dense();
+                    let p = allocator::leap_allocator_pub_alloc(64, 8) as usize;
+                    allocator::leap_allocator_test_write_u64(p, 0x101);
+                    p
+                };
+                let ded_p = allocator::pub_alloc_pages(4096) as usize;
+                allocator::leap_allocator_test_write_u64(ded_p, 0x202);
+                let eph_p = {
+                    let _g = allocator::enter_zygote_ephemeral();
+                    let p = allocator::leap_allocator_pub_alloc(64, 8) as usize;
+                    allocator::leap_allocator_test_write_u64(p, 0x303);
+                    p
+                };
+                let simp_p = {
+                    let _g = allocator::enter_zygote_simp();
+                    let p = allocator::leap_allocator_pub_alloc(64, 8) as usize;
+                    allocator::leap_allocator_test_write_u64(p, 0x404);
+                    p
+                };
+                let inst_p = {
+                    let _g = allocator::enter_zygote_inst();
+                    let p = allocator::leap_allocator_pub_alloc(64, 8) as usize;
+                    allocator::leap_allocator_test_write_u64(p, 0x505);
+                    p
+                };
+                let views_p = {
+                    let _g = allocator::enter_zygote_views();
+                    let p = allocator::leap_allocator_pub_alloc(64, 8) as usize;
+                    allocator::leap_allocator_test_write_u64(p, 0x606);
+                    p
+                };
+                let six = [
+                    ("dense", dense_p),
+                    ("ded", ded_p),
+                    ("eph", eph_p),
+                    ("simp", simp_p),
+                    ("inst", inst_p),
+                    ("views", views_p),
+                ];
+
+                // Seal all 6 regions and arm write_watch.
+                allocator::seal_publish_for_fork();
+                before_fork();
+                arm_zygote();
+                assert_eq!(allocator::leap_ww_total_faults(), 0, "pre-seal writes must not fault");
+
+                // Unsealed tails in all 6 regions must remain writable with 0 faults after arming.
+                let f0 = allocator::leap_ww_total_faults();
+                {
+                    let _g = allocator::enter_zygote_dense();
+                    let p = allocator::leap_allocator_pub_alloc(64, 8) as usize;
+                    allocator::leap_allocator_test_write_u64(p, 1);
+                }
+                {
+                    let p = allocator::pub_alloc_pages(4096) as usize;
+                    allocator::leap_allocator_test_write_u64(p, 2);
+                }
+                {
+                    let _g = allocator::enter_zygote_ephemeral();
+                    let p = allocator::leap_allocator_pub_alloc(64, 8) as usize;
+                    allocator::leap_allocator_test_write_u64(p, 3);
+                }
+                {
+                    let _g = allocator::enter_zygote_simp();
+                    let p = allocator::leap_allocator_pub_alloc(64, 8) as usize;
+                    allocator::leap_allocator_test_write_u64(p, 4);
+                }
+                {
+                    let _g = allocator::enter_zygote_inst();
+                    let p = allocator::leap_allocator_pub_alloc(64, 8) as usize;
+                    allocator::leap_allocator_test_write_u64(p, 5);
+                }
+                {
+                    let _g = allocator::enter_zygote_views();
+                    let p = allocator::leap_allocator_pub_alloc(64, 8) as usize;
+                    allocator::leap_allocator_test_write_u64(p, 6);
+                }
+                assert_eq!(allocator::leap_ww_total_faults(), f0, "appendable tails in all 6 regions must not fault");
+
+                // Positive publisher check: writing to the sealed page in each of the 6 regions must fault.
+                for (name, addr) in six {
+                    let before = allocator::leap_ww_total_faults();
+                    allocator::leap_allocator_test_write_u64(addr, 0xDEAD);
+                    let after = allocator::leap_ww_total_faults();
+                    assert_eq!(after, before + 1, "publisher sealed write in {name} must fault");
+                }
+
+                // Re-arm and verify lane positive watch coverage across all 6 sealed pages.
+                allocator::seal_publish_for_fork();
+                before_fork();
+                let lane_pid = match crate::process::fork_child_pidfd("ww-lane-pos").expect("fork lane") {
+                    Some((pid, _fd)) => pid,
+                    None => {
+                        allocator::after_fork();
+                        in_child_reset(1);
+                        arm_lane();
+                        set_phase(1);
+                        for (name, addr) in six {
+                            let before = allocator::leap_ww_total_faults();
+                            allocator::leap_allocator_test_write_u64(addr, 0xBEEF);
+                            let after = allocator::leap_ww_total_faults();
+                            assert_eq!(after, before + 1, "lane sealed write in {name} must fault");
+                        }
+                        crate::process::exit_now(0);
+                    }
+                };
+                arm_zygote();
+                let ls = crate::process::wait_status(crate::process::wait(lane_pid).expect("reap lane"));
+                assert!(ls.success(), "lane positive watch test failed: {ls:?}");
+
+                // Retire sealed pages in ded, eph, and simp under LEAP_DEBUG_RET_PROT_NONE=1,
+                // then trigger a subsequent before_fork() rearm and verify retired ranges stay PROT_NONE.
+                allocator::retire_published_generation(ded_p, 4096, true);
+                allocator::retire_published_generation(eph_p, 64, true);
+                allocator::pub_release_simp();
+                allocator::seal_publish_for_fork();
+                before_fork();
+                arm_zygote();
+
+                for (name, addr) in [("ded", ded_p), ("eph", eph_p), ("simp", simp_p)] {
+                    assert_eq!(
+                        smaps_perms(addr).as_deref(),
+                        Some("---p"),
+                        "retired {name} page must stay PROT_NONE after rearm"
+                    );
+                }
+
+                // Fault-path check (Fable #2): under active write_watch, both a stale READ and a
+                // stale WRITE to a retired PROT_NONE page must terminate with SIGSEGV rather than
+                // being swallowed by `leap_ww_handle_segv`.
+                for (label, addr, do_write) in [
+                    ("read-ded", ded_p, false),
+                    ("write-ded", ded_p, true),
+                    ("read-eph", eph_p, false),
+                    ("read-simp", simp_p, false),
+                ] {
+                    let cpid = match crate::process::fork_child_pidfd(label).expect("fork fault child") {
+                        Some((pid, _fd)) => pid,
+                        None => {
+                            allocator::after_fork();
+                            in_child_reset(2);
+                            arm_lane();
+                            if do_write {
+                                allocator::leap_allocator_test_write_u64(addr, 0xBAD);
+                            } else {
+                                let _ = std::hint::black_box(allocator::leap_allocator_test_read_u64(addr));
+                            }
+                            // Reaching here means write_watch swallowed the retired-page fault!
+                            crate::process::exit_now(42);
+                        }
+                    };
+                    let st = crate::process::wait_status(crate::process::wait(cpid).expect("reap fault child"));
+                    use std::os::unix::process::ExitStatusExt;
+                    assert_eq!(
+                        st.signal(),
+                        Some(libc::SIGSEGV),
+                        "stale {label} of retired PROT_NONE page must die with SIGSEGV, got {st:?}"
+                    );
+                }
+                crate::process::exit_now(0);
+            }
+        };
+        let status = crate::process::wait_status(crate::process::wait(zpid).expect("reap ww test"));
+        assert!(status.success(), "ww-six-regions child failed: {status:?}");
     }
 }

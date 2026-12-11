@@ -6607,8 +6607,12 @@ pub fn warm_restored_module_caches<C: Core>(rt: &mut Rt<H<C>>, module: &str) {
         native = next;
     }
     let id = rt.host.exts.intern_module(module);
-    rt.host.exts.image_by_name.insert(native, None);
-    rt.host.exts.module_id_by_name.insert(native, id);
+    if rt.host.exts.image_by_name.get(&native).is_none() {
+        rt.host.exts.image_by_name.insert(native, None);
+    }
+    if rt.host.exts.module_id_by_name.get(&native).is_none() {
+        rt.host.exts.module_id_by_name.insert(native, id);
+    }
     let src = Src::Build(native, id);
     let mut visited = {
         let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);

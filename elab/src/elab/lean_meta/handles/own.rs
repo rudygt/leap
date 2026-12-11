@@ -269,8 +269,14 @@ impl Published {
 
     #[inline(always)]
     fn contains_id(&self, id: ObjId) -> bool {
-        (!self.nodes.is_empty() && self.nodes.contains(&id))
-            || (!self.base_nodes.is_empty() && self.base_nodes.contains(&id))
+        if !self.nodes.is_empty() && self.nodes.contains(&id) {
+            return true;
+        }
+        // Post-fork lane / module-thread allocations can never reside in pre-fork base/pub/zygote sets.
+        if leap_sys::allocator::is_lane_ptr(id.addr() as *const u8) {
+            return false;
+        }
+        (!self.base_nodes.is_empty() && self.base_nodes.contains(&id))
             || self.sealed_base_nodes.is_some_and(|l| l.contains(&id))
             || self.pub_nodes[0].is_some_and(|l| l.contains(&id))
             || self.pub_nodes[1].is_some_and(|l| l.contains(&id))
@@ -287,8 +293,13 @@ impl Published {
     #[inline]
     fn get(&self, addr: usize) -> Option<Obj> {
         let id = ObjId::from_addr(addr)?;
-        self.nodes.get(&id)
-            .or_else(|| self.zygote_nodes.get(&id))
+        if let Some(r) = self.nodes.get(&id) {
+            return Some(r.clone().into_obj());
+        }
+        if leap_sys::allocator::is_lane_ptr(addr as *const u8) {
+            return None;
+        }
+        self.zygote_nodes.get(&id)
             .or_else(|| self.sealed_zygote_nodes.and_then(|l| l.get(&id)))
             .or_else(|| self.pub_nodes[0].and_then(|l| l.get(&id)))
             .or_else(|| self.pub_nodes[1].and_then(|l| l.get(&id)))

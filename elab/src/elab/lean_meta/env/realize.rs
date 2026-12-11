@@ -811,23 +811,26 @@ fn freeze_context<C: Core>(rt: &mut Rt<H<C>>, env: super::Env<'_>, imported: boo
         let realization_barriers = if imported { Vec::new() } else { rt.elab().realization_barriers.clone() };
         (records, realizations_enabled, realization_barriers)
     };
+    let needs_bulk_pin = !native.is_deferred_imported();
     let epoch = env.epoch();
     let body = std::cell::RefCell::new(Some(ContextBody { native, records, realizations_enabled, realization_barriers, view, epoch }));
-    Ok(register_context(rt, |_slot| Context { module, module_file, body,
+    Ok(register_context(rt, needs_bulk_pin, |_slot| Context { module, module_file, body,
         template, extensions_loaded: true, built: Default::default(), query_view: Default::default(), const2modidx: Default::default(), cached_layers: std::cell::Cell::new(None), _slot }))
 }
 
 /// A new context in a free slot of the registry, which holds it weakly.
-fn register_context<C: Core>(rt: &mut Rt<H<C>>, context: impl FnOnce(ContextSlot) -> Context) -> CtxRef {
+fn register_context<C: Core>(rt: &mut Rt<H<C>>, needs_bulk_pin: bool, context: impl FnOnce(ContextSlot) -> Context) -> CtxRef {
     let scopes = &mut rt.host.exts.realizations;
     let base = scopes.frozen_len();
     // The zygote, its base frozen, keeps what it makes for its lanes: a kept context is never counted again.
     if crate::shared::in_zygote_mode() && leap_sys::allocator::zygote_routing() {
         debug_assert!(scopes.contexts.is_empty(), "a zygote context counted after the base froze");
-        // A kept context clones `Info` (simp_data, inst_trie, project_views) and `Exts` view tables
-        // into `'static` storage; pin current bulk prefixes and mark view tables captured so no
-        // subsequent reclamation can free anything referenced by this kept context.
-        leap_sys::allocator::pub_pin_bulk_regions();
+        // Only non-deferred kept contexts hold direct `Info` references into `pub_simp`/`pub_inst`/`pub_views`.
+        // Deferred imported contexts omit those fields and reconstruct them lazily in `fork_realization`,
+        // allowing bulk reclamation to proceed unpinned across Mathlib restores.
+        if needs_bulk_pin {
+            leap_sys::allocator::pub_pin_bulk_regions();
+        }
         let id = base + 1;
         let kept: &'static Context = {
             let _shared = leap_sys::allocator::enter_zygote_shared();
@@ -902,8 +905,9 @@ pub(super) fn import_root_environment<C: Core>(rt: &mut Rt<H<C>>, root: Name, na
     root_view.swap(&mut rt.host.exts);
     let epoch = rt.host.exts.current_epoch;
     let module_file = rt.elab().module_file;
+    let needs_bulk_pin = !native.is_deferred_imported();
     let body = std::cell::RefCell::new(Some(ContextBody { native, records, realizations_enabled: FxHashMap::default(), realization_barriers: Vec::new(), view: root_view, epoch }));
-    let context = register_context(rt, |_slot| Context { module: root, module_file, body,
+    let context = register_context(rt, needs_bulk_pin, |_slot| Context { module: root, module_file, body,
         template, extensions_loaded: load_exts, built: Default::default(), query_view: Default::default(), const2modidx: Default::default(), cached_layers: std::cell::Cell::new(None), _slot });
     let env = root_environment(rt, &context, opts)?;
     rt.host.exts.realizations.import_roots.insert(key.clone(), context.clone());
@@ -1231,7 +1235,7 @@ pub(super) fn run_in_command_scope<C: Core>(
     }
     let suspended = suspend_live_scope(rt);
     let src_ctx = rt.host.exts.realizations.context(src_id);
-    let run_ctx = register_context(rt, |_slot| Context {
+    let run_ctx = register_context(rt, true, |_slot| Context {
         module: src_ctx.module,
         module_file: src_ctx.module_file,
         body: std::cell::RefCell::new(None),

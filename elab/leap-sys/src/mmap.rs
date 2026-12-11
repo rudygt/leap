@@ -786,11 +786,31 @@ impl<T: Copy + 'static, const CAP: usize> MapVec<T, CAP> {
     }
 
     #[inline(always)]
+    fn raw_slice(&self, ptr: *const T, off: usize, len: usize) -> &[T] {
+        // SAFETY: caller guarantees `off..off + len` lies wholly within one initialized layer.
+        unsafe { std::slice::from_raw_parts(ptr.add(off), len) }
+    }
+
+    #[inline(always)]
     pub fn get(&self, i: usize) -> Option<&T> {
         if i >= self.len.get() {
             return None;
         }
-        Some(&self.slice_range(i, i + 1)[0])
+        let (ptr, off) = if i < self.base_len {
+            (self.base_ptr, i)
+        } else if i < self.zygote_len {
+            if !self.lane_pub_chunks.is_empty() && self.lane_pub_oversized.is_empty() {
+                let s = i - self.base_len;
+                (self.lane_pub_chunks[s >> self.pub_chunk_shift], s & self.pub_chunk_mask)
+            } else {
+                return Some(&self.slice_range(i, i + 1)[0]);
+            }
+        } else if !self.pub_chunks_active {
+            (self.ptr as *const T, i - self.zygote_len)
+        } else {
+            return Some(&self.slice_range(i, i + 1)[0]);
+        };
+        Some(&self.raw_slice(ptr, off, 1)[0])
     }
 
     /// Pad `len` to the start of the next `pub_chunks` chunk when an upcoming contiguous slice
@@ -893,8 +913,7 @@ impl<T: Copy + 'static, const CAP: usize> MapVec<T, CAP> {
             assert!(start >= self.zygote_len, "slice crosses MapVec lane boundary ({start}..{end}, frozen={})", self.zygote_len);
             (self.ptr as *const T, start - self.zygote_len)
         };
-        // SAFETY: `start..end` lies wholly within one initialized layer.
-        unsafe { std::slice::from_raw_parts(ptr.add(off), end - start) }
+        self.raw_slice(ptr, off, end - start)
     }
 
     #[inline(always)]
@@ -1182,15 +1201,43 @@ impl<T: Copy + 'static, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
     }
 
     #[inline(always)]
+    fn raw_slice(&self, ptr: *const T, off: usize, len: usize) -> &[T] {
+        // SAFETY: caller guarantees `off..off + len` lies wholly within one initialized segment.
+        unsafe { std::slice::from_raw_parts(ptr.add(off), len) }
+    }
+
+    #[inline(always)]
+    pub fn persisted_at(&self, from: usize) -> &T {
+        debug_assert!(from < self.plen.get());
+        let (ptr, off) = if from < self.base_plen {
+            (self.base_ptr, LOCAL_CAP + from)
+        } else if from < self.zygote_plen {
+            if !self.lane_pub_chunks.is_empty() {
+                let idx = from - self.base_plen;
+                (self.lane_pub_chunks[idx >> SLAB_PUB_CHUNK_SHIFT].0, idx & SLAB_PUB_CHUNK_MASK)
+            } else if !self.pub_persisted_active {
+                (self.zygote_ptr, LOCAL_CAP + (from - self.base_plen))
+            } else {
+                return &self.persisted_from(from)[0];
+            }
+        } else if !self.pub_persisted_active || !crate::allocator::zygote_routing() {
+            (self.ptr as *const T, LOCAL_CAP + (from - self.zygote_plen))
+        } else {
+            return &self.persisted_from(from)[0];
+        };
+        &self.raw_slice(ptr, off, 1)[0]
+    }
+
+    #[inline(always)]
     pub fn at(&self, i: usize) -> &T {
         debug_assert!(i < self.len || (i >= LOCAL_CAP && i < LOCAL_CAP + self.plen.get()));
         if i < LOCAL_CAP {
             if let Some(pl) = &self.priv_local {
                 return &pl[i];
             }
-            return &self.slice(i, 1)[0];
+            return &self.raw_slice(self.ptr as *const T, i, 1)[0];
         }
-        &self.persisted_from(i - LOCAL_CAP)[0]
+        self.persisted_at(i - LOCAL_CAP)
     }
 
     pub fn len(&self) -> usize {
@@ -1322,8 +1369,7 @@ impl<T: Copy + 'static, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         } else {
             (self.ptr as *const T, LOCAL_CAP + (from - self.zygote_plen), plen - from)
         };
-        // SAFETY: `off..off + len` lies wholly within one initialized persisted segment.
-        unsafe { std::slice::from_raw_parts(ptr.add(off), len) }
+        self.raw_slice(ptr, off, len)
     }
 
     pub fn persisted_prefix(&self) -> PersistedSlab<T, LOCAL_CAP> {

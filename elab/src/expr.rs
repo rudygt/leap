@@ -951,8 +951,14 @@ pub struct Exprs {
     pindex: std::cell::RefCell<PersistedIndex>,
     /// In a lane, the index of the terms the zygote had persisted when it forked the lane: read, never written, so
     /// the lane does not copy its pages ([`Exprs::layer_for_lane`]).
-    base_index: Option<&'static PersistedIndex>,
-    zygote_index: Option<&'static PersistedIndex>,
+    base_index: Option<PersistedIndex>,
+    sealed_base_index: Option<&'static PersistedIndex>,
+    base_local_limit: u32,
+    base_persist_limit: u32,
+    zygote_index: Option<PersistedIndex>,
+    sealed_zygote_index: Option<&'static PersistedIndex>,
+    zygote_local_limit: u32,
+    zygote_persist_limit: u32,
     /// Direct-mapped inline-key cache in front of both tables for non-`App` nodes: zero `StoredNode`/`BaseNodes`
     /// reads on hit. Starts at `1 << FRONT_MIN_BITS` entries (8 KiB) and grows fourfold up to `1 << FRONT_BITS` (256 KiB).
     bvar_cache: [u32; 64],
@@ -1020,7 +1026,13 @@ impl Exprs {
             app_table_exact: true,
             pindex: std::cell::RefCell::new(PersistedIndex::new(0)),
             base_index: None,
+            sealed_base_index: None,
+            base_local_limit: 0,
+            base_persist_limit: 0,
             zygote_index: None,
+            sealed_zygote_index: None,
+            zygote_local_limit: 0,
+            zygote_persist_limit: 0,
             bvar_cache: [u32::MAX; 64],
             front: vec![FrontEntry::default(); 1 << FRONT_MIN_BITS].into_boxed_slice(),
             front_shift: 32 - FRONT_MIN_BITS,
@@ -1502,6 +1514,72 @@ impl Exprs {
         e
     }
 
+    #[inline(always)]
+    fn app_in_layer(&self, f: u32, a: u32, local_lim: u32, persist_lim: u32) -> bool {
+        let ps = self.persist_start();
+        (f < local_lim || (f >= ps && f < persist_lim))
+            && (a < local_lim || (a >= ps && a < persist_lim))
+    }
+
+    #[inline(always)]
+    fn node_in_layer(&self, n: &Node, local_lim: u32, persist_lim: u32) -> bool {
+        let ps = self.persist_start();
+        let ok = |e: u32| e < local_lim || (e >= ps && e < persist_lim);
+        match n.tag & 0xff {
+            T_FVAR | T_MVAR => false,
+            T_APP => ok(n.a) && ok(n.b),
+            T_LAM | T_PI => ok(n.b) && ok(n.c),
+            T_LET => ok(n.b) && ok(n.c) && ok(n.d),
+            T_PROJ => ok(n.c),
+            T_MDATA => ok(n.b),
+            _ => true,
+        }
+    }
+
+    #[inline(always)]
+    fn base_index_ref(&self) -> Option<&PersistedIndex> {
+        self.sealed_base_index.or(self.base_index.as_ref())
+    }
+
+    #[inline(always)]
+    fn zygote_index_ref(&self) -> Option<&PersistedIndex> {
+        self.sealed_zygote_index.or(self.zygote_index.as_ref())
+    }
+
+    #[inline(always)]
+    fn find_frozen_persisted_app(&self, h: u32, f: u32, a: u32) -> Option<u32> {
+        if let Some(b) = self.base_index_ref()
+            && self.app_in_layer(f, a, self.base_local_limit, self.base_persist_limit)
+            && let Some(idx) = b.find_app(h, f, a, &self.nodes)
+        {
+            return Some(idx);
+        }
+        if let Some(z) = self.zygote_index_ref()
+            && self.app_in_layer(f, a, self.zygote_local_limit, self.zygote_persist_limit)
+            && let Some(idx) = z.find_app(h, f, a, &self.nodes)
+        {
+            return Some(idx);
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn find_frozen_persisted(&self, h: u32, n: &Node) -> Option<u32> {
+        if let Some(b) = self.base_index_ref()
+            && self.node_in_layer(n, self.base_local_limit, self.base_persist_limit)
+            && let Some(idx) = b.find(h, n, &self.nodes)
+        {
+            return Some(idx);
+        }
+        if let Some(z) = self.zygote_index_ref()
+            && self.node_in_layer(n, self.zygote_local_limit, self.zygote_persist_limit)
+            && let Some(idx) = z.find(h, n, &self.nodes)
+        {
+            return Some(idx);
+        }
+        None
+    }
+
     fn intern_persisted_app(&mut self, f: Expr, a: Expr, h: u32) -> Option<Expr> {
         let n = Node { tag: T_APP, a: f.0, b: a.0, c: 0, d: 0 };
         if f.0 < self.base_len && a.0 < self.base_len
@@ -1512,14 +1590,7 @@ impl Exprs {
         if let Some(e) = self.lasting_local(&n, h) {
             return Some(e);
         }
-        if let Some(b) = &self.base_index
-            && let Some(idx) = b.find_app(h, f.0, a.0, &self.nodes)
-        {
-            return Some(Expr(self.persist_start() + idx));
-        }
-        if let Some(z) = &self.zygote_index
-            && let Some(idx) = z.find_app(h, f.0, a.0, &self.nodes)
-        {
+        if let Some(idx) = self.find_frozen_persisted_app(h, f.0, a.0) {
             return Some(Expr(self.persist_start() + idx));
         }
         let slot = match self.pindex.get_mut().find_or_slot(h, &n, &self.nodes) {
@@ -1666,14 +1737,11 @@ impl Exprs {
                 }
                 if self.closed_persisted {
                     let pslot = if self.nodes.plen() > 0 {
-                        let persisted = &self.nodes;
-                        if let Some(idx) = self.base_index.as_ref().and_then(|b| b.find_app(h, f.0, a.0, persisted))
-                            .or_else(|| self.zygote_index.as_ref().and_then(|z| z.find_app(h, f.0, a.0, persisted)))
-                        {
+                        if let Some(idx) = self.find_frozen_persisted_app(h, f.0, a.0) {
                             self.note_persisted_use(idx as usize);
                             return Expr(persist_start + idx);
                         }
-                        match self.pindex.get_mut().find_or_slot_app(h, f.0, a.0, persisted) {
+                        match self.pindex.get_mut().find_or_slot_app(h, f.0, a.0, &self.nodes) {
                             Ok(idx) => {
                                 self.note_persisted_use(idx as usize);
                                 return Expr(persist_start + idx);
@@ -1719,14 +1787,11 @@ impl Exprs {
                 }
                 if self.closed_persisted {
                     let pslot = if self.nodes.plen() > 0 {
-                        let persisted = &self.nodes;
-                        if let Some(idx) = self.base_index.as_ref().and_then(|b| b.find(h, &n, persisted))
-                            .or_else(|| self.zygote_index.as_ref().and_then(|z| z.find(h, &n, persisted)))
-                        {
+                        if let Some(idx) = self.find_frozen_persisted(h, &n) {
                             self.note_persisted_use(idx as usize);
                             return Expr(persist_start + idx);
                         }
-                        match self.pindex.get_mut().find_or_slot(h, &n, persisted) {
+                        match self.pindex.get_mut().find_or_slot(h, &n, &self.nodes) {
                             Ok(idx) => {
                                 self.note_persisted_use(idx as usize);
                                 return Expr(persist_start + idx);
@@ -1911,14 +1976,7 @@ impl Exprs {
         if let Some(e) = self.lasting_local(&n, h) {
             return Some(e);
         }
-        if let Some(b) = &self.base_index
-            && let Some(idx) = b.find(h, &n, &self.nodes)
-        {
-            return Some(Expr(self.persist_start() + idx));
-        }
-        if let Some(z) = &self.zygote_index
-            && let Some(idx) = z.find(h, &n, &self.nodes)
-        {
+        if let Some(idx) = self.find_frozen_persisted(h, &n) {
             return Some(Expr(self.persist_start() + idx));
         }
         let slot = match self.pindex.get_mut().find_or_slot(h, &n, &self.nodes) {
@@ -1993,14 +2051,7 @@ impl Exprs {
         if let Some(e) = self.lasting_local(&n, h) {
             return Some(e);
         }
-        if let Some(b) = &self.base_index
-            && let Some(idx) = b.find(h, &n, &self.nodes)
-        {
-            return Some(Expr(self.persist_start() + idx));
-        }
-        if let Some(z) = &self.zygote_index
-            && let Some(idx) = z.find(h, &n, &self.nodes)
-        {
+        if let Some(idx) = self.find_frozen_persisted(h, &n) {
             return Some(Expr(self.persist_start() + idx));
         }
         let mut pindex = self.pindex.borrow_mut();
@@ -2024,17 +2075,17 @@ impl Exprs {
     /// process's own.
     #[inline]
     fn persisted_find_mut(&mut self, h: u32, n: &Node) -> Option<u32> {
-        let persisted = &self.nodes;
-        self.base_index.as_ref().and_then(|b| b.find(h, n, persisted))
-            .or_else(|| self.zygote_index.as_ref().and_then(|z| z.find(h, n, persisted)))
-            .or_else(|| self.pindex.get_mut().find(h, n, persisted))
+        if let Some(idx) = self.find_frozen_persisted(h, n) {
+            return Some(idx);
+        }
+        self.pindex.get_mut().find(h, n, &self.nodes)
     }
     #[inline]
     fn persisted_find_app_mut(&mut self, h: u32, f: u32, a: u32) -> Option<u32> {
-        let persisted = &self.nodes;
-        self.base_index.as_ref().and_then(|b| b.find_app(h, f, a, persisted))
-            .or_else(|| self.zygote_index.as_ref().and_then(|z| z.find_app(h, f, a, persisted)))
-            .or_else(|| self.pindex.get_mut().find_app(h, f, a, persisted))
+        if let Some(idx) = self.find_frozen_persisted_app(h, f, a) {
+            return Some(idx);
+        }
+        self.pindex.get_mut().find_app(h, f, a, &self.nodes)
     }
     /// In a lane just forked from the zygote: the persisted index becomes a read-only layer under a fresh one for the
     /// terms the lane persists, so that the lane's interning writes no page of the zygote's index.
@@ -2051,11 +2102,14 @@ impl Exprs {
         self.bignats.layer_for_lane();
         self.strs.layer_for_lane();
         self.kvs.layer_for_lane();
-        let own = PersistedIndex::new(self.nodes.plen());
+        let plen = self.nodes.plen();
+        let own = PersistedIndex::new(plen);
         let mut base = std::mem::replace(self.pindex.get_mut(), own);
         std::mem::forget(std::mem::take(&mut base.open_hashes));
         std::mem::forget(std::mem::take(&mut base.priv_run_entries));
-        self.base_index = Some(Box::leak(Box::new(base)));
+        self.base_local_limit = self.base_len + self.checkpoint.0 as u32;
+        self.base_persist_limit = self.persist_start() + plen as u32;
+        self.base_index = (!base.is_empty()).then_some(base);
         let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
         self.reseat_caches_for_layer();
     }
@@ -2065,7 +2119,8 @@ impl Exprs {
     pub(crate) fn view(sealed: &'static Self) -> Self {
         assert!(sealed.zygote_index.is_none(), "a view of a lane's terms");
         let nodes = Slab::view(&sealed.nodes);
-        let pindex = PersistedIndex::new(nodes.plen());
+        let nodes_plen = nodes.plen();
+        let pindex = PersistedIndex::new(nodes_plen);
         let mut e = Exprs {
             base_nodes: SharedBaseNodes::view(&sealed.base_nodes),
             base_info: sealed.base_info,
@@ -2083,8 +2138,17 @@ impl Exprs {
             app_table_gen: 0,
             app_table_exact: true,
             pindex: std::cell::RefCell::new(pindex),
-            base_index: sealed.base_index,
-            zygote_index: Some(leap_sys::generation::sealed_ref(&sealed.pindex)),
+            base_index: None,
+            sealed_base_index: sealed.sealed_base_index.or(sealed.base_index.as_ref()),
+            base_local_limit: sealed.base_local_limit,
+            base_persist_limit: sealed.base_persist_limit,
+            zygote_index: None,
+            sealed_zygote_index: {
+                let p = leap_sys::generation::sealed_ref(&sealed.pindex);
+                (!p.is_empty()).then_some(p)
+            },
+            zygote_local_limit: sealed.base_len + sealed.checkpoint.0 as u32,
+            zygote_persist_limit: sealed.persist_start() + nodes_plen as u32,
             bvar_cache: sealed.bvar_cache,
             front: Box::default(),
             front_shift: 0,
@@ -2115,11 +2179,18 @@ impl Exprs {
         self.bignats.layer_for_lane();
         self.strs.layer_for_lane();
         self.kvs.layer_for_lane();
-        let own = PersistedIndex::new(self.nodes.plen());
+        let plen = self.nodes.plen();
+        let own = PersistedIndex::new(plen);
         let mut zygote = std::mem::replace(self.pindex.get_mut(), own);
         std::mem::forget(std::mem::take(&mut zygote.open_hashes));
         std::mem::forget(std::mem::take(&mut zygote.priv_run_entries));
-        self.zygote_index = Some(Box::leak(Box::new(zygote)));
+        self.zygote_local_limit = self.base_len + self.checkpoint.0 as u32;
+        self.zygote_persist_limit = self.persist_start() + plen as u32;
+        if zygote.is_empty() {
+            std::mem::forget(zygote);
+        } else {
+            self.zygote_index = Some(zygote);
+        }
         self.reseat_caches_for_layer();
     }
     fn reseat_caches_for_layer(&mut self) {
@@ -2369,7 +2440,7 @@ impl ZygoteRun {
             if s == 0 { return None; }
             if (s & !self.id_mask) == fp {
                 let id = (s & self.id_mask) - 1;
-                if nodes.persisted_from(id as usize)[0].same_term(n) {
+                if nodes.persisted_at(id as usize).same_term(n) {
                     return Some(id);
                 }
             }
@@ -2388,7 +2459,7 @@ impl ZygoteRun {
             if s == 0 { return None; }
             if (s & !self.id_mask) == fp {
                 let id = (s & self.id_mask) - 1;
-                if nodes.persisted_from(id as usize)[0].same_app(f, a) {
+                if nodes.persisted_at(id as usize).same_app(f, a) {
                     return Some(id);
                 }
             }
@@ -2571,6 +2642,10 @@ impl PersistedIndex {
         if let Some(r) = self.zygote_runs[2] && let Some(i) = r.find_app(h, f, a, nodes) { return Some(i); }
         None
     }
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        !self.has_zygote_runs && self.closed.is_empty() && self.open.table.len == 0
+    }
     /// The position in the persistent segment of a term of this index equal to `n` (hash `h`).
     #[inline]
     fn find(&self, h: u32, n: &Node, nodes: &Slab<StoredNode>) -> Option<u32> {
@@ -2584,6 +2659,7 @@ impl PersistedIndex {
         {
             return Some(i);
         }
+        if self.open.table.len == 0 { return None; }
         self.open.find(h, n, nodes)
     }
     #[inline]
@@ -2598,6 +2674,7 @@ impl PersistedIndex {
         {
             return Some(i);
         }
+        if self.open.table.len == 0 { return None; }
         self.open.find_app(h, f, a, nodes)
     }
     #[inline]

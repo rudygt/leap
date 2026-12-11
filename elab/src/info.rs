@@ -355,6 +355,17 @@ impl InstanceView {
         let i = index as usize;
         i >= self.len || self.bits[i / 64] & (1 << (i % 64)) != 0
     }
+
+    pub(crate) fn extend_hidden_to(&mut self, new_len: usize) {
+        if new_len > self.len {
+            let bits = self.bits.make_mut();
+            let words = new_len.div_ceil(64);
+            if bits.len() < words {
+                bits.resize(words, 0);
+            }
+            self.len = new_len;
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

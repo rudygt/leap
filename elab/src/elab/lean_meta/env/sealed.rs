@@ -9,10 +9,8 @@ pub(super) struct SealedMap<K: 'static, V: 'static> {
     base: FxHashMap<K, V>,
     /// In a module thread view, read-only borrow of the publisher's frozen `base`.
     sealed_base: Option<&'static FxHashMap<K, V>>,
-    /// At most 3 inline published tiers, largest-first: `[big, mid, small]`.
-    pub_big: Option<&'static FxHashMap<K, V>>,
-    pub_mid: Option<&'static FxHashMap<K, V>>,
-    pub_small: Option<&'static FxHashMap<K, V>>,
+    /// At most 4 inline published tiers, newest-first (`[t0 < 64, t1 < 512, t2 < 4096, t3]`).
+    pub_tiers: [Option<&'static FxHashMap<K, V>>; 4],
     /// True once any insert overwrote a key already present in an older tier.
     shadowed: bool,
     /// In a forked lane, the zygote's additions not yet sealed when it forked.
@@ -29,15 +27,26 @@ impl<K: 'static, V: 'static> Default for SealedMap<K, V> {
         Self {
             base: FxHashMap::default(),
             sealed_base: None,
-            pub_big: None,
-            pub_mid: None,
-            pub_small: None,
+            pub_tiers: [None; 4],
             shadowed: false,
             zygote: FxHashMap::default(),
             sealed_zygote: None,
             own: FxHashMap::default(),
             epoch: 0,
         }
+    }
+}
+
+const SEALED_TIER_CAPS: [usize; 3] = [64, 512, 4096];
+
+#[inline]
+fn retire_table_buf<K, V>(layer: &FxHashMap<K, V>) {
+    if let Some((k, _)) = layer.iter().next() {
+        crate::shared::retire_published_generation(
+            k as *const K as usize,
+            layer.capacity() * std::mem::size_of::<(K, V)>(),
+            true,
+        );
     }
 }
 
@@ -92,9 +101,7 @@ impl<K: Copy + Eq + std::hash::Hash + 'static, V: Copy + 'static> SealedMap<K, V
     pub(super) fn layers_newest_first(&self) -> impl Iterator<Item = &FxHashMap<K, V>> {
         [&self.own, self.zygote_ref()]
             .into_iter()
-            .chain(self.pub_small.into_iter())
-            .chain(self.pub_mid.into_iter())
-            .chain(self.pub_big.into_iter())
+            .chain(self.pub_tiers.into_iter().flatten())
             .chain([self.base_ref()])
     }
 
@@ -106,13 +113,16 @@ impl<K: Copy + Eq + std::hash::Hash + 'static, V: Copy + 'static> SealedMap<K, V
             if !base.is_empty() && let Some(&v) = base.get(key) {
                 return Some(v);
             }
-            if let Some(m) = self.pub_big && let Some(&v) = m.get(key) {
+            if let Some(m) = self.pub_tiers[3] && let Some(&v) = m.get(key) {
                 return Some(v);
             }
-            if let Some(m) = self.pub_mid && let Some(&v) = m.get(key) {
+            if let Some(m) = self.pub_tiers[2] && let Some(&v) = m.get(key) {
                 return Some(v);
             }
-            if let Some(m) = self.pub_small && let Some(&v) = m.get(key) {
+            if let Some(m) = self.pub_tiers[1] && let Some(&v) = m.get(key) {
+                return Some(v);
+            }
+            if let Some(m) = self.pub_tiers[0] && let Some(&v) = m.get(key) {
                 return Some(v);
             }
             if !zygote.is_empty() && let Some(&v) = zygote.get(key) {
@@ -129,13 +139,16 @@ impl<K: Copy + Eq + std::hash::Hash + 'static, V: Copy + 'static> SealedMap<K, V
         if !zygote.is_empty() && let Some(&v) = zygote.get(key) {
             return Some(v);
         }
-        if let Some(m) = self.pub_small && let Some(&v) = m.get(key) {
+        if let Some(m) = self.pub_tiers[0] && let Some(&v) = m.get(key) {
             return Some(v);
         }
-        if let Some(m) = self.pub_mid && let Some(&v) = m.get(key) {
+        if let Some(m) = self.pub_tiers[1] && let Some(&v) = m.get(key) {
             return Some(v);
         }
-        if let Some(m) = self.pub_big && let Some(&v) = m.get(key) {
+        if let Some(m) = self.pub_tiers[2] && let Some(&v) = m.get(key) {
+            return Some(v);
+        }
+        if let Some(m) = self.pub_tiers[3] && let Some(&v) = m.get(key) {
             return Some(v);
         }
         base.get(key).copied()
@@ -147,9 +160,10 @@ impl<K: Copy + Eq + std::hash::Hash + 'static, V: Copy + 'static> SealedMap<K, V
         let zygote = self.zygote_ref();
         if !self.shadowed
             && ((!base.is_empty() && base.contains_key(&key))
-                || self.pub_big.is_some_and(|m| m.contains_key(&key))
-                || self.pub_mid.is_some_and(|m| m.contains_key(&key))
-                || self.pub_small.is_some_and(|m| m.contains_key(&key))
+                || self.pub_tiers[3].is_some_and(|m| m.contains_key(&key))
+                || self.pub_tiers[2].is_some_and(|m| m.contains_key(&key))
+                || self.pub_tiers[1].is_some_and(|m| m.contains_key(&key))
+                || self.pub_tiers[0].is_some_and(|m| m.contains_key(&key))
                 || (!zygote.is_empty() && zygote.contains_key(&key)))
         {
             self.shadowed = true;
@@ -161,8 +175,7 @@ impl<K: Copy + Eq + std::hash::Hash + 'static, V: Copy + 'static> SealedMap<K, V
     /// In the zygote, once, before the first fork: what it holds becomes the base.
     pub(super) fn freeze_base(&mut self) {
         assert!(
-            self.base.is_empty() && self.pub_big.is_none() && self.pub_mid.is_none()
-                && self.pub_small.is_none() && self.zygote.is_empty(),
+            self.base.is_empty() && self.pub_tiers.iter().all(Option::is_none) && self.zygote.is_empty(),
             "base already frozen"
         );
         self.base = std::mem::take(&mut self.own);
@@ -183,9 +196,7 @@ impl<K: Copy + Eq + std::hash::Hash + 'static, V: Copy + 'static> SealedMap<K, V
         Self {
             base: FxHashMap::default(),
             sealed_base: Some(sealed.sealed_base.unwrap_or(&sealed.base)),
-            pub_big: sealed.pub_big,
-            pub_mid: sealed.pub_mid,
-            pub_small: sealed.pub_small,
+            pub_tiers: sealed.pub_tiers,
             shadowed: sealed.shadowed,
             zygote: FxHashMap::default(),
             sealed_zygote: (!sealed.own.is_empty()).then_some(&sealed.own),
@@ -194,8 +205,8 @@ impl<K: Copy + Eq + std::hash::Hash + 'static, V: Copy + 'static> SealedMap<K, V
         }
     }
 
-    /// At a new epoch's first write, fold `own` into the 3-tier hierarchy (`small` < 128,
-    /// `mid` < max(1024, isqrt(big)*8), `big`), retiring every superseded tier cleanly.
+    /// At a new epoch's first write, fold `own` into the 4-tier hierarchy (`<64`, `<512`, `<4096`, `>=4096`),
+    /// retiring every superseded tier cleanly.
     fn seal_epoch(&mut self) {
         if !leap_sys::allocator::zygote_routing() {
             return;
@@ -209,58 +220,40 @@ impl<K: Copy + Eq + std::hash::Hash + 'static, V: Copy + 'static> SealedMap<K, V
             return;
         }
         let old_own = std::mem::take(&mut self.own);
-        let old_own_ref: &'static FxHashMap<K, V> = {
+        let mut acc = old_own.len();
+        let mut dst = 3usize;
+        for (i, &cap) in SEALED_TIER_CAPS.iter().enumerate() {
+            acc += self.pub_tiers[i].map_or(0, FxHashMap::len);
+            if acc < cap {
+                dst = i;
+                break;
+            }
+        }
+        let mut taken = [None; 4];
+        let mut has_existing = false;
+        for i in 0..=dst {
+            taken[i] = self.pub_tiers[i].take();
+            if taken[i].is_some() {
+                has_existing = true;
+            }
+        }
+        if !has_existing {
             let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
-            Box::leak(Box::new(old_own))
-        };
-        const SMALL_CAP: usize = 128;
-        let big_len = self.pub_big.map_or(0, FxHashMap::len);
-        let mid_cap = 1024usize.max((big_len.isqrt()) * 8);
-        let small_total = self.pub_small.map_or(0, FxHashMap::len) + old_own_ref.len();
-        if small_total < SMALL_CAP {
-            if let Some(prev_s) = self.pub_small {
-                self.pub_small = Some(rebuild_tier(&[old_own_ref, prev_s]));
-                retire_table(old_own_ref);
-                retire_table(prev_s);
-            } else {
-                self.pub_small = Some(old_own_ref);
+            self.pub_tiers[dst] = Some(Box::leak(Box::new(old_own)));
+        } else {
+            let mut src = [&old_own; 5];
+            let mut n = 1usize;
+            for layer in taken.into_iter().take(dst + 1).flatten() {
+                src[n] = layer;
+                n += 1;
             }
-            return;
-        }
-        let mid_total = self.pub_mid.map_or(0, FxHashMap::len) + small_total;
-        if mid_total < mid_cap {
-            let prev_s = self.pub_small.take();
-            let prev_m = self.pub_mid.take();
-            let merged = match (prev_s, prev_m) {
-                (Some(s), Some(m)) => rebuild_tier(&[old_own_ref, s, m]),
-                (Some(s), None) => rebuild_tier(&[old_own_ref, s]),
-                (None, Some(m)) => rebuild_tier(&[old_own_ref, m]),
-                (None, None) => old_own_ref,
-            };
-            self.pub_mid = Some(merged);
-            if !std::ptr::eq(merged, old_own_ref) {
-                retire_table(old_own_ref);
+            self.pub_tiers[dst] = Some(rebuild_tier(&src[..n]));
+            retire_table_buf(&old_own);
+            std::mem::forget(old_own);
+            for layer in taken.into_iter().take(dst + 1).flatten() {
+                retire_table(layer);
             }
-            if let Some(s) = prev_s { retire_table(s); }
-            if let Some(m) = prev_m { retire_table(m); }
-            return;
         }
-        let prev_s = self.pub_small.take();
-        let prev_m = self.pub_mid.take();
-        let prev_b = self.pub_big.take();
-        let mut src = [&*old_own_ref; 4];
-        let mut n = 1usize;
-        if let Some(s) = prev_s { src[n] = s; n += 1; }
-        if let Some(m) = prev_m { src[n] = m; n += 1; }
-        if let Some(b) = prev_b { src[n] = b; n += 1; }
-        let merged = if n == 1 { old_own_ref } else { rebuild_tier(&src[..n]) };
-        self.pub_big = Some(merged);
-        if !std::ptr::eq(merged, old_own_ref) {
-            retire_table(old_own_ref);
-        }
-        if let Some(s) = prev_s { retire_table(s); }
-        if let Some(m) = prev_m { retire_table(m); }
-        if let Some(b) = prev_b { retire_table(b); }
     }
 }
 
