@@ -3410,7 +3410,7 @@ impl<H: Host> Rt<H> {
         let routing = leap_sys::allocator::zygote_routing();
         let use_priv = routing && !self.inits.contains_key(&f);
         let pub_before = if routing && !use_priv && leap_sys::allocator::pub_trace() {
-            leap_sys::allocator::pub_used()
+            leap_sys::allocator::pub_used_bytes()
         } else {
             0
         };
@@ -3446,7 +3446,7 @@ impl<H: Host> Rt<H> {
             }
         };
         if routing && !use_priv && leap_sys::allocator::pub_trace() {
-            let delta = leap_sys::allocator::pub_used().saturating_sub(pub_before);
+            let delta = leap_sys::allocator::pub_used_bytes().saturating_sub(pub_before);
             if delta >= 64 * 1024 {
                 eprintln!(
                     "[pub-init-const] {} +{:.1} KiB",
