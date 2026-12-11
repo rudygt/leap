@@ -1071,6 +1071,10 @@ impl<'a> Zygote<'a> {
             };
             fresh_learned.push((name, addr, eff_computed));
         }
+        let rss_anon = || std::fs::read_to_string("/proc/self/status").ok()
+            .and_then(|s| s.lines().find_map(|l| l.strip_prefix("RssAnon:")?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()))
+            .unwrap_or(0);
+        let anon_before = rss_anon();
         let learned = crate::elab::lean_meta::Learned { functions: fresh_learned, slots, ir_modules, jit_hot };
         let crate::elab::lean_meta::Absorbed { added, prepared, resolved, mapped, compiled, compile_time } =
             crate::elab::lean_meta::absorb_learned(&mut self.cx.e, &learned);
@@ -1080,7 +1084,8 @@ impl<'a> Zygote<'a> {
             crate::elab::lean_meta::release_ir_pages(&mut self.cx.e);
         }
         if compiled > 0 {
-            eprintln!("[jit] the zygote compiled {compiled} functions in {:.1} ms", compile_time.as_secs_f64() * 1e3);
+            eprintln!("[jit] the zygote compiled {compiled} functions in {:.1} ms; its anonymous memory {} -> {} kB",
+                compile_time.as_secs_f64() * 1e3, anon_before, rss_anon());
         }
         if added > 0 || prepared > 0 || resolved > 0 || mapped > 0 {
             if let Some(trace) = &mut self.trace {
