@@ -445,6 +445,11 @@ fn log_zygote_memory(forks: u64) {
             }
         }
     }
+    // Huge pages map memory a fork copies one page-table entry for per 2 MiB: what is left in 4 KiB pages is what fork
+    // time grows with.
+    let thp_kib: u64 = fs::read_to_string("/proc/self/smaps_rollup").ok().and_then(|rollup| {
+        rollup.lines().find_map(|line| line.strip_prefix("AnonHugePages:").and_then(|rest| rest.split_whitespace().next()?.parse().ok()))
+    }).unwrap_or(0);
     let pub_mib = leap_sys::allocator::pub_used_bytes() as f64 / (1024.0 * 1024.0);
     let pub_payload_mib = leap_sys::allocator::pub_payload_bytes() as f64 / (1024.0 * 1024.0);
     let pub_slack_mib = leap_sys::allocator::pub_seal_slack_bytes() as f64 / (1024.0 * 1024.0);
@@ -452,9 +457,10 @@ fn log_zygote_memory(forks: u64) {
     let priv_mib = leap_sys::allocator::priv_used_bytes() as f64 / (1024.0 * 1024.0);
     let (cpu_user, cpu_sys) = self_cpu_seconds();
     eprintln!(
-        "[zygote-mem] forks={forks} rss_mib={:.2} anon_mib={:.2} pub_mib={pub_mib:.2} pub_payload_mib={pub_payload_mib:.2} pub_slack_mib={pub_slack_mib:.2} pub_released_mib={pub_rel_mib:.2} priv_mib={priv_mib:.2} cpu_user_s={cpu_user:.3} cpu_sys_s={cpu_sys:.3} cpu_total_s={:.3}",
+        "[zygote-mem] forks={forks} rss_mib={:.2} anon_mib={:.2} thp_mib={:.2} pub_mib={pub_mib:.2} pub_payload_mib={pub_payload_mib:.2} pub_slack_mib={pub_slack_mib:.2} pub_released_mib={pub_rel_mib:.2} priv_mib={priv_mib:.2} cpu_user_s={cpu_user:.3} cpu_sys_s={cpu_sys:.3} cpu_total_s={:.3}",
         rss_kib as f64 / 1024.0,
         anon_kib as f64 / 1024.0,
+        thp_kib as f64 / 1024.0,
         cpu_user + cpu_sys,
     );
 }
