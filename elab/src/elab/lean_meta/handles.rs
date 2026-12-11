@@ -919,6 +919,16 @@ impl Handles {
         self.entries[d].as_mut().expect("a live handle's slot")
     }
     /// A new slot of store id `id` and Lean's constructor index `tag`, with the handle `entry` makes for its index.
+    #[inline(always)]
+    fn slot_ok_for_mode(&self, d: usize) -> bool {
+        !leap_sys::allocator::in_publish_mode()
+            || !leap_sys::allocator::is_priv_ptr(self.handle(d).addr() as *const u8)
+    }
+
+    fn term_slot_cache_hit(&self, d: usize) -> bool {
+        self.slot_ok_for_mode(d)
+    }
+
     fn new_slot(&mut self, lasting: bool, id: u32, tag: usize, entry: impl FnOnce(&mut Self, usize) -> ExternalEntry) -> usize {
         let _shared = (lasting && leap_sys::allocator::zygote_routing())
             .then(leap_sys::allocator::enter_zygote_shared);
@@ -1161,19 +1171,24 @@ pub fn term<C: Core>(h: &mut MetaHost<C>, e: Expr) -> Obj<lean_rt::views::Expr> 
 #[inline(always)]
 fn term_slot<C: Core>(h: &mut MetaHost<C>, e: Expr) -> usize {
     let _meter = super::meters::enter(super::meters::Kind::Terms);
-    if let Some(d) = h.hs.term_front.get(e.0) {
+    if let Some(d) = h.hs.term_front.get(e.0)
+        && h.hs.term_slot_cache_hit(d)
+    {
         if d & LOCAL != 0 { lean_rt::obj::mark_impure(); }
         return d;
     }
     let lasting = h.elab_held().m.st_ref().ex.is_lasting(e);
     if !lasting { lean_rt::obj::mark_impure(); }
-    let map = if lasting { &h.hs.lasting } else { &h.hs.local };
-    match map.get(&e.0) {
-        Some(&d) => {
+    let cached = {
+        let map = if lasting { &h.hs.lasting } else { &h.hs.local };
+        map.get(&e.0).copied()
+    };
+    match cached {
+        Some(d) if h.hs.term_slot_cache_hit(d) => {
             if lasting || (d & LOCAL != 0) { h.hs.term_front.put(e.0, d); }
             d
         }
-        None => expr_uncached(h, e, lasting),
+        _ => expr_uncached(h, e, lasting),
     }
 }
 
@@ -1211,10 +1226,13 @@ pub fn level<C: Core>(h: &mut MetaHost<C>, l: Level) -> Obj<lean_rt::views::Leve
     if l == crate::level::LevelStore::ZERO { return Obj::<lean_rt::views::Level>::zero_impl(); }
     let _meter = super::meters::enter(super::meters::Kind::Terms);
     let lasting = h.elab_held().m.st_ref().lv.is_lasting(l);
-    let map = if lasting { &h.hs.lasting_lv } else { &h.hs.local_lv };
-    let d = match map.get(&l.0) {
-        Some(&d) => d,
-        None => level_uncached(h, l, lasting),
+    let cached = {
+        let map = if lasting { &h.hs.lasting_lv } else { &h.hs.local_lv };
+        map.get(&l.0).copied()
+    };
+    let d = match cached {
+        Some(d) if h.hs.slot_ok_for_mode(d) => d,
+        _ => level_uncached(h, l, lasting),
     };
     h.hs.entry(d).object_as::<lean_rt::views::Level>().to_owned()
 }
@@ -1388,7 +1406,9 @@ pub fn app<C: Core>(rt: &mut Rt<MetaHost<C>>, f: Obj, a: Obj) -> R<Obj> {
         }
         if fk == K_EXPR && ak == K_EXPR {
             let (f_id, a_id) = ((fk_full >> 32) as u32, (ak_full >> 32) as u32);
-            let d = if let Some(&result) = rt.host.hs.applications.get(&(f_id, a_id)) {
+            let d = if let Some(&result) = rt.host.hs.applications.get(&(f_id, a_id))
+                && rt.host.hs.slot_ok_for_mode(result)
+            {
                 result
             } else {
                 app_miss(rt, f_id, a_id)
