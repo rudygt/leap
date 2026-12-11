@@ -250,6 +250,67 @@ pub struct State {
 }
 
 impl State {
+    /// Native state over `inherited`, the state of the runtime this one's tables come from (a forked lane's parent's,
+    /// or the publisher's as sealed): its slot tables are copied, its modules and libraries read through `inherited`.
+    pub(crate) fn view(inherited: &'static State) -> State {
+    let new_tables: std::rc::Rc<[std::cell::Cell<*mut u64>]> =
+        inherited.tables.iter().map(|c| std::cell::Cell::new(c.get())).collect();
+    let old_ctx = &*inherited.ctx;
+    let new_ctx = std::rc::Rc::new(NativeCtx {
+        trapped: std::cell::Cell::new(0),
+        rt: std::cell::Cell::new(std::ptr::null_mut()),
+        tables: new_tables.as_ptr() as *mut *mut u64,
+        call: old_ctx.call,
+        apply: old_ctx.apply,
+        constant: old_ctx.constant,
+        pap: old_ctx.pap,
+        alloc_ctor: old_ctx.alloc_ctor,
+        free: old_ctx.free,
+        free_cell: old_ctx.free_cell,
+        ext_tag: old_ctx.ext_tag,
+        ext_proj: old_ctx.ext_proj,
+        ext_sproj: old_ctx.ext_sproj,
+        trap: old_ctx.trap,
+        first: old_ctx.first,
+        name_node: old_ctx.name_node,
+        name_cmp: old_ctx.name_cmp,
+        app_data: old_ctx.app_data,
+        heads: small_lists().0,
+        beats: small_lists().1,
+        expr_app: old_ctx.expr_app,
+        live: old_ctx.live,
+        name_eq: old_ctx.name_eq,
+        pop_check: old_ctx.pop_check,
+        cell_context: std::cell::Cell::new(old_ctx.cell_context.get()),
+        addr_uses: crate::obj::addr_uses_cell(),
+        impure: crate::obj::impure_epoch_cell(),
+    });
+    State {
+        ctx: new_ctx,
+        tables: new_tables,
+        libraries: Vec::new(),
+        modules: Vec::new(),
+        by_index: rustc_hash::FxHashMap::default(),
+        by_table: std::collections::BTreeMap::new(),
+        trap: None,
+        pending: rustc_hash::FxHashMap::default(),
+        pending_named: rustc_hash::FxHashMap::default(),
+        by_decl: rustc_hash::FxHashMap::default(),
+        newly_resolved: Vec::new(),
+        lane_mode: true,
+        inherited: Some(inherited),
+        lane_tables: rustc_hash::FxHashMap::default(),
+        lane_by_table: std::collections::BTreeMap::new(),
+        ctx_epoch: leap_sys::allocator::publish_epoch(),
+        maps_epoch: 0,
+        table_epochs: rustc_hash::FxHashMap::default(),
+        open_tables: Vec::new(),
+        pending_slots: rustc_hash::FxHashMap::default(),
+        }
+    }
+}
+
+impl State {
     fn total_modules(&self) -> usize {
         self.inherited.map_or(0, State::total_modules) + self.modules.len()
     }
@@ -730,61 +791,7 @@ impl<H: Host> Rt<H> {
 
     pub(crate) fn layer_native_for_lane(&mut self) {
         let Some(old_st) = self.native.take() else { return };
-        let inherited: &'static State = Box::leak(old_st);
-        let new_tables: std::rc::Rc<[std::cell::Cell<*mut u64>]> =
-            inherited.tables.iter().map(|c| std::cell::Cell::new(c.get())).collect();
-        let old_ctx = &*inherited.ctx;
-        let new_ctx = std::rc::Rc::new(NativeCtx {
-            trapped: std::cell::Cell::new(0),
-            rt: std::cell::Cell::new(std::ptr::null_mut()),
-            tables: new_tables.as_ptr() as *mut *mut u64,
-            call: old_ctx.call,
-            apply: old_ctx.apply,
-            constant: old_ctx.constant,
-            pap: old_ctx.pap,
-            alloc_ctor: old_ctx.alloc_ctor,
-            free: old_ctx.free,
-            free_cell: old_ctx.free_cell,
-            ext_tag: old_ctx.ext_tag,
-            ext_proj: old_ctx.ext_proj,
-            ext_sproj: old_ctx.ext_sproj,
-            trap: old_ctx.trap,
-            first: old_ctx.first,
-            name_node: old_ctx.name_node,
-            name_cmp: old_ctx.name_cmp,
-            app_data: old_ctx.app_data,
-            heads: small_lists().0,
-            beats: small_lists().1,
-            expr_app: old_ctx.expr_app,
-            live: old_ctx.live,
-            name_eq: old_ctx.name_eq,
-            pop_check: old_ctx.pop_check,
-            cell_context: std::cell::Cell::new(old_ctx.cell_context.get()),
-            addr_uses: crate::obj::addr_uses_cell(),
-            impure: crate::obj::impure_epoch_cell(),
-        });
-        self.native = Some(Box::new(State {
-            ctx: new_ctx,
-            tables: new_tables,
-            libraries: Vec::new(),
-            modules: Vec::new(),
-            by_index: rustc_hash::FxHashMap::default(),
-            by_table: std::collections::BTreeMap::new(),
-            trap: None,
-            pending: rustc_hash::FxHashMap::default(),
-            pending_named: rustc_hash::FxHashMap::default(),
-            by_decl: rustc_hash::FxHashMap::default(),
-            newly_resolved: Vec::new(),
-            lane_mode: true,
-            inherited: Some(inherited),
-            lane_tables: rustc_hash::FxHashMap::default(),
-            lane_by_table: std::collections::BTreeMap::new(),
-            ctx_epoch: leap_sys::allocator::publish_epoch(),
-            maps_epoch: 0,
-            table_epochs: rustc_hash::FxHashMap::default(),
-            open_tables: Vec::new(),
-            pending_slots: rustc_hash::FxHashMap::default(),
-        }));
+        self.native = Some(Box::new(State::view(Box::leak(old_st))));
     }
 
     #[inline]

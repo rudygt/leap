@@ -774,14 +774,14 @@ pub struct Functions<H: Host> {
     zygote_const_failed: ChunkedOverlay<bool>,
     /// Flat 2-level index + append-only sealed slabs for post-freeze zygote function changes (no Bentley-Saxe merges).
     zygote_changed_idx: ChunkedOverlay<(u32, u32)>,
-    zygote_changed_blocks: Vec<std::mem::ManuallyDrop<Box<[std::mem::ManuallyDrop<Box<[Fun<H>]>>]>>>,
-    zygote_changed_tail: Vec<std::mem::ManuallyDrop<Box<[Fun<H>]>>>,
+    zygote_changed_blocks: Vec<&'static [&'static [Fun<H>]]>,
+    zygote_changed_tail: Vec<&'static [Fun<H>]>,
     zygote_changed_tail_epoch: u64,
     zygote_changed: FxHashMap<u32, Box<Fun<H>>>,
     changed: FxHashMap<u32, Box<Fun<H>>>,
-    pub_added: Vec<std::mem::ManuallyDrop<Box<[Fun<H>]>>>,
+    pub_added: Vec<&'static [Fun<H>]>,
     pub_added_len: usize,
-    zygote_added: Vec<Fun<H>>,
+    zygote_added: &'static [Fun<H>],
     added: Vec<Fun<H>>,
     added_epoch: u64,
     changed_epoch: u64,
@@ -795,7 +795,7 @@ impl<H: Host> Functions<H> {
         zygote_changed_idx: ChunkedOverlay::empty(), zygote_changed_blocks: Vec::new(),
         zygote_changed_tail: Vec::new(), zygote_changed_tail_epoch: 0,
         zygote_changed: FxHashMap::default(), changed: FxHashMap::default(),
-        pub_added: Vec::new(), pub_added_len: 0, zygote_added: Vec::new(), added: Vec::new(),
+        pub_added: Vec::new(), pub_added_len: 0, zygote_added: &[], added: Vec::new(),
         added_epoch: 0, changed_epoch: 0, lane_frozen: false } }
 
     fn layer_for_zygote(&mut self) {
@@ -829,7 +829,7 @@ impl<H: Host> Functions<H> {
         }
         if !self.added.is_empty() {
             assert!(self.zygote_added.is_empty(), "a lane forked from a lane");
-            self.zygote_added = std::mem::take(&mut self.added);
+            self.zygote_added = Vec::leak(std::mem::take(&mut self.added));
         }
     }
 
@@ -875,10 +875,10 @@ impl<H: Host> Functions<H> {
             let _ = _priv_ids;
             slab.push(*fun_box);
         }
-        let sealed = std::mem::ManuallyDrop::new(slab.into_boxed_slice());
+        let sealed: &'static [Fun<H>] = Box::leak(slab.into_boxed_slice());
         if self.zygote_changed_tail.len() == 64 {
             let old_tail = std::mem::take(&mut self.zygote_changed_tail);
-            let sealed_block = std::mem::ManuallyDrop::new(old_tail.into_boxed_slice());
+            let sealed_block: &'static [&'static [Fun<H>]] = Box::leak(old_tail.into_boxed_slice());
             let old_blocks = std::mem::take(&mut self.zygote_changed_blocks);
             let mut fresh_blocks = Vec::with_capacity(old_blocks.len() + 1);
             fresh_blocks.extend(old_blocks);
@@ -927,7 +927,7 @@ impl<H: Host> Functions<H> {
                     fun.head.as_mut().unwrap().freeze_for_fork();
                 }
             }
-            let sealed = std::mem::ManuallyDrop::new(full.into_boxed_slice());
+            let sealed: &'static [Fun<H>] = Box::leak(full.into_boxed_slice());
             let old_pub = std::mem::take(&mut self.pub_added);
             let mut fresh_pub = Vec::with_capacity(old_pub.len() + 1);
             fresh_pub.extend(old_pub);
@@ -1187,7 +1187,9 @@ impl<H: Host> std::ops::IndexMut<usize> for Functions<H> {
 }
 
 /// What the interpreter asks of its host: the meaning of external objects (store handles).
-pub trait Host: Sized {
+mod view_at;
+
+pub trait Host: Sized + 'static {
     /// Whether values returned by host primitives can contain handles local to the current elaboration.
     fn can_hold_local_handles(&self) -> bool;
     /// Native context in which newly allocated mutable cells may retain external handles: where the host keeps it, so
@@ -1454,14 +1456,14 @@ pub(crate) const UNRESOLVED: u32 = u32::MAX;
 /// Dispatch entry table: three-layer (`base` -> `zygote_*` -> `own`/`overrides`) so neither the
 /// zygote after freezing the base nor forked lanes ever dirty inherited pages.
 struct EntryTable<H: Host> {
-    base: Vec<Entry<H>>,
-    pub_own: Vec<std::mem::ManuallyDrop<Box<[Entry<H>]>>>,
+    base: &'static [Entry<H>],
+    pub_own: Vec<&'static [Entry<H>]>,
     pub_own_len: usize,
     frozen_pub_own: usize,
-    zygote_own: Vec<Entry<H>>,
+    zygote_own: &'static [Entry<H>],
     zygote_static: ChunkedOverlay<StaticEntry>,
-    pub_overrides: Vec<std::mem::ManuallyDrop<Box<FxHashMap<u32, Entry<H>>>>>,
-    zygote_overrides: FxHashMap<u32, Entry<H>>,
+    pub_overrides: Vec<&'static FxHashMap<u32, Entry<H>>>,
+    zygote_overrides: &'static FxHashMap<u32, Entry<H>>,
     zygote_overridden_non_slow: bool,
     own: Vec<Entry<H>>,
     own_epoch: u64,
@@ -1473,14 +1475,14 @@ struct EntryTable<H: Host> {
 impl<H: Host> EntryTable<H> {
     fn new() -> Self {
         Self {
-            base: Vec::new(),
+            base: &[],
             pub_own: Vec::new(),
             pub_own_len: 0,
             frozen_pub_own: 0,
-            zygote_own: Vec::new(),
+            zygote_own: &[],
             zygote_static: ChunkedOverlay::empty(),
             pub_overrides: Vec::new(),
-            zygote_overrides: FxHashMap::default(),
+            zygote_overrides: Box::leak(Box::default()),
             zygote_overridden_non_slow: false,
             own: Vec::new(),
             own_epoch: 0,
@@ -1539,9 +1541,9 @@ impl<H: Host> EntryTable<H> {
                             }
                         }
                         std::mem::forget(old_ov);
-                        fresh_layers.push(std::mem::ManuallyDrop::new(Box::new(merged)));
+                        fresh_layers.push(Box::leak(Box::new(merged)));
                     } else {
-                        fresh_layers.push(std::mem::ManuallyDrop::new(Box::new(old_ov)));
+                        fresh_layers.push(Box::leak(Box::new(old_ov)));
                     }
                     self.pub_overrides = fresh_layers;
                 } else if self.overrides.capacity() > 0 {
@@ -1559,7 +1561,7 @@ impl<H: Host> EntryTable<H> {
         self.ensure_own_epoch();
         if !self.base.is_empty() && leap_sys::allocator::zygote_routing() && self.own.len() == 64 {
             let full = std::mem::take(&mut self.own);
-            let sealed = std::mem::ManuallyDrop::new(full.into_boxed_slice());
+            let sealed: &'static [Entry<H>] = Box::leak(full.into_boxed_slice());
             let old_pub = std::mem::take(&mut self.pub_own);
             let mut fresh_pub = Vec::with_capacity(old_pub.len() + 1);
             fresh_pub.extend(old_pub);
@@ -1577,7 +1579,7 @@ impl<H: Host> EntryTable<H> {
         assert!(self.base.is_empty() && self.pub_own_len == 0 && self.zygote_own.is_empty(), "base already frozen");
         let cur = leap_sys::allocator::publish_epoch();
         self.own.shrink_to_fit();
-        self.base = std::mem::take(&mut self.own);
+        self.base = Vec::leak(std::mem::take(&mut self.own));
         self.own_epoch = cur;
         self.overrides = FxHashMap::default();
         self.overrides_epoch = cur;
@@ -1586,13 +1588,13 @@ impl<H: Host> EntryTable<H> {
     fn layer_for_lane(&mut self) {
         self.zygote_static.forget_private_in_lane();
         if self.base.is_empty() {
-            self.base = std::mem::take(&mut self.own);
+            self.base = Vec::leak(std::mem::take(&mut self.own));
             self.overrides = FxHashMap::default();
             self.overridden_non_slow = false;
         } else {
             assert!(self.zygote_own.is_empty() && self.zygote_overrides.is_empty(), "a lane forked from a lane");
-            self.zygote_own = std::mem::take(&mut self.own);
-            self.zygote_overrides = std::mem::take(&mut self.overrides);
+            self.zygote_own = Vec::leak(std::mem::take(&mut self.own));
+            self.zygote_overrides = Box::leak(Box::new(std::mem::take(&mut self.overrides)));
             self.zygote_overridden_non_slow = self.overridden_non_slow;
             self.overridden_non_slow = false;
         }
