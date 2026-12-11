@@ -662,7 +662,11 @@ fn freeze_kernel<C: Core>(rt: &mut Rt<H<C>>, kenv: Ref<'_>, template: State) -> 
 /// the constants epoch of `env`: the registry holds it weakly, so the caller keeps it until an environment does.
 fn freeze_context<C: Core>(rt: &mut Rt<H<C>>, env: super::Env<'_>, imported: bool, template: State) -> R<CtxRef> {
     let keep_in_pub = crate::shared::in_zygote_mode() && leap_sys::allocator::zygote_routing();
-    ensure_import_layers(rt);
+    // A lane reuses its view's import layers for the contexts it freezes. The zygote freezes contexts of every module
+    // it installs, whose views its lanes rarely enter: their layers are made when an extension state is first read.
+    if !crate::shared::in_zygote_mode() {
+        ensure_import_layers(rt);
+    }
     let module = rt.elab().module;
     let native = {
         let _shared = keep_in_pub.then(leap_sys::allocator::enter_zygote_shared);
