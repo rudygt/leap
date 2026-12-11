@@ -748,6 +748,9 @@ impl<H: Host> Rt<H> {
     /// native call's again once it returns: the callbacks of native code always use the innermost live reference.
     #[inline]
     pub(crate) fn call_native(&mut self, n: NativeFn, args: &[u64]) -> Result<u64, Trap> {
+        if leap_sys::allocator::in_publish_mode() {
+            crate::obj::clear_native_heads_for_publish();
+        }
         let context = H::cell_context(self) as *const usize;
         // Derive `ctx` before `me` so borrowing `self.native` does not invalidate `me` under Stacked Borrows;
         // `State.ctx` is an `Rc<NativeCtx>` with `Cell` fields, so callbacks re-entering `&mut Rt<H>` do not retag it.

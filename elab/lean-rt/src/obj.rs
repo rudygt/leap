@@ -507,6 +507,14 @@ pub fn after_base_freeze() {
     }
 }
 
+/// Clear native inline free-list heads before calling compiled native code in zygote publish mode
+/// so native code's inline allocator cannot pop a `priv_arena` cell pushed by an earlier private-mode `lean_dec`.
+pub fn clear_native_heads_for_publish() {
+    with_free(|f| {
+        f.heads = [ptr::null_mut(); SMALL / 8 + 1];
+    });
+}
+
 /// Seal the zygote's thread-local small-object and permanent bump cursors onto fresh 4 KiB page
 /// boundaries before `fork()`, and clear free-list heads so post-fork zygote allocations never
 /// write to pages mapped by live lanes.
@@ -867,9 +875,15 @@ pub(crate) fn raw_alloc(sz: usize) -> O {
         return big_alloc(sz);
     }
     let c = (sz + 7) / 8;
-    let use_priv = leap_sys::allocator::zygote_routing() && !leap_sys::allocator::in_publish_mode();
+    let routing = leap_sys::allocator::zygote_routing();
+    if routing && leap_sys::allocator::in_publish_mode() {
+        // Publish-mode allocations in the zygote always carve fresh `pub_arena` cells and never pop
+        // from `f.heads` (which native code's inlined `lean_dec` may populate with `priv_arena` cells
+        // while running in zygote private mode).
+        return with_free(|f| carve_in(f, 8 * c, false));
+    }
     with_free(|f| {
-        let heads = if use_priv { &mut f.priv_heads } else { &mut f.heads };
+        let heads = if routing { &mut f.priv_heads } else { &mut f.heads };
         let h = heads[c];
         if !h.is_null() {
             // SAFETY: `h` is the head of size-class `c`'s free list, exclusively owned by this thread;
@@ -881,7 +895,7 @@ pub(crate) fn raw_alloc(sz: usize) -> O {
             }
             return h.cast();
         }
-        carve_in(f, 8 * c, use_priv)
+        carve_in(f, 8 * c, routing)
     })
 }
 
