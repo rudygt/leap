@@ -1035,7 +1035,8 @@ pub struct Exts {
     /// The build modules' IR sections this process mapped itself, by module name and content hash: a lane reports them
     /// for its zygote to map into its pack ([`map_reported_ir`]) before the next fork.
     lane_mapped_ir: Vec<(String, [u8; 32])>,
-    /// The address ranges of the build modules' IR sections mapped in this process, its zygote's and its own.
+    /// The address ranges of the build modules' IR sections mapped in this process, its zygote's and its own, kept under
+    /// `LEAP_PROFILE_BUILD` for [`BuildIrUse`].
     build_ir_ranges: Vec<(usize, usize)>,
     /// This process's use of the build modules' IR, counted under `LEAP_PROFILE_BUILD`.
     pub(super) build_ir_use: BuildIrUse,
@@ -1424,6 +1425,7 @@ impl Exts {
             "entrySources": self.entry_sources.len(),
             "buildIRModules": self.module_ir_entries.len(), "buildIRDecls": self.build_ir_cache.len(),
             "irOwners": self.ir_owners.len(), "buildData": self.build_data.len(), "buildIrUse": self.build_ir_use,
+            "buildIrMapped": self.lane_mapped_ir.iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>(),
             "lazySimpTries": self.lazy_tries.counts().0, "lazySimpTriesBuilt": self.lazy_tries.counts().1})
     }
     /// Retain the immutable dependency folds, and the project folds the build plans a later reader for
@@ -9380,22 +9382,30 @@ pub(super) fn ensure_module_ir_by_id<C: Core>(rt: &mut Rt<H<C>>, id: ModuleId) {
     let start = rt.categories.is_some().then(crate::instr::raw);
     let file = std::fs::File::open(&pending.path)
         .unwrap_or_else(|e| panic!("{}: {}: {e}", rt.host.exts.module_name(id), pending.path.display()));
-    let (region, immutable) = if !rt.host.exts.lane_mode
-        && pending.immutable != Some(false)
-        && let Some(reg) = zygote_pack_append(&file, pending.offset, pending.len, &pending.hash)
-    {
-        (reg, true)
+    let packed = if !rt.host.exts.lane_mode && pending.immutable != Some(false) {
+        zygote_pack_append(&file, pending.offset, pending.len, &pending.hash)
     } else {
-        let region = lean_rt::region::map_section(&pending.path, &file, pending.offset, pending.len, &pending.hash)
-            .unwrap_or_else(|e| panic!("{}: mapping its IR: {e}", rt.host.exts.module_name(id)));
-        let immutable = pending.immutable.unwrap_or_else(|| !lean_rt::region::holds_mutable_cells(&region));
-        (region, immutable)
+        None
     };
-    rt.host.exts.build_ir_ranges.push((region.begin, region.begin + region.size));
+    let (region, immutable) = match packed {
+        Some(region) => (region, true),
+        None => {
+            let region = lean_rt::region::map_section(&pending.path, &file, pending.offset, pending.len, &pending.hash)
+                .unwrap_or_else(|e| panic!("{}: mapping its IR: {e}", rt.host.exts.module_name(id)));
+            let immutable = pending.immutable.unwrap_or_else(|| !lean_rt::region::holds_mutable_cells(&region));
+            (region, immutable)
+        }
+    };
     if rt.host.exts.lane_mode {
         let name = rt.host.exts.module_name(id).to_string();
         rt.host.exts.lane_mapped_ir.push((name, pending.hash));
     }
+    install_module_ir(rt, id, region, immutable, start);
+}
+
+/// Index module `id`'s IR section, mapped at `region`, as its entries; `start` the instruction count at the start of its
+/// mapping when profiling.
+fn install_module_ir<C: Core>(rt: &mut Rt<H<C>>, id: ModuleId, region: lean_rt::region::Region, immutable: bool, start: Option<u64>) {
     if immutable {
         rt.host.hs.register_export(region);
         if !rt.host.exts.lane_mode && region.begin == region.base {
@@ -9410,23 +9420,31 @@ pub(super) fn ensure_module_ir_by_id<C: Core>(rt: &mut Rt<H<C>>, id: ModuleId) {
     }
     rt.host.exts.module_ir_entries.insert(id, part);
     if let Some(start) = start {
+        rt.host.exts.build_ir_ranges.push((region.begin, region.begin + region.size));
         let u = &mut rt.host.exts.build_ir_use;
         u.sections += 1;
         u.section_instructions += crate::instr::raw() - start;
     }
 }
 
-/// Map build module `module`'s IR section, which a lane mapped for itself, into this zygote's pack, when this process
-/// has the same section (`hash`) pending: the lanes forked next inherit it mapped. Nothing is bound by name: each lane
+/// Map build module `module`'s IR section, which a lane mapped for itself, into this zygote's read-only pack, when this
+/// process has the same section (`hash`) pending, known immutable or unmarked, and its declarations listed: the lanes
+/// forked next inherit it mapped. A section the pack declines stays each lane's own. Nothing is bound by name: each lane
 /// still resolves every declaration in its own module's environment ([`build_ir_owner`]).
 pub fn map_reported_ir<C: Core>(rt: &mut Rt<H<C>>, module: &str, hash: &[u8; 32]) -> bool {
     let Some(&id) = rt.host.exts.module_names.ids.get(module) else { return false };
-    if rt.host.exts.module_ir_entries.get(&id).is_some()
-        || rt.host.exts.pending_module_ir.get(&id).is_none_or(|p| p.hash != *hash)
-    {
+    if rt.host.exts.module_ir_entries.get(&id).is_some() || rt.host.exts.pending_module_ir_unknown.contains(&id) {
         return false;
     }
-    ensure_module_ir_by_id(rt, id);
+    let Some(pending) = rt.host.exts.pending_module_ir.get(&id).filter(|p| p.hash == *hash && p.immutable != Some(false)).cloned()
+    else {
+        return false;
+    };
+    let start = rt.categories.is_some().then(crate::instr::raw);
+    let file = std::fs::File::open(&pending.path)
+        .unwrap_or_else(|e| panic!("{}: {}: {e}", rt.host.exts.module_name(id), pending.path.display()));
+    let Some(region) = zygote_pack_append(&file, pending.offset, pending.len, &pending.hash) else { return false };
+    install_module_ir(rt, id, region, true, start);
     true
 }
 

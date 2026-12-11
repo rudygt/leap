@@ -676,7 +676,9 @@ impl<C: Core> Host for MetaHost<C> {
                 d.borrow().field(0).to_owned().persist()
             };
             let ir = decl.downcast::<lean_rt::views::IrDecl>().map_err(Trap)?;
-            rt.host.exts.build_ir_use.last_in_build = rt.host.exts.in_build_ir(decl.addr());
+            if rt.categories.is_some() {
+                rt.host.exts.build_ir_use.last_in_build = rt.host.exts.in_build_ir(decl.addr());
+            }
             rt.add_ir_decl(ir);
             rt.refuse_signature_errors();
             if found {
