@@ -964,9 +964,18 @@ impl InstTrie {
         }
         let flushed = self.added.node_count();
         MappedFlatTrie::save(self.base.as_ref().map(MappedFlatTrie::flat), &self.added, path, 0, 0)?;
-        self.base = None;
-        self.added = Trie::new();
-        self.base = Some(MappedFlatTrie::map(path, 0, 0));
+        let old_base = self.base.take();
+        let old_added = std::mem::replace(&mut self.added, Trie::new());
+        let mut mapped = {
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+            MappedFlatTrie::map(path, 0, 0)
+        };
+        if crate::shared::in_zygote_mode() {
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+            mapped.backing.freeze_in_lane();
+            std::mem::forget((old_base, old_added));
+        }
+        self.base = Some(mapped);
         Ok(flushed)
     }
 
@@ -985,9 +994,18 @@ impl InstTrie {
 
     /// Replace `base` with the mapped file at `path` and clear `added` (replaying any post-snapshot delta afterwards).
     pub fn install_restaged(&mut self, path: &std::path::Path) {
-        self.base = None;
-        self.added = Trie::new();
-        self.base = Some(MappedFlatTrie::map(path, 0, 0));
+        let old_base = self.base.take();
+        let old_added = std::mem::replace(&mut self.added, Trie::new());
+        let mut mapped = {
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+            MappedFlatTrie::map(path, 0, 0)
+        };
+        if crate::shared::in_zygote_mode() {
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+            mapped.backing.freeze_in_lane();
+            std::mem::forget((old_base, old_added));
+        }
+        self.base = Some(mapped);
     }
 
     /// Values at the 1-key path `[key]` (for tests).

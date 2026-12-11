@@ -241,7 +241,7 @@ pub struct MetaHost<C: Core> {
     /// The parsing calls in progress and `LeapMeta`'s parser helpers.
     parsing: parser::Parsing<C>,
     /// The parsers written in Lean the native parser runs, by handle (persistent).
-    lean_parsers: Vec<Obj>,
+    lean_parsers: crate::shared::AppendVec<Obj>,
     /// The `Core.State` reference of the Lean code running the native elaborator, whose macro scopes a Lean
     /// tactic the native elaborator runs in turn continues. A shared cell: the native elaborator reads it through the
     /// meta layer's own handle (`Meta::get`) while a primitive's `&mut Rt` is live, which a store through that
@@ -2013,7 +2013,7 @@ fn load_rt<C: Core>(images: Images, shared: Option<lean_rt::interp::SharedImport
         macro_methods: Obj::scalar(0),
         expanded_macro_decls: Vec::new(),
         parsing: parser::Parsing::default(),
-        lean_parsers: Vec::new(),
+        lean_parsers: Default::default(),
     };
     let setup = |rt: &mut Rt<MetaHost<C>>| {
         rt.over_typed("leap.macro.expandMacro?", m_expand_macro::<C>());
@@ -3118,7 +3118,8 @@ pub fn freeze_for_fork<C: Core>(e: &mut Elab<C>) {
         if let Some(o) = &meta.rt.host.do_builtins { lean_rt::obj::freeze_ref(o.borrow(), &mut visited); }
         if let Some(r) = &meta.rt.host.macro_extension { lean_rt::obj::freeze_root(r, &mut visited); }
         if let Some(r) = &meta.rt.host.macro_state { lean_rt::obj::freeze_root(r, &mut visited); }
-        for o in &meta.rt.host.lean_parsers { lean_rt::obj::freeze_ref(o.borrow(), &mut visited); }
+        for o in meta.rt.host.lean_parsers.iter() { lean_rt::obj::freeze_ref(o.borrow(), &mut visited); }
+        meta.rt.host.lean_parsers.freeze();
         for o in meta.rt.host.options_memo.values() { lean_rt::obj::freeze_ref(o.borrow(), &mut visited); }
         for (a, b) in &meta.rt.host.frame_options {
             lean_rt::obj::freeze_ref(a.borrow(), &mut visited);
@@ -3280,8 +3281,7 @@ fn reseat_meta_host_scratch<C: Core>(host: &mut MetaHost<C>, in_zygote: bool) {
         let old_pi = std::mem::replace(&mut host.pending_inits, fresh_pi);
         let fresh_iri = host.imported_regular_inits.clone();
         let old_iri = std::mem::replace(&mut host.imported_regular_inits, fresh_iri);
-        let fresh_lp = host.lean_parsers.clone();
-        let old_lp = std::mem::replace(&mut host.lean_parsers, fresh_lp);
+        host.lean_parsers.layer_for_lane();
         let fresh_fs = host.file_setup.clone();
         let old_fs = std::mem::replace(&mut host.file_setup, fresh_fs);
         let fresh_macros = host.macros.clone();
@@ -3300,7 +3300,7 @@ fn reseat_meta_host_scratch<C: Core>(host: &mut MetaHost<C>, in_zygote: bool) {
             old_smcc, old_pc, old_sbc, old_scc, old_spbc, old_spc, old_scgc, old_ssc,
             old_sv, old_os, old_sf, old_ms, old_te, old_fo, old_kc, old_om,
         ));
-        std::mem::forget((old_pi, old_iri, old_lp, old_fs, old_macros, old_tactics, old_cmds, old_terms, old_cmk));
+        std::mem::forget((old_pi, old_iri, old_fs, old_macros, old_tactics, old_cmds, old_terms, old_cmk));
         std::mem::forget((old_pnm, old_nm, old_ir, old_bfc, old_ie, old_iek, old_ic, old_df, old_ci, old_fm, old_gs, old_ov, old_su));
 }
 

@@ -291,7 +291,7 @@ fn restore_artifact_with_trust(
     }
     if is_zygote {
         let _priv = leap_sys::allocator::enter_zygote_private();
-        meta.kernel_replayed.push((native_for_kernel, at.clone(), from_user_cache));
+        meta.kernel_replayed.push((native_for_kernel, at.clone(), from_user_cache, None));
     }
     meta.root_kernels.sources.imported.push((cx.artifacts.native_without_axioms(k), at));
     let pa = cx.artifacts.partial_axioms();
@@ -1070,9 +1070,10 @@ impl<'a> Zygote<'a> {
             } else if pending.image.exists() {
                 let pending = self.pending_kernel_restage.take().unwrap();
                 let tail: Vec<_> = self.cx.e.m.kernel_replayed[pending.snapshot_replayed_len..].to_vec();
+                let restage_tail: Vec<_> = tail.iter().map(|(m, at, fc, _)| (m.clone(), at.clone(), *fc)).collect();
                 let res = self.cx.e.m.kernel.as_mut()
                     .expect("live kernel worker during restage")
-                    .restage(&pending.image, pending.snapshot_sections, &tail);
+                    .restage(&pending.image, pending.snapshot_sections, &restage_tail);
                 match res {
                     Ok(()) => {
                         self.cx.e.m.kernel_replayed = tail;
@@ -1668,8 +1669,8 @@ impl<'a> Zygote<'a> {
         {
             // Because `kernel_replayed[..frozen_count]` is downward-closed under imports, every transitive import of
             // `module_k` in `kernel_replayed[frozen_count..]` is reachable from `module_k` within that tail alone.
-            let tail = &self.cx.e.m.kernel_replayed[frozen_count..];
-            let tail_set: rustc_hash::FxHashSet<usize> = tail.iter().map(|(n, _, _)| n.index as usize).collect();
+            let tail = &mut self.cx.e.m.kernel_replayed[frozen_count..];
+            let tail_set: rustc_hash::FxHashSet<usize> = tail.iter().map(|(n, _, _, _)| n.index as usize).collect();
             let mut needed = rustc_hash::FxHashSet::default();
             let mut stack: Vec<usize> = self.lane.imports[module_k].iter().copied().filter(|j| tail_set.contains(j)).collect();
             while let Some(j) = stack.pop() {
@@ -1683,9 +1684,12 @@ impl<'a> Zygote<'a> {
             }
             if !needed.is_empty() {
                 let _shared = leap_sys::allocator::enter_zygote_shared();
-                for (native, at, from_cache) in tail {
+                for (native, at, from_cache, published) in tail.iter_mut() {
                     if needed.contains(&native.index) {
-                        self.cx.e.m.kernel_lane_extra.push((native.clone(), at.clone(), *from_cache));
+                        let entry = *published.get_or_insert_with(|| {
+                            Box::leak(Box::new((native.clone(), at.clone(), *from_cache)))
+                        });
+                        self.cx.e.m.kernel_lane_extra.push(entry);
                     }
                 }
             }

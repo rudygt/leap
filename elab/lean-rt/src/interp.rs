@@ -3521,10 +3521,8 @@ impl<H: Host> Rt<H> {
             if routing {
                 let (plo, phi) = leap_sys::allocator::private_arena();
                 if plo < phi {
-                    let mut visited = {
-                        let _priv = leap_sys::allocator::enter_zygote_private();
-                        rustc_hash::FxHashSet::default()
-                    };
+                    let _priv = leap_sys::allocator::enter_zygote_private();
+                    let mut visited = rustc_hash::FxHashSet::default();
                     if let Err((bad, label)) = crate::obj::check_graph_outside_range(&[obj.borrow()], plo, phi, &mut visited) {
                         panic!(
                             "compute_constant({}) reachable {label} {bad:#x} in priv_arena [{plo:#x}, {phi:#x}) (use_priv={use_priv})",
