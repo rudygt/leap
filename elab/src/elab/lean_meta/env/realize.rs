@@ -233,7 +233,7 @@ impl View {
     /// restored view, and the caller keeps its warmed caches.
     pub(super) fn capture(exts: &Exts) -> Self {
         Self {
-            base: exts.base.clone(), envs: Default::default(), current_epoch: exts.current_epoch, frames_epoch: exts.frames_epoch, forwarded_prefix: exts.forwarded_prefix, forwarded_exts: exts.forwarded_exts.clone(), added_at: exts.added_at.clone(),
+            base: exts.base.clone(), envs: Default::default(), current_epoch: exts.current_epoch, frames_epoch: exts.frames_epoch, forwarded_prefix: exts.forwarded_prefix, forwarded_exts: exts.forwarded_exts.clone(), added_at: exts.added_at.snapshot(),
             consts: Default::default(), dependency_layer: exts.dependency_layer, layers_ready: exts.layers_ready,
             main_module: exts.main_module, order: exts.order.clone(), scoped_dependency_layer: exts.scoped_dependency_layer,
             scoped_entries_layer: exts.scoped_entries_layer, scope_log: exts.scope_log.clone(), scope_seen: exts.scope_seen.clone(),
@@ -660,7 +660,7 @@ fn freeze_context<C: Core>(rt: &mut Rt<H<C>>, env: super::Env<'_>, imported: boo
     let version = exts_version(env.exts())?;
     sync_version(rt, version)?;
     if version > 0 && version & FROZEN == 0 {
-        for (i, state) in rt.host.exts.versions[version - 1].clone() {
+        for (i, state) in rt.host.exts.versions[version - 1].clone().iter().map(|(&k, v)| (k, v.clone())).collect::<Vec<_>>() {
             capture_version_state(rt, &mut view.base, i, state)?;
         }
     }
@@ -678,7 +678,7 @@ fn freeze_context<C: Core>(rt: &mut Rt<H<C>>, env: super::Env<'_>, imported: boo
             }
         }
     } else if checked_version != version && checked_version != 0 {
-        for (i, state) in version_states(rt, checked_version) {
+        for (i, state) in version_states(rt, checked_version).iter().map(|(&k, v)| (k, v.clone())).collect::<Vec<_>>() {
             if rt.host.exts.checked_extensions.contains(&i) {
                 capture_version_state(rt, &mut view.base, i, state)?;
             }

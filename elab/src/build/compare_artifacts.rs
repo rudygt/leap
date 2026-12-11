@@ -250,7 +250,7 @@ fn compare_sequential(
     base: &FxHashMap<Name, Name>,
     importer: &FxHashMap<String, String>,
 ) -> Vec<Value> {
-    let mut renamed = FxHashMap::default();
+    let mut renamed = crate::shared::LaneMap::default();
     let mut results = Vec::with_capacity(indices.len());
     for (pos, &k) in indices.iter().enumerate() {
         meta.reset();
@@ -339,7 +339,7 @@ fn compare_parallel(
 
     let run_worker = |mut meta: crate::meta::Meta, base: FxHashMap<Name, Name>| {
         let mut guard = AbortGuard { sched: &shared, armed: true };
-        let mut local_renamed: FxHashMap<u32, Vec<(Name, Name)>> = FxHashMap::default();
+        let mut local_renamed: crate::shared::LaneMap<u32, Vec<(Name, Name)>> = Default::default();
         loop {
             let pos = {
                 let mut g = shared.0.lock().expect("scheduler lock");
