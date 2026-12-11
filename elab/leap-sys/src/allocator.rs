@@ -1,5 +1,7 @@
 //! Mimalloc tuning, a heap of its own for each tier of a lanes build, and page collection.
 
+extern crate libmimalloc_sys;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[repr(C)]
@@ -106,7 +108,9 @@ unsafe extern "C" {
     pub(crate) safe fn leap_ww_finish_snapshot(out: *mut WwSummary) -> bool;
     pub(crate) safe fn leap_ww_get_entry(idx: usize, out: *mut WwFaultEntry) -> bool;
     pub(crate) safe fn leap_ww_format_dladdr(ip: usize, buf: *mut u8, cap: usize) -> usize;
+    #[cfg(test)]
     safe fn leap_allocator_test_write_u64(addr: usize, val: u64);
+    #[cfg(test)]
     safe fn leap_allocator_test_read_u64(addr: usize) -> u64;
 }
 
