@@ -2376,7 +2376,7 @@ impl PersistedIndex {
         }
         let mut fresh_runs = self.zygote_runs.clone();
         while let Some(&top) = fresh_runs.last()
-            && top.len <= merged_entries.len()
+            && top.len <= merged_entries.len().saturating_mul(3)
         {
             fresh_runs.pop();
             let old_entries = {
@@ -2429,7 +2429,7 @@ impl PersistedIndex {
     }
     #[inline]
     fn find_zygote_closed(&self, h: u32, n: &Node, nodes: &Slab<StoredNode>) -> Option<u32> {
-        for &run in self.zygote_runs.iter().rev() {
+        for &run in self.zygote_runs.iter() {
             if let Some(i) = run.find(h, n, nodes) {
                 return Some(i);
             }
@@ -2438,7 +2438,7 @@ impl PersistedIndex {
     }
     #[inline]
     fn find_zygote_closed_app(&self, h: u32, f: u32, a: u32, nodes: &Slab<StoredNode>) -> Option<u32> {
-        for &run in self.zygote_runs.iter().rev() {
+        for &run in self.zygote_runs.iter() {
             if let Some(i) = run.find_app(h, f, a, nodes) {
                 return Some(i);
             }

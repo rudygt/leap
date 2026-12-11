@@ -537,9 +537,18 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
 
     /// Append `x` through a shared reference. Sound because the backing mmap reservation never moves
     /// and appending only writes past the previous length without invalidating existing slices.
-    #[inline]
+    #[inline(always)]
     pub fn push_shared(&self, x: T) {
-        self.extend_from_slice_shared(std::slice::from_ref(&x));
+        let len = self.len.get();
+        let next = len + 1;
+        assert!(next <= CAP, "mapped array exceeds its capacity of {CAP}");
+        if self.pub_chunks_active && crate::allocator::zygote_routing() {
+            self.write_pub(len, std::slice::from_ref(&x));
+        } else {
+            debug_assert!(len >= self.zygote_len);
+            self.mapping.write_slice(len - self.zygote_len, std::slice::from_ref(&x));
+        }
+        self.len.set(next);
     }
 
     pub fn extend_from_slice(&mut self, xs: &[T]) {
@@ -1096,12 +1105,18 @@ impl ZygoteStrs {
             crate::allocator::retire_published_generation(old_ptr, old_bytes, false);
         }
         if self.chunks.capacity() > 0 {
-            let fresh = self.chunks.clone();
+            let use_ded = self.chunks.len() * std::mem::size_of::<&'static [&'static str]>() >= 4096;
+            let fresh = if use_ded {
+                let _ded = crate::allocator::enter_zygote_dedicated_pages();
+                self.chunks.clone()
+            } else {
+                self.chunks.clone()
+            };
             let old = std::mem::replace(&mut self.chunks, fresh);
             let old_ptr = old.as_ptr() as usize;
             let old_bytes = old.capacity() * std::mem::size_of::<&'static [&'static str]>();
             std::mem::forget(old);
-            crate::allocator::retire_published_generation(old_ptr, old_bytes, false);
+            crate::allocator::retire_published_generation(old_ptr, old_bytes, true);
         }
     }
 
@@ -1125,6 +1140,9 @@ pub struct StrTable {
     zygote_strs: std::cell::RefCell<ZygoteStrs>,
     zygote_epoch: Cell<u64>,
     lane_base: usize,
+    /// Lane-private immutable copy of `zygote_strs` directory built once in `layer_for_lane` (zero `RefCell`).
+    lane_zygote_chunks: Box<[&'static [&'static str]]>,
+    lane_zygote_tail: Box<[&'static str]>,
     lane_strs: std::cell::RefCell<Vec<&'static str>>,
 }
 
@@ -1164,7 +1182,8 @@ impl StrTable {
             bytes, ends,
             zygote_active: false, zygote_base: 0,
             zygote_strs: Default::default(), zygote_epoch: Cell::new(0),
-            lane_base: 0, lane_strs: Default::default(),
+            lane_base: 0, lane_zygote_chunks: Box::default(), lane_zygote_tail: Box::default(),
+            lane_strs: Default::default(),
         }
     }
 
@@ -1194,7 +1213,12 @@ impl StrTable {
             return;
         }
         if self.zygote_active {
-            self.lane_base = self.zygote_base + self.zygote_strs.borrow().len();
+            {
+                let zs = self.zygote_strs.borrow();
+                self.lane_base = self.zygote_base + zs.len();
+                self.lane_zygote_chunks = zs.chunks.as_slice().into();
+                self.lane_zygote_tail = zs.tail.as_slice().into();
+            }
             let old = std::mem::take(&mut *self.lane_strs.borrow_mut());
             std::mem::forget(old);
             return;
@@ -1206,9 +1230,21 @@ impl StrTable {
     #[inline(always)]
     pub fn get(&self, id: u32) -> &str {
         let i = id as usize;
-        if self.zygote_active && i >= self.zygote_base {
-            if self.lane_base > 0 && i >= self.lane_base {
-                return self.lane_strs.borrow()[i - self.lane_base];
+        if self.zygote_active {
+            if i < self.zygote_base {
+                return unchecked_entry(self.bytes.as_slice(), self.ends.as_slice(), id);
+            }
+            if self.lane_base > 0 {
+                if i >= self.lane_base {
+                    return self.lane_strs.borrow()[i - self.lane_base];
+                }
+                let j = i - self.zygote_base;
+                let c = j >> ZYGOTE_STR_CHUNK_SHIFT;
+                return if c < self.lane_zygote_chunks.len() {
+                    self.lane_zygote_chunks[c][j & ZYGOTE_STR_CHUNK_MASK]
+                } else {
+                    self.lane_zygote_tail[j & ZYGOTE_STR_CHUNK_MASK]
+                };
             }
             return self.zygote_strs.borrow().get(i - self.zygote_base);
         }

@@ -68,6 +68,16 @@ static const size_t SLAB_SMALL_SIZES[SLAB_NUM_SMALL] = {
     1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384
 };
 
+// Direct O(1) size-class lookup for `size <= 256` indexed by `(size + 7) >> 3`.
+static const uint8_t SLAB_CLASS_LUT8[33] = {
+    0, 0, 0, 1, 2, 3, 3, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6,
+    7, 7, 7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8
+};
+static const uint8_t SLAB_CLASS_LUT16[33] = {
+    0, 0, 0, 2, 2, 3, 3, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6,
+    7, 7, 7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8
+};
+
 typedef struct {
     uint32_t off_div8;  // (ptr - pub_base) >> 3
     uint32_t size;      // requested payload size
@@ -464,8 +474,61 @@ void* leap_allocator_priv_realloc(void* ptr, size_t old_size, size_t new_size, s
     return slab_realloc(priv_base, priv_end, "zygote private", ptr, old_size, new_size, align);
 }
 
+static inline void* slab_alloc_small_fast(uintptr_t base, uint32_t c) {
+    SlabState* st = (SlabState*)base;
+    if (__builtin_expect(st->multi_threaded != 0, 0)) return NULL;
+    uint32_t idx = st->small_avail[c];
+    if (__builtin_expect(idx == 0, 0)) return NULL;
+    SmallChunkMeta* m = &st->chunk_meta[idx];
+    uintptr_t slab_addr = base + ((uintptr_t)idx << 16);
+    uint16_t f = m->free_div8;
+    if (f != SLAB_OFF_NONE) {
+        void* p = (void*)(slab_addr + ((uintptr_t)f << 3));
+        uint16_t nf = *(uint16_t*)p;
+        m->free_div8 = nf;
+        m->live++;
+        if (__builtin_expect(nf == SLAB_OFF_NONE && ((size_t)m->bump_div8 << 3) + SLAB_SMALL_SIZES[c] > SLAB_CHUNK_BYTES, 0)) {
+            slab_unlink_avail(st, c, idx);
+        }
+        return p;
+    }
+    size_t off = (size_t)m->bump_div8 << 3;
+    size_t bsize = SLAB_SMALL_SIZES[c];
+    void* p = (void*)(slab_addr + off);
+    size_t next_off = off + bsize;
+    m->bump_div8 = (uint16_t)(next_off >> 3);
+    m->live++;
+    if (__builtin_expect(next_off + bsize > SLAB_CHUNK_BYTES, 0)) {
+        slab_unlink_avail(st, c, idx);
+    }
+    return p;
+}
+
+static inline bool slab_free_small_fast(uintptr_t base, uintptr_t addr) {
+    SlabState* st = (SlabState*)base;
+    if (__builtin_expect(st->multi_threaded != 0, 0)) return false;
+    uint32_t idx = (uint32_t)((addr - base) >> 16);
+    uint8_t tag = st->chunk_tag[idx];
+    if (__builtin_expect(tag >= SLAB_NUM_SMALL, 0)) return false;
+    SmallChunkMeta* m = &st->chunk_meta[idx];
+    if (__builtin_expect(m->live <= 1, 0)) return false;
+    m->live--;
+    *(uint16_t*)addr = m->free_div8;
+    m->free_div8 = (uint16_t)((addr & SLAB_CHUNK_MASK) >> 3);
+    if (__builtin_expect(!m->in_avail, 0)) {
+        slab_link_avail(st, tag, idx);
+    }
+    return true;
+}
+
 void* leap_allocator_lane_alloc(size_t size, size_t align) {
-    return slab_alloc(lane_base, lane_end, "lane", size, align);
+    uintptr_t lb = lane_base;
+    if (__builtin_expect(lb != 0 && size <= 256 && align <= 16, 1)) {
+        uint32_t c = (align <= 8) ? SLAB_CLASS_LUT8[(size + 7) >> 3] : SLAB_CLASS_LUT16[(size + 7) >> 3];
+        void* p = slab_alloc_small_fast(lb, c);
+        if (__builtin_expect(p != NULL, 1)) return p;
+    }
+    return slab_alloc(lb, lane_end, "lane", size, align);
 }
 
 void* leap_allocator_lane_zalloc(size_t size, size_t align) {
@@ -473,7 +536,11 @@ void* leap_allocator_lane_zalloc(size_t size, size_t align) {
 }
 
 void leap_allocator_lane_free(uintptr_t addr) {
-    slab_free(lane_base, lane_end, addr);
+    uintptr_t lb = lane_base;
+    if (__builtin_expect(lb != 0 && addr >= lb + SLAB_STATE_BYTES && addr < lane_end, 1)) {
+        if (__builtin_expect(slab_free_small_fast(lb, addr), 1)) return;
+        slab_free(lb, lane_end, addr);
+    }
 }
 
 void* leap_allocator_lane_realloc(void* ptr, size_t old_size, size_t new_size, size_t align) {
@@ -1041,7 +1108,14 @@ void leap_allocator_collect_default_heap(bool force) {
 // forked lane so glibc (`setenv`, `pthread_create`, `fopen`, `dlopen`) and C FFI code write zero
 // bytes to inherited mimalloc arenas, `_mi_page_map`, or `[heap]`.
 void* malloc(size_t size) {
-    if (lane_base != 0) return slab_alloc(lane_base, lane_end, "lane", size, 16);
+    uintptr_t lb = lane_base;
+    if (__builtin_expect(lb != 0, 1)) {
+        if (__builtin_expect(size <= 256, 1)) {
+            void* p = slab_alloc_small_fast(lb, SLAB_CLASS_LUT16[(size + 7) >> 3]);
+            if (__builtin_expect(p != NULL, 1)) return p;
+        }
+        return slab_alloc(lb, lane_end, "lane", size, 16);
+    }
     if (priv_base != 0) {
         if ((tls_mode == 2 || tls_mode == 3) && pub_base != 0) return leap_allocator_pub_alloc(size, 16);
         return slab_alloc(priv_base, priv_end, "zygote private", size, 16);
@@ -1065,10 +1139,14 @@ void* calloc(size_t nmemb, size_t size) {
 }
 
 void free(void* ptr) {
-    if (ptr == NULL) return;
+    if (__builtin_expect(ptr == NULL, 0)) return;
     uintptr_t a = (uintptr_t)ptr;
-    if (lane_base != 0) {
-        if (a >= lane_base && a < lane_end) slab_free(lane_base, lane_end, a);
+    uintptr_t lb = lane_base;
+    if (__builtin_expect(lb != 0, 1)) {
+        if (__builtin_expect(a >= lb + SLAB_STATE_BYTES && a < lane_end, 1)) {
+            if (__builtin_expect(slab_free_small_fast(lb, a), 1)) return;
+            slab_free(lb, lane_end, a);
+        }
         return;
     }
     if (priv_base != 0) {
@@ -1105,9 +1183,29 @@ void* realloc(void* ptr, size_t new_size) {
         free(ptr);
         return NULL;
     }
-    if (lane_base != 0) {
+    uintptr_t lb = lane_base;
+    if (__builtin_expect(lb != 0, 1)) {
+        uintptr_t a = (uintptr_t)ptr;
+        if (__builtin_expect(a >= lb + SLAB_STATE_BYTES && a < lane_end, 1)) {
+            SlabState* st = (SlabState*)lb;
+            uint8_t tag = st->chunk_tag[(a - lb) >> 16];
+            size_t cap = 0;
+            if (tag < SLAB_NUM_SMALL) {
+                cap = SLAB_SMALL_SIZES[tag];
+            } else if (tag >= SLAB_LARGE_TAG && tag < SLAB_LARGE_TAG + SLAB_NUM_LARGE) {
+                cap = (1ULL << (tag - SLAB_LARGE_TAG)) << 16;
+            }
+            if (__builtin_expect(new_size <= cap, 1)) {
+                return ptr;
+            }
+            void* out = (new_size <= 256) ? slab_alloc_small_fast(lb, SLAB_CLASS_LUT16[(new_size + 7) >> 3]) : NULL;
+            if (out == NULL) out = slab_alloc(lb, lane_end, "lane", new_size, 16);
+            if (cap > 0) memcpy(out, ptr, cap);
+            if (!slab_free_small_fast(lb, a)) slab_free(lb, lane_end, a);
+            return out;
+        }
         size_t old_size = malloc_usable_size(ptr);
-        return slab_realloc(lane_base, lane_end, "lane", ptr, old_size, new_size, 16);
+        return slab_realloc(lb, lane_end, "lane", ptr, old_size, new_size, 16);
     }
     if (priv_base != 0) {
         size_t old_size = malloc_usable_size(ptr);

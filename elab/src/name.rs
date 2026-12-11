@@ -93,6 +93,7 @@ pub struct Names {
     /// does not copy the zygote's pages of the table ([`Names::layer_for_lane`]).
     base_map: HashTable<Name>,
     pub_maps: std::cell::RefCell<Vec<&'static HashTable<Name>>>,
+    lane_pub_maps: Box<[&'static HashTable<Name>]>,
     zygote_map: HashTable<Name>,
     /// Every symbol: UTF-8 string table backed by mapped byte and offset arrays.
     syms: StrTable,
@@ -101,6 +102,7 @@ pub struct Names {
     /// Frozen base symbols after any snapshot base, read only.
     base_str_map: HashTable<u32>,
     pub_str_maps: std::cell::RefCell<Vec<&'static HashTable<u32>>>,
+    lane_pub_str_maps: Box<[&'static HashTable<u32>]>,
     /// In a lane, the zygote's symbols after the base, read only.
     zygote_str_map: HashTable<u32>,
     /// The names `of` made, by their dotted strings, layered for lanes.
@@ -331,6 +333,8 @@ impl Names {
         self.syms.layer_for_lane();
         self.zygote_map = std::mem::take(self.map.get_mut());
         self.zygote_str_map = std::mem::take(self.str_map.get_mut());
+        self.lane_pub_maps = self.pub_maps.get_mut().as_slice().into();
+        self.lane_pub_str_maps = self.pub_str_maps.get_mut().as_slice().into();
         self.of_map.layer_for_lane();
         self.zygote_lean_hashes = std::mem::take(self.lean_hashes.get_mut());
     }
@@ -418,21 +422,33 @@ impl Names {
     pub fn find_sym(&self, s: &str) -> Option<u32> {
         if let Some(id) = self.base_sym(s) { return Some(id); }
         let hash = rustc_hash::FxBuildHasher.hash_one(s);
-        if let Some(&id) = self.base_str_map.find(hash, |&id| self.sym_str(id) == s) { return Some(id); }
-        if let Some(&id) = self.zygote_str_map.find(hash, |&id| self.sym_str(id) == s) { return Some(id); }
-        for layer in self.pub_str_maps.borrow().iter() {
-            if let Some(&id) = layer.find(hash, |&id| self.sym_str(id) == s) { return Some(id); }
+        if !self.base_str_map.is_empty() && let Some(&id) = self.base_str_map.find(hash, |&id| self.sym_str(id) == s) { return Some(id); }
+        if !self.lane_pub_str_maps.is_empty() {
+            for &layer in &self.lane_pub_str_maps {
+                if let Some(&id) = layer.find(hash, |&id| self.sym_str(id) == s) { return Some(id); }
+            }
+        } else {
+            for layer in self.pub_str_maps.borrow().iter() {
+                if let Some(&id) = layer.find(hash, |&id| self.sym_str(id) == s) { return Some(id); }
+            }
         }
+        if !self.zygote_str_map.is_empty() && let Some(&id) = self.zygote_str_map.find(hash, |&id| self.sym_str(id) == s) { return Some(id); }
         self.str_map.borrow().find(hash, |&id| self.sym_str(id) == s).copied()
     }
     pub fn sym(&mut self, s: &str) -> u32 {
         if let Some(id) = self.base_sym(s) { return id; }
         let hash = rustc_hash::FxBuildHasher.hash_one(s);
-        if let Some(&id) = self.base_str_map.find(hash, |&id| self.sym_str(id) == s) { return id; }
-        if let Some(&id) = self.zygote_str_map.find(hash, |&id| self.sym_str(id) == s) { return id; }
-        for layer in self.pub_str_maps.get_mut().iter() {
-            if let Some(&id) = layer.find(hash, |&id| self.syms.get(id) == s) { return id; }
+        if !self.base_str_map.is_empty() && let Some(&id) = self.base_str_map.find(hash, |&id| self.sym_str(id) == s) { return id; }
+        if !self.lane_pub_str_maps.is_empty() {
+            for &layer in &self.lane_pub_str_maps {
+                if let Some(&id) = layer.find(hash, |&id| self.syms.get(id) == s) { return id; }
+            }
+        } else {
+            for layer in self.pub_str_maps.get_mut().iter() {
+                if let Some(&id) = layer.find(hash, |&id| self.syms.get(id) == s) { return id; }
+            }
         }
+        if !self.zygote_str_map.is_empty() && let Some(&id) = self.zygote_str_map.find(hash, |&id| self.sym_str(id) == s) { return id; }
         if let Some(&id) = self.str_map.get_mut().find(hash, |&id| self.syms.get(id) == s) { return id; }
         let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         self.ensure_zygote_epoch();
@@ -444,11 +460,17 @@ impl Names {
     pub(crate) fn sym_shared(&self, s: &str) -> u32 {
         if let Some(id) = self.base_sym(s) { return id; }
         let hash = rustc_hash::FxBuildHasher.hash_one(s);
-        if let Some(&id) = self.base_str_map.find(hash, |&id| self.sym_str(id) == s) { return id; }
-        if let Some(&id) = self.zygote_str_map.find(hash, |&id| self.sym_str(id) == s) { return id; }
-        for layer in self.pub_str_maps.borrow().iter() {
-            if let Some(&id) = layer.find(hash, |&id| self.syms.get(id) == s) { return id; }
+        if !self.base_str_map.is_empty() && let Some(&id) = self.base_str_map.find(hash, |&id| self.sym_str(id) == s) { return id; }
+        if !self.lane_pub_str_maps.is_empty() {
+            for &layer in &self.lane_pub_str_maps {
+                if let Some(&id) = layer.find(hash, |&id| self.syms.get(id) == s) { return id; }
+            }
+        } else {
+            for layer in self.pub_str_maps.borrow().iter() {
+                if let Some(&id) = layer.find(hash, |&id| self.syms.get(id) == s) { return id; }
+            }
         }
+        if !self.zygote_str_map.is_empty() && let Some(&id) = self.zygote_str_map.find(hash, |&id| self.sym_str(id) == s) { return id; }
         if let Some(&id) = self.str_map.borrow().find(hash, |&id| self.syms.get(id) == s) { return id; }
         let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         self.ensure_zygote_epoch();
@@ -463,11 +485,17 @@ impl Names {
     pub fn mk(&mut self, pre: Name, p: Part) -> Name {
         let hash = part_hash(pre, p);
         if let Some(n) = self.base_find(pre, p, hash) { return n; }
-        if let Some(&n) = self.base_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
-        if let Some(&n) = self.zygote_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
-        for layer in self.pub_maps.get_mut().iter() {
-            if let Some(&n) = layer.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
+        if !self.base_map.is_empty() && let Some(&n) = self.base_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
+        if !self.lane_pub_maps.is_empty() {
+            for &layer in &self.lane_pub_maps {
+                if let Some(&n) = layer.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
+            }
+        } else {
+            for layer in self.pub_maps.get_mut().iter() {
+                if let Some(&n) = layer.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
+            }
         }
+        if !self.zygote_map.is_empty() && let Some(&n) = self.zygote_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
         if let Some(&n) = self.map.get_mut().find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
         let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         self.ensure_zygote_epoch();
@@ -491,11 +519,17 @@ impl Names {
     pub(crate) fn mk_shared(&self, pre: Name, p: Part) -> Name {
         let hash = part_hash(pre, p);
         if let Some(n) = self.base_find(pre, p, hash) { return n; }
-        if let Some(&n) = self.base_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
-        if let Some(&n) = self.zygote_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
-        for layer in self.pub_maps.borrow().iter() {
-            if let Some(&n) = layer.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
+        if !self.base_map.is_empty() && let Some(&n) = self.base_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
+        if !self.lane_pub_maps.is_empty() {
+            for &layer in &self.lane_pub_maps {
+                if let Some(&n) = layer.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
+            }
+        } else {
+            for layer in self.pub_maps.borrow().iter() {
+                if let Some(&n) = layer.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
+            }
         }
+        if !self.zygote_map.is_empty() && let Some(&n) = self.zygote_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
         if let Some(&n) = self.map.borrow().find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
         let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         self.ensure_zygote_epoch();
@@ -527,20 +561,36 @@ impl Names {
     }
     fn find_part(&self, pre: Name, p: Part, hash: u64) -> Option<Name> {
         let matches = |id: &Name| self.nodes[id.0 as usize].matches(pre, p);
-        self.base_find(pre, p, hash)
-            .or_else(|| self.base_map.find(hash, matches).copied())
-            .or_else(|| self.zygote_map.find(hash, matches).copied())
-            .or_else(|| self.pub_maps.borrow().iter().find_map(|l| l.find(hash, matches).copied()))
-            .or_else(|| self.map.borrow().find(hash, matches).copied())
+        if let Some(n) = self.base_find(pre, p, hash) { return Some(n); }
+        if !self.base_map.is_empty() && let Some(&n) = self.base_map.find(hash, matches) { return Some(n); }
+        if !self.lane_pub_maps.is_empty() {
+            for &layer in &self.lane_pub_maps {
+                if let Some(&n) = layer.find(hash, matches) { return Some(n); }
+            }
+        } else {
+            for layer in self.pub_maps.borrow().iter() {
+                if let Some(&n) = layer.find(hash, matches) { return Some(n); }
+            }
+        }
+        if !self.zygote_map.is_empty() && let Some(&n) = self.zygote_map.find(hash, matches) { return Some(n); }
+        self.map.borrow().find(hash, matches).copied()
     }
     pub fn find_str(&self, pre: Name, s: &str) -> Option<Name> {
         let symbol = self.base_sym(s).or_else(|| {
             let hash = rustc_hash::FxBuildHasher.hash_one(s);
             let matches = |&id: &u32| self.sym_str(id) == s;
-            self.base_str_map.find(hash, matches).copied()
-                .or_else(|| self.zygote_str_map.find(hash, matches).copied())
-                .or_else(|| self.pub_str_maps.borrow().iter().find_map(|l| l.find(hash, matches).copied()))
-                .or_else(|| self.str_map.borrow().find(hash, matches).copied())
+            if !self.base_str_map.is_empty() && let Some(&id) = self.base_str_map.find(hash, matches) { return Some(id); }
+            if !self.lane_pub_str_maps.is_empty() {
+                for &layer in &self.lane_pub_str_maps {
+                    if let Some(&id) = layer.find(hash, matches) { return Some(id); }
+                }
+            } else {
+                for layer in self.pub_str_maps.borrow().iter() {
+                    if let Some(&id) = layer.find(hash, matches) { return Some(id); }
+                }
+            }
+            if !self.zygote_str_map.is_empty() && let Some(&id) = self.zygote_str_map.find(hash, matches) { return Some(id); }
+            self.str_map.borrow().find(hash, matches).copied()
         })?;
         self.find(pre, Part::Str(symbol))
     }
