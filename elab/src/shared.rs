@@ -221,6 +221,17 @@ impl<T: 'static> From<T> for Shared<T> {
     }
 }
 impl<T: 'static> Shared<T> {
+    /// Create an immutable `Shared` value that is frozen directly in `pub_arena` when publishing
+    /// in zygote mode, so subsequent DAG/tree clones copy only a reference (0 bytes).
+    #[inline]
+    pub fn immutable(value: T) -> Self {
+        if in_zygote_mode() && leap_sys::allocator::in_publish_mode() {
+            Self::Frozen(Box::leak(Box::new(value)))
+        } else {
+            Self::from(value)
+        }
+    }
+
     /// Whether `a` and `b` are the same value, not copies: no change made through either since one was cloned from
     /// the other.
     #[inline]

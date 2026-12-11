@@ -1796,6 +1796,29 @@ impl Modules {
         self.adopted_bits.freeze();
     }
 
+    /// Freeze newly modified post-base `Shared::Zygote` handles in place (O(1), 0 bytes) so
+    /// subsequent clones and forked lanes copy only `&'static` pointers.
+    pub fn freeze_incremental(&mut self) {
+        self.server.freeze();
+        self.by_module.layer_for_publish_values(|v| v.layer_for_lane());
+        self.names.freeze();
+        self.by_name.freeze();
+        if let Some(v) = self.imports.unique_mut() {
+            for imp in v.iter_mut() {
+                if !imp.is_frozen() {
+                    imp.freeze();
+                }
+            }
+        }
+        self.imports.freeze();
+        self.is_module.freeze();
+        self.of_const.layer_for_lane();
+        self.form.layer_for_lane();
+        self.axioms.freeze_for_fork();
+        self.adopted.freeze();
+        self.adopted_bits.freeze();
+    }
+
     pub fn layer_for_lane(&mut self) {
         self.server.layer_for_lane();
         self.by_module.layer_for_lane();
