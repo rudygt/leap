@@ -651,7 +651,7 @@ mod tests {
         let k_empty = m.xkey(ty, &[], true).unwrap();
         m.xcache_put(k_empty, &Some(crate::meta::synth::Cached { expr: scoped_expr, num_mvars: 0, lparams: vec![] }));
         let before = m.local.scope.clone();
-        let with_local = crate::shared::Shared::new(vec![InstanceScopeEvent {
+        let with_local = crate::shared::Shared::from(vec![InstanceScopeEvent {
             after: m.info.instance_record_count(),
             action: InstanceScopeAction::Local(local, 10),
         }]);
@@ -665,11 +665,11 @@ mod tests {
 
         // `[Open(ns), Local(local, 1000)]` and `[Local(local, 1000), Open(ns)]` differ in priority tie-break order.
         let after = m.info.instance_record_count();
-        let open_then_local = crate::shared::Shared::new(vec![
+        let open_then_local = crate::shared::Shared::from(vec![
             InstanceScopeEvent { after, action: InstanceScopeAction::Open(ns) },
             InstanceScopeEvent { after, action: InstanceScopeAction::Local(local, 1000) },
         ]);
-        let local_then_open = crate::shared::Shared::new(vec![
+        let local_then_open = crate::shared::Shared::from(vec![
             InstanceScopeEvent { after, action: InstanceScopeAction::Local(local, 1000) },
             InstanceScopeEvent { after, action: InstanceScopeAction::Open(ns) },
         ]);
