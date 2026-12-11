@@ -3053,6 +3053,10 @@ thread_local! {
     static INHERITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Number of entries in `rt.externs_reached` inherited from the zygote at fork time (`externs_reached` is append-only).
     static INHERITED_EXTERNS: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    /// How many mapped build regions (the build modules' artifacts the zygote mapped) this lane's process inherited
+    /// ([`note_inherited_images`]): a declaration in one is the zygote's object at the same address, which the zygote's
+    /// compiler keeps code for by that address, never by name.
+    static INHERITED_REGIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// When this lane's process started, in milliseconds since the epoch ([`note_inherited_images`]).
     static LANE_START: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -3157,9 +3161,11 @@ pub fn save_learned(dir: &std::path::Path, module: &str) {
     if raw_learned.is_empty() && slots.is_empty() && ir_modules.is_empty() && meta.rt.jit_hot().is_empty() { return; }
     let ranges = inherited_ranges(&meta.rt.host.im.modules()[..INHERITED.get()]);
     let functions: Vec<_> = raw_learned.into_iter().map(|(n, a, c)| (n, inherited_address(&ranges, a), c)).collect();
-    // The functions weighed for the zygote's compiler: declarations in an image or the zygote's pack, both inherited.
+    // The functions weighed for the zygote's compiler: declarations in an image, a build region or the zygote's pack,
+    // all inherited.
     let mut jit_ranges = ranges.clone();
     jit_ranges.extend(env::zygote_pack_bounds());
+    jit_ranges.extend(meta.rt.host.exts.mapped_build_regions()[..INHERITED_REGIONS.get()].iter().map(|r| (r.begin, r.begin + r.size)));
     jit_ranges.sort_unstable();
     let jit_hot: Vec<_> = meta.rt.jit_hot().into_iter().filter(|(a, _, _)| in_ranges(&jit_ranges, *a)).collect();
     let bytes = bincode::serialize(&Learned { functions, slots, ir_modules, jit_hot }).expect("encode what a process learned");
@@ -3212,6 +3218,7 @@ pub struct Absorbed {
 pub fn note_inherited_images() {
     let Some(meta) = Meta::<crate::meta::Meta>::enter_alone() else { return };
     INHERITED.set(meta.rt.host.im.modules().len());
+    INHERITED_REGIONS.set(meta.rt.host.exts.mapped_build_regions().len());
     LANE_START.set(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64);
     // What the zygote ran is not this process's.
     drop(meta.rt.op_stats());
