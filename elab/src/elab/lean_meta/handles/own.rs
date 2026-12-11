@@ -152,40 +152,73 @@ impl Published {
         if leap_sys::allocator::zygote_routing() {
             let cur = leap_sys::allocator::publish_epoch();
             if self.nodes_epoch < cur {
-                if self.nodes.len() >= 64 {
+                if !self.nodes.is_empty() {
                     let _shared = leap_sys::allocator::enter_zygote_shared();
                     let old_nodes = std::mem::take(&mut self.nodes);
                     let mut fresh_layers = self.pub_nodes.clone();
-                    if fresh_layers.last().is_some_and(|top| top.len() <= old_nodes.len()) {
-                        let mut to_merge = Vec::new();
+                    if fresh_layers.last().is_some_and(|top| top.len() <= old_nodes.len().saturating_mul(3)) {
+                        let mut to_merge = {
+                            let _priv = leap_sys::allocator::enter_zygote_private();
+                            Vec::new()
+                        };
                         let mut total = old_nodes.len();
                         while let Some(&top) = fresh_layers.last()
-                            && top.len() <= total
+                            && top.len() <= total.saturating_mul(3)
                         {
                             fresh_layers.pop();
                             total += top.len();
+                            let _priv = leap_sys::allocator::enter_zygote_private();
                             to_merge.push(top);
                         }
-                        let mut merged = FxHashSet::with_capacity_and_hasher(total, Default::default());
+                        let mut merged = if total >= 256 {
+                            let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+                            FxHashSet::with_capacity_and_hasher(total, Default::default())
+                        } else {
+                            FxHashSet::with_capacity_and_hasher(total, Default::default())
+                        };
                         for r in &old_nodes {
                             merged.insert(r.clone());
                         }
-                        for top in to_merge {
+                        for &top in &to_merge {
                             for r in top {
                                 merged.insert(r.clone());
                             }
                         }
+                        let old_ptr = old_nodes.iter().next().map_or(0, |r| r as *const Root as usize);
+                        let old_cap = old_nodes.capacity();
                         std::mem::forget(old_nodes);
                         fresh_layers.push(Box::leak(Box::new(merged)));
+                        if old_ptr != 0 {
+                            crate::shared::retire_published_generation(
+                                old_ptr,
+                                old_cap * std::mem::size_of::<Root>(),
+                                true,
+                            );
+                        }
+                        for top in to_merge {
+                            let top_ptr = top.iter().next().map_or(
+                                top as *const FxHashSet<Root> as usize,
+                                |r| r as *const Root as usize,
+                            );
+                            crate::shared::retire_published_generation(
+                                top_ptr,
+                                std::mem::size_of::<FxHashSet<Root>>()
+                                    + top.capacity() * std::mem::size_of::<Root>(),
+                                true,
+                            );
+                        }
                     } else {
                         fresh_layers.push(Box::leak(Box::new(old_nodes)));
                     }
                     let old_layers = std::mem::replace(&mut self.pub_nodes, fresh_layers);
+                    let old_layers_ptr = old_layers.as_ptr() as usize;
+                    let old_layers_bytes = old_layers.capacity() * std::mem::size_of::<&'static FxHashSet<Root>>();
                     std::mem::forget(old_layers);
+                    if old_layers_bytes > 0 {
+                        crate::shared::retire_published_generation(old_layers_ptr, old_layers_bytes, false);
+                    }
                 } else if self.nodes.capacity() > 0 {
-                    let _shared = leap_sys::allocator::enter_zygote_shared();
-                    let fresh = if self.nodes.is_empty() { FxHashSet::default() } else { self.nodes.clone() };
-                    let old = std::mem::replace(&mut self.nodes, fresh);
+                    let old = std::mem::take(&mut self.nodes);
                     std::mem::forget(old);
                 }
                 self.nodes_epoch = cur;
@@ -203,10 +236,10 @@ impl Published {
 
     #[inline(always)]
     fn contains_id(&self, id: ObjId) -> bool {
-        self.nodes.contains(&id)
-            || (!self.zygote_nodes.is_empty() && self.zygote_nodes.contains(&id))
-            || self.pub_nodes.iter().any(|l| l.contains(&id))
+        (!self.nodes.is_empty() && self.nodes.contains(&id))
             || (!self.base_nodes.is_empty() && self.base_nodes.contains(&id))
+            || self.pub_nodes.iter().any(|l| l.contains(&id))
+            || (!self.zygote_nodes.is_empty() && self.zygote_nodes.contains(&id))
     }
 
     #[inline(always)]
@@ -651,15 +684,53 @@ impl Objects {
         }
     }
 
-    pub(crate) fn freeze_for_fork(&self, visited: &mut rustc_hash::FxHashSet<usize>) {
-        for r in self.published.zygote_nodes.iter().chain(self.published.nodes.iter()) {
-            lean_rt::obj::freeze_root(r, visited);
+    fn record_persistent_graph(
+        persistent: &mut super::persistent::Persistent,
+        root: Ref<'_>,
+        frozen: &rustc_hash::FxHashSet<usize>,
+    ) {
+        if root.is_scalar() || root.ref_count() != 0 {
+            return;
+        }
+        let mut todo: Vec<Ref<'_>> = {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            vec![root]
+        };
+        while let Some(o) = todo.pop() {
+            if o.is_scalar() || o.ref_count() != 0 {
+                continue;
+            }
+            let addr = o.addr();
+            if !frozen.contains(&addr) || leap_sys::allocator::is_priv_ptr(addr as *const u8) {
+                continue;
+            }
+            if let lean_rt::obj::GraphNode::Compound(fields) = o.graph_node() {
+                if fields.is_empty() {
+                    continue;
+                }
+                if persistent.insert(addr) {
+                    let _priv = leap_sys::allocator::enter_zygote_private();
+                    for &f in fields {
+                        if !f.is_scalar() && f.ref_count() == 0 {
+                            todo.push(f);
+                        }
+                    }
+                }
+            }
         }
     }
 
-    pub(crate) fn freeze_incremental(&self, visited: &mut rustc_hash::FxHashSet<usize>) {
+    pub(crate) fn freeze_for_fork(&mut self, visited: &mut rustc_hash::FxHashSet<usize>) {
+        for r in self.published.zygote_nodes.iter().chain(self.published.nodes.iter()) {
+            lean_rt::obj::freeze_root(r, visited);
+            Self::record_persistent_graph(&mut self.persistent, r.ref_handle(), visited);
+        }
+    }
+
+    pub(crate) fn freeze_incremental(&mut self, visited: &mut rustc_hash::FxHashSet<usize>) {
         for r in &self.published.nodes {
             lean_rt::obj::freeze_root(r, visited);
+            Self::record_persistent_graph(&mut self.persistent, r.ref_handle(), visited);
         }
     }
 

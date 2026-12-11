@@ -2087,6 +2087,22 @@ impl IndexRuns {
     }
 }
 
+/// Zygote-private LRU ticks for `Views::project_views`, so cache hits in zygote mode update LRU
+/// without thawing frozen `project_views` and forked lanes never touch or drop `MADV_DONTFORK` memory.
+#[derive(Default)]
+struct ZygotePrivateTicks(FxHashMap<u128, u64>);
+
+impl Clone for ZygotePrivateTicks {
+    fn clone(&self) -> Self {
+        if leap_sys::allocator::zygote_routing() {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            Self(self.0.clone())
+        } else {
+            Self(FxHashMap::default())
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct Views {
     added: usize,
@@ -2111,6 +2127,7 @@ struct Views {
     planned: bool,
     /// Materialized project layers by 128-bit import-prefix hash, with last-use tick for bounded LRU eviction.
     project_views: crate::shared::FrozenMap<u128, (usize, u64)>,
+    project_view_ticks: ZygotePrivateTicks,
     project_tick: u64,
     reader: usize,
     disk: Option<std::path::PathBuf>,
@@ -2190,6 +2207,9 @@ impl Views {
         self.free_layers.freeze();
         self.bases.layer_for_lane();
         self.project_views.layer_for_lane();
+        if !leap_sys::allocator::zygote_routing() {
+            std::mem::forget(std::mem::take(&mut self.project_view_ticks));
+        }
         self.red.freeze_with(RedIndex::layer_for_lane);
         self.checkpoints.freeze();
         self.readers.freeze();
@@ -2228,13 +2248,19 @@ impl Views {
         let mut by_age: Vec<(u64, u128, usize)> = {
             let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
             self.project_views.iter()
-                .map(|(&prefix, &(slot, tick))| (tick, prefix, slot))
+                .map(|(&prefix, &(slot, tick))| {
+                    let effective = self.project_view_ticks.0.get(&prefix).copied().unwrap_or(tick);
+                    (effective, prefix, slot)
+                })
                 .collect()
         };
         let drop_count = by_age.len() - target;
         by_age.select_nth_unstable_by_key(drop_count, |&(tick, _, _)| tick);
         for &(_, prefix, slot) in &by_age[..drop_count] {
             self.project_views.remove(&prefix);
+            if leap_sys::allocator::zygote_routing() {
+                self.project_view_ticks.0.remove(&prefix);
+            }
             self.retire_layer(slot);
         }
     }
@@ -3177,6 +3203,11 @@ impl Info {
             prefix = project_prefix(prefix, m, private, added.len(), instances.len());
             if leap_sys::allocator::zygote_routing() {
                 if let Some(&(cached, _)) = views.project_views.get(&prefix) && views.layers[cached].is_some() {
+                    views.project_tick += 1;
+                    {
+                        let _priv = leap_sys::allocator::enter_zygote_private();
+                        views.project_view_ticks.0.insert(prefix, views.project_tick);
+                    }
                     checkpoint = cached;
                     pending.clear();
                     continue;

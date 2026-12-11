@@ -980,14 +980,14 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static> LaneMap<K, V
                     let _shared = leap_sys::allocator::enter_zygote_shared();
                     let old_own = std::mem::take(&mut self.own);
                     let mut fresh_layers = self.pub_layers.clone();
-                    if fresh_layers.last().is_some_and(|top| top.len() <= old_own.len()) {
+                    if fresh_layers.last().is_some_and(|top| top.len() <= old_own.len().saturating_mul(3)) {
                         let mut to_merge = {
                             let _priv = leap_sys::allocator::enter_zygote_private();
                             Vec::new()
                         };
                         let mut total = old_own.len();
                         while let Some(&top) = fresh_layers.last()
-                            && top.len() <= total
+                            && top.len() <= total.saturating_mul(3)
                         {
                             fresh_layers.pop();
                             total += top.len();
@@ -1169,6 +1169,8 @@ pub struct LayeredMap<K: Clone + 'static, V: Clone + 'static> {
     len: usize,
     /// Set in a forked lane so updates always go into `changes` instead of mutating `base` or `zygote`.
     frozen: bool,
+    /// True once a post-base zygote insert/remove has shadowed an existing key, requiring newest-to-oldest lookup.
+    shadowed: bool,
 }
 
 #[inline]
@@ -1186,7 +1188,7 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> Default for 
 
 impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> From<rustc_hash::FxHashMap<K, V>> for LayeredMap<K, V> {
     fn from(base: rustc_hash::FxHashMap<K, V>) -> Self {
-        Self { len: base.len(), base: Shared::from(base), pub_layers: None, zygote: None, changes: None, bloom: 0, frozen: false }
+        Self { len: base.len(), base: Shared::from(base), pub_layers: None, zygote: None, changes: None, bloom: 0, frozen: false, shadowed: false }
     }
 }
 
@@ -1243,6 +1245,7 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> LayeredMap<K
             self.bloom = 0;
         }
         self.base.freeze();
+        self.shadowed = false;
     }
 
     pub fn freeze_for_lane(&mut self) {
@@ -1269,14 +1272,14 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> LayeredMap<K
                 Shared::Moved => unreachable!(),
             };
             let layers = self.pub_layers.get_or_insert_with(|| Shared::from(Vec::new())).make_mut();
-            if layers.last().is_some_and(|top| top.len() <= old_ref.len()) {
+            if layers.last().is_some_and(|top| top.len() <= old_ref.len().saturating_mul(3)) {
                 let mut to_merge = {
                     let _priv = leap_sys::allocator::enter_zygote_private();
                     Vec::new()
                 };
                 let mut total = old_ref.len();
                 while let Some(&top) = layers.last()
-                    && top.len() <= total
+                    && top.len() <= total.saturating_mul(3)
                 {
                     layers.pop();
                     total += top.len();
@@ -1317,6 +1320,24 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> LayeredMap<K
 
     #[inline]
     fn get_inherited(&self, key: &K) -> Option<&V> {
+        if !self.shadowed {
+            if let Some(v) = self.base.get(key) {
+                return Some(v);
+            }
+            if let Some(ls) = &self.pub_layers {
+                for layer in ls.iter() {
+                    if let Some(entry) = layer.get(key) {
+                        return entry.as_ref();
+                    }
+                }
+            }
+            if let Some(z) = &self.zygote
+                && let Some(entry) = z.get(key)
+            {
+                return entry.as_ref();
+            }
+            return None;
+        }
         if let Some(z) = &self.zygote
             && let Some(entry) = z.get(key)
         {
@@ -1354,6 +1375,9 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> LayeredMap<K
             if in_zygote_mode() {
                 let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
                 let old = self.get_inherited(&key).cloned();
+                if old.is_some() {
+                    self.shadowed = true;
+                }
                 self.len += usize::from(old.is_none());
                 self.zyg_mut().insert(key, Some(value));
                 return old;
@@ -1381,6 +1405,7 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> LayeredMap<K
                 let in_lower = self.base.contains_key(key)
                     || self.pub_layers.as_ref().is_some_and(|ls| ls.iter().any(|l| l.contains_key(key)));
                 if in_lower {
+                    self.shadowed = true;
                     self.zyg_mut().insert(key.clone(), None);
                 } else if self.zygote.is_some() {
                     self.zyg_mut().remove(key);
@@ -2049,6 +2074,7 @@ pub struct FrozenMap<K: 'static, V: 'static, S: 'static = rustc_hash::FxBuildHas
     pub_layers: Option<Shared<Vec<&'static std::collections::HashMap<K, Option<V>, S>>>>,
     zygote: Option<Shared<std::collections::HashMap<K, Option<V>, S>>>,
     overlay: Option<im::HashMap<K, Option<V>, S>>,
+    shadowed: bool,
 }
 
 impl<K: Eq + std::hash::Hash + Clone + std::fmt::Debug + 'static, V: Clone + std::fmt::Debug + 'static, S: std::hash::BuildHasher + Default + Clone + 'static> std::fmt::Debug for FrozenMap<K, V, S> {
@@ -2059,14 +2085,14 @@ impl<K: Eq + std::hash::Hash + Clone + std::fmt::Debug + 'static, V: Clone + std
 impl<K: Clone + 'static, V: Clone + 'static, S: Clone + 'static> Clone for FrozenMap<K, V, S> {
     #[inline]
     fn clone(&self) -> Self {
-        Self { base: self.base, pub_layers: self.pub_layers.clone(), zygote: self.zygote.clone(), overlay: self.overlay.clone() }
+        Self { base: self.base, pub_layers: self.pub_layers.clone(), zygote: self.zygote.clone(), overlay: self.overlay.clone(), shadowed: self.shadowed }
     }
 }
 
 impl<K: 'static, V: 'static, S: Default + 'static> Default for FrozenMap<K, V, S> {
     #[inline]
     fn default() -> Self {
-        Self { base: None, pub_layers: None, zygote: None, overlay: None }
+        Self { base: None, pub_layers: None, zygote: None, overlay: None, shadowed: false }
     }
 }
 
@@ -2115,14 +2141,14 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
                 Shared::Moved => unreachable!(),
             };
             let layers = self.pub_layers.get_or_insert_with(|| Shared::from(Vec::new())).make_mut();
-            if layers.last().is_some_and(|top| top.len() <= old_ref.len()) {
+            if layers.last().is_some_and(|top| top.len() <= old_ref.len().saturating_mul(3)) {
                 let mut to_merge = {
                     let _priv = leap_sys::allocator::enter_zygote_private();
                     Vec::new()
                 };
                 let mut total = old_ref.len();
                 while let Some(&top) = layers.last()
-                    && top.len() <= total
+                    && top.len() <= total.saturating_mul(3)
                 {
                     layers.pop();
                     total += top.len();
@@ -2171,6 +2197,26 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
     where
         K: std::borrow::Borrow<Q>,
     {
+        if !self.shadowed {
+            if let Some(b) = self.base
+                && let Some(v) = b.get(key)
+            {
+                return Some(v);
+            }
+            if let Some(ls) = &self.pub_layers {
+                for layer in ls.iter() {
+                    if let Some(entry) = layer.get(key) {
+                        return entry.as_ref();
+                    }
+                }
+            }
+            if let Some(z) = &self.zygote
+                && let Some(entry) = z.get(key)
+            {
+                return entry.as_ref();
+            }
+            return None;
+        }
         if let Some(z) = &self.zygote
             && let Some(entry) = z.get(key)
         {
@@ -2235,6 +2281,7 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
     fn absorb_overlay_for_zygote(&mut self) {
         if let Some(ov) = self.overlay.take() {
             if !ov.is_empty() {
+                self.shadowed = true;
                 let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
                 let z = self.zyg_mut();
                 for (k, v) in ov.iter() {
@@ -2251,6 +2298,9 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
             let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             self.absorb_overlay_for_zygote();
             let old = self.get_inherited(&key).cloned();
+            if old.is_some() {
+                self.shadowed = true;
+            }
             self.zyg_mut().insert(key, Some(value));
             return old;
         }
@@ -2276,6 +2326,7 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
             // A new epoch's first write publishes the zygote's layer: the key is then in a lower one.
             self.zyg_mut();
             if self.lower_contains_key(key) {
+                self.shadowed = true;
                 self.zyg_mut().insert(key.to_owned(), None);
             } else if self.zygote.is_some() {
                 self.zyg_mut().remove(key);
@@ -2327,6 +2378,9 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
                 let (orig_k, orig_v) = self.get_lower_key_value(key)?;
                 Some((orig_k.clone(), orig_v.clone()))
             };
+            if seeded.is_some() {
+                self.shadowed = true;
+            }
             let z = self.zyg_mut();
             if let Some((orig_k, orig_v)) = seeded {
                 z.insert(orig_k, Some(orig_v));
@@ -2359,11 +2413,18 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
             self.absorb_overlay_for_zygote();
             self.promote_stale_zygote();
             let mut f = Some(f);
+            let mut from_lower = false;
             let seeded = if self.zygote.as_ref().is_some_and(|z| z.contains_key(&key)) {
                 None
+            } else if let Some((_, v)) = self.get_lower_key_value(&key) {
+                from_lower = true;
+                Some(v.clone())
             } else {
-                Some(self.get_lower_key_value(&key).map(|(_, v)| v.clone()).unwrap_or_else(|| f.take().unwrap()()))
+                Some(f.take().unwrap()())
             };
+            if from_lower {
+                self.shadowed = true;
+            }
             let z = self.zyg_mut();
             if let Some(v) = seeded {
                 z.insert(key.clone(), Some(v));
@@ -2397,6 +2458,7 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
         self.pub_layers = None;
         self.zygote = None;
         self.overlay = None;
+        self.shadowed = false;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -2513,6 +2575,7 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
             self.pub_layers = None;
             self.zygote = None;
             self.overlay = None;
+            self.shadowed = false;
             return;
         }
         let mut flat: std::collections::HashMap<K, V, S> = std::collections::HashMap::with_capacity_and_hasher(self.len(), S::default());
@@ -2525,6 +2588,7 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
         self.pub_layers = None;
         self.zygote = None;
         self.overlay = None;
+        self.shadowed = false;
     }
 }
 
@@ -2582,6 +2646,7 @@ impl<'de, K: Eq + std::hash::Hash + Clone + serde::Deserialize<'de> + 'static, V
                         pub_layers: None,
                         zygote: None,
                         overlay: None,
+                        shadowed: false,
                     });
                 }
                 let mut m = FrozenMap::default();
@@ -2600,6 +2665,7 @@ pub struct FrozenSet<K: 'static, S: 'static = rustc_hash::FxBuildHasher> {
     pub_layers: Option<Shared<Vec<&'static std::collections::HashMap<K, bool, S>>>>,
     zygote: Option<Shared<std::collections::HashMap<K, bool, S>>>,
     overlay: Option<im::HashMap<K, bool, S>>,
+    shadowed: bool,
 }
 
 impl<K: Eq + std::hash::Hash + Clone + std::fmt::Debug + 'static, S: std::hash::BuildHasher + Default + Clone + 'static> std::fmt::Debug for FrozenSet<K, S> {
@@ -2610,14 +2676,14 @@ impl<K: Eq + std::hash::Hash + Clone + std::fmt::Debug + 'static, S: std::hash::
 impl<K: Clone + 'static, S: Clone + 'static> Clone for FrozenSet<K, S> {
     #[inline]
     fn clone(&self) -> Self {
-        Self { base: self.base, pub_layers: self.pub_layers.clone(), zygote: self.zygote.clone(), overlay: self.overlay.clone() }
+        Self { base: self.base, pub_layers: self.pub_layers.clone(), zygote: self.zygote.clone(), overlay: self.overlay.clone(), shadowed: self.shadowed }
     }
 }
 
 impl<K: 'static, S: Default + 'static> Default for FrozenSet<K, S> {
     #[inline]
     fn default() -> Self {
-        Self { base: None, pub_layers: None, zygote: None, overlay: None }
+        Self { base: None, pub_layers: None, zygote: None, overlay: None, shadowed: false }
     }
 }
 
@@ -2642,14 +2708,14 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, S: std::hash::BuildHasher + Defa
                 Shared::Moved => unreachable!(),
             };
             let layers = self.pub_layers.get_or_insert_with(|| Shared::from(Vec::new())).make_mut();
-            if layers.last().is_some_and(|top| top.len() <= old_ref.len()) {
+            if layers.last().is_some_and(|top| top.len() <= old_ref.len().saturating_mul(3)) {
                 let mut to_merge = {
                     let _priv = leap_sys::allocator::enter_zygote_private();
                     Vec::new()
                 };
                 let mut total = old_ref.len();
                 while let Some(&top) = layers.last()
-                    && top.len() <= total
+                    && top.len() <= total.saturating_mul(3)
                 {
                     layers.pop();
                     total += top.len();
@@ -2699,6 +2765,19 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, S: std::hash::BuildHasher + Defa
     where
         K: std::borrow::Borrow<Q>,
     {
+        if !self.shadowed {
+            if self.base.is_some_and(|b| b.contains(key)) {
+                return true;
+            }
+            if let Some(ls) = &self.pub_layers {
+                for layer in ls.iter() {
+                    if let Some(&present) = layer.get(key) {
+                        return present;
+                    }
+                }
+            }
+            return self.zygote.as_ref().and_then(|z| z.get(key).copied()).unwrap_or(false);
+        }
         if let Some(z) = &self.zygote
             && let Some(&present) = z.get(key)
         {
@@ -2724,6 +2803,7 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, S: std::hash::BuildHasher + Defa
     fn absorb_overlay_for_zygote(&mut self) {
         if let Some(ov) = self.overlay.take() {
             if !ov.is_empty() {
+                self.shadowed = true;
                 let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
                 let z = self.zyg_mut();
                 for (k, &v) in ov.iter() {
@@ -2760,6 +2840,7 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, S: std::hash::BuildHasher + Defa
             // A new epoch's first write publishes the zygote's layer: the key is then in a lower one.
             self.zyg_mut();
             if self.lower_contains(key) {
+                self.shadowed = true;
                 self.zyg_mut().insert(key.to_owned(), false);
             } else if self.zygote.is_some() {
                 self.zyg_mut().remove(key);
@@ -2849,6 +2930,7 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, S: std::hash::BuildHasher + Defa
             self.pub_layers = None;
             self.zygote = None;
             self.overlay = None;
+            self.shadowed = false;
             return;
         }
         let mut flat: std::collections::HashSet<K, S> = std::collections::HashSet::with_capacity_and_hasher(self.len(), S::default());
@@ -2859,6 +2941,7 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, S: std::hash::BuildHasher + Defa
         self.pub_layers = None;
         self.zygote = None;
         self.overlay = None;
+        self.shadowed = false;
     }
 }
 
@@ -2887,6 +2970,7 @@ impl<'de, K: Eq + std::hash::Hash + Clone + serde::Deserialize<'de> + 'static, S
                         pub_layers: None,
                         zygote: None,
                         overlay: None,
+                        shadowed: false,
                     });
                 }
                 let mut s = FrozenSet::default();

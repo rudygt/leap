@@ -618,6 +618,22 @@ impl<T: Copy + 'static> ChunkedOverlay<T> {
         chunk.as_slice()[id & 63]
     }
 
+    fn for_each(&self, mut f: impl FnMut(usize, T)) {
+        if !self.non_empty { return; }
+        for (d, dir_opt) in self.root.iter().enumerate() {
+            let Some(dir) = dir_opt.as_ref() else { continue };
+            for (l, chunk_opt) in dir.as_slice().iter().enumerate() {
+                let Some(chunk) = chunk_opt.as_ref() else { continue };
+                let base = (d << 12) | (l << 6);
+                for (i, slot) in chunk.as_slice().iter().enumerate() {
+                    if let Some(v) = *slot {
+                        f(base | i, v);
+                    }
+                }
+            }
+        }
+    }
+
     fn seal_open(&mut self) {
         if self.open_leaves.is_empty() && self.open_dirs.is_empty() { return; }
         let (leaves, dirs) = {
@@ -820,7 +836,18 @@ impl<H: Host> Functions<H> {
         self.zygote_code.forget_private_in_lane();
         self.zygote_const_failed.forget_private_in_lane();
         self.zygote_changed_idx.forget_private_in_lane();
-        let fresh_bits = self.changed_bits.clone();
+        let words = self.len().div_ceil(64).max(self.changed_bits.len());
+        let mut fresh_bits = vec![0u64; words].into_boxed_slice();
+        fresh_bits[..self.changed_bits.len()].copy_from_slice(&self.changed_bits);
+        if self.zygote_changed_bits.non_empty {
+            self.zygote_changed_bits.for_each(|w, val| {
+                if w < fresh_bits.len() {
+                    fresh_bits[w] |= val;
+                }
+            });
+            let old_zcb = std::mem::replace(&mut self.zygote_changed_bits, ChunkedOverlay::empty());
+            std::mem::forget(old_zcb);
+        }
         let old_bits = std::mem::replace(&mut self.changed_bits, fresh_bits);
         std::mem::forget(old_bits);
         if !self.changed.is_empty() {
@@ -879,16 +906,35 @@ impl<H: Host> Functions<H> {
         if self.zygote_changed_tail.len() == 64 {
             let old_tail = std::mem::take(&mut self.zygote_changed_tail);
             let sealed_block = std::mem::ManuallyDrop::new(old_tail.into_boxed_slice());
-            let old_blocks = std::mem::take(&mut self.zygote_changed_blocks);
-            let mut fresh_blocks = Vec::with_capacity(old_blocks.len() + 1);
-            fresh_blocks.extend(old_blocks);
+            let mut old_blocks = std::mem::take(&mut self.zygote_changed_blocks);
+            let old_ptr = old_blocks.as_ptr() as usize;
+            let old_bytes = old_blocks.capacity() * std::mem::size_of::<std::mem::ManuallyDrop<Box<[std::mem::ManuallyDrop<Box<[Fun<H>]>>]>>>();
+            let next_cap = old_blocks.len() + 1;
+            let use_ded = next_cap * std::mem::size_of::<std::mem::ManuallyDrop<Box<[std::mem::ManuallyDrop<Box<[Fun<H>]>>]>>>() >= 4096;
+            let mut fresh_blocks = if use_ded {
+                let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+                Vec::with_capacity(next_cap)
+            } else {
+                Vec::with_capacity(next_cap)
+            };
+            fresh_blocks.extend(old_blocks.drain(..));
+            std::mem::forget(old_blocks);
+            if old_bytes > 0 {
+                leap_sys::allocator::retire_published_generation(old_ptr, old_bytes, true);
+            }
             fresh_blocks.push(sealed_block);
             self.zygote_changed_blocks = fresh_blocks;
             self.zygote_changed_tail_epoch = cur;
         } else if self.zygote_changed_tail_epoch < cur && !self.zygote_changed_tail.is_empty() {
-            let old_tail = std::mem::take(&mut self.zygote_changed_tail);
+            let mut old_tail = std::mem::take(&mut self.zygote_changed_tail);
+            let old_ptr = old_tail.as_ptr() as usize;
+            let old_bytes = old_tail.capacity() * std::mem::size_of::<std::mem::ManuallyDrop<Box<[Fun<H>]>>>();
             let mut fresh_tail = Vec::with_capacity(old_tail.len() + 1);
-            fresh_tail.extend(old_tail);
+            fresh_tail.extend(old_tail.drain(..));
+            std::mem::forget(old_tail);
+            if old_bytes > 0 {
+                leap_sys::allocator::retire_published_generation(old_ptr, old_bytes, false);
+            }
             self.zygote_changed_tail = fresh_tail;
             self.zygote_changed_tail_epoch = cur;
         }
@@ -928,9 +974,22 @@ impl<H: Host> Functions<H> {
                 }
             }
             let sealed = std::mem::ManuallyDrop::new(full.into_boxed_slice());
-            let old_pub = std::mem::take(&mut self.pub_added);
-            let mut fresh_pub = Vec::with_capacity(old_pub.len() + 1);
-            fresh_pub.extend(old_pub);
+            let mut old_pub = std::mem::take(&mut self.pub_added);
+            let old_ptr = old_pub.as_ptr() as usize;
+            let old_bytes = old_pub.capacity() * std::mem::size_of::<std::mem::ManuallyDrop<Box<[Fun<H>]>>>();
+            let next_cap = old_pub.len() + 1;
+            let use_ded = next_cap * std::mem::size_of::<std::mem::ManuallyDrop<Box<[Fun<H>]>>>() >= 4096;
+            let mut fresh_pub = if use_ded {
+                let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+                Vec::with_capacity(next_cap)
+            } else {
+                Vec::with_capacity(next_cap)
+            };
+            fresh_pub.extend(old_pub.drain(..));
+            std::mem::forget(old_pub);
+            if old_bytes > 0 {
+                leap_sys::allocator::retire_published_generation(old_ptr, old_bytes, true);
+            }
             fresh_pub.push(sealed);
             self.pub_added = fresh_pub;
             self.pub_added_len += 64;
@@ -978,8 +1037,28 @@ impl<H: Host> Functions<H> {
     fn is_changed(&self, id: usize) -> bool {
         let word = id >> 6;
         let mask = 1u64 << (id & 63);
-        ((!self.changed.is_empty() || !self.zygote_changed.is_empty()) && (self.changed_bits[word] & mask) != 0)
+        ((!self.changed.is_empty() || !self.zygote_changed.is_empty() || self.zygote_changed_idx.non_empty)
+            && self.changed_bits.get(word).is_some_and(|&w| (w & mask) != 0))
             || (self.zygote_changed_bits.non_empty && (self.zygote_changed_bits.get(word).unwrap_or(0) & mask) != 0)
+    }
+
+    #[inline]
+    fn mark_changed_bit(&mut self, id: usize) {
+        let word = id >> 6;
+        let bit = 1u64 << (id & 63);
+        if self.lane_frozen && leap_sys::allocator::zygote_routing() {
+            let cur_w = self.zygote_changed_bits.get(word).unwrap_or(0);
+            if cur_w & bit == 0 {
+                self.zygote_changed_bits.set(word, Some(cur_w | bit));
+            }
+        } else {
+            if word >= self.changed_bits.len() {
+                let mut v = self.changed_bits.to_vec();
+                v.resize(word + 1, 0);
+                self.changed_bits = v.into_boxed_slice();
+            }
+            self.changed_bits[word] |= bit;
+        }
     }
 
     #[inline]
@@ -997,10 +1076,10 @@ impl<H: Host> Functions<H> {
 
     #[inline]
     fn get_changed(&self, id32: u32) -> Option<&Fun<H>> {
-        if let Some(f) = self.changed.get(&id32) {
+        if !self.changed.is_empty() && let Some(f) = self.changed.get(&id32) {
             return Some(f.as_ref());
         }
-        if let Some(f) = self.zygote_changed.get(&id32) {
+        if !self.zygote_changed.is_empty() && let Some(f) = self.zygote_changed.get(&id32) {
             return Some(f.as_ref());
         }
         self.get_changed_dir(id32)
@@ -1088,19 +1167,19 @@ impl<H: Host> std::ops::Index<usize> for Functions<H> {
             let off = id - n;
             let pa = self.pub_added_len;
             if off < pa {
-                if let Some(f) = self.get_changed(id as u32) {
-                    f
-                } else {
+                if !self.is_changed(id) {
                     &self.pub_added[off >> 6][off & 63]
+                } else {
+                    self.get_changed(id as u32).expect("changed function entry")
                 }
             } else {
                 let off2 = off - pa;
                 let za = self.zygote_added.len();
                 if off2 < za {
-                    if let Some(f) = self.get_changed(id as u32) {
-                        f
-                    } else {
+                    if !self.is_changed(id) {
                         &self.zygote_added[off2]
+                    } else {
+                        self.get_changed(id as u32).expect("changed function entry")
                     }
                 } else {
                     &self.added[off2 - za]
@@ -1118,16 +1197,7 @@ impl<H: Host> std::ops::IndexMut<usize> for Functions<H> {
         let id32 = id as u32;
         if id < n {
             self.ensure_changed_epoch();
-            let word = id >> 6;
-            let bit = 1u64 << (id & 63);
-            if self.lane_frozen && leap_sys::allocator::zygote_routing() {
-                let cur_w = self.zygote_changed_bits.get(word).unwrap_or(0);
-                if cur_w & bit == 0 {
-                    self.zygote_changed_bits.set(word, Some(cur_w | bit));
-                }
-            } else {
-                self.changed_bits[word] |= bit;
-            }
+            self.mark_changed_bit(id);
             if !self.changed.contains_key(&id32) {
                 let seed = self.zygote_changed.get(&id32).map(|f| f.as_ref())
                     .or_else(|| self.get_changed_dir(id32))
@@ -1146,6 +1216,7 @@ impl<H: Host> std::ops::IndexMut<usize> for Functions<H> {
             let pa = self.pub_added_len;
             if off < pa {
                 self.ensure_changed_epoch();
+                self.mark_changed_bit(id);
                 if !self.changed.contains_key(&id32) {
                     let seed = self.zygote_changed.get(&id32).map(|f| f.as_ref())
                         .or_else(|| self.get_changed_dir(id32))
@@ -1164,6 +1235,7 @@ impl<H: Host> std::ops::IndexMut<usize> for Functions<H> {
                 let za = self.zygote_added.len();
                 if off2 < za {
                     self.ensure_changed_epoch();
+                    self.mark_changed_bit(id);
                     if !self.changed.contains_key(&id32) {
                         let seed = self.zygote_changed.get(&id32).map(|f| f.as_ref())
                             .or_else(|| self.get_changed_dir(id32))
