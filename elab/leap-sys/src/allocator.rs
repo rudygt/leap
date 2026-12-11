@@ -545,7 +545,7 @@ pub fn read_dir_names(dir: &std::path::Path) -> std::io::Result<Vec<std::ffi::Os
         .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
         .open(dir)?;
     let fd = f.as_raw_fd();
-    let mut buf = vec![0u8; 32 * 1024];
+    let mut buf = [0u8; 4096];
     let mut out = Vec::new();
     loop {
         let n = leap_allocator_getdents64(fd, buf.as_mut_ptr(), buf.len());

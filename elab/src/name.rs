@@ -187,14 +187,14 @@ impl Names {
                         let mut layers = self.pub_maps.borrow_mut();
                         let mut fresh_layers = layers.clone();
                         let nodes = &self.nodes;
-                        if fresh_layers.last().is_some_and(|top| top.len() <= old_m.len()) {
+                        if fresh_layers.last().is_some_and(|top| top.len() <= old_m.len() * 3) {
                             let mut to_merge = {
                                 let _priv = leap_sys::allocator::enter_zygote_private();
                                 Vec::new()
                             };
                             let mut total = old_m.len();
                             while let Some(&top) = fresh_layers.last()
-                                && top.len() <= total
+                                && top.len() <= total * 3
                             {
                                 fresh_layers.pop();
                                 total += top.len();
@@ -261,14 +261,14 @@ impl Names {
                         let mut layers = self.pub_str_maps.borrow_mut();
                         let mut fresh_layers = layers.clone();
                         let syms = &self.syms;
-                        if fresh_layers.last().is_some_and(|top| top.len() <= old_m.len()) {
+                        if fresh_layers.last().is_some_and(|top| top.len() <= old_m.len() * 3) {
                             let mut to_merge = {
                                 let _priv = leap_sys::allocator::enter_zygote_private();
                                 Vec::new()
                             };
                             let mut total = old_m.len();
                             while let Some(&top) = fresh_layers.last()
-                                && top.len() <= total
+                                && top.len() <= total * 3
                             {
                                 fresh_layers.pop();
                                 total += top.len();
@@ -420,7 +420,7 @@ impl Names {
         let hash = rustc_hash::FxBuildHasher.hash_one(s);
         if let Some(&id) = self.base_str_map.find(hash, |&id| self.sym_str(id) == s) { return Some(id); }
         if let Some(&id) = self.zygote_str_map.find(hash, |&id| self.sym_str(id) == s) { return Some(id); }
-        for layer in self.pub_str_maps.borrow().iter().rev() {
+        for layer in self.pub_str_maps.borrow().iter() {
             if let Some(&id) = layer.find(hash, |&id| self.sym_str(id) == s) { return Some(id); }
         }
         self.str_map.borrow().find(hash, |&id| self.sym_str(id) == s).copied()
@@ -430,7 +430,7 @@ impl Names {
         let hash = rustc_hash::FxBuildHasher.hash_one(s);
         if let Some(&id) = self.base_str_map.find(hash, |&id| self.sym_str(id) == s) { return id; }
         if let Some(&id) = self.zygote_str_map.find(hash, |&id| self.sym_str(id) == s) { return id; }
-        for layer in self.pub_str_maps.get_mut().iter().rev() {
+        for layer in self.pub_str_maps.get_mut().iter() {
             if let Some(&id) = layer.find(hash, |&id| self.syms.get(id) == s) { return id; }
         }
         if let Some(&id) = self.str_map.get_mut().find(hash, |&id| self.syms.get(id) == s) { return id; }
@@ -446,7 +446,7 @@ impl Names {
         let hash = rustc_hash::FxBuildHasher.hash_one(s);
         if let Some(&id) = self.base_str_map.find(hash, |&id| self.sym_str(id) == s) { return id; }
         if let Some(&id) = self.zygote_str_map.find(hash, |&id| self.sym_str(id) == s) { return id; }
-        for layer in self.pub_str_maps.borrow().iter().rev() {
+        for layer in self.pub_str_maps.borrow().iter() {
             if let Some(&id) = layer.find(hash, |&id| self.syms.get(id) == s) { return id; }
         }
         if let Some(&id) = self.str_map.borrow().find(hash, |&id| self.syms.get(id) == s) { return id; }
@@ -465,7 +465,7 @@ impl Names {
         if let Some(n) = self.base_find(pre, p, hash) { return n; }
         if let Some(&n) = self.base_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
         if let Some(&n) = self.zygote_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
-        for layer in self.pub_maps.get_mut().iter().rev() {
+        for layer in self.pub_maps.get_mut().iter() {
             if let Some(&n) = layer.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
         }
         if let Some(&n) = self.map.get_mut().find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
@@ -493,7 +493,7 @@ impl Names {
         if let Some(n) = self.base_find(pre, p, hash) { return n; }
         if let Some(&n) = self.base_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
         if let Some(&n) = self.zygote_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
-        for layer in self.pub_maps.borrow().iter().rev() {
+        for layer in self.pub_maps.borrow().iter() {
             if let Some(&n) = layer.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
         }
         if let Some(&n) = self.map.borrow().find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
@@ -530,7 +530,7 @@ impl Names {
         self.base_find(pre, p, hash)
             .or_else(|| self.base_map.find(hash, matches).copied())
             .or_else(|| self.zygote_map.find(hash, matches).copied())
-            .or_else(|| self.pub_maps.borrow().iter().rev().find_map(|l| l.find(hash, matches).copied()))
+            .or_else(|| self.pub_maps.borrow().iter().find_map(|l| l.find(hash, matches).copied()))
             .or_else(|| self.map.borrow().find(hash, matches).copied())
     }
     pub fn find_str(&self, pre: Name, s: &str) -> Option<Name> {
@@ -539,7 +539,7 @@ impl Names {
             let matches = |&id: &u32| self.sym_str(id) == s;
             self.base_str_map.find(hash, matches).copied()
                 .or_else(|| self.zygote_str_map.find(hash, matches).copied())
-                .or_else(|| self.pub_str_maps.borrow().iter().rev().find_map(|l| l.find(hash, matches).copied()))
+                .or_else(|| self.pub_str_maps.borrow().iter().find_map(|l| l.find(hash, matches).copied()))
                 .or_else(|| self.str_map.borrow().find(hash, matches).copied())
         })?;
         self.find(pre, Part::Str(symbol))

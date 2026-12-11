@@ -86,6 +86,12 @@ typedef struct {
     uintptr_t cursor;
     uint32_t small_avail[SLAB_NUM_SMALL];
     uint32_t large_free_idx[SLAB_NUM_LARGE];
+    // Small bounded warm cache for transient 64 KiB / 128 KiB buffers and empty small slabs
+    // (<= 512 KiB max resident per arena), avoiding repeated MADV_DONTNEED + minor page faults.
+    uint32_t warm_64k[4];
+    uint32_t warm_64k_n;
+    uint32_t warm_128k[2];
+    uint32_t warm_128k_n;
     // Publish-arena cursors (used only on `priv_base` so zygote publishes never dirty `.bss`).
     // Dense region: `[pub_base, pub_ded_base)` (2 MiB huge pages, monotonic append-only, never split).
     // Dedicated-page region: `[pub_ded_base, pub_end)` (4 KiB pages, `MADV_DONTNEED` on retire, no THP).
@@ -255,7 +261,10 @@ static void* slab_alloc(uintptr_t base, uintptr_t end, const char* name, size_t 
                 return p;
             }
             uintptr_t slab_addr;
-            if (st->large_free_idx[0] != 0) {
+            if (st->warm_64k_n > 0) {
+                idx = st->warm_64k[--st->warm_64k_n];
+                slab_addr = base + ((uintptr_t)idx << 16);
+            } else if (st->large_free_idx[0] != 0) {
                 idx = st->large_free_idx[0];
                 st->large_free_idx[0] = st->chunk_meta[idx].next_idx;
                 st->chunk_meta[idx].next_idx = 0;
@@ -301,7 +310,13 @@ static void* slab_alloc(uintptr_t base, uintptr_t end, const char* name, size_t 
         abort();
     }
     uintptr_t slab_addr = 0;
-    if (align <= SLAB_CHUNK_BYTES && st->large_free_idx[bucket] != 0) {
+    if (align <= SLAB_CHUNK_BYTES && bucket == 0 && st->warm_64k_n > 0) {
+        uint32_t popped = st->warm_64k[--st->warm_64k_n];
+        slab_addr = base + ((uintptr_t)popped << 16);
+    } else if (align <= SLAB_CHUNK_BYTES && bucket == 1 && st->warm_128k_n > 0) {
+        uint32_t popped = st->warm_128k[--st->warm_128k_n];
+        slab_addr = base + ((uintptr_t)popped << 16);
+    } else if (align <= SLAB_CHUNK_BYTES && st->large_free_idx[bucket] != 0) {
         uint32_t popped = st->large_free_idx[bucket];
         st->large_free_idx[bucket] = st->chunk_meta[popped].next_idx;
         st->chunk_meta[popped].next_idx = 0;
@@ -360,9 +375,13 @@ static void slab_free(uintptr_t base, uintptr_t end, uintptr_t addr) {
                 st->chunk_tag[idx] = SLAB_FREE_TAG;
                 m->free_div8 = SLAB_OFF_NONE;
                 m->bump_div8 = 0;
-                (void)madvise((void*)slab_addr, SLAB_CHUNK_BYTES, MADV_DONTNEED);
-                m->next_idx = st->large_free_idx[0];
-                st->large_free_idx[0] = idx;
+                if (st->warm_64k_n < 4) {
+                    st->warm_64k[st->warm_64k_n++] = idx;
+                } else {
+                    (void)madvise((void*)slab_addr, SLAB_CHUNK_BYTES, MADV_DONTNEED);
+                    m->next_idx = st->large_free_idx[0];
+                    st->large_free_idx[0] = idx;
+                }
             }
         } else {
             size_t off = addr - slab_addr;
@@ -377,9 +396,15 @@ static void slab_free(uintptr_t base, uintptr_t end, uintptr_t addr) {
         uintptr_t slab_addr = base + ((uintptr_t)idx << 16);
         size_t total = (1ULL << bucket) << 16;
         st->chunk_tag[idx] = SLAB_FREE_TAG;
-        (void)madvise((void*)slab_addr, total, MADV_DONTNEED);
-        st->chunk_meta[idx].next_idx = st->large_free_idx[bucket];
-        st->large_free_idx[bucket] = idx;
+        if (bucket == 0 && st->warm_64k_n < 4) {
+            st->warm_64k[st->warm_64k_n++] = idx;
+        } else if (bucket == 1 && st->warm_128k_n < 2) {
+            st->warm_128k[st->warm_128k_n++] = idx;
+        } else {
+            (void)madvise((void*)slab_addr, total, MADV_DONTNEED);
+            st->chunk_meta[idx].next_idx = st->large_free_idx[bucket];
+            st->large_free_idx[bucket] = idx;
+        }
     }
     if (locked) pthread_mutex_unlock(&st->lock);
 }

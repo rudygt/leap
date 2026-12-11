@@ -927,6 +927,10 @@ impl<K: 'static, V: 'static> Default for LaneMap<K, V> {
 
 impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static> LaneMap<K, V> {
     #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.base.is_empty() && self.pub_layers.is_empty() && self.zygote.is_empty() && self.own.is_empty()
+    }
+    #[inline]
     pub fn contains_key<Q: Eq + std::hash::Hash + ?Sized>(&self, key: &Q) -> bool
     where
         K: std::borrow::Borrow<Q>,
@@ -942,7 +946,7 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static> LaneMap<K, V
             if !self.base.is_empty() && let Some(v) = self.base.get(key) {
                 return v.as_opt_ref();
             }
-            for layer in self.pub_layers.iter().rev() {
+            for layer in self.pub_layers.iter() {
                 if let Some(v) = layer.get(key) {
                     return v.as_opt_ref();
                 }

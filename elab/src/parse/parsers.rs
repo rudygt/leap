@@ -465,9 +465,8 @@ impl Parsers {
             }
         }
         if !self.lane_mode {
-            for v in &mut self.g.zygote.closures {
-                v.freeze(&mut th_memo);
-            }
+            self.g.zygote.closures.freeze_open_with(|v| v.freeze(&mut th_memo));
+            self.g.zygote.closures.layer_for_lane();
             for scope in self.layers.iter_mut().flatten() {
                 scope.freeze();
             }
@@ -477,11 +476,9 @@ impl Parsers {
     /// Incremental post-base freeze in the zygote: only walks unfrozen zygote overlay entries.
     pub fn freeze_incremental(&mut self) {
         let mut th_memo = FxHashMap::default();
+        self.g.zygote.closures.freeze_open_with(|v| v.freeze(&mut th_memo));
         self.g.freeze_for_fork();
         self.memo.freeze_incremental(&mut th_memo);
-        for v in &mut self.g.zygote.closures {
-            v.freeze(&mut th_memo);
-        }
         for scope in self.layers.iter_mut().flatten() {
             scope.freeze();
         }
