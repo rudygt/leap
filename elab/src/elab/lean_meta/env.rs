@@ -581,6 +581,14 @@ impl Marks {
         }
         self.earliest = self.behind.as_ref().map_or(self.all, |b| b.values().copied().fold(self.all, usize::min));
     }
+    fn advance_for(&mut self, i: usize, min_rev: usize) {
+        if self.of(i) >= min_rev {
+            return;
+        }
+        let b = self.behind.get_or_insert_with(|| std::rc::Rc::new(FxHashMap::default()));
+        std::rc::Rc::make_mut(b).insert(i, min_rev);
+        self.earliest = self.behind.as_ref().map_or(self.all, |m| m.values().copied().fold(self.all, usize::min));
+    }
 }
 
 /// A version's marks, and the states it replaced, before it took the module's records through revision `through`.
@@ -13840,14 +13848,18 @@ pub(in crate::elab::lean_meta) fn advance_applied_if_at<C: Core>(rt: &mut Rt<H<C
     }
 }
 
-/// If a worker-produced record was spliced into `RECORDS` at `spliced_id` after a non-carried decoded extension
-/// matching `bucket_mask` had already caught up past `spliced_id`, drop that extension's cached state so its next
-/// read rebuilds from `RECORDS` in exact serial order.
-pub(in crate::elab::lean_meta) fn invalidate_behind_spliced<C: Core>(rt: &mut Rt<H<C>>, spliced_id: usize, bucket_mask: u64) {
+/// Drop cached module states (`base`/`applied`/`scope_seen`/`layered_bases`) for non-carried extensions matching
+/// `bucket_mask` whose applied watermark is at or past `first_spliced`, returning their prior `base` states.
+pub(in crate::elab::lean_meta) fn invalidate_base_behind_spliced<C: Core>(
+    rt: &mut Rt<H<C>>,
+    first_spliced: usize,
+    bucket_mask: u64,
+) -> FxHashMap<usize, State> {
     let stale: Vec<usize> = rt.host.exts.applied.iter()
-        .filter(|(i, (_, taken))| *taken >= spliced_id && !rt.host.exts.carried.contains(i))
+        .filter(|(i, (_, taken))| *taken >= first_spliced && !rt.host.exts.carried.contains(i))
         .map(|(&i, _)| i)
         .collect();
+    let mut old_base: FxHashMap<usize, State> = FxHashMap::default();
     for i in stale {
         let bucket = match rt.host.exts.ext_record_buckets.get(&i).copied() {
             Some(b) => b,
@@ -13857,12 +13869,165 @@ pub(in crate::elab::lean_meta) fn invalidate_behind_spliced<C: Core>(rt: &mut Rt
             }
         };
         if (bucket_mask & (1u64 << bucket)) != 0 {
-            rt.host.exts.base.remove(&i);
+            if let Some(prev) = rt.host.exts.base.remove(&i) {
+                old_base.insert(i, prev);
+            }
             rt.host.exts.applied.remove(&i);
             rt.host.exts.scope_seen.remove(&i);
             rt.host.exts.layered_bases.remove(&i);
         }
     }
+    rt.host.exts.pinned_catch_ups.clear();
+    old_base
+}
+
+/// Reconcile module states (`base`/`applied`) and active live runtime `versions` after worker-produced records
+/// `logged_ids` (matching `bucket_mask`) are spliced into `RECORDS` behind existing watermarks (covering both
+/// ordinary late insertion within a stride gap and stride-overflow renumbering).
+pub(in crate::elab::lean_meta) fn apply_spliced_records<C: Core>(
+    rt: &mut Rt<H<C>>,
+    mod_name: &str,
+    logged_ids: &[u64],
+    bucket_mask: u64,
+) -> R<()> {
+    let Some(&first_u64) = logged_ids.iter().min() else { return Ok(()); };
+    let last_spliced = logged_ids.iter().copied().max().unwrap_or(first_u64) as usize;
+    let first_spliced = first_u64 as usize;
+
+    // Part 1: Invalidate stale module states and snapshot their prior `base` states.
+    let old_base = invalidate_base_behind_spliced(rt, first_spliced, bucket_mask);
+
+    // Part 2: Reconcile live active-scope runtime versions whose watermark is already at or past `first_spliced`.
+    let active_scope = rt.host.exts.realizations.active();
+    let candidate_versions: Vec<usize> = (1..=rt.host.exts.versions.len())
+        .filter(|&v| {
+            !rt.host.exts.versions[v - 1].is_empty()
+                && rt.host.exts.version_scopes[v - 1] == active_scope
+                && !rt.host.exts.frozen_lsp_versions.contains(&v)
+                && !rt.host.exts.checked_views.contains_key(&v)
+        })
+        .collect();
+    if candidate_versions.is_empty() {
+        return Ok(());
+    }
+
+    let spliced_set: FxHashSet<u64> = logged_ids.iter().copied().collect();
+    let mut spliced_recs_cache: Option<Vec<std::rc::Rc<super::Logged>>> = None;
+    let mut all_recs_cache: Option<im::Vector<std::rc::Rc<super::Logged>>> = None;
+    let mut env_root_cache: Option<State> = None;
+
+    for v in candidate_versions {
+        // Check if `v` holds any record-taking extension in `bucket_mask` at watermark >= `first_spliced`.
+        let ext_indices: Vec<usize> = rt.host.exts.versions[v - 1].keys().copied().collect();
+        let mut affected = Vec::new();
+        for i in ext_indices {
+            if rt.host.exts.version_records[v - 1].of(i) < first_spliced {
+                continue;
+            }
+            let Some((p, _)) = record_taker(rt, i)? else { continue };
+            let bucket = ext_record_bucket_for(rt, i, p.ref_handle());
+            if (bucket_mask & (1u64 << bucket)) != 0 {
+                affected.push((i, p, bucket));
+            }
+        }
+        if affected.is_empty() {
+            continue;
+        }
+
+        // Step 2a: Rewind any `VersionUndo` entries for `v` at or above `first_spliced` (in reverse chronological
+        // order) so speculative records taken before these worker records arrived are undone and later re-synced
+        // on top of the committed worker records in exact serial order.
+        let mut to_rewind = Vec::new();
+        let mut kept_undo = Vec::with_capacity(rt.host.exts.version_undo.len());
+        for u in std::mem::take(&mut rt.host.exts.version_undo) {
+            if u.version == v && u.through >= first_spliced {
+                to_rewind.push(u);
+            } else {
+                kept_undo.push(u);
+            }
+        }
+        rt.host.exts.version_undo = kept_undo;
+        for u in to_rewind.into_iter().rev() {
+            for (i, s) in u.states {
+                rt.host.exts.versions[v - 1].insert(i, s);
+            }
+            rt.host.exts.version_records[v - 1] = u.marks;
+        }
+
+        // Step 2b: For any affected extension whose watermark is STILL >= `first_spliced` after rewinding undos
+        // (e.g. version created in the reserved gap after dispatch), apply the committed worker records now so
+        // `sync_version` does not skip them and subsequent rollback of speculative records preserves them.
+        for (i, p, bucket) in affected {
+            let mark = rt.host.exts.version_records[v - 1].of(i);
+            if mark < first_spliced {
+                continue;
+            }
+            let bucket_bit = 1u64 << bucket;
+            let env_root = match &env_root_cache {
+                Some(e) => e.clone(),
+                None => {
+                    let module = rt.elab().module;
+                    let e = environment(rt, module)?;
+                    env_root_cache = Some(e.clone());
+                    e
+                }
+            };
+            let current_s = rt.host.exts.versions[v - 1][&i].clone();
+            let all_recs = all_recs_cache.get_or_insert_with(|| super::records_after(mod_name, 0));
+            let has_other_in_range = all_recs.iter().any(|r| {
+                let id = r.id as usize;
+                id >= first_spliced
+                    && id <= mark
+                    && !spliced_set.contains(&r.id)
+                    && (super::records::record_bucket_mask(&r.record) & bucket_bit) != 0
+            });
+            if has_other_in_range && old_base.get(&i).is_some_and(|ob| *ob == current_s) {
+                // Version directly cloned `base[i]` after a later record was already applied: rebuild cleanly from
+                // imported state + all records up to `mark` so worker records precede later ones in serial order.
+                let base_imported = import_state(rt, p.ref_handle().field(0))?;
+                let up_to: Vec<_> = all_recs.iter().filter(|r| r.id as usize <= mark).cloned().collect();
+                let st = add_record_entries(
+                    rt,
+                    &p,
+                    base_imported.ref_handle().field(1).to_owned(),
+                    env_root.ref_handle(),
+                    &up_to,
+                    Some(bucket_bit),
+                )?;
+                let rebuilt = realize::version_state_value(
+                    rt,
+                    v,
+                    Obj::ctor(0, [base_imported.ref_handle().field(0).to_owned(), st], 0),
+                )?;
+                rt.host.exts.versions[v - 1].insert(i, rebuilt);
+            } else {
+                let spliced_recs = spliced_recs_cache.get_or_insert_with(|| {
+                    super::records_after(mod_name, first_spliced.saturating_sub(1))
+                        .into_iter()
+                        .filter(|r| spliced_set.contains(&r.id))
+                        .collect()
+                });
+                let st = add_record_entries(
+                    rt,
+                    &p,
+                    current_s.ref_handle().field(1).to_owned(),
+                    env_root.ref_handle(),
+                    spliced_recs.iter(),
+                    Some(bucket_bit),
+                )?;
+                let updated = realize::version_state_value(
+                    rt,
+                    v,
+                    Obj::ctor(0, [current_s.ref_handle().field(0).to_owned(), st], 0),
+                )?;
+                rt.host.exts.versions[v - 1].insert(i, updated);
+            }
+            if mark < last_spliced {
+                rt.host.exts.version_records[v - 1].advance_for(i, last_spliced);
+            }
+        }
+    }
+    Ok(())
 }
 
 
@@ -14165,6 +14330,31 @@ pub(in crate::elab::lean_meta) fn shift_applied_after<C: Core>(rt: &mut Rt<H<C>>
         }
         f.start.shift_len = super::record_shift_len();
     }
+    if !exts.record_entries.is_empty() {
+        let mut shifted_entries = FxHashMap::with_capacity_and_hasher(exts.record_entries.len(), Default::default());
+        for (id, st) in exts.record_entries.drain() {
+            let new_id = if id as usize >= from_id { id + shift as u64 } else { id };
+            shifted_entries.insert(new_id, st);
+        }
+        exts.record_entries = shifted_entries;
+    }
+    let mut retired_changed = false;
+    for r in exts.retired.iter_mut() {
+        if r.record.id as usize >= from_id {
+            r.record = std::rc::Rc::new(super::Logged {
+                id: r.record.id + shift as u64,
+                record: r.record.record.clone(),
+                layer: r.record.layer,
+                epoch: r.record.epoch,
+                lean_entries: r.record.lean_entries.clone(),
+            });
+            retired_changed = true;
+        }
+    }
+    if retired_changed {
+        exts.retired_revision += 1;
+        exts.retired_views.clear();
+    }
     exts.pinned_catch_ups.clear();
 }
 
@@ -14181,10 +14371,12 @@ pub(in crate::elab::lean_meta) fn shift_checkpoint_applied(cp: &mut Checkpoint, 
 
 #[cfg(test)]
 pub(in crate::elab::lean_meta) fn test_make_record_taking_version<C: Core>(rt: &mut Rt<H<C>>) -> R<(Obj, usize, usize, State)> {
-    // Pick `Lean.namespacesExt` (which takes `Tag::Namespace` records) and pin it inside a live runtime version.
+    // Pick `Lean.protectedExt` (`SimplePersistentEnvExtension Name NameSet`, taking `Tag::Protected` records)
+    // and pin it inside a live runtime version so `SimplePersistentEnvExtensionState.list` exposes exact order
+    // and multiplicity.
     let ext_idx = (0..1024).find(|&i| {
-        matches!(record_taker(rt, i), Ok(Some((_, name))) if &*name == "Lean.namespacesExt" || name.ends_with(".Lean.namespacesExt"))
-    }).ok_or_else(|| Trap("Lean.namespacesExt not found as a record taker".into()))?;
+        matches!(record_taker(rt, i), Ok(Some((_, name))) if &*name == "Lean.protectedExt" || name.ends_with(".Lean.protectedExt"))
+    }).ok_or_else(|| Trap("Lean.protectedExt not found as a record taker".into()))?;
     let (p, _) = record_taker(rt, ext_idx)?.expect("record taker");
     let state = state(rt, p.ref_handle().field(0), 0)?;
     let mut states = ExtensionStates::default();
@@ -14207,4 +14399,25 @@ pub(in crate::elab::lean_meta) fn test_sync_version_and_state<C: Core>(rt: &mut 
 #[cfg(test)]
 pub(in crate::elab::lean_meta) fn test_version_state(exts: &Exts, v: usize, ext_idx: usize) -> State {
     exts.versions[v - 1][&ext_idx].clone()
+}
+
+#[cfg(test)]
+pub(in crate::elab::lean_meta) fn test_module_ext_state<C: Core>(rt: &mut Rt<H<C>>, ext_idx: usize) -> R<State> {
+    let (p, _) = record_taker(rt, ext_idx)?.expect("record taker");
+    state(rt, p.ref_handle().field(0), 0)
+}
+
+/// Extract the exact ordered `List Name` of added entries from a `SimplePersistentEnvExtension` state
+/// (`PersistentEnvExtensionState.state.list`), exposing exact order and multiplicity for serial-oracle tests.
+#[cfg(test)]
+pub(in crate::elab::lean_meta) fn test_simple_ext_name_entries(st: &State) -> Vec<String> {
+    let mut out = Vec::new();
+    let simple_state = st.ref_handle().field(1);
+    let mut list = simple_state.field(0);
+    while !list.is_scalar() && list.tag() == 1 {
+        let head = list.field(0);
+        out.push(name_text(head));
+        list = list.field(1);
+    }
+    out
 }

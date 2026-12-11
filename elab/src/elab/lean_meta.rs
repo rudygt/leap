@@ -985,10 +985,14 @@ pub(in crate::elab) fn restore_environment<C: Core>(saved: &EnvironmentCheckpoin
     });
     let mut restored_records = shifted_saved_records;
     let mut touched_modules: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
+    let mut worker_min_id = usize::MAX;
+    let mut worker_mask = 0u64;
     for (module, entry) in worker_kept {
         let log = restored_records.entry(module.clone()).or_default();
         let pos = log.entries.binary_search_by_key(&entry.id, |e| e.id).unwrap_or_else(|i| i);
         if log.entries.get(pos).is_none_or(|e| e.id != entry.id) {
+            worker_min_id = worker_min_id.min(entry.id as usize);
+            worker_mask |= records::record_bucket_mask(&entry.record);
             log.last = log.last.max(entry.id as usize);
             log.note_record(&entry.record, entry.id as usize);
             log.entries.insert(pos, entry);
@@ -1021,6 +1025,9 @@ pub(in crate::elab) fn restore_environment<C: Core>(saved: &EnvironmentCheckpoin
     let Some(m) = &mut entered else { return };
     env::restore_checkpoint(&mut m.rt.host.exts, shifted_saved_view.as_ref());
     env::clear_pinned_catch_ups(&mut m.rt.host.exts);
+    if worker_min_id != usize::MAX {
+        env::invalidate_base_behind_spliced(&mut m.rt, worker_min_id, worker_mask);
+    }
     if let Some(first) = removed.iter().map(|l| l.id as usize).min() {
         env::rewind_versions(&mut m.rt.host.exts, first);
     }
@@ -6034,22 +6041,28 @@ impl<C: Core> Elab<C> {
             return (spliced, Vec::new(), None);
         }
         let mod_name = self.m.st_ref().names.display(self.module).to_string();
-        let (inserted, shifted) = splice_records_after(mod_name, after_rev, &to_log);
+        let (inserted, shifted) = splice_records_after(mod_name.clone(), after_rev, &to_log);
         let mut logged_ids = Vec::with_capacity(inserted.len());
         let mut invalidate_mask = 0u64;
-        let mut min_id = usize::MAX;
         for (logged, lasting) in inserted.into_iter().zip(to_attach) {
             env::apply_prepared_record_entries(&logged, lasting);
             logged_ids.push(logged.id);
             invalidate_mask |= records::record_bucket_mask(&logged.record);
-            min_id = min_id.min(logged.id as usize);
         }
         if let Some(mut meta) = Meta::enter(self) {
             if let Some((old_ceiling, shift)) = shifted {
                 env::shift_applied_after(&mut meta.rt, old_ceiling, shift);
             }
-            if min_id != usize::MAX {
-                env::invalidate_behind_spliced(&mut meta.rt, min_id, invalidate_mask);
+            if !logged_ids.is_empty() {
+                let mark = (meta.rt.elab() as &mut dyn std::any::Any)
+                    .downcast_mut::<Elab<crate::meta::Meta>>()
+                    .map(|elab| elab.m.import_work_begin());
+                let _ = env::apply_spliced_records(&mut meta.rt, &mod_name, &logged_ids, invalidate_mask);
+                if let Some(mark) = mark
+                    && let Some(elab) = (meta.rt.elab() as &mut dyn std::any::Any).downcast_mut::<Elab<crate::meta::Meta>>()
+                {
+                    elab.m.import_work_end(mark);
+                }
             }
         }
         (spliced, logged_ids, shifted)

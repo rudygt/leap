@@ -1079,7 +1079,18 @@ impl Opts {
 #[derive(Default)]
 pub struct Heartbeats {
     pub core_init: u64,
+    /// Thousandths remainder at the moment `core_init` was established, so prior-command fractional carries rebase
+    /// `core_init` at the budget's own entry rather than at commit time.
+    pub(crate) core_init_rem: u64,
     pub synth_init: Option<u64>,
+    /// Thousandths remainder at the moment `synth_init` was established.
+    synth_init_rem: u64,
+    /// Enclosing `(core_init, core_init_rem, synth_init_with_rem)` budgets pushed by nested budgeted scopes (such as
+    /// `tc_main_budgeted`), kept in sync if a prior-command worker commits while the nested scope is active.
+    saved_budgets: Vec<(u64, u64, Option<(u64, u64)>)>,
+    /// Saved command `(core_init, core_init_rem)` across a forked theorem proof (`decl.rs`), kept in sync with
+    /// prior-command commits until `pop_fork_heartbeats` restores the command budget minus proof spend.
+    fork_init: Option<(u64, u64)>,
     pub timeout: Option<Timeout>,
     /// The thread's units at their costs (`units::cost`, in thousandths of an allocation) the count has taken in, and
     /// what is left of them below a heartbeat.
@@ -3756,7 +3767,7 @@ impl Meta {
             mvars_to_abstract: Vec::new(),
             cfg: self.cfg,
             opts: self.opts,
-            hb: Heartbeats { core_init: self.hb.core_init, synth_init: self.hb.synth_init, timeout: None, units: crate::units::cost(), remainder: 0, io_set_in_compile: false },
+            hb: Heartbeats { core_init: self.hb.core_init, core_init_rem: self.hb.core_init_rem, synth_init: self.hb.synth_init, synth_init_rem: self.hb.synth_init_rem, saved_budgets: Vec::new(), fork_init: None, timeout: None, units: crate::units::cost(), remainder: 0, io_set_in_compile: false },
             defeq_depth: self.defeq_depth,
             recursion_depth: self.recursion_depth,
             track: self.track,

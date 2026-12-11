@@ -2090,8 +2090,56 @@ impl Meta {
     /// A command's budget starts (`Core.Context.initHeartbeats`, also `withCurrHeartbeats`).
     pub fn begin_heartbeats(&mut self) {
         self.hb.core_init = self.heartbeats();
+        self.hb.core_init_rem = self.hb.remainder;
+        self.hb.fork_init = None;
         self.hb.timeout = None;
     }
+
+    /// Start a forked theorem proof's own heartbeat budget while preserving the enclosing command's budget origin
+    /// (with its entry remainder) so prior-command commits during the proof rebase both accurately.
+    pub fn push_fork_heartbeats(&mut self) {
+        self.hb.fork_init = Some((self.hb.core_init, self.hb.core_init_rem));
+        self.hb.core_init = self.heartbeats();
+        self.hb.core_init_rem = self.hb.remainder;
+        self.hb.timeout = None;
+    }
+
+    /// Restore the enclosing command's heartbeat budget after a forked theorem proof, excluding what the proof spent.
+    pub fn pop_fork_heartbeats(&mut self) {
+        let Some((cmd_init, cmd_rem)) = self.hb.fork_init.take() else { return };
+        let now_milli = (self.heartbeats() as u128) * 1000 + (self.hb.remainder as u128);
+        let proof_milli = (self.hb.core_init as u128) * 1000 + (self.hb.core_init_rem as u128);
+        let spent_milli = now_milli.saturating_sub(proof_milli);
+        let next_milli = (cmd_init as u128) * 1000 + (cmd_rem as u128) + spent_milli;
+        self.hb.core_init = (next_milli / 1000) as u64;
+        self.hb.core_init_rem = (next_milli % 1000) as u64;
+    }
+
+    #[cfg(test)]
+    pub fn push_synth_budget_for_test(&mut self) {
+        let now = self.heartbeats();
+        let rem = self.hb.remainder;
+        let outer_synth = self.hb.synth_init.map(|s| (s, self.hb.synth_init_rem));
+        self.hb.saved_budgets.push((self.hb.core_init, self.hb.core_init_rem, outer_synth));
+        self.hb.core_init = now;
+        self.hb.core_init_rem = rem;
+        self.hb.synth_init = Some(now);
+        self.hb.synth_init_rem = rem;
+    }
+
+    #[cfg(test)]
+    pub fn pop_synth_budget_for_test(&mut self) {
+        let (core_init, core_init_rem, outer_synth) = self.hb.saved_budgets.pop().expect("saved test budget");
+        self.hb.core_init = core_init;
+        self.hb.core_init_rem = core_init_rem;
+        match outer_synth {
+            Some((s, sr)) => { self.hb.synth_init = Some(s); self.hb.synth_init_rem = sr; }
+            None => { self.hb.synth_init = None; self.hb.synth_init_rem = 0; }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn hb_synth_init_for_test(&self) -> Option<u64> { self.hb.synth_init }
 
     pub fn enter_task_heartbeats(&mut self) -> super::Heartbeats {
         self.heartbeats();
@@ -2153,6 +2201,18 @@ impl Meta {
     ) {
         let cur_now = self.heartbeats();
         let cur_rem = self.hb.remainder;
+        let rebase_delta = |init: &mut u64, init_rem: &mut u64, beats: u64, rem: u64| {
+            let total = *init_rem + rem;
+            *init = init.saturating_add(beats).saturating_add(total / 1000);
+            *init_rem = total % 1000;
+        };
+        let rebase_reset = |init: &mut u64, init_rem: &mut u64, from_milli: u128, end_milli: u128| {
+            let entry_milli = (*init as u128) * 1000 + (*init_rem as u128);
+            let since_from = entry_milli.saturating_sub(from_milli);
+            let next_entry = end_milli + since_from;
+            *init = (next_entry / 1000) as u64;
+            *init_rem = (next_entry % 1000) as u64;
+        };
         match charge {
             super::CompileHeartbeats::Delta { beats, remainder } => {
                 let total_rem = cur_rem + remainder;
@@ -2160,30 +2220,47 @@ impl Meta {
                 self.hb.remainder = total_rem % 1000;
                 if add_beats != 0 {
                     lean_rt::obj::add_heartbeats(add_beats);
-                    if !same_command {
-                        self.hb.core_init = self.hb.core_init.saturating_add(add_beats);
-                        if let Some(synth) = &mut self.hb.synth_init {
-                            *synth = synth.saturating_add(add_beats);
+                }
+                if !same_command && (beats != 0 || remainder != 0) {
+                    rebase_delta(&mut self.hb.core_init, &mut self.hb.core_init_rem, beats, remainder);
+                    if let Some(synth) = &mut self.hb.synth_init {
+                        rebase_delta(synth, &mut self.hb.synth_init_rem, beats, remainder);
+                    }
+                    for (ci, cir, sb) in &mut self.hb.saved_budgets {
+                        rebase_delta(ci, cir, beats, remainder);
+                        if let Some((si, sir)) = sb {
+                            rebase_delta(si, sir, beats, remainder);
                         }
+                    }
+                    if let Some((fi, fir)) = &mut self.hb.fork_init {
+                        rebase_delta(fi, fir, beats, remainder);
                     }
                 }
             }
             super::CompileHeartbeats::Reset { end, remainder } => {
                 let from_milli = (from.0 as u128) * 1000 + (from.1 as u128);
                 let cur_milli = (cur_now as u128) * 1000 + (cur_rem as u128);
+                let end_milli = (end as u128) * 1000 + (remainder as u128);
                 let cmd_since = cur_milli.saturating_sub(from_milli);
-                let next_milli = (end as u128) * 1000 + (remainder as u128) + cmd_since;
+                let next_milli = end_milli + cmd_since;
                 let next_now = (next_milli / 1000) as u64;
                 let next_rem = (next_milli % 1000) as u64;
                 lean_rt::obj::set_heartbeats(next_now);
                 self.hb.units = crate::units::cost();
                 self.hb.remainder = next_rem;
                 if !same_command {
-                    let cmd_spent_core = cur_now.saturating_sub(self.hb.core_init);
-                    self.hb.core_init = next_now.saturating_sub(cmd_spent_core);
+                    rebase_reset(&mut self.hb.core_init, &mut self.hb.core_init_rem, from_milli, end_milli);
                     if let Some(synth) = &mut self.hb.synth_init {
-                        let cmd_spent_synth = cur_now.saturating_sub(*synth);
-                        *synth = next_now.saturating_sub(cmd_spent_synth);
+                        rebase_reset(synth, &mut self.hb.synth_init_rem, from_milli, end_milli);
+                    }
+                    for (ci, cir, sb) in &mut self.hb.saved_budgets {
+                        rebase_reset(ci, cir, from_milli, end_milli);
+                        if let Some((si, sir)) = sb {
+                            rebase_reset(si, sir, from_milli, end_milli);
+                        }
+                    }
+                    if let Some((fi, fir)) = &mut self.hb.fork_init {
+                        rebase_reset(fi, fir, from_milli, end_milli);
                     }
                 }
             }

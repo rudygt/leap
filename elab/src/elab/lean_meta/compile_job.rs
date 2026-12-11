@@ -1606,6 +1606,59 @@ mod tests {
         assert_eq!(el.m.heartbeats(), 42_180, "downward reset + next command's 30 beats must land at 42_180");
         assert_eq!(el.m.heartbeats() - el.m.hb_core_init(), 30, "next command's own spent budget stays 30");
 
+        // Prior-command fractional carry counterexample (same_command = false):
+        // At later-command entry, baseline is 10000.100, earlier worker owes 0.400, later command spends 1000.800
+        // before commit. Serial entry = 10000.500 (origin 10000), final = 11001.300, spent = 1001 -> TIMEOUT at max=1!
+        el.m.set_heartbeats(10_000);
+        el.m.set_hb_remainder_for_test(100);
+        el.m.opts.max_heartbeats = 1; // 1000 beats
+        el.m.begin_heartbeats();
+        assert_eq!(el.m.hb_core_init(), 10_000);
+        // Later command spends 1000.800 -> reaches 11000.900 (not yet over budget before commit).
+        lean_rt::obj::add_heartbeats(1_000);
+        el.m.set_hb_remainder_for_test(900);
+        assert!(!el.m.over_heartbeats_for_test());
+        // Earlier worker commits 0.400 (`same_command = false`):
+        // counter rolls 11000.900 + 0.400 = 11001.300, while entry origin 10000.100 + 0.400 = 10000.500 stays 10000!
+        el.m.charge_compile_heartbeats(CompileHeartbeats::Delta { beats: 0, remainder: 400 }, (10_000, 100), false);
+        assert_eq!(el.m.heartbeats(), 11_001);
+        assert_eq!(el.m.hb_remainder(), 300);
+        assert_eq!(el.m.hb_core_init(), 10_000, "entry origin 10000.100 + .400 must NOT carry into 10001");
+        assert!(el.m.over_heartbeats_for_test(), "spent 1001 > 1000 must time out identically to serial");
+
+        // Dual case where entry DOES carry + nested synth_init + forked proof budget:
+        // Command enters at 10000.700, earlier worker owes 0.500 (serial entry 10001.200, origin 10001),
+        // later command spends 1000.100 -> 11001.300, spent 1000 <= 1000 -> PASS!
+        el.m.set_heartbeats(10_000);
+        el.m.set_hb_remainder_for_test(700);
+        el.m.opts.max_heartbeats = 1;
+        el.m.opts.synth_max_heartbeats = 1;
+        el.m.begin_heartbeats();
+        el.m.push_synth_budget_for_test();
+        lean_rt::obj::add_heartbeats(1_000);
+        el.m.set_hb_remainder_for_test(800); // 10000.700 + 1000.100 = 11000.800
+        el.m.charge_compile_heartbeats(CompileHeartbeats::Delta { beats: 0, remainder: 500 }, (10_000, 700), false);
+        assert_eq!(el.m.heartbeats(), 11_001);
+        assert_eq!(el.m.hb_remainder(), 300);
+        assert_eq!(el.m.hb_core_init(), 10_001, "nested synth core_init 10000.700 + .500 must carry into 10001");
+        assert!(!el.m.over_heartbeats_for_test(), "spent 1000 <= 1000 must pass");
+        assert_eq!(el.m.hb_synth_init_for_test(), Some(10_001), "synth_init 10000.700 + .500 must carry into 10001");
+        el.m.pop_synth_budget_for_test();
+        assert_eq!(el.m.hb_core_init(), 10_001, "enclosing saved core_init must also have rebased to 10001");
+        assert!(!el.m.over_heartbeats_for_test(), "outer spent 1000 <= 1000 must pass");
+
+        // Forked theorem proof budget rebase across a prior-command commit:
+        el.m.set_heartbeats(20_000);
+        el.m.set_hb_remainder_for_test(100);
+        el.m.begin_heartbeats();
+        lean_rt::obj::add_heartbeats(10); // command spends 10.000 before proof fork
+        el.m.push_fork_heartbeats();      // proof enters at 20010.100
+        lean_rt::obj::add_heartbeats(50); // proof spends 50.000
+        // Prior worker commits 100.400 while proof is running:
+        el.m.charge_compile_heartbeats(CompileHeartbeats::Delta { beats: 100, remainder: 400 }, (20_000, 100), false);
+        el.m.pop_fork_heartbeats();       // command budget resumes excluding proof's 50 beats -> spent = 10
+        assert_eq!(el.m.heartbeats() - el.m.hb_core_init(), 10, "command spent after forked proof must exclude both worker and proof");
+
         lean_rt::obj::set_heartbeats(original);
     }
 
@@ -2047,67 +2100,133 @@ mod tests {
             super::super::set_imports(&["Lean".into()]);
             let mut el = elab();
             let mod_name = el.m.st_ref().names.display(el.module).to_string();
-            super::super::drop_records(&mod_name);
-            set_worker(None);
             let stride = 4usize;
+            super::super::drop_records(&mod_name);
+            let _ = Meta::enter(&mut el).expect("meta image");
+            let cp_clean = super::super::environment_checkpoint::<NativeMeta>();
 
-            // 1. Live runtime version sync + overflow shift + no duplicate replay + real restore_environment rollback.
-            let (v_obj, v, ext_idx, initial_state) = {
-                let mut meta = Meta::enter(&mut el).expect("meta image");
-                env::test_make_record_taking_version(&mut meta.rt).expect("live version")
-            };
-            let cp_before_spec = super::super::environment_checkpoint::<NativeMeta>();
-            // Log a speculative Tag::Namespace record AFTER reserved worker slot 4 (ceiling 8), at ID 13.
-            let spec_rec = (Record::Tag(Tag::Namespace, el.m.st().names.of("SpecNs")), MODULE_LAYER);
-            let (spec_ins, _) = super::super::splice_records_after_with_stride(mod_name.clone(), 12, &[spec_rec], stride);
-            assert_eq!(spec_ins.len(), 1);
-            let spec_old_id = spec_ins[0].id as usize;
-            assert_eq!(spec_old_id, 13);
+            // Compare worker path against a serial oracle for BOTH:
+            //   - ordinary late insertion (2 worker records fitting inside stride 4 gap: NO overflow), and
+            //   - stride overflow (10 worker records overflowing stride 4 gap: shifts SpecNs by +8).
+            for &(label, worker_count, expect_overflow) in &[("ordinary_late", 2usize, false), ("stride_overflow", 10usize, true)] {
+                let worker_names: Vec<String> = (0..worker_count).map(|j| format!("WorkerNs_{label}_{j}")).collect();
+                let spec_name = format!("SpecNs_{label}");
 
-            // Sync live version `v`: takes record 13, mutates version's namespacesExt state, pushes VersionUndo{through:13}.
-            let (synced_state, earliest1, undo1) = {
-                let mut meta = Meta::enter(&mut el).expect("meta image");
-                env::test_sync_version_and_state(&mut meta.rt, v, ext_idx).expect("first sync")
-            };
-            assert_ne!(synced_state, initial_state, "sync_version must apply speculative record 13");
-            assert_eq!(earliest1, 13);
-            assert_eq!(undo1, Some(13));
+                // --- Serial oracle: worker records materialized BEFORE version creation & speculative record ---
+                super::super::restore_environment::<NativeMeta>(&cp_clean, true);
+                super::super::drop_records(&mod_name);
+                set_worker(None);
+                let ser_base = ((super::super::record_revision() / stride) + 2) * stride;
+                let ser_batch: Vec<_> = worker_names.iter()
+                    .map(|n| (Record::Tag(Tag::Protected, el.m.st().names.of(n)), MODULE_LAYER))
+                    .collect();
+                let _ = super::super::splice_records_after_with_stride(mod_name.clone(), ser_base, &ser_batch, stride);
+                let (v_ser_obj, v_ser, ext_idx, _) = {
+                    let mut meta = Meta::enter(&mut el).expect("meta image");
+                    env::test_make_record_taking_version(&mut meta.rt).expect("serial live version")
+                };
+                let cp_ser = super::super::environment_checkpoint::<NativeMeta>();
+                let spec_rec_ser = (Record::Tag(Tag::Protected, el.m.st().names.of(&spec_name)), MODULE_LAYER);
+                let spec_slot_ser = ((super::super::record_revision() / stride) + 2) * stride;
+                let _ = super::super::splice_records_after_with_stride(mod_name.clone(), spec_slot_ser, &[spec_rec_ser], stride);
+                let (ser_before_state, _, _) = {
+                    let mut meta = Meta::enter(&mut el).expect("meta image");
+                    env::test_sync_version_and_state(&mut meta.rt, v_ser, ext_idx).expect("serial sync before")
+                };
+                let ser_before = env::test_simple_ext_name_entries(&ser_before_state);
+                assert_eq!(ser_before.iter().filter(|n| **n == spec_name).count(), 1, "{label}: serial before missing SpecNs");
+                for wn in &worker_names {
+                    assert_eq!(ser_before.iter().filter(|n| **n == *wn).count(), 1, "{label}: serial before missing {wn}");
+                }
+                super::super::restore_environment::<NativeMeta>(&cp_ser, true);
+                let (ser_after_state, _, _) = {
+                    let mut meta = Meta::enter(&mut el).expect("meta image");
+                    env::test_sync_version_and_state(&mut meta.rt, v_ser, ext_idx).expect("serial sync after")
+                };
+                let ser_after = env::test_simple_ext_name_entries(&ser_after_state);
+                assert_eq!(ser_after.iter().filter(|n| **n == spec_name).count(), 0, "{label}: serial after must drop SpecNs");
+                for wn in &worker_names {
+                    assert_eq!(ser_after.iter().filter(|n| **n == *wn).count(), 1, "{label}: serial after missing {wn}");
+                }
+                drop(v_ser_obj);
 
-            // Overflow worker slot 4 (ceiling 8) with 10 records -> shifts record 13 by +shift (to 21)!
-            let batch1: Vec<_> = (0..10).map(|j| {
-                (Record::Tag(Tag::Namespace, el.m.st().names.of(&format!("WorkerNs_{j}"))), MODULE_LAYER)
-            }).collect();
-            let (ins1, sh1) = super::super::splice_records_after_with_stride(mod_name.clone(), 4, &batch1, stride);
-            let (old_ceil, shift) = sh1.expect("overflow must shift speculative record");
-            assert_eq!(old_ceil, 8);
-            assert_eq!(shift, 8);
-            QUEUE.with(|q| {
-                let mut q = q.borrow_mut();
-                for e in &ins1 { q.worker_record_ids.insert(e.id); }
-            });
-            {
-                let mut meta = Meta::enter(&mut el).expect("meta image");
-                env::shift_applied_after(&mut meta.rt, old_ceil, shift);
+                // --- Worker path: version created AFTER dispatch (empty gap), syncs SpecNs, then worker splices ---
+                super::super::restore_environment::<NativeMeta>(&cp_clean, true);
+                super::super::drop_records(&mod_name);
+                set_worker(None);
+                // Reserve worker slot `slot` (ceiling `slot + stride`): advance record revision past the reserved gap.
+                let slot = ((super::super::record_revision() / stride) + 2) * stride;
+                let ceiling = slot + stride;
+                let dummy_pre = (Record::Tag(Tag::Namespace, el.m.st().names.of(&format!("Pre_{label}"))), MODULE_LAYER);
+                let _ = super::super::splice_records_after_with_stride(mod_name.clone(), ceiling, &[dummy_pre], stride);
+                // Live version created AFTER worker dispatch (at rev == ceiling + 1), BEFORE SpecNs!
+                let (v_wrk_obj, v_wrk, ext_idx_w, _) = {
+                    let mut meta = Meta::enter(&mut el).expect("meta image");
+                    env::test_make_record_taking_version(&mut meta.rt).expect("worker live version")
+                };
+                assert_eq!(ext_idx_w, ext_idx);
+                let cp_wrk = super::super::environment_checkpoint::<NativeMeta>();
+                // Speculative record logged after ceiling + stride, and `v_wrk` consumes it BEFORE worker records arrive!
+                let spec_rec_wrk = (Record::Tag(Tag::Protected, el.m.st().names.of(&spec_name)), MODULE_LAYER);
+                let (spec_ins, _) = super::super::splice_records_after_with_stride(mod_name.clone(), ceiling + stride, &[spec_rec_wrk], stride);
+                assert_eq!(spec_ins[0].id as usize, ceiling + stride + 1);
+                let (wrk_pre_splice_state, _, _) = {
+                    let mut meta = Meta::enter(&mut el).expect("meta image");
+                    env::test_sync_version_and_state(&mut meta.rt, v_wrk, ext_idx).expect("worker pre-splice sync")
+                };
+                assert_eq!(
+                    env::test_simple_ext_name_entries(&wrk_pre_splice_state).iter().filter(|n| **n == spec_name).count(),
+                    1,
+                    "{label}: v_wrk must see SpecNs before worker arrives"
+                );
+
+                // Now worker splices its `worker_count` records at `slot` (ceiling `slot + stride`)!
+                let wrk_batch: Vec<_> = worker_names.iter()
+                    .map(|n| (Record::Tag(Tag::Protected, el.m.st().names.of(n)), MODULE_LAYER))
+                    .collect();
+                let (ins, shifted) = super::super::splice_records_after_with_stride(mod_name.clone(), slot, &wrk_batch, stride);
+                assert_eq!(shifted.is_some(), expect_overflow, "{label}: unexpected shift state {shifted:?}");
+                let mut logged_ids = Vec::with_capacity(ins.len());
+                let mut mask = 0u64;
+                for e in &ins {
+                    logged_ids.push(e.id);
+                    mask |= super::super::records::record_bucket_mask(&e.record);
+                }
+                QUEUE.with(|q| q.borrow_mut().worker_record_ids.extend(&logged_ids));
+                {
+                    let mut meta = Meta::enter(&mut el).expect("meta image");
+                    if let Some((old_ceil, shift)) = shifted {
+                        env::shift_applied_after(&mut meta.rt, old_ceil, shift);
+                    }
+                    env::apply_spliced_records(&mut meta.rt, &mod_name, &logged_ids, mask)
+                        .expect("apply_spliced_records");
+                }
+
+                // Before rollback: re-sync `v_wrk` -> MUST match serial oracle (all worker namespaces + SpecNs, each once)!
+                let (wrk_before_state, _, _) = {
+                    let mut meta = Meta::enter(&mut el).expect("meta image");
+                    env::test_sync_version_and_state(&mut meta.rt, v_wrk, ext_idx).expect("worker sync before rollback")
+                };
+                let wrk_before = env::test_simple_ext_name_entries(&wrk_before_state);
+                assert_eq!(wrk_before, ser_before, "{label}: before rollback, worker version must match serial oracle");
+
+                // After rollback via real `restore_environment` + re-sync -> BOTH live version AND module base state
+                // MUST match serial oracle (worker namespaces ONLY, each once)!
+                super::super::restore_environment::<NativeMeta>(&cp_wrk, true);
+                let (wrk_after_state, _, _) = {
+                    let mut meta = Meta::enter(&mut el).expect("meta image");
+                    env::test_sync_version_and_state(&mut meta.rt, v_wrk, ext_idx).expect("worker sync after rollback")
+                };
+                let wrk_after = env::test_simple_ext_name_entries(&wrk_after_state);
+                assert_eq!(wrk_after, ser_after, "{label}: after rollback + re-sync, worker version must match serial oracle");
+                let wrk_base_after_state = {
+                    let mut meta = Meta::enter(&mut el).expect("meta image");
+                    env::test_module_ext_state(&mut meta.rt, ext_idx).expect("worker module base after rollback")
+                };
+                let wrk_base_after = env::test_simple_ext_name_entries(&wrk_base_after_state);
+                assert_eq!(wrk_base_after, ser_after, "{label}: after rollback, module base state must match serial oracle");
+                drop(v_wrk_obj);
             }
-
-            // Re-syncing `v` after the shift MUST NOT replay the moved speculative record at 21!
-            let (synced_again, earliest2, undo2) = {
-                let mut meta = Meta::enter(&mut el).expect("meta image");
-                env::test_sync_version_and_state(&mut meta.rt, v, ext_idx).expect("second sync")
-            };
-            assert_eq!(synced_again, synced_state, "moved speculative record at 21 must not replay twice");
-            assert_eq!(earliest2, 21, "version_records must track shifted revision 21");
-            assert_eq!(undo2, Some(21), "VersionUndo.through must track shifted revision 21");
-
-            // Roll back via real `restore_environment(&cp_before_spec, true)`:
-            // must remove shifted speculative record 21, keep worker records 5..14, AND rewind `v` back to initial_state!
-            super::super::restore_environment::<NativeMeta>(&cp_before_spec, true);
-            {
-                let meta = Meta::enter(&mut el).expect("meta image");
-                let restored_state = env::test_version_state(&meta.rt.host.exts, v, ext_idx);
-                assert_eq!(restored_state, initial_state, "restore_environment must rewind shifted speculative record on live version");
-            }
-            drop(v_obj);
 
             // 2. Restoring two different same-length saved logs without an intervening append must yield distinct RecordKeys!
             super::super::drop_records(&mod_name);

@@ -313,6 +313,8 @@ pub trait Core: 'static {
     fn set_heartbeats(&mut self, n: u64);
     fn io_set_heartbeats(&mut self, n: u64) { self.set_heartbeats(n); }
     fn begin_heartbeats(&mut self);
+    fn push_fork_heartbeats(&mut self);
+    fn pop_fork_heartbeats(&mut self);
     /// The heartbeat count the command's budget starts from.
     fn hb_core_init(&self) -> u64;
     /// Suspend the caller's budgets while an eagerly evaluated task runs in its own heartbeat context.
@@ -1394,6 +1396,12 @@ impl Core for Meta {
     fn begin_heartbeats(&mut self) {
         Meta::begin_heartbeats(self)
     }
+    fn push_fork_heartbeats(&mut self) {
+        Meta::push_fork_heartbeats(self)
+    }
+    fn pop_fork_heartbeats(&mut self) {
+        Meta::pop_fork_heartbeats(self)
+    }
     fn hb_core_init(&self) -> u64 {
         self.hb.core_init
     }
@@ -1672,6 +1680,7 @@ impl Core for Meta {
     fn replace_core_budget(&mut self, budget: (u64, u64)) -> (u64, u64) {
         let outer = (self.hb.core_init, self.opts.max_heartbeats.saturating_mul(1000));
         self.hb.core_init = budget.0;
+        self.hb.core_init_rem = 0;
         self.opts.max_heartbeats = budget.1 / 1000;
         outer
     }
