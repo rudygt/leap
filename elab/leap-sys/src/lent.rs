@@ -153,6 +153,7 @@ pub struct MutualSlot {
     layer: Cell<*mut ()>,
     ty: Cell<Option<TypeId>>,
     off: Cell<bool>,
+    page_backed: Cell<bool>,
     forks: RefCell<Vec<u64>>,
     last_fork: Cell<u64>,
 }
@@ -163,6 +164,7 @@ impl MutualSlot {
             layer: Cell::new(std::ptr::null_mut()),
             ty: Cell::new(None),
             off: Cell::new(false),
+            page_backed: Cell::new(false),
             forks: RefCell::new(Vec::new()),
             last_fork: Cell::new(0),
         }
@@ -173,18 +175,44 @@ impl MutualSlot {
         !self.layer.get().is_null()
     }
 
-    /// Reallocate the thread layer `Box<L>` onto a fresh lane heap after `fork()` without
-    /// writing to or freeing the inherited zygote `Box<L>`.
+    /// Reallocate the thread layer `Box<L>` onto a fresh heap after `fork()` or on a new zygote
+    /// publish epoch without writing to or freeing the inherited `Box<L>`. In the zygote, large
+    /// layer shells (`>= 4096` bytes) are placed on dedicated `pub_arena` pages and their previous
+    /// generation's pages are immediately retired & released back to the OS (`MADV_DONTNEED` +
+    /// `PROT_NONE`), while already-forked lanes keep their own mappings intact.
     pub fn rebox_for_lane<L: MutualLayer>(key: &'static LocalKey<MutualSlot>) {
         key.with(|s| {
             let p = s.layer.get();
             if p.is_null() || p == HELD { return; }
             s.check_type::<L>();
-            // SAFETY: `p` points to a live `L` owned by this slot; in a forked lane we
-            // move its shallow shell into a lane-local `Box<L>` and leak `p` so the inherited
-            // zygote page is neither mutated nor freed.
-            let fresh = Box::into_raw(Box::new(unsafe { std::ptr::read(p.cast::<L>()) }));
+            let size = std::mem::size_of::<L>();
+            let use_pages = crate::allocator::zygote_routing()
+                && size >= 4096
+                && std::mem::align_of::<L>() <= 4096;
+            let raw_pages = if use_pages {
+                let raw = crate::allocator::pub_alloc_pages(size).cast::<L>();
+                assert!(!raw.is_null(), "pub_alloc_pages failed for MutualSlot");
+                raw
+            } else {
+                std::ptr::null_mut()
+            };
+            // SAFETY: `p` points to a live `L` owned exclusively by this thread's slot. Either we
+            // move its shallow shell into freshly allocated page-aligned `pub_arena` pages (`raw_pages`)
+            // or into a lane-local `Box<L>`, leaving `p` untouched for already-forked lanes.
+            let fresh: *mut L = unsafe {
+                let val = std::ptr::read(p.cast::<L>());
+                if !raw_pages.is_null() {
+                    std::ptr::write(raw_pages, val);
+                    raw_pages
+                } else {
+                    Box::into_raw(Box::new(val))
+                }
+            };
+            let was_page = s.page_backed.replace(use_pages);
             s.layer.set(fresh.cast::<()>());
+            if crate::allocator::zygote_routing() {
+                crate::allocator::retire_published_generation(p as usize, size, was_page);
+            }
         });
     }
 

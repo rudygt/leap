@@ -707,7 +707,7 @@ impl Parsers {
     }
 
     fn builtin_registration(&mut self, src: &mut Src, head: Name, args: &[Expr]) -> R<()> {
-        let empty = Shared::from(Vec::new());
+        let empty = super::eval::EvalEnv::empty();
         if head == self.c.register_category {
             let decl = self.eval(src, |e| e.eval(&empty, args[1]).and_then(|v| e.name(&Eval::thunk(v))))?;
             let behavior = self.eval(src, |e| e.eval(&empty, args[2]))?;
@@ -759,7 +759,10 @@ impl Parsers {
             } else if self.in_zygote {
                 let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
                 let mut v = v;
-                let mut th_memo = FxHashMap::default();
+                let mut th_memo = {
+                    let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                    FxHashMap::default()
+                };
                 v.freeze(&mut th_memo);
                 self.zygote.aliases.insert(n, v);
             } else {
@@ -864,19 +867,19 @@ impl Parsers {
                 let descr = if in_boot {
                     let mut bsrc = src.builtin();
                     let mut e = Eval::new(&mut bsrc, &mut self.g, &self.k, &mut self.memo);
-                    let r = e.eval(&Shared::from(Vec::new()), val).and_then(|v| Self::force_descr(&self.c.descr_ctors, &mut e, v));
+                    let r = e.eval(&super::eval::EvalEnv::empty(), val).and_then(|v| Self::force_descr(&self.c.descr_ctors, &mut e, v));
                     self.failures.append(&mut e.failures);
                     r?
                 } else {
                     let mut memo = Memo::default();
                     let mut e = Eval::new(src, &mut self.g, &self.k, &mut memo);
-                    let r = e.eval(&Shared::from(Vec::new()), val).and_then(|v| Self::force_descr(&self.c.descr_ctors, &mut e, v));
+                    let r = e.eval(&super::eval::EvalEnv::empty(), val).and_then(|v| Self::force_descr(&self.c.descr_ctors, &mut e, v));
                     self.failures.append(&mut e.failures);
                     r?
                 };
                 self.compile_descr(src, cats, descr)?
             } else {
-                let v = self.eval(src, |e| e.eval(&Shared::from(Vec::new()), val))?;
+                let v = self.eval(src, |e| e.eval(&super::eval::EvalEnv::empty(), val))?;
                 self.compile(src, cats, v)?
             };
             (ty == self.c.descr, p)

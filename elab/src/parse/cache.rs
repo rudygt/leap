@@ -1,7 +1,7 @@
 //! Dependency parser tables and their compiled graph. Thunks are numbered so their sharing and cycles survive
 //! serialization; expressions refer to the dependency snapshot's fixed base or to a serialized persisted-expression
 //! payload (when the dependency snapshot loads constants lazily on demand).
-use super::eval::{Head, Th, Thunk, V};
+use super::eval::{EvalEnv, Head, Th, Thunk, V};
 use super::parsers::Parsers;
 use super::stx::Stx;
 use crate::env::{Const, Env, Kind, Store};
@@ -132,7 +132,7 @@ fn resolve_expr(e: StoredExpr, exprs: &[Expr]) -> Expr {
 }
 
 fn value(v: Value, thunks: &[Th], exprs: &[Expr]) -> V {
-    let env = |ids: Vec<u32>| crate::shared::Shared::from(ids.into_iter().map(|i| thunks[i as usize].clone()).collect::<Vec<_>>());
+    let env = |ids: Vec<u32>| EvalEnv::live(ids.into_iter().map(|i| thunks[i as usize].clone()).collect::<Vec<_>>());
     match v {
         Value::Nat(n) => V::Nat(n), Value::Str(s) => V::Str(s.into()), Value::Name(n) => V::Name(n),
         Value::P(p) => V::P(p), Value::Fn(p) => V::Fn(p), Value::PInfo(p) => V::PInfo(p),
@@ -191,7 +191,7 @@ pub fn load(path: &Path, st: &mut Store) -> Option<Parsers> {
         let Th::Live(rc) = t else { unreachable!() };
         *rc.borrow_mut() = match saved {
             Suspended::Val(v) => Thunk::Val(value(v, &thunks, &exprs)),
-            Suspended::Lazy(ids, e) => Thunk::Lazy(crate::shared::Shared::from(ids.into_iter().map(|i| thunks[i as usize].clone()).collect::<Vec<_>>()), resolve_expr(e, &exprs)),
+            Suspended::Lazy(ids, e) => Thunk::Lazy(EvalEnv::live(ids.into_iter().map(|i| thunks[i as usize].clone()).collect::<Vec<_>>()), resolve_expr(e, &exprs)),
             Suspended::Busy => Thunk::Busy,
         };
     }
@@ -247,11 +247,10 @@ mod tests {
 
     #[test]
     fn thunk_archive_preserves_shared_environments_and_lazy_expressions() {
-        use crate::shared::Shared;
         let st = Store::empty();
         let shared = Th::live(Thunk::Val(V::Nat(7)));
-        let lazy = Th::live(Thunk::Lazy(Shared::from(vec![shared.clone()]), Expr(123)));
-        let original = V::Clo(Shared::from(vec![shared.clone(), lazy.clone(), shared]), Expr(456));
+        let lazy = Th::live(Thunk::Lazy(EvalEnv::live(vec![shared.clone()]), Expr(123)));
+        let original = V::Clo(EvalEnv::live(vec![shared.clone(), lazy.clone(), shared]), Expr(456));
         let mut encoder = Encoder::new(&st);
         let root = encoder.value(&original);
         let saved = encoder.finish();
@@ -264,7 +263,7 @@ mod tests {
             let Th::Live(cell) = t else { unreachable!() };
             *cell.borrow_mut() = match saved {
                 Suspended::Val(v) => Thunk::Val(value(v, &thunks, &[])),
-                Suspended::Lazy(ids, e) => Thunk::Lazy(Shared::from(ids.into_iter().map(|i| thunks[i as usize].clone()).collect::<Vec<_>>()), resolve_expr(e, &[])),
+                Suspended::Lazy(ids, e) => Thunk::Lazy(EvalEnv::live(ids.into_iter().map(|i| thunks[i as usize].clone()).collect::<Vec<_>>()), resolve_expr(e, &[])),
                 Suspended::Busy => unreachable!(),
             };
         }
@@ -292,9 +291,9 @@ mod tests {
         let s_expr = st.ex.intern_persisted(&st.lv, Node::of(E::Str(s_id))).unwrap();
         let app_expr = st.ex.intern_persisted(&st.lv, Node::of(E::App(c_expr, s_expr))).unwrap();
         assert!(st.ex.is_persisted(app_expr));
-        let lazy_th = Th::live(Thunk::Lazy(crate::shared::Shared::from(Vec::new()), s_expr));
-        ps.g.closures.push(V::Clo(crate::shared::Shared::from(vec![lazy_th]), app_expr));
-        ps.aliases.insert(sym, V::Clo(crate::shared::Shared::from(Vec::new()), c_expr));
+        let lazy_th = Th::live(Thunk::Lazy(EvalEnv::empty(), s_expr));
+        ps.g.closures.push(V::Clo(EvalEnv::live(vec![lazy_th]), app_expr));
+        ps.aliases.insert(sym, V::Clo(EvalEnv::empty(), c_expr));
         let _ps = save(&path, &st, first_name, ps);
 
         // Reload into a fresh store with an empty base and an empty persisted segment (like a lazy deps_snapshot).

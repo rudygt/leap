@@ -1230,10 +1230,10 @@ mod tests {
         plan.scoped_chain(&mut imports, [ImportSource::Image(0, false), ImportSource::Image(1, false)], 1);
         plan.scoped_chain(&mut imports, [ImportSource::Image(0, false), ImportSource::Image(2, false)], 2);
         plan.scoped_chain(&mut imports, [ImportSource::Image(0, true)], 3);
-        let shared = imports.edges[&(0, ImportSource::Image(0, false))];
-        let first = imports.edges[&(shared, ImportSource::Image(1, false))];
-        let second = imports.edges[&(shared, ImportSource::Image(2, false))];
-        let private = imports.edges[&(0, ImportSource::Image(0, true))];
+        let shared = imports.layer_of(0, ImportSource::Image(0, false)).unwrap();
+        let first = imports.layer_of(shared, ImportSource::Image(1, false)).unwrap();
+        let second = imports.layer_of(shared, ImportSource::Image(2, false)).unwrap();
+        let private = imports.layer_of(0, ImportSource::Image(0, true)).unwrap();
         assert_eq!((plan.last[&shared], plan.last[&first], plan.last[&second], plan.last[&private]), (2, 1, 2, 3));
         assert_eq!(plan.occurrences[&(0, false)], [(1, 0), (2, 0)]);
         assert_eq!(plan.occurrences[&(1, false)], [(1, 1)]);
