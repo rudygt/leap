@@ -116,17 +116,18 @@ case $side in
     revision=$(git -C "$repo" rev-parse HEAD)
     toolchain=leanprover--lean4---v$(sed 's/.*:v//' "$project/lean-toolchain")
     set_dir=$shared/deps/leap/$(python3 -B "$repo/bench/remote/leapmeta-key.py" dir "$revision")
-    mkdir -p "$work/bin" "$work/home/.cache/leap/toolchains" "$work/elan/toolchains/$toolchain" "$work/tmp"
-    ln -s "$set_dir" "$work/home/.cache/leap/toolchains/$toolchain"
+    leap_home=${LEAP_KEEP_HOME:-$work/home}
+    mkdir -p "$work/bin" "$leap_home/.cache/leap/toolchains" "$work/elan/toolchains/$toolchain" "$work/tmp"
+    ln -sfn "$set_dir" "$leap_home/.cache/leap/toolchains/$toolchain"
     cp "$repo/elab/target/measure/leap-elab" "$repo/elab/target/measure/leap-launch" "$work/bin/"
     ln -s leap-elab "$work/bin/leap"
-    HOME="$work/home" LEAP_TOOLCHAIN="$set_dir" "$repo/elab/native.sh" "$work/bin/leap-elab" > "$out/native.log" 2>&1
+    HOME="$leap_home" LEAP_TOOLCHAIN="$set_dir" "$repo/elab/native.sh" "$work/bin/leap-elab" > "$out/native.log" 2>&1
     # The helper programs a release bundles beside its binary (release/build.sh's `bundle-programs`), built with a home of
     # their own, so that the build reads them as a user's first build does and its cache starts empty.
     mkdir -p "$work/bundle-home"
     HOME="$work/bundle-home" LEAP_TOOLCHAIN="$set_dir" "$work/bin/leap-elab" bundle-programs "$work/programs" > "$out/bundle.log" 2>&1
     build=(env -u LEAN_PATH -u LEAP_LEAN_PATH -u LEAN_SRC_PATH -u LEAN_SYSROOT -u LEAP_TOOLCHAIN -u LEAP_BUILD_CACHE
-      -u LAKE_OVERRIDE_LEAN -u LEAP_PROFILE_BUILD HOME="$work/home" RUSTUP_HOME="$HOME/.rustup" CARGO_HOME="$HOME/.cargo" ELAN_HOME="$work/elan"
+      -u LAKE_OVERRIDE_LEAN -u LEAP_PROFILE_BUILD HOME="$leap_home" RUSTUP_HOME="$HOME/.rustup" CARGO_HOME="$HOME/.cargo" ELAN_HOME="$work/elan"
       ELAN= LAKE_NO_CACHE=1 LAKE_ARTIFACT_CACHE=false LAKE_CACHE_DIR= TMPDIR="$work/tmp"
       PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin" "$work/bin/leap" build -j 8)
     ;;
@@ -161,21 +162,40 @@ sync && echo 3 | sudo -n tee /proc/sys/vm/drop_caches > /dev/null
 status=0
 # The build's window (bench/window.py: wall time, counters over the build's processes, CPU time, disk reads).
 XDG_RUNTIME_DIR=/run/user/$(id -u) PEAK=$out/peak PSS=$out/pss.json SAMPLER=$repo/bench/cgroup-anon-peak.py \
-  PEAKPY=$repo/bench/memory-census/peak.py LOG=$out/build.out DIR=$project \
+  PEAKPY=$repo/bench/memory-census/peak.py CPUPY=$repo/bench/build-cpu.py CPU=$out/cpu.jsonl LOG=$out/build.out DIR=$project \
   python3 -B "$repo/bench/window.py" "$out/window.json" /usr/bin/systemd-run --user --scope -q --collect -p MemoryAccounting=yes bash -c '
     python3 -B "$SAMPLER" "/sys/fs/cgroup$(cut -d: -f3- /proc/self/cgroup)/memory.stat" "$PEAK" & sampler=$!
+    python3 -B "$CPUPY" "$CPU" 2 --cpus 0-7 & cpu=$!
     (cd "$DIR" && exec taskset -c 0-7 "$@") > "$LOG" 2>&1 & build=$!
     (if sudo -n true 2>/dev/null; then exec sudo -n python3 -B "$PEAKPY" "$build"; else exec python3 -B "$PEAKPY" "$build"; fi) > "$PSS" & pss=$!
     wait "$build"; status=$?
-    kill "$sampler"; wait "$sampler" "$pss" || true
+    kill "$sampler" "$cpu"; wait "$sampler" "$cpu" "$pss" || true
     exit "$status"' _ "${build[@]}" || status=$?
 wall=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["wallSeconds"])' "$out/window.json")
+[ ! -s "$project/.lake/leap/build/progress.jsonl" ] || cp "$project/.lake/leap/build/progress.jsonl" "$out/progress.jsonl"
+[ ! -s "$project/.lake/leap/build.log" ] || cp "$project/.lake/leap/build.log" "$out/build.log"
+# A write-watch build's reports (LEAP_WRITE_WATCH: a line per lane process and one for the zygote), reconciled by
+# bench/write-watch-report.py as the single source of truth.
+find "$project/.lake" -name 'write-watch*.jsonl' -type f -printf '%i %p\n' | sort -u -k1,1 | cut -d' ' -f2- |
+  xargs -r cat > "$out/write-watch.jsonl"
+if [ -s "$out/write-watch.jsonl" ]; then
+  ww_extra=()
+  [ ! -s "$out/progress.jsonl" ] || ww_extra+=(--expected-modules "$out/progress.jsonl")
+  python3 -B "$repo/bench/write-watch-report.py" "$out/write-watch.jsonl" "$work/bin/leap-elab" --strict --zero-non-dso \
+    "${ww_extra[@]}" --json-out "$out/write-watch-summary.json" > "$out/write-watch.txt" || status=$?
+else
+  rm -f "$out/write-watch.jsonl"
+  if [ -n "${LEAP_WRITE_WATCH:-}" ] && [ "$LEAP_WRITE_WATCH" != "off" ]; then
+    echo "ERROR: LEAP_WRITE_WATCH=$LEAP_WRITE_WATCH produced no write-watch.jsonl" >&2
+    status=2
+  fi
+fi
 counters > "$work/after"
 steal > "$work/steal-after"
 calibrated="$calibrated $(calibrate)"
 python3 - "$out" "$side" "$shape" "$revision" "$mathlib" "$status" "$wall" "$work/before" "$work/after" "$calibrated" \
   "$work/steal-before" "$work/steal-after" "$("$repo/bench/cpu-id.sh")" <<'RESULT'
-import json, sys
+import json, re, sys
 from pathlib import Path
 out, side, shape, revision, mathlib, status, wall, before, after, calibrated, steal_before, steal_after, cpu = sys.argv[1:]
 (s0, t0), (s1, t1) = (map(int, Path(p).read_text().split()) for p in (steal_before, steal_after))
@@ -183,7 +203,47 @@ out = Path(out)
 peak = [int(x) for x in (out / 'peak').read_text().split()]
 read = lambda p: {k: int(v) for k, v in (l.split() for l in Path(p).read_text().splitlines())}
 a, b = read(before), read(after)
-(out / 'result.json').write_text(json.dumps({
+# The kernel's share of the CPU time the build's CPUs (0-7) spent busy, over the build and in its worst
+# 10 s / 15 s / 60 s windows, plus the zygote's exact final CPU seconds (from [zygote-mem] teardown,
+# falling back to bench/build-cpu.py's last 2 s sample on older binaries).
+rows = [json.loads(l) for l in (out / 'cpu.jsonl').read_text().splitlines() if l.strip()]
+share = lambda rs: round(100 * sum(r['kernel'] for r in rs) / max(1e-9, sum(r['kernel'] + r['user'] for r in rs)), 2)
+def worst_window(rs, secs):
+    best = 0.0
+    for i in range(len(rs)):
+        t_end = rs[i]['t'] + secs
+        j = i + 1
+        while j < len(rs) and rs[j]['t'] <= t_end + 1e-6:
+            j += 1
+        best = max(best, share(rs[i:j]))
+    return best
+exact_zygote_cpu = None
+for log_name in ('build.out', 'build.log'):
+    build_log = out / log_name
+    if build_log.exists():
+        for line in build_log.read_text(errors='replace').splitlines():
+            if '[zygote-mem]' in line:
+                m = re.search(r'cpu_total_s=([0-9.]+)', line)
+                if m:
+                    exact_zygote_cpu = round(float(m.group(1)), 3)
+cpu_summary = {}
+if rows:
+    zygote = [r for r in rows if 'zygote' in r]
+    sampled_cpu = round(zygote[-1]['zygoteUser'] + zygote[-1]['zygoteSystem'], 2) if zygote else None
+    cpu_summary = {
+        'kernelShare': share(rows),
+        'kernelShareWorstMinute': worst_window(rows, 60.0),
+        'kernelShareWorst15s': worst_window(rows, 15.0),
+        'kernelShareWorst10s': worst_window(rows, 10.0),
+        'kernelShareWorstSample': max(share([r]) for r in rows),
+        'zygoteCpuSeconds': exact_zygote_cpu if exact_zygote_cpu is not None else sampled_cpu,
+        'zygoteCpuSource': 'exact-teardown' if exact_zygote_cpu is not None else 'sampled-2s',
+        'zygotePeakRss': max((r['zygoteRss'] for r in zygote), default=None),
+    }
+watch_summary = {}
+if (out / 'write-watch-summary.json').exists():
+    watch_summary = {'writeWatch': json.loads((out / 'write-watch-summary.json').read_text())}
+(out / 'result.json').write_text(json.dumps({**cpu_summary, **watch_summary,
     'side': side, 'shape': shape, 'revision': revision, 'mathlib': mathlib, 'exit': int(status), 'wallSeconds': float(wall), 'window': json.loads((out / 'window.json').read_text()),
     'peakCgroup': peak[0], 'peakCgroupPrivate': peak[6], 'peakCgroupShmem': peak[7], 'peakCgroupMapped': peak[8],
     'peakPss': json.loads((out / 'pss.json').read_text())['peakPss'],
