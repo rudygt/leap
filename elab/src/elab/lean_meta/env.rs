@@ -13559,26 +13559,32 @@ mod import_tests {
         assert_eq!(owners.zygote_multi[0], vec![ModuleId(3), ModuleId(4)]);
     }
 
-    /// A lane's report of a section its module no longer has (replaced since, as by a stand-in) maps nothing, and the
-    /// replacement stays pending until a report of its own; a section marked mutable, or without its declarations
+    /// A module's replaced section leaves nothing behind (its indexed entries, the names only it declared), a lane's
+    /// report of it maps nothing, and the replacement stays pending until a report of its own; a section marked mutable, or without its declarations
     /// listed, is never the pack's.
     #[test]
     fn a_report_of_a_replaced_section_maps_nothing() {
         let mut exts = Exts::default();
         let id = exts.intern_module("A");
-        let pending = |h: u8| PendingModuleIr {
-            path: "/A.ir".into(), offset: 0, len: 64, hash: [h; 32], immutable: Some(true), exts: None, decls: Some(vec!["A.f".into()]),
+        let pending = |h: u8, decls: &[&str]| PendingModuleIr {
+            path: "/A.ir".into(), offset: 0, len: 64, hash: [h; 32], immutable: Some(true), exts: None,
+            decls: Some(decls.iter().map(|d| d.to_string()).collect()),
         };
-        exts.install_pending_ir(id, pending(1));
+        exts.install_pending_ir(id, pending(1, &["A.f", "A.old"]));
         assert_eq!(exts.reported_ir("A", &[1; 32]).map(|(i, p)| (i, p.hash)), Some((id, [1; 32])));
-        exts.install_pending_ir(id, pending(2));
+        // Mapped (its entries indexed), then replaced by a section that no longer declares `A.old`.
+        exts.module_ir_entries.insert(id, Box::new([]));
+        assert!(exts.reported_ir("A", &[1; 32]).is_none());
+        exts.install_pending_ir(id, pending(2, &["A.f"]));
+        assert!(exts.module_ir_entries.get(&id).is_none());
+        assert!(exts.ir_owners.get(ir_name_key_str("A.old")).is_none_or(|o| o.as_slice().is_empty()));
+        assert_eq!(exts.ir_owners.get(ir_name_key_str("A.f")).unwrap().as_slice(), &[id]);
         assert!(exts.reported_ir("A", &[1; 32]).is_none());
         assert_eq!(exts.pending_module_ir.get(&id).map(|p| p.hash), Some([2; 32]));
-        assert_eq!(exts.ir_owners.get(ir_name_key_str("A.f")).unwrap().as_slice(), &[id]);
         assert_eq!(exts.reported_ir("A", &[2; 32]).map(|(i, p)| (i, p.hash)), Some((id, [2; 32])));
-        exts.install_pending_ir(id, PendingModuleIr { immutable: Some(false), ..pending(3) });
+        exts.install_pending_ir(id, PendingModuleIr { immutable: Some(false), ..pending(3, &["A.f"]) });
         assert!(exts.reported_ir("A", &[3; 32]).is_none());
-        exts.install_pending_ir(id, PendingModuleIr { decls: None, ..pending(4) });
+        exts.install_pending_ir(id, PendingModuleIr { decls: None, ..pending(4, &[]) });
         assert!(exts.reported_ir("A", &[4; 32]).is_none());
         assert!(exts.reported_ir("B", &[4; 32]).is_none());
     }
