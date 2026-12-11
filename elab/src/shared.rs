@@ -3289,3 +3289,138 @@ impl<T: 'static> FrozenRc<T> {
         }
     }
 }
+
+// Views of sealed values (M2a): a module thread's own value over the publisher's as sealed at a generation, made on the
+// module's thread. The sealed value is borrowed and never written: frozen at the seal, or a zygote box the publisher
+// copies on its next epoch. Live or lane-local state in a sealed value (`Shared::Live`, a lane's `changes` or
+// `overlay`) is no state a module may read: a view of it panics.
+
+impl<T: 'static> Shared<T> {
+    pub fn view(sealed: &'static Self) -> Self {
+        match sealed {
+            Self::Frozen(r) => Self::Frozen(r),
+            Self::Zygote(b, _) => Self::Frozen(&**b),
+            Self::Live(_) => panic!("a live {} at the seal", std::any::type_name::<T>()),
+            Self::Moved => unreachable!("Shared::Moved"),
+        }
+    }
+}
+
+impl SharedStr {
+    pub fn view(sealed: &'static Self) -> Self {
+        match sealed {
+            Self::Frozen(s) => Self::Frozen(s),
+            Self::Live(_) => panic!("a live string at the seal"),
+        }
+    }
+}
+
+impl<T: 'static> FrozenRc<T> {
+    pub fn view(sealed: &'static Self) -> Self {
+        match sealed {
+            Self::Frozen(r) => Self::Frozen(r),
+            Self::Live(_) => panic!("a live {} at the seal", std::any::type_name::<T>()),
+            Self::Moved => unreachable!("FrozenRc::Moved"),
+        }
+    }
+}
+
+impl<U: Clone + 'static> ChunkDir<U> {
+    fn view(sealed: &'static Self) -> Self {
+        Self { blocks: Shared::view(&sealed.blocks), tail: Shared::view(&sealed.tail) }
+    }
+}
+
+impl<T: Clone + 'static> AppendVec<T> {
+    pub fn view(sealed: &'static Self) -> Self {
+        Self { base: Shared::view(&sealed.base), chunks: ChunkDir::view(&sealed.chunks), tail: Shared::view(&sealed.tail) }
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Clone + 'static, V: 'static> LaneMap<K, V> {
+    /// The sealed map's layers, oldest first, as this map's published layers: its base, its published layers and its
+    /// own entries at the seal.
+    pub fn view(sealed: &'static Self) -> Self {
+        assert!(sealed.zygote.is_empty(), "a module's map over another's");
+        let mut pub_layers = Vec::with_capacity(sealed.pub_layers.len() + 2);
+        if !sealed.base.is_empty() { pub_layers.push(&sealed.base); }
+        pub_layers.extend(sealed.pub_layers.iter().copied());
+        if !sealed.own.is_empty() { pub_layers.push(&sealed.own); }
+        Self { base: Default::default(), pub_layers, zygote: Default::default(), own: Default::default(), own_epoch: 0,
+            shadowed: sealed.shadowed }
+    }
+}
+
+impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> LayeredMap<K, V> {
+    pub fn view(sealed: &'static Self) -> Self {
+        assert!(sealed.changes.as_ref().is_none_or(im::HashMap::is_empty), "a lane's changes at the seal");
+        Self {
+            base: Shared::view(&sealed.base),
+            pub_layers: sealed.pub_layers.as_ref().map(Shared::view),
+            zygote: sealed.zygote.as_ref().map(Shared::view),
+            changes: None,
+            bloom: 0,
+            len: sealed.len,
+            frozen: true,
+        }
+    }
+}
+
+impl<K: Clone + Eq + std::hash::Hash + 'static> LayeredSet<K> {
+    pub fn view(sealed: &'static Self) -> Self { Self(LayeredMap::view(&sealed.0)) }
+}
+
+impl NameBits {
+    fn view(sealed: &'static Self) -> Self { Self { chunks: Shared::view(&sealed.chunks) } }
+}
+
+impl<V: Clone + 'static> NameBitMap<V> {
+    pub fn view(sealed: &'static Self) -> Self { Self { map: LayeredMap::view(&sealed.map), bits: NameBits::view(&sealed.bits) } }
+}
+
+impl NameBitSet {
+    pub fn view(sealed: &'static Self) -> Self { Self { set: LayeredSet::view(&sealed.set), bits: NameBits::view(&sealed.bits) } }
+}
+
+impl<K: 'static, V: 'static, S: 'static> FrozenMap<K, V, S> {
+    pub fn view(sealed: &'static Self) -> Self {
+        assert!(sealed.overlay.as_ref().is_none_or(|o| o.is_empty()), "a lane's overlay at the seal");
+        Self {
+            base: sealed.base,
+            pub_layers: sealed.pub_layers.as_ref().map(Shared::view),
+            zygote: sealed.zygote.as_ref().map(Shared::view),
+            overlay: None,
+        }
+    }
+}
+
+impl<K: 'static, S: 'static> FrozenSet<K, S> {
+    pub fn view(sealed: &'static Self) -> Self {
+        assert!(sealed.overlay.as_ref().is_none_or(|o| o.is_empty()), "a lane's overlay at the seal");
+        Self {
+            base: sealed.base,
+            pub_layers: sealed.pub_layers.as_ref().map(Shared::view),
+            zygote: sealed.zygote.as_ref().map(Shared::view),
+            overlay: None,
+        }
+    }
+}
+
+impl<T: Clone + 'static> SparseOv<T> {
+    fn view(sealed: &'static Self) -> Self {
+        Self { dirs: sealed.dirs, open: Shared::view(&sealed.open), epoch: 0, non_empty: sealed.non_empty }
+    }
+}
+
+impl<T: Clone + 'static> FrozenVec<T> {
+    pub fn view(sealed: &'static Self) -> Self {
+        assert!(sealed.overlay.as_ref().is_none_or(|o| o.is_empty()), "a lane's overlay at the seal");
+        Self {
+            base: sealed.base,
+            zygote_tail: sealed.zygote_tail.as_ref().map(AppendVec::view),
+            zygote_ov: sealed.zygote_ov.as_ref().map(SparseOv::view),
+            overlay: None,
+            len: sealed.len,
+        }
+    }
+}
