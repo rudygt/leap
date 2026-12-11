@@ -49,7 +49,15 @@ impl<T: Clone + 'static> Clone for Shared<T> {
             Self::Live(rc) => {
                 if leap_sys::allocator::zygote_routing() {
                     let _shared = leap_sys::allocator::enter_zygote_shared();
-                    Self::Frozen(Box::leak(Box::new((**rc).clone())))
+                    let p0 = if leap_sys::allocator::pub_trace() { leap_sys::allocator::pub_used_bytes() } else { 0 };
+                    let out = Self::Frozen(Box::leak(Box::new((**rc).clone())));
+                    if leap_sys::allocator::pub_trace() {
+                        let p1 = leap_sys::allocator::pub_used_bytes();
+                        if p1 > p0 + 16 * 1024 {
+                            eprintln!("[pub-shared-clone-live] {} +{:.2} MiB", std::any::type_name::<T>(), (p1 - p0) as f64 / (1024.0 * 1024.0));
+                        }
+                    }
+                    out
                 } else {
                     Self::Live(rc.clone())
                 }
@@ -57,7 +65,15 @@ impl<T: Clone + 'static> Clone for Shared<T> {
             Self::Zygote(b, _) => {
                 if in_zygote_mode() {
                     let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
-                    Self::Zygote(Box::new((**b).clone()), leap_sys::allocator::publish_epoch())
+                    let p0 = if leap_sys::allocator::pub_trace() { leap_sys::allocator::pub_used_bytes() } else { 0 };
+                    let out = Self::Zygote(Box::new((**b).clone()), leap_sys::allocator::publish_epoch());
+                    if leap_sys::allocator::pub_trace() {
+                        let p1 = leap_sys::allocator::pub_used_bytes();
+                        if p1 > p0 + 16 * 1024 {
+                            eprintln!("[pub-shared-clone-zygote] {} +{:.2} MiB", std::any::type_name::<T>(), (p1 - p0) as f64 / (1024.0 * 1024.0));
+                        }
+                    }
+                    out
                 } else {
                     Self::Live(Rc::new((**b).clone()))
                 }
@@ -394,7 +410,7 @@ impl<T: Clone + 'static> DerefMut for Shared<T> {
                 let b = Box::new((*r).clone());
                 if leap_sys::allocator::pub_trace() {
                     let p1 = leap_sys::allocator::pub_used_bytes();
-                    if p1 > p0 + 512 * 1024 {
+                    if p1 > p0 + 16 * 1024 {
                         eprintln!("[pub-shared-thaw] {} +{:.2} MiB", std::any::type_name::<T>(), (p1 - p0) as f64 / (1024.0 * 1024.0));
                     }
                 }
@@ -414,7 +430,7 @@ impl<T: Clone + 'static> DerefMut for Shared<T> {
                         let fresh = Box::new((**b).clone());
                         if leap_sys::allocator::pub_trace() {
                             let p1 = leap_sys::allocator::pub_used_bytes();
-                            if p1 > p0 + 128 * 1024 {
+                            if p1 > p0 + 16 * 1024 {
                                 eprintln!("[pub-shared-epoch] {} +{:.2} MiB", std::any::type_name::<T>(), (p1 - p0) as f64 / (1024.0 * 1024.0));
                             }
                         }

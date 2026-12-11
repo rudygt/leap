@@ -173,6 +173,7 @@ XDG_RUNTIME_DIR=/run/user/$(id -u) PEAK=$out/peak PSS=$out/pss.json SAMPLER=$rep
     exit "$status"' _ "${build[@]}" || status=$?
 wall=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["wallSeconds"])' "$out/window.json")
 [ ! -s "$project/.lake/leap/build/progress.jsonl" ] || cp "$project/.lake/leap/build/progress.jsonl" "$out/progress.jsonl"
+[ ! -s "$project/.lake/leap/build.log" ] || cp "$project/.lake/leap/build.log" "$out/build.log"
 # A write-watch build's reports (LEAP_WRITE_WATCH: a line per lane process and one for the zygote), reconciled by
 # bench/write-watch-report.py as the single source of truth.
 find "$project/.lake" -name 'write-watch*.jsonl' -type f -printf '%i %p\n' | sort -u -k1,1 | cut -d' ' -f2- |
@@ -217,13 +218,14 @@ def worst_window(rs, secs):
         best = max(best, share(rs[i:j]))
     return best
 exact_zygote_cpu = None
-build_log = out / 'build.out'
-if build_log.exists():
-    for line in build_log.read_text(errors='replace').splitlines():
-        if '[zygote-mem]' in line:
-            m = re.search(r'cpu_total_s=([0-9.]+)', line)
-            if m:
-                exact_zygote_cpu = round(float(m.group(1)), 3)
+for log_name in ('build.out', 'build.log'):
+    build_log = out / log_name
+    if build_log.exists():
+        for line in build_log.read_text(errors='replace').splitlines():
+            if '[zygote-mem]' in line:
+                m = re.search(r'cpu_total_s=([0-9.]+)', line)
+                if m:
+                    exact_zygote_cpu = round(float(m.group(1)), 3)
 cpu_summary = {}
 if rows:
     zygote = [r for r in rows if 'zygote' in r]
