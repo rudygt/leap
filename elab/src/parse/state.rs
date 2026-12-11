@@ -79,6 +79,17 @@ impl ImportGraph {
         }
     }
 
+    fn view(sealed: &'static Self) -> Self {
+        Self {
+            index: sealed.index.clone(),
+            nodes: sealed.nodes.clone(),
+            lane_mode: true,
+            lane_index: crate::shared::LaneMap::view(&sealed.lane_index),
+            lane_nodes: crate::shared::AppendVec::view(&sealed.lane_nodes),
+            lane_overrides: crate::shared::FrozenMap::view(&sealed.lane_overrides),
+        }
+    }
+
     #[inline]
     fn len(&self) -> usize {
         self.nodes.len() + self.lane_nodes.len()
@@ -210,6 +221,16 @@ impl Export {
             self.lane_modules.freeze_base();
         }
         self.graph.layer_for_lane();
+    }
+    #[allow(dead_code)]
+    pub(crate) fn view(sealed: &'static Self) -> Self {
+        Self {
+            builtin: sealed.builtin.clone(),
+            modules: sealed.modules.clone(),
+            lane_mode: true,
+            lane_modules: crate::shared::LaneMap::view(&sealed.lane_modules),
+            graph: ImportGraph::view(&sealed.graph),
+        }
     }
     #[inline]
     pub fn get(&self, name: &str) -> Option<&Module> {

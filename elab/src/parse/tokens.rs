@@ -50,7 +50,25 @@ impl TokenStr {
             std::mem::forget(old);
         });
     }
+
+    /// The tokens interned on the publisher's thread at the seal.
+    #[allow(dead_code)]
+    pub(crate) fn seal() -> SealedTokens {
+        TOKENS.with_borrow(|set| SealedTokens(set.iter().copied().collect()))
+    }
+
+    /// The module thread's tokens: those interned at the seal, as a lane's after its `layer_for_lane`.
+    #[allow(dead_code)]
+    pub(crate) fn enter_module(sealed: &SealedTokens) {
+        TOKENS.with_borrow_mut(|set| {
+            assert!(set.is_empty(), "a module thread's tokens before it enters its module");
+            set.extend(sealed.0.iter().copied());
+        });
+    }
 }
+
+/// The texts of the tokens a thread interned, which are never freed.
+pub(crate) struct SealedTokens(Vec<&'static str>);
 
 impl std::ops::Deref for TokenStr {
     type Target = str;
@@ -124,6 +142,11 @@ impl TokenTable {
     pub fn freeze(&mut self) {
         self.set.freeze();
         self.root.freeze_with(TrieNode::freeze_rec);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn view(sealed: &'static Self) -> Self {
+        Self { set: FrozenSet::view(&sealed.set), root: Shared::view(&sealed.root) }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &str> {
