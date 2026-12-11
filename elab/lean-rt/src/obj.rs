@@ -5772,18 +5772,31 @@ impl ExternalEntry {
 /// private arena into `pub_arena`, preserving DAG sharing via `memo`. Returns `None` if `r`
 /// contains an object tag whose payload cannot be safely cloned into `pub_arena`.
 pub fn copy_priv_to_shared(r: Ref<'_>) -> Option<Obj> {
-    if r.is_scalar() || r.is_persistent() {
+    if r.is_scalar() {
+        return Some(r.to_owned());
+    }
+    let addr = r.addr();
+    if addr == 0 {
+        return Some(r.to_owned());
+    }
+    if !leap_sys::allocator::is_priv_ptr(addr as *const u8) && r.is_persistent() {
         return Some(r.to_owned());
     }
     let mut imm = SpanLookup::new();
-    if imm.is_immutable(r.addr()) {
+    if imm.is_immutable(addr) {
         return Some(r.to_owned());
     }
     let mut memo = {
         let _priv = leap_sys::allocator::enter_zygote_private();
         rustc_hash::FxHashMap::default()
     };
-    copy_priv_to_shared_rec(r, &mut memo, &mut imm)
+    let out = copy_priv_to_shared_rec(r, &mut memo, &mut imm)?;
+    assert!(
+        out.borrow().is_scalar() || !leap_sys::allocator::is_priv_ptr(out.borrow().addr() as *const u8),
+        "copy_priv_to_shared returned priv_arena object {:#x}",
+        out.borrow().addr(),
+    );
+    Some(out)
 }
 
 fn copy_priv_to_shared_rec(
@@ -5791,17 +5804,20 @@ fn copy_priv_to_shared_rec(
     memo: &mut rustc_hash::FxHashMap<usize, Obj>,
     imm: &mut SpanLookup<'_>,
 ) -> Option<Obj> {
-    if r.is_scalar() || r.is_persistent() {
+    if r.is_scalar() {
         return Some(r.to_owned());
     }
     let addr = r.addr();
     if addr == 0 || imm.is_immutable(addr) {
         return Some(r.to_owned());
     }
+    let in_priv = leap_sys::allocator::is_priv_ptr(addr as *const u8);
+    if !in_priv && r.is_persistent() {
+        return Some(r.to_owned());
+    }
     if let Some(existing) = memo.get(&addr) {
         return Some(existing.clone());
     }
-    let in_priv = leap_sys::allocator::is_priv_ptr(addr as *const u8);
     let copied = match r.tag() {
         t if t <= MAX_CTOR_TAG => {
             let n = r.num_objs();
