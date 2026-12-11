@@ -1256,7 +1256,7 @@ fn build_modules(l: ModuleLoop<'_>) -> Option<i32> {
     if let Some(guard) = watch_guard.take() {
         guard.finish_normal();
     }
-    if recovery::in_lane() { recovery::end_lane(recovery::NEXT_MODULE); }
+    if recovery::in_lane() && !leap_sys::allocator::in_module_thread() { recovery::end_lane(recovery::NEXT_MODULE); }
     None
 }
 

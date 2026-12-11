@@ -460,7 +460,11 @@ fn log_zygote_memory(forks: u64) {
 }
 
 /// Whether this process is a lane forked by [`fork_lanes`].
-pub(crate) fn in_lane() -> bool { IN_LANE.load(std::sync::atomic::Ordering::Relaxed) }
+/// Whether this process is a lane's, or this thread builds a module of a build that builds modules on threads: either
+/// builds what it was dispatched over the publisher's sealed state.
+pub(crate) fn in_lane() -> bool {
+    IN_LANE.load(std::sync::atomic::Ordering::Relaxed) || leap_sys::allocator::in_module_thread()
+}
 
 /// Fork the lanes from this process, which holds the loaded dependencies they share, and supervise them: a lane's process
 /// builds one module, which `zygote` claims for it after installing the modules it imports, and ends; the lane is forked
@@ -840,14 +844,20 @@ pub(super) struct Recovery {
 impl Recovery {
     pub fn start() -> Self {
         let Some(dir) = std::env::var_os(RECOVERY).map(PathBuf::from) else { return Self::default() };
-        let failures = serde_json::from_slice(&fs::read(dir.join("skips.json")).expect("read build recovery plan"))
-            .expect("parse build recovery plan");
-        let panic_file = dir.join("panic.txt");
+        let recovery = Self::at(dir);
+        let panic_file = recovery.dir.as_ref().expect("a recovery directory").join("panic.txt");
         let report = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             let _ = fs::write(&panic_file, info.to_string());
             report(info);
         }));
+        recovery
+    }
+
+    /// The recovery state of a lane whose work directory is `dir`: its position there, and the failures to skip.
+    pub fn at(dir: PathBuf) -> Self {
+        let failures = serde_json::from_slice(&fs::read(dir.join("skips.json")).expect("read build recovery plan"))
+            .expect("parse build recovery plan");
         Self { dir: Some(dir), failures }
     }
 
