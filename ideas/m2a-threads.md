@@ -1,6 +1,6 @@
 # M2a: one elaborator process — the thread model and the pool
 
-Design for review (Fable, Astra) before the build-out, stacked on the M1 head `speed-arch-zygote-wip` at `04a63220d8`. Plan §4: one elaborator process, a thread per module over the frozen base mapped read-only, a build-wide pool at core count, the kernel in its own process; the zygote, the checkpoint round trip and the inline restages go; artifacts are written in the background; a supervisor restarts the build process from written artifacts after a crash. Pass: artifact hashes equal between 1 and 8 threads on three consecutive full builds, M1's checks, kernel time under 4%.
+Design for review (Fable, Astra) before the build-out, stacked on the M1 head `speed-arch-zygote-wip` at `a26221a2e2`. Plan §4: one elaborator process, a thread per module over the frozen base mapped read-only, a build-wide pool at core count, the kernel in its own process; the zygote, the checkpoint round trip and the inline restages go; artifacts are written in the background; a supervisor restarts the build process from written artifacts after a crash. Pass: artifact hashes equal between 1 and 8 threads on three consecutive full builds, M1's checks, kernel time under 4%.
 
 ## 1. Processes
 
