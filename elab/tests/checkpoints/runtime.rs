@@ -371,7 +371,7 @@ fn a_build_module_s_declarations_reach_only_its_importers() {
     built.sort();
     assert_eq!(built, ["CompPoly.Bivariate.Bytes", "CompPoly.Data.Bytes.Bias", "CompPoly.Data.Classes.LawfulBEq", "CompPoly.Data.Option.Lemmas",
         "CompPoly.Multilinear.Unique"], "{stderr}");
-    let mapped: usize = stderr.lines().filter_map(|l| l.strip_suffix(" IR sections mapped")?.rsplit(' ').next()?.parse().ok()).sum();
+    let mapped: usize = stderr.lines().filter_map(|l| l.strip_suffix(" IR sections mapped")?.rsplit(' ').next()?.parse::<usize>().ok()).sum();
     assert!(mapped > 0, "the zygote mapped no build module's IR\n{stderr}");
     let order: Vec<String> = rows(&out).iter().map(|r| r["module"].as_str().unwrap().to_owned()).collect();
     assert_eq!(order[..3], ["CompPoly.Data.Bytes.Bias", "CompPoly.Data.Classes.LawfulBEq", "CompPoly.Multilinear.Unique"], "{stderr}");
