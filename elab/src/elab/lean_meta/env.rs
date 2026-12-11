@@ -14107,4 +14107,15 @@ pub(in crate::elab::lean_meta) fn shift_applied_after<C: Core>(rt: &mut Rt<H<C>>
             *taken += shift;
         }
     }
+    for (_, taken, _) in rt.host.exts.layered_bases.values_mut() {
+        if *taken >= from_id {
+            *taken += shift;
+        }
+    }
+}
+
+/// Shift any `applied` / `layered_bases` record revisions at or above `from_id` inside a saved `Checkpoint` so live
+/// checkpoints stay aligned across `RECORDS` suffix renumbering.
+pub(in crate::elab::lean_meta) fn shift_checkpoint_applied(cp: &mut Checkpoint, from_id: usize, shift: usize) {
+    cp.0.shift_applied_after(from_id, shift);
 }

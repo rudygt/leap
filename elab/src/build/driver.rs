@@ -1958,21 +1958,55 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
     };
     let take_compile_errors = |first_error: &mut Option<(usize, Status)>| {
         for ce in crate::elab::lean_meta::compile_take_logged_errors() {
-            if first_error.as_ref().is_none_or(|(prev, _)| ce.command < *prev) {
-                *first_error = Some((ce.command, Status::Failed {
-                    stage: "elaborate",
-                    command: Some(ce.command),
-                    line: Some(ce.line),
-                    kind: ce.kind,
-                    reason: ce.errors.join("\n"),
-                }));
+            match first_error {
+                Some((prev, Status::Failed { stage: "elaborate", reason, .. })) if ce.command == *prev => {
+                    if !ce.errors.is_empty() {
+                        if !reason.is_empty() {
+                            reason.push('\n');
+                        }
+                        reason.push_str(&ce.errors.join("\n"));
+                    }
+                }
+                _ if first_error.as_ref().is_none_or(|(prev, _)| ce.command < *prev) => {
+                    *first_error = Some((ce.command, Status::Failed {
+                        stage: "elaborate",
+                        command: Some(ce.command),
+                        line: Some(ce.line),
+                        kind: ce.kind,
+                        reason: ce.errors.join("\n"),
+                    }));
+                }
+                _ => {}
             }
         }
     };
     let fail = |e: &mut crate::elab::Elab<crate::meta::Meta>, first_error: &mut Option<(usize, Status)>, fallback: Status| -> Status {
-        let _ = crate::elab::lean_meta::compile_flush(e);
+        let flush_err = crate::elab::lean_meta::compile_flush(e).err();
         take_compile_errors(first_error);
-        first_error.take().map(|(_, s)| s).unwrap_or(fallback)
+        let (fallback_cmd, fallback_line, fallback_kind) = match &fallback {
+            Status::Failed { command, line, kind, .. } => (command.unwrap_or(usize::MAX), *line, kind.clone()),
+            _ => (usize::MAX, None, None),
+        };
+        if let Some(fatal) = crate::elab::lean_meta::compile_take_fatal_error() {
+            record_error(first_error, fatal.command, Status::Failed {
+                stage: "elaborate",
+                command: Some(fatal.command),
+                line: Some(fatal.line),
+                kind: fatal.kind,
+                reason: format!("a compile on the module's worker: {}", fatal.reason),
+            });
+        } else if let Some(x) = flush_err {
+            let reason = message(e, x);
+            record_error(first_error, fallback_cmd, Status::Failed {
+                stage: "elaborate",
+                command: if fallback_cmd == usize::MAX { None } else { Some(fallback_cmd) },
+                line: fallback_line,
+                kind: fallback_kind,
+                reason,
+            });
+        }
+        record_error(first_error, fallback_cmd, fallback);
+        first_error.take().map(|(_, s)| s).expect("recorded failure")
     };
     for k in 0.. {
         crate::elab::PROBE_COMMAND.store(k, std::sync::atomic::Ordering::Relaxed);
@@ -2113,22 +2147,48 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
                 stages.elaborated(i0, meta0, workers0);
                 if profiling {
                     if let Err(x) = crate::elab::lean_meta::compile_flush(e) {
+                        if !errors.is_empty() {
+                            let mut reason = errors.join("\n");
+                            if !std::rc::Rc::ptr_eq(&text, &fe.file.src) {
+                                reason = format!("{reason} (in a deriving handler's command)");
+                            }
+                            record_error(&mut first_error, k, Status::Failed { stage: "elaborate", command: Some(k), line: Some(cmd_line), kind: kind.clone(), reason });
+                        }
                         let reason = message(e, x);
                         return fail(e, &mut first_error, Status::Failed { stage: "elaborate", command: Some(k), line: Some(cmd_line), kind, reason });
                     }
                     for ce in crate::elab::lean_meta::compile_take_logged_errors() {
                         if ce.command == k {
                             errors.extend(ce.errors.iter().cloned());
+                        } else {
+                            match &mut first_error {
+                                Some((prev, Status::Failed { stage: "elaborate", reason, .. })) if ce.command == *prev => {
+                                    if !ce.errors.is_empty() {
+                                        if !reason.is_empty() {
+                                            reason.push('\n');
+                                        }
+                                        reason.push_str(&ce.errors.join("\n"));
+                                    }
+                                }
+                                _ => record_error(&mut first_error, ce.command, Status::Failed {
+                                    stage: "elaborate",
+                                    command: Some(ce.command),
+                                    line: Some(ce.line),
+                                    kind: ce.kind,
+                                    reason: ce.errors.join("\n"),
+                                }),
+                            }
                         }
-                        record_error(&mut first_error, ce.command, Status::Failed {
-                            stage: "elaborate",
-                            command: Some(ce.command),
-                            line: Some(ce.line),
-                            kind: ce.kind,
-                            reason: ce.errors.join("\n"),
-                        });
                     }
                     profile_command(m, cmd_line, k, Boundary::Last(&errors), &mut e.m);
+                }
+                if !errors.is_empty() {
+                    let mut reason = errors.join("\n");
+                    if !std::rc::Rc::ptr_eq(&text, &fe.file.src) {
+                        reason = format!("{reason} (in a deriving handler's command)");
+                    }
+                    record_error(&mut first_error, k, Status::Failed { stage: "elaborate", command: Some(k), line: Some(cmd_line), kind: kind.clone(), reason });
+                    errors.clear();
                 }
                 if let Err(x) = linted {
                     let reason = message(e, x);

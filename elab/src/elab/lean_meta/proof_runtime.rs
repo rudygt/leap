@@ -33,6 +33,12 @@ impl ProofRuntime {
         })
     }
 
+    /// Number of functions (imported + pre-registered local build-module functions) whose `fun_id`s are verified
+    /// identical on the worker.
+    pub(crate) fn verified_fn_count(&self) -> usize {
+        self.initialized.verified_fn_count()
+    }
+
     /// Install one runtime on the proof thread before constructing its elaborator.
     pub(crate) fn install(self) -> Result<lend::WorkerRuntimeLifetime, String> {
         self.config.install();

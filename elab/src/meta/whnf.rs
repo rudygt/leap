@@ -2090,23 +2090,19 @@ impl Meta {
     }
 
     /// The running command's heartbeats already spent and its `maxHeartbeats * 1000` limit, for an offloaded compile.
-    pub fn compile_heartbeat_budget(&mut self) -> (u64, u64) {
-        let spent = self.heartbeats().saturating_sub(self.hb.core_init);
+    pub fn compile_heartbeat_budget(&mut self) -> (u64, u64, u64) {
+        let now = self.heartbeats();
         let max = self.opts.max_heartbeats.saturating_mul(1000);
-        (spent, max)
+        (now, self.hb.core_init, max)
     }
 
-    /// Enter a compiler worker job's heartbeat budget: the command already spent `spent` of `max`. Returns the
-    /// worker's baseline count to subtract once the compile ends.
-    pub fn enter_compile_heartbeats(&mut self, spent: u64, max: u64) -> u64 {
-        let now = self.heartbeats();
-        let base = now.max(spent);
-        if base > now {
-            self.set_heartbeats(base);
-        }
-        crate::core::Core::replace_core_budget(self, (base - spent, max));
+    /// Enter a compiler worker job's heartbeat budget with the command thread's exact absolute counter `now`, budget
+    /// origin `core_init`, and `max` heartbeats. Returns `now` as the baseline to subtract once the compile ends.
+    pub fn enter_compile_heartbeats(&mut self, now: u64, core_init: u64, max: u64) -> u64 {
+        self.set_heartbeats(now);
+        crate::core::Core::replace_core_budget(self, (core_init, max));
         self.hb.timeout = None;
-        base
+        now
     }
 
     /// Deterministic heartbeats spent on the compiler worker since `base`.

@@ -78,19 +78,37 @@ enum Entry<H: Host> {
 
 /// Imported constant values after their initializers have run in the owner runtime.
 /// Object values are persistent or shared with a permanent reference in the owner runtime.
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum OwnedNamePart {
     Str(String),
     Num(u64),
+}
+
+fn structural_name_parts(name: Ref<'_, crate::views::Name>) -> Vec<OwnedNamePart> {
+    crate::name::name_components(name).into_iter().map(|c| match c {
+        crate::name::Comp::Str(s) => OwnedNamePart::Str(s.to_owned()),
+        crate::name::Comp::Num(k) => OwnedNamePart::Num(k),
+    }).collect()
 }
 
 pub struct InitializedConstants {
     imported: usize,
     directory_key: Option<blake3::Hash>,
     values: Vec<(u32, usize, InitializedValue)>,
-    /// Names of post-import functions already registered at capture (e.g. imported project build modules), in exact
-    /// `fun_id` order so closures inside global extension descriptors and initialized constants resolve identically.
-    local_fn_names: Vec<Vec<OwnedNamePart>>,
-    local_values: Vec<(String, InitializedValue)>,
+    /// `(fun_id, structural_name)` of post-import functions already registered at capture (e.g. imported project
+    /// build modules), in exact `fun_id` order so closures inside global extension descriptors and initialized
+    /// constants resolve to verified-identical `fun_id`s on the worker.
+    local_fn_names: Vec<(u32, Vec<OwnedNamePart>)>,
+    /// `(fun_id, structural_name, value)` of initialized post-import constants, keyed by verified `fun_id` rather
+    /// than printed name so `A.B` and `«A.B»` can never alias.
+    local_values: Vec<(u32, Vec<OwnedNamePart>, InitializedValue)>,
+}
+
+impl InitializedConstants {
+    /// Total function count (`imported + local_fn_names.len()`) whose IDs are verified identical on the worker.
+    pub fn verified_fn_count(&self) -> usize {
+        self.imported + self.local_fn_names.len()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -707,8 +725,10 @@ pub trait Host: Sized {
     fn heartbeats(_: &mut Rt<Self>) -> u64 { crate::obj::heartbeats() }
     /// Observable `IO.getNumHeartbeats` read from Lean code.
     fn io_get_num_heartbeats(rt: &mut Rt<Self>) -> u64 { Self::heartbeats(rt) }
-    /// Set the heartbeat count and synchronize any host-side work-unit bookmark (`IO.setNumHeartbeats`).
+    /// Set the heartbeat count and synchronize any host-side work-unit bookmark (internal fiber restore).
     fn set_heartbeats(_: &mut Rt<Self>, n: u64) { crate::obj::set_heartbeats(n); }
+    /// Explicit `IO.setNumHeartbeats` call from Lean code.
+    fn io_set_num_heartbeats(rt: &mut Rt<Self>, n: u64) { Self::set_heartbeats(rt, n); }
     /// The `IO` result `r` a primitive returns to Lean code, as the host has it: the host may make it an error the
     /// primitive's native code left to raise.
     #[inline(always)]
@@ -976,8 +996,8 @@ pub struct Rt<H: Host> {
     /// cache: runs under the same key number every imported function alike.
     pub(crate) directory_key: Option<blake3::Hash>,
     /// Initialized build-module constants inherited from the owner runtime (e.g. `initialize ext` from a project
-    /// import), applied by name when a worker resolves those declarations so it reuses the owner's descriptors.
-    inherited_local_consts: FxHashMap<String, InitializedValue>,
+    /// import), keyed by verified `fun_id` so distinct structural names (`A.B` vs `«A.B»`) never alias.
+    inherited_local_consts: FxHashMap<u32, InitializedValue>,
 }
 
 impl<H: Host> Rt<H> {
@@ -1104,15 +1124,12 @@ impl<H: Host> Rt<H> {
             if id < imported {
                 values.push((id as u32, self.fns[id].name.addr(), value));
             } else {
-                local_values.push((self.name_of(id as u32), value));
+                local_values.push((id as u32, structural_name_parts(self.fns[id].name), value));
             }
         }
-        let local_fn_names: Vec<Vec<OwnedNamePart>> = (imported..self.fns.len()).map(|id| {
-            crate::name::name_components(self.fns[id].name).into_iter().map(|c| match c {
-                crate::name::Comp::Str(s) => OwnedNamePart::Str(s.to_owned()),
-                crate::name::Comp::Num(k) => OwnedNamePart::Num(k),
-            }).collect()
-        }).collect();
+        let local_fn_names: Vec<(u32, Vec<OwnedNamePart>)> = (imported..self.fns.len())
+            .map(|id| (id as u32, structural_name_parts(self.fns[id].name)))
+            .collect();
         InitializedConstants { imported, directory_key: self.directory_key.clone(), values, local_fn_names, local_values }
     }
 
@@ -1127,18 +1144,25 @@ impl<H: Host> Rt<H> {
                 InitializedValue::Shared(value) => Entry::ConstShared(value),
             };
         }
-        for parts in initialized.local_fn_names {
+        for (expected_id, parts) in initialized.local_fn_names {
             let mut n = crate::name::anonymous().to_owned();
-            for part in parts {
+            for part in &parts {
                 n = match part {
-                    OwnedNamePart::Str(s) => crate::name::mk_str(n, &s),
-                    OwnedNamePart::Num(k) => crate::name::mk_num(n, k),
+                    OwnedNamePart::Str(s) => crate::name::mk_str(n, s),
+                    OwnedNamePart::Num(k) => crate::name::mk_num(n, *k),
                 };
             }
-            let _ = self.fun_id_of(n.borrow());
+            let got = self.fun_id_of(n.borrow());
+            assert_eq!(got, expected_id, "compiler local function numbering differs for {parts:?}");
         }
-        for (name, value) in initialized.local_values {
-            self.inherited_local_consts.insert(name, value);
+        for (id, parts, value) in initialized.local_values {
+            assert!((id as usize) < self.fns.len(), "compiler local constant fun_id {id} out of bounds");
+            assert_eq!(
+                structural_name_parts(self.fns[id as usize].name),
+                parts,
+                "compiler local constant structural name differs at fun_id {id}"
+            );
+            self.inherited_local_consts.insert(id, value);
         }
         self.init_order.clear();
         self.init_origins.clear();
@@ -2264,7 +2288,7 @@ impl<H: Host> Rt<H> {
     /// Whether nullary declaration `f` holds its value: its initializer or body ran.
     pub fn has_value(&self, f: u32) -> bool {
         matches!(self.entry[f as usize], Entry::Const(_) | Entry::ConstShared(_))
-            || (!self.inherited_local_consts.is_empty() && self.inherited_local_consts.contains_key(&self.name_of(f)))
+            || self.inherited_local_consts.contains_key(&f)
     }
 
     /// Run the initializer of `f`, a declaration whose module's initialization waited for an import: its value is its
@@ -2324,14 +2348,11 @@ impl<H: Host> Rt<H> {
 
     /// [`Rt::constant`], with the `IO.Error` its initializer threw, owned, as `Err`.
     fn initialized_constant(&mut self, f: u32) -> R<Result<u64, Obj>> {
-        if matches!(self.entry[f as usize], Entry::Slow) && !self.inherited_local_consts.is_empty() {
-            let name = self.name_of(f);
-            if let Some(&val) = self.inherited_local_consts.get(&name) {
-                self.entry[f as usize] = match val {
-                    InitializedValue::Persistent(v) => Entry::Const(v),
-                    InitializedValue::Shared(v) => Entry::ConstShared(v),
-                };
-            }
+        if matches!(self.entry[f as usize], Entry::Slow) && let Some(&val) = self.inherited_local_consts.get(&f) {
+            self.entry[f as usize] = match val {
+                InitializedValue::Persistent(v) => Entry::Const(v),
+                InitializedValue::Shared(v) => Entry::ConstShared(v),
+            };
         }
         match self.entry[f as usize] {
             Entry::Const(v) => return Ok(Ok(v)),
@@ -5607,5 +5628,76 @@ unsafe fn call_export_from_c<H: Host>(rt: *mut (), name: *const u8, args: &[u64]
         return trap(format!("C code called {what}, an `@[export]` declaration of no module this process imported"));
     };
     rt.call(f, args)
+
 }
 
+#[cfg(test)]
+mod initialized_const_tests {
+    use super::*;
+
+    struct TestHost;
+    impl Host for TestHost {
+        fn can_hold_local_handles(&self) -> bool { false }
+        fn ext_tag(_: &mut Rt<Self>, _: Ref<'_>) -> R<usize> { Err(Trap("test".into())) }
+        fn ext_proj<'a>(_: &mut Rt<Self>, _: Ref<'a>, _: usize) -> R<Ref<'a>> { Err(Trap("test".into())) }
+        fn ext_sproj(_: &mut Rt<Self>, _: Ref<'_>, _: usize, _: usize) -> R<u64> { Err(Trap("test".into())) }
+    }
+
+    #[test]
+    fn local_initialized_constants_do_not_alias_identical_printed_names() {
+        let mut owner: Rt<TestHost> = Rt::new(TestHost);
+        let anon = crate::name::anonymous().to_owned();
+        let n_dotted = crate::name::mk_str(crate::name::mk_str(anon.clone(), "A"), "B");
+        let n_escaped = crate::name::mk_str(anon.clone(), "A.B");
+        let n_uninit = crate::name::mk_str(crate::name::mk_str(anon.clone(), "C"), "D");
+        let n_uninit_escaped = crate::name::mk_str(anon, "C.D");
+
+        let id_dotted = owner.fun_id_of(n_dotted.borrow());
+        let id_escaped = owner.fun_id_of(n_escaped.borrow());
+        let id_uninit = owner.fun_id_of(n_uninit.borrow());
+        let id_uninit_escaped = owner.fun_id_of(n_uninit_escaped.borrow());
+        assert_ne!(id_dotted, id_escaped);
+        assert_eq!(owner.name_of(id_dotted), owner.name_of(id_escaped), "printed names intentionally collide");
+        assert_eq!(owner.name_of(id_uninit), owner.name_of(id_uninit_escaped), "printed names intentionally collide");
+
+        let o1 = Obj::string("v_dotted");
+        let o2 = Obj::string("v_escaped");
+        let o3 = Obj::string("v_uninit");
+        o1.mark_mt();
+        o2.mark_mt();
+        o3.mark_mt();
+        let v1 = o1.borrow().addr() as u64;
+        let v2 = o2.borrow().addr() as u64;
+        let v3 = o3.borrow().addr() as u64;
+        owner.entry[id_dotted as usize] = Entry::ConstShared(v1);
+        owner.entry[id_escaped as usize] = Entry::ConstShared(v2);
+        owner.entry[id_uninit as usize] = Entry::ConstShared(v3);
+
+        let captured = owner.initialized_constants();
+        assert_eq!(captured.verified_fn_count(), 4);
+
+        let mut worker: Rt<TestHost> = Rt::new(TestHost);
+        worker.install_initialized_constants(captured);
+        assert_eq!(worker.fun_id_of(n_dotted.borrow()), id_dotted);
+        assert_eq!(worker.fun_id_of(n_escaped.borrow()), id_escaped);
+        assert_eq!(worker.fun_id_of(n_uninit.borrow()), id_uninit);
+        assert_eq!(worker.fun_id_of(n_uninit_escaped.borrow()), id_uninit_escaped);
+
+        assert!(worker.has_value(id_dotted));
+        assert!(worker.has_value(id_escaped));
+        assert!(worker.has_value(id_uninit));
+        assert!(!worker.has_value(id_uninit_escaped), "uninitialized «C.D» must not inherit C.D");
+
+        let get_raw = |rt: &mut Rt<TestHost>, id: u32| -> Option<u64> {
+            match rt.initialized_constant(id) {
+                Ok(Ok(v)) => Some(v),
+                Ok(Err(_)) => None,
+                Err(e) => panic!("unexpected trap: {e:?}"),
+            }
+        };
+        assert_eq!(get_raw(&mut worker, id_dotted), Some(v1));
+        assert_eq!(get_raw(&mut worker, id_escaped), Some(v2));
+        assert_eq!(get_raw(&mut worker, id_uninit), Some(v3));
+        drop((o1, o2, o3));
+    }
+}

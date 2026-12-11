@@ -139,6 +139,16 @@ pub(crate) struct LoggedCompileError {
     pub(crate) errors: Vec<String>,
 }
 
+/// A fatal worker/commit failure with the source position of the job that failed, preserved so the driver can pick
+/// the earliest diagnostic across accepted worker errors, fatal worker failures, and early command-thread exits.
+#[derive(Clone, Debug)]
+pub(crate) struct FatalCompileError {
+    pub(crate) command: usize,
+    pub(crate) line: usize,
+    pub(crate) kind: Option<String>,
+    pub(crate) reason: String,
+}
+
 /// A compile the command thread sends.
 pub(crate) struct Job {
     /// The module's additions the worker does not have, as a whole module for the first job.
@@ -160,7 +170,8 @@ pub(crate) struct Job {
     reference: BranchSyntax,
     suppress_elab_errors: bool,
     /// Heartbeats already spent by this command before compilation, and its `maxHeartbeats * 1000` limit.
-    hb_spent: u64,
+    hb_now: u64,
+    hb_core_init: u64,
     hb_max: u64,
     /// When true, compute post-commit structural digests of every changed extension state and its export entries.
     verify_states: bool,
@@ -286,6 +297,10 @@ struct Queue {
     /// Fatal commit error deferred from an infallible hook (such as `IO.getNumHeartbeats`), surfaced at the next
     /// fallible entry point.
     deferred_error: Option<String>,
+    /// Earliest fatal worker/commit error with its job's source command position.
+    fatal_error: Option<FatalCompileError>,
+    /// Number of functions (imported + pre-registered local build-module functions) verified identical on the worker.
+    worker_known_fns: u32,
     /// Extensions whose read or write on the command thread waits for pending worker jobs (pre-seeded with Lean's
     /// LCNF/IR output extensions, plus any dynamically observed in `done.changed` other than `inline_ext`/`impl_ext`).
     read_wait: FxHashSet<usize>,
@@ -302,9 +317,9 @@ struct Queue {
     compiler_inputs: FxHashSet<usize>,
     /// Live carried extension states the worker is known to hold (command-thread deltas + worker commits).
     worker_ext_states: env::ExtensionStates,
-    /// Command-thread carried extension states that could not be captured (e.g. local macro/tactic closures),
-    /// paired with their last seen state so if they later become capturable we can transport them.
-    poisoned_exts: env::ExtensionStates,
+    /// Command-thread carried extension states not yet on the worker: `(state, uncapturable)` where `uncapturable`
+    /// is `true` only if `BranchLeanGraph::capture` failed on `state` and `false` if lazily skipped when `!need_sync`.
+    poisoned_exts: FxHashMap<usize, (env::State, bool)>,
     /// Active on the worker thread during `lean_meta_compile_records`: any read of these indices traps immediately.
     poisoned_reads: FxHashSet<usize>,
     /// Diagnostic: per-extension wait count and wait seconds triggered by `on_read`.
@@ -336,6 +351,17 @@ thread_local! {
 /// Give the module's compiles to `worker` (`None`: no worker).
 pub(crate) fn set_worker(worker: Option<Worker>) {
     QUEUE.with(|q| *q.borrow_mut() = Queue { worker, ..Queue::default() });
+    super::clear_record_shifts();
+}
+
+/// Record the number of functions whose `fun_id`s were verified identical at worker startup.
+pub(crate) fn set_worker_known_fns(count: u32) {
+    QUEUE.with(|q| q.borrow_mut().worker_known_fns = count);
+}
+
+/// Drain the recorded fatal worker/commit error (with its source command position), if any.
+pub(crate) fn take_fatal_error() -> Option<FatalCompileError> {
+    QUEUE.with(|q| q.borrow_mut().fatal_error.take())
 }
 
 /// Record the active top-level command's source line and syntax kind for worker-reported compile errors.
@@ -437,7 +463,7 @@ pub(in crate::elab) fn enter_discarded_environment<C: Core>(e: &mut Elab<C>) -> 
     if outer == 0
         && let Some(e) = (e as &mut dyn std::any::Any).downcast_mut::<Elab<NativeMeta>>()
     {
-        flush(e)?;
+        flush_into_command_messages(e)?;
     }
     QUEUE.with(|q| q.borrow_mut().discarded_depth += 1);
     Ok(DiscardedGuard { active: true })
@@ -464,7 +490,7 @@ pub(super) fn on_worker<C: Core>(e: &mut Elab<C>, groups: &[CompileGroup], inlin
     // command thread's.
     if recovering || groups.iter().any(|g| g.realized_for.is_some()) {
         if started {
-            flush(e)?;
+            flush_into_command_messages(e)?;
             QUEUE.with(|q| q.borrow_mut().stopped = true);
         }
         return Ok(false);
@@ -479,16 +505,32 @@ pub(super) fn on_worker<C: Core>(e: &mut Elab<C>, groups: &[CompileGroup], inlin
         return Ok(false);
     }
     // Multiple compile batches within the same command share one heartbeat budget and observable state: flush the
-    // earlier batch of this command before capturing this batch's spent heartbeats.
-    if same_cmd_pending {
-        flush(e)?;
+    // earlier batch of this command before capturing this batch's heartbeats. Also check whether custom compiler
+    // passes are active (so a custom pass reading `IO.getNumHeartbeats` observes all prior jobs' heartbeats).
+    let has_custom_passes = {
+        let mark = e.m.import_work_begin();
+        let res = {
+            let mut meta = Meta::enter(e).ok_or_else(|| crate::meta::Ex::error("a compile without the meta layer"))?;
+            env::has_custom_compiler_passes(&mut meta.rt).map_err(meta_err)
+        };
+        e.m.import_work_end(mark);
+        res?
+    };
+    if has_custom_passes {
+        QUEUE.with(|q| q.borrow_mut().read_wait_all = true);
+    }
+    let custom_pending = (has_custom_passes || QUEUE.with(|q| q.borrow().read_wait_all))
+        && QUEUE.with(|q| !q.borrow().pending.is_empty());
+    if same_cmd_pending || custom_pending {
+        flush_into_command_messages(e)?;
     }
     let t0 = Instant::now();
     // Reserve a dedicated stride-aligned revision slot for this job so consecutive jobs never contend for one gap.
     let from_rev = super::alloc_compile_record_slot();
-    let (hb_spent, hb_max) = e.m.compile_heartbeat_budget();
+    let (hb_now, hb_core_init, hb_max) = e.m.compile_heartbeat_budget();
     let verify_states = std::env::var_os("LEAP_VERIFY_COMPILE_COMMIT").is_some();
-    let (from, from_scope_len, scope_ops, options, ext_deltas_res, in_lean_command) = {
+    let capture_hb_mark = e.m.import_work_begin();
+    let capture_res = (|| -> R<_> {
         let mut meta = Meta::enter(e).ok_or_else(|| crate::meta::Ex::error("a compile without the meta layer"))?;
         let need_seed = QUEUE.with(|q| q.borrow().read_wait.is_empty());
         if need_seed {
@@ -501,20 +543,18 @@ pub(super) fn on_worker<C: Core>(e: &mut Elab<C>, groups: &[CompileGroup], inlin
                 q.impl_ext = impl_ext;
             });
         }
-        let has_custom_passes = env::has_custom_compiler_passes(&mut meta.rt).map_err(meta_err)?;
-        if has_custom_passes {
-            QUEUE.with(|q| q.borrow_mut().read_wait_all = true);
-        }
         let from = env::live_states(&meta.rt);
         let carried = env::carried_states(&meta.rt);
         // Diff command-thread carried extension states against what the worker already holds.
-        // When custom compiler passes are active, transport every changed carried extension; otherwise only transport
-        // compiler-input extensions and poison all other changed carried extensions on the worker so any read traps.
+        // When custom compiler passes are active, transport every changed carried extension (including any that were
+        // previously lazily skipped when `!need_sync`); otherwise only transport compiler-input extensions and lazily
+        // poison all other changed carried extensions on the worker so any unexpected read traps.
         let ext_deltas_res = {
-            let (removed, sync_pairs, lazy_poison) = QUEUE.with(|q| {
+            let (removed, sync_pairs, known_uncapturable, lazy_poison, known_fns) = QUEUE.with(|q| {
                 let q = q.borrow();
                 let removed: Vec<usize> = q.worker_ext_states.keys().copied().filter(|i| !from.contains_key(i)).collect();
                 let mut sync_pairs = Vec::new();
+                let mut known_uncapturable = Vec::new();
                 let mut lazy_poison = Vec::new();
                 for (i, s) in &carried {
                     if q.worker_ext_states.get(i) == Some(s) {
@@ -526,31 +566,33 @@ pub(super) fn on_worker<C: Core>(e: &mut Elab<C>, groups: &[CompileGroup], inlin
                         || q.read_wait.contains(i)
                         || q.changed.contains(i);
                     if need_sync {
-                        if q.poisoned_exts.get(i) != Some(s) {
-                            sync_pairs.push((*i, s.clone()));
+                        match q.poisoned_exts.get(i) {
+                            Some((prev, true)) if prev == s => known_uncapturable.push((*i, s.clone())),
+                            _ => sync_pairs.push((*i, s.clone())),
                         }
-                    } else if q.poisoned_exts.get(i) != Some(s) {
+                    } else if q.poisoned_exts.get(i).is_none_or(|(prev, _)| prev != s) {
                         lazy_poison.push((*i, s.clone()));
                     }
                 }
-                (removed, sync_pairs, lazy_poison)
+                (removed, sync_pairs, known_uncapturable, lazy_poison, q.worker_known_fns)
             });
             if !removed.is_empty() {
                 let names = env::extension_names(&mut meta.rt).unwrap_or_default();
                 let desc: Vec<String> = removed.iter().map(|i| format!("{i}({})", names.get(i).map(String::as_str).unwrap_or("?"))).collect();
                 Err(format!("carried extension state(s) removed on the command thread: {}", desc.join(", ")))
             } else if sync_pairs.is_empty() {
-                Ok((None, Vec::new(), lazy_poison))
+                Ok((None, known_uncapturable, lazy_poison))
             } else {
                 let indices: Vec<usize> = sync_pairs.iter().map(|(i, _)| *i).collect();
                 let objs: Vec<Obj> = sync_pairs.iter().map(|(_, s)| s.ref_handle().to_owned()).collect();
                 let refs: Vec<_> = objs.iter().map(Obj::borrow).collect();
-                let local: FxHashSet<u32> = (meta.rt.imported_function_count() as u32..meta.rt.fns.len() as u32).collect();
+                let base_fns = known_fns.max(meta.rt.imported_function_count() as u32);
+                let local: FxHashSet<u32> = (base_fns..meta.rt.fns.len() as u32).collect();
                 match BranchLeanGraph::capture(&mut meta.rt, &refs, &local) {
-                    Ok(graph) => Ok((Some((indices, sync_pairs, graph)), Vec::new(), lazy_poison)),
+                    Ok(graph) => Ok((Some((indices, sync_pairs, graph)), known_uncapturable, lazy_poison)),
                     Err(_) => {
                         let mut good_pairs = Vec::new();
-                        let mut bad_pairs = Vec::new();
+                        let mut bad_pairs = known_uncapturable;
                         for (i, s) in sync_pairs {
                             let obj = s.ref_handle().to_owned();
                             if BranchLeanGraph::capture(&mut meta.rt, &[obj.borrow()], &local).is_ok() {
@@ -582,21 +624,23 @@ pub(super) fn on_worker<C: Core>(e: &mut Elab<C>, groups: &[CompileGroup], inlin
             .map(|op| wire_scope_op(names, op)).collect();
         let options = options::BranchScopeOptions::capture(&mut meta.rt).map_err(meta_err)?;
         let in_lean_command = meta.rt.host.lean_commands > 0;
-        (from, from_scope_len, scope_ops, options, ext_deltas_res, in_lean_command)
-    };
-    let (ext_deltas, uncapturable_sync, mut lazy_poison) = match ext_deltas_res {
+        Ok((from, from_scope_len, scope_ops, options, ext_deltas_res, in_lean_command))
+    })();
+    e.m.import_work_end(capture_hb_mark);
+    let (from, from_scope_len, scope_ops, options, ext_deltas_res, in_lean_command) = capture_res?;
+    let (ext_deltas, uncapturable_sync, lazy_poison) = match ext_deltas_res {
         Ok(triple) => triple,
         Err(why) => {
             eprintln!("COMPILE_JOB module={} stopped: {why}", e.m.st_ref().names.display(e.module));
             if started {
-                flush(e)?;
+                flush_into_command_messages(e)?;
             }
             QUEUE.with(|q| q.borrow_mut().stopped = true);
             return Ok(false);
         }
     };
     // If custom compiler passes are active or an uncapturable extension is a compiler output/changed extension,
-    // serialize cleanly on the command thread; otherwise poison it on the worker so any unexpected read traps.
+    // serialize cleanly on the command thread rather than risking a poisoned read on the worker.
     let must_serialize = !uncapturable_sync.is_empty() && QUEUE.with(|q| {
         let q = q.borrow();
         q.read_wait_all
@@ -608,12 +652,11 @@ pub(super) fn on_worker<C: Core>(e: &mut Elab<C>, groups: &[CompileGroup], inlin
         let idxs: Vec<usize> = uncapturable_sync.iter().map(|(i, _)| *i).collect();
         eprintln!("COMPILE_JOB module={} stopped: uncapturable compiler extension(s) {idxs:?}", e.m.st_ref().names.display(e.module));
         if started {
-            flush(e)?;
+            flush_into_command_messages(e)?;
         }
         QUEUE.with(|q| q.borrow_mut().stopped = true);
         return Ok(false);
     }
-    lazy_poison.extend(uncapturable_sync);
     // The command thread changed a state a job had changed, with no job out: if it was not captured in ext_deltas,
     // stop cleanly. (If it IS in ext_deltas, the worker receives the updated state and stays in sync.)
     let diverged = QUEUE.with(|q| {
@@ -640,7 +683,11 @@ pub(super) fn on_worker<C: Core>(e: &mut Elab<C>, groups: &[CompileGroup], inlin
         let mut q = q.borrow_mut();
         for (i, s) in lazy_poison {
             q.worker_ext_states.remove(&i);
-            q.poisoned_exts.insert(i, s);
+            q.poisoned_exts.insert(i, (s, false));
+        }
+        for (i, s) in uncapturable_sync {
+            q.worker_ext_states.remove(&i);
+            q.poisoned_exts.insert(i, (s, true));
         }
         q.poisoned_exts.keys().copied().collect()
     });
@@ -685,7 +732,8 @@ pub(super) fn on_worker<C: Core>(e: &mut Elab<C>, groups: &[CompileGroup], inlin
         command_pos: e.command_pos,
         reference: BranchSyntax::capture(e.get_ref(), st, &e.file_text),
         suppress_elab_errors: e.suppress_elab_errors,
-        hb_spent,
+        hb_now,
+        hb_core_init,
         hb_max,
         verify_states,
     };
@@ -809,9 +857,26 @@ fn commit_states<C: Core>(rt: &mut Rt<MetaHost<C>>, wait: bool) -> lean_rt::inte
             let Some(p) = q.pending.front() else { return None };
             Some(if wait { p.reply.recv().map_err(|_| TryRecvError::Disconnected) } else { p.reply.try_recv() })
         });
+        let record_fatal = |p: &Pending, reason: &str| {
+            QUEUE.with(|q| {
+                let mut q = q.borrow_mut();
+                if q.fatal_error.is_none() {
+                    q.fatal_error = Some(FatalCompileError {
+                        command: p.command,
+                        line: p.cmd_line,
+                        kind: p.cmd_kind.clone(),
+                        reason: reason.to_owned(),
+                    });
+                }
+            });
+        };
         let (p, done) = match received {
             None | Some(Err(TryRecvError::Empty)) => return Ok(()),
             Some(Err(TryRecvError::Disconnected)) => {
+                let p = QUEUE.with(|q| q.borrow_mut().pending.pop_front());
+                if let Some(p) = &p {
+                    record_fatal(p, "the compiler worker stopped");
+                }
                 abort_queue();
                 return Err(Trap("the compiler worker stopped".into()));
             }
@@ -820,6 +885,7 @@ fn commit_states<C: Core>(rt: &mut Rt<MetaHost<C>>, wait: bool) -> lean_rt::inte
                 match res {
                     Ok(done) => (p, done),
                     Err(e) => {
+                        record_fatal(&p, &e);
                         abort_queue();
                         return Err(Trap(e));
                     }
@@ -836,6 +902,7 @@ fn commit_states<C: Core>(rt: &mut Rt<MetaHost<C>>, wait: bool) -> lean_rt::inte
         let taken = match taken {
             Ok(taken) => taken,
             Err(e) => {
+                record_fatal(&p, &e.0);
                 abort_queue();
                 return Err(e);
             }
@@ -1005,39 +1072,56 @@ fn commit_staged<C: Core>(
 }
 
 /// At command `k`'s start: commit the jobs done and take their records and messages.
+/// Always drains any already-accepted jobs before surfacing a commit or deferred error.
 pub(crate) fn at_command(e: &mut Elab<NativeMeta>, k: usize) -> R<()> {
-    check_deferred_error()?;
+    let deferred = check_deferred_error();
     let pending = QUEUE.with(|q| {
         let mut q = q.borrow_mut();
         q.command = k;
-        !q.pending.is_empty()
+        deferred.is_ok() && !q.pending.is_empty()
     });
-    if pending {
+    let commit_res = if pending {
         let mut meta = Meta::enter(e).ok_or_else(|| crate::meta::Ex::error("a compile without the meta layer"))?;
-        commit_states(&mut meta.rt, false).map_err(meta_err)?;
-    }
-    take_with_mode(e, false)
+        commit_states(&mut meta.rt, false).map_err(meta_err)
+    } else {
+        Ok(())
+    };
+    let taken_res = take_with_mode(e, false);
+    deferred?;
+    commit_res?;
+    taken_res
 }
 
 /// Commit every job out, waiting for each, and take their records and messages.
+/// Always drains any already-accepted jobs before surfacing a commit or deferred error.
 pub(crate) fn flush(e: &mut Elab<NativeMeta>) -> R<()> {
-    check_deferred_error()?;
-    if QUEUE.with(|q| !q.borrow().pending.is_empty()) {
+    let deferred = check_deferred_error();
+    let commit_res = if deferred.is_ok() && QUEUE.with(|q| !q.borrow().pending.is_empty()) {
         let mut meta = Meta::enter(e).ok_or_else(|| crate::meta::Ex::error("a compile without the meta layer"))?;
-        commit_states(&mut meta.rt, true).map_err(meta_err)?;
-    }
-    take_with_mode(e, false)
+        commit_states(&mut meta.rt, true).map_err(meta_err)
+    } else {
+        Ok(())
+    };
+    let taken_res = take_with_mode(e, false);
+    deferred?;
+    commit_res?;
+    taken_res
 }
 
 /// Like [`flush`], delivering any messages belonging to the currently active command directly into `e.messages`
 /// (used inside Lean-hosted commands like `#guard_msgs`).
 fn flush_into_command_messages(e: &mut Elab<NativeMeta>) -> R<()> {
-    check_deferred_error()?;
-    if QUEUE.with(|q| !q.borrow().pending.is_empty()) {
+    let deferred = check_deferred_error();
+    let commit_res = if deferred.is_ok() && QUEUE.with(|q| !q.borrow().pending.is_empty()) {
         let mut meta = Meta::enter(e).ok_or_else(|| crate::meta::Ex::error("a compile without the meta layer"))?;
-        commit_states(&mut meta.rt, true).map_err(meta_err)?;
-    }
-    take_with_mode(e, true)
+        commit_states(&mut meta.rt, true).map_err(meta_err)
+    } else {
+        Ok(())
+    };
+    let taken_res = take_with_mode(e, true);
+    deferred?;
+    commit_res?;
+    taken_res
 }
 
 /// Shift tracked record revisions at or above `old_ceiling` by `+shift` after `RECORDS` suffix renumbering.
@@ -1070,6 +1154,59 @@ fn shift_queue_revisions(old_ceiling: usize, shift: usize, remaining_taken: &mut
 }
 
 /// Take the committed jobs' prepared records and messages, in their order.
+/// Deliver a worker `WireMessage` into the active command's `MessageLog` (both native entries and Lean's
+/// `MessageLog` mirror so subsequent Lean callbacks like frontend linters or `#guard_msgs` preserve it).
+fn append_wire_message(e: &mut Elab<NativeMeta>, wm: WireMessage) -> R<()> {
+    let hb_mark = e.m.import_work_begin();
+    let res = (|| -> R<()> {
+        let Some(mut meta) = Meta::enter(e) else {
+            e.messages.push(wm.into_message());
+            return Ok(());
+        };
+        let rt = &mut meta.rt;
+        let logged = (|| -> lean_rt::interp::R<()> {
+            let opts = options::caller(rt)?;
+            let pos = Obj::<lean_rt::view::Nat>::small(0);
+            let sev = Obj::<lean_rt::view::Nat>::small(wm.severity as usize);
+            let m = lean_rt::calls::native_text_message(
+                rt,
+                pos.borrow(),
+                Obj::none(),
+                sev.borrow(),
+                Obj::string_of(&wm.text),
+                opts.borrow(),
+                lean_rt::typed::Erased,
+            )?;
+            let mut m = m.into_mut();
+            m.set_pos(Obj::<lean_rt::views::Position>::new(
+                Obj::<lean_rt::view::Nat>::small(wm.line),
+                Obj::<lean_rt::view::Nat>::small(wm.column),
+            ));
+            m.set_end_pos(match wm.end {
+                Some((l, c)) => Obj::some(Obj::<lean_rt::views::Position>::new(
+                    Obj::<lean_rt::view::Nat>::small(l),
+                    Obj::<lean_rt::view::Nat>::small(c),
+                )),
+                None => Obj::none(),
+            });
+            m.set_is_silent(wm.silent);
+            if let Some(tag) = &wm.name {
+                let mut n = lean_rt::name::anonymous().to_owned();
+                for part in tag.split('.') {
+                    n = lean_rt::name::mk_str(n, part);
+                }
+                n = lean_rt::name::mk_str(n, "_namedError");
+                m.update_data(|data| Obj::<lean_rt::views::MessageData>::tagged(n, data));
+            }
+            super::messages::append(rt, m.into_obj().borrow())
+        })();
+        drop(meta);
+        logged.map_err(meta_err)
+    })();
+    e.m.import_work_end(hb_mark);
+    res
+}
+
 fn take_with_mode(e: &mut Elab<NativeMeta>, into_command_messages: bool) -> R<()> {
     let (mut taken, command) = QUEUE.with(|q| { let mut q = q.borrow_mut(); (std::mem::take(&mut q.taken), q.command) });
     let mut i = 0;
@@ -1121,12 +1258,12 @@ fn take_with_mode(e: &mut Elab<NativeMeta>, into_command_messages: bool) -> R<()
                 }
             }
         }
-        if into_command_messages && t_cmd == command {
+        if into_command_messages && t_cmd == command && message_slot.is_none() {
             for line in console {
                 e.print_console(&format!("{line}\n"));
             }
             for wm in messages {
-                e.messages.push(wm.into_message());
+                append_wire_message(e, wm)?;
             }
             for err in extra_errors {
                 e.log_at(&Syntax::missing(), Severity::Error, err.into())?;
@@ -1245,7 +1382,7 @@ impl Elab<NativeMeta> {
         QUEUE.with(|q| {
             q.borrow_mut().poisoned_reads = job.poisoned_exts.into_iter().collect();
         });
-        let hb_base = self.m.enter_compile_heartbeats(job.hb_spent, job.hb_max);
+        let hb_base = self.m.enter_compile_heartbeats(job.hb_now, job.hb_core_init, job.hb_max);
         let (records, carried) = saved_options.with(|| {
             env::carried_during(|| self.with_exporting(false, |me| me.lean_meta_compile_records(&groups, &inlines, &impls, false)))
         });
@@ -1385,12 +1522,24 @@ mod tests {
         el.m.charge_compile_heartbeats(50_000, false);
         assert_eq!(el.m.heartbeats(), start + 50_000);
         assert_eq!(el.m.hb_core_init(), start + 50_000);
-        assert_eq!(el.m.compile_heartbeat_budget().0, 0);
+        let (now1, init1, _) = el.m.compile_heartbeat_budget();
+        assert_eq!(now1, start + 50_000);
+        assert_eq!(init1, start + 50_000);
+        assert_eq!(now1 - init1, 0);
 
         el.m.charge_compile_heartbeats(7_500, true);
         assert_eq!(el.m.heartbeats(), start + 57_500);
         assert_eq!(el.m.hb_core_init(), start + 50_000);
-        assert_eq!(el.m.compile_heartbeat_budget().0, 7_500);
+        let (now2, init2, _) = el.m.compile_heartbeat_budget();
+        assert_eq!(now2, start + 57_500);
+        assert_eq!(init2, start + 50_000);
+        assert_eq!(now2 - init2, 7_500);
+
+        // Downward seeding on the worker must set the exact command-thread counter rather than clamping to worker_now.
+        let base = el.m.enter_compile_heartbeats(1_000, 900, 10_000);
+        assert_eq!(base, 1_000);
+        assert_eq!(el.m.heartbeats(), 1_000);
+        assert_eq!(el.m.hb_core_init(), 900);
         lean_rt::obj::set_heartbeats(original);
     }
 
@@ -1621,6 +1770,200 @@ mod tests {
                 assert!(err3.0.contains("read extension 1"), "unexpected error: {}", err3.0);
                 assert_untouched(rt, "stale read rollback");
             });
+        }).unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn splice_records_after_preserves_pending_slots_and_live_checkpoints_across_restore() {
+        use crate::record::{Record, Tag, MODULE_LAYER};
+        let mut st = Store::empty();
+        let mod_name = "TestPendingAndCheckpoint".to_string();
+        super::super::drop_records(&mod_name);
+        set_worker(None);
+        let stride = 4usize;
+        let mk = |names: &mut Names, label: &str| (Record::Tag(Tag::Namespace, names.of(label)), MODULE_LAYER);
+
+        // Reserve two consecutive worker slots (4 and 8) with NO materialized suffix after 8.
+        let slot1 = 4usize;
+        let mut slot2 = 8usize;
+        // Take a live checkpoint BEFORE either worker job commits, and add a speculative regular record at 12.
+        let cp_before_spec = super::super::environment_checkpoint::<NativeMeta>();
+        let (spec_ins, _) = super::super::splice_records_after_with_stride(
+            mod_name.clone(), 12, &[mk(&mut st.names, "spec_regular")], stride,
+        );
+        assert_eq!(spec_ins.len(), 1);
+        let cp_after_spec = super::super::environment_checkpoint::<NativeMeta>();
+
+        // Job 1 (reserved at slot 4, ceiling 8) emits 10 records -> overflows ceiling 8!
+        let batch1: Vec<_> = (0..10).map(|j| mk(&mut st.names, &format!("job1_{j}"))).collect();
+        let (ins1, sh1) = super::super::splice_records_after_with_stride(mod_name.clone(), slot1, &batch1, stride);
+        let (old_ceil, shift) = sh1.expect("overflowing slot1 must emit shift even before job2 materializes");
+        assert_eq!(old_ceil, 8);
+        assert!(shift >= 8);
+        if slot2 >= old_ceil { slot2 += shift; }
+        QUEUE.with(|q| {
+            let mut q = q.borrow_mut();
+            for e in &ins1 { q.worker_record_ids.insert(e.id); }
+        });
+
+        // Now Job 2 (at its shifted slot2) emits 3 records -> MUST land strictly after all 10 of Job 1's records!
+        let batch2: Vec<_> = (0..3).map(|j| mk(&mut st.names, &format!("job2_{j}"))).collect();
+        let (ins2, sh2) = super::super::splice_records_after_with_stride(mod_name.clone(), slot2, &batch2, stride);
+        assert!(sh2.is_none());
+        QUEUE.with(|q| {
+            let mut q = q.borrow_mut();
+            for e in &ins2 { q.worker_record_ids.insert(e.id); }
+        });
+
+        let labels_of = |st: &Store| -> Vec<(u64, String)> {
+            super::super::records_after(&mod_name, 0).into_iter().map(|l| {
+                let Record::Tag(Tag::Namespace, n) = l.record else { unreachable!() };
+                (l.id, st.names.display(n).to_string())
+            }).collect()
+        };
+        let all = labels_of(&st);
+        let mut expected_all: Vec<String> = (0..10).map(|j| format!("job1_{j}")).collect();
+        expected_all.extend((0..3).map(|j| format!("job2_{j}")));
+        expected_all.push("spec_regular".into());
+        assert_eq!(all.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>(), expected_all);
+        for w in all.windows(2) {
+            assert!(w[0].0 < w[1].0, "IDs must remain strictly sorted: {:?} vs {:?}", w[0], w[1]);
+        }
+
+        // Restore the checkpoint taken BEFORE `spec_regular`:
+        // - `spec_regular` (shifted from 12+1 to 12+1+shift) MUST be rolled back,
+        // - Job 1 & Job 2's committed worker records MUST survive in exact order,
+        // - `log.key` MUST be refreshed to the restored count & revision!
+        super::super::restore_environment::<NativeMeta>(&cp_before_spec, true);
+        let after_restore = labels_of(&st);
+        let mut expected_restored: Vec<String> = (0..10).map(|j| format!("job1_{j}")).collect();
+        expected_restored.extend((0..3).map(|j| format!("job2_{j}")));
+        assert_eq!(after_restore.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>(), expected_restored);
+        let (key_count, key_rev) = super::super::record_log_key(&mod_name);
+        assert_eq!(key_count, 13, "log.key.count must refresh when restore reinserts worker records");
+        assert!(key_rev >= after_restore.last().unwrap().0 as usize, "log.key.revision must cover restored worker IDs");
+
+        // Also test restoring `cp_after_spec` (which held `spec_regular` at its pre-renumber ID):
+        // shifting `cp_after_spec` brings `spec_regular` back cleanly AFTER Job 1 & Job 2!
+        super::super::restore_environment::<NativeMeta>(&cp_after_spec, true);
+        let after_cp2 = labels_of(&st);
+        assert_eq!(after_cp2.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>(), expected_all);
+        let (key_count2, _) = super::super::record_log_key(&mod_name);
+        assert_eq!(key_count2, 14);
+        super::super::drop_records(&mod_name);
+    }
+
+    #[test]
+    fn splice_records_after_shifts_pending_reservation_with_no_materialized_suffix() {
+        use crate::record::{Record, Tag, MODULE_LAYER};
+        let mut st = Store::empty();
+        let mod_name = "TestNoSuffixShift".to_string();
+        super::super::drop_records(&mod_name);
+        let stride = 4usize;
+        let mk = |names: &mut Names, label: &str| (Record::Tag(Tag::Namespace, names.of(label)), MODULE_LAYER);
+
+        // Two reserved slots (4 and 8), ZERO materialized entries in the log at all.
+        let batch1: Vec<_> = (0..10).map(|j| mk(&mut st.names, &format!("j1_{j}"))).collect();
+        let (_, sh1) = super::super::splice_records_after_with_stride(mod_name.clone(), 4, &batch1, stride);
+        let (old_ceil, shift) = sh1.expect("must shift pending reservation at ceiling 8 even with empty suffix");
+        assert_eq!(old_ceil, 8);
+        let slot2 = 8 + shift;
+        let batch2: Vec<_> = (0..2).map(|j| mk(&mut st.names, &format!("j2_{j}"))).collect();
+        let _ = super::super::splice_records_after_with_stride(mod_name.clone(), slot2, &batch2, stride);
+
+        let labels: Vec<String> = super::super::records_after(&mod_name, 0).into_iter().map(|l| {
+            let Record::Tag(Tag::Namespace, n) = l.record else { unreachable!() };
+            st.names.display(n).to_string()
+        }).collect();
+        let mut expected: Vec<String> = (0..10).map(|j| format!("j1_{j}")).collect();
+        expected.extend(["j2_0".into(), "j2_1".into()]);
+        assert_eq!(labels, expected);
+        super::super::drop_records(&mod_name);
+    }
+
+    #[test]
+    #[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
+    fn commit_failure_on_second_job_still_drains_first_job_errors_and_records_fatal_position() {
+        std::thread::Builder::new().stack_size(crate::stack::STACK_BYTES).spawn(|| {
+            super::super::set_imports(&["Lean".into()]);
+            let mut layer = super::super::Meta::<NativeMeta>::load().expect("meta image");
+            let mut el = elab();
+            set_worker(None);
+            layer.rt.with_test_elab(&mut el, |rt| {
+                let empty_graph = BranchLeanGraph::capture(rt, &[], &FxHashSet::default()).expect("empty graph");
+                let (tx1, rx1) = std::sync::mpsc::channel();
+                let (tx2, rx2) = std::sync::mpsc::channel();
+                tx1.send(Ok(Done {
+                    graph: empty_graph,
+                    changed: Vec::new(),
+                    records: Vec::new(),
+                    console: Vec::new(),
+                    messages: vec![WireMessage {
+                        severity: Severity::Error,
+                        line: 12,
+                        column: 0,
+                        end: None,
+                        name: None,
+                        silent: false,
+                        flags: Default::default(),
+                        text: "earlier compile error on job 1".into(),
+                    }],
+                    extra_errors: Vec::new(),
+                    heartbeats: 0,
+                    post_digests: Vec::new(),
+                    seconds: 0.0,
+                })).unwrap();
+                tx2.send(Err("worker fatal failure on job 2".into())).unwrap();
+                QUEUE.with(|q| {
+                    let mut q = q.borrow_mut();
+                    q.rows.push(Row::default());
+                    q.rows.push(Row::default());
+                    q.pending.push_back(Pending {
+                        reply: rx1,
+                        from: env::ExtensionStates::default(),
+                        from_rev: 0,
+                        from_scope_len: 0,
+                        reads: FxHashSet::default(),
+                        record_slot: 0,
+                        message_slot: None,
+                        has_inlines: false,
+                        has_impls: false,
+                        command: 3,
+                        cmd_line: 12,
+                        cmd_kind: Some("Lean.Parser.Command.declaration".into()),
+                        row: 0,
+                    });
+                    q.pending.push_back(Pending {
+                        reply: rx2,
+                        from: env::ExtensionStates::default(),
+                        from_rev: 0,
+                        from_scope_len: 0,
+                        reads: FxHashSet::default(),
+                        record_slot: 0,
+                        message_slot: None,
+                        has_inlines: false,
+                        has_impls: false,
+                        command: 5,
+                        cmd_line: 24,
+                        cmd_kind: Some("Lean.Parser.Command.declaration".into()),
+                        row: 1,
+                    });
+                });
+                let err = commit_states(rt, true).err().expect("job 2 must fail commit_states");
+                assert!(err.0.contains("worker fatal failure on job 2"));
+            });
+            // Even though commit_states failed on job 2, take_with_mode must drain job 1 into logged_errors!
+            take_with_mode(&mut el, false).expect("take_with_mode");
+            let logged = take_logged_errors();
+            assert_eq!(logged.len(), 1, "job 1 error must be drained despite job 2 failing");
+            assert_eq!(logged[0].command, 3);
+            assert_eq!(logged[0].line, 12);
+            assert_eq!(logged[0].errors, vec!["earlier compile error on job 1".to_string()]);
+            let fatal = take_fatal_error().expect("job 2 fatal error must be recorded");
+            assert_eq!(fatal.command, 5);
+            assert_eq!(fatal.line, 24);
+            assert_eq!(fatal.kind.as_deref(), Some("Lean.Parser.Command.declaration"));
+            assert!(fatal.reason.contains("worker fatal failure on job 2"));
         }).unwrap().join().unwrap();
     }
 }

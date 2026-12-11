@@ -221,7 +221,7 @@ crate::prim! {
 crate::prim! {
     pub(crate) fn set_heartbeats(rt, n: Obj, _w: Erased) -> Obj {
         let n = n.borrow();
-        H::set_heartbeats(rt, if n.is_scalar() { n.unbox() as u64 } else { u64::MAX });
+        H::io_set_num_heartbeats(rt, if n.is_scalar() { n.unbox() as u64 } else { u64::MAX });
         Ok(Obj::scalar(0))
     }
 }

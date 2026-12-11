@@ -63,9 +63,11 @@ pub mod parser;
 mod phm;
 mod proof_runtime;
 mod compile_job;
-pub(crate) use compile_job::{Done as CompileDone, Job as CompileJob, LoggedCompileError, WorkerTransport as CompileWorkerTransport,
+pub(crate) use compile_job::{Done as CompileDone, FatalCompileError, Job as CompileJob, LoggedCompileError,
+    WorkerTransport as CompileWorkerTransport,
     after_command_messages as compile_after_command_messages, at_command as compile_at_command, flush as compile_flush,
     note_command_meta as compile_note_command, report as compile_report, set_worker as set_compile_worker,
+    set_worker_known_fns as set_compile_worker_known_fns, take_fatal_error as compile_take_fatal_error,
     take_logged_errors as compile_take_logged_errors};
 pub(in crate::elab) use compile_job::enter_discarded_environment as compile_enter_discarded;
 mod proof_graph;
@@ -634,6 +636,15 @@ impl<C: Core> Host for MetaHost<C> {
     fn set_heartbeats(rt: &mut Rt<Self>, n: u64) {
         if rt.host.has_elab() { rt.elab().m.set_heartbeats(n); } else { lean_rt::obj::set_heartbeats(n); }
     }
+    fn io_set_num_heartbeats(rt: &mut Rt<Self>, n: u64) {
+        if rt.host.has_elab() {
+            let isolated = rt.host.tasks.iter().any(|t| t.as_ref().is_some_and(|(_, _, _, hb)| hb.is_some()));
+            if !isolated && rt.host.in_frontend_linters == 0 {
+                compile_job::on_heartbeat_read(rt);
+            }
+        }
+        Self::set_heartbeats(rt, n);
+    }
     fn task_begin(rt: &mut Rt<Self>, isolated: bool) {
         if !rt.host.has_elab() {
             rt.host.tasks.push(None);
@@ -802,6 +813,7 @@ pub(in crate::elab) struct EnvironmentCheckpoint {
     records: Records,
     runtime: Option<(env::Checkpoint, Option<(usize, env::State)>)>,
     compile_commit_epoch: u64,
+    shift_len: usize,
 }
 
 /// What the module's environment objects read live at one point: they have the live extension view (version 0), whose
@@ -845,7 +857,8 @@ pub(in crate::elab) fn environment_checkpoint<C: Core>() -> EnvironmentCheckpoin
         Some((env::checkpoint(&mut m.rt.host.exts), core_env))
     };
     let compile_commit_epoch = if runtime.is_some() { compile_job::commit_epoch() } else { 0 };
-    EnvironmentCheckpoint { records: RECORDS.with(|r| r.borrow().clone()), runtime, compile_commit_epoch }
+    let shift_len = RECORD_SHIFTS.with(|s| s.borrow().len());
+    EnvironmentCheckpoint { records: RECORDS.with(|r| r.borrow().clone()), runtime, compile_commit_epoch, shift_len }
 }
 
 /// Go back to `saved`. Unless `native_changed` (the native constants or metadata went back to earlier ones),
@@ -859,9 +872,60 @@ pub(in crate::elab) fn retain_declared_realizations<C: Core>(enabled: &rustc_has
     }
 }
 
+fn shift_records_log(records: &mut Records, shifts: &[(usize, usize)]) {
+    if shifts.is_empty() {
+        return;
+    }
+    let rev = RECORD_REVISION.get();
+    for (_, log) in records.iter_mut() {
+        let mut changed = false;
+        let mut next = im::Vector::new();
+        for l in log.entries.iter() {
+            let mut id = l.id as usize;
+            for &(from_id, shift) in shifts {
+                if id >= from_id {
+                    id += shift;
+                }
+            }
+            if id != l.id as usize {
+                changed = true;
+                next.push_back(std::rc::Rc::new(Logged {
+                    id: id as u64,
+                    record: l.record.clone(),
+                    layer: l.layer,
+                    epoch: l.epoch,
+                    lean_entries: l.lean_entries.clone(),
+                }));
+            } else {
+                next.push_back(l.clone());
+            }
+        }
+        if changed {
+            log.entries = next;
+            log.last = log.entries.last().map_or(0, |l| l.id as usize);
+            let mut buckets = [0usize; records::RECORD_BUCKET_COUNT];
+            for l in log.entries.iter() {
+                let mut m = records::record_bucket_mask(&l.record);
+                let id = l.id as usize;
+                while m != 0 {
+                    let b = m.trailing_zeros() as usize;
+                    if id > buckets[b] { buckets[b] = id; }
+                    m &= m - 1;
+                }
+            }
+            log.last_by_bucket = buckets;
+            log.key = RecordKey { count: log.entries.len(), revision: rev.max(log.last) };
+        }
+    }
+}
+
 pub(in crate::elab) fn restore_environment<C: Core>(saved: &EnvironmentCheckpoint, native_changed: bool) {
     let mut entered = if Meta::<C>::loaded() { Meta::<C>::enter_alone() } else { None };
-    if !native_changed && RECORDS.with(|r| r.borrow().ptr_eq(&saved.records)) {
+    let pending_shifts: Vec<(usize, usize)> = RECORD_SHIFTS.with(|s| {
+        let s = s.borrow();
+        if saved.shift_len < s.len() { s[saved.shift_len..].to_vec() } else { Vec::new() }
+    });
+    if pending_shifts.is_empty() && !native_changed && RECORDS.with(|r| r.borrow().ptr_eq(&saved.records)) {
         let current = match (&entered, &saved.runtime) {
             (None, _) => true,
             (Some(_), None) => false,
@@ -876,6 +940,16 @@ pub(in crate::elab) fn restore_environment<C: Core>(saved: &EnvironmentCheckpoin
         };
         if current { return; }
     }
+    // Bring the saved checkpoint into the current shifted record-ID space if any suffix renumbering happened since
+    // the checkpoint was taken.
+    let mut shifted_saved_records = saved.records.clone();
+    shift_records_log(&mut shifted_saved_records, &pending_shifts);
+    let mut shifted_saved_view = saved.runtime.as_ref().map(|(view, _)| view.clone());
+    if let Some(view) = &mut shifted_saved_view {
+        for &(from_id, shift) in &pending_shifts {
+            env::shift_checkpoint_applied(view, from_id, shift);
+        }
+    }
     // The records logged since the checkpoint leave the log: those after the latest one it kept, of each module,
     // excluding records spliced in by committed compiler worker jobs from earlier commands.
     let (removed, worker_kept): (Vec<std::rc::Rc<Logged>>, Vec<(String, std::rc::Rc<Logged>)>) = RECORDS.with(|r| {
@@ -883,7 +957,7 @@ pub(in crate::elab) fn restore_environment<C: Core>(saved: &EnvironmentCheckpoin
         let mut removed = Vec::new();
         let mut worker_kept = Vec::new();
         for (module, log) in current.iter() {
-            let saved_log = saved.records.get(module);
+            let saved_log = shifted_saved_records.get(module);
             let kept = saved_log.and_then(|l| l.entries.last()).map_or(0, |l| l.id);
             for l in log.entries.iter().rev().take_while(|l| l.id > kept) {
                 if compile_job::is_worker_record_id(l.id) {
@@ -903,19 +977,33 @@ pub(in crate::elab) fn restore_environment<C: Core>(saved: &EnvironmentCheckpoin
         }
         (removed, worker_kept)
     });
-    let mut restored_records = saved.records.clone();
+    let mut restored_records = shifted_saved_records;
+    let mut touched_modules: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
     for (module, entry) in worker_kept {
-        let log = restored_records.entry(module).or_default();
+        let log = restored_records.entry(module.clone()).or_default();
         let pos = log.entries.binary_search_by_key(&entry.id, |e| e.id).unwrap_or_else(|i| i);
         if log.entries.get(pos).is_none_or(|e| e.id != entry.id) {
             log.last = log.last.max(entry.id as usize);
             log.note_record(&entry.record, entry.id as usize);
             log.entries.insert(pos, entry);
+            touched_modules.insert(module);
+        }
+    }
+    if !touched_modules.is_empty() {
+        let rev = RECORD_REVISION.get();
+        for module in touched_modules {
+            if let Some(log) = restored_records.get_mut(&module) {
+                let next_rev = rev.max(log.last);
+                if next_rev > rev {
+                    RECORD_REVISION.set(next_rev);
+                }
+                log.key = RecordKey { count: log.entries.len(), revision: next_rev };
+            }
         }
     }
     RECORDS.with(|r| r.replace(restored_records));
     let Some(m) = &mut entered else { return };
-    env::restore_checkpoint(&mut m.rt.host.exts, saved.runtime.as_ref().map(|(view, _)| view));
+    env::restore_checkpoint(&mut m.rt.host.exts, shifted_saved_view.as_ref());
     if let Some(first) = removed.iter().map(|l| l.id as usize).min() {
         env::rewind_versions(&mut m.rt.host.exts, first);
     }
@@ -958,6 +1046,9 @@ thread_local! {
     /// The records of a file build's own modules whose entries the module states of extensions take (simp sets,
     /// `grind`, `ext`, …), by module, in the order the modules added them.
     static RECORD_REVISION: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Record-ID shifts `(old_ceiling, shift)` performed when a late worker batch exceeded its stride gap, applied
+    /// lazily to any live `EnvironmentCheckpoint` taken before the shift.
+    static RECORD_SHIFTS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The meta layer's current constants epoch, which the records logged now are taken at.
     static LOG_EPOCH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static RECORDS: std::cell::RefCell<Records> = std::cell::RefCell::new(Records::default());
@@ -1035,26 +1126,34 @@ fn splice_records_after_with_stride(
         let start_id = prev_id.max(base) + 1;
         let end_id = start_id + batch.len();
         let mut shifted = None;
-        if pos < log.entries.len() && end_id > ceiling {
+        if end_id > ceiling {
             let extra_strides = ((end_id - ceiling) + stride - 1) / stride;
             let shift = extra_strides * stride;
-            let mut next_entries = im::Vector::new();
-            for (idx, l) in log.entries.iter().enumerate() {
-                if idx < pos {
-                    next_entries.push_back(l.clone());
-                } else {
-                    let moved = std::rc::Rc::new(Logged {
-                        id: l.id + shift as u64,
-                        record: l.record.clone(),
-                        layer: l.layer,
-                        epoch: l.epoch,
-                        lean_entries: l.lean_entries.clone(),
-                    });
-                    next_entries.push_back(moved);
+            if pos < log.entries.len() {
+                let mut next_entries = im::Vector::new();
+                for (idx, l) in log.entries.iter().enumerate() {
+                    if idx < pos {
+                        next_entries.push_back(l.clone());
+                    } else {
+                        let moved = std::rc::Rc::new(Logged {
+                            id: l.id + shift as u64,
+                            record: l.record.clone(),
+                            layer: l.layer,
+                            epoch: l.epoch,
+                            lean_entries: l.lean_entries.clone(),
+                        });
+                        next_entries.push_back(moved);
+                    }
                 }
+                log.entries = next_entries;
             }
-            log.entries = next_entries;
-            RECORD_REVISION.set(RECORD_REVISION.get() + shift);
+            let cur_rev = RECORD_REVISION.get();
+            if cur_rev >= ceiling {
+                RECORD_REVISION.set(cur_rev + shift);
+            } else {
+                RECORD_REVISION.set((ceiling + shift).max(cur_rev));
+            }
+            RECORD_SHIFTS.with(|sh| sh.borrow_mut().push((ceiling, shift)));
             shifted = Some((ceiling, shift));
         }
         let mut inserted = Vec::with_capacity(batch.len());
@@ -1174,6 +1273,16 @@ pub fn drop_records(module: &str) {
             *log = RecordLog { key: RecordKey { count: 0, revision }, last: 0, last_by_bucket: [0; records::RECORD_BUCKET_COUNT], entries: im::Vector::new() };
         }
     });
+    RECORD_SHIFTS.with(|s| s.borrow_mut().clear());
+}
+
+pub(in crate::elab::lean_meta) fn clear_record_shifts() {
+    RECORD_SHIFTS.with(|s| s.borrow_mut().clear());
+}
+
+#[cfg(test)]
+pub(in crate::elab::lean_meta) fn record_log_key(module: &str) -> (usize, usize) {
+    RECORDS.with(|r| r.borrow().get(module).map_or((0, 0), |l| (l.key.count, l.key.revision)))
 }
 
 /// Take up what Lean code changed in the extensions of the environment it ran in, from `env0_root` to `env1` (borrowed):

@@ -63,6 +63,7 @@ impl Seed {
     /// [`Seed::take`].
     pub(super) fn start(self, e: &mut crate::elab::Elab<crate::meta::Meta>) {
         let runtime = ProofRuntime::capture(e).expect("the command thread's Lean runtime");
+        let verified_fns = runtime.verified_fn_count() as u32;
         let started = Instant::now();
         let before = super::driver::resident();
         let (jobs, requests) = std::sync::mpsc::channel::<Request>();
@@ -75,6 +76,7 @@ impl Seed {
             let _ = jobs.send((job, result));
             reply
         })));
+        crate::elab::lean_meta::set_compile_worker_known_fns(verified_fns);
         RUNNING.with(|r| *r.borrow_mut() = Some((started, worker)));
     }
 
