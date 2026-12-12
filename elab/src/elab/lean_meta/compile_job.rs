@@ -295,9 +295,6 @@ struct Queue {
     /// The command thread compiled after the worker had, or a worker/commit error occurred: the rest of the module's
     /// compiles stay on the command thread.
     stopped: bool,
-    /// Nesting depth inside `with_discarded_environment` (e.g. `example`): compiles run inline on the command thread
-    /// and are discarded at exit, leaving the worker in sync.
-    discarded_depth: usize,
     mark: ModuleMark,
     /// Latest `RECORDS` revision sent to the worker.
     record_rev_mark: usize,
@@ -382,6 +379,9 @@ thread_local! {
     /// Fast-path flag: true only when a compiler worker is attached or worker poison-read checks are active.
     /// Avoids TLS `RefCell` borrows on extension reads and heartbeat checks for modules that never spawn a worker.
     static QUEUE_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Nesting depth inside `with_discarded_environment` (e.g. `example`): tracked even while a lazy seed is parked
+    /// so discarded inline compiles neither start the persistent worker nor leak state across restore.
+    static DISCARDED_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Worker-side cumulative `(command, extra_beats, extra_rem)` for consecutive compile batches of one command
     /// that were dispatched without flushing between them.
     static WORKER_SAME_CMD_HB: std::cell::Cell<(usize, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
@@ -397,6 +397,11 @@ fn set_queue_active(active: bool) {
     QUEUE_ACTIVE.with(|a| a.set(active));
 }
 
+#[inline(always)]
+fn discarded_depth() -> usize {
+    DISCARDED_DEPTH.with(std::cell::Cell::get)
+}
+
 /// Deterministic thresholds (in raw `IO.getNumHeartbeats` units; ~532 instr/beat) for spawning a lazy compiler
 /// worker mid-module: a module must have both a heavy compile batch (>= ~0.4–0.5s) and substantial elaboration work
 /// (>= ~0.25s) so small modules and pure-compile wrappers pay zero startup or memory overhead.
@@ -406,6 +411,7 @@ const LAZY_MIN_ELAB_HB: u64 = 2_000_000;
 /// Give the module's compiles to `worker` (`None`: no worker).
 pub(crate) fn set_worker(worker: Option<Worker>) {
     set_queue_active(worker.is_some());
+    DISCARDED_DEPTH.with(|d| d.set(0));
     QUEUE.with(|q| *q.borrow_mut() = Queue { worker, ..Queue::default() });
     super::clear_record_shifts();
 }
@@ -413,6 +419,7 @@ pub(crate) fn set_worker(worker: Option<Worker>) {
 /// Initialize per-module compile-worker tracking once the module's imports are loaded.
 pub(crate) fn begin_module(e: &mut Elab<NativeMeta>, lazy_eligible: bool) {
     set_queue_active(false);
+    DISCARDED_DEPTH.with(|d| d.set(0));
     let module_start_hb = e.m.heartbeats();
     let initial_ext_count = Meta::enter(e)
         .and_then(|mut meta| env::registered_extensions(&mut meta.rt).ok())
@@ -448,9 +455,12 @@ pub(crate) fn set_worker_known_fns(n: u32) {
 /// After an inline compile batch completes without a worker yet: spawn the module's lazy worker if this module has
 /// crossed the deterministic heavy-compile + substantial-elaboration thresholds.
 pub(super) fn note_inline_compile<C: Core>(e: &mut Elab<C>, job_compile_hb: u64, inline_carried: &FxHashSet<usize>) {
+    if discarded_depth() > 0 {
+        return;
+    }
     let check = QUEUE.with(|q| {
         let mut q = q.borrow_mut();
-        if q.worker.is_some() || !q.lazy_eligible || q.stopped || q.discarded_depth > 0 {
+        if q.worker.is_some() || !q.lazy_eligible || q.stopped {
             return None;
         }
         // Record every extension (including anonymous non-persistent compiler caches) modified by earlier inline
@@ -576,10 +586,10 @@ pub(super) fn is_worker_record_id(id: u64) -> bool {
 /// Re-apply any prior-command compile states committed after `since_epoch` following a backtracking
 /// `restore_environment` (never while inside a discarded environment branch).
 pub(super) fn reinstall_committed_since<C: Core>(rt: &mut Rt<MetaHost<C>>, since_epoch: u64) {
-    if !queue_active() { return; }
+    if !queue_active() || discarded_depth() > 0 { return; }
     QUEUE.with(|q| {
         let q = q.borrow();
-        if q.discarded_depth > 0 || q.commit_epoch == since_epoch {
+        if q.commit_epoch == since_epoch {
             return;
         }
         for cs in q.committed_states.values() {
@@ -591,41 +601,32 @@ pub(super) fn reinstall_committed_since<C: Core>(rt: &mut Rt<MetaHost<C>>, since
 }
 
 /// RAII guard for `with_discarded_environment`.
-pub(in crate::elab) struct DiscardedGuard {
-    active: bool,
-}
+pub(in crate::elab) struct DiscardedGuard(());
 
 impl Drop for DiscardedGuard {
     fn drop(&mut self) {
-        if self.active {
-            QUEUE.with(|q| {
-                let mut q = q.borrow_mut();
-                q.discarded_depth = q.discarded_depth.saturating_sub(1);
-            });
-        }
+        DISCARDED_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
     }
 }
 
-/// Before entering `with_discarded_environment` (e.g. `example`): flush pending worker jobs so the checkpoint
-/// captures all prior commands' committed states, then mark the branch discarded so its compiles run inline and
-/// leave the worker untouched.
+/// Before entering `with_discarded_environment` (e.g. `example`): flush pending jobs on an already-running worker
+/// so the checkpoint captures all prior commands' committed states, then track the discarded scope depth (even while
+/// a lazy seed is still parked) so its compiles run inline and leave the worker and parked seed untouched.
 pub(in crate::elab) fn enter_discarded_environment<C: Core>(e: &mut Elab<C>) -> R<DiscardedGuard> {
-    if !queue_active() { return Ok(DiscardedGuard { active: false }); }
-    let active = QUEUE.with(|q| {
-        let q = q.borrow();
-        q.worker.is_some() && !q.stopped
-    });
-    if !active {
-        return Ok(DiscardedGuard { active: false });
+    let outer = discarded_depth();
+    if outer == 0 && queue_active() {
+        let active = QUEUE.with(|q| {
+            let q = q.borrow();
+            q.worker.is_some() && !q.stopped
+        });
+        if active
+            && let Some(e) = (e as &mut dyn std::any::Any).downcast_mut::<Elab<NativeMeta>>()
+        {
+            flush_into_command_messages(e)?;
+        }
     }
-    let outer = QUEUE.with(|q| q.borrow().discarded_depth);
-    if outer == 0
-        && let Some(e) = (e as &mut dyn std::any::Any).downcast_mut::<Elab<NativeMeta>>()
-    {
-        flush_into_command_messages(e)?;
-    }
-    QUEUE.with(|q| q.borrow_mut().discarded_depth += 1);
-    Ok(DiscardedGuard { active: true })
+    DISCARDED_DEPTH.with(|d| d.set(d.get() + 1));
+    Ok(DiscardedGuard(()))
 }
 
 fn meta_err(Trap(t): Trap) -> crate::meta::Ex {
@@ -637,10 +638,11 @@ pub(super) fn on_worker<C: Core>(e: &mut Elab<C>, groups: &[CompileGroup], inlin
     recovering: bool) -> R<bool> {
     if !queue_active() { return Ok(false); }
     check_deferred_error()?;
-    let (has_worker, started, stopped, discarded, same_cmd_pending) = QUEUE.with(|q| {
+    let discarded = discarded_depth() > 0;
+    let (has_worker, started, stopped, same_cmd_pending) = QUEUE.with(|q| {
         let q = q.borrow();
         let same_cmd = q.pending.iter().any(|p| p.command == q.command);
-        (q.worker.is_some(), q.started, q.stopped, q.discarded_depth > 0, same_cmd)
+        (q.worker.is_some(), q.started, q.stopped, same_cmd)
     });
     if !has_worker || stopped || discarded {
         return Ok(false);
@@ -1845,6 +1847,50 @@ mod tests {
 
     fn elab() -> Elab<NativeMeta> {
         Elab::new(NativeMeta::new(Store::empty(), Env::new(Vec::new()), Default::default()))
+    }
+
+    #[test]
+    fn discarded_environment_tracks_nested_depth_for_parked_lazy_seed() {
+        let mut el = elab();
+        begin_module(&mut el, true);
+        assert!(!queue_active());
+        assert_eq!(discarded_depth(), 0);
+        let carried: FxHashSet<usize> = [7usize, 42usize].into_iter().collect();
+        {
+            let _outer = enter_discarded_environment(&mut el).expect("outer discarded");
+            assert_eq!(discarded_depth(), 1);
+            {
+                let _inner = enter_discarded_environment(&mut el).expect("inner discarded");
+                assert_eq!(discarded_depth(), 2);
+                note_inline_compile(&mut el, LAZY_SINGLE_JOB_HB + 1, &carried);
+                QUEUE.with(|q| {
+                    let q = q.borrow();
+                    assert!(q.worker.is_none());
+                    assert!(q.lazy_eligible);
+                    assert!(q.changed.is_empty());
+                    assert_eq!(q.inline_compile_hb, 0);
+                });
+            }
+            assert_eq!(discarded_depth(), 1);
+            note_inline_compile(&mut el, LAZY_SINGLE_JOB_HB + 1, &carried);
+            QUEUE.with(|q| {
+                let q = q.borrow();
+                assert!(q.worker.is_none());
+                assert!(q.lazy_eligible);
+                assert!(q.changed.is_empty());
+                assert_eq!(q.inline_compile_hb, 0);
+            });
+        }
+        assert_eq!(discarded_depth(), 0);
+        note_inline_compile(&mut el, 123, &carried);
+        QUEUE.with(|q| {
+            let q = q.borrow();
+            assert!(q.worker.is_none());
+            assert!(q.lazy_eligible);
+            assert!(q.changed.contains(&7) && q.changed.contains(&42));
+            assert_eq!(q.inline_compile_hb, 123);
+        });
+        set_worker(None);
     }
 
     #[test]
