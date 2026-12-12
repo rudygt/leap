@@ -2776,28 +2776,11 @@ impl<H: Host> Rt<H> {
         let b = self.entry.base.len();
         let po = self.entry.pub_own_len;
         let z = self.entry.zygote_own.len();
-        let mut to_const = Vec::new();
-        for (&id32, &entry) in &self.entry.overrides {
-            let id = id32 as usize;
-            match entry {
-                Entry::Const(v) if v != 0 && v & 1 == 0 => {
-                    if self.fns[id].head.as_ref().is_some_and(|h| h.ret.is_obj()) {
-                        crate::obj::freeze_persistent(std::ptr::with_exposed_provenance_mut(v as usize), visited);
-                    }
-                }
-                Entry::ConstShared(v) if v != 0 && v & 1 == 0 => {
-                    if Self::freeze_const_shared(v, visited) {
-                        to_const.push((id, v));
-                    }
-                }
-                _ => {}
-            }
-        }
-        let prev_frozen = self.entry.frozen_pub_own;
-        for (ci, chunk) in self.entry.pub_own[prev_frozen..].iter().enumerate() {
-            let chunk_base = b + (prev_frozen + ci) * 64;
-            for (off, &entry) in chunk.iter().enumerate() {
-                let id = chunk_base + off;
+        let to_const = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            let mut to_const = Vec::new();
+            for (&id32, &entry) in &self.entry.overrides {
+                let id = id32 as usize;
                 match entry {
                     Entry::Const(v) if v != 0 && v & 1 == 0 => {
                         if self.fns[id].head.as_ref().is_some_and(|h| h.ret.is_obj()) {
@@ -2812,34 +2795,36 @@ impl<H: Host> Rt<H> {
                     _ => {}
                 }
             }
-        }
-        self.entry.frozen_pub_own = self.entry.pub_own.len();
-        for (off, &entry) in self.entry.own.iter().enumerate() {
-            let id = b + po + z + off;
-            match entry {
-                Entry::Const(v) if v != 0 && v & 1 == 0 => {
-                    if self.fns[id].head.as_ref().is_some_and(|h| h.ret.is_obj()) {
-                        crate::obj::freeze_persistent(std::ptr::with_exposed_provenance_mut(v as usize), visited);
+            let prev_frozen = self.entry.frozen_pub_own;
+            for (ci, chunk) in self.entry.pub_own[prev_frozen..].iter().enumerate() {
+                let chunk_base = b + (prev_frozen + ci) * 64;
+                for (off, &entry) in chunk.iter().enumerate() {
+                    let id = chunk_base + off;
+                    match entry {
+                        Entry::Const(v) if v != 0 && v & 1 == 0 => {
+                            if self.fns[id].head.as_ref().is_some_and(|h| h.ret.is_obj()) {
+                                crate::obj::freeze_persistent(std::ptr::with_exposed_provenance_mut(v as usize), visited);
+                            }
+                        }
+                        Entry::ConstShared(v) if v != 0 && v & 1 == 0 => {
+                            if Self::freeze_const_shared(v, visited) {
+                                to_const.push((id, v));
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                Entry::ConstShared(v) if v != 0 && v & 1 == 0 => {
-                    if Self::freeze_const_shared(v, visited) {
-                        to_const.push((id, v));
-                    }
-                }
-                _ => {}
             }
-        }
-        let dirty_static = self.entry.zygote_static.drain_dirty();
-        for id in dirty_static {
-            if let Some(se) = self.entry.zygote_static.get(id) {
-                match se {
-                    StaticEntry::Const(v) if v != 0 && v & 1 == 0 => {
+            self.entry.frozen_pub_own = self.entry.pub_own.len();
+            for (off, &entry) in self.entry.own.iter().enumerate() {
+                let id = b + po + z + off;
+                match entry {
+                    Entry::Const(v) if v != 0 && v & 1 == 0 => {
                         if self.fns[id].head.as_ref().is_some_and(|h| h.ret.is_obj()) {
                             crate::obj::freeze_persistent(std::ptr::with_exposed_provenance_mut(v as usize), visited);
                         }
                     }
-                    StaticEntry::ConstShared(v) if v != 0 && v & 1 == 0 => {
+                    Entry::ConstShared(v) if v != 0 && v & 1 == 0 => {
                         if Self::freeze_const_shared(v, visited) {
                             to_const.push((id, v));
                         }
@@ -2847,7 +2832,26 @@ impl<H: Host> Rt<H> {
                     _ => {}
                 }
             }
-        }
+            let dirty_static = self.entry.zygote_static.drain_dirty();
+            for id in dirty_static {
+                if let Some(se) = self.entry.zygote_static.get(id) {
+                    match se {
+                        StaticEntry::Const(v) if v != 0 && v & 1 == 0 => {
+                            if self.fns[id].head.as_ref().is_some_and(|h| h.ret.is_obj()) {
+                                crate::obj::freeze_persistent(std::ptr::with_exposed_provenance_mut(v as usize), visited);
+                            }
+                        }
+                        StaticEntry::ConstShared(v) if v != 0 && v & 1 == 0 => {
+                            if Self::freeze_const_shared(v, visited) {
+                                to_const.push((id, v));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            to_const
+        };
         for (id, v) in to_const {
             self.entry.set(id, Entry::Const(v));
         }

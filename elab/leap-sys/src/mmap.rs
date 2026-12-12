@@ -244,6 +244,17 @@ pub fn map_shared_file_slice(key: SharedFileKey, path: &Path, offset: usize, len
     Ok(entry.slice)
 }
 
+/// Release clean pages of all cached read-only shared file slices (`MADV_DONTNEED`) so
+/// long-lived threaded builds do not accumulate gigabytes of resident file PTEs in PSS.
+pub fn release_shared_file_slice_pages() {
+    if let Some(table) = SHARED_FILE_SLICES.get() {
+        let guard = table.read().unwrap_or_else(|e| e.into_inner());
+        for entry in guard.values() {
+            let _ = release_mmap_pages(&entry._mmap);
+        }
+    }
+}
+
 /// Unmap every cached shared file slice (called at build end after all module threads have joined).
 pub fn drain_shared_file_slices() {
     if let Some(table) = SHARED_FILE_SLICES.get() {

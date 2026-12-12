@@ -244,7 +244,7 @@ pub struct ModuleArena {
     mappings: std::sync::Arc<std::sync::Mutex<Vec<(usize, usize)>>>,
 }
 
-const MAX_POOLED_MODULE_ARENAS: usize = 10;
+const MAX_POOLED_MODULE_ARENAS: usize = 8;
 
 static MODULE_ARENA_POOL: std::sync::Mutex<Vec<ModuleArena>> = std::sync::Mutex::new(Vec::new());
 

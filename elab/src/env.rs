@@ -595,6 +595,18 @@ pub(crate) struct Walk {
 const ZYGOTE_CONST_BASE: usize = 0x5c00_0000_0000;
 const ZYGOTE_CONST_CAP: usize = 16 << 30;
 
+static ZYGOTE_CONST_ARENA: OnceLock<std::sync::Mutex<Result<lean_rt::region::RegionArena, ()>>> = OnceLock::new();
+
+fn release_zygote_const_pack_pages() -> bool {
+    let Some(mu) = ZYGOTE_CONST_ARENA.get() else { return false };
+    let Ok(guard) = mu.lock() else { return false };
+    let Ok(arena) = guard.as_ref() else { return false };
+    if let Some(range) = arena.used_range() {
+        range.release_pages();
+    }
+    true
+}
+
 fn zygote_const_append(file: &std::fs::File, offset: usize, len: usize) -> Option<&'static [u8]> {
     if crate::build::recovery::in_lane()
         || !crate::elab::lean_meta::is_multi_module_build()
@@ -602,8 +614,7 @@ fn zygote_const_append(file: &std::fs::File, offset: usize, len: usize) -> Optio
     {
         return None;
     }
-    static ARENA: OnceLock<std::sync::Mutex<Result<lean_rt::region::RegionArena, ()>>> = OnceLock::new();
-    let mu = ARENA.get_or_init(|| {
+    let mu = ZYGOTE_CONST_ARENA.get_or_init(|| {
         let _host = leap_sys::allocator::enter_process_heap();
         let dir = crate::elab::lean_meta::cache_dir().join("region-packs");
         std::sync::Mutex::new(lean_rt::region::RegionArena::open_bytes(&dir, ZYGOTE_CONST_BASE, ZYGOTE_CONST_CAP)
@@ -1027,12 +1038,15 @@ impl MappedModule {
     }
 
     /// Release clean mapped `Section::Constants` pages from this process's page tables (`MADV_DONTNEED`).
-    pub(crate) fn release_pages(&self) {
+    pub(crate) fn release_pages(&self, skip_arena: bool) {
         let slice = match &self.backing {
             MappedBacking::Eager(s) => Some(s),
             MappedBacking::Deferred { slice, .. } => slice.get(),
         };
         if let Some(s) = slice {
+            if skip_arena && matches!(s, MappedSlice::Arena(_)) {
+                return;
+            }
             s.release_pages();
         }
     }
@@ -2448,8 +2462,9 @@ impl Env {
     }
     /// Release clean file-backed `Section::Constants` pages across all mapped modules from this process's page tables.
     pub(crate) fn release_mapped_pages(&self) {
+        let pack_released = release_zygote_const_pack_pages();
         for m in self.mapped.iter() {
-            m.release_pages();
+            m.release_pages(pack_released);
         }
     }
     /// The constant at mapped `(module, row)` without its type or value, with its value's node, decoded for one read and

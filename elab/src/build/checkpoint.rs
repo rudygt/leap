@@ -1065,11 +1065,15 @@ impl<'a> Zygote<'a> {
             self.cx.e.m.info.prepare_for_fork(&self.cx.e.m.st.names);
             self.info_dirty = false;
         }
-        if installed && !leap_sys::allocator::threads_mode() && self.installed_count / 200 > installed_before / 200 {
+        let release_stride = if leap_sys::allocator::threads_mode() { 500 } else { 200 };
+        if installed && self.installed_count / release_stride > installed_before / release_stride {
             crate::elab::lean_meta::release_image_pages(&mut self.cx.e);
             self.cx.e.m.st.ex.release_file_pages();
             self.cx.e.m.env.release_mapped_pages();
-            if !restaged_heap {
+            if leap_sys::allocator::threads_mode() {
+                leap_sys::mmap::release_shared_file_slice_pages();
+                lean_rt::region::release_shared_region_pages();
+            } else if !restaged_heap {
                 crate::elab::return_freed_memory();
             }
         }

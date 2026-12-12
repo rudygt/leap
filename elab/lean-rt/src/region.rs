@@ -79,6 +79,9 @@ pub struct RegionRange {
 
 impl RegionRange {
     pub fn size(self) -> usize { self.size }
+    pub fn contains(self, begin: usize, size: usize) -> bool {
+        begin >= self.begin && begin.saturating_add(size) <= self.begin.saturating_add(self.size)
+    }
     fn advise(self, advice: libc::c_int) {
         // SAFETY: constructed only from an un-displaced permanent `Region` (`begin == base`, `size > 0`).
         unsafe { libc::madvise(self.begin as *mut libc::c_void, self.size, advice); }
@@ -261,6 +264,17 @@ static SHARED_REGIONS: std::sync::OnceLock<std::sync::RwLock<rustc_hash::FxHashM
 // concurrently by all module threads until `drain_shared_regions` after all module threads join.
 unsafe impl Send for Region {}
 unsafe impl Sync for Region {}
+
+/// Release clean pages of all un-displaced read-only shared regions (`MADV_DONTNEED`) so
+/// long-lived threaded builds do not accumulate resident file PTEs in PSS.
+pub fn release_shared_region_pages() {
+    if let Some(table) = SHARED_REGIONS.get() {
+        let guard = table.read().unwrap_or_else(|e| e.into_inner());
+        for r in guard.values() {
+            r.release_pages();
+        }
+    }
+}
 
 /// Unmap all module-shared compacted regions cached by [`map_section_cached`] (called at build end after
 /// every module thread has joined).

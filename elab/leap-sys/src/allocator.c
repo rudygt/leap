@@ -42,6 +42,7 @@ void leap_configure_build_allocator(void) {
 #define SLAB_NUM_SMALL     21
 #define SLAB_NUM_LARGE     18  // 2^0 .. 2^17 chunks (64 KiB .. 8 GiB)
 #define SLAB_LARGE_TAG     32u
+#define SLAB_FREE_ADVISED_TAG 254u
 #define SLAB_FREE_TAG      255u
 #define SLAB_MAX_CHUNKS    131072u  // 8 GiB / 64 KiB
 #define SLAB_STATE_BYTES   (48ULL * SLAB_CHUNK_BYTES)  // 3 MiB virtual (zero-filled on demand)
@@ -1359,6 +1360,32 @@ static void seal_sub_huge(uintptr_t* cursor, uintptr_t* committed, uintptr_t* se
     if (collapse_to > *collapsed) *collapsed = collapse_to;
 }
 
+// Batch-reclaim unadvised free chunks (`bucket < 4`, 64 KiB..512 KiB) in `priv_arena` or `proc_arena`
+// whose per-free `MADV_DONTNEED` was skipped in threads mode to avoid TLB shootdowns on every free.
+// Because `large_free_idx[b]` is a LIFO stack pushed with `SLAB_FREE_TAG` and swept from index `keep`
+// onward to `SLAB_FREE_ADVISED_TAG`, every node after the first `SLAB_FREE_ADVISED_TAG` is already
+// advised, keeping each sweep O(newly freed chunks).
+static void slab_advise_free_lists(uintptr_t base) {
+    if (base == 0) return;
+    SlabState* st = (SlabState*)base;
+    pthread_mutex_lock(&st->lock);
+    for (uint32_t bucket = 0; bucket < 4; bucket++) {
+        uint32_t keep = (bucket == 0) ? 4u : 2u;
+        uint32_t idx = st->large_free_idx[bucket];
+        for (uint32_t skipped = 0; skipped < keep && idx != 0; skipped++) {
+            idx = st->chunk_meta[idx].next_idx;
+        }
+        size_t total = (1ULL << bucket) << 16;
+        while (idx != 0 && st->chunk_tag[idx] == SLAB_FREE_TAG) {
+            uintptr_t slab_addr = base + ((uintptr_t)idx << 16);
+            (void)madvise((void*)slab_addr, total, MADV_DONTNEED);
+            st->chunk_tag[idx] = SLAB_FREE_ADVISED_TAG;
+            idx = st->chunk_meta[idx].next_idx;
+        }
+    }
+    pthread_mutex_unlock(&st->lock);
+}
+
 static void pub_drain_reclaimable(SlabState* st, bool force) {
     if (st == NULL || pub_base == 0) return;
     uint64_t oldest = pub_shared_addr_space ? pub_load_oldest_reader_epoch() : UINT64_MAX;
@@ -1463,6 +1490,11 @@ static void pub_drain_reclaimable(SlabState* st, bool force) {
             }
         }
         st->pending_bulk_count = keep;
+    }
+    // 4. In threads mode, batch-advise excess free chunks in `priv_arena` and `proc_arena`.
+    if (pub_shared_addr_space) {
+        slab_advise_free_lists(priv_base);
+        slab_advise_free_lists(proc_base);
     }
 }
 
@@ -1951,7 +1983,7 @@ void leap_allocator_module_arena_reset(uintptr_t base, uintptr_t end) {
     }
     pthread_mutex_init(&st->lock, NULL);
     st->cursor = data_start;
-    uintptr_t warm_end = data_start + (4ULL << 20);
+    uintptr_t warm_end = data_start + (1ULL << 20);
     if (old_cursor > warm_end) {
         uintptr_t hi = old_cursor > end ? end : old_cursor;
         (void)madvise((void*)warm_end, hi - warm_end, MADV_DONTNEED);

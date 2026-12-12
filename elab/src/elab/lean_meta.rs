@@ -3177,10 +3177,14 @@ pub fn release_image_pages<C: Core>(e: &mut Elab<C>) {
     let Some(meta) = Meta::enter(e) else { return };
     image_index::release_ir_pages(&meta.rt.host.im);
     image_index::release_entries_pages(&meta.rt.host.im);
-    image_index::release_regions(meta.rt.host.exts.mapped_build_regions().iter());
-    if let Some(range) = env::zygote_pack_used_range() {
+    let pack = env::zygote_pack_used_range();
+    if let Some(range) = pack {
         range.release_pages();
     }
+    image_index::release_regions(
+        meta.rt.host.exts.mapped_build_regions().iter()
+            .filter(|r| !pack.is_some_and(|p| p.contains(r.begin, r.size))),
+    );
 }
 
 /// A process forked from the build's zygote: record what it learns about the runtime's functions (`lean_rt::learned`).
