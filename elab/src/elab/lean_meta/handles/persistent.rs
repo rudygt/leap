@@ -5,7 +5,7 @@ use rustc_hash::FxHashMap;
 
 use std::cell::Cell;
 
-const WORD_CACHE_LEN: usize = 256;
+const WORD_CACHE_LEN: usize = 512;
 
 pub(super) struct Persistent {
     base_pages: FxHashMap<usize, [u64; 8]>,
@@ -65,14 +65,21 @@ impl Persistent {
     #[inline(always)]
     pub(super) fn contains(&self, address: usize) -> bool {
         debug_assert_eq!(address & 7, 0);
-        let has_pub = self.pub_pages[0].is_some() || self.pub_pages[1].is_some() || self.pub_pages[2].is_some();
-        if self.pages.is_empty() && self.zygote_pages.is_empty() && !has_pub && self.base_pages.is_empty() { return false; }
         let word_key = address >> 9;
         let mask = 1u64 << ((address >> 3) & 63);
         let slot = word_key & (WORD_CACHE_LEN - 1);
         let (ck, cw) = self.word_cache[slot].get();
         if ck == word_key {
             return (cw & mask) != 0;
+        }
+        self.contains_slow(address, word_key, mask, slot)
+    }
+
+    #[inline(never)]
+    fn contains_slow(&self, address: usize, word_key: usize, mask: u64, slot: usize) -> bool {
+        let is_lane = leap_sys::allocator::is_lane_ptr(address as *const u8);
+        if is_lane && self.pages.is_empty() {
+            return false;
         }
         let page_key = address >> 12;
         if page_key == self.miss0.get() || page_key == self.miss1.get() { return false; }
@@ -84,7 +91,7 @@ impl Persistent {
             found_page = true;
         }
         // Post-fork lane allocations can never appear in pre-fork base/pub/zygote page maps.
-        if !leap_sys::allocator::is_lane_ptr(address as *const u8) {
+        if !is_lane {
             if !self.base_pages.is_empty() && let Some(page) = self.base_pages.get(&page_key) {
                 combined |= page[word_idx];
                 found_page = true;

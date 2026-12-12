@@ -492,6 +492,10 @@ impl Meta {
             info.simp_sets = self.info.simp_sets.clone();
             info.simp_data = self.info.simp_data.clone();
             info.inst_trie = self.info.inst_trie.clone();
+            self.info.index_namespaces();
+            info.namespace_heads = self.info.namespace_heads.clone();
+            info.namespace_links = self.info.namespace_links.clone();
+            info.namespace_indexed = self.info.namespace_indexed;
             info.classes = self.info.classes.clone();
             info.structures = self.info.structures.clone();
             info.aux_parent_projections = self.info.aux_parent_projections.clone();

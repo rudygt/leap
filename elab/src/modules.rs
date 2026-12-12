@@ -2032,34 +2032,43 @@ impl Modules {
             }
         }
         let n = self.imports.len();
-        let mut seen = vec![0u8; n];
-        let mut touched = Vec::new();
-        let mut stack = Vec::new();
-        let bit = state_bit(level, exported);
-        seen[m as usize] = bit;
-        touched.push(m);
-        stack.push((m, level, exported));
-        while let Some((u, lvl, exp)) = stack.pop() {
-            for i in &self.imports[u as usize] {
-                let Some(child_lvl) = lvl.through(i) else { continue };
-                let child_exp = exp && lvl != ImportAccess::Legacy && i.public;
-                let b = state_bit(child_lvl, child_exp);
-                let slot = &mut seen[i.module as usize];
-                if *slot & b != 0 { continue; }
-                if *slot == 0 { touched.push(i.module); }
-                *slot |= b;
-                stack.push((i.module, child_lvl, child_exp));
+        let (seen, touched) = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            let mut seen = vec![0u8; n];
+            let mut touched = Vec::new();
+            let mut stack = Vec::new();
+            let bit = state_bit(level, exported);
+            seen[m as usize] = bit;
+            touched.push(m);
+            stack.push((m, level, exported));
+            while let Some((u, lvl, exp)) = stack.pop() {
+                for i in &self.imports[u as usize] {
+                    let Some(child_lvl) = lvl.through(i) else { continue };
+                    let child_exp = exp && lvl != ImportAccess::Legacy && i.public;
+                    let b = state_bit(child_lvl, child_exp);
+                    let slot = &mut seen[i.module as usize];
+                    if *slot & b != 0 { continue; }
+                    if *slot == 0 { touched.push(i.module); }
+                    *slot |= b;
+                    stack.push((i.module, child_lvl, child_exp));
+                }
             }
-        }
+            (seen, touched)
+        };
         let max_u = touched.iter().copied().max().unwrap_or(m) as usize;
-        let mut access = vec![0u64; max_u / 32 + 1];
-        let mut public = Vec::new();
-        if exported {
-            let max_pub = touched.iter().copied()
-                .filter(|&u| seen[u as usize] & ((1 << 1) | (1 << 3) | (1 << 5)) != 0)
-                .max().unwrap_or(m) as usize;
-            public.resize(max_pub / 64 + 1, 0);
-        }
+        let routing = leap_sys::allocator::zygote_routing();
+        let (mut access, mut public) = {
+            let _dense = routing.then(leap_sys::allocator::enter_zygote_dense);
+            let access = vec![0u64; max_u / 32 + 1];
+            let mut public = Vec::new();
+            if exported {
+                let max_pub = touched.iter().copied()
+                    .filter(|&u| seen[u as usize] & ((1 << 1) | (1 << 3) | (1 << 5)) != 0)
+                    .max().unwrap_or(m) as usize;
+                public.resize(max_pub / 64 + 1, 0);
+            }
+            (access, public)
+        };
         for u in touched {
             let mask = seen[u as usize];
             let val: u64 = if mask & ((1 << 2) | (1 << 3) | (1 << 4) | (1 << 5)) != 0 { 3 } else { 1 };
@@ -2068,7 +2077,20 @@ impl Modules {
                 set(&mut public, u);
             }
         }
-        ModuleSet { access: access.into(), exported: public.into(), id: next_module_id() }
+        let mut access: crate::shared::Shared<Vec<u64>> = {
+            let _dense = routing.then(leap_sys::allocator::enter_zygote_dense);
+            access.into()
+        };
+        let mut exported: crate::shared::Shared<Vec<u64>> = {
+            let _dense = routing.then(leap_sys::allocator::enter_zygote_dense);
+            public.into()
+        };
+        if routing {
+            let _dense = leap_sys::allocator::enter_zygote_dense();
+            access.freeze();
+            exported.freeze();
+        }
+        ModuleSet { access, exported, id: next_module_id() }
     }
 }
 

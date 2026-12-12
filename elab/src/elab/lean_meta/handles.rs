@@ -17,7 +17,7 @@ use super::MetaHost;
 mod own;
 mod images;
 mod persistent;
-use images::ImageRanges;
+pub(crate) use images::ImageRanges;
 pub(crate) use own::Objects;
 use super::syntax::{lean_name_owned, native_name_ref};
 use crate::core::Core;
@@ -211,7 +211,7 @@ pub struct Handles {
     durable: persistent::Persistent,
     /// Transient objects visited by the current retention traversal.
     local_durable: rustc_hash::FxHashSet<usize>,
-    images: ImageRanges,
+    pub(crate) images: ImageRanges,
     /// Recent applications of two engine terms, each with the slot of its result's handle in the local or lasting
     /// table. Clear these rows before removing or replacing those handles.
     applications: FxHashMap<(u32, u32), usize>,

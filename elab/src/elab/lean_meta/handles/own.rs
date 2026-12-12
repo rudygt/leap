@@ -269,6 +269,12 @@ impl Published {
         if self.inherited_all_persistent {
             return false;
         }
+        self.contains_inherited_slow(id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn contains_inherited_slow(&self, id: ObjId) -> bool {
         // Post-fork lane allocations can never reside in pre-fork base/pub/zygote sets.
         if leap_sys::allocator::is_lane_ptr(id.addr() as *const u8) {
             return false;
@@ -730,73 +736,156 @@ impl Objects {
         }
     }
 
-    fn record_persistent_graph(
+    /// Certify an already-frozen (`rc == 0`) graph into `persistent`, using the exact same
+    /// immutability rules as `Published::immutable_fresh`. Skips image addresses, already-certified
+    /// persistent addresses, and `priv_arena` addresses; never modifies `Published::nodes`.
+    /// Returns `true` iff `root` itself is certified immutable.
+    fn certify_frozen_graph_into(
         persistent: &mut super::persistent::Persistent,
         root: Ref<'_>,
-        frozen: &rustc_hash::FxHashSet<usize>,
-    ) {
-        if root.is_scalar() || root.ref_count() != 0 {
-            return;
+        images: &mut super::ImageRanges,
+    ) -> bool {
+        if root.is_scalar() {
+            return true;
         }
         let root_addr = root.addr();
+        if images.contains(root_addr) {
+            return true;
+        }
+        if root.ref_count() != 0 {
+            return false;
+        }
+        if persistent.contains(root_addr) {
+            return true;
+        }
         if leap_sys::allocator::is_priv_ptr(root_addr as *const u8) {
-            return;
+            return false;
         }
-        // Always record the published root itself even if it was already persistent before `freeze_root`
-        // ran (and thus absent from `frozen`), then walk only newly-frozen children so we never traverse
-        // into immutable `.olean` image DAGs.
-        if !persistent.insert(root_addr) {
-            return;
-        }
-        let lean_rt::obj::GraphNode::Compound(root_fields) = root.graph_node() else {
-            return;
+        let (mut pending, mut open, mut path) = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            (
+                Vec::<Ref<'_>>::with_capacity(64),
+                Vec::<bool>::with_capacity(64),
+                SmallPath::default(),
+            )
         };
-        if root_fields.is_empty() {
-            return;
-        }
-        let mut todo: Vec<Ref<'_>> = {
-            let _priv = leap_sys::allocator::enter_zygote_private();
-            let mut v = Vec::new();
-            for &f in root_fields {
-                if !f.is_scalar() && f.ref_count() == 0 && frozen.contains(&f.addr()) {
-                    v.push(f);
+        pending.push(root);
+        let mut root_ok = true;
+        while let Some(o) = pending.pop() {
+            if o.is_scalar() {
+                let closing = pending.pop().expect("open frozen node");
+                path.pop(closing.addr());
+                let ok = open.pop().expect("open frozen frame");
+                if ok {
+                    persistent.insert(closing.addr());
+                } else if let Some(top) = open.last_mut() {
+                    *top = false;
+                } else {
+                    root_ok = false;
                 }
-            }
-            v
-        };
-        while let Some(o) = todo.pop() {
-            let addr = o.addr();
-            if leap_sys::allocator::is_priv_ptr(addr as *const u8) {
                 continue;
             }
-            if let lean_rt::obj::GraphNode::Compound(fields) = o.graph_node() {
-                if fields.is_empty() {
+            let addr = o.addr();
+            if images.contains(addr) {
+                continue;
+            }
+            let rc = o.ref_count();
+            if rc == 0 && persistent.contains(addr) {
+                continue;
+            }
+            if rc != 0 || leap_sys::allocator::is_priv_ptr(addr as *const u8) {
+                if let Some(top) = open.last_mut() { *top = false; } else { root_ok = false; }
+                continue;
+            }
+            let fields = match o.graph_node() {
+                lean_rt::obj::GraphNode::Compound(fields) => fields,
+                lean_rt::obj::GraphNode::Ref | lean_rt::obj::GraphNode::Thunk => continue,
+                lean_rt::obj::GraphNode::Promise => {
+                    if let Some(top) = open.last_mut() { *top = false; } else { root_ok = false; }
                     continue;
                 }
-                if persistent.insert(addr) {
-                    let _priv = leap_sys::allocator::enter_zygote_private();
-                    for &f in fields {
-                        if !f.is_scalar() && f.ref_count() == 0 && frozen.contains(&f.addr()) {
-                            todo.push(f);
-                        }
+                lean_rt::obj::GraphNode::Task => {
+                    let state = o.task_state();
+                    if !(state.completed && state.converted && state.stable) {
+                        if let Some(top) = open.last_mut() { *top = false; } else { root_ok = false; }
+                    }
+                    continue;
+                }
+                lean_rt::obj::GraphNode::External if extensions(o) || local_handle(o) => {
+                    if let Some(top) = open.last_mut() { *top = false; } else { root_ok = false; }
+                    continue;
+                }
+                _ => continue,
+            };
+            if fields.is_empty() {
+                continue;
+            }
+            let mark = pending.len();
+            {
+                let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                pending.push(o);
+                pending.push(Ref::scalar(0));
+            }
+            let after_sentinel = pending.len();
+            for &field in fields.iter().rev() {
+                if field.is_scalar() {
+                    continue;
+                }
+                let fa = field.addr();
+                if images.contains(fa) {
+                    continue;
+                }
+                let frc = field.ref_count();
+                if frc == 0 && persistent.contains(fa) {
+                    continue;
+                }
+                if frc != 0 || leap_sys::allocator::is_priv_ptr(fa as *const u8) {
+                    let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                    pending.push(field);
+                    continue;
+                }
+                match field.graph_node() {
+                    lean_rt::obj::GraphNode::Leaf | lean_rt::obj::GraphNode::Ref | lean_rt::obj::GraphNode::Thunk => continue,
+                    lean_rt::obj::GraphNode::Compound(fs) if fs.is_empty() => continue,
+                    lean_rt::obj::GraphNode::External if !extensions(field) && !local_handle(field) => continue,
+                    _ => {
+                        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                        pending.push(field);
                     }
                 }
             }
+            if pending.len() == after_sentinel {
+                pending.truncate(mark);
+                persistent.insert(addr);
+            } else {
+                if !path.push(addr) {
+                    pending.truncate(mark);
+                    if let Some(top) = open.last_mut() { *top = false; } else { root_ok = false; }
+                    continue;
+                }
+                let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                open.push(true);
+            }
         }
+        root_ok
     }
 
-    pub(crate) fn freeze_for_fork(&mut self, visited: &mut rustc_hash::FxHashSet<usize>) {
+    pub(crate) fn certify_frozen_graph(&mut self, root: Ref<'_>, images: &mut super::ImageRanges) -> bool {
+        Self::certify_frozen_graph_into(&mut self.persistent, root, images)
+    }
+
+    pub(crate) fn freeze_for_fork(&mut self, visited: &mut rustc_hash::FxHashSet<usize>, images: &mut super::ImageRanges) {
         for r in self.published.zygote_nodes.iter().chain(self.published.nodes.iter()) {
             lean_rt::obj::freeze_root(r, visited);
-            Self::record_persistent_graph(&mut self.persistent, r.ref_handle(), visited);
+            Self::certify_frozen_graph_into(&mut self.persistent, r.ref_handle(), images);
         }
         self.published.inherited_all_persistent = true;
     }
 
-    pub(crate) fn freeze_incremental(&mut self, visited: &mut rustc_hash::FxHashSet<usize>) {
+    pub(crate) fn freeze_incremental(&mut self, visited: &mut rustc_hash::FxHashSet<usize>, images: &mut super::ImageRanges) {
         for r in &self.published.nodes {
             lean_rt::obj::freeze_root(r, visited);
-            Self::record_persistent_graph(&mut self.persistent, r.ref_handle(), visited);
+            Self::certify_frozen_graph_into(&mut self.persistent, r.ref_handle(), images);
         }
         self.published.inherited_all_persistent = true;
     }
@@ -1488,6 +1577,39 @@ mod tests {
                 drop((value, third, second, first, graph, cell));
             });
         }).unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn certify_frozen_graph_records_immutable_subtrees_and_rejects_mutable_roots() {
+        let mut objects = Objects::default();
+        let mut images = super::super::ImageRanges::default();
+        let leaf = Obj::string("frozen");
+        let inner = Obj::ctor(0, [leaf, Obj::scalar(1)], 0);
+        let outer = Obj::ctor(0, [inner.clone(), Obj::scalar(2)], 0);
+        // Non-frozen (`rc > 0`) graph is rejected without polluting `persistent`.
+        assert!(!objects.certify_frozen_graph(outer.borrow(), &mut images));
+        assert!(!objects.persistent.contains(outer.borrow().addr()));
+        assert!(!objects.persistent.contains(inner.borrow().addr()));
+        // Once frozen (`rc == 0`), both outer and inner are certified into `persistent`.
+        let mut visited = rustc_hash::FxHashSet::default();
+        lean_rt::obj::freeze_ref(outer.borrow(), &mut visited);
+        assert!(objects.certify_frozen_graph(outer.borrow(), &mut images));
+        assert!(objects.persistent.contains(outer.borrow().addr()));
+        assert!(objects.persistent.contains(inner.borrow().addr()));
+        // A graph containing a local handle is rejected at the root, while an immutable sibling still certifies.
+        let sibling = Obj::ctor(0, [Obj::string("pure-sibling")], 0);
+        let handle = lean_rt::obj::ExternalEntry::new(K_EXPR, LOCAL, 0);
+        let mixed = Obj::ctor(0, [sibling.clone(), handle.object().to_owned()], 0);
+        lean_rt::obj::freeze_ref(mixed.borrow(), &mut visited);
+        assert!(!objects.certify_frozen_graph(mixed.borrow(), &mut images));
+        assert!(!objects.persistent.contains(mixed.borrow().addr()));
+        assert!(objects.persistent.contains(sibling.borrow().addr()));
+        // A graph containing an `External(K_EXTS)` is rejected.
+        let ext = lean_rt::obj::ExternalEntry::new(crate::elab::lean_meta::env::K_EXTS, 0, 0);
+        let with_ext = Obj::ctor(0, [ext.object().to_owned()], 0);
+        lean_rt::obj::freeze_ref(with_ext.borrow(), &mut visited);
+        assert!(!objects.certify_frozen_graph(with_ext.borrow(), &mut images));
+        assert!(!objects.persistent.contains(with_ext.borrow().addr()));
     }
 
     #[test]

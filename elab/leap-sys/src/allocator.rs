@@ -75,6 +75,10 @@ unsafe extern "C" {
     safe fn leap_allocator_pub_region_stats(out: *mut PubRegionStats);
     safe fn leap_allocator_priv_used() -> usize;
     safe fn leap_allocator_pub_sealed() -> usize;
+    pub(crate) safe fn leap_allocator_register_append_region(start: usize, end: usize) -> usize;
+    pub(crate) safe fn leap_allocator_advance_append_region(handle: usize, new_sealed_end: usize);
+    pub(crate) safe fn leap_allocator_unregister_append_region(handle: usize);
+    pub(crate) safe fn leap_allocator_overlaps_append_region(start: usize, end: usize) -> bool;
     pub(crate) safe fn leap_allocator_pub_unsealed_tails(out_lo: *mut usize, out_hi: *mut usize, max: usize) -> usize;
     safe fn leap_allocator_pub_release_simp();
     safe fn leap_allocator_pub_release_inst();

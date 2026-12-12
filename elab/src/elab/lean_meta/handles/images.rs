@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 #[derive(Default)]
-pub(super) struct ImageRanges {
+pub(crate) struct ImageRanges {
     generation: usize,
     exports: Vec<(usize, usize)>,
     ranges: Vec<(usize, usize)>,
@@ -33,7 +33,7 @@ impl ImageRanges {
             }
         }
     }
-    pub(super) fn update(&mut self, images: &lean_rt::images::Images) {
+    pub(crate) fn update(&mut self, images: &lean_rt::images::Images) {
         let generation = images.generation();
         if self.generation == generation { return; }
         self.ranges.clear();

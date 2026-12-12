@@ -15,6 +15,7 @@ struct MapAllocation<T: Copy> {
     ptr: *mut T,
     bytes: usize,
     file: Option<memmap2::Mmap>,
+    append_handle: usize,
 }
 
 // SAFETY: owning a reservation confers no access. An array or slab writes its own cells,
@@ -24,6 +25,9 @@ unsafe impl<T: Copy + Sync> Sync for MapAllocation<T> {}
 
 impl<T: Copy> Drop for MapAllocation<T> {
     fn drop(&mut self) {
+        if self.append_handle != 0 {
+            crate::allocator::leap_allocator_unregister_append_region(self.append_handle);
+        }
         if self.bytes > 0 {
             // SAFETY: `self.ptr` was allocated by `libc::mmap` with length `self.bytes` and is uniquely owned here.
             unsafe {
@@ -34,7 +38,7 @@ impl<T: Copy> Drop for MapAllocation<T> {
 }
 
 impl<T: Copy> MapAllocation<T> {
-    fn reserve(cap: usize) -> Arc<Self> {
+    fn reserve_raw(cap: usize) -> Self {
         let bytes = cap.checked_mul(size_of::<T>()).expect("mapped array size");
         // SAFETY: an anonymous private mapping, owned by the allocation; pages are committed when written.
         let p = unsafe {
@@ -48,7 +52,30 @@ impl<T: Copy> MapAllocation<T> {
             )
         };
         assert!(p != libc::MAP_FAILED, "reserving a mapped array");
-        Arc::new(Self { ptr: p.cast(), bytes, file: None })
+        Self { ptr: p.cast(), bytes, file: None, append_handle: 0 }
+    }
+
+    fn reserve(cap: usize) -> Arc<Self> {
+        Arc::new(Self::reserve_raw(cap))
+    }
+
+    /// Reserve a contiguous anonymous private mapping registered as a page-sealed zygote append
+    /// region (excluded from `write_watch` only beyond `sealed_end`, `MADV_NOHUGEPAGE`).
+    fn reserve_append(cap: usize) -> Arc<Self> {
+        let mut alloc = Self::reserve_raw(cap);
+        let lo = alloc.ptr as usize;
+        let hi = lo + alloc.bytes;
+        alloc.append_handle = crate::allocator::leap_allocator_register_append_region(lo, hi);
+        let _shared = crate::allocator::zygote_routing().then(crate::allocator::enter_zygote_shared);
+        Arc::new(alloc)
+    }
+
+    #[inline]
+    fn advance_append_sealed(&self, flushed_elems: usize) {
+        if self.append_handle != 0 {
+            let new_sealed = (self.ptr as usize) + flushed_elems * size_of::<T>();
+            crate::allocator::leap_allocator_advance_append_region(self.append_handle, new_sealed);
+        }
     }
 
     fn map_file(&self, file: &File, cap: usize) -> usize
@@ -140,7 +167,7 @@ pub struct MapPrefix<T: Copy> {
 
 impl<T: Copy> MapPrefix<T> {
     pub fn from_static(xs: &'static [T]) -> Self {
-        let mapping = Arc::new(MapAllocation { ptr: xs.as_ptr().cast_mut(), bytes: 0, file: None });
+        let mapping = Arc::new(MapAllocation { ptr: xs.as_ptr().cast_mut(), bytes: 0, file: None, append_handle: 0 });
         Self { mapping, len: xs.len() }
     }
 
@@ -152,7 +179,7 @@ impl<T: Copy> MapPrefix<T> {
         let len = prefix.unwrap_or(slice.len());
         assert!(len <= slice.len(), "snapshot slice prefix {len} exceeds {}", slice.len());
         let ptr = slice.as_ptr().cast_mut();
-        let mapping = Arc::new(MapAllocation { ptr, bytes: 0, file: Some(image) });
+        let mapping = Arc::new(MapAllocation { ptr, bytes: 0, file: Some(image), append_handle: 0 });
         Self { mapping, len }
     }
 
@@ -169,244 +196,121 @@ impl<T: Copy> MapPrefix<T> {
     }
 }
 
-const PUB_L2_BITS: usize = 5;
-const PUB_L2_LEN: usize = 1 << PUB_L2_BITS; // 32 chunks per L2 block
-const PUB_L2_MASK: usize = PUB_L2_LEN - 1;
-const PUB_L1_BITS: usize = 5;
-const PUB_L1_LEN: usize = 1 << PUB_L1_BITS; // 32 L2 blocks per L1 block (= 1,024 chunks)
-const PUB_L1_MASK: usize = PUB_L1_LEN - 1;
+/// Smallest positive element count whose byte size is an exact multiple of 4 KiB (`lcm(4096, size_of::<T>()) / size_of::<T>()`).
+const fn page_flush_elems<T>() -> usize {
+    let s = std::mem::size_of::<T>();
+    if s == 0 {
+        return 4096;
+    }
+    let mut a = 4096usize;
+    let mut b = s;
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    4096 / a
+}
 
-type PubChunkEntry<T> = (Box<[std::mem::MaybeUninit<T>]>, u32, u64);
-type PubL2<T> = Vec<PubChunkEntry<T>>;
-type PubL1<T> = Vec<PubL2<T>>;
-
-struct PubChunks<T: Copy> {
-    /// 3-level persistent chunk tree (`root[ci >> 10][(ci >> 5) & 31][ci & 31]`) holding post-base
-    /// zygote entries in `pub_arena`. Each epoch transition copies only the path to the tail
-    /// (O(1) bytes instead of O(chunk_count)) and retires every replaced generation.
-    root: Vec<PubL1<T>>,
-    /// Total number of allocated chunks across `root`.
-    chunk_count: usize,
-    /// Contiguous allocations for slices larger than `chunk_len`, keyed by `(start - base_len, data)`
-    /// in ascending offset order.
-    oversized: Vec<(usize, Box<[T]>)>,
-    oversized_epoch: u64,
-    chunk_len: usize,
+/// Unflushed tail buffer for a contiguous page-sealed zygote append mapping (`MapVec` / `Slab`).
+///
+/// Elements accumulate here in epoch-COW'd dedicated 4 KiB pages (`pub_ded`) until their count
+/// reaches an exact multiple of `flush_elems` (an exact multiple of 4 KiB bytes), at which point
+/// the whole tail flushes once into the never-before-written `[sealed_end, end)` region of the
+/// contiguous `zygote` mapping and the old tail buffer is retired.
+struct PageTail<T: Copy> {
+    buf: Vec<T>,
     epoch: u64,
-    active: bool,
+    flush_elems: usize,
 }
 
-impl<T: Copy> Default for PubChunks<T> {
+impl<T: Copy> Default for PageTail<T> {
     fn default() -> Self {
-        Self {
-            root: Vec::new(),
-            chunk_count: 0,
-            oversized: Vec::new(),
-            oversized_epoch: 0,
-            chunk_len: 0,
-            epoch: 0,
-            active: false,
-        }
+        Self { buf: Vec::new(), epoch: 0, flush_elems: page_flush_elems::<T>() }
     }
 }
 
-fn clone_vec_retiring_old<E>(v: &mut Vec<E>, min_cap: usize) {
-    let cap = v.len().max(min_cap);
-    let mut fresh = {
-        let _eph = crate::allocator::zygote_routing().then(crate::allocator::enter_zygote_ephemeral);
-        Vec::with_capacity(cap)
-    };
-    let mut old = std::mem::take(v);
-    let old_ptr = old.as_ptr() as usize;
-    let old_bytes = old.capacity() * std::mem::size_of::<E>();
-    fresh.extend(old.drain(..));
-    std::mem::forget(old);
-    if old_bytes > 0 {
-        crate::allocator::retire_published_generation(old_ptr, old_bytes, true);
-    }
-    *v = fresh;
-}
-
-impl<T: Copy> PubChunks<T> {
-    #[inline(always)]
-    fn chunk_get(&self, ci: usize) -> Option<(&[std::mem::MaybeUninit<T>], usize)> {
-        let l0 = ci >> (PUB_L1_BITS + PUB_L2_BITS);
-        let l1 = (ci >> PUB_L2_BITS) & PUB_L1_MASK;
-        let l2 = ci & PUB_L2_MASK;
-        self.root.get(l0)?.get(l1)?.get(l2).map(|(b, u, _)| (&**b, *u as usize))
+impl<T: Copy> PageTail<T> {
+    fn new(epoch: u64) -> Self {
+        Self { buf: Vec::new(), epoch, flush_elems: page_flush_elems::<T>() }
     }
 
-    fn flatten_ptrs(&self) -> Box<[*const T]> {
-        let mut out = Vec::with_capacity(self.chunk_count);
-        for l1 in &self.root {
-            for l2 in l1 {
-                for (b, _, _) in l2 {
-                    out.push(b.as_ptr().cast::<T>());
-                }
-            }
-        }
-        out.into_boxed_slice()
-    }
-
-    fn flatten_ptrs_and_lens(&self) -> (Box<[*const T]>, Box<[u32]>) {
-        let mut ptrs = Vec::with_capacity(self.chunk_count);
-        let mut lens = Vec::with_capacity(self.chunk_count);
-        for l1 in &self.root {
-            for l2 in l1 {
-                for (b, u, _) in l2 {
-                    ptrs.push(b.as_ptr().cast::<T>());
-                    lens.push(*u);
-                }
-            }
-        }
-        (ptrs.into_boxed_slice(), lens.into_boxed_slice())
-    }
-
-    fn flatten_oversized(&self) -> Box<[(usize, *const T, usize)]> {
-        if self.oversized.is_empty() {
-            return Box::default();
-        }
-        self.oversized.iter().map(|(os, buf)| (*os, buf.as_ptr(), buf.len())).collect()
-    }
-
-    /// Promote a completed (or skipped-past) partial chunk from `pub_eph` into immortal `pub_dense`
-    /// once, retiring or freeing its ephemeral working copy so `pub_eph` never retains full chunks.
-    fn finalize_chunk(&mut self, ci: usize) {
-        let l0 = ci >> (PUB_L1_BITS + PUB_L2_BITS);
-        let l1 = (ci >> PUB_L2_BITS) & PUB_L1_MASK;
-        let l2 = ci & PUB_L2_MASK;
-        let entry = &mut self.root[l0][l1][l2];
-        let old_eph_epoch = entry.2;
-        if old_eph_epoch == 0 {
-            return;
-        }
-        let keep = (entry.1 as usize).min(self.chunk_len);
-        let mut dense: Box<[std::mem::MaybeUninit<T>]> = {
-            let _dense = crate::allocator::enter_zygote_dense();
-            vec![std::mem::MaybeUninit::uninit(); self.chunk_len].into_boxed_slice()
-        };
-        dense[..keep].copy_from_slice(&entry.0[..keep]);
-        let old_ch = std::mem::replace(&mut entry.0, dense);
-        entry.2 = 0;
-        if self.epoch > 0 && old_eph_epoch == self.epoch {
-            // Allocated in the current epoch (never forked): `free()` retires unsealed `pub_eph` immediately.
-            drop(old_ch);
-        } else {
-            let old_ptr = old_ch.as_ptr() as usize;
-            let old_bytes = old_ch.len() * std::mem::size_of::<T>();
-            std::mem::forget(old_ch);
-            crate::allocator::retire_published_generation(old_ptr, old_bytes, true);
+    fn retire_buf(buf: Vec<T>) {
+        let ptr = buf.as_ptr() as usize;
+        let bytes = buf.capacity() * std::mem::size_of::<T>();
+        std::mem::forget(buf);
+        if bytes > 0 {
+            crate::allocator::retire_published_generation(ptr, bytes, true);
         }
     }
 
-    fn advance_epoch(&mut self, cur: u64, target_ci: usize, copy_tail_rem: usize) {
-        if self.epoch >= cur {
-            return;
-        }
-        let clen = self.chunk_len;
-        if self.root.capacity() > 0 {
-            let cap = self.root.len() + 1;
-            clone_vec_retiring_old(&mut self.root, cap);
-            let last_l0 = self.root.len().saturating_sub(1);
-            if let Some(l1_vec) = self.root.get_mut(last_l0) {
-                let cap1 = (l1_vec.len() + 1).min(PUB_L1_LEN);
-                clone_vec_retiring_old(l1_vec, cap1);
-                let last_l1 = l1_vec.len().saturating_sub(1);
-                if let Some(l2_vec) = l1_vec.get_mut(last_l1) {
-                    let cap2 = (l2_vec.len() + 1).min(PUB_L2_LEN);
-                    clone_vec_retiring_old(l2_vec, cap2);
-                }
-            }
-            if copy_tail_rem > 0 && target_ci < self.chunk_count {
-                let t0 = target_ci >> (PUB_L1_BITS + PUB_L2_BITS);
-                let t1 = (target_ci >> PUB_L2_BITS) & PUB_L1_MASK;
-                let t2 = target_ci & PUB_L2_MASK;
-                if t0 != last_l0 {
-                    let cap1 = self.root[t0].len();
-                    clone_vec_retiring_old(&mut self.root[t0], cap1);
-                }
-                let t1_is_cloned_last = t0 == last_l0 && t1 + 1 == self.root[t0].len();
-                if !t1_is_cloned_last {
-                    let cap2 = self.root[t0][t1].len();
-                    clone_vec_retiring_old(&mut self.root[t0][t1], cap2);
-                }
-                let entry = &mut self.root[t0][t1][t2];
-                let keep = (entry.1 as usize).max(copy_tail_rem).min(clen);
-                let mut copy: Box<[std::mem::MaybeUninit<T>]> = {
-                    let _eph = crate::allocator::enter_zygote_ephemeral();
-                    vec![std::mem::MaybeUninit::uninit(); clen].into_boxed_slice()
-                };
-                copy[..keep].copy_from_slice(&entry.0[..keep]);
-                let old_ch = std::mem::replace(&mut entry.0, copy);
-                let old_eph_epoch = std::mem::replace(&mut entry.2, cur.max(1));
-                let old_ptr = old_ch.as_ptr() as usize;
-                let old_bytes = old_ch.len() * std::mem::size_of::<T>();
-                std::mem::forget(old_ch);
-                crate::allocator::retire_published_generation(old_ptr, old_bytes, old_eph_epoch != 0);
-            }
+    fn ensure_writable(&mut self, cur: u64, extra: usize) {
+        let need_len = self.buf.len() + extra;
+        let need_cow = self.epoch < cur && self.buf.capacity() > 0;
+        let need_grow = need_len > self.buf.capacity();
+        if need_cow || need_grow {
+            let cap = need_len.next_multiple_of(self.flush_elems);
+            let mut fresh = {
+                let _ded = crate::allocator::zygote_routing().then(crate::allocator::enter_zygote_dedicated_pages);
+                Vec::with_capacity(cap)
+            };
+            fresh.extend_from_slice(&self.buf);
+            let old = std::mem::replace(&mut self.buf, fresh);
+            Self::retire_buf(old);
         }
         self.epoch = cur;
     }
 
-    fn push_chunk(&mut self) {
-        if self.chunk_count > 0 {
-            self.finalize_chunk(self.chunk_count - 1);
+    /// Append `xs` to the tail. When `buf.len() + xs.len()` is a multiple of `flush_elems`, flush
+    /// the entire tail contiguously into `target` at element offset `flushed_off`, advance the
+    /// append region's `sealed_end`, retire the old tail buffer, and return the flushed count.
+    fn append(&mut self, cur: u64, xs: &[T], target: &MapAllocation<T>, flushed_off: usize) -> usize {
+        if xs.is_empty() {
+            return 0;
         }
-        let need_l0 = match self.root.last() {
-            None => true,
-            Some(l1) => l1.len() == PUB_L1_LEN && l1.last().is_some_and(|l2| l2.len() == PUB_L2_LEN),
-        };
-        if need_l0 {
-            if self.root.len() == self.root.capacity() {
-                let next_cap = (self.root.len() * 2).max(4);
-                clone_vec_retiring_old(&mut self.root, next_cap);
+        let prev_len = self.buf.len();
+        let total = prev_len + xs.len();
+        if total % self.flush_elems == 0 {
+            if prev_len > 0 {
+                target.write_slice(flushed_off, &self.buf);
             }
-            let new_l1 = {
-                let _eph = crate::allocator::enter_zygote_ephemeral();
-                Vec::with_capacity(4)
-            };
-            self.root.push(new_l1);
-        }
-        let l1 = self.root.last_mut().unwrap();
-        let need_l1 = l1.last().is_none_or(|l2| l2.len() == PUB_L2_LEN);
-        if need_l1 {
-            if l1.len() == l1.capacity() {
-                let next_cap = (l1.len() * 2).max(4).min(PUB_L1_LEN);
-                clone_vec_retiring_old(l1, next_cap);
+            target.write_slice(flushed_off + prev_len, xs);
+            target.advance_append_sealed(flushed_off + total);
+            if self.buf.capacity() > 0 {
+                let old = std::mem::take(&mut self.buf);
+                Self::retire_buf(old);
             }
-            let new_l2 = {
-                let _eph = crate::allocator::enter_zygote_ephemeral();
-                Vec::with_capacity(4)
-            };
-            l1.push(new_l2);
+            self.epoch = cur;
+            return total;
         }
-        let l2 = l1.last_mut().unwrap();
-        if l2.len() == l2.capacity() {
-            let next_cap = (l2.len() * 2).max(4).min(PUB_L2_LEN);
-            clone_vec_retiring_old(l2, next_cap);
-        }
-        let buf = {
-            let _eph = crate::allocator::enter_zygote_ephemeral();
-            vec![std::mem::MaybeUninit::uninit(); self.chunk_len].into_boxed_slice()
-        };
-        l2.push((buf, 0, self.epoch.max(1)));
-        self.chunk_count += 1;
+        self.ensure_writable(cur, xs.len());
+        self.buf.extend_from_slice(xs);
+        0
     }
 
-    #[inline]
-    fn write_elem(&mut self, ci: usize, co: usize, x: T) {
-        while self.chunk_count <= ci {
-            self.push_chunk();
+    /// Pad a non-empty tail up to the next multiple of `flush_elems` and flush it into `target`,
+    /// returning `(flushed_elems, pad_elems)`.
+    fn flush_padded(&mut self, cur: u64, target: &MapAllocation<T>, flushed_off: usize) -> (usize, usize) {
+        if self.buf.is_empty() {
+            return (0, 0);
         }
-        let l0 = ci >> (PUB_L1_BITS + PUB_L2_BITS);
-        let l1 = (ci >> PUB_L2_BITS) & PUB_L1_MASK;
-        let l2 = ci & PUB_L2_MASK;
-        let entry = &mut self.root[l0][l1][l2];
-        entry.0[co].write(x);
-        entry.1 = entry.1.max((co + 1) as u32);
-        if entry.1 as usize == self.chunk_len && entry.2 != 0 {
-            self.finalize_chunk(ci);
+        let fill = self.buf[0];
+        let prev_len = self.buf.len();
+        let total = prev_len.next_multiple_of(self.flush_elems);
+        let pad = total - prev_len;
+        target.write_slice(flushed_off, &self.buf);
+        let chunk = [fill; 64];
+        let mut written = 0;
+        while written < pad {
+            let n = (pad - written).min(chunk.len());
+            target.write_slice(flushed_off + prev_len + written, &chunk[..n]);
+            written += n;
         }
+        target.advance_append_sealed(flushed_off + total);
+        let old = std::mem::take(&mut self.buf);
+        Self::retire_buf(old);
+        self.epoch = cur;
+        (total, pad)
     }
 }
 
@@ -418,17 +322,17 @@ pub struct MapVec<T: Copy, const CAP: usize = MAPVEC_CAP> {
     base_len: usize,
     zygote: Option<Arc<MapAllocation<T>>>,
     zygote_ptr: *const T,
-    /// Total length frozen across `base` (0..base_len) and `zygote` (base_len..zygote_len).
+    /// End of elements flushed contiguously into `zygote` (`base_len..zygote_flushed_len`).
+    zygote_flushed_len: Cell<usize>,
+    /// Total length frozen across `base` (`0..base_len`) and `zygote` + `tail` (`base_len..zygote_len`).
     zygote_len: usize,
-    /// Post-base zygote entries stored in power-of-2 `pub_arena` chunks so zygote appends never write to
-    /// `PROT_READ` `mmap` VMAs mapped by live lanes.
-    pub_chunks: std::cell::RefCell<PubChunks<T>>,
-    pub_chunks_active: bool,
-    pub_chunk_shift: u32,
-    pub_chunk_mask: usize,
-    /// Flat read-only chunk pointers built once in `layer_for_lane` inside a forked lane (zero `RefCell` / tree walk).
-    lane_pub_chunks: Box<[*const T]>,
-    lane_pub_oversized: Box<[(usize, *const T, usize)]>,
+    /// Unflushed post-base zygote tail (`zygote_flushed_len..len`, < 1 flush unit in normal use).
+    pub_tail: std::cell::RefCell<PageTail<T>>,
+    pub_tail_active: bool,
+    lane_layered: bool,
+    /// Read-only snapshot of `pub_tail.buf` captured once in `layer_for_lane` inside a forked lane.
+    lane_tail_ptr: *const T,
+    lane_tail_len: usize,
     mapping: Arc<MapAllocation<T>>,
     ptr: *mut T,
     len: Cell<usize>,
@@ -455,38 +359,65 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         let len = mapping.map_file(file, CAP);
         Self {
             base: None, base_ptr: std::ptr::null(), base_len: 0,
-            zygote: None, zygote_ptr: std::ptr::null(), zygote_len: 0,
-            pub_chunks: Default::default(),
-            pub_chunks_active: false,
-            pub_chunk_shift: 0,
-            pub_chunk_mask: 0,
-            lane_pub_chunks: Box::default(),
-            lane_pub_oversized: Box::default(),
+            zygote: None, zygote_ptr: std::ptr::null(),
+            zygote_flushed_len: Cell::new(0), zygote_len: 0,
+            pub_tail: Default::default(),
+            pub_tail_active: false,
+            lane_layered: false,
+            lane_tail_ptr: std::ptr::null(),
+            lane_tail_len: 0,
             mapping, ptr, len: Cell::new(len), published: Cell::new(0),
         }
     }
 
+    /// Create an empty `MapVec` already in contiguous page-sealed zygote append mode (no unused base mapping).
+    fn new_zygote_only() -> Self {
+        let zm = MapAllocation::reserve_append(CAP);
+        let zygote_ptr = zm.ptr;
+        let dummy = {
+            let _shared = crate::allocator::zygote_routing().then(crate::allocator::enter_zygote_shared);
+            MapAllocation::reserve(1)
+        };
+        let ptr = dummy.ptr;
+        let base_dummy = dummy.clone();
+        Self {
+            base: Some(base_dummy), base_ptr: std::ptr::null(), base_len: 0,
+            zygote: Some(zm), zygote_ptr,
+            zygote_flushed_len: Cell::new(0), zygote_len: 0,
+            pub_tail: std::cell::RefCell::new(PageTail::new(crate::allocator::publish_epoch())),
+            pub_tail_active: true,
+            lane_layered: false,
+            lane_tail_ptr: std::ptr::null(),
+            lane_tail_len: 0,
+            mapping: dummy, ptr, len: Cell::new(0), published: Cell::new(0),
+        }
+    }
+
     /// Freeze the current mapping as an immutable layer (`base` on first call in the zygote,
-    /// `zygote` on second call in a forked lane) and switch appends to a fresh mapping (or 4 KiB
-    /// `pub_arena` chunks in a frozen zygote).
+    /// `zygote` on second call in a forked lane) and switch appends to a fresh mapping (or a
+    /// contiguous page-sealed zygote append mapping in a frozen zygote).
     pub fn layer_for_lane(&mut self) {
         let frozen_len = self.len.get();
         if self.base.is_none() {
             if crate::allocator::zygote_routing() {
-                let raw = (1024 / std::mem::size_of::<T>().max(1)).max(1);
-                let clen = raw.next_power_of_two();
-                let mut pc = self.pub_chunks.borrow_mut();
-                pc.chunk_len = clen;
-                pc.epoch = crate::allocator::publish_epoch();
-                pc.active = true;
-                drop(pc);
-                self.pub_chunks_active = true;
-                self.pub_chunk_shift = clen.trailing_zeros();
-                self.pub_chunk_mask = clen - 1;
-                self.base_ptr = self.mapping.ptr;
-                self.base = Some(self.mapping.clone());
+                let own_cap = CAP.saturating_sub(frozen_len).max(1);
+                let zm = MapAllocation::reserve_append(own_cap);
+                let fresh = {
+                    let _shared = crate::allocator::enter_zygote_shared();
+                    MapAllocation::reserve(1)
+                };
+                let fresh_ptr = fresh.ptr;
+                let old = std::mem::replace(&mut self.mapping, fresh);
+                self.base_ptr = old.ptr;
+                self.base = Some(old);
                 self.base_len = frozen_len;
+                self.zygote_ptr = zm.ptr;
+                self.zygote = Some(zm);
+                self.zygote_flushed_len.set(frozen_len);
                 self.zygote_len = frozen_len;
+                *self.pub_tail.borrow_mut() = PageTail::new(crate::allocator::publish_epoch());
+                self.pub_tail_active = true;
+                self.ptr = fresh_ptr;
                 self.published.set(self.published.get().max(frozen_len));
                 return;
             }
@@ -497,30 +428,34 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
             self.base_ptr = old.ptr;
             self.base = Some(old);
             self.base_len = frozen_len;
+            self.zygote_flushed_len.set(frozen_len);
             self.zygote_len = frozen_len;
             self.ptr = fresh_ptr;
             self.published.set(self.published.get().max(frozen_len));
             return;
         }
-        assert!(self.zygote.is_none(), "a lane forked from a lane");
+        assert!(!self.lane_layered, "a lane forked from a lane");
+        self.lane_layered = true;
         let own_cap = CAP.saturating_sub(frozen_len).max(1);
         let fresh = MapAllocation::reserve(own_cap);
         let fresh_ptr = fresh.ptr;
         let old = std::mem::replace(&mut self.mapping, fresh);
-        if self.pub_chunks_active {
-            // In a lane forked from a pub-chunked zygote, flatten `pub_chunks` once into a lane-private
-            // pointer slice for `base_len..frozen_len` and route new lane appends (`>= frozen_len`) into `fresh`.
+        if self.pub_tail_active {
+            // In a lane forked from a page-sealed zygote, keep `zygote` (`base_len..zygote_flushed_len`)
+            // and snapshot the tiny unflushed tail pointer (`zygote_flushed_len..frozen_len`), routing
+            // new lane appends (`>= frozen_len`) into `fresh`.
             {
-                let pc = self.pub_chunks.borrow();
-                self.lane_pub_chunks = pc.flatten_ptrs();
-                self.lane_pub_oversized = pc.flatten_oversized();
+                let t = self.pub_tail.borrow();
+                self.lane_tail_ptr = if t.buf.is_empty() { std::ptr::null() } else { t.buf.as_ptr() };
+                self.lane_tail_len = t.buf.len();
             }
             self.zygote_len = frozen_len;
-            self.pub_chunks_active = false;
+            self.pub_tail_active = false;
             std::mem::forget(old);
         } else {
             self.zygote_ptr = old.ptr;
             self.zygote = Some(old);
+            self.zygote_flushed_len.set(frozen_len);
             self.zygote_len = frozen_len;
         }
         self.ptr = fresh_ptr;
@@ -547,49 +482,25 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         self.push_shared(x);
     }
 
-    fn write_pub(&self, start: usize, xs: &[T]) {
-        self.write_pub_with_epoch(start, xs, crate::allocator::publish_epoch());
+    fn write_pub(&self, xs: &[T]) {
+        self.write_pub_with_epoch(xs, crate::allocator::publish_epoch());
     }
 
-    fn write_pub_with_epoch(&self, start: usize, xs: &[T], cur: u64) {
-        let _shared = crate::allocator::enter_zygote_shared();
-        let mut pc = self.pub_chunks.borrow_mut();
-        let clen = pc.chunk_len;
-        let shift = self.pub_chunk_shift;
-        let mask = self.pub_chunk_mask;
-        let used = start - self.base_len;
-        if pc.epoch < cur {
-            let target_ci = used >> shift;
-            let rem = if xs.len() <= clen { used & mask } else { 0 };
-            pc.advance_epoch(cur, target_ci, rem);
-        }
-        if xs.len() > clen {
-            let buf: Box<[T]> = xs.to_vec().into_boxed_slice();
-            if pc.oversized_epoch < cur {
-                if pc.oversized.capacity() > 0 {
-                    let cap = pc.oversized.len() + 1;
-                    clone_vec_retiring_old(&mut pc.oversized, cap);
-                }
-                pc.oversized_epoch = cur;
-            } else if pc.oversized.len() == pc.oversized.capacity() {
-                let next_cap = (pc.oversized.len() * 2).max(4);
-                clone_vec_retiring_old(&mut pc.oversized, next_cap);
-            }
-            pc.oversized.push((used, buf));
-            return;
-        }
-        for (k, &x) in xs.iter().enumerate() {
-            let idx = used + k;
-            let ci = idx >> shift;
-            let co = idx & mask;
-            pc.write_elem(ci, co, x);
+    fn write_pub_with_epoch(&self, xs: &[T], cur: u64) {
+        let _shared = crate::allocator::zygote_routing().then(crate::allocator::enter_zygote_shared);
+        let target = self.zygote.as_ref().expect("MapVec zygote append mapping");
+        let flushed_off = self.zygote_flushed_len.get() - self.base_len;
+        let flushed = self.pub_tail.borrow_mut().append(cur, xs, target, flushed_off);
+        if flushed > 0 {
+            self.zygote_flushed_len.set(self.zygote_flushed_len.get() + flushed);
         }
     }
 
     #[inline(always)]
     fn write_at(&self, start: usize, xs: &[T]) {
-        if self.pub_chunks_active && crate::allocator::zygote_routing() {
-            self.write_pub(start, xs);
+        if self.pub_tail_active && crate::allocator::zygote_routing() {
+            debug_assert_eq!(start, self.len.get());
+            self.write_pub(xs);
             return;
         }
         debug_assert!(start >= self.zygote_len);
@@ -604,8 +515,8 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         let len = self.len.get();
         let next = len + 1;
         assert!(next <= CAP, "mapped array exceeds its capacity of {CAP}");
-        if self.pub_chunks_active && crate::allocator::zygote_routing() {
-            self.write_pub(len, std::slice::from_ref(&x));
+        if self.pub_tail_active && crate::allocator::zygote_routing() {
+            self.write_pub(std::slice::from_ref(&x));
         } else {
             debug_assert!(len >= self.zygote_len);
             self.mapping.write_slice(len - self.zygote_len, std::slice::from_ref(&x));
@@ -631,47 +542,81 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         unsafe { std::slice::from_raw_parts(ptr.add(off), len) }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn get_slow(&self, i: usize) -> &T {
+        let flushed = self.zygote_flushed_len.get();
+        if !self.lane_tail_ptr.is_null() && i >= flushed && i < self.zygote_len {
+            return &self.raw_slice(self.lane_tail_ptr, i - flushed, 1)[0];
+        }
+        if self.pub_tail_active {
+            let t = self.pub_tail.borrow();
+            let ptr = t.buf.as_ptr();
+            let off = i - flushed;
+            debug_assert!(off < t.buf.len());
+            return &self.raw_slice(ptr, off, 1)[0];
+        }
+        &self.raw_slice(self.ptr as *const T, i - self.zygote_len, 1)[0]
+    }
+
     #[inline(always)]
     pub fn get(&self, i: usize) -> Option<&T> {
         if i >= self.len.get() {
             return None;
         }
-        let (ptr, off) = if i < self.base_len {
-            (self.base_ptr, i)
-        } else if i < self.zygote_len {
-            if !self.lane_pub_chunks.is_empty() && self.lane_pub_oversized.is_empty() {
-                let s = i - self.base_len;
-                (self.lane_pub_chunks[s >> self.pub_chunk_shift], s & self.pub_chunk_mask)
-            } else {
-                return Some(&self.slice_range(i, i + 1)[0]);
-            }
-        } else if !self.pub_chunks_active {
-            (self.ptr as *const T, i - self.zygote_len)
-        } else {
-            return Some(&self.slice_range(i, i + 1)[0]);
-        };
-        Some(&self.raw_slice(ptr, off, 1)[0])
+        if i < self.base_len {
+            return Some(&self.raw_slice(self.base_ptr, i, 1)[0]);
+        }
+        if i < self.zygote_flushed_len.get() {
+            return Some(&self.raw_slice(self.zygote_ptr, i - self.base_len, 1)[0]);
+        }
+        if i >= self.zygote_len && !self.pub_tail_active {
+            return Some(&self.raw_slice(self.ptr as *const T, i - self.zygote_len, 1)[0]);
+        }
+        Some(self.get_slow(i))
     }
 
-    /// Pad `len` to the start of the next `pub_chunks` chunk when an upcoming contiguous slice
-    /// of `count` elements would otherwise straddle a chunk boundary in the zygote publish arena.
+    /// Pad `len` to flush the partial zygote tail into `zygote` when an upcoming contiguous slice
+    /// of `count` elements would otherwise push the tail past its page-flush boundary.
     pub fn align_pub_chunk(&self, count: usize) {
-        if count == 0 || !self.pub_chunks_active || !crate::allocator::zygote_routing() {
+        if count == 0 || !self.pub_tail_active || !crate::allocator::zygote_routing() {
             return;
         }
-        let clen = 1usize << self.pub_chunk_shift;
-        if count > clen {
+        let mut t = self.pub_tail.borrow_mut();
+        if t.buf.is_empty() {
             return;
         }
-        let len = self.len.get();
-        let used = len - self.base_len;
-        let co = used & self.pub_chunk_mask;
-        if co != 0 && co + count > clen {
-            let next_used = ((used >> self.pub_chunk_shift) + 1) << self.pub_chunk_shift;
-            let next_len = self.base_len + next_used;
+        let next_mult = t.buf.len().next_multiple_of(t.flush_elems);
+        if t.buf.len() + count > next_mult {
+            let cur = crate::allocator::publish_epoch();
+            let target = self.zygote.as_ref().expect("MapVec zygote append mapping");
+            let flushed_off = self.zygote_flushed_len.get() - self.base_len;
+            let (flushed, pad) = t.flush_padded(cur, target, flushed_off);
+            let next_len = self.len.get() + pad;
             assert!(next_len <= CAP, "mapped array exceeds its capacity of {CAP}");
+            self.zygote_flushed_len.set(self.zygote_flushed_len.get() + flushed);
             self.len.set(next_len);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn slice_range_slow(&self, start: usize, end: usize) -> &[T] {
+        let flushed = self.zygote_flushed_len.get();
+        if !self.lane_tail_ptr.is_null() && start >= flushed && end <= self.zygote_len {
+            debug_assert!(end - flushed <= self.lane_tail_len);
+            return self.raw_slice(self.lane_tail_ptr, start - flushed, end - start);
+        }
+        if self.pub_tail_active {
+            assert!(start >= flushed, "MapVec::slice_range crosses zygote flush boundary ({start}..{end}, flushed={flushed})");
+            let t = self.pub_tail.borrow();
+            let ptr = t.buf.as_ptr();
+            let off = start - flushed;
+            assert!(end - flushed <= t.buf.len(), "MapVec::slice_range exceeds pub_tail ({start}..{end})");
+            return self.raw_slice(ptr, off, end - start);
+        }
+        assert!(start >= self.zygote_len, "slice crosses MapVec lane boundary ({start}..{end}, frozen={})", self.zygote_len);
+        self.raw_slice(self.ptr as *const T, start - self.zygote_len, end - start)
     }
 
     #[inline(always)]
@@ -680,80 +625,17 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         if start == end {
             return &[];
         }
-        let (ptr, off) = if end <= self.base_len {
-            (self.base_ptr, start)
-        } else if end <= self.zygote_len && (!self.lane_pub_chunks.is_empty() || !self.lane_pub_oversized.is_empty()) {
+        if end <= self.base_len {
+            return self.raw_slice(self.base_ptr, start, end - start);
+        }
+        if end <= self.zygote_flushed_len.get() {
             assert!(start >= self.base_len, "slice crosses MapVec base boundary ({start}..{end}, base={})", self.base_len);
-            let s = start - self.base_len;
-            let e = end - self.base_len;
-            if !self.lane_pub_oversized.is_empty() {
-                let pos = self.lane_pub_oversized.partition_point(|&(os, _, _)| os <= s);
-                if pos > 0 {
-                    let (os, buf_ptr, buf_len) = self.lane_pub_oversized[pos - 1];
-                    if s < os + buf_len {
-                        assert!(e <= os + buf_len, "MapVec::slice_range crosses oversized entry ({start}..{end})");
-                        (buf_ptr, s - os)
-                    } else {
-                        let ci = s >> self.pub_chunk_shift;
-                        let co = s & self.pub_chunk_mask;
-                        assert_eq!((e - 1) >> self.pub_chunk_shift, ci, "MapVec::slice_range crosses pub_chunk boundary ({start}..{end})");
-                        (self.lane_pub_chunks[ci], co)
-                    }
-                } else {
-                    let ci = s >> self.pub_chunk_shift;
-                    let co = s & self.pub_chunk_mask;
-                    assert_eq!((e - 1) >> self.pub_chunk_shift, ci, "MapVec::slice_range crosses pub_chunk boundary ({start}..{end})");
-                    (self.lane_pub_chunks[ci], co)
-                }
-            } else {
-                let ci = s >> self.pub_chunk_shift;
-                let co = s & self.pub_chunk_mask;
-                assert_eq!((e - 1) >> self.pub_chunk_shift, ci, "MapVec::slice_range crosses pub_chunk boundary ({start}..{end})");
-                (self.lane_pub_chunks[ci], co)
-            }
-        } else if self.pub_chunks_active && (crate::allocator::zygote_routing() || end <= self.zygote_len) {
-            assert!(start >= self.base_len, "slice crosses MapVec base boundary ({start}..{end}, base={})", self.base_len);
-            let pc = self.pub_chunks.borrow();
-            let s = start - self.base_len;
-            let e = end - self.base_len;
-            let shift = self.pub_chunk_shift;
-            let mask = self.pub_chunk_mask;
-            if !pc.oversized.is_empty() {
-                let pos = pc.oversized.partition_point(|(os, _)| *os <= s);
-                if pos > 0 {
-                    let (os, buf) = &pc.oversized[pos - 1];
-                    if s < os + buf.len() {
-                        assert!(e <= os + buf.len(), "MapVec::slice_range crosses oversized entry ({start}..{end})");
-                        (buf.as_ptr(), s - os)
-                    } else {
-                        let ci = s >> shift;
-                        let co = s & mask;
-                        assert_eq!((e - 1) >> shift, ci, "MapVec::slice_range crosses pub_chunk boundary ({start}..{end})");
-                        let (ch, _) = pc.chunk_get(ci).expect("MapVec pub chunk missing");
-                        (ch.as_ptr().cast::<T>(), co)
-                    }
-                } else {
-                    let ci = s >> shift;
-                    let co = s & mask;
-                    assert_eq!((e - 1) >> shift, ci, "MapVec::slice_range crosses pub_chunk boundary ({start}..{end})");
-                    let (ch, _) = pc.chunk_get(ci).expect("MapVec pub chunk missing");
-                    (ch.as_ptr().cast::<T>(), co)
-                }
-            } else {
-                let ci = s >> shift;
-                let co = s & mask;
-                assert_eq!((e - 1) >> shift, ci, "MapVec::slice_range crosses pub_chunk boundary ({start}..{end})");
-                let (ch, _) = pc.chunk_get(ci).expect("MapVec pub chunk missing");
-                (ch.as_ptr().cast::<T>(), co)
-            }
-        } else if end <= self.zygote_len {
-            assert!(start >= self.base_len, "slice crosses MapVec base boundary ({start}..{end}, base={})", self.base_len);
-            (self.zygote_ptr, start - self.base_len)
-        } else {
-            assert!(start >= self.zygote_len, "slice crosses MapVec lane boundary ({start}..{end}, frozen={})", self.zygote_len);
-            (self.ptr as *const T, start - self.zygote_len)
-        };
-        self.raw_slice(ptr, off, end - start)
+            return self.raw_slice(self.zygote_ptr, start - self.base_len, end - start);
+        }
+        if start >= self.zygote_len && !self.pub_tail_active {
+            return self.raw_slice(self.ptr as *const T, start - self.zygote_len, end - start);
+        }
+        self.slice_range_slow(start, end)
     }
 
     #[inline(always)]
@@ -778,6 +660,7 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
     /// Replace the `i`-th value (a mapped file's page is copied on the first write).
     pub fn set(&mut self, i: usize, x: T) {
         assert!(i >= self.published.get() && i < self.len.get(), "setting published or past the end");
+        assert!(!self.pub_tail_active, "MapVec::set called on page-sealed zygote MapVec");
         self.write_at(i, std::slice::from_ref(&x));
     }
 }
@@ -788,13 +671,13 @@ impl<T: Copy, const CAP: usize> Default for MapVec<T, CAP> {
         let ptr = mapping.ptr;
         Self {
             base: None, base_ptr: std::ptr::null(), base_len: 0,
-            zygote: None, zygote_ptr: std::ptr::null(), zygote_len: 0,
-            pub_chunks: Default::default(),
-            pub_chunks_active: false,
-            pub_chunk_shift: 0,
-            pub_chunk_mask: 0,
-            lane_pub_chunks: Box::default(),
-            lane_pub_oversized: Box::default(),
+            zygote: None, zygote_ptr: std::ptr::null(),
+            zygote_flushed_len: Cell::new(0), zygote_len: 0,
+            pub_tail: Default::default(),
+            pub_tail_active: false,
+            lane_layered: false,
+            lane_tail_ptr: std::ptr::null(),
+            lane_tail_len: 0,
             mapping, ptr, len: Cell::new(0), published: Cell::new(0),
         }
     }
@@ -808,10 +691,6 @@ impl<T: Copy, const CAP: usize> std::ops::Index<usize> for MapVec<T, CAP> {
     }
 }
 
-const SLAB_PUB_CHUNK_SHIFT: usize = 7;
-const SLAB_PUB_CHUNK_LEN: usize = 1 << SLAB_PUB_CHUNK_SHIFT; // 128 elems (~2 KiB for StoredNode, 512 B for u32)
-const SLAB_PUB_CHUNK_MASK: usize = SLAB_PUB_CHUNK_LEN - 1;
-
 /// A two-segment reserved mapping: a local segment at `0..LOCAL_CAP` that can be truncated and
 /// reclaimed, and an append-only persistent segment starting at `LOCAL_CAP`, so one index space
 /// covers both.
@@ -822,8 +701,11 @@ pub struct Slab<T: Copy, const LOCAL_CAP: usize> {
     base_pptr: *const T,
     base_plen: usize,
     zygote_mapping: Option<Arc<MapAllocation<T>>>,
+    /// Pointer to element `base_plen` inside `zygote_mapping` (already past `LOCAL_CAP` when non-append).
     zygote_ptr: *const T,
-    /// Total persistent entries frozen across `base` (0..base_plen) and `zygote` (base_plen..zygote_plen).
+    /// End of persistent entries flushed contiguously into `zygote_mapping` (`base_plen..zygote_flushed_plen`).
+    zygote_flushed_plen: Cell<usize>,
+    /// Total persistent entries frozen across `base` (`0..base_plen`) and `zygote` + `tail` (`base_plen..zygote_plen`).
     zygote_plen: usize,
     mapping: Arc<MapAllocation<T>>,
     ptr: *mut T,
@@ -841,12 +723,13 @@ pub struct Slab<T: Copy, const LOCAL_CAP: usize> {
     /// Zygote-private local segment (`MADV_DONTFORK`) so transient local expressions in the zygote
     /// never dirty shared mmap pages inherited by live lanes.
     priv_local: Option<Vec<T>>,
-    /// Post-base persisted entries in the zygote (`pub_arena` chunks of 128, zero writes to sealed pages).
-    pub_persisted: std::cell::RefCell<PubChunks<T>>,
-    pub_persisted_active: bool,
-    /// Flat read-only chunk pointers (8 B/entry) and initialized lengths built once in `layer_for_lane` inside a lane.
-    lane_pub_ptrs: Box<[*const T]>,
-    lane_pub_lens: Box<[u32]>,
+    /// Unflushed post-base persisted tail in the zygote (`zygote_flushed_plen..plen`, < 1 flush unit).
+    pub_tail: std::cell::RefCell<PageTail<T>>,
+    pub_tail_active: bool,
+    lane_layered: bool,
+    /// Read-only snapshot of `pub_tail.buf` captured once in `layer_for_lane` inside a forked lane.
+    lane_tail_ptr: *const T,
+    lane_tail_len: usize,
 }
 
 /// A read-only prefix of the entries persisted at the time it was taken.
@@ -869,25 +752,28 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         let ptr = mapping.ptr;
         Self {
             base_mapping: None, base_ptr: std::ptr::null(), base_pptr: std::ptr::null(), base_plen: 0,
-            zygote_mapping: None, zygote_ptr: std::ptr::null(), zygote_plen: 0,
+            zygote_mapping: None, zygote_ptr: std::ptr::null(),
+            zygote_flushed_plen: Cell::new(0), zygote_plen: 0,
             mapping, ptr, local_ptr: ptr as *const T, own_pptr: (ptr as *const T).wrapping_add(LOCAL_CAP),
             len: 0, plen: Cell::new(0), persistent_capacity, truncated: 0,
             base_local_len: 0,
             priv_local: None,
-            pub_persisted: Default::default(),
-            pub_persisted_active: false,
-            lane_pub_ptrs: Box::default(),
-            lane_pub_lens: Box::default(),
+            pub_tail: Default::default(),
+            pub_tail_active: false,
+            lane_layered: false,
+            lane_tail_ptr: std::ptr::null(),
+            lane_tail_len: 0,
         }
     }
 
     /// Freeze the current persisted segment as an immutable layer (`base` on first call in the
     /// zygote, `zygote` on second call in a forked lane) and switch local + new persisted entries
-    /// to a fresh mapping.
+    /// to a fresh mapping (or a contiguous page-sealed zygote append mapping in a frozen zygote).
     pub fn layer_for_lane(&mut self) {
         let frozen_plen = self.plen.get();
         let routing = crate::allocator::zygote_routing();
         let fresh = if routing && self.base_mapping.is_none() {
+            let _shared = crate::allocator::enter_zygote_shared();
             MapAllocation::reserve(1)
         } else {
             let own_pcap = self.persistent_capacity.saturating_sub(frozen_plen).max(1);
@@ -923,31 +809,36 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         }
         if self.base_mapping.is_none() {
             if routing {
-                let mut pp = self.pub_persisted.borrow_mut();
-                pp.chunk_len = SLAB_PUB_CHUNK_LEN;
-                pp.epoch = crate::allocator::publish_epoch();
-                pp.active = true;
-                drop(pp);
-                self.pub_persisted_active = true;
+                let own_pcap = self.persistent_capacity.saturating_sub(frozen_plen).max(1);
+                let zm = MapAllocation::reserve_append(own_pcap);
+                self.zygote_ptr = zm.ptr;
+                self.zygote_mapping = Some(zm);
+                *self.pub_tail.borrow_mut() = PageTail::new(crate::allocator::publish_epoch());
+                self.pub_tail_active = true;
             }
             self.base_ptr = old.ptr;
             self.base_pptr = (old.ptr as *const T).wrapping_add(LOCAL_CAP);
             self.base_mapping = Some(old);
             self.base_plen = frozen_plen;
             self.base_local_len = self.len;
+            self.zygote_flushed_plen.set(frozen_plen);
             self.zygote_plen = frozen_plen;
         } else {
-            assert!(self.zygote_mapping.is_none(), "a lane forked from a lane");
-            if self.pub_persisted_active {
-                let (ptrs, lens) = self.pub_persisted.borrow().flatten_ptrs_and_lens();
-                self.lane_pub_ptrs = ptrs;
-                self.lane_pub_lens = lens;
+            assert!(!self.lane_layered, "a lane forked from a lane");
+            self.lane_layered = true;
+            if self.pub_tail_active {
+                {
+                    let t = self.pub_tail.borrow();
+                    self.lane_tail_ptr = if t.buf.is_empty() { std::ptr::null() } else { t.buf.as_ptr() };
+                    self.lane_tail_len = t.buf.len();
+                }
                 self.zygote_plen = frozen_plen;
-                self.pub_persisted_active = false;
+                self.pub_tail_active = false;
                 std::mem::forget(old);
             } else {
-                self.zygote_ptr = old.ptr;
+                self.zygote_ptr = (old.ptr as *const T).wrapping_add(LOCAL_CAP);
                 self.zygote_mapping = Some(old);
+                self.zygote_flushed_plen.set(frozen_plen);
                 self.zygote_plen = frozen_plen;
             }
         }
@@ -978,26 +869,36 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         unsafe { std::slice::from_raw_parts(ptr.add(off), len) }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn persisted_at_slow(&self, from: usize) -> &T {
+        let flushed = self.zygote_flushed_plen.get();
+        if !self.lane_tail_ptr.is_null() && from >= flushed && from < self.zygote_plen {
+            return &self.raw_slice(self.lane_tail_ptr, from - flushed, 1)[0];
+        }
+        if self.pub_tail_active {
+            let t = self.pub_tail.borrow();
+            let ptr = t.buf.as_ptr();
+            let off = from - flushed;
+            debug_assert!(off < t.buf.len());
+            return &self.raw_slice(ptr, off, 1)[0];
+        }
+        &self.raw_slice(self.own_pptr, from - self.zygote_plen, 1)[0]
+    }
+
     #[inline(always)]
     pub fn persisted_at(&self, from: usize) -> &T {
         debug_assert!(from < self.plen.get());
         if from < self.base_plen {
             return &self.raw_slice(self.base_pptr, from, 1)[0];
         }
-        if from < self.zygote_plen {
-            if !self.lane_pub_ptrs.is_empty() {
-                let idx = from - self.base_plen;
-                return &self.raw_slice(self.lane_pub_ptrs[idx >> SLAB_PUB_CHUNK_SHIFT], idx & SLAB_PUB_CHUNK_MASK, 1)[0];
-            }
-            if !self.pub_persisted_active {
-                return &self.raw_slice(self.zygote_ptr, LOCAL_CAP + (from - self.base_plen), 1)[0];
-            }
-            return &self.persisted_from(from)[0];
+        if from < self.zygote_flushed_plen.get() {
+            return &self.raw_slice(self.zygote_ptr, from - self.base_plen, 1)[0];
         }
-        if !self.pub_persisted_active {
+        if from >= self.zygote_plen && !self.pub_tail_active {
             return &self.raw_slice(self.own_pptr, from - self.zygote_plen, 1)[0];
         }
-        &self.persisted_from(from)[0]
+        self.persisted_at_slow(from)
     }
 
     #[inline(always)]
@@ -1081,66 +982,47 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         self.slice(LOCAL_CAP, self.plen.get() - self.zygote_plen)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn persisted_from_slow(&self, from: usize, plen: usize) -> &[T] {
+        let flushed = self.zygote_flushed_plen.get();
+        if !self.lane_tail_ptr.is_null() && from >= flushed && from < self.zygote_plen {
+            let avail = self.zygote_plen - from;
+            debug_assert!(from - flushed + avail <= self.lane_tail_len);
+            return self.raw_slice(self.lane_tail_ptr, from - flushed, avail);
+        }
+        if self.pub_tail_active {
+            let t = self.pub_tail.borrow();
+            let off = from - flushed;
+            if off >= t.buf.len() {
+                return &[];
+            }
+            let ptr = t.buf.as_ptr();
+            let avail = (plen - from).min(t.buf.len() - off);
+            return self.raw_slice(ptr, off, avail);
+        }
+        self.raw_slice(self.own_pptr, from - self.zygote_plen, plen - from)
+    }
+
     /// A slice covering persisted entries starting at global persisted index `from`, lying wholly in
-    /// one segment (`base`, `zygote`, or `own`).
+    /// one segment (`base`, `zygote`, `tail`, or `own`).
     #[inline(always)]
     pub fn persisted_from(&self, from: usize) -> &[T] {
         let plen = self.plen.get();
         if from >= plen {
             return &[];
         }
-        let (ptr, off, len) = if from < self.base_plen {
-            (self.base_ptr, LOCAL_CAP + from, self.base_plen - from)
-        } else if from < self.zygote_plen {
-            if !self.lane_pub_ptrs.is_empty() {
-                let idx = from - self.base_plen;
-                let ci = idx >> SLAB_PUB_CHUNK_SHIFT;
-                let co = idx & SLAB_PUB_CHUNK_MASK;
-                let Some(&ch_ptr) = self.lane_pub_ptrs.get(ci) else {
-                    return &[];
-                };
-                let init_end = self.lane_pub_lens[ci];
-                let chunk_end = (ci << SLAB_PUB_CHUNK_SHIFT) + init_end as usize;
-                let end = (self.zygote_plen - self.base_plen).min(chunk_end);
-                if idx >= end {
-                    return &[];
-                }
-                (ch_ptr, co, end - idx)
-            } else if self.pub_persisted_active {
-                let pp = self.pub_persisted.borrow();
-                let idx = from - self.base_plen;
-                let ci = idx >> SLAB_PUB_CHUNK_SHIFT;
-                let co = idx & SLAB_PUB_CHUNK_MASK;
-                let Some((ch, init_end)) = pp.chunk_get(ci) else {
-                    return &[];
-                };
-                let chunk_end = (ci << SLAB_PUB_CHUNK_SHIFT) + init_end;
-                let end = (self.zygote_plen - self.base_plen).min(chunk_end);
-                if idx >= end {
-                    return &[];
-                }
-                (ch.as_ptr().cast::<T>(), co, end - idx)
-            } else {
-                (self.zygote_ptr, LOCAL_CAP + (from - self.base_plen), self.zygote_plen - from)
-            }
-        } else if self.pub_persisted_active && crate::allocator::zygote_routing() {
-            let pp = self.pub_persisted.borrow();
-            let idx = from - self.base_plen;
-            let ci = idx >> SLAB_PUB_CHUNK_SHIFT;
-            let co = idx & SLAB_PUB_CHUNK_MASK;
-            let Some((ch, init_end)) = pp.chunk_get(ci) else {
-                return &[];
-            };
-            let chunk_end = (ci << SLAB_PUB_CHUNK_SHIFT) + init_end;
-            let end = (plen - self.base_plen).min(chunk_end);
-            if idx >= end {
-                return &[];
-            }
-            (ch.as_ptr().cast::<T>(), co, end - idx)
-        } else {
-            (self.ptr as *const T, LOCAL_CAP + (from - self.zygote_plen), plen - from)
-        };
-        self.raw_slice(ptr, off, len)
+        if from < self.base_plen {
+            return self.raw_slice(self.base_pptr, from, self.base_plen - from);
+        }
+        let flushed = self.zygote_flushed_plen.get();
+        if from < flushed {
+            return self.raw_slice(self.zygote_ptr, from - self.base_plen, flushed - from);
+        }
+        if from >= self.zygote_plen && !self.pub_tail_active {
+            return self.raw_slice(self.own_pptr, from - self.zygote_plen, plen - from);
+        }
+        self.persisted_from_slow(from, plen)
     }
 
     pub fn persisted_prefix(&self) -> PersistedSlab<T, LOCAL_CAP> {
@@ -1152,31 +1034,19 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         self.persist_shared(x);
     }
 
-    /// Advance `plen` to the next multiple of `align` past `zygote_plen` without writing to the
-    /// preceding page, so post-fork zygote persists land on fresh pages.
-    pub fn align_persisted(&self, align: usize) {
-        let plen = self.plen.get();
-        let rel = plen - self.base_plen;
-        let rem = rel % align;
-        if rem != 0 {
-            let next = plen + (align - rem);
-            assert!(next <= self.persistent_capacity, "persistent slab full on epoch align");
-            self.plen.set(next);
-        }
+    #[cold]
+    fn persist_pub(&self, x: T) {
+        self.persist_pub_with_epoch(x, crate::allocator::publish_epoch());
     }
 
-    #[cold]
-    fn persist_pub(&self, p: usize, x: T) {
-        let _shared = crate::allocator::enter_zygote_shared();
-        let cur = crate::allocator::publish_epoch();
-        let mut pp = self.pub_persisted.borrow_mut();
-        let idx = p - self.base_plen;
-        let ci = idx >> SLAB_PUB_CHUNK_SHIFT;
-        let co = idx & SLAB_PUB_CHUNK_MASK;
-        if pp.epoch < cur {
-            pp.advance_epoch(cur, ci, co);
+    fn persist_pub_with_epoch(&self, x: T, cur: u64) {
+        let _shared = crate::allocator::zygote_routing().then(crate::allocator::enter_zygote_shared);
+        let target = self.zygote_mapping.as_ref().expect("Slab zygote append mapping");
+        let flushed_off = self.zygote_flushed_plen.get() - self.base_plen;
+        let flushed = self.pub_tail.borrow_mut().append(cur, std::slice::from_ref(&x), target, flushed_off);
+        if flushed > 0 {
+            self.zygote_flushed_plen.set(self.zygote_flushed_plen.get() + flushed);
         }
-        pp.write_elem(ci, co, x);
     }
 
     /// Append `x` to the persistent segment through `&self`. Sound because the slab is a fixed
@@ -1185,8 +1055,8 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
     pub fn persist_shared(&self, x: T) {
         let plen = self.plen.get();
         debug_assert!(plen < self.persistent_capacity);
-        if self.pub_persisted_active && crate::allocator::zygote_routing() {
-            self.persist_pub(plen, x);
+        if self.pub_tail_active && crate::allocator::zygote_routing() {
+            self.persist_pub(x);
             self.plen.set(plen + 1);
             return;
         }
@@ -1195,99 +1065,8 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
     }
 }
 
-const ZYGOTE_STR_CHUNK_SHIFT: usize = 6;
-const ZYGOTE_STR_CHUNK_LEN: usize = 1 << ZYGOTE_STR_CHUNK_SHIFT;
-const ZYGOTE_STR_CHUNK_MASK: usize = ZYGOTE_STR_CHUNK_LEN - 1;
-
-#[derive(Default)]
-struct ZygoteStrs {
-    chunks: Vec<&'static [&'static str]>,
-    chunks_epoch: u64,
-    tail: Vec<&'static str>,
-}
-
-impl ZygoteStrs {
-    #[inline(always)]
-    fn len(&self) -> usize {
-        (self.chunks.len() << ZYGOTE_STR_CHUNK_SHIFT) + self.tail.len()
-    }
-
-    #[inline(always)]
-    fn get(&self, i: usize) -> &'static str {
-        let c = i >> ZYGOTE_STR_CHUNK_SHIFT;
-        if c < self.chunks.len() {
-            self.chunks[c][i & ZYGOTE_STR_CHUNK_MASK]
-        } else {
-            self.tail[i & ZYGOTE_STR_CHUNK_MASK]
-        }
-    }
-
-    fn ensure_epoch(&mut self) {
-        if self.tail.capacity() > 0 {
-            let mut fresh = {
-                let _eph = crate::allocator::enter_zygote_ephemeral();
-                Vec::with_capacity(ZYGOTE_STR_CHUNK_LEN)
-            };
-            fresh.extend_from_slice(&self.tail);
-            let old = std::mem::replace(&mut self.tail, fresh);
-            let old_ptr = old.as_ptr() as usize;
-            let old_bytes = old.capacity() * std::mem::size_of::<&'static str>();
-            std::mem::forget(old);
-            crate::allocator::retire_published_generation(old_ptr, old_bytes, true);
-        }
-    }
-
-    #[inline]
-    fn push(&mut self, s: &'static str, cur_epoch: u64) {
-        if self.tail.capacity() == 0 {
-            let _eph = crate::allocator::enter_zygote_ephemeral();
-            self.tail = Vec::with_capacity(ZYGOTE_STR_CHUNK_LEN);
-        }
-        self.tail.push(s);
-        if self.tail.len() == ZYGOTE_STR_CHUNK_LEN {
-            let old_tail = std::mem::take(&mut self.tail);
-            let full: &'static [&'static str] = {
-                let _dense = crate::allocator::enter_zygote_dense();
-                let mut v = Vec::with_capacity(ZYGOTE_STR_CHUNK_LEN);
-                v.extend_from_slice(&old_tail);
-                Box::leak(v.into_boxed_slice())
-            };
-            let old_tail_ptr = old_tail.as_ptr() as usize;
-            let old_tail_bytes = old_tail.capacity() * std::mem::size_of::<&'static str>();
-            std::mem::forget(old_tail);
-            crate::allocator::retire_published_generation(old_tail_ptr, old_tail_bytes, true);
-            if self.chunks_epoch < cur_epoch {
-                if self.chunks.capacity() > 0 {
-                    let cap = self.chunks.len() + 1;
-                    let mut fresh = {
-                        let _ded = crate::allocator::enter_zygote_dedicated_pages();
-                        Vec::with_capacity(cap)
-                    };
-                    fresh.extend_from_slice(&self.chunks);
-                    let old = std::mem::replace(&mut self.chunks, fresh);
-                    let old_ptr = old.as_ptr() as usize;
-                    let old_bytes = old.capacity() * std::mem::size_of::<&'static [&'static str]>();
-                    std::mem::forget(old);
-                    crate::allocator::retire_published_generation(old_ptr, old_bytes, true);
-                }
-                self.chunks_epoch = cur_epoch;
-            } else if self.chunks.len() == self.chunks.capacity() {
-                let cap = (self.chunks.len() * 2).max(4);
-                let mut fresh = {
-                    let _ded = crate::allocator::enter_zygote_dedicated_pages();
-                    Vec::with_capacity(cap)
-                };
-                fresh.extend_from_slice(&self.chunks);
-                let old = std::mem::replace(&mut self.chunks, fresh);
-                let old_ptr = old.as_ptr() as usize;
-                let old_bytes = old.capacity() * std::mem::size_of::<&'static [&'static str]>();
-                std::mem::forget(old);
-                crate::allocator::retire_published_generation(old_ptr, old_bytes, true);
-            }
-            self.chunks.push(full);
-        }
-    }
-}
+/// Capacity for post-base `StrTable` string slice pointers (`8M` strings = `128 MiB` virtual, zero RAM until flushed).
+const ZYGOTE_STRS_CAP: usize = 1 << 23;
 
 /// An append-only UTF-8 string table backed by [`MapVec`] byte and end-offset arrays.
 #[derive(Default)]
@@ -1296,13 +1075,7 @@ pub struct StrTable {
     ends: MapVec<u32>,
     zygote_active: bool,
     zygote_base: usize,
-    zygote_strs: std::cell::RefCell<ZygoteStrs>,
-    zygote_epoch: Cell<u64>,
-    lane_base: usize,
-    /// Lane-private immutable copy of `zygote_strs` directory built once in `layer_for_lane` (zero `RefCell`).
-    lane_zygote_chunks: Box<[&'static [&'static str]]>,
-    lane_zygote_tail: Box<[&'static str]>,
-    lane_strs: std::cell::RefCell<Vec<&'static str>>,
+    zygote_strs: Option<MapVec<&'static str, ZYGOTE_STRS_CAP>>,
 }
 
 /// A read-only published snapshot of a [`StrTable`].
@@ -1340,20 +1113,14 @@ impl StrTable {
         Self {
             bytes, ends,
             zygote_active: false, zygote_base: 0,
-            zygote_strs: Default::default(), zygote_epoch: Cell::new(0),
-            lane_base: 0, lane_zygote_chunks: Box::default(), lane_zygote_tail: Box::default(),
-            lane_strs: Default::default(),
+            zygote_strs: None,
         }
     }
 
     #[inline]
     pub fn len(&self) -> usize {
         if self.zygote_active {
-            if self.lane_base > 0 {
-                self.lane_base + self.lane_strs.borrow().len()
-            } else {
-                self.zygote_base + self.zygote_strs.borrow().len()
-            }
+            self.zygote_base + self.zygote_strs.as_ref().map_or(0, MapVec::len)
         } else {
             self.ends.len()
         }
@@ -1368,22 +1135,25 @@ impl StrTable {
         if !self.zygote_active && crate::allocator::zygote_routing() {
             self.zygote_active = true;
             self.zygote_base = self.ends.len();
-            self.zygote_epoch.set(crate::allocator::publish_epoch());
+            self.zygote_strs = Some(MapVec::new_zygote_only());
             return;
         }
         if self.zygote_active {
-            {
-                let zs = self.zygote_strs.borrow();
-                self.lane_base = self.zygote_base + zs.len();
-                self.lane_zygote_chunks = zs.chunks.as_slice().into();
-                self.lane_zygote_tail = zs.tail.as_slice().into();
-            }
-            let old = std::mem::take(&mut *self.lane_strs.borrow_mut());
-            std::mem::forget(old);
+            self.zygote_strs.as_mut().expect("zygote_strs").layer_for_lane();
             return;
         }
         self.bytes.layer_for_lane();
         self.ends.layer_for_lane();
+    }
+
+    #[inline(never)]
+    fn get_unlayered(&self, id: u32) -> &str {
+        let i = id as usize;
+        let start = if id == 0 { 0 } else { self.ends[i - 1] } as usize;
+        let end = self.ends[i] as usize;
+        let bytes = self.bytes.slice_range(start, end);
+        // SAFETY: every entry in `StrTable` is pushed from `&str` or validated on load.
+        unsafe { std::str::from_utf8_unchecked(bytes) }
     }
 
     #[inline(always)]
@@ -1393,48 +1163,24 @@ impl StrTable {
             if i < self.zygote_base {
                 return unchecked_entry(self.bytes.as_slice(), self.ends.as_slice(), id);
             }
-            if self.lane_base > 0 {
-                if i >= self.lane_base {
-                    return self.lane_strs.borrow()[i - self.lane_base];
-                }
-                let j = i - self.zygote_base;
-                let c = j >> ZYGOTE_STR_CHUNK_SHIFT;
-                return if c < self.lane_zygote_chunks.len() {
-                    self.lane_zygote_chunks[c][j & ZYGOTE_STR_CHUNK_MASK]
-                } else {
-                    self.lane_zygote_tail[j & ZYGOTE_STR_CHUNK_MASK]
-                };
-            }
-            return self.zygote_strs.borrow().get(i - self.zygote_base);
+            return *self.zygote_strs.as_ref().expect("zygote_strs").get(i - self.zygote_base).expect("StrTable index");
         }
-        let start = if id == 0 { 0 } else { self.ends[i - 1] } as usize;
-        let end = self.ends[i] as usize;
-        let bytes = self.bytes.slice_range(start, end);
-        // SAFETY: every entry in `StrTable` is pushed from `&str` or validated on load.
-        unsafe { std::str::from_utf8_unchecked(bytes) }
+        self.get_unlayered(id)
     }
 
     /// Append `s` and return its new id.
     #[inline]
     pub fn push(&self, s: &str) -> u32 {
         if self.zygote_active {
-            if crate::allocator::zygote_routing() {
-                let _shared = crate::allocator::enter_zygote_shared();
-                let cur = crate::allocator::publish_epoch();
-                let mut v = self.zygote_strs.borrow_mut();
-                if self.zygote_epoch.get() < cur {
-                    v.ensure_epoch();
-                    self.zygote_epoch.set(cur);
-                }
-                let id = (self.zygote_base + v.len()) as u32;
-                let leaked: &'static str = Box::leak(Box::<str>::from(s));
-                v.push(leaked, cur);
-                return id;
-            }
-            let mut v = self.lane_strs.borrow_mut();
-            let id = (self.lane_base + v.len()) as u32;
-            let leaked: &'static str = Box::leak(Box::<str>::from(s));
-            v.push(leaked);
+            let zs = self.zygote_strs.as_ref().expect("zygote_strs");
+            let id = (self.zygote_base + zs.len()) as u32;
+            let leaked: &'static str = if crate::allocator::zygote_routing() {
+                let _dense = crate::allocator::enter_zygote_dense();
+                Box::leak(Box::<str>::from(s))
+            } else {
+                Box::leak(Box::<str>::from(s))
+            };
+            zs.push_shared(leaked);
             return id;
         }
         let id = self.ends.len() as u32;
@@ -1605,127 +1351,103 @@ mod tests {
     }
 
     #[test]
-    fn pub_chunks_oversized_slice_and_slab_initialized_extent() {
-        // Test Finding #11: MapVec pub_chunks handles slices longer than chunk_len (e.g. 1,025 u32s).
-        let mut mv = MapVec::<u32>::default();
+    fn page_sealed_mapvec_and_slab_across_epochs_and_lane_handoff() {
+        // Test MapVec page-sealed contiguous append mapping + PageTail across epochs, oversized
+        // slices, and lane handoff.
+        let mut mv = MapVec::<u32, { 1 << 16 }>::default();
         mv.extend_from_slice(&[10, 20, 30]);
         {
-            let mut pc = mv.pub_chunks.borrow_mut();
-            pc.chunk_len = 1024;
-            pc.active = true;
-            drop(pc);
-            mv.pub_chunks_active = true;
-            mv.pub_chunk_shift = 10;
-            mv.pub_chunk_mask = 1023;
+            let zm = MapAllocation::reserve_append(1 << 16);
             mv.base_ptr = mv.mapping.ptr;
             mv.base = Some(mv.mapping.clone());
             mv.base_len = 3;
+            mv.zygote_ptr = zm.ptr;
+            mv.zygote = Some(zm);
+            mv.zygote_flushed_len.set(3);
             mv.zygote_len = 3;
+            *mv.pub_tail.borrow_mut() = PageTail::new(1);
+            mv.pub_tail_active = true;
         }
-        // Directly exercise `write_pub_with_epoch` + `slice_range` with normal entries before and
-        // after an oversized slice whose ending offset mod chunk_len (5) is smaller than chunk 0's
-        // extent (100), across an epoch boundary (regression for Astra Finding #11 re-check).
         let s0 = mv.len();
         let prefix_small: Vec<u32> = (0..100u32).map(|i| 1000 + i).collect();
-        mv.write_pub_with_epoch(s0, &prefix_small, 1);
+        mv.write_pub_with_epoch(&prefix_small, 1);
         mv.len.set(s0 + prefix_small.len());
-        // 1953 elements: 100 + 1953 = 2053 = 2 * 1024 + 5 (rem = 5 < 100).
+        // 1953 elements: 100 + 1953 = 2053 (non-multiple of 1024; stays contiguous in tail).
         let big: Vec<u32> = (0..1953u32).map(|i| i * 3 + 7).collect();
         let s1 = mv.len();
-        mv.write_pub_with_epoch(s1, &big, 1);
+        mv.write_pub_with_epoch(&big, 1);
         mv.len.set(s1 + big.len());
-        // Advance epoch to 2 so the epoch-copy path runs with `rem = 5 < chunk0.used = 100`.
+        // Advance epoch to 2 and append 2 more elements (still contiguous in COW'd tail).
         let s2 = mv.len();
-        mv.write_pub_with_epoch(s2, &[99, 100], 2);
+        mv.write_pub_with_epoch(&[99, 100], 2);
         mv.len.set(s2 + 2);
-        mv.zygote_len = mv.len();
         assert_eq!(mv.slice_range(0, 3), &[10, 20, 30]);
         assert_eq!(mv.slice_range(s0, s0 + prefix_small.len()), prefix_small.as_slice());
         assert_eq!(mv.slice_range(s1, s1 + big.len()), big.as_slice());
         assert_eq!(mv.slice_range(s1 + 500, s1 + 505), &big[500..505]);
         assert_eq!(*mv.get(s1 + 1952).unwrap(), big[1952]);
         assert_eq!(mv.slice_range(s2, s2 + 2), &[99, 100]);
-        // Also exercise lane-flattened pub_chunks lookup (with oversized entries).
+        // Push remaining 1017 elements to hit 3072 = 3 * 1024 -> flushes all 3 pages into zygote_mapping!
+        let fill: Vec<u32> = (0..1017u32).map(|i| 50_000 + i).collect();
+        let s3 = mv.len();
+        mv.write_pub_with_epoch(&fill, 3);
+        mv.len.set(s3 + fill.len());
+        assert_eq!(mv.zygote_flushed_len.get(), 3 + 3072);
+        // Add a small unflushed tail of 5 elements in epoch 4.
+        let s4 = mv.len();
+        mv.write_pub_with_epoch(&[1, 2, 3, 4, 5], 4);
+        mv.len.set(s4 + 5);
+        // Lane handoff: flushed 3072 in zygote_mapping + 5 in lane_tail_ptr + new lane writes in mapping.
         mv.layer_for_lane();
-        assert!(!mv.lane_pub_chunks.is_empty());
+        assert_eq!(mv.lane_tail_len, 5);
+        mv.push_shared(777);
         assert_eq!(mv.slice_range(0, 3), &[10, 20, 30]);
         assert_eq!(mv.slice_range(s0, s0 + prefix_small.len()), prefix_small.as_slice());
         assert_eq!(mv.slice_range(s1, s1 + big.len()), big.as_slice());
         assert_eq!(mv.slice_range(s1 + 500, s1 + 505), &big[500..505]);
         assert_eq!(mv.slice_range(s2, s2 + 2), &[99, 100]);
+        assert_eq!(mv.slice_range(s4, s4 + 5), &[1, 2, 3, 4, 5]);
+        assert_eq!(*mv.get(s4 + 5).unwrap(), 777);
 
-        // Test Finding #10: Slab::persisted_from exposes only initialized elements, not chunk-aligned padding.
+        // Test Slab page-sealed contiguous append mapping across multiple pages, epochs, and lane handoff.
         const LOCAL_CAP: usize = 64;
         let mut slab = Slab::<u64, LOCAL_CAP>::new(4096);
+        slab.persist(42);
         {
-            let mut pp = slab.pub_persisted.borrow_mut();
-            pp.chunk_len = SLAB_PUB_CHUNK_LEN;
-            pp.active = true;
+            let zm = MapAllocation::reserve_append(4095);
+            slab.base_ptr = slab.mapping.ptr;
+            slab.base_pptr = (slab.mapping.ptr as *const u64).wrapping_add(LOCAL_CAP);
+            slab.base_mapping = Some(slab.mapping.clone());
+            slab.base_plen = 1;
+            slab.zygote_ptr = zm.ptr;
+            slab.zygote_mapping = Some(zm);
+            slab.zygote_flushed_plen.set(1);
+            slab.zygote_plen = 1;
+            *slab.pub_tail.borrow_mut() = PageTail::new(1);
+            slab.pub_tail_active = true;
         }
-        slab.pub_persisted_active = true;
-        slab.base_plen = 0;
-        // Write 3 entries in chunk 0, then align to SLAB_PUB_CHUNK_LEN, then write 2 entries in chunk 1.
-        for i in 0..3u64 {
+        // Flush 2 full pages (2 * 512 = 1024 u64s) + 17 tail elements across 1500 epochs.
+        for i in 0..1041u64 {
             let p = slab.plen.get();
-            slab.persist_pub(p, 100 + i);
+            slab.persist_pub_with_epoch(100 + i, i + 1);
             slab.plen.set(p + 1);
         }
-        slab.align_persisted(SLAB_PUB_CHUNK_LEN);
-        assert_eq!(slab.plen(), SLAB_PUB_CHUNK_LEN);
-        for i in 0..2u64 {
-            let p = slab.plen.get();
-            slab.persist_pub(p, 200 + i);
-            slab.plen.set(p + 1);
+        assert_eq!(slab.zygote_flushed_plen.get(), 1 + 1024);
+        assert_eq!(*slab.persisted_at(0), 42);
+        assert_eq!(slab.persisted_from(0), &[42]);
+        assert_eq!(slab.persisted_from(1).len(), 1024);
+        assert_eq!(slab.persisted_from(1025).len(), 17);
+        for i in 0..1041u64 {
+            assert_eq!(*slab.persisted_at(1 + i as usize), 100 + i);
         }
-        slab.zygote_plen = slab.plen();
-        assert_eq!(slab.persisted_from(0), &[100, 101, 102]);
-        assert_eq!(slab.persisted_from(1), &[101, 102]);
-        assert_eq!(slab.persisted_from(3), &[]);
-        assert_eq!(slab.persisted_from(SLAB_PUB_CHUNK_LEN), &[200, 201]);
-        // Also exercise lane-flattened pub_persisted lookup.
-        slab.base_mapping = Some(slab.mapping.clone());
         slab.layer_for_lane();
-        assert!(!slab.lane_pub_ptrs.is_empty());
-        assert_eq!(slab.persisted_from(0), &[100, 101, 102]);
-        assert_eq!(slab.persisted_from(1), &[101, 102]);
-        assert_eq!(slab.persisted_from(3), &[]);
-        assert_eq!(slab.persisted_from(SLAB_PUB_CHUNK_LEN), &[200, 201]);
-    }
-
-    #[test]
-    fn pub_chunks_three_level_tree_spans_multiple_l0_and_epochs() {
-        let mut mv = MapVec::<u32>::default();
-        mv.extend_from_slice(&[1, 2]);
-        {
-            let mut pc = mv.pub_chunks.borrow_mut();
-            pc.chunk_len = 4; // small chunk so 4,500 elems cross 1,125 chunks (> 1 L0 block of 1,024 chunks)
-            pc.active = true;
-            drop(pc);
-            mv.pub_chunks_active = true;
-            mv.pub_chunk_shift = 2;
-            mv.pub_chunk_mask = 3;
-            mv.base_ptr = mv.mapping.ptr;
-            mv.base = Some(mv.mapping.clone());
-            mv.base_len = 2;
-            mv.zygote_len = 2;
+        slab.persist_shared(9999);
+        assert_eq!(slab.lane_tail_len, 17);
+        assert_eq!(*slab.persisted_at(0), 42);
+        for i in 0..1041u64 {
+            assert_eq!(*slab.persisted_at(1 + i as usize), 100 + i);
         }
-        let mut expected = vec![1u32, 2u32];
-        for epoch in 1u64..=1500 {
-            let s = mv.len();
-            let batch = [(epoch as u32) * 10 + 1, (epoch as u32) * 10 + 2, (epoch as u32) * 10 + 3];
-            mv.write_pub_with_epoch(s, &batch, epoch);
-            mv.len.set(s + batch.len());
-            expected.extend_from_slice(&batch);
-        }
-        mv.zygote_len = mv.len();
-        assert_eq!(mv.len(), expected.len());
-        for (i, &want) in expected.iter().enumerate() {
-            assert_eq!(*mv.get(i).unwrap(), want, "mismatch at index {i}");
-        }
-        mv.layer_for_lane();
-        assert_eq!(mv.lane_pub_chunks.len(), 1125);
-        for (i, &want) in expected.iter().enumerate() {
-            assert_eq!(*mv.get(i).unwrap(), want, "lane mismatch at index {i}");
-        }
+        assert_eq!(*slab.persisted_at(1042), 9999);
+        assert_eq!(slab.persisted_from(1042), &[9999]);
     }
 }

@@ -96,6 +96,14 @@ typedef struct {
     uintptr_t end;
 } CensusRelRange;
 
+#define LEAP_MAX_APPEND_REGIONS 128u
+
+typedef struct {
+    uintptr_t start;
+    uintptr_t sealed_end;
+    uintptr_t end;
+} AppendRegion;
+
 typedef struct {
     pthread_mutex_t lock;
     uint8_t multi_threaded;
@@ -189,6 +197,9 @@ typedef struct {
     size_t sample_every;
     size_t sample_acc;
     uint8_t sample_mode;
+    // Contiguous page-sealed append-only mappings (`MapVec` / `Slab` zygote layers), MADV_DONTFORK.
+    AppendRegion append_regions[LEAP_MAX_APPEND_REGIONS];
+    size_t append_region_count;
     uint8_t chunk_tag[SLAB_MAX_CHUNKS];
     SmallChunkMeta chunk_meta[SLAB_MAX_CHUNKS];
 } SlabState;
@@ -1453,6 +1464,62 @@ uintptr_t leap_allocator_pub_ded_sealed(void) {
     return ((SlabState*)priv_base)->pub_ded_sealed;
 }
 
+size_t leap_allocator_register_append_region(uintptr_t start, uintptr_t end) {
+    if (priv_base == 0 || end <= start) return 0;
+    (void)madvise((void*)start, end - start, MADV_NOHUGEPAGE);
+    SlabState* st = (SlabState*)priv_base;
+    for (size_t i = 0; i < st->append_region_count; i++) {
+        if (st->append_regions[i].start == 0 && st->append_regions[i].end == 0) {
+            st->append_regions[i].start = start;
+            st->append_regions[i].sealed_end = start;
+            st->append_regions[i].end = end;
+            return i + 1;
+        }
+    }
+    if (st->append_region_count >= LEAP_MAX_APPEND_REGIONS) {
+        fprintf(stderr, "leap: append_regions overflow (%u)\n", LEAP_MAX_APPEND_REGIONS);
+        abort();
+    }
+    size_t idx = st->append_region_count++;
+    st->append_regions[idx].start = start;
+    st->append_regions[idx].sealed_end = start;
+    st->append_regions[idx].end = end;
+    return idx + 1;
+}
+
+void leap_allocator_advance_append_region(size_t handle, uintptr_t new_sealed_end) {
+    if (priv_base == 0 || handle == 0) return;
+    SlabState* st = (SlabState*)priv_base;
+    size_t idx = handle - 1;
+    if (idx >= st->append_region_count) return;
+    AppendRegion* r = &st->append_regions[idx];
+    if (new_sealed_end > r->sealed_end && new_sealed_end <= r->end) {
+        r->sealed_end = new_sealed_end;
+    }
+}
+
+void leap_allocator_unregister_append_region(size_t handle) {
+    if (priv_base == 0 || handle == 0) return;
+    SlabState* st = (SlabState*)priv_base;
+    size_t idx = handle - 1;
+    if (idx >= st->append_region_count) return;
+    st->append_regions[idx].start = 0;
+    st->append_regions[idx].sealed_end = 0;
+    st->append_regions[idx].end = 0;
+}
+
+bool leap_allocator_overlaps_append_region(uintptr_t start, uintptr_t end) {
+    if (priv_base == 0 || end <= start) return false;
+    SlabState* st = (SlabState*)priv_base;
+    for (size_t i = 0; i < st->append_region_count; i++) {
+        AppendRegion r = st->append_regions[i];
+        if (r.end > r.start && start < r.end && end > r.start) {
+            return true;
+        }
+    }
+    return false;
+}
+
 size_t leap_allocator_pub_unsealed_tails(uintptr_t* out_lo, uintptr_t* out_hi, size_t max) {
     if (priv_base == 0 || pub_base == 0 || out_lo == NULL || out_hi == NULL || max == 0) return 0;
     SlabState* st = (SlabState*)priv_base;
@@ -1463,6 +1530,14 @@ size_t leap_allocator_pub_unsealed_tails(uintptr_t* out_lo, uintptr_t* out_hi, s
         if (his[i] > los[i]) {
             out_lo[n] = los[i];
             out_hi[n] = his[i];
+            n++;
+        }
+    }
+    for (size_t i = 0; i < st->append_region_count && n < max; i++) {
+        AppendRegion r = st->append_regions[i];
+        if (r.end > r.sealed_end && r.end > r.start) {
+            out_lo[n] = r.sealed_end;
+            out_hi[n] = r.end;
             n++;
         }
     }

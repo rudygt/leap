@@ -538,21 +538,26 @@ fn compact_entries(ext_names: &mut ExtNames, raw: Ref<'static>) -> ModuleEntryPa
     if n == 0 {
         return Box::new([]);
     }
-    let mut entries: Vec<(u16, Ref<'static>)> = Vec::with_capacity(n);
-    for j in 0..n {
-        let pair = raw.array_get(j);
-        let name = name_text(pair.field(0));
-        let ext_id = ext_names.intern(&name);
-        entries.push((ext_id, pair.field(1)));
-    }
-    // Stable sort + dedup keeps the first entry per extension name, matching `Images::index_entries`.
-    entries.sort_by_key(|&(ext_id, _)| ext_id);
-    entries.dedup_by_key(|&mut (ext_id, _)| ext_id);
-    entries.retain(|&(_, arr)| non_empty_array(arr));
+    let routing = leap_sys::allocator::zygote_routing();
+    let entries: Vec<(u16, Ref<'static>)> = {
+        let _priv = routing.then(leap_sys::allocator::enter_zygote_private);
+        let mut entries: Vec<(u16, Ref<'static>)> = Vec::with_capacity(n);
+        for j in 0..n {
+            let pair = raw.array_get(j);
+            let name = name_text(pair.field(0));
+            let ext_id = ext_names.intern(&name);
+            entries.push((ext_id, pair.field(1)));
+        }
+        // Stable sort + dedup keeps the first entry per extension name, matching `Images::index_entries`.
+        entries.sort_by_key(|&(ext_id, _)| ext_id);
+        entries.dedup_by_key(|&mut (ext_id, _)| ext_id);
+        entries.retain(|&(_, arr)| non_empty_array(arr));
+        entries
+    };
     if entries.is_empty() {
         return Box::new([]);
     }
-    if leap_sys::allocator::zygote_routing() {
+    if routing {
         let _shared = leap_sys::allocator::enter_zygote_shared();
         entries.as_slice().to_vec().into_boxed_slice()
     } else {
@@ -1565,85 +1570,91 @@ impl Exts {
         &self.mapped_build_regions
     }
 
-    pub fn freeze_for_fork(&mut self, visited: &mut rustc_hash::FxHashSet<usize>) {
+    pub(crate) fn certify_frozen_graph(&mut self, root: Ref<'_>, images: &mut super::handles::ImageRanges) {
+        self.realizations.objects_mut().certify_frozen_graph(root, images);
+    }
+
+    pub fn freeze_for_fork(&mut self, visited: &mut rustc_hash::FxHashSet<usize>, images: &mut super::handles::ImageRanges) {
         use lean_rt::obj::{freeze_ref, freeze_root};
-        self.realizations.objects_mut().freeze_for_fork(visited);
-        for v in self.base.values() { freeze_root(v, visited); }
+        let objects = self.realizations.objects_mut();
+        objects.freeze_for_fork(visited, images);
+        for v in self.base.values() { freeze_root(v, visited); objects.certify_frozen_graph(v.ref_handle(), images); }
         for ver in &self.versions {
-            for v in ver.values() { freeze_root(v, visited); }
+            for v in ver.values() { freeze_root(v, visited); objects.certify_frozen_graph(v.ref_handle(), images); }
         }
-        for v in self.empty_import_states.values() { freeze_root(v, visited); }
-        for v in self.dependency_states.values() { freeze_root(v, visited); }
-        for v in self.source_map_states.values() { freeze_root(v, visited); }
-        for v in self.imported_states.values() { freeze_root(v, visited); }
+        for v in self.empty_import_states.values() { freeze_root(v, visited); objects.certify_frozen_graph(v.ref_handle(), images); }
+        for v in self.dependency_states.values() { freeze_root(v, visited); objects.certify_frozen_graph(v.ref_handle(), images); }
+        for v in self.source_map_states.values() { freeze_root(v, visited); objects.certify_frozen_graph(v.ref_handle(), images); }
+        for v in self.imported_states.values() { freeze_root(v, visited); objects.certify_frozen_graph(v.ref_handle(), images); }
         for sc in self.scoped_imports.values() {
-            freeze_root(&sc.descr, visited);
-            freeze_root(&sc.template, visited);
+            freeze_root(&sc.descr, visited); objects.certify_frozen_graph(sc.descr.ref_handle(), images);
+            freeze_root(&sc.template, visited); objects.certify_frozen_graph(sc.template.ref_handle(), images);
             for (a, b) in sc.states.values() {
-                freeze_root(a, visited);
-                freeze_root(b, visited);
+                freeze_root(a, visited); objects.certify_frozen_graph(a.ref_handle(), images);
+                freeze_root(b, visited); objects.certify_frozen_graph(b.ref_handle(), images);
             }
-            for f in sc.finalized.values() { freeze_root(f, visited); }
+            for f in sc.finalized.values() { freeze_root(f, visited); objects.certify_frozen_graph(f.ref_handle(), images); }
         }
         if let Some(m) = &self.scoped_descrs {
             for (a, b) in m.values() {
-                freeze_root(a, visited);
-                freeze_root(b, visited);
+                freeze_root(a, visited); objects.certify_frozen_graph(a.ref_handle(), images);
+                freeze_root(b, visited); objects.certify_frozen_graph(b.ref_handle(), images);
             }
         }
         for entry in self.record_takers.values().flatten() {
-            freeze_root(&entry.0, visited);
+            freeze_root(&entry.0, visited); objects.certify_frozen_graph(entry.0.ref_handle(), images);
         }
-        for v in self.cached_parser_decodes.values() { freeze_root(v, visited); }
+        for v in self.cached_parser_decodes.values() { freeze_root(v, visited); objects.certify_frozen_graph(v.ref_handle(), images); }
+        for v in self.cached_keyed_decodes.values() { freeze_root(v, visited); objects.certify_frozen_graph(v.ref_handle(), images); }
         if !leap_sys::allocator::zygote_routing()
             && let Some((_, a, b, c)) = &self.zygote_parser_decode
         {
-            freeze_root(a, visited);
-            freeze_root(b, visited);
-            freeze_root(c, visited);
+            freeze_root(a, visited); objects.certify_frozen_graph(a.ref_handle(), images);
+            freeze_root(b, visited); objects.certify_frozen_graph(b.ref_handle(), images);
+            freeze_root(c, visited); objects.certify_frozen_graph(c.ref_handle(), images);
         }
-        for v in self.build_data.values() { freeze_root(v, visited); }
-        for v in self.ir_states.values() { freeze_root(v, visited); }
-        for v in self.server_states.values() { freeze_root(v, visited); }
-        for (_, v) in self.consts.values() { freeze_root(v, visited); }
-        for v in self.imported_consts.values() { freeze_root(v, visited); }
-        for v in self.public_axioms.values() { freeze_root(v, visited); }
-        for &r in self.module_data_objects.values() { freeze_ref(r, visited); }
-        for &(_, r, _) in &self.entry_sources { freeze_ref(r, visited); }
-        for &r in self.imported_modules.values() { freeze_ref(r, visited); }
-        for &r in self.build_ir_cache.values() { freeze_ref(r, visited); }
+        for v in self.build_data.values() { freeze_root(v, visited); objects.certify_frozen_graph(v.ref_handle(), images); }
+        for v in self.ir_states.values() { freeze_root(v, visited); objects.certify_frozen_graph(v.ref_handle(), images); }
+        for v in self.server_states.values() { freeze_root(v, visited); objects.certify_frozen_graph(v.ref_handle(), images); }
+        for (_, v) in self.consts.values() { freeze_root(v, visited); objects.certify_frozen_graph(v.ref_handle(), images); }
+        for v in self.imported_consts.values() { freeze_root(v, visited); objects.certify_frozen_graph(v.ref_handle(), images); }
+        for v in self.public_axioms.values() { freeze_root(v, visited); objects.certify_frozen_graph(v.ref_handle(), images); }
+        for &r in self.module_data_objects.values() { freeze_ref(r, visited); objects.certify_frozen_graph(r, images); }
+        for &(_, r, _) in &self.entry_sources { freeze_ref(r, visited); objects.certify_frozen_graph(r, images); }
+        for &r in self.imported_modules.values() { freeze_ref(r, visited); objects.certify_frozen_graph(r, images); }
+        for &r in self.build_ir_cache.values() { freeze_ref(r, visited); objects.certify_frozen_graph(r, images); }
         for parts in self.module_entries.values() {
             for part in parts {
-                for &(_, r) in part.iter() { freeze_ref(r, visited); }
+                for &(_, r) in part.iter() { freeze_ref(r, visited); objects.certify_frozen_graph(r, images); }
             }
         }
-        for v in &self.async_views { freeze_root(v, visited); }
-        if let Some(r) = self.class_extension { freeze_ref(r, visited); }
-        for &r in self.eval_scoped.values() { freeze_ref(r, visited); }
+        for v in &self.async_views { freeze_root(v, visited); objects.certify_frozen_graph(v.ref_handle(), images); }
+        if let Some(r) = self.class_extension { freeze_ref(r, visited); objects.certify_frozen_graph(r, images); }
+        for &r in self.eval_scoped.values() { freeze_ref(r, visited); objects.certify_frozen_graph(r.erase(), images); }
         for t in self.image_entry_tables.values_mut() {
             t.0.freeze();
             t.1.freeze();
         }
         for v in self.envs.values() { freeze_root(v, visited); }
         if let Some(v) = &self.forwarded_exts { freeze_root(v, visited); }
-        for (v, _) in self.preliminary_consts.values() { freeze_root(v, visited); }
-        if let Some((_, _, _, v)) = &self.module_constant_map { freeze_root(v, visited); }
-        if let Some((_, v)) = &self.imported_constant_map { freeze_root(v, visited); }
-        if let Some((_, v)) = &self.imported_const2modidx { freeze_root(v, visited); }
-        for oe in self.ordered_entries.values() { freeze_ref(oe.array.array(), visited); }
-        if let Some(ea) = &self.empty_import_entries { freeze_ref(ea.array(), visited); }
+        for (v, _) in self.preliminary_consts.values() { freeze_root(v, visited); objects.certify_frozen_graph(v.ref_handle(), images); }
+        if let Some((_, _, _, v)) = &self.module_constant_map { freeze_root(v, visited); objects.certify_frozen_graph(v.ref_handle(), images); }
+        if let Some((_, v)) = &self.imported_constant_map { freeze_root(v, visited); objects.certify_frozen_graph(v.ref_handle(), images); }
+        if let Some((_, v)) = &self.imported_const2modidx { freeze_root(v, visited); objects.certify_frozen_graph(v.ref_handle(), images); }
+        for oe in self.ordered_entries.values() { freeze_ref(oe.array.array(), visited); objects.certify_frozen_graph(oe.array.array(), images); }
+        if let Some(ea) = &self.empty_import_entries { freeze_ref(ea.array(), visited); objects.certify_frozen_graph(ea.array(), images); }
         for parts in self.module_cold_entries.values() {
             for part in parts {
-                for &(_, r) in part.iter() { freeze_ref(r, visited); }
+                for &(_, r) in part.iter() { freeze_ref(r, visited); objects.certify_frozen_graph(r, images); }
             }
         }
-        for (_, r) in self.module_ir_entries.values().flat_map(|v| v.iter()) { freeze_ref(*r, visited); }
+        for (_, r) in self.module_ir_entries.values().flat_map(|v| v.iter()) { freeze_ref(*r, visited); objects.certify_frozen_graph(*r, images); }
         for r in self.registries.values() {
-            freeze_root(&r.input, visited);
-            freeze_root(&r.output, visited);
+            freeze_root(&r.input, visited); objects.certify_frozen_graph(r.input.ref_handle(), images);
+            freeze_root(&r.output, visited); objects.certify_frozen_graph(r.output.ref_handle(), images);
         }
         if let Some(pr) = &self.persistent_registry {
-            freeze_root(&pr.input, visited);
+            freeze_root(&pr.input, visited); objects.certify_frozen_graph(pr.input.ref_handle(), images);
         }
         self.module_names.freeze_for_fork();
         self.order.freeze();
@@ -1664,9 +1675,10 @@ impl Exts {
 
     /// Incremental post-base freeze in the zygote: skips base tables and compacted immutable module
     /// entries already frozen in `freeze_base()` or at install/warm time.
-    pub fn freeze_incremental(&mut self, visited: &mut rustc_hash::FxHashSet<usize>) {
+    pub fn freeze_incremental(&mut self, visited: &mut rustc_hash::FxHashSet<usize>, images: &mut super::handles::ImageRanges) {
         use lean_rt::obj::{freeze_ref, freeze_root};
-        self.realizations.objects_mut().freeze_incremental(visited);
+        let objects = self.realizations.objects_mut();
+        objects.freeze_incremental(visited, images);
         if !leap_sys::allocator::zygote_routing()
             && let Some((_, a, b, c)) = &self.zygote_parser_decode
         {
@@ -1674,19 +1686,22 @@ impl Exts {
             freeze_root(b, visited);
             freeze_root(c, visited);
         }
-        let mut freeze_cached = |slot: usize, r: Ref<'_>| {
+        let mut freeze_cached = |slot: usize, r: Ref<'_>, certify: bool| {
             let addr = r.addr();
             if addr != 0 && self.frozen_roots[slot] != addr {
                 freeze_ref(r, visited);
                 self.frozen_roots[slot] = addr;
+                if certify {
+                    objects.certify_frozen_graph(r, images);
+                }
             }
         };
-        if let Some(v) = &self.forwarded_exts { freeze_cached(0, v.ref_handle()); }
-        if let Some((_, _, _, v)) = &self.module_constant_map { freeze_cached(1, v.ref_handle()); }
-        if let Some((_, v)) = &self.imported_constant_map { freeze_cached(2, v.ref_handle()); }
-        if let Some((_, v)) = &self.imported_const2modidx { freeze_cached(3, v.ref_handle()); }
-        if let Some(ea) = &self.empty_import_entries { freeze_cached(4, ea.array()); }
-        if let Some(pr) = &self.persistent_registry { freeze_cached(5, pr.input.ref_handle()); }
+        if let Some(v) = &self.forwarded_exts { freeze_cached(0, v.ref_handle(), false); }
+        if let Some((_, _, _, v)) = &self.module_constant_map { freeze_cached(1, v.ref_handle(), true); }
+        if let Some((_, v)) = &self.imported_constant_map { freeze_cached(2, v.ref_handle(), true); }
+        if let Some((_, v)) = &self.imported_const2modidx { freeze_cached(3, v.ref_handle(), true); }
+        if let Some(ea) = &self.empty_import_entries { freeze_cached(4, ea.array(), true); }
+        if let Some(pr) = &self.persistent_registry { freeze_cached(5, pr.input.ref_handle(), true); }
         self.order.freeze();
         self.project.freeze();
         if let Some(v) = &mut self.visible { v.freeze(); }
@@ -3204,6 +3219,8 @@ fn indexed_info<C: Core>(h: &mut H<C>, i: usize, axiom: bool) -> State {
             rustc_hash::FxHashSet::default()
         };
         lean_rt::obj::freeze_ref(o.borrow(), &mut visited);
+        h.hs.images.update(&h.im);
+        h.exts.realizations.objects_mut().certify_frozen_graph(o.borrow(), &mut h.hs.images);
         State::from(o)
     } else {
         State::from(o)
@@ -6341,10 +6358,13 @@ pub fn warm_restored_module_caches<C: Core>(rt: &mut Rt<H<C>>, module: &str) {
     };
     let cached = imported_module_cached(rt, src, native, true, true, false, IrPhases::All, true);
     lean_rt::obj::freeze_ref(cached, &mut visited);
+    rt.host.hs.images.update(&rt.host.im);
+    rt.host.exts.realizations.objects_mut().certify_frozen_graph(cached, &mut rt.host.hs.images);
     if rt.elab().m.module_is_module(native).is_some()
         && let Ok(v) = build_module_data(rt, native, true)
     {
         lean_rt::obj::freeze_root(&v, &mut visited);
+        rt.host.exts.realizations.objects_mut().certify_frozen_graph(v.ref_handle(), &mut rt.host.hs.images);
     }
 }
 
@@ -10209,10 +10229,12 @@ pub fn install_module_entries<C: Core>(
     }
     if !immutable && crate::shared::in_zygote_mode() {
         let mut visited = {
-        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
-        rustc_hash::FxHashSet::default()
-    };
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            rustc_hash::FxHashSet::default()
+        };
         lean_rt::obj::freeze_ref(region.root(), &mut visited);
+        rt.host.hs.images.update(&rt.host.im);
+        rt.host.exts.realizations.objects_mut().certify_frozen_graph(region.root(), &mut rt.host.hs.images);
     }
     add_module_entries(rt, module, region.root(), content, pending_cold, has_cold_split, pending_ir);
     if immutable && !rt.host.exts.lane_mode && region.begin == region.base {
