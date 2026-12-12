@@ -362,6 +362,7 @@ struct Queue {
     lazy_eligible: bool,
     module_start_hb: u64,
     inline_compile_hb: u64,
+    heavy_inline_jobs: usize,
     initial_ext_count: usize,
     command: usize,
     cmd_line: usize,
@@ -403,10 +404,12 @@ fn discarded_depth() -> usize {
 }
 
 /// Deterministic thresholds (in raw `IO.getNumHeartbeats` units; ~532 instr/beat) for spawning a lazy compiler
-/// worker mid-module: a module must have both a heavy compile batch (>= ~0.4–0.5s) and substantial elaboration work
-/// (>= ~0.25s) so small modules and pure-compile wrappers pay zero startup or memory overhead.
+/// worker mid-module: a module must observe repeated heavy compile batches (>= 2 batches of >= ~0.5s each) AND
+/// substantial elaboration work (>= ~1.0s) so small modules, pure-compile wrappers, and modules with a single
+/// medium compile followed by tiny functions pay zero startup, capture, or memory overhead.
 const LAZY_SINGLE_JOB_HB: u64 = 7_000_000;
-const LAZY_MIN_ELAB_HB: u64 = 2_000_000;
+const LAZY_MIN_HEAVY_JOBS: usize = 2;
+const LAZY_MIN_ELAB_HB: u64 = 10_000_000;
 
 /// Give the module's compiles to `worker` (`None`: no worker).
 pub(crate) fn set_worker(worker: Option<Worker>) {
@@ -467,7 +470,10 @@ pub(super) fn note_inline_compile<C: Core>(e: &mut Elab<C>, job_compile_hb: u64,
         // compiles so the lazy worker receives their live states via `ext_deltas` on its first job.
         q.changed.extend(inline_carried.iter().copied());
         q.inline_compile_hb = q.inline_compile_hb.saturating_add(job_compile_hb);
-        if job_compile_hb < LAZY_SINGLE_JOB_HB {
+        if job_compile_hb >= LAZY_SINGLE_JOB_HB {
+            q.heavy_inline_jobs += 1;
+        }
+        if job_compile_hb < LAZY_SINGLE_JOB_HB || q.heavy_inline_jobs < LAZY_MIN_HEAVY_JOBS {
             return None;
         }
         Some((q.module_start_hb, q.inline_compile_hb, q.initial_ext_count))
@@ -1869,6 +1875,7 @@ mod tests {
                     assert!(q.lazy_eligible);
                     assert!(q.changed.is_empty());
                     assert_eq!(q.inline_compile_hb, 0);
+                    assert_eq!(q.heavy_inline_jobs, 0);
                 });
             }
             assert_eq!(discarded_depth(), 1);
@@ -1879,6 +1886,7 @@ mod tests {
                 assert!(q.lazy_eligible);
                 assert!(q.changed.is_empty());
                 assert_eq!(q.inline_compile_hb, 0);
+                assert_eq!(q.heavy_inline_jobs, 0);
             });
         }
         assert_eq!(discarded_depth(), 0);
