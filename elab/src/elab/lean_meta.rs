@@ -857,7 +857,7 @@ pub(in crate::elab) fn environment_checkpoint<C: Core>() -> EnvironmentCheckpoin
         Some((env::checkpoint(&mut m.rt.host.exts), core_env))
     };
     let compile_commit_epoch = if runtime.is_some() { compile_job::commit_epoch() } else { 0 };
-    let shift_len = RECORD_SHIFTS.with(|s| s.borrow().len());
+    let shift_len = RECORD_SHIFT_LEN.get();
     EnvironmentCheckpoint { records: RECORDS.with(|r| r.borrow().clone()), runtime, compile_commit_epoch, shift_len }
 }
 
@@ -925,10 +925,14 @@ fn shift_records_log(records: &mut Records, shifts: &[(usize, usize)]) {
 
 pub(in crate::elab) fn restore_environment<C: Core>(saved: &EnvironmentCheckpoint, native_changed: bool) {
     let mut entered = if Meta::<C>::loaded() { Meta::<C>::enter_alone() } else { None };
-    let pending_shifts: Vec<(usize, usize)> = RECORD_SHIFTS.with(|s| {
-        let s = s.borrow();
-        if saved.shift_len < s.len() { s[saved.shift_len..].to_vec() } else { Vec::new() }
-    });
+    let pending_shifts: Vec<(usize, usize)> = if saved.shift_len < RECORD_SHIFT_LEN.get() {
+        RECORD_SHIFTS.with(|s| {
+            let s = s.borrow();
+            if saved.shift_len < s.len() { s[saved.shift_len..].to_vec() } else { Vec::new() }
+        })
+    } else {
+        Vec::new()
+    };
     if pending_shifts.is_empty() && !native_changed && RECORDS.with(|r| r.borrow().ptr_eq(&saved.records)) {
         let current = match (&entered, &saved.runtime) {
             (None, _) => true,
@@ -1071,6 +1075,7 @@ thread_local! {
     /// Record-ID shifts `(old_ceiling, shift)` performed when a late worker batch exceeded its stride gap, applied
     /// lazily to any live `EnvironmentCheckpoint` taken before the shift.
     static RECORD_SHIFTS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static RECORD_SHIFT_LEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The meta layer's current constants epoch, which the records logged now are taken at.
     static LOG_EPOCH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static RECORDS: std::cell::RefCell<Records> = std::cell::RefCell::new(Records::default());
@@ -1175,7 +1180,7 @@ fn splice_records_after_with_stride(
             } else {
                 RECORD_REVISION.set((ceiling + shift).max(cur_rev));
             }
-            RECORD_SHIFTS.with(|sh| sh.borrow_mut().push((ceiling, shift)));
+            RECORD_SHIFTS.with(|sh| { let mut sh = sh.borrow_mut(); sh.push((ceiling, shift)); RECORD_SHIFT_LEN.set(sh.len()); });
             shifted = Some((ceiling, shift));
         }
         let mut inserted = Vec::with_capacity(batch.len());
@@ -1369,18 +1374,28 @@ pub fn drop_records(module: &str) {
             *log = RecordLog { key: RecordKey { count: 0, revision }, last: 0, last_by_bucket: [0; records::RECORD_BUCKET_COUNT], entries: im::Vector::new() };
         }
     });
-    RECORD_SHIFTS.with(|s| s.borrow_mut().clear());
+    if RECORD_SHIFT_LEN.get() != 0 {
+        RECORD_SHIFTS.with(|s| s.borrow_mut().clear());
+        RECORD_SHIFT_LEN.set(0);
+    }
 }
 
 pub(in crate::elab::lean_meta) fn clear_record_shifts() {
-    RECORD_SHIFTS.with(|s| s.borrow_mut().clear());
+    if RECORD_SHIFT_LEN.get() != 0 {
+        RECORD_SHIFTS.with(|s| s.borrow_mut().clear());
+        RECORD_SHIFT_LEN.set(0);
+    }
 }
 
+#[inline(always)]
 pub(in crate::elab::lean_meta) fn record_shift_len() -> usize {
-    RECORD_SHIFTS.with(|s| s.borrow().len())
+    RECORD_SHIFT_LEN.get()
 }
 
 pub(in crate::elab::lean_meta) fn record_shifts_since(since: usize) -> Vec<(usize, usize)> {
+    if since >= RECORD_SHIFT_LEN.get() {
+        return Vec::new();
+    }
     RECORD_SHIFTS.with(|s| {
         let s = s.borrow();
         if since < s.len() { s[since..].to_vec() } else { Vec::new() }
@@ -1388,7 +1403,7 @@ pub(in crate::elab::lean_meta) fn record_shifts_since(since: usize) -> Vec<(usiz
 }
 
 pub(in crate::elab::lean_meta) fn shift_record_id_since(mut id: usize, since: usize) -> usize {
-    if id == usize::MAX {
+    if id == usize::MAX || since >= RECORD_SHIFT_LEN.get() {
         return id;
     }
     RECORD_SHIFTS.with(|s| {
