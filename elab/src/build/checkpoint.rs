@@ -491,7 +491,9 @@ impl Held {
         let old = self.flags[k / chunk][k % chunk];
         let new = f(old);
         if new == old { return; }
+        self.flags.thaw_ephemeral_vec();
         let entry = &mut self.flags[k / chunk];
+        entry.thaw_ephemeral_vec();
         entry[k % chunk] = new;
         if crate::shared::in_zygote_mode() {
             entry.freeze();

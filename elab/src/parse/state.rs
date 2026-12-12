@@ -43,7 +43,7 @@ pub struct Export {
     pub modules: FxHashMap<String, Module>,
     sealed_modules: Option<&'static FxHashMap<String, Module>>,
     lane_mode: bool,
-    lane_modules: crate::shared::LaneMap<String, Option<Module>>,
+    lane_modules: crate::shared::LaneMap<crate::shared::SharedStr, Option<Module>>,
     graph: ImportGraph,
 }
 
@@ -55,7 +55,7 @@ struct ImportGraph {
     sealed_index: Option<&'static FxHashMap<String, usize>>,
     sealed_nodes: Option<&'static [ImportNode]>,
     lane_mode: bool,
-    lane_index: crate::shared::LaneMap<String, usize>,
+    lane_index: crate::shared::LaneMap<crate::shared::SharedStr, usize>,
     lane_nodes: crate::shared::AppendVec<ImportNode>,
     lane_overrides: crate::shared::FrozenMap<usize, ImportNode>,
 }
@@ -162,12 +162,12 @@ impl ImportGraph {
                 s.freeze();
             }
             let node = ImportNode {
-                name: s,
+                name: s.clone(),
                 imports: crate::shared::Shared::immutable(Vec::new()),
                 empty_dependency: false,
             };
             self.lane_nodes.push(node);
-            self.lane_index.insert(name.into(), i);
+            self.lane_index.insert(s, i);
         } else {
             let node = ImportNode {
                 name: name.into(),
@@ -304,7 +304,11 @@ impl Export {
     pub fn add(&mut self, name: String, m: Module) {
         self.graph.set(&name, &m);
         if self.lane_mode {
-            self.lane_modules.insert(name, Some(m));
+            let mut key = crate::shared::SharedStr::from(name);
+            if leap_sys::allocator::zygote_routing() {
+                key.freeze();
+            }
+            self.lane_modules.insert(key, Some(m));
         } else {
             self.modules.insert(name, m);
         }
@@ -314,14 +318,18 @@ impl Export {
             let prev = self.lane_modules.get(name).cloned();
             match prev {
                 Some(opt) => {
-                    self.lane_modules.insert(name.to_owned(), None);
+                    let mut key = crate::shared::SharedStr::from(name);
+                    if leap_sys::allocator::zygote_routing() { key.freeze(); }
+                    self.lane_modules.insert(key, None);
                     opt?
                 }
                 None => {
                     if !self.sealed_modules.unwrap_or(&self.modules).contains_key(name) {
                         return None;
                     }
-                    self.lane_modules.insert(name.to_owned(), None);
+                    let mut key = crate::shared::SharedStr::from(name);
+                    if leap_sys::allocator::zygote_routing() { key.freeze(); }
+                    self.lane_modules.insert(key, None);
                     Module::default()
                 }
             }

@@ -1852,7 +1852,7 @@ uint8_t leap_allocator_swap_private(void) {
 // allocations stay inside the reclaimable region rather than leaking into `pub_dense`.
 uint8_t leap_allocator_swap_shared(void) {
     uint8_t prev = tls_mode;
-    if (pub_base != 0 && tls_arena_base == 0 && !(prev >= 4 && prev <= 7)) tls_mode = 2;
+    if (pub_base != 0 && tls_arena_base == 0 && !(prev >= 3 && prev <= 7)) tls_mode = 2;
     return prev;
 }
 

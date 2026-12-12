@@ -8351,6 +8351,7 @@ impl ImportView {
         ensure_import_layers(rt);
         let module = rt.elab().module;
         let exts = &rt.host.exts;
+        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
         Self { module, project: exts.project.clone(), order: exts.order.clone(), visible: exts.visible.clone(), main_module: exts.main_module,
             layers: [exts.dependency_layer, exts.entries_layer, exts.scoped_dependency_layer, exts.scoped_entries_layer] }
     }

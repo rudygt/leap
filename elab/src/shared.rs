@@ -561,6 +561,24 @@ impl<T: Clone + 'static> Shared<Vec<T>> {
         self.push(value);
     }
 
+    /// Thaw a uniquely-owned `Shared<Vec<T>>` (such as `Held::flags` and its chunks) into
+    /// `pub_eph`, retiring both the previous `Box<Vec<T>>` and its `Vec` buffer once older
+    /// generation leases end.
+    pub fn thaw_ephemeral_vec(&mut self) {
+        if !leap_sys::allocator::zygote_routing() || !in_zygote_mode() {
+            return;
+        }
+        if self.is_stale_zygote() || self.is_frozen() {
+            let fresh = {
+                let _eph = leap_sys::allocator::enter_zygote_ephemeral();
+                let _kind = leap_sys::allocator::enter_pub_kind(leap_sys::allocator::PUB_KIND_THAW);
+                Shared::from(self.as_slice().to_vec())
+            };
+            let old = std::mem::replace(self, fresh);
+            Self::retire_pub_vec(old);
+        }
+    }
+
     fn retire_pub_vec(old: Self) {
         match old {
             Self::Frozen(r) => {
@@ -644,16 +662,16 @@ const fn chunk_shift_for<T>() -> usize {
 /// directory entry) so epoch-boundary clones in a frozen zygote stay O(1) (~1–4 KiB) even for
 /// multi-hundred-thousand-element discrimination tries.
 struct ChunkDir<U: Clone + 'static> {
-    blocks: Shared<Vec<Shared<Vec<U>>>>,
-    tail: Shared<Vec<U>>,
+    blocks: Option<Shared<Vec<Shared<Vec<U>>>>>,
+    tail: Option<Shared<Vec<U>>>,
     blocks_aliased: std::cell::Cell<bool>,
     tail_aliased: std::cell::Cell<bool>,
 }
 
 impl<U: Clone + 'static> Clone for ChunkDir<U> {
     fn clone(&self) -> Self {
-        let b_frozen = self.blocks.is_frozen();
-        let t_frozen = self.tail.is_frozen();
+        let b_frozen = self.blocks.as_ref().is_some_and(Shared::is_frozen);
+        let t_frozen = self.tail.as_ref().is_some_and(Shared::is_frozen);
         if in_zygote_mode() {
             if b_frozen { self.blocks_aliased.set(true); }
             if t_frozen { self.tail_aliased.set(true); }
@@ -670,8 +688,8 @@ impl<U: Clone + 'static> Clone for ChunkDir<U> {
 impl<U: Clone + 'static> Default for ChunkDir<U> {
     fn default() -> Self {
         Self {
-            blocks: Vec::new().into(),
-            tail: Vec::new().into(),
+            blocks: None,
+            tail: None,
             blocks_aliased: std::cell::Cell::new(false),
             tail_aliased: std::cell::Cell::new(false),
         }
@@ -680,45 +698,61 @@ impl<U: Clone + 'static> Default for ChunkDir<U> {
 
 impl<U: Clone + 'static> ChunkDir<U> {
     fn freeze_with(&mut self, mut f: impl FnMut(&mut U)) {
-        self.blocks.freeze_with(|blocks| {
-            for b in blocks.iter_mut() {
-                b.freeze_with(|items| {
-                    for u in items.iter_mut() {
-                        f(u);
-                    }
-                });
-            }
-        });
-        self.tail.freeze_with(|items| {
-            for u in items.iter_mut() {
-                f(u);
-            }
-        });
+        if let Some(blocks) = &mut self.blocks {
+            blocks.freeze_with(|blocks| {
+                for b in blocks.iter_mut() {
+                    b.freeze_with(|items| {
+                        for u in items.iter_mut() {
+                            f(u);
+                        }
+                    });
+                }
+            });
+        }
+        if let Some(tail) = &mut self.tail {
+            tail.freeze_with(|items| {
+                for u in items.iter_mut() {
+                    f(u);
+                }
+            });
+        }
     }
     fn layer_for_lane(&mut self) {
-        self.blocks.freeze_in_lane();
-        self.tail.freeze_in_lane();
+        if let Some(blocks) = &mut self.blocks { blocks.freeze_in_lane(); }
+        if let Some(tail) = &mut self.tail { tail.freeze_in_lane(); }
     }
     #[inline]
     fn len(&self) -> usize {
-        (self.blocks.len() << APPEND_DIR_SHIFT) + self.tail.len()
+        (self.blocks.as_ref().map_or(0, |b| b.len()) << APPEND_DIR_SHIFT)
+            + self.tail.as_ref().map_or(0, |t| t.len())
     }
     #[inline]
     fn is_empty(&self) -> bool {
-        self.blocks.is_empty() && self.tail.is_empty()
+        self.blocks.as_ref().is_none_or(|b| b.is_empty())
+            && self.tail.as_ref().is_none_or(|t| t.is_empty())
     }
     #[inline]
     fn ptr_eq(&self, other: &Self) -> bool {
-        Shared::ptr_eq(&self.blocks, &other.blocks) && Shared::ptr_eq(&self.tail, &other.tail)
+        let b_eq = match (&self.blocks, &other.blocks) {
+            (Some(a), Some(b)) => Shared::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        let t_eq = match (&self.tail, &other.tail) {
+            (Some(a), Some(b)) => Shared::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        b_eq && t_eq
     }
     #[inline(always)]
     fn get(&self, c: usize) -> Option<&U> {
         let b = c >> APPEND_DIR_SHIFT;
-        let n = self.blocks.len();
+        let n = self.blocks.as_ref().map_or(0, |bl| bl.len());
         if b < n {
-            self.blocks[b].get(c & APPEND_DIR_MASK)
+            self.blocks.as_ref().unwrap()[b].get(c & APPEND_DIR_MASK)
         } else if b == n {
-            self.tail.get(c & APPEND_DIR_MASK)
+            self.tail.as_ref()?.get(c & APPEND_DIR_MASK)
         } else {
             None
         }
@@ -726,30 +760,24 @@ impl<U: Clone + 'static> ChunkDir<U> {
     #[inline]
     fn get_mut(&mut self, c: usize) -> Option<&mut U> {
         let b = c >> APPEND_DIR_SHIFT;
-        let n = self.blocks.len();
+        let n = self.blocks.as_ref().map_or(0, |bl| bl.len());
         if b < n {
-            self.blocks[b].get_mut(c & APPEND_DIR_MASK)
+            self.blocks.as_mut().unwrap()[b].get_mut(c & APPEND_DIR_MASK)
         } else if b == n {
-            self.tail.get_mut(c & APPEND_DIR_MASK)
+            self.tail.as_mut()?.get_mut(c & APPEND_DIR_MASK)
         } else {
             None
         }
     }
     #[inline]
     fn compact_full_tail(&mut self, freeze: bool) -> Shared<Vec<U>> {
+        let old = self.tail.take().expect("full ChunkDir tail");
+        self.tail_aliased.set(false);
         if in_zygote_mode() && leap_sys::allocator::zygote_routing() {
-            let empty = {
-                let _eph = leap_sys::allocator::enter_zygote_ephemeral();
-                Shared::from(Vec::new())
-            };
-            let old = std::mem::replace(&mut self.tail, empty);
-            self.tail_aliased.set(false);
             let mut dense_v = Vec::with_capacity(APPEND_DIR_LEN);
             match old {
                 Shared::Zygote(mut b, _) => {
                     dense_v.extend(b.drain(..));
-                    // `b` was created/replaced in the current unsealed epoch in `pub_eph`;
-                    // dropping it immediately retires both the `Vec` buffer and `Box`.
                     drop(b);
                 }
                 other => {
@@ -763,68 +791,112 @@ impl<U: Clone + 'static> ChunkDir<U> {
                 Shared::from(dense_v)
             };
         }
-        let mut full = std::mem::take(&mut self.tail);
-        self.tail_aliased.set(false);
+        let mut full = old;
         if freeze && in_zygote_mode() {
             full.freeze();
         }
         full
     }
     #[inline]
+    fn push_block_pub(&mut self, full: Shared<Vec<U>>) {
+        if let Some(blocks) = &mut self.blocks {
+            let unique_blocks = !self.blocks_aliased.get();
+            let b_replaced = blocks.is_stale_zygote() || blocks.is_frozen();
+            blocks.push_pub_eph(full, usize::MAX, unique_blocks, true);
+            if b_replaced {
+                self.blocks_aliased.set(false);
+            }
+        } else {
+            let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+            let mut v = Vec::with_capacity(4);
+            v.push(full);
+            self.blocks = Some(Shared::from(v));
+            self.blocks_aliased.set(false);
+        }
+    }
+    #[inline]
     fn push(&mut self, val: U) {
         if in_zygote_mode() && leap_sys::allocator::zygote_routing() {
-            let unique_tail = !self.tail_aliased.get();
-            let replaced = self.tail.is_stale_zygote() || self.tail.is_frozen();
-            self.tail.push_pub_eph(val, APPEND_DIR_LEN, unique_tail, false);
-            if replaced {
+            if let Some(tail) = &mut self.tail {
+                let unique_tail = !self.tail_aliased.get();
+                let replaced = tail.is_stale_zygote() || tail.is_frozen();
+                if replaced || self.blocks.is_some() {
+                    tail.push_pub_eph(val, APPEND_DIR_LEN, unique_tail, false);
+                    if replaced {
+                        self.tail_aliased.set(false);
+                    }
+                } else {
+                    tail.push(val);
+                }
+            } else if self.blocks.is_some() {
+                let _eph = leap_sys::allocator::enter_zygote_ephemeral();
+                let mut v = Vec::with_capacity(4.min(APPEND_DIR_LEN));
+                v.push(val);
+                self.tail = Some(Shared::from(v));
+                self.tail_aliased.set(false);
+            } else {
+                let mut v = Vec::with_capacity(4.min(APPEND_DIR_LEN));
+                v.push(val);
+                self.tail = Some(Shared::from(v));
                 self.tail_aliased.set(false);
             }
-            if self.tail.len() == APPEND_DIR_LEN {
+            if self.tail.as_ref().is_some_and(|t| t.len() == APPEND_DIR_LEN) {
                 let full = self.compact_full_tail(true);
-                let unique_blocks = !self.blocks_aliased.get();
-                let b_replaced = self.blocks.is_stale_zygote() || self.blocks.is_frozen();
-                self.blocks.push_pub_eph(full, usize::MAX, unique_blocks, true);
-                if b_replaced {
-                    self.blocks_aliased.set(false);
-                }
+                self.push_block_pub(full);
             }
             return;
         }
-        self.tail.push_pub(val, APPEND_DIR_LEN);
-        if self.tail.len() == APPEND_DIR_LEN {
+        let tail = self.tail.get_or_insert_with(|| Shared::from(Vec::new()));
+        tail.push_pub(val, APPEND_DIR_LEN);
+        if tail.len() == APPEND_DIR_LEN {
             let full = self.compact_full_tail(true);
-            self.blocks.push_pub(full, usize::MAX);
+            let blocks = self.blocks.get_or_insert_with(|| Shared::from(Vec::new()));
+            blocks.push_pub(full, usize::MAX);
         }
     }
     #[inline]
     fn push_nested(&mut self, val: U) {
         if in_zygote_mode() && leap_sys::allocator::zygote_routing() {
-            let unique_tail = !self.tail_aliased.get();
-            let replaced = self.tail.is_stale_zygote() || self.tail.is_frozen();
-            self.tail.push_pub_eph(val, APPEND_DIR_LEN, unique_tail, false);
-            if replaced {
+            if let Some(tail) = &mut self.tail {
+                let unique_tail = !self.tail_aliased.get();
+                let replaced = tail.is_stale_zygote() || tail.is_frozen();
+                if replaced || self.blocks.is_some() {
+                    tail.push_pub_eph(val, APPEND_DIR_LEN, unique_tail, false);
+                    if replaced {
+                        self.tail_aliased.set(false);
+                    }
+                } else {
+                    tail.push(val);
+                }
+            } else if self.blocks.is_some() {
+                let _eph = leap_sys::allocator::enter_zygote_ephemeral();
+                let mut v = Vec::with_capacity(4.min(APPEND_DIR_LEN));
+                v.push(val);
+                self.tail = Some(Shared::from(v));
+                self.tail_aliased.set(false);
+            } else {
+                let mut v = Vec::with_capacity(4.min(APPEND_DIR_LEN));
+                v.push(val);
+                self.tail = Some(Shared::from(v));
                 self.tail_aliased.set(false);
             }
-            if self.tail.len() == APPEND_DIR_LEN {
+            if self.tail.as_ref().is_some_and(|t| t.len() == APPEND_DIR_LEN) {
                 let full = self.compact_full_tail(false);
-                let unique_blocks = !self.blocks_aliased.get();
-                let b_replaced = self.blocks.is_stale_zygote() || self.blocks.is_frozen();
-                self.blocks.push_pub_eph(full, usize::MAX, unique_blocks, true);
-                if b_replaced {
-                    self.blocks_aliased.set(false);
-                }
+                self.push_block_pub(full);
             }
             return;
         }
-        self.tail.push_pub(val, APPEND_DIR_LEN);
-        if self.tail.len() == APPEND_DIR_LEN {
+        let tail = self.tail.get_or_insert_with(|| Shared::from(Vec::new()));
+        tail.push_pub(val, APPEND_DIR_LEN);
+        if tail.len() == APPEND_DIR_LEN {
             let full = self.compact_full_tail(false);
-            self.blocks.push_pub(full, usize::MAX);
+            let blocks = self.blocks.get_or_insert_with(|| Shared::from(Vec::new()));
+            blocks.push_pub(full, usize::MAX);
         }
     }
     fn freeze_open_with(&mut self, mut f: impl FnMut(&mut U)) {
-        if !self.blocks.is_frozen() {
-            self.blocks.freeze_with(|blocks| {
+        if let Some(blocks) = &mut self.blocks && !blocks.is_frozen() {
+            blocks.freeze_with(|blocks| {
                 for b in blocks.iter_mut() {
                     if !b.is_frozen() {
                         b.freeze_with(|items| {
@@ -836,8 +908,8 @@ impl<U: Clone + 'static> ChunkDir<U> {
                 }
             });
         }
-        if !self.tail.is_frozen() {
-            self.tail.freeze_with(|tail| {
+        if let Some(tail) = &mut self.tail && !tail.is_frozen() {
+            tail.freeze_with(|tail| {
                 for u in tail.iter_mut() {
                     f(u);
                 }
@@ -845,20 +917,20 @@ impl<U: Clone + 'static> ChunkDir<U> {
         }
     }
     fn pop(&mut self) -> Option<U> {
-        if let Some(v) = self.tail.pop() {
+        if let Some(tail) = &mut self.tail && let Some(v) = tail.pop() {
             return Some(v);
         }
-        if let Some(mut last) = self.blocks.pop() {
+        if let Some(blocks) = &mut self.blocks && let Some(mut last) = blocks.pop() {
             let v = last.pop();
-            self.tail = last;
+            self.tail = Some(last);
             self.tail_aliased.set(true);
             return v;
         }
         None
     }
     fn clear(&mut self) {
-        self.blocks.clear();
-        self.tail.clear();
+        self.blocks = None;
+        self.tail = None;
         self.blocks_aliased.set(false);
         self.tail_aliased.set(false);
     }
@@ -866,26 +938,31 @@ impl<U: Clone + 'static> ChunkDir<U> {
         if len >= self.len() { return; }
         let full = len >> APPEND_DIR_SHIFT;
         let tail_len = len & APPEND_DIR_MASK;
-        if full < self.blocks.len() {
+        let n_blocks = self.blocks.as_ref().map_or(0, |b| b.len());
+        if full < n_blocks {
+            let blocks = self.blocks.as_mut().unwrap();
             if tail_len == 0 {
-                self.blocks.truncate(full);
-                self.tail.clear();
+                blocks.truncate(full);
+                self.tail = None;
+                self.tail_aliased.set(false);
             } else {
-                let mut new_tail = self.blocks[full].clone();
+                let mut new_tail = blocks[full].clone();
                 new_tail.truncate(tail_len);
-                self.blocks.truncate(full);
-                self.tail = new_tail;
+                blocks.truncate(full);
+                self.tail = Some(new_tail);
                 self.tail_aliased.set(true);
             }
-        } else {
-            self.tail.truncate(tail_len);
+        } else if let Some(tail) = &mut self.tail {
+            tail.truncate(tail_len);
         }
     }
     fn iter(&self) -> impl Iterator<Item = &U> {
-        self.blocks.iter().flat_map(|b| b.iter()).chain(self.tail.iter())
+        self.blocks.iter().flat_map(|bl| bl.iter()).flat_map(|b| b.iter())
+            .chain(self.tail.iter().flat_map(|t| t.iter()))
     }
     fn iter_mut(&mut self) -> impl Iterator<Item = &mut U> {
-        self.blocks.iter_mut().flat_map(|b| b.iter_mut()).chain(self.tail.iter_mut())
+        self.blocks.iter_mut().flat_map(|bl| bl.iter_mut()).flat_map(|b| b.iter_mut())
+            .chain(self.tail.iter_mut().flat_map(|t| t.iter_mut()))
     }
 }
 
@@ -895,15 +972,15 @@ pub struct AppendVec<T: Clone + 'static> {
     base: Shared<Vec<T>>,
     /// Frozen full chunks of exactly `APPEND_CHUNK_LEN` elements each, organized in a 2-level directory.
     chunks: ChunkDir<Shared<Vec<T>>>,
-    /// Open tail with `tail.len() < APPEND_CHUNK_LEN`.
-    tail: Shared<Vec<T>>,
+    /// Open tail with `tail.len() < APPEND_CHUNK_LEN` (`None` when empty to avoid allocating empty boxes).
+    tail: Option<Shared<Vec<T>>>,
     len: usize,
     tail_aliased: std::cell::Cell<bool>,
 }
 
 impl<T: Clone + 'static> Clone for AppendVec<T> {
     fn clone(&self) -> Self {
-        let t_frozen = self.tail.is_frozen();
+        let t_frozen = self.tail.as_ref().is_some_and(Shared::is_frozen);
         if in_zygote_mode() && t_frozen {
             self.tail_aliased.set(true);
         }
@@ -925,13 +1002,7 @@ impl<T: Clone + 'static> From<Vec<T>> for AppendVec<T> {
     fn from(base: Vec<T>) -> Self {
         let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         let len = base.len();
-        let tail = if in_zygote_mode() && leap_sys::allocator::zygote_routing() {
-            let _eph = leap_sys::allocator::enter_zygote_ephemeral();
-            Vec::new().into()
-        } else {
-            Vec::new().into()
-        };
-        Self { base: base.into(), chunks: ChunkDir::default(), tail, len, tail_aliased: std::cell::Cell::new(false) }
+        Self { base: base.into(), chunks: ChunkDir::default(), tail: None, len, tail_aliased: std::cell::Cell::new(false) }
     }
 }
 impl<T: Clone + 'static> AppendVec<T> {
@@ -943,7 +1014,7 @@ impl<T: Clone + 'static> AppendVec<T> {
     pub fn freeze(&mut self) where T: 'static {
         self.base.freeze();
         self.chunks.freeze_with(Shared::freeze);
-        self.tail.freeze();
+        if let Some(tail) = &mut self.tail { tail.freeze(); }
     }
     pub fn layer_for_lane(&mut self) where T: 'static {
         if in_zygote_mode() {
@@ -951,7 +1022,7 @@ impl<T: Clone + 'static> AppendVec<T> {
         }
         self.base.freeze_in_lane();
         self.chunks.layer_for_lane();
-        self.tail.freeze_in_lane();
+        if let Some(tail) = &mut self.tail { tail.freeze_in_lane(); }
     }
     #[inline(always)]
     pub fn len(&self) -> usize {
@@ -973,7 +1044,7 @@ impl<T: Clone + 'static> AppendVec<T> {
         if c < n {
             self.chunks.get(c)?.get(j & Self::CHUNK_MASK)
         } else if c == n {
-            self.tail.get(j & Self::CHUNK_MASK)
+            self.tail.as_ref()?.get(j & Self::CHUNK_MASK)
         } else {
             None
         }
@@ -990,16 +1061,21 @@ impl<T: Clone + 'static> AppendVec<T> {
         if c < n {
             self.chunks.get_mut(c)?.get_mut(j & Self::CHUNK_MASK)
         } else if c == n {
-            self.tail.get_mut(j & Self::CHUNK_MASK)
+            self.tail.as_mut()?.get_mut(j & Self::CHUNK_MASK)
         } else {
             None
         }
     }
     #[inline]
     pub fn ptr_eq(&self, other: &Self) -> bool {
+        let t_eq = match (&self.tail, &other.tail) {
+            (Some(a), Some(b)) => Shared::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
         Shared::ptr_eq(&self.base, &other.base)
             && self.chunks.ptr_eq(&other.chunks)
-            && Shared::ptr_eq(&self.tail, &other.tail)
+            && t_eq
     }
 
     #[inline]
@@ -1015,53 +1091,52 @@ impl<T: Clone + 'static> AppendVec<T> {
     #[inline]
     fn push_tail_pub(&mut self, value: T) {
         let routing = leap_sys::allocator::zygote_routing();
-        if self.tail.is_empty() && in_zygote_mode() {
-            if routing {
-                let fresh = {
-                    let _eph = leap_sys::allocator::enter_zygote_ephemeral();
-                    let mut v = Vec::with_capacity(4.min(Self::CHUNK_LEN));
-                    v.push(value);
-                    Shared::from(v)
-                };
-                let old = std::mem::replace(&mut self.tail, fresh);
-                if !self.tail_aliased.get() {
-                    Shared::retire_pub_vec(old);
+        let multi_chunk = !self.chunks.is_empty();
+        if let Some(tail) = &mut self.tail {
+            if routing && in_zygote_mode() {
+                let unique = !self.tail_aliased.get();
+                let replaced = tail.is_stale_zygote() || tail.is_frozen();
+                if replaced || multi_chunk {
+                    // Multi-epoch or multi-chunk growing tail: route through `pub_eph` so
+                    // replaced copies and capacity-doubling reallocs are reclaimed.
+                    tail.push_pub_eph(value, Self::CHUNK_LEN, unique, false);
+                    if replaced {
+                        self.tail_aliased.set(false);
+                    }
                 } else {
-                    std::mem::forget(old);
+                    tail.push(value);
                 }
-                self.tail_aliased.set(false);
             } else {
+                tail.push_pub(value, Self::CHUNK_LEN);
+            }
+        } else if routing && in_zygote_mode() && multi_chunk {
+            let fresh = {
+                let _eph = leap_sys::allocator::enter_zygote_ephemeral();
                 let mut v = Vec::with_capacity(4.min(Self::CHUNK_LEN));
                 v.push(value);
-                self.tail = Shared::from(v);
-            }
-        } else if routing && in_zygote_mode() {
-            let unique = !self.tail_aliased.get();
-            let replaced = self.tail.is_stale_zygote() || self.tail.is_frozen();
-            self.tail.push_pub_eph(value, Self::CHUNK_LEN, unique, false);
-            if replaced {
-                self.tail_aliased.set(false);
-            }
+                Shared::from(v)
+            };
+            self.tail = Some(fresh);
+            self.tail_aliased.set(false);
         } else {
-            self.tail.push_pub(value, Self::CHUNK_LEN);
+            // Single-chunk first-epoch tail: keep in `pub_dense` so write-once small
+            // per-module vectors never pin mixed 4 KiB `pub_eph` pages.
+            let mut v = Vec::with_capacity(4.min(Self::CHUNK_LEN));
+            v.push(value);
+            self.tail = Some(Shared::from(v));
+            self.tail_aliased.set(false);
         }
     }
 
     #[inline]
     fn compact_full_tail(&mut self, freeze: bool) -> Shared<Vec<T>> {
+        let old = self.tail.take().expect("full AppendVec tail");
+        self.tail_aliased.set(false);
         if in_zygote_mode() && leap_sys::allocator::zygote_routing() {
-            let empty = {
-                let _eph = leap_sys::allocator::enter_zygote_ephemeral();
-                Shared::from(Vec::new())
-            };
-            let old = std::mem::replace(&mut self.tail, empty);
-            self.tail_aliased.set(false);
             let mut dense_v = Vec::with_capacity(Self::CHUNK_LEN);
             match old {
                 Shared::Zygote(mut b, _) => {
                     dense_v.extend(b.drain(..));
-                    // `b` was created/replaced in the current unsealed epoch in `pub_eph`;
-                    // dropping it immediately retires both the `Vec` buffer and `Box`.
                     drop(b);
                 }
                 other => {
@@ -1075,8 +1150,7 @@ impl<T: Clone + 'static> AppendVec<T> {
                 Shared::from(dense_v)
             };
         }
-        let mut full = std::mem::take(&mut self.tail);
-        self.tail_aliased.set(false);
+        let mut full = old;
         if freeze && in_zygote_mode() {
             full.freeze();
         }
@@ -1088,7 +1162,7 @@ impl<T: Clone + 'static> AppendVec<T> {
         let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         self.push_tail_pub(value);
         self.len += 1;
-        if self.tail.len() == Self::CHUNK_LEN {
+        if self.tail.as_ref().is_some_and(|t| t.len() == Self::CHUNK_LEN) {
             let full = self.compact_full_tail(true);
             self.chunks.push(full);
         }
@@ -1100,7 +1174,7 @@ impl<T: Clone + 'static> AppendVec<T> {
         let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         self.push_tail_pub(value);
         self.len += 1;
-        if self.tail.len() == Self::CHUNK_LEN {
+        if self.tail.as_ref().is_some_and(|t| t.len() == Self::CHUNK_LEN) {
             let full = self.compact_full_tail(false);
             self.chunks.push_nested(full);
         }
@@ -1123,8 +1197,8 @@ impl<T: Clone + 'static> AppendVec<T> {
                 });
             }
         });
-        if !self.tail.is_frozen() {
-            self.tail.freeze_with(|tail| {
+        if let Some(tail) = &mut self.tail && !tail.is_frozen() {
+            tail.freeze_with(|tail| {
                 for v in tail.iter_mut() {
                     f(v);
                 }
@@ -1132,19 +1206,19 @@ impl<T: Clone + 'static> AppendVec<T> {
         }
     }
     pub fn iter(&self) -> impl Iterator<Item = &T> {
-        self.base.iter().chain(self.chunks.iter().flat_map(|c| c.iter())).chain(self.tail.iter())
+        self.base.iter().chain(self.chunks.iter().flat_map(|c| c.iter())).chain(self.tail.iter().flat_map(|t| t.iter()))
     }
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        self.base.iter_mut().chain(self.chunks.iter_mut().flat_map(|c| c.iter_mut())).chain(self.tail.iter_mut())
+        self.base.iter_mut().chain(self.chunks.iter_mut().flat_map(|c| c.iter_mut())).chain(self.tail.iter_mut().flat_map(|t| t.iter_mut()))
     }
     pub fn pop(&mut self) -> Option<T> {
-        if let Some(v) = self.tail.pop() {
+        if let Some(tail) = &mut self.tail && let Some(v) = tail.pop() {
             self.len -= 1;
             return Some(v);
         }
         if let Some(mut last) = self.chunks.pop() {
             let v = last.pop();
-            self.tail = last;
+            self.tail = Some(last);
             self.tail_aliased.set(true);
             if v.is_some() { self.len -= 1; }
             return v;
@@ -1159,10 +1233,12 @@ impl<T: Clone + 'static> AppendVec<T> {
         if len < b {
             self.base.truncate(len);
             self.chunks.clear();
-            self.tail.clear();
+            self.tail = None;
+            self.tail_aliased.set(false);
         } else if len == b {
             self.chunks.clear();
-            self.tail.clear();
+            self.tail = None;
+            self.tail_aliased.set(false);
         } else {
             let rem = len - b;
             let full = rem >> Self::CHUNK_SHIFT;
@@ -1170,16 +1246,17 @@ impl<T: Clone + 'static> AppendVec<T> {
             if full < self.chunks.len() {
                 if tail_len == 0 {
                     self.chunks.truncate(full);
-                    self.tail.clear();
+                    self.tail = None;
+                    self.tail_aliased.set(false);
                 } else {
                     let mut new_tail = self.chunks.get(full).expect("chunk").clone();
                     new_tail.truncate(tail_len);
                     self.chunks.truncate(full);
-                    self.tail = new_tail;
+                    self.tail = Some(new_tail);
                     self.tail_aliased.set(true);
                 }
-            } else {
-                self.tail.truncate(tail_len);
+            } else if let Some(tail) = &mut self.tail {
+                tail.truncate(tail_len);
             }
         }
         self.len = len;
@@ -1202,7 +1279,7 @@ impl<T: Clone + 'static> std::ops::IndexMut<usize> for AppendVec<T> {
         if c < self.chunks.len() {
             &mut self.chunks.get_mut(c).expect("chunk")[j & Self::CHUNK_MASK]
         } else {
-            &mut self.tail[j & Self::CHUNK_MASK]
+            &mut self.tail.as_mut().expect("environment vector index")[j & Self::CHUNK_MASK]
         }
     }
 }
@@ -1327,7 +1404,7 @@ fn rebuild_lane_tier<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'stat
         for (k, v) in *layer {
             if !merged.contains_key(k) {
                 let (kc, vc) = {
-                    let _dense = leap_sys::allocator::enter_zygote_shared();
+                    let _dense = leap_sys::allocator::enter_zygote_dense();
                     (k.clone(), v.clone_frozen())
                 };
                 let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
@@ -1677,7 +1754,7 @@ fn promote_std_map_tier<K, V, S>(
     };
     for (k, v) in old_ref.iter() {
         let (kc, vc) = {
-            let _dense = leap_sys::allocator::enter_zygote_shared();
+            let _dense = leap_sys::allocator::enter_zygote_dense();
             (k.clone(), v.clone())
         };
         let _g = if reclaimable {
@@ -1691,7 +1768,7 @@ fn promote_std_map_tier<K, V, S>(
         for (k, v) in layer.iter() {
             if !merged.contains_key(k) {
                 let (kc, vc) = {
-                    let _dense = leap_sys::allocator::enter_zygote_shared();
+                    let _dense = leap_sys::allocator::enter_zygote_dense();
                     (k.clone(), v.clone())
                 };
                 let _g = if reclaimable {
@@ -1959,7 +2036,10 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> LayeredMap<K
             }
             if in_zygote_mode() {
                 let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
-                let old = self.get_inherited(&key).cloned();
+                let old = {
+                    let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                    self.get_inherited(&key).cloned()
+                };
                 if old.is_some() {
                     self.shadowed = true;
                 }
@@ -4373,8 +4453,8 @@ impl<T: 'static> FrozenRc<T> {
 impl<U: Clone + 'static> ChunkDir<U> {
     fn view(sealed: &'static Self) -> Self {
         Self {
-            blocks: Shared::view(&sealed.blocks),
-            tail: Shared::view(&sealed.tail),
+            blocks: sealed.blocks.as_ref().map(Shared::view),
+            tail: sealed.tail.as_ref().map(Shared::view),
             blocks_aliased: std::cell::Cell::new(true),
             tail_aliased: std::cell::Cell::new(true),
         }
@@ -4386,7 +4466,7 @@ impl<T: Clone + 'static> AppendVec<T> {
         Self {
             base: Shared::view(&sealed.base),
             chunks: ChunkDir::view(&sealed.chunks),
-            tail: Shared::view(&sealed.tail),
+            tail: sealed.tail.as_ref().map(Shared::view),
             len: sealed.len,
             tail_aliased: std::cell::Cell::new(true),
         }

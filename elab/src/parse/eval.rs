@@ -580,7 +580,11 @@ impl Memo {
 impl<'a, 'b> Eval<'a, 'b> {
     pub fn new(src: &'a mut Src<'b>, g: &'a mut Graph, k: &'a Kinds, memo: &'a mut Memo) -> Eval<'a, 'b> {
         let builtins = memo.builtins.get_or_init(|| Builtins::new(src.names_mut()));
-        Eval { src, g, k, prims: &builtins.prims, kn: &builtins.known, consts: &mut memo.consts, stack: Vec::new(), trail: Vec::new(), partials: Vec::new(), failures: Vec::new(), text: "".into(), empty_env: EvalEnv::empty() }
+        let (stack, trail, partials, failures) = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            (Vec::with_capacity(16), Vec::with_capacity(16), Vec::with_capacity(8), Vec::new())
+        };
+        Eval { src, g, k, prims: &builtins.prims, kn: &builtins.known, consts: &mut memo.consts, stack, trail, partials, failures, text: "".into(), empty_env: EvalEnv::empty() }
     }
 
     fn val(v: V) -> Th {
@@ -620,9 +624,12 @@ impl<'a, 'b> Eval<'a, 'b> {
             E::App(..) => {
                 let mut args: smallvec::SmallVec<[Expr; 8]> = smallvec::SmallVec::new();
                 let mut f = e;
-                while let E::App(g, a) = self.src.ex().get(f) {
-                    args.push(a);
-                    f = g;
+                {
+                    let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                    while let E::App(g, a) = self.src.ex().get(f) {
+                        args.push(a);
+                        f = g;
+                    }
                 }
                 args.reverse();
                 // A function of parsers (not one of the combinators we have) whose parser we cannot read, its
@@ -653,7 +660,10 @@ impl<'a, 'b> Eval<'a, 'b> {
             }
             E::Nat(k) => Ok(V::Nat(k)),
             E::BigNat(_) => Err("big literal".into()),
-            E::Str(i) => Ok(V::Str(self.src.ex().strs[i as usize].to_string().into())),
+            E::Str(i) => {
+                let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                Ok(V::Str(self.src.ex().strs[i as usize].as_ref().into()))
+            }
             E::Proj(_, i, s) => {
                 let i = i.small().ok_or("invalid projection index")?;
                 let v = self.eval(env, s)?;
@@ -670,7 +680,10 @@ impl<'a, 'b> Eval<'a, 'b> {
         if args.is_empty() || matches!(v, V::Erased) {
             return Ok(v);
         }
-        let mut thunks: smallvec::SmallVec<[Th; 8]> = smallvec::SmallVec::with_capacity(args.len());
+        let mut thunks: smallvec::SmallVec<[Th; 8]> = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            smallvec::SmallVec::with_capacity(args.len())
+        };
         for &a in args {
             thunks.push(self.arg(env, a)?);
         }
@@ -1014,7 +1027,10 @@ impl<'a, 'b> Eval<'a, 'b> {
         let empty = self.empty_env.clone();
         let v = self.eval(&empty, rule.rhs)?;
         let nf = rule.nfields as usize;
-        let mut all: smallvec::SmallVec<[Th; 12]> = smallvec::SmallVec::with_capacity(np + nmot + nmin + nf + args.len().saturating_sub(major + 1));
+        let mut all: smallvec::SmallVec<[Th; 12]> = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            smallvec::SmallVec::with_capacity(np + nmot + nmin + nf + args.len().saturating_sub(major + 1))
+        };
         all.extend(args[..np + nmot + nmin].iter().cloned());
         all.extend(fields[fields.len() - nf..].iter().cloned());
         all.extend(args[major + 1..].iter().cloned());

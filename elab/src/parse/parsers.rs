@@ -677,11 +677,18 @@ impl Parsers {
     /// stays unread, as a forked process reads it in its own scope; the failures of reading it are not this
     /// process's to keep. The declarations read.
     pub fn read_reported(&mut self, src: &mut Src, report: &str) -> usize {
-        let report: serde_json::Value = serde_json::from_str(report).expect("a parser report");
-        let name = |names: &mut Names, parts: &serde_json::Value| parts.as_array().expect("a name's parts").iter()
-            .fold(Name::ANON, |n, p| match p.as_u64() { Some(k) => names.num(n, k), None => names.str(n, p.as_str().expect("a name part")) });
-        let cats: FxHashSet<Name> = report["cats"].as_array().expect("a report's categories").iter().map(|c| name(src.names_mut(), c)).collect();
-        let decls: Vec<Name> = report["decls"].as_array().expect("a report's declarations").iter().map(|d| name(src.names_mut(), d)).collect();
+        let (cats, decls) = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            let report: serde_json::Value = serde_json::from_str(report).expect("a parser report");
+            let name = |names: &mut Names, parts: &serde_json::Value| {
+                let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+                parts.as_array().expect("a name's parts").iter()
+                    .fold(Name::ANON, |n, p| match p.as_u64() { Some(k) => names.num(n, k), None => names.str(n, p.as_str().expect("a name part")) })
+            };
+            let cats: FxHashSet<Name> = report["cats"].as_array().expect("a report's categories").iter().map(|c| name(src.names_mut(), c)).collect();
+            let decls: Vec<Name> = report["decls"].as_array().expect("a report's declarations").iter().map(|d| name(src.names_mut(), d)).collect();
+            (cats, decls)
+        };
         let failures = self.failures.len();
         let mut added = 0usize;
         for decl in decls {
@@ -1047,14 +1054,35 @@ impl Parsers {
     /// `compileParserDescr`.
     fn compile(&mut self, src: &mut Src, cats: &FxHashSet<Name>, d: V) -> R<Pid> {
         let V::App(Head::Ctor(c), args) = d else { return Err("parser description".into()) };
-        let ctor = self.c.descr_ctors.get(&c).ok_or("parser description constructor")?.clone();
-        let args: Vec<V> = self.eval(src, |e| args.iter().map(|a| e.force_pub(a)).collect::<R<Vec<V>>>())?;
+        let ctor = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            self.c.descr_ctors.get(&c).ok_or("parser description constructor")?.clone()
+        };
+        let mut forced = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            Vec::with_capacity(args.len())
+        };
+        self.eval(src, |e| -> R<()> {
+            for a in args.iter() {
+                let v = e.force_pub(a)?;
+                forced.push(v);
+            }
+            Ok(())
+        })?;
+        let args = forced;
         let name = |src: &mut Src, ps: &mut Parsers, v: &V| ps.eval(src, |e| e.name(&Eval::thunk(v.clone())));
         match ctor.as_str() {
             "const" | "unary" | "binary" => {
                 let n = name(src, self, &args[0])?;
                 self.apply_alias(src, n, args.len() - 1, |ps, src| {
-                    args.into_iter().skip(1).map(|arg| ps.compile(src, cats, arg)).collect()
+                    let mut out = {
+                        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                        Vec::with_capacity(args.len().saturating_sub(1))
+                    };
+                    for arg in args.into_iter().skip(1) {
+                        out.push(ps.compile(src, cats, arg)?);
+                    }
+                    Ok(out)
                 })
             }
             "node" => {
@@ -1294,7 +1322,10 @@ impl Parsers {
             set
         };
         let failures = self.failures.len();
-        let mut out = Vec::with_capacity(em.entries.len());
+        let mut out = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            Vec::with_capacity(em.entries.len())
+        };
         let complete = em.entries.iter().all(|(ns, e)| match self.read(src, &cats, e) {
             Ok(x) => {
                 if let Scoped::Category(c, _) = &x {
@@ -1308,7 +1339,13 @@ impl Parsers {
         });
         self.failures.truncate(failures);
         if complete {
-            let mut entries = Shared::from(out);
+            let mut entries = if self.in_zygote && leap_sys::allocator::zygote_routing() {
+                let mut pub_out = Vec::with_capacity(out.len());
+                pub_out.extend(out.drain(..));
+                Shared::from(pub_out)
+            } else {
+                Shared::from(out)
+            };
             if self.in_zygote {
                 entries.freeze_with(|vec| {
                     for (_, scoped) in vec.iter_mut() {

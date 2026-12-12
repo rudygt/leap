@@ -950,11 +950,17 @@ impl<R: Resolve> Dec<'_, R> {
                         self.nvars = self.nvars.max(p.x + 1);
                     }
                     let ours = self.jps.len() as u32;
-                    self.jps.push(None);
+                    {
+                        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                        self.jps.push(None);
+                    }
                     // The join point's body sees the join points declared before it, not itself.
                     let body = self.block(x.v());
                     self.jps[ours as usize] = Some(JoinPoint { params, body });
-                    self.scope.push((j, ours));
+                    {
+                        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                        self.scope.push((j, ours));
+                    }
                     x.b()
                 }
                 IrFnBodyView::Set(x) => {
