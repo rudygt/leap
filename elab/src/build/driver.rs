@@ -919,29 +919,43 @@ fn build_with(
                 // Messages Lean code logged outside a module's commands are not the module's.
                 drop(cx.e.take_module_messages());
                 if cache.is_some() { crate::elab::lean_meta::record_file_reads(&mut cx.e); }
-                if std::env::var("LEAP_COMPILE_WORKER").is_ok_and(|ms| ms.split(',').any(|w| w == "*" || w == m)) {
-                    let text = std::fs::read(&layout.files[k]).map(|b| crlf_to_lf(decode_lossy_utf8(&b))).expect("the module's source");
-                    super::compile_worker::Seed {
+                let cw_env = std::env::var("LEAP_COMPILE_WORKER").ok();
+                let cw_log = cw_env.is_some() || std::env::var_os("LEAP_COMPILE_WORKER_LOG").is_some();
+                let _planned_compile_worker = match cw_env.as_deref() {
+                    Some(ms) => {
+                        let eager = ms.split(',').any(|w| w == "*" || w == m);
+                        eager.then(|| super::compile_worker::Seed {
+                            snap: snap.clone(), set_artifacts: set_artifacts.clone(), store: cx.artifacts.dir.clone(),
+                            names: layout.names.clone(), imports: layout.imports.clone(), module_flags: layout.module.clone(),
+                            deps: layout.deps, artifacts: cx.artifacts.clone(), k, file: layout.files[k].clone(),
+                            settings: settings.as_deref().map(|raw| raw.get().to_owned()),
+                        }.plan(true))
+                    }
+                    None => Some(super::compile_worker::Seed {
                         snap: snap.clone(), set_artifacts: set_artifacts.clone(), store: cx.artifacts.dir.clone(),
                         names: layout.names.clone(), imports: layout.imports.clone(), module_flags: layout.module.clone(),
-                        deps: layout.deps, artifacts: cx.artifacts.clone(), k, file: layout.files[k].clone(), text,
+                        deps: layout.deps, artifacts: cx.artifacts.clone(), k, file: layout.files[k].clone(),
                         settings: settings.as_deref().map(|raw| raw.get().to_owned()),
-                    }.plan();
-                }
+                    }.plan(false)),
+                };
                 let s = module(&mut cx, &layout.files[k], m, k, layout.stock[k], start, settings.as_deref().map(|raw| raw.get()), &mut stages);
+                drop(_planned_compile_worker);
                 if let Some((started, worker)) = super::compile_worker::Seed::take() {
-                    for line in crate::elab::lean_meta::compile_report() { eprintln!("COMPILE_JOB module={m} {line}"); }
+                    let report_lines = if cw_log { crate::elab::lean_meta::compile_report() } else { Vec::new() };
+                    for line in report_lines { eprintln!("COMPILE_JOB module={m} {line}"); }
                     crate::elab::lean_meta::set_compile_worker(None);
                     let module_wall = started.elapsed().as_secs_f64();
                     match worker.join() {
-                        Ok(Ok(r)) => {
+                        Ok(Ok(r)) => if cw_log {
                             let phases: Vec<String> = r.phases.iter().map(|(n, s, i)| format!("{n}={s:.3}s/{:.3}G", *i as f64 / 1e9)).collect();
                             eprintln!("COMPILE_WORKER module={m} module_wall={module_wall:.3}s restored={} anon={}->{}MiB file={}->{}MiB jobs={:?} {}",
                                 r.restored, r.resident_before.0 >> 20, r.resident.0 >> 20, r.resident_before.1 >> 20, r.resident.1 >> 20, r.jobs, phases.join(" "));
-                        }
+                        },
                         Ok(Err(e)) => eprintln!("COMPILE_WORKER module={m} failed: {e}"),
                         Err(_) => eprintln!("COMPILE_WORKER module={m} panicked"),
                     }
+                } else {
+                    crate::elab::lean_meta::set_compile_worker(None);
                 }
                 let reads = if cache.is_some() { crate::elab::lean_meta::take_file_reads(&mut cx.e) } else { Vec::new() };
                 cx.e.leave_local_simp_scope(0);

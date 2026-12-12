@@ -13882,12 +13882,13 @@ pub(in crate::elab::lean_meta) fn caught_up_states<C: Core>(rt: &mut Rt<H<C>>) -
 
 /// The persistent compiler output extensions registered in `rt`, plus the optional indices of `inlineAttrs` and
 /// `implementedByAttr` (which a compile job only modifies when it carries `inlines` or `impls` marks).
-pub(in crate::elab::lean_meta) fn compiler_extension_indices<C: Core>(rt: &mut Rt<H<C>>) -> R<(Vec<usize>, Vec<usize>, Option<usize>, Option<usize>)> {
+pub(in crate::elab::lean_meta) fn compiler_extension_indices<C: Core>(rt: &mut Rt<H<C>>) -> R<(Vec<usize>, Vec<usize>, Option<usize>, Option<usize>, Option<usize>)> {
     let names = extension_names(rt)?;
     let mut output = Vec::new();
     let mut inputs = Vec::new();
     let mut inline_ext = None;
     let mut impl_ext = None;
+    let mut extra_mod_use_ext = None;
     for (i, n) in names {
         let tail = n.rsplit_once(".0.").map_or(n.as_str(), |(_, t)| t);
         if tail == "Lean.Compiler.inlineAttrs" || tail == "inline" {
@@ -13895,6 +13896,10 @@ pub(in crate::elab::lean_meta) fn compiler_extension_indices<C: Core>(rt: &mut R
             inputs.push(i);
         } else if tail == "Lean.implementedByAttr" || tail == "implemented_by" {
             impl_ext = Some(i);
+            inputs.push(i);
+        } else if tail == "Lean.extraModUses" {
+            extra_mod_use_ext = Some(i);
+            output.push(i);
             inputs.push(i);
         } else if tail.starts_with("Lean.Compiler.LCNF.")
             || tail.starts_with("Lean.IR.")
@@ -13912,9 +13917,8 @@ pub(in crate::elab::lean_meta) fn compiler_extension_indices<C: Core>(rt: &mut R
                 "Lean.externAttr" | "extern" | "Lean.exportAttr" | "export"
                 | "Lean.initFn" | "init" | "builtin_init"
                 | "Lean.reducibleStatus"
-                | "Lean.extraModUses" | "Lean.indirectModUseExt"
                 | "Lean.auxRecExt" | "Lean.noConfusionExt" | "Lean.Meta.Match.Extension"
-                | "Lean.protectedExt"
+                | "Lean.protectedExt" | "Lean.indirectModUseExt"
             )
             || tail.contains("specialize") || tail.contains("csimp") || tail.contains("neverExtract")
             || tail.contains("never_extract") || tail.contains("extern") || tail.contains("export")
@@ -13922,7 +13926,7 @@ pub(in crate::elab::lean_meta) fn compiler_extension_indices<C: Core>(rt: &mut R
             inputs.push(i);
         }
     }
-    Ok((output, inputs, inline_ext, impl_ext))
+    Ok((output, inputs, inline_ext, impl_ext, extra_mod_use_ext))
 }
 
 /// The module's scope operations so far (`Exts::scope_log`).

@@ -10,15 +10,25 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 thread_local! {
-    static PLANNED: std::cell::RefCell<Option<Seed>> = const { std::cell::RefCell::new(None) };
+    static PLANNED: std::cell::RefCell<Option<(Seed, bool)>> = const { std::cell::RefCell::new(None) };
     static RUNNING: std::cell::RefCell<Option<(Instant, std::thread::JoinHandle<Result<Report, String>>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Clears any unconsumed planned [`Seed`] on every exit from `module()` (including load and header errors) so a
+/// failed module never leaks its seed to the next module built in the same lane process.
+pub(super) struct PlannedGuard;
+
+impl Drop for PlannedGuard {
+    fn drop(&mut self) {
+        PLANNED.with(|p| *p.borrow_mut() = None);
+    }
 }
 
 /// A job, with where its result goes.
 type Request = (crate::elab::lean_meta::CompileJob, std::sync::mpsc::Sender<Result<crate::elab::lean_meta::CompileDone, String>>);
 
 /// What a lane knows of its module when it starts the module's worker.
-pub(super) struct Seed {
+pub(crate) struct Seed {
     pub(super) snap: PathBuf,
     pub(super) set_artifacts: PathBuf,
     pub(super) store: PathBuf,
@@ -29,7 +39,6 @@ pub(super) struct Seed {
     pub(super) artifacts: Artifacts,
     pub(super) k: usize,
     pub(super) file: PathBuf,
-    pub(super) text: String,
     pub(super) settings: Option<String>,
 }
 
@@ -64,28 +73,28 @@ impl Seed {
     pub(super) fn start(self, e: &mut crate::elab::Elab<crate::meta::Meta>) {
         let runtime = ProofRuntime::capture(e).expect("the command thread's Lean runtime");
         let verified_fns = runtime.verified_fn_count() as u32;
+        let text = e.file_text.to_string();
         let started = Instant::now();
         let before = super::driver::resident();
         let (jobs, requests) = std::sync::mpsc::channel::<Request>();
         let worker = std::thread::Builder::new().name("Lean compile".into()).stack_size(crate::stack::STACK_BYTES)
-            .spawn(move || self.serve(runtime, requests).map(|mut report| { report.resident_before = before; report }))
+            .spawn(move || self.serve(runtime, text, requests).map(|mut report| { report.resident_before = before; report }))
             .expect("start a compiler worker");
-        crate::elab::lean_meta::set_compile_worker(Some(Box::new(move |job| {
+        crate::elab::lean_meta::attach_compile_worker(Box::new(move |job| {
             let (result, reply) = std::sync::mpsc::channel();
             // A worker that stopped drops the request: its reply is the receiver's disconnection.
             let _ = jobs.send((job, result));
             reply
-        })));
-        crate::elab::lean_meta::set_compile_worker_known_fns(verified_fns);
+        }), verified_fns);
         RUNNING.with(|r| *r.borrow_mut() = Some((started, worker)));
     }
 
     /// Open the worker's environment, then compile the jobs sent until the module ends.
-    fn serve(self, runtime: ProofRuntime, requests: std::sync::mpsc::Receiver<Request>) -> Result<Report, String> {
+    fn serve(self, runtime: ProofRuntime, text: String, requests: std::sync::mpsc::Receiver<Request>) -> Result<Report, String> {
         let at = (Instant::now(), crate::instr::raw());
         let installed = runtime.install();
         let install = (at.0.elapsed().as_secs_f64(), crate::instr::raw() - at.1);
-        let opened = installed.and_then(|lifetime| self.open().map(|opened| (lifetime, opened)));
+        let opened = installed.and_then(|lifetime| self.open(text).map(|opened| (lifetime, opened)));
         let (lifetime, (mut cx, mut report)) = match opened {
             Ok(opened) => opened,
             Err(e) => {
@@ -110,15 +119,46 @@ impl Seed {
         Ok(report)
     }
 
-    /// Keep the seed of the module the lane builds next, which starts its worker once its imports are initialized
-    /// ([`Seed::start_planned`]).
-    pub(super) fn plan(self) {
-        PLANNED.with(|p| *p.borrow_mut() = Some(self));
+    /// Keep the seed of the module the lane builds next. When `eager` is true, [`Seed::start_planned`] spawns the
+    /// worker immediately after imports; otherwise it stays parked with zero cost until [`Seed::start_lazy`] fires
+    /// mid-module. The returned [`PlannedGuard`] clears any unconsumed seed on every exit path.
+    pub(super) fn plan(self, eager: bool) -> PlannedGuard {
+        PLANNED.with(|p| *p.borrow_mut() = Some((self, eager)));
+        PlannedGuard
     }
 
-    /// Start the planned module's worker, if any.
+    /// Initialize per-module compile-worker tracking after imports and start the worker immediately when `eager`.
     pub(super) fn start_planned(e: &mut crate::elab::Elab<crate::meta::Meta>) {
-        if let Some(seed) = PLANNED.with(|p| p.borrow_mut().take()) { seed.start(e); }
+        let state = PLANNED.with(|p| {
+            let mut slot = p.borrow_mut();
+            match slot.as_ref() {
+                Some((_, true)) => slot.take().map(|(seed, _)| (Some(seed), false)),
+                Some((_, false)) => Some((None, true)),
+                None => None,
+            }
+        });
+        match state {
+            Some((Some(seed), _)) => {
+                crate::elab::lean_meta::compile_begin_module(e, false);
+                seed.start(e);
+            }
+            Some((None, true)) => {
+                crate::elab::lean_meta::compile_begin_module(e, true);
+            }
+            _ => {
+                crate::elab::lean_meta::compile_begin_module(e, false);
+            }
+        }
+    }
+
+    /// Spawn a parked lazy worker mid-module once the deterministic heavy-compile trigger fires.
+    pub(crate) fn start_lazy(e: &mut crate::elab::Elab<crate::meta::Meta>) -> bool {
+        if let Some((seed, _)) = PLANNED.with(|p| p.borrow_mut().take()) {
+            seed.start(e);
+            true
+        } else {
+            false
+        }
     }
 
     /// The worker the module started, with when it started.
@@ -126,7 +166,7 @@ impl Seed {
         RUNNING.with(|r| r.borrow_mut().take())
     }
 
-    fn open(self) -> Result<(Cx, Report), String> {
+    fn open(self, text: String) -> Result<(Cx, Report), String> {
         let mut phases = Vec::new();
         let mut at = (Instant::now(), crate::instr::raw());
         let mut phase = |name: &'static str, phases: &mut Vec<(&'static str, f64, u64)>| {
@@ -172,10 +212,10 @@ impl Seed {
         phase("imports", &mut phases);
         let name = super::driver::enter_module(&mut cx, &self.names[self.k]);
         cx.e.new_file(name, self.module_flags[self.k]);
-        cx.e.file_text = std::rc::Rc::from(self.text.as_str());
-        cx.e.file_lines = crate::parse::engine::line_starts(&self.text);
+        cx.e.file_text = std::rc::Rc::from(text.as_str());
+        cx.e.file_lines = crate::parse::engine::line_starts(&text);
         let file = self.file.to_string_lossy().into_owned();
-        crate::elab::lean_meta::begin_module(&mut cx.e, &file, &self.text, self.settings.as_deref())?;
+        crate::elab::lean_meta::begin_module(&mut cx.e, &file, &text, self.settings.as_deref())?;
         phase("module", &mut phases);
         let resident = super::driver::resident();
         Ok((cx, Report { phases, restored: closure.len(), resident, resident_before: (0, 0), runtime: (0.0, 0), jobs: Vec::new() }))

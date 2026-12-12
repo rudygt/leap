@@ -179,6 +179,8 @@ pub(crate) struct Job {
     /// Command index and whether the worker should reset its cumulative same-command heartbeat accumulator.
     command: usize,
     reset_same_cmd_hb: bool,
+    /// Whether the build cache is recording I/O observations (`rt.io.observed`) for this module.
+    observe_io: bool,
     /// When true, compute post-commit structural digests of every changed extension state and its export entries.
     verify_states: bool,
 }
@@ -204,6 +206,8 @@ pub(crate) struct Done {
     extra_errors: Vec<String>,
     /// Deterministic heartbeat outcome of compiling on the worker (net delta or explicit pass reset).
     heartbeats: crate::meta::CompileHeartbeats,
+    /// File system / env / process observations made by Lean code during compilation, for build-cache invalidation.
+    observed: Option<lean_rt::prims::io::Observed>,
     /// Optional `(ext_index, blake3_digest)` of each changed extension's post-state and ordered export entries.
     post_digests: Vec<(usize, [u8; 32])>,
     /// The worker's time for the job, installing the module's additions included.
@@ -322,6 +326,10 @@ struct Queue {
     /// `inlineAttrs` and `implementedByAttr` indices: only waited on when a pending job carries `inlines` / `impls`.
     inline_ext: Option<usize>,
     impl_ext: Option<usize>,
+    /// `Lean.extraModUses` index: ordinary reads wait via `read_wait`, while the private insert-if-absent check
+    /// (`with_speculative_extra_mod_use_check`) may inspect it speculatively (deduped on splice).
+    extra_mod_use_ext: Option<usize>,
+    speculative_extra_mod_use_depth: usize,
     /// Extensions that at least one committed worker job actually changed: checked for command-thread divergence.
     changed: FxHashSet<usize>,
     /// Compiler-input extensions synced eagerly to the worker when no custom compiler passes are active.
@@ -353,6 +361,11 @@ struct Queue {
     /// Whether the next same-command job must reset the worker's same-command heartbeat accumulator (true at
     /// command start and after any mid-command fold into `e.m`).
     same_cmd_hb_reset: bool,
+    /// Lazy mid-module worker activation state (deterministic heartbeat accounting across inline compiles).
+    lazy_eligible: bool,
+    module_start_hb: u64,
+    inline_compile_hb: u64,
+    initial_ext_count: usize,
     command: usize,
     cmd_line: usize,
     cmd_kind: Option<String>,
@@ -371,15 +384,106 @@ thread_local! {
     static WORKER_SAME_CMD_HB: std::cell::Cell<(usize, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
 
+/// Deterministic thresholds (in raw `IO.getNumHeartbeats` units; ~532 instr/beat) for spawning a lazy compiler
+/// worker mid-module: a module must have both a heavy compile batch (>= ~0.4–0.5s) and substantial elaboration work
+/// (>= ~0.25s) so small modules and pure-compile wrappers pay zero startup or memory overhead.
+const LAZY_SINGLE_JOB_HB: u64 = 7_000_000;
+const LAZY_MIN_ELAB_HB: u64 = 2_000_000;
+
 /// Give the module's compiles to `worker` (`None`: no worker).
 pub(crate) fn set_worker(worker: Option<Worker>) {
     QUEUE.with(|q| *q.borrow_mut() = Queue { worker, ..Queue::default() });
     super::clear_record_shifts();
 }
 
-/// Record the number of functions whose `fun_id`s were verified identical at worker startup.
-pub(crate) fn set_worker_known_fns(count: u32) {
-    QUEUE.with(|q| q.borrow_mut().worker_known_fns = count);
+/// Initialize per-module compile-worker tracking once the module's imports are loaded.
+pub(crate) fn begin_module(e: &mut Elab<NativeMeta>, lazy_eligible: bool) {
+    let module_start_hb = e.m.heartbeats();
+    let initial_ext_count = Meta::enter(e)
+        .and_then(|mut meta| env::extension_names(&mut meta.rt).ok().map(|m| m.len()))
+        .unwrap_or(0);
+    QUEUE.with(|q| {
+        *q.borrow_mut() = Queue {
+            lazy_eligible,
+            module_start_hb,
+            initial_ext_count,
+            same_cmd_hb_reset: true,
+            ..Queue::default()
+        };
+    });
+    super::clear_record_shifts();
+}
+
+/// Attach a newly spawned worker (either at module start or lazily mid-module) without clearing current command metadata.
+pub(crate) fn attach_worker(worker: Worker, known_fns: u32) {
+    QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        q.worker = Some(worker);
+        q.worker_known_fns = known_fns;
+        q.lazy_eligible = false;
+    });
+}
+
+/// Record how many functions are verified identical on the compiler worker (from `ProofRuntime::verified_fn_count`).
+pub(crate) fn set_worker_known_fns(n: u32) {
+    QUEUE.with(|q| q.borrow_mut().worker_known_fns = n);
+}
+
+/// After an inline compile batch completes without a worker yet: spawn the module's lazy worker if this module has
+/// crossed the deterministic heavy-compile + substantial-elaboration thresholds.
+pub(super) fn note_inline_compile<C: Core>(e: &mut Elab<C>, job_compile_hb: u64, inline_carried: &FxHashSet<usize>) {
+    let check = QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        if q.worker.is_some() || !q.lazy_eligible || q.stopped || q.discarded_depth > 0 {
+            return None;
+        }
+        // Record every extension (including anonymous non-persistent compiler caches) modified by earlier inline
+        // compiles so the lazy worker receives their live states via `ext_deltas` on its first job.
+        q.changed.extend(inline_carried.iter().copied());
+        q.inline_compile_hb = q.inline_compile_hb.saturating_add(job_compile_hb);
+        if job_compile_hb < LAZY_SINGLE_JOB_HB {
+            return None;
+        }
+        Some((q.module_start_hb, q.inline_compile_hb, q.initial_ext_count))
+    });
+    let Some((start_hb, total_compile_hb, initial_ext_count)) = check else { return };
+    let Some(e) = (e as &mut dyn std::any::Any).downcast_mut::<Elab<NativeMeta>>() else { return };
+    let elab_hb = e.m.heartbeats().saturating_sub(start_hb).saturating_sub(total_compile_hb);
+    if elab_hb < LAZY_MIN_ELAB_HB {
+        return;
+    }
+    let can_spawn = {
+        let mark = e.m.import_work_begin();
+        let ok = Meta::enter(e).is_some_and(|mut meta| {
+            let ext_ok = env::extension_names(&mut meta.rt).ok().is_some_and(|m| m.len() == initial_ext_count);
+            let no_custom = env::has_custom_compiler_passes(&mut meta.rt).ok() == Some(false);
+            ext_ok && no_custom
+        });
+        e.m.import_work_end(mark);
+        ok
+    };
+    if can_spawn {
+        crate::build::compile_worker::Seed::start_lazy(e);
+    } else {
+        QUEUE.with(|q| q.borrow_mut().lazy_eligible = false);
+    }
+}
+
+/// Allow the private insert-if-absent `has_extra_mod_use` check to inspect `Lean.extraModUses` without waiting for
+/// pending worker jobs (any duplicate `Record::ExtraModUse` is deduplicated when worker records splice in).
+pub(in crate::elab::lean_meta) fn with_speculative_extra_mod_use_check<T>(f: impl FnOnce() -> T) -> T {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            QUEUE.with(|q| {
+                let mut q = q.borrow_mut();
+                q.speculative_extra_mod_use_depth = q.speculative_extra_mod_use_depth.saturating_sub(1);
+            });
+        }
+    }
+    QUEUE.with(|q| q.borrow_mut().speculative_extra_mod_use_depth += 1);
+    let _g = Guard;
+    f()
 }
 
 /// Drain the recorded fatal worker/commit error (with its source command position), if any.
@@ -567,15 +671,17 @@ pub(super) fn on_worker<C: Core>(e: &mut Elab<C>, groups: &[CompileGroup], inlin
         let mut meta = Meta::enter(e).ok_or_else(|| crate::meta::Ex::error("a compile without the meta layer"))?;
         let need_seed = QUEUE.with(|q| q.borrow().read_wait.is_empty());
         if need_seed {
-            let (output, inputs, inline_ext, impl_ext) = env::compiler_extension_indices(&mut meta.rt).map_err(meta_err)?;
+            let (output, inputs, inline_ext, impl_ext, extra_mod_use_ext) = env::compiler_extension_indices(&mut meta.rt).map_err(meta_err)?;
             QUEUE.with(|q| {
                 let mut q = q.borrow_mut();
                 q.read_wait.extend(output);
                 q.compiler_inputs.extend(inputs);
                 q.inline_ext = inline_ext;
                 q.impl_ext = impl_ext;
+                q.extra_mod_use_ext = extra_mod_use_ext;
             });
         }
+        let observe_io = meta.rt.io.observed.is_some();
         let from = env::live_states(&meta.rt);
         let carried = env::carried_states(&meta.rt);
         // Diff command-thread carried extension states against what the worker already holds.
@@ -657,10 +763,10 @@ pub(super) fn on_worker<C: Core>(e: &mut Elab<C>, groups: &[CompileGroup], inlin
             .map(|op| wire_scope_op(names, op)).collect();
         let options = options::BranchScopeOptions::capture(&mut meta.rt).map_err(meta_err)?;
         let in_lean_command = meta.rt.host.lean_commands > 0;
-        Ok((from, from_scope_len, scope_ops, options, ext_deltas_res, in_lean_command))
+        Ok((from, from_scope_len, scope_ops, options, ext_deltas_res, in_lean_command, observe_io))
     })();
     e.m.import_work_end(capture_hb_mark);
-    let (from, from_scope_len, scope_ops, options, ext_deltas_res, in_lean_command) = capture_res?;
+    let (from, from_scope_len, scope_ops, options, ext_deltas_res, in_lean_command, observe_io) = capture_res?;
     let (ext_deltas, uncapturable_sync, lazy_poison) = match ext_deltas_res {
         Ok(triple) => triple,
         Err(why) => {
@@ -779,6 +885,7 @@ pub(super) fn on_worker<C: Core>(e: &mut Elab<C>, groups: &[CompileGroup], inlin
             q.same_cmd_hb_reset = false;
             r
         }),
+        observe_io,
         verify_states,
     };
     let has_inlines = !all_inlines.is_empty();
@@ -814,6 +921,9 @@ pub(in crate::elab::lean_meta) fn reading(index: usize) -> bool {
     QUEUE.with(|q| {
         let mut q = q.borrow_mut();
         if q.pending.is_empty() || q.committing {
+            return false;
+        }
+        if !q.read_wait_all && q.speculative_extra_mod_use_depth > 0 && q.extra_mod_use_ext == Some(index) {
             return false;
         }
         if q.read_wait_all
@@ -1120,17 +1230,10 @@ fn commit_staged<C: Core>(
         invalidate_mask |= super::records::record_bucket_mask(rec);
     }
     if invalidate_mask != 0 {
-        let wait_all = QUEUE.with(|q| q.borrow().read_wait_all);
         for &read_idx in &p.reads {
             if let Some(bucket) = env::record_taker_bucket(rt, read_idx)?
                 && (invalidate_mask & (1u64 << bucket)) != 0
             {
-                // `Lean.extraModUses` (bucket 13) is a monotonic set: speculative `has_extra_mod_use` /
-                // `recordExtraModUse` calls on the command thread do not block pending compiles when tracing is off,
-                // real readers flush explicitly, and `prepare_spliced_records` reconciles all live versions in order.
-                if bucket == 13 && !wait_all {
-                    continue;
-                }
                 let ext_name = env::extension_names(rt).ok().and_then(|ns| ns.into_iter().find(|(i, _)| *i == read_idx).map(|(_, n)| n));
                 return Err(Trap(format!(
                     "the command thread read or modified record-taking extension {read_idx} ({}, bucket={bucket}) while a worker's compile logged a record for it",
@@ -1276,6 +1379,17 @@ fn commit_staged<C: Core>(
         for &ext in &done.changed {
             env::advance_applied_if_at(rt, ext, p.from_rev, new_rev);
         }
+    }
+    if let Some(worker_obs) = done.observed
+        && let Some(obs) = rt.io.observed.as_mut()
+    {
+        obs.read.extend(worker_obs.read);
+        obs.listed.extend(worker_obs.listed);
+        obs.stat.extend(worker_obs.stat);
+        obs.lstat.extend(worker_obs.lstat);
+        obs.real.extend(worker_obs.real);
+        obs.env.extend(worker_obs.env);
+        obs.spawned.extend(worker_obs.spawned);
     }
     if let Some(elab) = (rt.elab() as &mut dyn std::any::Any).downcast_mut::<Elab<NativeMeta>>() {
         if let Some(mark) = hb_mark.take() {
@@ -1591,11 +1705,19 @@ impl Elab<NativeMeta> {
         let total_rem = job.hb_rem + extra_rem;
         let eff_now = job.hb_now.saturating_add(extra_beats).saturating_add(total_rem / 1000);
         let eff_rem = total_rem % 1000;
+        if job.observe_io {
+            super::record_file_reads(self);
+        }
         let hb_base = self.m.enter_compile_heartbeats(eff_now, eff_rem, job.hb_core_init, job.hb_max);
         let (records, carried) = saved_options.with(|| {
             env::carried_during(|| self.with_exporting(false, |me| me.lean_meta_compile_records(&groups, &inlines, &impls, false)))
         });
         let heartbeats = self.m.leave_compile_heartbeats(hb_base);
+        let observed = if job.observe_io {
+            Meta::enter(self).and_then(|mut meta| meta.rt.io.observed.take())
+        } else {
+            None
+        };
         WORKER_SAME_CMD_HB.with(|c| {
             let (_, eb, er) = c.get();
             match heartbeats {
@@ -1669,7 +1791,7 @@ impl Elab<NativeMeta> {
         };
         drop(refs);
         transport.pinned_roots.extend(roots);
-        Ok(Done { graph, changed, records: texts, console, messages, extra_errors, heartbeats, post_digests, seconds: t0.elapsed().as_secs_f64() })
+        Ok(Done { graph, changed, records: texts, console, messages, extra_errors, heartbeats, observed, post_digests, seconds: t0.elapsed().as_secs_f64() })
     }
 }
 
@@ -2022,6 +2144,7 @@ mod tests {
                     messages: Vec::new(),
                     extra_errors: Vec::new(),
                     heartbeats: crate::meta::CompileHeartbeats::Delta { beats: 12_345, remainder: 0 },
+                    observed: None,
                     post_digests: Vec::new(),
                     seconds: 0.0,
                 };
@@ -2042,6 +2165,7 @@ mod tests {
                     messages: Vec::new(),
                     extra_errors: Vec::new(),
                     heartbeats: crate::meta::CompileHeartbeats::Delta { beats: 12_345, remainder: 0 },
+                    observed: None,
                     post_digests: Vec::new(),
                     seconds: 0.0,
                 };
@@ -2062,6 +2186,7 @@ mod tests {
                     messages: Vec::new(),
                     extra_errors: Vec::new(),
                     heartbeats: crate::meta::CompileHeartbeats::Delta { beats: 54_321, remainder: 0 },
+                    observed: None,
                     post_digests: vec![(ext0, [0xAA; 32])],
                     seconds: 0.0,
                 };
@@ -2083,6 +2208,7 @@ mod tests {
                     messages: Vec::new(),
                     extra_errors: Vec::new(),
                     heartbeats: crate::meta::CompileHeartbeats::Delta { beats: 9_999, remainder: 0 },
+                    observed: None,
                     post_digests: Vec::new(),
                     seconds: 0.0,
                 };
@@ -2230,6 +2356,7 @@ mod tests {
                     }],
                     extra_errors: Vec::new(),
                     heartbeats: crate::meta::CompileHeartbeats::Delta { beats: 0, remainder: 0 },
+                    observed: None,
                     post_digests: Vec::new(),
                     seconds: 0.0,
                 })).unwrap();
@@ -2520,7 +2647,8 @@ mod tests {
                 messages: Vec::new(),
                 extra_errors: Vec::new(),
                 heartbeats: crate::meta::CompileHeartbeats::Delta { beats: 777, remainder: 0 },
-                post_digests: Vec::new(),
+                observed: None,
+                    post_digests: Vec::new(),
                 seconds: 0.001,
             })).unwrap();
 

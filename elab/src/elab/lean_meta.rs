@@ -66,6 +66,7 @@ mod compile_job;
 pub(crate) use compile_job::{Done as CompileDone, FatalCompileError, Job as CompileJob, LoggedCompileError,
     WorkerTransport as CompileWorkerTransport,
     after_command_messages as compile_after_command_messages, at_command as compile_at_command, flush as compile_flush, flush_into_command_messages as compile_flush_mid_command,
+    attach_worker as attach_compile_worker, begin_module as compile_begin_module,
     note_command_meta as compile_note_command, note_handler as compile_note_handler, report as compile_report, set_worker as set_compile_worker,
     set_worker_known_fns as set_compile_worker_known_fns, take_fatal_error as compile_take_fatal_error,
     take_logged_errors as compile_take_logged_errors};
@@ -5473,8 +5474,15 @@ impl<C: Core> Elab<C> {
         if compile_job::on_worker(self, groups, inlines, impls, recovering)? {
             return Ok(());
         }
-        let recs = self.lean_meta_compile_records(groups, inlines, impls, recovering)?;
-        self.take_records(recs)
+        let hb_before = self.m.heartbeats();
+        let (recs, inline_carried) = env::carried_during(|| self.lean_meta_compile_records(groups, inlines, impls, recovering));
+        let recs = recs?;
+        self.take_records(recs)?;
+        let job_hb = self.m.heartbeats().saturating_sub(hb_before);
+        if !recovering && !groups.is_empty() {
+            compile_job::note_inline_compile(self, job_hb, &inline_carried);
+        }
+        Ok(())
     }
 
     /// Lean's `compileDecls` on `groups` with the marks `inlines` and `impls`, on this runtime: the records of the
@@ -7187,9 +7195,11 @@ impl<C: Core> Elab<C> {
         }
         let mut meta = Meta::enter(self).expect("a file's extra module uses have a Lean extension state");
         let rt = &mut meta.rt;
-        let result = extra_mod_uses_environment(rt).and_then(|env| {
-            let name = syntax::lean_name_owned(&mut rt.host, module);
-            lean_rt::calls::has_extra_mod_use(rt, env.into_obj(), name, exported, is_meta)
+        let result = compile_job::with_speculative_extra_mod_use_check(|| {
+            extra_mod_uses_environment(rt).and_then(|env| {
+                let name = syntax::lean_name_owned(&mut rt.host, module);
+                lean_rt::calls::has_extra_mod_use(rt, env.into_obj(), name, exported, is_meta)
+            })
         });
         result.map_err(|Trap(t)| crate::meta::Ex::error(format!("meta layer: {t}")))
     }
