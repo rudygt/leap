@@ -404,20 +404,22 @@ impl<T: 'static> Shared<T> {
         match self {
             Self::Frozen(r) => {
                 let old_ptr = *r as *const T;
+                let val = (*r).clone();
                 let b = {
                     let _eph = leap_sys::allocator::enter_zygote_ephemeral();
                     let _kind = leap_sys::allocator::enter_pub_kind(leap_sys::allocator::PUB_KIND_THAW);
-                    Box::new((*r).clone())
+                    Box::new(val)
                 };
                 retire_published(old_ptr, true);
                 *self = Self::Zygote(b, leap_sys::allocator::publish_epoch() as u32);
             }
             Self::Zygote(b, ep) if (*ep as u64) < leap_sys::allocator::publish_epoch() => {
                 let cur = leap_sys::allocator::publish_epoch();
+                let val = (**b).clone();
                 let fresh = {
                     let _eph = leap_sys::allocator::enter_zygote_ephemeral();
                     let _kind = leap_sys::allocator::enter_pub_kind(leap_sys::allocator::PUB_KIND_EPOCH);
-                    Box::new((**b).clone())
+                    Box::new(val)
                 };
                 let old = std::mem::replace(b, fresh);
                 let old_ptr = &*old as *const T;
@@ -569,10 +571,17 @@ impl<T: Clone + 'static> Shared<Vec<T>> {
             return;
         }
         if self.is_stale_zygote() || self.is_frozen() {
+            let len = self.len();
+            let mut v = {
+                let _eph = leap_sys::allocator::enter_zygote_ephemeral();
+                let _kind = leap_sys::allocator::enter_pub_kind(leap_sys::allocator::PUB_KIND_THAW);
+                Vec::with_capacity(len)
+            };
+            v.extend_from_slice(self.as_slice());
             let fresh = {
                 let _eph = leap_sys::allocator::enter_zygote_ephemeral();
                 let _kind = leap_sys::allocator::enter_pub_kind(leap_sys::allocator::PUB_KIND_THAW);
-                Shared::from(self.as_slice().to_vec())
+                Shared::from(v)
             };
             let old = std::mem::replace(self, fresh);
             Self::retire_pub_vec(old);
@@ -611,18 +620,28 @@ impl<T: Clone + 'static> Shared<Vec<T>> {
     #[inline]
     fn push_pub_eph(&mut self, value: T, max_cap: usize, unique: bool, dedicated: bool) {
         if in_zygote_mode() && leap_sys::allocator::zygote_routing() {
-            let _g = if dedicated {
-                leap_sys::allocator::enter_zygote_dedicated_pages()
-            } else {
-                leap_sys::allocator::enter_zygote_ephemeral()
-            };
             if self.is_stale_zygote() || self.is_frozen() {
                 let cur_len = self.len();
                 let next_cap = (cur_len + 1).next_power_of_two().min(max_cap).max(cur_len + 1);
-                let mut v = Vec::with_capacity(next_cap);
+                let mut v = {
+                    let _g = if dedicated {
+                        leap_sys::allocator::enter_zygote_dedicated_pages()
+                    } else {
+                        leap_sys::allocator::enter_zygote_ephemeral()
+                    };
+                    Vec::with_capacity(next_cap)
+                };
                 v.extend_from_slice(self.as_slice());
                 v.push(value);
-                let old = std::mem::replace(self, Shared::from(v));
+                let fresh = {
+                    let _g = if dedicated {
+                        leap_sys::allocator::enter_zygote_dedicated_pages()
+                    } else {
+                        leap_sys::allocator::enter_zygote_ephemeral()
+                    };
+                    Shared::from(v)
+                };
+                let old = std::mem::replace(self, fresh);
                 if unique {
                     Self::retire_pub_vec(old);
                 } else {
@@ -630,6 +649,11 @@ impl<T: Clone + 'static> Shared<Vec<T>> {
                 }
                 return;
             }
+            let _g = if dedicated {
+                leap_sys::allocator::enter_zygote_dedicated_pages()
+            } else {
+                leap_sys::allocator::enter_zygote_ephemeral()
+            };
             self.push(value);
             return;
         }
@@ -666,6 +690,7 @@ struct ChunkDir<U: Clone + 'static> {
     tail: Option<Shared<Vec<U>>>,
     blocks_aliased: std::cell::Cell<bool>,
     tail_aliased: std::cell::Cell<bool>,
+    tail_in_eph: bool,
 }
 
 impl<U: Clone + 'static> Clone for ChunkDir<U> {
@@ -681,6 +706,7 @@ impl<U: Clone + 'static> Clone for ChunkDir<U> {
             tail: self.tail.clone(),
             blocks_aliased: std::cell::Cell::new(b_frozen),
             tail_aliased: std::cell::Cell::new(t_frozen),
+            tail_in_eph: self.tail_in_eph,
         }
     }
 }
@@ -692,6 +718,7 @@ impl<U: Clone + 'static> Default for ChunkDir<U> {
             tail: None,
             blocks_aliased: std::cell::Cell::new(false),
             tail_aliased: std::cell::Cell::new(false),
+            tail_in_eph: false,
         }
     }
 }
@@ -773,7 +800,8 @@ impl<U: Clone + 'static> ChunkDir<U> {
     fn compact_full_tail(&mut self, freeze: bool) -> Shared<Vec<U>> {
         let old = self.tail.take().expect("full ChunkDir tail");
         self.tail_aliased.set(false);
-        if in_zygote_mode() && leap_sys::allocator::zygote_routing() {
+        let in_eph = std::mem::replace(&mut self.tail_in_eph, false);
+        if in_eph && in_zygote_mode() && leap_sys::allocator::zygote_routing() {
             let mut dense_v = Vec::with_capacity(APPEND_DIR_LEN);
             match old {
                 Shared::Zygote(mut b, _) => {
@@ -820,25 +848,21 @@ impl<U: Clone + 'static> ChunkDir<U> {
             if let Some(tail) = &mut self.tail {
                 let unique_tail = !self.tail_aliased.get();
                 let replaced = tail.is_stale_zygote() || tail.is_frozen();
-                if replaced || self.blocks.is_some() {
+                if replaced || self.tail_in_eph {
                     tail.push_pub_eph(val, APPEND_DIR_LEN, unique_tail, false);
                     if replaced {
                         self.tail_aliased.set(false);
+                        self.tail_in_eph = true;
                     }
                 } else {
                     tail.push(val);
                 }
-            } else if self.blocks.is_some() {
-                let _eph = leap_sys::allocator::enter_zygote_ephemeral();
-                let mut v = Vec::with_capacity(4.min(APPEND_DIR_LEN));
-                v.push(val);
-                self.tail = Some(Shared::from(v));
-                self.tail_aliased.set(false);
             } else {
                 let mut v = Vec::with_capacity(4.min(APPEND_DIR_LEN));
                 v.push(val);
                 self.tail = Some(Shared::from(v));
                 self.tail_aliased.set(false);
+                self.tail_in_eph = false;
             }
             if self.tail.as_ref().is_some_and(|t| t.len() == APPEND_DIR_LEN) {
                 let full = self.compact_full_tail(true);
@@ -860,25 +884,21 @@ impl<U: Clone + 'static> ChunkDir<U> {
             if let Some(tail) = &mut self.tail {
                 let unique_tail = !self.tail_aliased.get();
                 let replaced = tail.is_stale_zygote() || tail.is_frozen();
-                if replaced || self.blocks.is_some() {
+                if replaced || self.tail_in_eph {
                     tail.push_pub_eph(val, APPEND_DIR_LEN, unique_tail, false);
                     if replaced {
                         self.tail_aliased.set(false);
+                        self.tail_in_eph = true;
                     }
                 } else {
                     tail.push(val);
                 }
-            } else if self.blocks.is_some() {
-                let _eph = leap_sys::allocator::enter_zygote_ephemeral();
-                let mut v = Vec::with_capacity(4.min(APPEND_DIR_LEN));
-                v.push(val);
-                self.tail = Some(Shared::from(v));
-                self.tail_aliased.set(false);
             } else {
                 let mut v = Vec::with_capacity(4.min(APPEND_DIR_LEN));
                 v.push(val);
                 self.tail = Some(Shared::from(v));
                 self.tail_aliased.set(false);
+                self.tail_in_eph = false;
             }
             if self.tail.as_ref().is_some_and(|t| t.len() == APPEND_DIR_LEN) {
                 let full = self.compact_full_tail(false);
@@ -933,6 +953,7 @@ impl<U: Clone + 'static> ChunkDir<U> {
         self.tail = None;
         self.blocks_aliased.set(false);
         self.tail_aliased.set(false);
+        self.tail_in_eph = false;
     }
     fn truncate(&mut self, len: usize) {
         if len >= self.len() { return; }
@@ -976,6 +997,7 @@ pub struct AppendVec<T: Clone + 'static> {
     tail: Option<Shared<Vec<T>>>,
     len: usize,
     tail_aliased: std::cell::Cell<bool>,
+    tail_in_eph: bool,
 }
 
 impl<T: Clone + 'static> Clone for AppendVec<T> {
@@ -990,6 +1012,7 @@ impl<T: Clone + 'static> Clone for AppendVec<T> {
             tail: self.tail.clone(),
             len: self.len,
             tail_aliased: std::cell::Cell::new(t_frozen),
+            tail_in_eph: self.tail_in_eph,
         }
     }
 }
@@ -1002,7 +1025,7 @@ impl<T: Clone + 'static> From<Vec<T>> for AppendVec<T> {
     fn from(base: Vec<T>) -> Self {
         let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         let len = base.len();
-        Self { base: base.into(), chunks: ChunkDir::default(), tail: None, len, tail_aliased: std::cell::Cell::new(false) }
+        Self { base: base.into(), chunks: ChunkDir::default(), tail: None, len, tail_aliased: std::cell::Cell::new(false), tail_in_eph: false }
     }
 }
 impl<T: Clone + 'static> AppendVec<T> {
@@ -1091,17 +1114,17 @@ impl<T: Clone + 'static> AppendVec<T> {
     #[inline]
     fn push_tail_pub(&mut self, value: T) {
         let routing = leap_sys::allocator::zygote_routing();
-        let multi_chunk = !self.chunks.is_empty();
         if let Some(tail) = &mut self.tail {
             if routing && in_zygote_mode() {
                 let unique = !self.tail_aliased.get();
                 let replaced = tail.is_stale_zygote() || tail.is_frozen();
-                if replaced || multi_chunk {
-                    // Multi-epoch or multi-chunk growing tail: route through `pub_eph` so
-                    // replaced copies and capacity-doubling reallocs are reclaimed.
+                if replaced || self.tail_in_eph {
+                    // Only multi-epoch growing tails (proven by a cross-epoch replacement) go to
+                    // `pub_eph` so write-once per-module vectors never pin mixed 4 KiB `pub_eph` pages.
                     tail.push_pub_eph(value, Self::CHUNK_LEN, unique, false);
                     if replaced {
                         self.tail_aliased.set(false);
+                        self.tail_in_eph = true;
                     }
                 } else {
                     tail.push(value);
@@ -1109,22 +1132,12 @@ impl<T: Clone + 'static> AppendVec<T> {
             } else {
                 tail.push_pub(value, Self::CHUNK_LEN);
             }
-        } else if routing && in_zygote_mode() && multi_chunk {
-            let fresh = {
-                let _eph = leap_sys::allocator::enter_zygote_ephemeral();
-                let mut v = Vec::with_capacity(4.min(Self::CHUNK_LEN));
-                v.push(value);
-                Shared::from(v)
-            };
-            self.tail = Some(fresh);
-            self.tail_aliased.set(false);
         } else {
-            // Single-chunk first-epoch tail: keep in `pub_dense` so write-once small
-            // per-module vectors never pin mixed 4 KiB `pub_eph` pages.
             let mut v = Vec::with_capacity(4.min(Self::CHUNK_LEN));
             v.push(value);
             self.tail = Some(Shared::from(v));
             self.tail_aliased.set(false);
+            self.tail_in_eph = false;
         }
     }
 
@@ -1132,7 +1145,8 @@ impl<T: Clone + 'static> AppendVec<T> {
     fn compact_full_tail(&mut self, freeze: bool) -> Shared<Vec<T>> {
         let old = self.tail.take().expect("full AppendVec tail");
         self.tail_aliased.set(false);
-        if in_zygote_mode() && leap_sys::allocator::zygote_routing() {
+        let in_eph = std::mem::replace(&mut self.tail_in_eph, false);
+        if in_eph && in_zygote_mode() && leap_sys::allocator::zygote_routing() {
             let mut dense_v = Vec::with_capacity(Self::CHUNK_LEN);
             match old {
                 Shared::Zygote(mut b, _) => {
@@ -4457,6 +4471,7 @@ impl<U: Clone + 'static> ChunkDir<U> {
             tail: sealed.tail.as_ref().map(Shared::view),
             blocks_aliased: std::cell::Cell::new(true),
             tail_aliased: std::cell::Cell::new(true),
+            tail_in_eph: false,
         }
     }
 }
@@ -4469,6 +4484,7 @@ impl<T: Clone + 'static> AppendVec<T> {
             tail: sealed.tail.as_ref().map(Shared::view),
             len: sealed.len,
             tail_aliased: std::cell::Cell::new(true),
+            tail_in_eph: false,
         }
     }
 }

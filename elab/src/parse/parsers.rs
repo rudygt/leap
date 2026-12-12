@@ -1088,39 +1088,47 @@ impl Parsers {
             "node" => {
                 let p = self.compile(src, cats, args[2].clone())?;
                 let f = self.c.leading_node;
-                self.eval(src, |e| e.apply_parser(f, vec![args[0].clone(), args[1].clone(), V::P(p)]))
+                let a = { let _p = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private); vec![args[0].clone(), args[1].clone(), V::P(p)] };
+                self.eval(src, |e| e.apply_parser(f, a))
             }
             "nodeWithAntiquot" => {
                 let p = self.compile(src, cats, args[2].clone())?;
                 let (f, wc) = (self.c.node_with_antiquot, self.c.with_cache);
                 self.eval(src, |e| {
                     let t = e.of_bool_v(true);
-                    let q = e.apply_parser(f, vec![args[0].clone(), args[1].clone(), V::P(p), t])?;
-                    e.apply_parser(wc, vec![args[1].clone(), V::P(q)])
+                    let a1 = { let _p = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private); vec![args[0].clone(), args[1].clone(), V::P(p), t] };
+                    let q = e.apply_parser(f, a1)?;
+                    let a2 = { let _p = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private); vec![args[1].clone(), V::P(q)] };
+                    e.apply_parser(wc, a2)
                 })
             }
             "sepBy" | "sepBy1" => {
                 let p = self.compile(src, cats, args[0].clone())?;
                 let psep = self.compile(src, cats, args[2].clone())?;
                 let f = if ctor == "sepBy" { self.c.sep_by } else { self.c.sep_by1 };
-                self.eval(src, |e| e.apply_parser(f, vec![V::P(p), args[1].clone(), V::P(psep), args[3].clone()]))
+                let a = { let _p = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private); vec![V::P(p), args[1].clone(), V::P(psep), args[3].clone()] };
+                self.eval(src, |e| e.apply_parser(f, a))
             }
             "trailingNode" => {
                 let p = self.compile(src, cats, args[3].clone())?;
                 let f = self.c.trailing_node;
-                self.eval(src, |e| e.apply_parser(f, vec![args[0].clone(), args[1].clone(), args[2].clone(), V::P(p)]))
+                let a = { let _p = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private); vec![args[0].clone(), args[1].clone(), args[2].clone(), V::P(p)] };
+                self.eval(src, |e| e.apply_parser(f, a))
             }
             "symbol" => {
                 let f = self.c.symbol;
-                self.eval(src, |e| e.apply_parser(f, vec![args[0].clone()]))
+                let a = { let _p = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private); vec![args[0].clone()] };
+                self.eval(src, |e| e.apply_parser(f, a))
             }
             "nonReservedSymbol" => {
                 let f = self.c.non_reserved_symbol;
-                self.eval(src, |e| e.apply_parser(f, vec![args[0].clone(), args[1].clone()]))
+                let a = { let _p = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private); vec![args[0].clone(), args[1].clone()] };
+                self.eval(src, |e| e.apply_parser(f, a))
             }
             "unicodeSymbol" => {
                 let f = self.c.unicode_symbol;
-                self.eval(src, |e| e.apply_parser(f, vec![args[0].clone(), args[1].clone(), args[2].clone()]))
+                let a = { let _p = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private); vec![args[0].clone(), args[1].clone(), args[2].clone()] };
+                self.eval(src, |e| e.apply_parser(f, a))
             }
             "parser" => {
                 let n = name(src, self, &args[0])?;
@@ -1132,7 +1140,8 @@ impl Parsers {
                     return Err(format!("unknown parser category `{}`", src.names().display(n)));
                 }
                 let f = self.c.category_parser;
-                self.eval(src, |e| e.apply_parser(f, vec![args[0].clone(), args[1].clone()]))
+                let a = { let _p = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private); vec![args[0].clone(), args[1].clone()] };
+                self.eval(src, |e| e.apply_parser(f, a))
             }
             _ => unreachable!(),
         }

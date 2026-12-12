@@ -1332,10 +1332,7 @@ impl ConstantPrefix {
     }
     fn layer_for_lane(&mut self) {
         if leap_sys::allocator::zygote_routing() {
-            let fresh = {
-                let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
-                self.lane_copy()
-            };
+            let fresh = self.lane_copy_pub();
             let old = std::mem::replace(self, fresh);
             let old_blocks_ptr = old.blocks.as_ptr() as usize;
             let old_blocks_bytes = old.blocks.capacity() * std::mem::size_of::<ConstBlock>();
@@ -1352,6 +1349,50 @@ impl ConstantPrefix {
         }
         let fresh = self.lane_copy();
         std::mem::forget(std::mem::replace(self, fresh));
+    }
+    /// Publisher-side epoch copy: places only the retired `blocks` and `tail` `Vec` buffers in
+    /// `pub_ded`/`pub_eph`, keeping unretired `Arc` headers and any partial `ConstChunk` in `pub_dense`
+    /// so they never pin mixed 4 KiB `pub_eph` pages.
+    fn lane_copy_pub(&self) -> Self {
+        let mut blocks = {
+            let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+            Vec::with_capacity(self.blocks.len())
+        };
+        blocks.extend(self.blocks.iter().cloned());
+        let mut frozen_tail = self.frozen_tail;
+        let mut fresh_tail: Vec<OnceLock<ConstChunk>> = {
+            let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+            Vec::with_capacity(self.tail.len())
+        };
+        for cell in self.tail.iter() {
+            let next = OnceLock::new();
+            if let Some(chunk) = cell.get() {
+                let _ = next.set(chunk.clone());
+            }
+            fresh_tail.push(next);
+        }
+        let rem = self.len % CONSTANT_CHUNK;
+        if rem > 0 {
+            let last_chunk = self.len / CONSTANT_CHUNK;
+            let blk = last_chunk >> CONSTANT_BLOCK_SHIFT;
+            let off = last_chunk & CONSTANT_BLOCK_MASK;
+            if blk == blocks.len() && let Some(old_chunk) = fresh_tail[off].get() {
+                let new_chunk: Arc<[OnceLock<Box<Const>>]> = (0..CONSTANT_CHUNK).map(|i| {
+                    let slot = OnceLock::new();
+                    if i < rem && let Some(c) = old_chunk[i].get() {
+                        let _ = slot.set(Box::new((**c).clone()));
+                    }
+                    slot
+                }).collect::<Vec<_>>().into();
+                fresh_tail[off] = OnceLock::from(ConstChunk::Live(new_chunk));
+                frozen_tail = frozen_tail.min(off);
+            }
+        }
+        let tail = {
+            let _dense = leap_sys::allocator::enter_zygote_dense();
+            Arc::new(fresh_tail)
+        };
+        Self { blocks, tail, len: self.len, frozen_tail }
     }
     /// A prefix of its own over this one's constants: the blocks and chunks shared, the last partial chunk copied.
     fn lane_copy(&self) -> Self {

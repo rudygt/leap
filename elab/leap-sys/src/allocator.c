@@ -544,7 +544,7 @@ static void slab_free(uintptr_t base, uintptr_t end, uintptr_t addr) {
                     st->large_free_idx[0] = idx;
                     if (skip_madv) {
                         st->unadvised_free_bytes += SLAB_CHUNK_BYTES;
-                        if (base == tls_arena_base && st->unadvised_free_bytes >= (8ULL << 20)) {
+                        if (base == tls_arena_base && st->unadvised_free_bytes >= (4ULL << 20)) {
                             slab_advise_free_lists_locked(base, st, 6);
                         }
                     }
@@ -580,7 +580,7 @@ static void slab_free(uintptr_t base, uintptr_t end, uintptr_t addr) {
             st->large_free_idx[bucket] = idx;
             if (skip_madv) {
                 st->unadvised_free_bytes += total;
-                if (base == tls_arena_base && st->unadvised_free_bytes >= (8ULL << 20)) {
+                if (base == tls_arena_base && st->unadvised_free_bytes >= (4ULL << 20)) {
                     slab_advise_free_lists_locked(base, st, 6);
                 }
             }
@@ -1401,11 +1401,11 @@ static void seal_sub_huge(uintptr_t* cursor, uintptr_t* committed, uintptr_t* se
 static void slab_advise_free_lists(uintptr_t base, bool force) {
     if (base == 0) return;
     SlabState* st = (SlabState*)base;
-    if (!force && __atomic_load_n(&st->unadvised_free_bytes, __ATOMIC_RELAXED) < (8ULL << 20)) {
+    if (!force && __atomic_load_n(&st->unadvised_free_bytes, __ATOMIC_RELAXED) < (4ULL << 20)) {
         return;
     }
     pthread_mutex_lock(&st->lock);
-    if (force || st->unadvised_free_bytes >= (8ULL << 20)) {
+    if (force || st->unadvised_free_bytes >= (4ULL << 20)) {
         slab_advise_free_lists_locked(base, st, 4);
     }
     pthread_mutex_unlock(&st->lock);
