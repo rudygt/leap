@@ -147,9 +147,8 @@ impl Info {
     /// not exported: the erasure is in force until the scope at `depth` ends.
     pub(crate) fn erase_simp(&mut self, set: Name, depth: usize, module: u32, origins: Vec<(Name, bool)>) {
         self.forget_entered_simp();
-        let simp_sets = self.simp_sets.clone();
-        let flat = simp_sets.get(&set);
-        self.update_simp_set(set, Some(depth), origins, |s, os| {
+        let flat = self.simp_sets.get(&set);
+        Self::update_simp_set_fields(&mut self.simp_data, &mut self.saved_simp, &self.simp_entries, set, Some(depth), origins, |s, os| {
             for o in os {
                 s.erase(flat, o, module);
             }
@@ -158,29 +157,43 @@ impl Info {
     /// Lean's scoped extension applies a permanent entry to every state on the stack. A local
     /// entry reaches the states down to its delimiting scope. Save a set only when a local entry
     /// first changes it at that depth; imported flat sets remain mapped throughout.
-    fn update_simp_set<T: Clone>(&mut self, name: Name, depth: Option<usize>, entry: T, mut apply: impl FnMut(&mut SimpSet, T)) {
+    fn update_simp_set<T: Clone>(&mut self, name: Name, depth: Option<usize>, entry: T, apply: impl FnMut(&mut SimpSet, T)) {
+        Self::update_simp_set_fields(&mut self.simp_data, &mut self.saved_simp, &self.simp_entries, name, depth, entry, apply);
+    }
+
+    fn update_simp_set_fields<T: Clone>(
+        simp_data: &mut crate::shared::Shared<FxHashMap<Name, crate::shared::Shared<SimpSet>>>,
+        saved_simp: &mut crate::shared::Shared<Vec<SavedSimpSet>>,
+        simp_entries: &std::cell::RefCell<SimpEntries>,
+        name: Name,
+        depth: Option<usize>,
+        entry: T,
+        mut apply: impl FnMut(&mut SimpSet, T),
+    ) {
         let _simp = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_simp);
-        self.forget_entered_simp();
+        if !simp_entries.borrow().entering {
+            simp_entries.borrow_mut().kept.clear();
+        }
         if let Some(d) = depth {
-            let start = self.saved_simp.partition_point(|s| s.depth < d);
-            let end = self.saved_simp.partition_point(|s| s.depth <= d);
-            if !self.saved_simp[start..end].iter().any(|s| s.name == name) {
-                let previous = match self.saved_simp[end..].iter().find(|s| s.name == name) {
+            let start = saved_simp.partition_point(|s| s.depth < d);
+            let end = saved_simp.partition_point(|s| s.depth <= d);
+            if !saved_simp[start..end].iter().any(|s| s.name == name) {
+                let previous = match saved_simp[end..].iter().find(|s| s.name == name) {
                     Some(inner) => inner.previous.clone(),
-                    None => self.simp_data.get(&name).cloned(),
+                    None => simp_data.get(&name).cloned(),
                 };
-                self.saved_simp.insert(end, SavedSimpSet { depth: d, name, previous });
+                saved_simp.insert(end, SavedSimpSet { depth: d, name, previous });
             }
         }
-        let start = depth.map_or(0, |d| self.saved_simp.partition_point(|s| s.depth <= d));
-        if start < self.saved_simp.len() {
-            for saved in &mut self.saved_simp[start..] {
+        let start = depth.map_or(0, |d| saved_simp.partition_point(|s| s.depth <= d));
+        if start < saved_simp.len() {
+            for saved in &mut saved_simp[start..] {
                 if saved.name == name {
                     apply(saved.previous.get_or_insert_with(Default::default), entry.clone());
                 }
             }
         }
-        apply(self.simp_data.entry(name).or_default(), entry);
+        apply(simp_data.entry(name).or_default(), entry);
     }
 
     /// The simp sets an earlier entry of Lean code's environment made by applying the simp set records `records`
@@ -374,9 +387,8 @@ impl Info {
                     origin, inv: *inv, proof, prio: *priority, post: *post, perm: *perm, rfl: *rfl, scope: *scope,
                     keys: crate::shared::Shared::immutable(parsed_keys.clone()), module,
                 };
-                let simp_sets = self.simp_sets.clone();
-                let flat = simp_sets.get(set);
-                self.update_simp_set(*set, local_depth, thm, |s, thm| s.add_thm(flat, thm));
+                let flat = self.simp_sets.get(set);
+                Self::update_simp_set_fields(&mut self.simp_data, &mut self.saved_simp, &self.simp_entries, *set, local_depth, thm, |s, thm| s.add_thm(flat, thm));
             }
             Record::SimpUnfold { set, unfold, scope } => {
                 // Lean's `addDeclToUnfoldCore`, resolved by `SimpSetView::unfold`.

@@ -1542,6 +1542,7 @@ mod tests {
             mv.zygote = Some(zm);
             mv.zygote_flushed_len.set(3);
             mv.zygote_len = 3;
+            mv.lane_start = usize::MAX;
             *mv.pub_tail.borrow_mut() = PageTail::new(1);
             mv.pub_tail_active = true;
         }
@@ -1600,6 +1601,7 @@ mod tests {
             slab.zygote_mapping = Some(zm);
             slab.zygote_flushed_plen.set(1);
             slab.zygote_plen = 1;
+            slab.lane_start = usize::MAX;
             *slab.pub_tail.borrow_mut() = PageTail::new(1);
             slab.pub_tail_active = true;
         }

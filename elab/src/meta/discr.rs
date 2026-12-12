@@ -740,33 +740,64 @@ impl Trie {
 const INST_TRIE_MAGIC: &[u8; 8] = b"LEAPINST";
 
 /// A file-backed flat discrimination tree mapped read-only from disk.
-#[derive(Clone)]
 enum TrieBacking {
+    /// Uniquely owned file mapping in the zygote (`Mmap` inline; dropping reads `{ptr, len}` and
+    /// calls `munmap` without touching sealed pages; `freeze_in_lane` moves it into a lane-local
+    /// leaked `Box` to borrow `&'static [u8]` without writing to any inherited page).
+    Owned(memmap2::Mmap),
     Live(std::sync::Arc<memmap2::Mmap>),
     Frozen(&'static [u8]),
     Moved,
+}
+
+impl Clone for TrieBacking {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Live(m) => Self::Live(std::sync::Arc::clone(m)),
+            Self::Frozen(s) => Self::Frozen(*s),
+            Self::Owned(_) => panic!("TrieBacking::Owned must not be cloned in zygote"),
+            Self::Moved => unreachable!("TrieBacking::Moved"),
+        }
+    }
 }
 
 impl TrieBacking {
     #[inline]
     fn as_bytes(&self) -> &[u8] {
         match self {
+            Self::Owned(m) => m,
             Self::Live(m) => m,
             Self::Frozen(s) => s,
             Self::Moved => unreachable!("TrieBacking::Moved"),
         }
     }
     fn freeze(&mut self) {
-        if let Self::Live(m) = self {
-            let leaked: &'static std::sync::Arc<memmap2::Mmap> = Box::leak(Box::new(std::sync::Arc::clone(m)));
-            *self = Self::Frozen(&leaked[..]);
+        match self {
+            Self::Live(m) => {
+                let leaked: &'static std::sync::Arc<memmap2::Mmap> = Box::leak(Box::new(std::sync::Arc::clone(m)));
+                *self = Self::Frozen(&leaked[..]);
+            }
+            Self::Owned(_) if !leap_sys::allocator::zygote_routing() => {
+                self.freeze_in_lane();
+            }
+            Self::Owned(_) | Self::Frozen(_) => {}
+            Self::Moved => unreachable!("TrieBacking::Moved"),
         }
     }
     fn freeze_in_lane(&mut self) {
-        if matches!(self, Self::Live(_)) {
-            let Self::Live(m) = std::mem::replace(self, Self::Moved) else { unreachable!() };
-            let leaked: &'static std::sync::Arc<memmap2::Mmap> = Box::leak(Box::new(m));
-            *self = Self::Frozen(&leaked[..]);
+        match self {
+            Self::Owned(_) => {
+                let Self::Owned(m) = std::mem::replace(self, Self::Moved) else { unreachable!() };
+                let leaked: &'static memmap2::Mmap = Box::leak(Box::new(m));
+                *self = Self::Frozen(&leaked[..]);
+            }
+            Self::Live(_) => {
+                let Self::Live(m) = std::mem::replace(self, Self::Moved) else { unreachable!() };
+                let leaked: &'static std::sync::Arc<memmap2::Mmap> = Box::leak(Box::new(m));
+                *self = Self::Frozen(&leaked[..]);
+            }
+            Self::Frozen(_) => {}
+            Self::Moved => unreachable!("TrieBacking::Moved"),
         }
     }
 }
@@ -821,11 +852,19 @@ impl MappedFlatTrie {
     }
 
     fn map(path: &std::path::Path, stamp: u64, schema: u64) -> Self {
+        Self::map_with(path, stamp, schema, false)
+    }
+
+    fn map_with(path: &std::path::Path, stamp: u64, schema: u64, owned: bool) -> Self {
         let file = std::fs::File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let mmap = crate::artifact::map_immutable(&file).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         mmap.advise(memmap2::Advice::Random).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let mmap = std::sync::Arc::new(mmap);
-        let data: &[u8] = &mmap;
+        let backing = if owned {
+            TrieBacking::Owned(mmap)
+        } else {
+            TrieBacking::Live(std::sync::Arc::new(mmap))
+        };
+        let data: &[u8] = backing.as_bytes();
         assert!(data.len() >= 56 && &data[..8] == INST_TRIE_MAGIC, "{}: invalid inst trie file", path.display());
         let saved_stamp = u64::from_le_bytes(data[8..16].try_into().unwrap());
         let saved_schema = u64::from_le_bytes(data[16..24].try_into().unwrap());
@@ -844,7 +883,7 @@ impl MappedFlatTrie {
         let _: &[u32] = bytemuck::cast_slice(&data[vals.clone()]);
         let _: &[Kid] = bytemuck::cast_slice(&data[kids.clone()]);
         let _: &[u32] = bytemuck::cast_slice(&data[table.clone()]);
-        Self { nodes, vals, kids, table, node_count, backing: TrieBacking::Live(mmap) }
+        Self { nodes, vals, kids, table, node_count, backing }
     }
 }
 
@@ -970,13 +1009,15 @@ impl InstTrie {
         let old_base = self.base.take();
         let old_added = std::mem::replace(&mut self.added, Trie::new());
         let old_overridden = std::mem::take(&mut self.overridden);
+        let routing = leap_sys::allocator::zygote_routing();
         let mut mapped = {
-            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
-            MappedFlatTrie::map(path, 0, 0)
+            let _shared = routing.then(leap_sys::allocator::enter_zygote_dense);
+            MappedFlatTrie::map_with(path, 0, 0, routing)
         };
         if crate::shared::in_zygote_mode() {
-            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
-            mapped.backing.freeze_in_lane();
+            if !routing {
+                mapped.backing.freeze_in_lane();
+            }
             if let Some(ref b) = old_base {
                 crate::shared::retire_published_slice(b.backing.as_bytes(), false);
             }
@@ -987,7 +1028,14 @@ impl InstTrie {
                     false,
                 );
             }
-            std::mem::forget((old_base, old_added, old_overridden));
+            if routing {
+                // Dropping `old_base` calls `munmap` on `TrieBacking::Owned(mmap)` without writing to
+                // any sealed page (and is a no-op if `old_base` was `Frozen`).
+                drop(old_base);
+                std::mem::forget((old_added, old_overridden));
+            } else {
+                std::mem::forget((old_base, old_added, old_overridden));
+            }
         }
         self.base = Some(mapped);
         Ok(flushed)
@@ -1011,13 +1059,15 @@ impl InstTrie {
         let old_base = self.base.take();
         let old_added = std::mem::replace(&mut self.added, Trie::new());
         let old_overridden = std::mem::take(&mut self.overridden);
+        let routing = leap_sys::allocator::zygote_routing();
         let mut mapped = {
-            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
-            MappedFlatTrie::map(path, 0, 0)
+            let _shared = routing.then(leap_sys::allocator::enter_zygote_dense);
+            MappedFlatTrie::map_with(path, 0, 0, routing)
         };
         if crate::shared::in_zygote_mode() {
-            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
-            mapped.backing.freeze_in_lane();
+            if !routing {
+                mapped.backing.freeze_in_lane();
+            }
             if let Some(ref b) = old_base {
                 crate::shared::retire_published_slice(b.backing.as_bytes(), false);
             }
@@ -1028,7 +1078,14 @@ impl InstTrie {
                     false,
                 );
             }
-            std::mem::forget((old_base, old_added, old_overridden));
+            if routing {
+                // Dropping `old_base` calls `munmap` on `TrieBacking::Owned(mmap)` without writing to
+                // any sealed page (and is a no-op if `old_base` was `Frozen`).
+                drop(old_base);
+                std::mem::forget((old_added, old_overridden));
+            } else {
+                std::mem::forget((old_base, old_added, old_overridden));
+            }
         }
         self.base = Some(mapped);
     }
