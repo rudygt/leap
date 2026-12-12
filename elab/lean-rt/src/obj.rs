@@ -807,16 +807,11 @@ pub fn small_object_memory() -> (usize, usize) {
 /// the free-list traversal when live objects occupy most chunks. Allocation and release keep their fast paths.
 pub fn release_unused_small_objects() -> usize {
     with_free(|f| {
-        let in_mod = leap_sys::allocator::in_module_thread();
-        let min_at = if in_mod { 8 << 20 } else { 64 << 20 };
+        let min_at = if leap_sys::allocator::in_module_thread() { 16 << 20 } else { 64 << 20 };
         let thresh = if f.reclaim_at == 0 { min_at } else { f.reclaim_at };
         if f.reserved < thresh { return 0; }
         let released = release_empty_chunks(f);
-        f.reclaim_at = if in_mod {
-            (f.reserved + (8 << 20)).max(min_at)
-        } else {
-            (f.reserved * 2).max(min_at)
-        };
+        f.reclaim_at = (f.reserved * 2).max(min_at);
         released
     })
 }
@@ -830,7 +825,7 @@ pub fn release_unused_priv_small_objects() -> usize {
         if reserved < f.priv_reclaim_at { return 0; }
         let released = release_empty_priv_chunks(f);
         let remaining = f.priv_chunks.len() * f.chunk_size;
-        f.priv_reclaim_at = (remaining + (8 << 20)).max(8 << 20);
+        f.priv_reclaim_at = (remaining * 2).max(16 << 20);
         released
     })
 }

@@ -1194,19 +1194,53 @@ const CONSTANT_BLOCK_SHIFT: usize = 6;
 const CONSTANT_BLOCK_LEN: usize = 1 << CONSTANT_BLOCK_SHIFT;
 const CONSTANT_BLOCK_MASK: usize = CONSTANT_BLOCK_LEN - 1;
 
+#[derive(Clone, Debug)]
+enum ConstEntry {
+    Owned(Box<Const>),
+    Static(&'static Const),
+}
+
+impl ConstEntry {
+    fn new(constant: Const) -> Self {
+        if leap_sys::allocator::zygote_routing() {
+            let _dense = leap_sys::allocator::enter_zygote_dense();
+            Self::Static(Box::leak(Box::new(constant)))
+        } else {
+            Self::Owned(Box::new(constant))
+        }
+    }
+    #[inline]
+    fn as_ref(&self) -> &Const {
+        match self {
+            Self::Owned(b) => b,
+            Self::Static(r) => r,
+        }
+    }
+}
+
+impl std::ops::Deref for ConstEntry {
+    type Target = Const;
+    #[inline]
+    fn deref(&self) -> &Const {
+        self.as_ref()
+    }
+}
+
 #[derive(Clone)]
 enum ConstChunk {
-    Live(Arc<[OnceLock<Box<Const>>]>),
-    Frozen(&'static [OnceLock<Box<Const>>]),
+    Live(Arc<[OnceLock<ConstEntry>]>),
+    Frozen(&'static [OnceLock<ConstEntry>]),
+    /// Publisher-side partial chunk allocated in `pub_ded`; retired when replaced on the next epoch or frozen to `pub_dense`.
+    Pub(&'static [OnceLock<ConstEntry>]),
 }
 
 impl std::ops::Deref for ConstChunk {
-    type Target = [OnceLock<Box<Const>>];
+    type Target = [OnceLock<ConstEntry>];
     #[inline]
-    fn deref(&self) -> &[OnceLock<Box<Const>>] {
+    fn deref(&self) -> &[OnceLock<ConstEntry>] {
         match self {
             Self::Live(a) => a,
-            Self::Frozen(s) => s,
+            Self::Frozen(s) | Self::Pub(s) => s,
         }
     }
 }
@@ -1240,7 +1274,13 @@ struct ConstantPrefix {
 
 impl ConstantPrefix {
     fn alloc_chunk() -> ConstChunk {
-        ConstChunk::Live((0..CONSTANT_CHUNK).map(|_| OnceLock::new()).collect::<Vec<_>>().into())
+        if leap_sys::allocator::zygote_routing() {
+            let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+            let v: Vec<OnceLock<ConstEntry>> = (0..CONSTANT_CHUNK).map(|_| OnceLock::new()).collect();
+            ConstChunk::Pub(Box::leak(v.into_boxed_slice()))
+        } else {
+            ConstChunk::Live((0..CONSTANT_CHUNK).map(|_| OnceLock::new()).collect::<Vec<_>>().into())
+        }
     }
     #[inline]
     fn chunk_cell(&self, chunk_idx: usize) -> &OnceLock<ConstChunk> {
@@ -1253,13 +1293,13 @@ impl ConstantPrefix {
         }
     }
     #[inline]
-    fn get_slot(&self, index: usize) -> Option<&OnceLock<Box<Const>>> {
+    fn get_slot(&self, index: usize) -> Option<&OnceLock<ConstEntry>> {
         assert!(index < self.len, "constant outside the published prefix");
         let chunk = self.chunk_cell(index / CONSTANT_CHUNK).get()?;
         Some(&chunk[index % CONSTANT_CHUNK])
     }
     #[inline]
-    fn slot(&self, index: usize) -> &OnceLock<Box<Const>> {
+    fn slot(&self, index: usize) -> &OnceLock<ConstEntry> {
         assert!(index < self.len, "constant outside the published prefix");
         let chunk = self.chunk_cell(index / CONSTANT_CHUNK).get_or_init(Self::alloc_chunk);
         &chunk[index % CONSTANT_CHUNK]
@@ -1284,9 +1324,32 @@ impl ConstantPrefix {
                 }
             }
             for cell in &mut cells {
-                if let Some(ConstChunk::Live(a)) = cell.get() {
-                    let leaked: &'static Arc<[OnceLock<Box<Const>>]> = Box::leak(Box::new(Arc::clone(a)));
-                    *cell = OnceLock::from(ConstChunk::Frozen(&leaked[..]));
+                match cell.get() {
+                    Some(ConstChunk::Live(a)) => {
+                        let leaked: &'static Arc<[OnceLock<ConstEntry>]> = Box::leak(Box::new(Arc::clone(a)));
+                        *cell = OnceLock::from(ConstChunk::Frozen(&leaked[..]));
+                    }
+                    Some(ConstChunk::Pub(s)) => {
+                        let old_slice = *s;
+                        let dense: &'static [OnceLock<ConstEntry>] = {
+                            let _dense = leap_sys::allocator::enter_zygote_dense();
+                            let v: Vec<OnceLock<ConstEntry>> = old_slice.iter().map(|slot| {
+                                let out = OnceLock::new();
+                                if let Some(c) = slot.get() {
+                                    let _ = out.set(c.clone());
+                                }
+                                out
+                            }).collect();
+                            Box::leak(v.into_boxed_slice())
+                        };
+                        *cell = OnceLock::from(ConstChunk::Frozen(dense));
+                        leap_sys::allocator::retire_published_generation(
+                            old_slice.as_ptr() as usize,
+                            std::mem::size_of_val(old_slice),
+                            true,
+                        );
+                    }
+                    _ => {}
                 }
             }
             let block = if leap_sys::allocator::zygote_routing() || crate::shared::in_zygote_mode() {
@@ -1316,13 +1379,44 @@ impl ConstantPrefix {
             }
         }
         let start = self.frozen_tail.min(self.tail.len());
-        let has_live = self.tail[start..].iter().any(|c| matches!(c.get(), Some(ConstChunk::Live(_))));
-        if has_live {
+        let full_chunks = self.len / CONSTANT_CHUNK;
+        let base_chunk = self.blocks.len() << CONSTANT_BLOCK_SHIFT;
+        let has_work = self.tail[start..].iter().enumerate().any(|(i, c)| {
+            match c.get() {
+                Some(ConstChunk::Live(_)) => true,
+                Some(ConstChunk::Pub(_)) => base_chunk + start + i < full_chunks,
+                _ => false,
+            }
+        });
+        if has_work {
             let tail = Arc::make_mut(&mut self.tail);
-            for cell in &mut tail[start..] {
-                if let Some(ConstChunk::Live(a)) = cell.get() {
-                    let leaked: &'static Arc<[OnceLock<Box<Const>>]> = Box::leak(Box::new(Arc::clone(a)));
-                    *cell = OnceLock::from(ConstChunk::Frozen(&leaked[..]));
+            for (i, cell) in tail[start..].iter_mut().enumerate() {
+                match cell.get() {
+                    Some(ConstChunk::Live(a)) => {
+                        let leaked: &'static Arc<[OnceLock<ConstEntry>]> = Box::leak(Box::new(Arc::clone(a)));
+                        *cell = OnceLock::from(ConstChunk::Frozen(&leaked[..]));
+                    }
+                    Some(ConstChunk::Pub(s)) if base_chunk + start + i < full_chunks => {
+                        let old_slice = *s;
+                        let dense: &'static [OnceLock<ConstEntry>] = {
+                            let _dense = leap_sys::allocator::enter_zygote_dense();
+                            let v: Vec<OnceLock<ConstEntry>> = old_slice.iter().map(|slot| {
+                                let out = OnceLock::new();
+                                if let Some(c) = slot.get() {
+                                    let _ = out.set(c.clone());
+                                }
+                                out
+                            }).collect();
+                            Box::leak(v.into_boxed_slice())
+                        };
+                        *cell = OnceLock::from(ConstChunk::Frozen(dense));
+                        leap_sys::allocator::retire_published_generation(
+                            old_slice.as_ptr() as usize,
+                            std::mem::size_of_val(old_slice),
+                            true,
+                        );
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1332,7 +1426,7 @@ impl ConstantPrefix {
     }
     fn layer_for_lane(&mut self) {
         if leap_sys::allocator::zygote_routing() {
-            let fresh = self.lane_copy_pub();
+            let (fresh, retired_partial) = self.lane_copy_pub();
             let old = std::mem::replace(self, fresh);
             let old_blocks_ptr = old.blocks.as_ptr() as usize;
             let old_blocks_bytes = old.blocks.capacity() * std::mem::size_of::<ConstBlock>();
@@ -1345,15 +1439,18 @@ impl ConstantPrefix {
             if old_tail_bytes > 0 {
                 leap_sys::allocator::retire_published_generation(old_tail_ptr, old_tail_bytes, true);
             }
+            if let Some((ptr, bytes)) = retired_partial {
+                leap_sys::allocator::retire_published_generation(ptr, bytes, true);
+            }
             return;
         }
         let fresh = self.lane_copy();
         std::mem::forget(std::mem::replace(self, fresh));
     }
-    /// Publisher-side epoch copy: places only the retired `blocks` and `tail` `Vec` buffers in
-    /// `pub_ded`/`pub_eph`, keeping unretired `Arc` headers and any partial `ConstChunk` in `pub_dense`
-    /// so they never pin mixed 4 KiB `pub_eph` pages.
-    fn lane_copy_pub(&self) -> Self {
+    /// Publisher-side epoch copy: places retired `blocks`, `tail` `Vec` buffers, and any partial
+    /// `ConstChunk::Pub` slice in `pub_ded`, while shallow-cloning `ConstEntry::Static` pointers so
+    /// no `Const` is ever deep-cloned and every replaced partial chunk is retired on the next epoch.
+    fn lane_copy_pub(&self) -> (Self, Option<(usize, usize)>) {
         let mut blocks = {
             let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
             Vec::with_capacity(self.blocks.len())
@@ -1371,20 +1468,28 @@ impl ConstantPrefix {
             }
             fresh_tail.push(next);
         }
+        let mut retired_partial = None;
         let rem = self.len % CONSTANT_CHUNK;
         if rem > 0 {
             let last_chunk = self.len / CONSTANT_CHUNK;
             let blk = last_chunk >> CONSTANT_BLOCK_SHIFT;
             let off = last_chunk & CONSTANT_BLOCK_MASK;
             if blk == blocks.len() && let Some(old_chunk) = fresh_tail[off].get() {
-                let new_chunk: Arc<[OnceLock<Box<Const>>]> = (0..CONSTANT_CHUNK).map(|i| {
-                    let slot = OnceLock::new();
-                    if i < rem && let Some(c) = old_chunk[i].get() {
-                        let _ = slot.set(Box::new((**c).clone()));
-                    }
-                    slot
-                }).collect::<Vec<_>>().into();
-                fresh_tail[off] = OnceLock::from(ConstChunk::Live(new_chunk));
+                if let ConstChunk::Pub(s) = old_chunk {
+                    retired_partial = Some((s.as_ptr() as usize, std::mem::size_of_val(*s)));
+                }
+                let new_slice: &'static [OnceLock<ConstEntry>] = {
+                    let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+                    let v: Vec<OnceLock<ConstEntry>> = (0..CONSTANT_CHUNK).map(|i| {
+                        let slot = OnceLock::new();
+                        if i < rem && let Some(c) = old_chunk[i].get() {
+                            let _ = slot.set(c.clone());
+                        }
+                        slot
+                    }).collect();
+                    Box::leak(v.into_boxed_slice())
+                };
+                fresh_tail[off] = OnceLock::from(ConstChunk::Pub(new_slice));
                 frozen_tail = frozen_tail.min(off);
             }
         }
@@ -1392,7 +1497,7 @@ impl ConstantPrefix {
             let _dense = leap_sys::allocator::enter_zygote_dense();
             Arc::new(fresh_tail)
         };
-        Self { blocks, tail, len: self.len, frozen_tail }
+        (Self { blocks, tail, len: self.len, frozen_tail }, retired_partial)
     }
     /// A prefix of its own over this one's constants: the blocks and chunks shared, the last partial chunk copied.
     fn lane_copy(&self) -> Self {
@@ -1412,10 +1517,10 @@ impl ConstantPrefix {
             let blk = last_chunk >> CONSTANT_BLOCK_SHIFT;
             let off = last_chunk & CONSTANT_BLOCK_MASK;
             if blk == blocks.len() && let Some(old_chunk) = fresh_tail[off].get() {
-                let new_chunk: Arc<[OnceLock<Box<Const>>]> = (0..CONSTANT_CHUNK).map(|i| {
+                let new_chunk: Arc<[OnceLock<ConstEntry>]> = (0..CONSTANT_CHUNK).map(|i| {
                     let slot = OnceLock::new();
                     if i < rem && let Some(c) = old_chunk[i].get() {
-                        let _ = slot.set(Box::new((**c).clone()));
+                        let _ = slot.set(c.clone());
                     }
                     slot
                 }).collect::<Vec<_>>().into();
@@ -1542,7 +1647,7 @@ impl LocalConstants {
         let lparams = constant.lparams.len() as u32;
         let index = self.reserve_slot();
         self.push_meta(index, name, LOCAL_META_EAGER_MOD, 0, lparams);
-        self.prefix.slot(index).set(Box::new(constant)).expect("a new constant position");
+        self.prefix.slot(index).set(ConstEntry::new(constant)).expect("a new constant position");
     }
 
     fn push_lazy(&mut self, name: Name, source: (u32, u32), lparams: u32) {
@@ -1569,7 +1674,7 @@ impl LocalConstants {
 
     #[inline]
     fn get_if_decoded(&self, index: usize) -> Option<&Const> {
-        self.prefix.get_slot(index)?.get().map(Box::as_ref)
+        self.prefix.get_slot(index)?.get().map(ConstEntry::as_ref)
     }
 
     #[cold]
@@ -1591,10 +1696,10 @@ impl LocalConstants {
 
     #[cold]
     #[inline(never)]
-    fn decode_lazy<'a>(&self, index: usize, slot: &'a OnceLock<Box<Const>>, mapped: &crate::shared::AppendVec<crate::shared::FrozenRc<MappedModule>>, st: &Store) -> &'a Const {
+    fn decode_lazy<'a>(&self, index: usize, slot: &'a OnceLock<ConstEntry>, mapped: &crate::shared::AppendVec<crate::shared::FrozenRc<MappedModule>>, st: &Store) -> &'a Const {
         let (mod_idx, const_idx) = self.meta_at(index).source();
         assert!(mod_idx != u32::MAX, "uninitialized eager constant slot {index}");
-        slot.get_or_init(|| Box::new(mapped[mod_idx as usize].decode_const(mod_idx, const_idx, st, None))).as_ref()
+        slot.get_or_init(|| ConstEntry::new(mapped[mod_idx as usize].decode_const(mod_idx, const_idx, st, None))).as_ref()
     }
 
     fn iter<'a>(&'a self, mapped: &'a crate::shared::AppendVec<crate::shared::FrozenRc<MappedModule>>, st: &'a Store) -> impl Iterator<Item = &'a Const> {
