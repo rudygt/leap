@@ -2250,7 +2250,7 @@ pub fn environment<C: Core>(rt: &mut Rt<H<C>>, module: Name) -> R<State> {
         if let Some(states) = rt.host.exts.forwarded_exts.clone() && !Env::of(env.ref_handle()).map(|e| e.exts())?.same(states.ref_handle()) {
             env = State::from(with_env_kernel(&mut rt.host.exts, rt.tasks.owner_id(), env.ref_handle(), |kernel| replace_field(kernel, 3, states.into_obj())));
         }
-        if leap_sys::allocator::zygote_routing() {
+        if leap_sys::allocator::in_publish_mode() {
             let _priv = leap_sys::allocator::enter_zygote_private();
             lean_rt::obj::freeze_root(&env, &mut Default::default());
         }
@@ -2271,7 +2271,7 @@ pub fn environment<C: Core>(rt: &mut Rt<H<C>>, module: Name) -> R<State> {
     let is_module = header.borrow().scalar_field::<u8>(8, 4) != 0;
     let env = State::from(new_environment(rt, consts, exts, header)?);
     let initial = at_import_level(rt, module, is_module, env)?;
-    let mut env_visited = if leap_sys::allocator::zygote_routing() {
+    let mut env_visited = if leap_sys::allocator::in_publish_mode() {
         let _priv = leap_sys::allocator::enter_zygote_private();
         let mut v = rustc_hash::FxHashSet::default();
         for &a in &rt.host.exts.frozen_roots {
@@ -8472,7 +8472,9 @@ fn scoped_state<C: Core>(rt: &mut Rt<H<C>>, p: Ref<'_>, descr: Ref<'_>, ctx: Ref
                 let out = rt.apply_obj(decode.clone(), [state.clone(), alpha.to_owned(), ctx.to_owned(), Obj::scalar(0)])?;
                 let decoded = est_value_obj(rt, out, "scoped imported entry")?;
                 if !in_lane && is_keyed_decode && realize::is_certified(rt, alpha) {
-                    decoded.borrow().lasting();
+                    if !leap_sys::allocator::zygote_routing() {
+                        decoded.borrow().lasting();
+                    }
                     if let Ok(published) = realize::imported_state(rt, decoded.borrow(), Ref::scalar(0)) {
                         let copied = if leap_sys::allocator::zygote_routing() {
                             lean_rt::obj::copy_priv_to_shared(published.borrow())
@@ -8481,6 +8483,8 @@ fn scoped_state<C: Core>(rt: &mut Rt<H<C>>, p: Ref<'_>, descr: Ref<'_>, ctx: Ref
                         };
                         if let Some(published) = copied {
                             published.borrow().lasting();
+                            rt.host.hs.images.update(&rt.host.im);
+                            rt.host.exts.realizations.objects_mut().certify_frozen_graph(published.borrow(), &mut rt.host.hs.images);
                             rt.host.exts.cached_keyed_decodes.insert((i, alpha.addr()), State::from(published.clone()));
                             if pure {
                                 epoch = lean_rt::obj::impure_epoch();
@@ -8647,6 +8651,8 @@ fn source_map_dep_state<C: Core>(
             base.ref_handle().lasting();
             let pub_base = State::from(realize::imported_state(rt, base.ref_handle(), Ref::scalar(0))?);
             pub_base.ref_handle().lasting();
+            rt.host.hs.images.update(&rt.host.im);
+            rt.host.exts.realizations.objects_mut().certify_frozen_graph(pub_base.ref_handle(), &mut rt.host.hs.images);
             rt.host.exts.source_map_states.insert((i, 0), pub_base.clone());
             pub_base
         } else {
@@ -8677,6 +8683,8 @@ fn source_map_dep_state<C: Core>(
             st.ref_handle().lasting();
             let published = State::from(realize::imported_state(rt, st.ref_handle(), Ref::scalar(0))?);
             published.ref_handle().lasting();
+            rt.host.hs.images.update(&rt.host.im);
+            rt.host.exts.realizations.objects_mut().certify_frozen_graph(published.ref_handle(), &mut rt.host.hs.images);
             rt.host.exts.source_map_states.insert((i, next), published.clone());
             st = published;
         } else if in_lane && next == key {

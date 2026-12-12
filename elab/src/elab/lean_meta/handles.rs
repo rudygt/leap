@@ -248,8 +248,13 @@ pub struct Handles {
     entries: Vec<Option<ExternalEntry>>,
     lane_mode: bool,
     zygote_epoch: u64,
-    pub_entries: Vec<&'static FxHashMap<usize, Option<ExternalEntry>>>,
+    /// Three Bentley-Saxe published tiers (`[0]=big`, `[1]=mid`, `[2]=small`), newest checked first.
+    pub_entries: [Option<&'static FxHashMap<usize, Option<ExternalEntry>>>; 3],
     lane_entries: FxHashMap<usize, Option<ExternalEntry>>,
+    /// Per-lane flat tail for newly allocated lasting handles (`d >= lane_slots_base`), bypassing `FrozenVec`/`FxHashMap`.
+    lane_slots_base: Option<usize>,
+    lane_slots_tail: Vec<Slot>,
+    lane_entries_tail: Vec<Option<ExternalEntry>>,
     frozen_entries: usize,
     free_lasting_slots: Vec<usize>,
     /// The handles of ended declarations that Lean values still hold, with the fields they lent: released once their
@@ -317,25 +322,42 @@ struct ScopedAliases {
 }
 
 impl Handles {
-    pub(super) fn freeze_for_fork(&self, visited: &mut rustc_hash::FxHashSet<usize>) {
+    pub(super) fn freeze_for_fork(&self, visited: &mut rustc_hash::FxHashSet<usize>, roots: &mut Vec<lean_rt::obj::Root>) {
+        let mut push_root = |r: Ref<'_>| {
+            if !r.is_scalar() && r.is_persistent() && !leap_sys::allocator::is_priv_ptr(r.addr() as *const u8) {
+                let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                roots.push(lean_rt::obj::Root::of(r));
+            }
+        };
         for entry in self.entries.iter().flatten() {
             entry.freeze_for_fork(visited);
+            push_root(entry.object());
         }
         for obj in self.lits.values() {
             lean_rt::obj::freeze_ref(obj.borrow(), visited);
+            push_root(obj.borrow());
         }
         for obj in self.lists.values() {
             lean_rt::obj::freeze_ref(obj.borrow(), visited);
+            push_root(obj.borrow());
         }
     }
 
-    pub(super) fn freeze_incremental(&mut self, visited: &mut rustc_hash::FxHashSet<usize>) {
+    pub(super) fn freeze_incremental(&mut self, visited: &mut rustc_hash::FxHashSet<usize>, roots: &mut Vec<lean_rt::obj::Root>) {
+        let mut push_root = |r: Ref<'_>| {
+            if !r.is_scalar() && r.is_persistent() && !leap_sys::allocator::is_priv_ptr(r.addr() as *const u8) {
+                let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                roots.push(lean_rt::obj::Root::of(r));
+            }
+        };
         for entry in self.entries[self.frozen_entries..].iter().flatten() {
             entry.freeze_for_fork(visited);
+            push_root(entry.object());
         }
         self.frozen_entries = self.entries.len();
         for entry in self.lane_entries.values().flatten() {
             entry.freeze_for_fork(visited);
+            push_root(entry.object());
         }
     }
 
@@ -356,14 +378,89 @@ impl Handles {
         if leap_sys::allocator::zygote_routing() {
             let cur = leap_sys::allocator::publish_epoch();
             if self.zygote_epoch < cur {
-                let _shared = leap_sys::allocator::enter_zygote_shared();
                 if !self.lane_entries.is_empty() {
+                    const SMALL_CAP: usize = 64;
+                    #[inline]
+                    fn mid_cap(big_len: usize) -> usize {
+                        512usize.max(big_len.isqrt().saturating_mul(4))
+                    }
+                    fn retire_entries_map(m: &'static FxHashMap<usize, Option<ExternalEntry>>) {
+                        if let Some((k, _)) = m.iter().next() {
+                            crate::shared::retire_published_generation(
+                                k as *const usize as usize,
+                                m.capacity() * std::mem::size_of::<(usize, Option<ExternalEntry>)>(),
+                                true,
+                            );
+                        }
+                        crate::shared::retire_published_generation(
+                            m as *const FxHashMap<usize, Option<ExternalEntry>> as usize,
+                            std::mem::size_of::<FxHashMap<usize, Option<ExternalEntry>>>(),
+                            true,
+                        );
+                    }
                     let old_map = std::mem::take(&mut self.lane_entries);
-                    let sealed: &'static FxHashMap<usize, Option<ExternalEntry>> = Box::leak(Box::new(old_map));
-                    let mut fresh_pub = self.pub_entries.clone();
-                    fresh_pub.push(sealed);
-                    let old_pub = std::mem::replace(&mut self.pub_entries, fresh_pub);
-                    std::mem::forget(old_pub);
+                    let [big, mid, small] = self.pub_entries;
+                    let s_total = old_map.len() + small.map_or(0, FxHashMap::len);
+                    if small.is_none() && old_map.len() <= SMALL_CAP {
+                        let sealed: &'static FxHashMap<usize, Option<ExternalEntry>> = {
+                            let _eph = leap_sys::allocator::enter_zygote_ephemeral();
+                            Box::leak(Box::new(old_map))
+                        };
+                        self.pub_entries[2] = Some(sealed);
+                    } else {
+                        let (target_tier, total, merge_mid, merge_big) = if s_total <= SMALL_CAP {
+                            (2usize, s_total, false, false)
+                        } else {
+                            let m_total = s_total + mid.map_or(0, FxHashMap::len);
+                            if m_total <= mid_cap(big.map_or(0, FxHashMap::len)) {
+                                (1usize, m_total, true, false)
+                            } else {
+                                (0usize, m_total + big.map_or(0, FxHashMap::len), true, true)
+                            }
+                        };
+                        let mut merged: FxHashMap<usize, Option<ExternalEntry>> = {
+                            let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+                            FxHashMap::with_capacity_and_hasher(total, Default::default())
+                        };
+                        let mut copy_from = |src: &FxHashMap<usize, Option<ExternalEntry>>| {
+                            for (&k, v) in src {
+                                merged.insert(k, v.as_ref().map(ExternalEntry::clone_for_lane));
+                            }
+                        };
+                        if merge_big && let Some(t) = big { copy_from(t); }
+                        if merge_mid && let Some(t) = mid { copy_from(t); }
+                        if let Some(t) = small { copy_from(t); }
+                        copy_from(&old_map);
+                        let old_ptr = old_map.iter().next().map_or(0, |(k, _)| k as *const usize as usize);
+                        let old_cap = old_map.capacity();
+                        std::mem::forget(old_map);
+                        let sealed: &'static FxHashMap<usize, Option<ExternalEntry>> = {
+                            let _eph = leap_sys::allocator::enter_zygote_ephemeral();
+                            Box::leak(Box::new(merged))
+                        };
+                        match target_tier {
+                            2 => self.pub_entries[2] = Some(sealed),
+                            1 => {
+                                self.pub_entries[1] = Some(sealed);
+                                self.pub_entries[2] = None;
+                            }
+                            _ => {
+                                self.pub_entries[0] = Some(sealed);
+                                self.pub_entries[1] = None;
+                                self.pub_entries[2] = None;
+                            }
+                        }
+                        if old_ptr != 0 {
+                            crate::shared::retire_published_generation(
+                                old_ptr,
+                                old_cap * std::mem::size_of::<(usize, Option<ExternalEntry>)>(),
+                                true,
+                            );
+                        }
+                        if let Some(t) = small { retire_entries_map(t); }
+                        if merge_mid && let Some(t) = mid { retire_entries_map(t); }
+                        if merge_big && let Some(t) = big { retire_entries_map(t); }
+                    }
                 }
                 self.zygote_epoch = cur;
             }
@@ -378,6 +475,9 @@ impl Handles {
         self.slots.layer_for_lane();
         self.images.layer_for_lane();
         self.durable.layer_for_lane();
+        if !leap_sys::allocator::zygote_routing() {
+            self.lane_slots_base = Some(self.slots.len());
+        }
         self.reseat_for_layer();
     }
 
@@ -407,13 +507,15 @@ impl Handles {
         let old_ldc = std::mem::replace(&mut self.level_data_cache, ldc);
         let old_nhc = std::mem::replace(&mut self.name_hash_cache, nhc);
         // Leave inherited free_lasting_slots untouched so new lasting handles allocate at fresh indices.
+        let old_lane_slots_tail = std::mem::take(&mut self.lane_slots_tail);
+        let old_lane_entries_tail = std::mem::take(&mut self.lane_entries_tail);
         let old_fls = std::mem::take(&mut self.free_lasting_slots);
         let old_term_front = std::mem::replace(&mut self.term_front, {
             let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
             TermFront::default()
         });
         std::mem::forget((
-            old_lane_entries, old_ld, old_apps, old_local, old_local_lv, old_conv, old_conv_held, old_alpha,
+            old_lane_entries, old_lane_slots_tail, old_lane_entries_tail, old_ld, old_apps, old_local, old_local_lv, old_conv, old_conv_held, old_alpha,
             old_lslots, old_lentries, old_fslots, old_retired, old_edc, old_ldc, old_nhc,
             old_fls, old_term_front,
         ));
@@ -430,7 +532,7 @@ impl Handles {
     pub(super) fn memory_counts(&self) -> serde_json::Value {
         serde_json::json!({"lastingTerms": self.lasting.len(), "localTerms": self.local.len(),
             "lastingLevels": self.lasting_lv.len(), "localLevels": self.local_lv.len(),
-            "lastingSlots": self.slots.len(), "freeLastingSlots": self.free_lasting_slots.len(),
+            "lastingSlots": self.slots.len() + self.lane_slots_tail.len(), "freeLastingSlots": self.free_lasting_slots.len(),
             "localSlots": self.local_slots.len(), "freeSlots": self.free_slots.len(), "retiredHandles": self.retired.len(),
             "converted": self.conv_held.len(), "reclaimedConversions": self.conv_reclaimed,
             "durable": self.durable.len(), "localDurable": self.local_durable.len(),
@@ -812,7 +914,7 @@ impl Handles {
             }
         });
         let before = self.lists.len();
-        let (slots, indexed) = (&self.slots, &self.lasting_lv);
+        let (slots, lane_base, lane_tail, indexed) = (&self.slots, self.lane_slots_base, &self.lane_slots_tail, &self.lasting_lv);
         self.lists.retain(|_, value| {
             let mut list = value.borrow();
             if list.is_scalar() { return true; }
@@ -822,7 +924,12 @@ impl Handles {
                 if !level.is_scalar() {
                     // Several handles can denote one persisted level. A rebuilt list must reuse this handle.
                     let Some((K_LEVEL, HandleSlot::Global(slot))) = kind_of(level) else { return true; };
-                    if indexed.get(&slots[slot].id) != Some(&slot) { return true; }
+                    let id = if let Some(base) = lane_base && slot >= base {
+                        lane_tail[slot - base].id
+                    } else {
+                        slots[slot].id
+                    };
+                    if indexed.get(&id) != Some(&slot) { return true; }
                 }
                 list = list.field(1);
             }
@@ -849,15 +956,33 @@ impl Handles {
     pub(super) fn local_count(&self) -> usize { self.local_slots.len() }
     #[inline(always)]
     fn slot(&mut self, d: usize) -> &mut Slot {
-        if d & LOCAL != 0 { &mut self.local_slots[d & !LOCAL] } else { &mut self.slots[d] }
+        if d & LOCAL != 0 {
+            &mut self.local_slots[d & !LOCAL]
+        } else if let Some(base) = self.lane_slots_base && d >= base {
+            &mut self.lane_slots_tail[d - base]
+        } else {
+            &mut self.slots[d]
+        }
     }
     #[inline(always)]
     pub(super) fn slot_tag(&self, d: usize) -> usize {
-        if d & LOCAL != 0 { self.local_slots[d & !LOCAL].tag as usize } else { self.slots[d].tag as usize }
+        if d & LOCAL != 0 {
+            self.local_slots[d & !LOCAL].tag as usize
+        } else if let Some(base) = self.lane_slots_base && d >= base {
+            self.lane_slots_tail[d - base].tag as usize
+        } else {
+            self.slots[d].tag as usize
+        }
     }
     #[inline(always)]
     pub(super) fn slot_data(&self, d: usize) -> Option<u64> {
-        if d & LOCAL != 0 { self.local_slots[d & !LOCAL].data } else { self.slots[d].data }
+        if d & LOCAL != 0 {
+            self.local_slots[d & !LOCAL].data
+        } else if let Some(base) = self.lane_slots_base && d >= base {
+            self.lane_slots_tail[d - base].data
+        } else {
+            self.slots[d].data
+        }
     }
     #[inline(always)]
     pub(super) fn has_expr_handle(&self, e: Expr) -> bool {
@@ -881,9 +1006,13 @@ impl Handles {
         let entry = if d & LOCAL != 0 {
             lean_rt::obj::mark_impure();
             &self.local_entries[d & !LOCAL]
+        } else if let Some(base) = self.lane_slots_base && d >= base {
+            &self.lane_entries_tail[d - base]
         } else if self.lane_mode {
             self.lane_entries.get(&d)
-                .or_else(|| self.pub_entries.iter().rev().find_map(|m| m.get(&d)))
+                .or_else(|| self.pub_entries[2].and_then(|m| m.get(&d)))
+                .or_else(|| self.pub_entries[1].and_then(|m| m.get(&d)))
+                .or_else(|| self.pub_entries[0].and_then(|m| m.get(&d)))
                 .unwrap_or_else(|| &self.entries[d])
         } else {
             &self.entries[d]
@@ -894,13 +1023,18 @@ impl Handles {
         if d & LOCAL != 0 {
             return self.local_entries[d & !LOCAL].as_mut().expect("a live handle's slot");
         }
+        if let Some(base) = self.lane_slots_base && d >= base {
+            return self.lane_entries_tail[d - base].as_mut().expect("a live handle's slot");
+        }
         if self.lane_mode {
             self.ensure_zygote_epoch();
             let entries = &self.entries;
-            let pub_entries = &self.pub_entries;
+            let pub_entries = self.pub_entries;
             return self.lane_entries.entry(d)
                 .or_insert_with(|| {
-                    pub_entries.iter().rev().find_map(|m| m.get(&d))
+                    pub_entries[2].and_then(|m| m.get(&d))
+                        .or_else(|| pub_entries[1].and_then(|m| m.get(&d)))
+                        .or_else(|| pub_entries[0].and_then(|m| m.get(&d)))
                         .or_else(|| entries.get(d))
                         .and_then(|e| e.as_ref().map(ExternalEntry::clone_for_lane))
                 })
@@ -929,8 +1063,17 @@ impl Handles {
         let s = Slot { id, tag: tag as u8, data: None };
         let d = if lasting {
             if let Some(i) = self.free_lasting_slots.pop() {
-                self.slots[i] = s;
+                if let Some(base) = self.lane_slots_base && i >= base {
+                    self.lane_slots_tail[i - base] = s;
+                } else {
+                    self.slots[i] = s;
+                }
                 i
+            } else if let Some(base) = self.lane_slots_base {
+                let d = base + self.lane_slots_tail.len();
+                self.lane_slots_tail.push(s);
+                self.lane_entries_tail.push(None);
+                d
             } else {
                 self.slots.push_back(s);
                 if !self.lane_mode {
@@ -949,6 +1092,8 @@ impl Handles {
         let entry = entry(self, d);
         if d & LOCAL != 0 {
             self.local_entries[d & !LOCAL] = Some(entry);
+        } else if let Some(base) = self.lane_slots_base && d >= base {
+            self.lane_entries_tail[d - base] = Some(entry);
         } else if self.lane_mode {
             self.lane_entries.insert(d, Some(entry));
         } else {

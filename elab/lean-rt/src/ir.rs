@@ -510,7 +510,7 @@ impl From<DeclHead> for Head {
     }
 }
 
-const LANE_HEAD_FAST_SLOTS: usize = 256;
+const LANE_HEAD_FAST_SLOTS: usize = 1024;
 
 thread_local! {
     static ZYGOTE_FROZEN_HEADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -557,10 +557,19 @@ pub(crate) fn freeze_heads_for_lane() {
 
 impl std::ops::Deref for Head {
     type Target = DeclHead;
+    #[inline(always)]
     fn deref(&self) -> &DeclHead {
         if let Some(h) = self.decoded_ref() {
             return h;
         }
+        self.deref_slow()
+    }
+}
+
+impl Head {
+    #[cold]
+    #[inline(never)]
+    fn deref_slow(&self) -> &DeclHead {
         let frozen_key = match &self.0 {
             HeadInner::Image(d, _) | HeadInner::Packed { decl: d, .. } => Some((d.addr(), Some(*d))),
             HeadInner::Held(d, _) => Some((d.borrow().addr(), None)),

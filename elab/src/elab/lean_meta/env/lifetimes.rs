@@ -499,6 +499,8 @@ pub(in crate::elab::lean_meta) fn warm_image_parser_decodes<C: Core>(rt: &mut Rt
                             beta.borrow().lasting();
                             if let Ok(published) = realize::imported_state(rt, beta.borrow(), Ref::scalar(0)) {
                                 published.borrow().lasting();
+                                rt.host.hs.images.update(&rt.host.im);
+                                rt.host.exts.realizations.objects_mut().certify_frozen_graph(published.borrow(), &mut rt.host.hs.images);
                                 rt.host.exts.cached_parser_decodes.insert(key, State::from(published));
                                 ok = true;
                             }
@@ -606,6 +608,8 @@ fn warm_image_keyed_decodes<C: Core>(rt: &mut Rt<H<C>>) -> R<()> {
                     beta.borrow().lasting();
                     if let Ok(published) = realize::imported_state(rt, beta.borrow(), Ref::scalar(0)) {
                         published.borrow().lasting();
+                        rt.host.hs.images.update(&rt.host.im);
+                        rt.host.exts.realizations.objects_mut().certify_frozen_graph(published.borrow(), &mut rt.host.hs.images);
                         rt.host.exts.cached_keyed_decodes.insert(key, State::from(published));
                         ok = true;
                     }
@@ -870,6 +874,8 @@ pub(in crate::elab::lean_meta) fn warm_module_parser_decodes<C: Core>(
                         };
                         if let Some(published) = published {
                             published.borrow().lasting();
+                            rt.host.hs.images.update(&rt.host.im);
+                            rt.host.exts.realizations.objects_mut().certify_frozen_graph(published.borrow(), &mut rt.host.hs.images);
                             rt.host.exts.cached_parser_decodes.insert(key, State::from(published));
                         }
                     }
@@ -994,6 +1000,8 @@ fn warm_module_keyed_decodes<C: Core>(rt: &mut Rt<H<C>>, id: ModuleId) -> R<bool
                     };
                     if let Some(published) = published {
                         published.borrow().lasting();
+                        rt.host.hs.images.update(&rt.host.im);
+                        rt.host.exts.realizations.objects_mut().certify_frozen_graph(published.borrow(), &mut rt.host.hs.images);
                         rt.host.exts.cached_keyed_decodes.insert(key, State::from(published));
                         warmed = true;
                     }

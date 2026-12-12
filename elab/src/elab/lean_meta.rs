@@ -3163,14 +3163,20 @@ pub fn freeze_for_fork<C: Core>(e: &mut Elab<C>) {
     STARTUP_PACK.with(|m| { let _ = m.borrow().is_some(); });
     lcnf::touch_tls();
     if let Some(mut meta) = Meta::<C>::enter(e) {
-        let mut visited = rustc_hash::FxHashSet::default();
+        let (mut visited, mut frozen_roots) = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            (rustc_hash::FxHashSet::default(), Vec::<lean_rt::obj::Root>::new())
+        };
         options::freeze_tls_for_fork(&mut visited);
-        meta.rt.freeze_for_fork(&mut visited);
+        meta.rt.freeze_for_fork(&mut visited, &mut frozen_roots);
         {
             let host = &mut meta.rt.host;
-            host.hs.freeze_for_fork(&mut visited);
+            host.hs.freeze_for_fork(&mut visited, &mut frozen_roots);
             host.hs.images.update(&host.im);
             host.exts.freeze_for_fork(&mut visited, &mut host.hs.images);
+            for r in &frozen_roots {
+                host.exts.certify_frozen_graph(r.ref_handle(), &mut host.hs.images);
+            }
         }
         lean_rt::obj::freeze_ref(meta.rt.host.source.borrow(), &mut visited);
         if let Some(o) = &meta.rt.host.info_empty_mctx { lean_rt::obj::freeze_ref(o.borrow(), &mut visited); }
@@ -3208,13 +3214,19 @@ pub fn freeze_incremental<C: Core>(e: &mut Elab<C>) {
     e.m.st().ex.freeze_for_fork();
     RECORDS.with(|r| r.borrow_mut().freeze());
     if let Some(mut meta) = Meta::<C>::enter(e) {
-        let mut visited = rustc_hash::FxHashSet::default();
-        meta.rt.freeze_incremental(&mut visited);
+        let (mut visited, mut frozen_roots) = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            (rustc_hash::FxHashSet::default(), Vec::<lean_rt::obj::Root>::new())
+        };
+        meta.rt.freeze_incremental(&mut visited, &mut frozen_roots);
         {
             let host = &mut meta.rt.host;
-            host.hs.freeze_incremental(&mut visited);
+            host.hs.freeze_incremental(&mut visited, &mut frozen_roots);
             host.hs.images.update(&host.im);
             host.exts.freeze_incremental(&mut visited, &mut host.hs.images);
+            for r in &frozen_roots {
+                host.exts.certify_frozen_graph(r.ref_handle(), &mut host.hs.images);
+            }
         }
     }
 }

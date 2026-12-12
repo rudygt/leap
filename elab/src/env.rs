@@ -1585,7 +1585,7 @@ impl<V> LaneSlotCache<V> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn get(&self, i: usize) -> Option<&V> {
         if let Some(page) = self.pages.get(i >> 9) {
             return page.get()?[i & 511].get().map(|b| &**b);
@@ -1754,10 +1754,15 @@ pub struct Env {
     pub structural_lazy: crate::shared::FrozenMap<Name, LazyStructural>,
     /// Per-lane side caches enabled after `fork()` so lazy decodes never CoW inherited zygote slot arrays.
     lane_decoded: Option<LaneSlotCache<Const>>,
+    consts_fork_len: usize,
     lane_memos: Option<LaneMemos>,
     lane_wf: Option<LaneCache<Name, WfEqnInfo>>,
     lane_structural: Option<LaneCache<Name, StructuralEqnInfo>>,
     lane_index_overrides: crate::shared::LaneMap<usize, u32>,
+    lane_index_tail_base: usize,
+    lane_index_tail: Vec<u32>,
+    override_filter: Box<[u64; 256]>,
+    override_filter_epoch: u64,
     revisions: MapVec<ConstantRevision>,
     revision: usize,
     /// The latest walk [`Env::enter`] took, which the next entry with the same revisions takes again.
@@ -1802,8 +1807,9 @@ impl Env {
         Env { imported: Arc::default(), consts: consts.into_iter().collect(), mapped: Default::default(), frozen_mapped: 0, index,
             zygote_index: Default::default(), zygote_index_base: usize::MAX, index_base,
             wf: Default::default(), structural: Default::default(), wf_lazy: Default::default(),
-            structural_lazy: Default::default(), lane_decoded: None, lane_memos: None, lane_wf: None, lane_structural: None,
-            lane_index_overrides: Default::default(),
+            structural_lazy: Default::default(), lane_decoded: None, consts_fork_len: 0, lane_memos: None, lane_wf: None, lane_structural: None,
+            lane_index_overrides: Default::default(), lane_index_tail_base: usize::MAX, lane_index_tail: Vec::new(),
+            override_filter: Box::new([0u64; 256]), override_filter_epoch: 0,
             revisions: MapVec::default(), revision: 0, last_walk: None, repeated,
             kernel_only: Default::default() }
     }
@@ -1833,6 +1839,7 @@ impl Env {
         if self.zygote_index_base == usize::MAX {
             self.zygote_index_base = self.index.len();
         }
+        self.override_filter_epoch = 0;
     }
 
     /// Freeze only newly appended write-once constant chunks and mapped modules in the zygote.
@@ -1847,12 +1854,38 @@ impl Env {
         self.kernel_only.layer_for_lane();
     }
 
+    #[inline]
+    fn mark_override_bit(&mut self, n: usize) {
+        if leap_sys::allocator::zygote_routing() {
+            let cur = leap_sys::allocator::publish_epoch().max(1);
+            if self.override_filter_epoch < cur {
+                let fresh = {
+                    let _eph = leap_sys::allocator::enter_zygote_ephemeral();
+                    self.override_filter.clone()
+                };
+                let old = std::mem::replace(&mut self.override_filter, fresh);
+                let old_ptr = old.as_ptr() as *const [u64; 256];
+                std::mem::forget(old);
+                crate::shared::retire_published(old_ptr, true);
+                self.override_filter_epoch = cur;
+            }
+        }
+        self.override_filter[(n >> 10) & 255] |= 1u64 << ((n >> 4) & 63);
+    }
+
     #[inline(always)]
     fn index_get(&self, n: usize) -> Option<u32> {
-        if !self.lane_index_overrides.is_empty()
-            && let Some(&v) = self.lane_index_overrides.get(&n)
-        {
-            return Some(v);
+        if n >= self.lane_index_tail_base {
+            let v = *self.lane_index_tail.get(n - self.lane_index_tail_base)?;
+            return (v != u32::MAX).then_some(v);
+        }
+        if !self.lane_index_overrides.is_empty() {
+            let bit = 1u64 << ((n >> 4) & 63);
+            if (self.override_filter[(n >> 10) & 255] & bit) != 0
+                && let Some(&v) = self.lane_index_overrides.get(&n)
+            {
+                return Some(v);
+            }
         }
         if n >= self.zygote_index_base && !self.zygote_index.is_empty() {
             if let Some(v) = self.zygote_index.get(n - self.zygote_index_base) {
@@ -1867,13 +1900,23 @@ impl Env {
         if leap_sys::allocator::zygote_routing() && self.zygote_index_base != usize::MAX {
             if n < self.zygote_index_base {
                 self.lane_index_overrides.insert(n, value);
+                self.mark_override_bit(n);
             } else {
                 self.zygote_index.set(n - self.zygote_index_base, value);
             }
             return;
         }
+        if n >= self.lane_index_tail_base {
+            let off = n - self.lane_index_tail_base;
+            if off >= self.lane_index_tail.len() {
+                self.lane_index_tail.resize(off + 1, u32::MAX);
+            }
+            self.lane_index_tail[off] = value;
+            return;
+        }
         if n < self.index.base_len() || (n >= self.zygote_index_base && !self.zygote_index.is_empty()) {
             self.lane_index_overrides.insert(n, value);
+            self.mark_override_bit(n);
         } else {
             while self.index.len() <= n {
                 self.index.push(u32::MAX);
@@ -1906,21 +1949,39 @@ impl Env {
         self.kernel_only.layer_for_lane();
         self.zygote_index.layer_for_lane();
         self.lane_index_overrides.layer_for_lane();
-        let (old_lw, old_ld, old_lm, old_lwf, old_lst) = {
+        self.consts_fork_len = self.consts.len();
+        let old_filter = if !leap_sys::allocator::zygote_routing() {
+            let fresh_filter = self.override_filter.clone();
+            Some(std::mem::replace(&mut self.override_filter, fresh_filter))
+        } else {
+            None
+        };
+        let (old_lw, old_ld, old_lm, old_lwf, old_lst, old_tail) = {
             let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            let tail_base = if !leap_sys::allocator::zygote_routing() {
+                if self.zygote_index_base != usize::MAX {
+                    (self.zygote_index_base + self.zygote_index.len_chunks * ZYGOTE_IDX_CHUNK).max(self.index.len())
+                } else {
+                    self.index.len()
+                }
+            } else {
+                usize::MAX
+            };
+            self.lane_index_tail_base = tail_base;
             (
                 std::mem::take(&mut self.last_walk),
                 self.lane_decoded.replace(LaneSlotCache::with_len(self.len())),
                 self.lane_memos.replace(Default::default()),
                 self.lane_wf.replace(LaneCache::new()),
                 self.lane_structural.replace(LaneCache::new()),
+                std::mem::take(&mut self.lane_index_tail),
             )
         };
         self.wf.layer_for_lane();
         self.structural.layer_for_lane();
         self.wf_lazy.layer_for_lane();
         self.structural_lazy.layer_for_lane();
-        std::mem::forget((old_lw, old_ld, old_lm, old_lwf, old_lst));
+        std::mem::forget((old_lw, old_ld, old_lm, old_lwf, old_lst, old_tail, old_filter));
     }
 
     pub(crate) fn add_mapped_module(&mut self, module: MappedModule) -> u32 {
@@ -2132,7 +2193,7 @@ impl Env {
     pub fn len(&self) -> usize {
         self.imported.len() + self.consts.len()
     }
-    #[inline]
+    #[inline(always)]
     pub fn at(&self, st: &Store, i: usize) -> &Const {
         let count = self.imported.len();
         if i < count {
@@ -2141,6 +2202,11 @@ impl Env {
             self.decode_imported_at(st, i)
         } else {
             let local = i - count;
+            if let Some(lane) = &self.lane_decoded && local < self.consts_fork_len {
+                if let Some(c) = lane.get(i) { return c; }
+                if let Some(c) = self.consts.get_if_decoded(local) { return c; }
+                return self.decode_local_at(st, i, local);
+            }
             if let Some(c) = self.consts.get_if_decoded(local) { return c; }
             if let Some(lane) = &self.lane_decoded && let Some(c) = lane.get(i) { return c; }
             self.decode_local_at(st, i, local)
@@ -3027,7 +3093,7 @@ pub fn load_in(dir: &Path, artifacts_dir: Option<&Path>) -> (Store, Env, u64) {
         mapped, frozen_mapped: 0, index, zygote_index: Default::default(), zygote_index_base: usize::MAX,
         index_base: Arc::new(IndexBase::File(index_file)), wf: read_wf(dir).expect("wf.bin").into(),
         structural: read_structural(dir).expect("structural.bin").into(), wf_lazy,
-        structural_lazy, lane_decoded: None, lane_memos: None, lane_wf: None, lane_structural: None, lane_index_overrides: Default::default(), revisions: MapVec::default(),
+        structural_lazy, lane_decoded: None, consts_fork_len: 0, lane_memos: None, lane_wf: None, lane_structural: None, lane_index_overrides: Default::default(), lane_index_tail_base: usize::MAX, lane_index_tail: Vec::new(), override_filter: Box::new([0u64; 256]), override_filter_epoch: 0, revisions: MapVec::default(),
         revision: 0, last_walk: None, repeated: Default::default(), kernel_only: Default::default() };
     (Store { names, lv, ex, pool: MapPool::default(), fvar_alias: Default::default(), aliased_roots: Default::default(), fvar_alias_ver: 0 }, env, stamp)
 }

@@ -1493,10 +1493,7 @@ impl Obj {
         let tid = std::any::TypeId::of::<T>();
         let &(registered, _) = EXTERNAL_FINALIZERS[kind].get_or_init(|| (tid, finalize::<T>));
         assert_eq!(registered, tid, "external kind finalizer");
-        let data = {
-            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
-            Box::into_raw(Box::new(value)) as usize
-        };
+        let data = Box::into_raw(Box::new(value)) as usize;
         let o = alloc_external(kind, data, flags);
         Obj(o, std::marker::PhantomData)
     }
@@ -3168,6 +3165,18 @@ pub fn freeze_ref<T>(r: Ref<'_, T>, visited: &mut rustc_hash::FxHashSet<usize>) 
     freeze_persistent(r.0, visited);
 }
 
+pub fn freeze_persistent_collect(o: O, visited: &mut rustc_hash::FxHashSet<usize>, roots: &mut Vec<Root>) {
+    freeze_persistent(o, visited);
+    if is_scalar(o) || o.is_null() || leap_sys::allocator::is_priv_ptr(o as *const u8) {
+        return;
+    }
+    let r = Ref(o, std::marker::PhantomData::<(&Obj, fn() -> Any)>);
+    if r.is_persistent() {
+        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+        roots.push(Root::of(r));
+    }
+}
+
 pub fn freeze_persistent(o: O, visited: &mut rustc_hash::FxHashSet<usize>) {
     if is_scalar(o) || o.is_null() { return; }
     let mut imm = SpanLookup::new();
@@ -3175,7 +3184,12 @@ pub fn freeze_persistent(o: O, visited: &mut rustc_hash::FxHashSet<usize>) {
     // Ensure any concurrent blocking worker threads that could share negative-rc objects have
     // quiesced before converting any `rc < 0` header to persistent (`rc == 0`).
     crate::tasks::quiesce_blocking_workers();
-    let clear_rc = |h: &Header| {
+    let clear_rc = |cur: O, h: &Header| {
+        // Never mark a zygote-private (`MADV_DONTFORK`) object persistent: forked lanes cannot read
+        // `priv_arena`, and setting `rc = 0` prevents `lean_dec` from freeing it on drop.
+        if leap_sys::allocator::is_priv_ptr(cur as *const u8) {
+            return;
+        }
         let rc = h.rc.load(Ordering::Acquire);
         if rc != 0 {
             if rc < 0 {
@@ -3200,10 +3214,10 @@ pub fn freeze_persistent(o: O, visited: &mut rustc_hash::FxHashSet<usize>) {
                         if !is_scalar(c.0) && !c.0.is_null() { todo.push(c.0); }
                     }
                 }
-                clear_rc(h);
+                clear_rc(cur, h);
             }
             STRING | MPZ | SCALAR_ARRAY => {
-                clear_rc(h);
+                clear_rc(cur, h);
             }
             ARRAY | STRUCT_ARRAY | CLOSURE => {
                 if let GraphNode::Compound(fields) = r.graph_node() {
@@ -3211,7 +3225,7 @@ pub fn freeze_persistent(o: O, visited: &mut rustc_hash::FxHashSet<usize>) {
                         if !is_scalar(c.0) && !c.0.is_null() { todo.push(c.0); }
                     }
                 }
-                clear_rc(h);
+                clear_rc(cur, h);
             }
             REF | THUNK => {
                 let v = r.cell_val_atomic().load(Ordering::Acquire);
@@ -3220,7 +3234,7 @@ pub fn freeze_persistent(o: O, visited: &mut rustc_hash::FxHashSet<usize>) {
                     let f = r.cell_fun_atomic().load(Ordering::Acquire);
                     if !is_scalar(f) && !f.is_null() { todo.push(f); }
                 }
-                clear_rc(h);
+                clear_rc(cur, h);
             }
             EXTERNAL => {
                 if let Some(ext) = r.external_fields_header() {
@@ -3229,21 +3243,21 @@ pub fn freeze_persistent(o: O, visited: &mut rustc_hash::FxHashSet<usize>) {
                         if !is_scalar(f) && !f.is_null() { todo.push(f); }
                     }
                 }
-                clear_rc(h);
+                clear_rc(cur, h);
             }
             PROMISE => {
                 let v = r.cell_val_atomic().load(Ordering::Acquire);
                 if !is_scalar(v) && !v.is_null() { todo.push(v); }
                 let f = r.cell_fun_raw_relaxed();
                 if !is_scalar(f) && !f.is_null() { todo.push(f); }
-                clear_rc(h);
+                clear_rc(cur, h);
             }
             TASK => {
                 let result = r.task_result_raw();
                 if !is_scalar(result) && !result.is_null() { todo.push(result); }
                 let f = r.cell_fun_atomic().load(Ordering::Acquire);
                 if !is_scalar(f) && !f.is_null() { todo.push(f); }
-                clear_rc(h);
+                clear_rc(cur, h);
             }
             _ => {}
         }

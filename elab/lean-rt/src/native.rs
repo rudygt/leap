@@ -245,7 +245,7 @@ pub struct State {
     /// Module indices with an `Open` `SlotBuf` in the current publish epoch (allocated in `zygote_private`).
     open_tables: Vec<usize>,
     /// Zygote-private (`priv_arena`) buffer of learned call-slot resolutions per module, flushed
-    /// into a fresh `pub_arena` copy of that module's table only once a meaningful batch collects.
+    /// into a fresh `pub_arena` copy of that module's table once a small batch collects or periodically.
     pending_slots: rustc_hash::FxHashMap<usize, Vec<(usize, u32)>>,
 }
 
@@ -658,9 +658,9 @@ impl<H: Host> Rt<H> {
     /// Freeze inherited native state in a forked lane so slot/constant writes and `NativeCtx` updates
     /// never dirty inherited zygote pages.
     /// Freeze every cached native constant Lean object in mutable module tables before `fork()`.
-    pub(crate) fn freeze_native_for_fork(&self, visited: &mut rustc_hash::FxHashSet<usize>) {
+    pub(crate) fn freeze_native_for_fork(&self, visited: &mut rustc_hash::FxHashSet<usize>, roots: &mut Vec<crate::obj::Root>) {
         let Some(st) = self.native.as_ref() else { return };
-        let freeze_table = |table: &[u64], ns: usize, visited: &mut rustc_hash::FxHashSet<usize>| {
+        let mut freeze_table = |table: &[u64], ns: usize| {
             for k in 0..ns {
                 let base = SLOT_WORDS * k;
                 if table[base + 3] == 1 {
@@ -672,7 +672,7 @@ impl<H: Host> Rt<H> {
                         if is_obj {
                             let v = table[base + 2];
                             if v != 0 && v & 1 == 0 {
-                                crate::obj::freeze_persistent(std::ptr::with_exposed_provenance_mut(v as usize), visited);
+                                crate::obj::freeze_persistent_collect(std::ptr::with_exposed_provenance_mut(v as usize), visited, roots);
                             }
                         }
                     }
@@ -680,14 +680,14 @@ impl<H: Host> Rt<H> {
             }
         };
         for m in &st.modules {
-            freeze_table(&m.table, m.desc.nslots(), visited);
+            freeze_table(&m.table, m.desc.nslots());
         }
         for (&m_idx, table) in &st.lane_tables {
-            freeze_table(table.as_slice(), st.module(m_idx).desc.nslots(), visited);
+            freeze_table(table.as_slice(), st.module(m_idx).desc.nslots());
         }
     }
 
-    pub(crate) fn freeze_native_incremental(&mut self, visited: &mut rustc_hash::FxHashSet<usize>) {
+    pub(crate) fn freeze_native_incremental(&mut self, visited: &mut rustc_hash::FxHashSet<usize>, roots: &mut Vec<crate::obj::Root>) {
         if self.native.as_ref().is_none_or(|st| st.open_tables.is_empty()) { return; }
         self.ensure_native_epoch();
         let Some(st) = self.native.as_mut() else { return };
@@ -710,7 +710,7 @@ impl<H: Host> Rt<H> {
                             if is_obj {
                                 let v = table[base + 2];
                                 if v != 0 && v & 1 == 0 {
-                                    crate::obj::freeze_persistent(std::ptr::with_exposed_provenance_mut(v as usize), visited);
+                                    crate::obj::freeze_persistent_collect(std::ptr::with_exposed_provenance_mut(v as usize), visited, roots);
                                 }
                             }
                         }
@@ -1170,14 +1170,29 @@ impl<H: Host> Rt<H> {
                     let list = st.pending_slots.entry(m_idx).or_default();
                     if list.iter().any(|&(a, _)| a == slot_addr) { continue; }
                     list.push((slot_addr, w));
-                    let threshold = 32usize.max(nslots / 8);
-                    if list.len() >= threshold && !touched.iter().any(|&(m, _)| m == m_idx) {
-                        touched.push((m_idx, threshold));
+                    if list.len() >= 4 && !touched.iter().any(|&(m, _)| m == m_idx) {
+                        touched.push((m_idx, 4));
                     }
                 }
-                for (m_idx, _) in touched {
-                    if let Some(batch) = st.pending_slots.remove(&m_idx) {
-                        to_flush.push((m_idx, batch));
+                thread_local! {
+                    static ZYGOTE_ABSORB_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+                }
+                let calls = ZYGOTE_ABSORB_CALLS.with(|c| {
+                    let next = c.get().wrapping_add(1);
+                    c.set(next);
+                    next
+                });
+                if calls & 7 == 0 {
+                    for (m_idx, batch) in st.pending_slots.drain() {
+                        if !batch.is_empty() {
+                            to_flush.push((m_idx, batch));
+                        }
+                    }
+                } else {
+                    for (m_idx, _) in touched {
+                        if let Some(batch) = st.pending_slots.remove(&m_idx) {
+                            to_flush.push((m_idx, batch));
+                        }
                     }
                 }
             }

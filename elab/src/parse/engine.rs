@@ -375,10 +375,11 @@ pub struct Graph {
     lane: GraphLayer,
 }
 
-#[derive(Default)]
 pub(super) struct GraphZygoteLayer {
     nodes: crate::shared::AppendVec<P>,
     overrides: crate::shared::LaneMap<Pid, P>,
+    override_bits: Box<[u64; 64]>,
+    override_bits_epoch: u64,
     infos: crate::shared::LaneMap<Pid, Option<Shared<PInfo>>>,
     pub(super) closures: crate::shared::AppendVec<V>,
     decls: crate::shared::LaneMap<Name, Option<Pid>>,
@@ -389,10 +390,30 @@ pub(super) struct GraphZygoteLayer {
     lean_unreadable: crate::shared::LaneMap<Name, ()>,
 }
 
+impl Default for GraphZygoteLayer {
+    fn default() -> Self {
+        Self {
+            nodes: Default::default(),
+            overrides: Default::default(),
+            override_bits: Box::new([0u64; 64]),
+            override_bits_epoch: 0,
+            infos: Default::default(),
+            closures: Default::default(),
+            decls: Default::default(),
+            aliases: Default::default(),
+            lean_apps: Default::default(),
+            symbols: Default::default(),
+            decl_nodes: Default::default(),
+            lean_unreadable: Default::default(),
+        }
+    }
+}
+
 impl GraphZygoteLayer {
     fn freeze_base(&mut self) {
         self.nodes.freeze();
         self.overrides.freeze_base();
+        self.override_bits_epoch = 0;
         self.infos.freeze_base();
         self.closures.freeze();
         self.decls.freeze_base();
@@ -406,6 +427,9 @@ impl GraphZygoteLayer {
     fn layer_for_lane(&mut self) {
         self.nodes.layer_for_lane();
         self.overrides.layer_for_lane();
+        let fresh_bits = self.override_bits.clone();
+        let old_bits = std::mem::replace(&mut self.override_bits, fresh_bits);
+        std::mem::forget(old_bits);
         self.infos.layer_for_lane();
         self.closures.layer_for_lane();
         self.decls.layer_for_lane();
@@ -415,12 +439,40 @@ impl GraphZygoteLayer {
         self.decl_nodes.layer_for_lane();
         self.lean_unreadable.layer_for_lane();
     }
+
+    #[inline]
+    fn insert_override(&mut self, id: Pid, p: P) {
+        self.overrides.insert(id, p);
+        if leap_sys::allocator::zygote_routing() {
+            let cur = leap_sys::allocator::publish_epoch().max(1);
+            if self.override_bits_epoch < cur {
+                let fresh = {
+                    let _eph = leap_sys::allocator::enter_zygote_ephemeral();
+                    self.override_bits.clone()
+                };
+                let old = std::mem::replace(&mut self.override_bits, fresh);
+                let old_ptr = old.as_ptr() as *const [u64; 64];
+                std::mem::forget(old);
+                crate::shared::retire_published(old_ptr, true);
+                self.override_bits_epoch = cur;
+            }
+        }
+        let idx = id as usize;
+        self.override_bits[(idx >> 6) & 63] |= 1u64 << (idx & 63);
+    }
+
+    #[inline(always)]
+    fn has_override_bit(&self, id: Pid) -> bool {
+        let idx = id as usize;
+        (self.override_bits[(idx >> 6) & 63] & (1u64 << (idx & 63))) != 0
+    }
 }
 
 #[derive(Default)]
 pub(super) struct GraphLayer {
     nodes: Vec<P>,
     overrides: FxHashMap<Pid, P>,
+    override_bits: Option<Box<[u64; 64]>>,
     infos: FxHashMap<Pid, Option<Shared<PInfo>>>,
     pub(super) closures: Vec<V>,
     decls: FxHashMap<Name, Option<Pid>>,
@@ -461,20 +513,23 @@ impl Graph {
     fn zygote_closures_end(&self) -> usize {
         self.closures.len() + self.zygote.closures.len()
     }
-    #[inline]
+    #[inline(always)]
     pub fn node(&self, id: Pid) -> &P {
         let idx = id as usize;
         if !self.in_zygote && !self.lane_mode {
             return &self.nodes[idx];
         }
-        if !self.lane.overrides.is_empty() && let Some(p) = self.lane.overrides.get(&id) {
+        if let Some(bits) = &self.lane.override_bits
+            && (bits[(idx >> 6) & 63] & (1u64 << (idx & 63))) != 0
+            && let Some(p) = self.lane.overrides.get(&id)
+        {
             return p;
         }
         let lane_start = self.zygote_nodes_end();
         if idx >= lane_start {
             return &self.lane.nodes[idx - lane_start];
         }
-        if !self.zygote.overrides.is_empty() && let Some(p) = self.zygote.overrides.get(&id) {
+        if self.zygote.has_override_bit(id) && let Some(p) = self.zygote.overrides.get(&id) {
             return p;
         }
         let base_len = self.nodes.len();
@@ -671,6 +726,8 @@ impl Graph {
             let lane_start = self.zygote_nodes_end();
             if idx < lane_start {
                 self.lane.overrides.insert(id, p);
+                let bits = self.lane.override_bits.get_or_insert_with(|| Box::new([0u64; 64]));
+                bits[(idx >> 6) & 63] |= 1u64 << (idx & 63);
                 self.lane.infos.insert(id, None);
             } else {
                 self.lane.nodes[idx - lane_start] = p;
@@ -679,7 +736,7 @@ impl Graph {
         } else if self.in_zygote {
             let base_len = self.nodes.len();
             if idx < base_len {
-                self.zygote.overrides.insert(id, p);
+                self.zygote.insert_override(id, p);
             } else {
                 self.zygote.nodes[idx - base_len] = p;
             }
