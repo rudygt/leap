@@ -1202,6 +1202,9 @@ impl<'a> Zygote<'a> {
                     self.cx.e.m.clear_zygote_inst_trie_refs();
                     self.cx.e.m.info.finish_async_restage_inst(&pending.path);
                     self.cx.e.m.initialize_instance_view();
+                }
+                {
+                    let _priv = leap_sys::allocator::enter_zygote_private();
                     self.cx.e.reset();
                 }
                 self.fork_dirty = true;

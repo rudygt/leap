@@ -59,8 +59,20 @@ impl Meta {
     }
 
     pub(crate) fn initialize_instance_view(&mut self) {
-        self.local = LocalInsts::imported(&self.info);
-        self.inst_trie = self.info.inst_trie.clone();
+        if leap_sys::allocator::zygote_routing() {
+            // In the zygote, `Meta::local` and `Meta::inst_trie` are discarded on lane entry
+            // (`Meta::layer_for_lane_inner`) and re-initialized from `self.info` once frozen;
+            // skip cloning `self.info.inst_trie` here so `self.info.inst_trie` stays sole owner
+            // of its restaged `inst-*.bin` `Mmap`.
+            self.local = LocalInsts {
+                scoped_imports: self.info.scoped_instances.clone(),
+                imported_records: self.info.instance_record_count(),
+                ..LocalInsts::default()
+            };
+        } else {
+            self.local = LocalInsts::imported(&self.info);
+            self.inst_trie = self.info.inst_trie.clone();
+        }
         self.active_ns.clear();
         self.local_insts.clear();
         self.erased_insts.clear();

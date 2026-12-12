@@ -828,6 +828,7 @@ pub struct Functions<H: Host> {
     added_epoch: u64,
     changed_epoch: u64,
     lane_frozen: bool,
+    has_cleared_native: bool,
 }
 
 impl<H: Host> Functions<H> {
@@ -838,7 +839,7 @@ impl<H: Host> Functions<H> {
         zygote_changed_ptr: ChunkedOverlay::empty(),
         zygote_changed: FxHashMap::default(), changed: FxHashMap::default(),
         pub_added: Vec::new(), pub_added_len: 0, zygote_added: &[], added: Vec::new(),
-        added_epoch: 0, changed_epoch: 0, lane_frozen: false } }
+        added_epoch: 0, changed_epoch: 0, lane_frozen: false, has_cleared_native: false } }
 
     fn layer_for_zygote(&mut self) {
         self.lane_frozen = true;
@@ -1103,6 +1104,15 @@ impl<H: Host> Functions<H> {
 
     #[inline(always)]
     pub(crate) fn get_native(&self, id: usize) -> Option<crate::native::NativeFn> {
+        if !self.has_cleared_native && self.changed.is_empty() {
+            if let Some(n) = self[id].native {
+                return Some(n);
+            }
+            if self.zygote_native.non_empty {
+                return self.zygote_native.get(id).flatten();
+            }
+            return None;
+        }
         if !self.changed.is_empty() && let Some(f) = self.changed.get(&(id as u32)) {
             return f.native;
         }
@@ -1116,6 +1126,7 @@ impl<H: Host> Functions<H> {
         let had = self.get_native(id).is_some();
         if self.lane_frozen && leap_sys::allocator::zygote_routing() {
             if had {
+                self.has_cleared_native = true;
                 self.zygote_native.set(id, Some(None));
             }
             return had;
@@ -1222,14 +1233,18 @@ impl<H: Host> std::ops::Index<usize> for Functions<H> {
     type Output = Fun<H>;
     #[inline(always)]
     fn index(&self, id: usize) -> &Fun<H> {
-        let fns = &self.imported.fns;
-        if id < fns.len() {
-            let word = id >> 6;
-            let mask = 1u64 << (id & 63);
-            if !self.zygote_changed_bits.non_empty
-                && self.changed_bits.get(word).is_some_and(|&w| (w & mask) == 0)
-            {
+        let word = id >> 6;
+        let mask = 1u64 << (id & 63);
+        if !self.zygote_changed_bits.non_empty
+            && self.changed_bits.get(word).is_some_and(|&w| (w & mask) == 0)
+        {
+            let fns = &self.imported.fns;
+            if id < fns.len() {
                 return &fns[id];
+            }
+            let off = id - fns.len();
+            if off < self.pub_added_len {
+                return &self.pub_added[off >> 6][off & 63];
             }
         }
         self.index_slow(id)

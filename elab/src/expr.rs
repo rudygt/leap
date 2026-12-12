@@ -2103,12 +2103,33 @@ impl Exprs {
         self.strs.layer_for_lane();
         self.kvs.layer_for_lane();
         let plen = self.nodes.plen();
-        let own = PersistedIndex::new(plen);
-        let mut base = std::mem::replace(self.pindex.get_mut(), own);
-        std::mem::forget(std::mem::take(&mut base.open_hashes));
-        self.base_local_limit = self.base_len + self.checkpoint.0 as u32;
-        self.base_persist_limit = self.persist_start() + plen as u32;
-        self.base_index = (!base.is_empty()).then_some(base);
+        let mut own = PersistedIndex::new(plen);
+        if leap_sys::allocator::zygote_routing() {
+            if plen > 0 {
+                let entries: Vec<(u32, u32)> = {
+                    let _priv = leap_sys::allocator::enter_zygote_private();
+                    (0..plen).map(|i| (i as u32, self.nodes.persisted_at(i).hash())).collect()
+                };
+                let run = ZygoteRun::build(&entries);
+                let built: &'static ZygoteRun = {
+                    let _eph = leap_sys::allocator::enter_zygote_ephemeral();
+                    Box::leak(Box::new(run))
+                };
+                own.zygote_runs[0] = Some(built);
+                own.has_zygote_runs = true;
+            }
+            let old = std::mem::replace(self.pindex.get_mut(), own);
+            std::mem::forget(old);
+            self.base_local_limit = 0;
+            self.base_persist_limit = 0;
+            self.base_index = None;
+        } else {
+            let mut base = std::mem::replace(self.pindex.get_mut(), own);
+            std::mem::forget(std::mem::take(&mut base.open_hashes));
+            self.base_local_limit = self.base_len + self.checkpoint.0 as u32;
+            self.base_persist_limit = self.persist_start() + plen as u32;
+            self.base_index = (!base.is_empty()).then_some(base);
+        }
         let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
         self.reseat_caches_for_layer();
     }
@@ -2554,18 +2575,22 @@ impl PersistedIndex {
         };
         {
             let _priv = leap_sys::allocator::enter_zygote_private();
-            let push_run = |dst: &mut Vec<(u32, u32)>, r: &ZygoteRun| {
-                dst.reserve(r.len);
+            let extra = (if merge_small { small.map_or(0, |r| r.len) } else { 0 })
+                + (if merge_mid { mid.map_or(0, |r| r.len) } else { 0 })
+                + (if merge_big { big.map_or(0, |r| r.len) } else { 0 });
+            merged_entries.reserve(extra);
+            let mut push_run = |r: &ZygoteRun| {
+                let id_mask = r.id_mask;
                 for &s in r.slots.iter() {
                     if s != 0 {
-                        let id = (s & r.id_mask) - 1;
-                        dst.push((id, nodes.persisted_at(id as usize).hash()));
+                        let id = (s & id_mask) - 1;
+                        merged_entries.push((id, nodes.persisted_at(id as usize).hash()));
                     }
                 }
             };
-            if merge_small && let Some(r) = small { push_run(&mut merged_entries, r); }
-            if merge_mid && let Some(r) = mid { push_run(&mut merged_entries, r); }
-            if merge_big && let Some(r) = big { push_run(&mut merged_entries, r); }
+            if merge_small && let Some(r) = small { push_run(r); }
+            if merge_mid && let Some(r) = mid { push_run(r); }
+            if merge_big && let Some(r) = big { push_run(r); }
         }
         let run = ZygoteRun::build(&merged_entries);
         drop(merged_entries);

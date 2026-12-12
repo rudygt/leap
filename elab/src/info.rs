@@ -1121,13 +1121,40 @@ impl<'a> SimpSetView<'a> {
     }
 }
 
+enum SimpBacking {
+    /// Uniquely owned file mapping in the zygote (`Mmap` inline inside `SimpSets`; dropping reads
+    /// `{ptr, len}` and calls `munmap` without touching sealed pages; forked lanes freeze
+    /// `Shared<SimpSets>` via `Shared::freeze_in_lane` without touching the backing).
+    Owned(memmap2::Mmap),
+    Live(std::sync::Arc<memmap2::Mmap>),
+}
+
+impl Clone for SimpBacking {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Live(m) => Self::Live(std::sync::Arc::clone(m)),
+            Self::Owned(_) => panic!("SimpBacking::Owned must not be cloned in zygote"),
+        }
+    }
+}
+
+impl SimpBacking {
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Owned(m) => m,
+            Self::Live(m) => m,
+        }
+    }
+}
+
 /// The simp sets by name, mapped from `simp.bin` (or a zygote restaged file). Owns its `Mmap` so restaging
 /// unmaps superseded files cleanly.
 #[derive(Clone, Default)]
 pub struct SimpSets {
     sets: FxHashMap<Name, SetRec>,
     ranges: [(usize, usize); 14],
-    backing: Option<std::sync::Arc<memmap2::Mmap>>,
+    backing: Option<SimpBacking>,
     stamp: u64,
 }
 
@@ -1135,7 +1162,7 @@ impl SimpSets {
     #[inline]
     pub fn get<'a>(&'a self, n: &Name) -> Option<FlatSet<'a>> {
         let r = self.sets.get(n)?;
-        let data: &'a [u8] = self.backing.as_deref()?;
+        let data: &'a [u8] = self.backing.as_ref()?.as_bytes();
         let slice = |i: usize| -> &'a [u8] {
             let (off, len) = self.ranges[i];
             &data[off..off + len]
@@ -1628,11 +1655,18 @@ impl SimpSets {
     }
     /// The sets `save` wrote to `path`, for the snapshot with `stamp`, mapped.
     fn map(path: &std::path::Path, stamp: u64) -> SimpSets {
+        Self::map_with(path, stamp, false)
+    }
+    fn map_with(path: &std::path::Path, stamp: u64, owned: bool) -> SimpSets {
         let file = std::fs::File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let mmap = crate::artifact::map_immutable(&file).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         mmap.advise(memmap2::Advice::Random).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let mmap = std::sync::Arc::new(mmap);
-        let data: &[u8] = &mmap;
+        let backing = if owned {
+            SimpBacking::Owned(mmap)
+        } else {
+            SimpBacking::Live(std::sync::Arc::new(mmap))
+        };
+        let data: &[u8] = backing.as_bytes();
         let word = |i: usize| u64::from_le_bytes(data[8 * i..8 * i + 8].try_into().unwrap());
         assert_eq!(word(0), stamp, "{} was built against another name table; rebuild the snapshot with build-env", path.display());
         assert_eq!(word(1), SCHEMA, "{} was written by an elaborator with other data types; rebuild it with build-meta", path.display());
@@ -1675,7 +1709,7 @@ impl SimpSets {
             check(r.events, events.len());
             (Name(r.name), r)
         }).collect();
-        SimpSets { sets, ranges, backing: Some(mmap), stamp }
+        SimpSets { sets, ranges, backing: Some(backing), stamp }
     }
 }
 
@@ -2628,7 +2662,9 @@ impl Info {
     /// clones (e.g. `clone_module_view`, `capture_view`, `lean_meta::warm`/`eval`) copy only pointers.
     pub fn freeze_for_share(&mut self) {
         self.big_lits.freeze();
-        self.simp_sets.freeze();
+        if !leap_sys::allocator::zygote_routing() {
+            self.simp_sets.freeze();
+        }
         if !self.simp_data.is_frozen() {
             let _simp = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_simp);
             self.simp_data.freeze_with(|m| {
@@ -2865,16 +2901,18 @@ impl Info {
         let stamp = self.simp_sets.stamp;
         let base = self.simp_sets.backing.is_some().then_some(&*self.simp_sets);
         SimpSets::save_merged(base, &self.simp_data, path, stamp)?;
+        let routing = leap_sys::allocator::zygote_routing();
         let old_sets = std::mem::replace(&mut self.simp_sets, SimpSets::default().into());
         let old_data = std::mem::take(&mut self.simp_data);
         let mut mapped: crate::shared::Shared<SimpSets> = {
-            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
-            SimpSets::map(path, stamp).into()
+            let _shared = routing.then(leap_sys::allocator::enter_zygote_dense);
+            SimpSets::map_with(path, stamp, routing).into()
         };
         if crate::shared::in_zygote_mode() {
-            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
-            mapped.freeze();
-            if leap_sys::allocator::zygote_routing() {
+            if !routing {
+                mapped.freeze();
+            }
+            if routing {
                 if let Some(r) = old_sets.frozen_ref() {
                     crate::shared::retire_published(r as *const SimpSets, false);
                 }
@@ -2883,10 +2921,19 @@ impl Info {
                         crate::shared::retire_published(r as *const SimpSet, false);
                     }
                 }
-                if let Some(m) = old_sets.backing.as_ref() {
-                    leap_sys::mmap::record_retired_restage_mmap(m.as_ptr() as usize, m.len());
+                if leap_sys::allocator::threads_mode() {
+                    // Live module threads may still read `old_sets.backing` until their generation ends.
+                    if let Some(m) = old_sets.backing.as_ref() {
+                        let b = m.as_bytes();
+                        leap_sys::mmap::record_retired_restage_mmap(b.as_ptr() as usize, b.len());
+                    }
+                    std::mem::forget((old_sets, old_data));
+                } else {
+                    // Dropping `old_sets` (`Shared::Zygote(Box<SimpSets>)`) calls `munmap` on
+                    // `SimpBacking::Owned(mmap)` without writing to sealed pages (no-op if `Frozen`).
+                    drop(old_sets);
+                    std::mem::forget(old_data);
                 }
-                std::mem::forget((old_sets, old_data));
             }
         }
         self.simp_sets = mapped;
@@ -2930,22 +2977,24 @@ impl Info {
         assert!(self.saved_simp.is_empty(), "finish_async_restage_simp inside an open local simp scope");
         self.forget_entered_simp();
         let stamp = self.simp_sets.stamp;
+        let routing = leap_sys::allocator::zygote_routing();
         let old_sets = {
-            let _dense = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dense);
+            let _dense = routing.then(leap_sys::allocator::enter_zygote_dense);
             std::mem::replace(&mut self.simp_sets, SimpSets::default().into())
         };
         let old_data = {
-            let _dense = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dense);
+            let _dense = routing.then(leap_sys::allocator::enter_zygote_dense);
             std::mem::take(&mut self.simp_data)
         };
         let mut mapped: crate::shared::Shared<SimpSets> = {
-            let _dense = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dense);
-            SimpSets::map(path, stamp).into()
+            let _dense = routing.then(leap_sys::allocator::enter_zygote_dense);
+            SimpSets::map_with(path, stamp, routing).into()
         };
         if crate::shared::in_zygote_mode() {
-            let _dense = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dense);
-            mapped.freeze();
-            if leap_sys::allocator::zygote_routing() {
+            if !routing {
+                mapped.freeze();
+            }
+            if routing {
                 if let Some(r) = old_sets.frozen_ref() {
                     crate::shared::retire_published(r as *const SimpSets, false);
                 }
@@ -2954,10 +3003,19 @@ impl Info {
                         crate::shared::retire_published(r as *const SimpSet, false);
                     }
                 }
-                if let Some(m) = old_sets.backing.as_ref() {
-                    leap_sys::mmap::record_retired_restage_mmap(m.as_ptr() as usize, m.len());
+                if leap_sys::allocator::threads_mode() {
+                    // Live module threads may still read `old_sets.backing` until their generation ends.
+                    if let Some(m) = old_sets.backing.as_ref() {
+                        let b = m.as_bytes();
+                        leap_sys::mmap::record_retired_restage_mmap(b.as_ptr() as usize, b.len());
+                    }
+                    std::mem::forget((old_sets, old_data));
+                } else {
+                    // Dropping `old_sets` (`Shared::Zygote(Box<SimpSets>)`) calls `munmap` on
+                    // `SimpBacking::Owned(mmap)` without writing to sealed pages (no-op if `Frozen`).
+                    drop(old_sets);
+                    std::mem::forget(old_data);
                 }
-                std::mem::forget((old_sets, old_data));
                 // Bulk-reclaim all previously allocated `pub_simp` pages (`MADV_DONTNEED` + `PROT_NONE`).
                 leap_sys::allocator::pub_release_simp();
             }
@@ -2968,8 +3026,7 @@ impl Info {
         for item in &delta {
             match item {
                 SimpDelta::Thm(set, thm) => {
-                    let simp_sets = self.simp_sets.clone();
-                    let flat = simp_sets.get(set);
+                    let flat = self.simp_sets.get(set);
                     // `delta` entries were cloned under `enter_zygote_private` (`MADV_DONTFORK`), so re-clone
                     // into `pub_simp` before storing in published `simp_data`.
                     let pub_thm = SimpThm {

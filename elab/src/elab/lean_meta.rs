@@ -5131,6 +5131,7 @@ pub fn preload<C: Core>() {
 /// Whether the engine elaborates a command for Lean code (`elabCommand`), which holds terms of the engine's: its
 /// declarations' terms stay until the command Lean code runs in ends.
 pub fn in_forwarded_command<C: Core>() -> bool {
+    rebox_for_epoch::<C>();
     Meta::<C>::enter_alone().is_some_and(|m| m.rt.host.forward_depth > 0)
 }
 
@@ -5140,6 +5141,7 @@ pub(super) fn reset_forwarded_indices<C: Core>(elab: &mut Elab<C>) {
 }
 
 pub fn forget_terms<C: Core>() {
+    rebox_for_epoch::<C>();
     if in_forwarded_command::<C>() {
         return;
     }

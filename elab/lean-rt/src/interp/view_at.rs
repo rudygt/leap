@@ -48,6 +48,7 @@ impl<H: Host> Functions<H> {
             added_epoch: 0,
             changed_epoch: 0,
             lane_frozen: true,
+            has_cleared_native: sealed.has_cleared_native,
         }
     }
 }

@@ -2517,13 +2517,16 @@ impl Env {
             self.decode_imported_at(st, i)
         } else {
             let local = i - count;
-            if let Some(lane) = &self.lane_decoded && local < self.consts_fork_len {
-                if let Some(c) = lane.get(i) { return c; }
+            if let Some(lane) = &self.lane_decoded {
+                if local < self.consts_fork_len {
+                    if let Some(c) = lane.get(i) { return c; }
+                    if let Some(c) = self.consts.get_if_decoded(local) { return c; }
+                    return self.decode_local_at(st, i, local);
+                }
                 if let Some(c) = self.consts.get_if_decoded(local) { return c; }
                 return self.decode_local_at(st, i, local);
             }
             if let Some(c) = self.consts.get_if_decoded(local) { return c; }
-            if let Some(lane) = &self.lane_decoded && let Some(c) = lane.get(i) { return c; }
             self.decode_local_at(st, i, local)
         }
     }

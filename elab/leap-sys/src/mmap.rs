@@ -69,6 +69,7 @@ struct MapAllocation<T: Copy> {
     bytes: usize,
     file: Option<memmap2::Mmap>,
     append_handle: usize,
+    append_elem_off: usize,
     pooled: bool,
     pool_tag: usize,
 }
@@ -119,7 +120,7 @@ impl<T: Copy> MapAllocation<T> {
     fn reserve_raw(cap: usize) -> Self {
         let bytes = cap.checked_mul(size_of::<T>()).expect("mapped array size");
         let p = reserve_raw_bytes(bytes);
-        Self { ptr: p.cast(), bytes, file: None, append_handle: 0, pooled: false, pool_tag: 0 }
+        Self { ptr: p.cast(), bytes, file: None, append_handle: 0, append_elem_off: 0, pooled: false, pool_tag: 0 }
     }
 
     fn reserve(cap: usize) -> Arc<Self> {
@@ -143,7 +144,7 @@ impl<T: Copy> MapAllocation<T> {
             Some(addr) => addr as *mut libc::c_void,
             None => reserve_raw_bytes(bytes),
         };
-        Arc::new(Self { ptr: p.cast(), bytes, file: None, append_handle: 0, pooled: true, pool_tag })
+        Arc::new(Self { ptr: p.cast(), bytes, file: None, append_handle: 0, append_elem_off: 0, pooled: true, pool_tag })
     }
 
     /// Reserve a contiguous anonymous private mapping registered as a page-sealed zygote append
@@ -157,12 +158,27 @@ impl<T: Copy> MapAllocation<T> {
         Arc::new(alloc)
     }
 
+    /// Register an existing uniquely-owned anonymous mapping as a page-sealed zygote append region
+    /// starting at element offset `elem_off`, with `[0..flushed_elems)` already sealed.
+    fn register_existing_append(&mut self, elem_off: usize, flushed_elems: usize) {
+        let lo = (self.ptr as usize) + elem_off * size_of::<T>();
+        let hi = (self.ptr as usize) + self.bytes;
+        self.append_elem_off = elem_off;
+        self.append_handle = crate::allocator::leap_allocator_register_append_region(lo, hi);
+        self.advance_append_sealed(flushed_elems);
+    }
+
     #[inline]
     fn advance_append_sealed(&self, flushed_elems: usize) {
         if self.append_handle != 0 {
-            let new_sealed = (self.ptr as usize) + flushed_elems * size_of::<T>();
+            let new_sealed = (self.ptr as usize) + (self.append_elem_off + flushed_elems) * size_of::<T>();
             crate::allocator::leap_allocator_advance_append_region(self.append_handle, new_sealed);
         }
+    }
+
+    #[inline(always)]
+    fn write_append_slice(&self, off: usize, xs: &[T]) {
+        self.write_slice(self.append_elem_off + off, xs);
     }
 
     fn map_file(&self, file: &File, cap: usize) -> usize
@@ -351,7 +367,7 @@ pub struct MapPrefix<T: Copy> {
 
 impl<T: Copy> MapPrefix<T> {
     pub fn from_static(xs: &'static [T]) -> Self {
-        let mapping = Arc::new(MapAllocation { ptr: xs.as_ptr().cast_mut(), bytes: 0, file: None, append_handle: 0, pooled: false, pool_tag: 0 });
+        let mapping = Arc::new(MapAllocation { ptr: xs.as_ptr().cast_mut(), bytes: 0, file: None, append_handle: 0, append_elem_off: 0, pooled: false, pool_tag: 0 });
         Self { mapping, len: xs.len() }
     }
 
@@ -363,7 +379,7 @@ impl<T: Copy> MapPrefix<T> {
         let len = prefix.unwrap_or(slice.len());
         assert!(len <= slice.len(), "snapshot slice prefix {len} exceeds {}", slice.len());
         let ptr = slice.as_ptr().cast_mut();
-        let mapping = Arc::new(MapAllocation { ptr, bytes: 0, file: Some(image), append_handle: 0, pooled: false, pool_tag: 0 });
+        let mapping = Arc::new(MapAllocation { ptr, bytes: 0, file: Some(image), append_handle: 0, append_elem_off: 0, pooled: false, pool_tag: 0 });
         Self { mapping, len }
     }
 
@@ -456,9 +472,9 @@ impl<T: Copy> PageTail<T> {
         let total = prev_len + xs.len();
         if total % self.flush_elems == 0 {
             if prev_len > 0 {
-                target.write_slice(flushed_off, &self.buf);
+                target.write_append_slice(flushed_off, &self.buf);
             }
-            target.write_slice(flushed_off + prev_len, xs);
+            target.write_append_slice(flushed_off + prev_len, xs);
             target.advance_append_sealed(flushed_off + total);
             if self.buf.capacity() > 0 {
                 let old = std::mem::take(&mut self.buf);
@@ -482,12 +498,12 @@ impl<T: Copy> PageTail<T> {
         let prev_len = self.buf.len();
         let total = prev_len.next_multiple_of(self.flush_elems);
         let pad = total - prev_len;
-        target.write_slice(flushed_off, &self.buf);
+        target.write_append_slice(flushed_off, &self.buf);
         let chunk = [fill; 64];
         let mut written = 0;
         while written < pad {
             let n = (pad - written).min(chunk.len());
-            target.write_slice(flushed_off + prev_len + written, &chunk[..n]);
+            target.write_append_slice(flushed_off + prev_len + written, &chunk[..n]);
             written += n;
         }
         target.advance_append_sealed(flushed_off + total);
@@ -508,11 +524,16 @@ pub struct MapVec<T: Copy, const CAP: usize = MAPVEC_CAP> {
     zygote_ptr: *const T,
     /// End of elements flushed contiguously into `zygote` (`base_len..zygote_flushed_len`).
     zygote_flushed_len: Cell<usize>,
+    /// Equals `zygote_flushed_len` when `base_len == 0` (unified base+zygote), else `0`.
+    fast_zygote_len: Cell<usize>,
     /// Total length frozen across `base` (`0..base_len`) and `zygote` + `tail` (`base_len..zygote_len`).
     zygote_len: usize,
+    /// First index residing in `self.mapping` (`usize::MAX` while in zygote append mode; `0` when unlayered or tiny-copied).
+    lane_start: usize,
     /// Unflushed post-base zygote tail (`zygote_flushed_len..len`, < 1 flush unit in normal use).
     pub_tail: std::cell::RefCell<PageTail<T>>,
     pub_tail_active: bool,
+    file_backed: bool,
     lane_layered: bool,
     /// Read-only snapshot of `pub_tail.buf` captured once in `layer_for_lane` inside a forked lane.
     lane_tail_ptr: *const T,
@@ -544,9 +565,11 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         Self {
             base: None, base_ptr: std::ptr::null(), base_len: 0,
             zygote: None, zygote_ptr: std::ptr::null(),
-            zygote_flushed_len: Cell::new(0), zygote_len: 0,
+            zygote_flushed_len: Cell::new(0), fast_zygote_len: Cell::new(0),
+            zygote_len: 0, lane_start: 0,
             pub_tail: Default::default(),
             pub_tail_active: false,
+            file_backed: true,
             lane_layered: false,
             lane_tail_ptr: std::ptr::null(),
             lane_tail_len: 0,
@@ -567,9 +590,11 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         Self {
             base: Some(base_dummy), base_ptr: std::ptr::null(), base_len: 0,
             zygote: Some(zm), zygote_ptr,
-            zygote_flushed_len: Cell::new(0), zygote_len: 0,
+            zygote_flushed_len: Cell::new(0), fast_zygote_len: Cell::new(0),
+            zygote_len: 0, lane_start: usize::MAX,
             pub_tail: std::cell::RefCell::new(PageTail::new(crate::allocator::publish_epoch())),
             pub_tail_active: true,
+            file_backed: false,
             lane_layered: false,
             lane_tail_ptr: std::ptr::null(),
             lane_tail_len: 0,
@@ -584,21 +609,51 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         let frozen_len = self.len.get();
         if self.base.is_none() {
             if crate::allocator::zygote_routing() {
-                let own_cap = CAP.saturating_sub(frozen_len).max(1);
-                let zm = MapAllocation::reserve_append(own_cap);
                 let fresh = {
                     let _shared = crate::allocator::enter_zygote_shared();
                     MapAllocation::reserve(1)
                 };
                 let fresh_ptr = fresh.ptr;
-                let old = std::mem::replace(&mut self.mapping, fresh);
+                let mut old = std::mem::replace(&mut self.mapping, fresh);
+                if !self.file_backed && Arc::get_mut(&mut old).is_some() {
+                    let cur = crate::allocator::publish_epoch();
+                    let flush_elems = page_flush_elems::<T>();
+                    let flushed = (frozen_len / flush_elems) * flush_elems;
+                    let mut tail = PageTail::new(cur);
+                    if flushed < frozen_len {
+                        let rem = frozen_len - flushed;
+                        tail.ensure_writable(cur, rem);
+                        tail.buf.extend_from_slice(old.slice(flushed, rem));
+                        old.release_pages(flushed * size_of::<T>(), frozen_len * size_of::<T>());
+                    }
+                    Arc::get_mut(&mut old).expect("unique old MapAllocation").register_existing_append(0, flushed);
+                    let base_dummy = self.mapping.clone();
+                    self.base_ptr = std::ptr::null();
+                    self.base = Some(base_dummy);
+                    self.base_len = 0;
+                    self.zygote_ptr = old.ptr;
+                    self.zygote = Some(old);
+                    self.zygote_flushed_len.set(flushed);
+                    self.fast_zygote_len.set(flushed);
+                    self.zygote_len = frozen_len;
+                    self.lane_start = usize::MAX;
+                    *self.pub_tail.borrow_mut() = tail;
+                    self.pub_tail_active = true;
+                    self.ptr = fresh_ptr;
+                    self.published.set(self.published.get().max(frozen_len));
+                    return;
+                }
+                let own_cap = CAP.saturating_sub(frozen_len).max(1);
+                let zm = MapAllocation::reserve_append(own_cap);
                 self.base_ptr = old.ptr;
                 self.base = Some(old);
                 self.base_len = frozen_len;
                 self.zygote_ptr = zm.ptr;
                 self.zygote = Some(zm);
                 self.zygote_flushed_len.set(frozen_len);
+                self.fast_zygote_len.set(0);
                 self.zygote_len = frozen_len;
+                self.lane_start = usize::MAX;
                 *self.pub_tail.borrow_mut() = PageTail::new(crate::allocator::publish_epoch());
                 self.pub_tail_active = true;
                 self.ptr = fresh_ptr;
@@ -613,13 +668,39 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
             self.base = Some(old);
             self.base_len = frozen_len;
             self.zygote_flushed_len.set(frozen_len);
+            self.fast_zygote_len.set(0);
             self.zygote_len = frozen_len;
+            self.lane_start = frozen_len;
             self.ptr = fresh_ptr;
             self.published.set(self.published.get().max(frozen_len));
             return;
         }
         assert!(!self.lane_layered, "a lane forked from a lane");
         self.lane_layered = true;
+        if frozen_len <= 256 {
+            let fresh = MapAllocation::reserve(CAP);
+            let fresh_ptr = fresh.ptr;
+            if frozen_len > 0 {
+                let mut tmp = Vec::with_capacity(frozen_len);
+                for i in 0..frozen_len {
+                    tmp.push(*self.get(i).expect("MapVec tiny-copy element"));
+                }
+                fresh.write_slice(0, &tmp);
+            }
+            let old = std::mem::replace(&mut self.mapping, fresh);
+            self.base_len = 0;
+            self.zygote_flushed_len.set(0);
+            self.fast_zygote_len.set(0);
+            self.zygote_len = 0;
+            self.lane_start = 0;
+            self.pub_tail_active = false;
+            self.lane_tail_ptr = std::ptr::null();
+            self.lane_tail_len = 0;
+            self.ptr = fresh_ptr;
+            self.published.set(self.published.get().max(frozen_len));
+            std::mem::forget(old);
+            return;
+        }
         let own_cap = CAP.saturating_sub(frozen_len).max(1);
         let fresh = MapAllocation::reserve(own_cap);
         let fresh_ptr = fresh.ptr;
@@ -634,13 +715,18 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
                 self.lane_tail_len = t.buf.len();
             }
             self.zygote_len = frozen_len;
+            self.lane_start = frozen_len;
             self.pub_tail_active = false;
             std::mem::forget(old);
         } else {
             self.zygote_ptr = old.ptr;
             self.zygote = Some(old);
             self.zygote_flushed_len.set(frozen_len);
+            if self.base_len == 0 {
+                self.fast_zygote_len.set(frozen_len);
+            }
             self.zygote_len = frozen_len;
+            self.lane_start = frozen_len;
         }
         self.ptr = fresh_ptr;
         self.published.set(self.published.get().max(frozen_len));
@@ -658,7 +744,9 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         Self {
             base: None, base_ptr: std::ptr::null(), base_len: 0,
             zygote: None, zygote_ptr: std::ptr::null(),
-            zygote_flushed_len: Cell::new(0), zygote_len: 0,
+            zygote_flushed_len: Cell::new(0), fast_zygote_len: Cell::new(0),
+            zygote_len: 0, lane_start: 0,
+            file_backed: sealed.file_backed,
             pub_tail: Default::default(),
             pub_tail_active: false,
             lane_layered: false,
@@ -697,11 +785,15 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
                                 Some(sealed.mapping.clone()), sealed.ptr as *const T, len, std::ptr::null(), 0),
                 }
             };
+        let fast_zygote_len = if base_len == 0 { zygote_flushed_len } else { 0 };
         Self {
             base, base_ptr, base_len,
             zygote, zygote_ptr,
             zygote_flushed_len: Cell::new(zygote_flushed_len),
+            fast_zygote_len: Cell::new(fast_zygote_len),
             zygote_len: len,
+            lane_start: len,
+            file_backed: false,
             pub_tail: Default::default(),
             pub_tail_active: false,
             lane_layered: true,
@@ -741,7 +833,11 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         let flushed_off = self.zygote_flushed_len.get() - self.base_len;
         let flushed = self.pub_tail.borrow_mut().append(cur, xs, target, flushed_off);
         if flushed > 0 {
-            self.zygote_flushed_len.set(self.zygote_flushed_len.get() + flushed);
+            let next_flushed = self.zygote_flushed_len.get() + flushed;
+            self.zygote_flushed_len.set(next_flushed);
+            if self.base_len == 0 {
+                self.fast_zygote_len.set(next_flushed);
+            }
         }
     }
 
@@ -794,7 +890,13 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
     #[cold]
     #[inline(never)]
     fn get_slow(&self, i: usize) -> &T {
+        if i < self.base_len {
+            return &self.raw_slice(self.base_ptr, i, 1)[0];
+        }
         let flushed = self.zygote_flushed_len.get();
+        if i < flushed {
+            return &self.raw_slice(self.zygote_ptr, i - self.base_len, 1)[0];
+        }
         if !self.lane_tail_ptr.is_null() && i >= flushed && i < self.zygote_len {
             return &self.raw_slice(self.lane_tail_ptr, i - flushed, 1)[0];
         }
@@ -813,14 +915,11 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         if i >= self.len.get() {
             return None;
         }
-        if i < self.base_len {
-            return Some(&self.raw_slice(self.base_ptr, i, 1)[0]);
+        if i >= self.lane_start {
+            return Some(&self.raw_slice(self.ptr as *const T, i - self.lane_start, 1)[0]);
         }
-        if i < self.zygote_flushed_len.get() {
-            return Some(&self.raw_slice(self.zygote_ptr, i - self.base_len, 1)[0]);
-        }
-        if i >= self.zygote_len && !self.pub_tail_active {
-            return Some(&self.raw_slice(self.ptr as *const T, i - self.zygote_len, 1)[0]);
+        if i < self.fast_zygote_len.get() {
+            return Some(&self.raw_slice(self.zygote_ptr, i, 1)[0]);
         }
         Some(self.get_slow(i))
     }
@@ -843,7 +942,11 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
             let (flushed, pad) = t.flush_padded(cur, target, flushed_off);
             let next_len = self.len.get() + pad;
             assert!(next_len <= CAP, "mapped array exceeds its capacity of {CAP}");
-            self.zygote_flushed_len.set(self.zygote_flushed_len.get() + flushed);
+            let next_flushed = self.zygote_flushed_len.get() + flushed;
+            self.zygote_flushed_len.set(next_flushed);
+            if self.base_len == 0 {
+                self.fast_zygote_len.set(next_flushed);
+            }
             self.len.set(next_len);
         }
     }
@@ -874,15 +977,18 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         if start == end {
             return &[];
         }
+        if start >= self.lane_start {
+            return self.raw_slice(self.ptr as *const T, start - self.lane_start, end - start);
+        }
+        if end <= self.fast_zygote_len.get() {
+            return self.raw_slice(self.zygote_ptr, start, end - start);
+        }
         if end <= self.base_len {
             return self.raw_slice(self.base_ptr, start, end - start);
         }
         if end <= self.zygote_flushed_len.get() {
             assert!(start >= self.base_len, "slice crosses MapVec base boundary ({start}..{end}, base={})", self.base_len);
             return self.raw_slice(self.zygote_ptr, start - self.base_len, end - start);
-        }
-        if start >= self.zygote_len && !self.pub_tail_active {
-            return self.raw_slice(self.ptr as *const T, start - self.zygote_len, end - start);
         }
         self.slice_range_slow(start, end)
     }
@@ -937,9 +1043,11 @@ impl<T: Copy, const CAP: usize> Default for MapVec<T, CAP> {
         Self {
             base: None, base_ptr: std::ptr::null(), base_len: 0,
             zygote: None, zygote_ptr: std::ptr::null(),
-            zygote_flushed_len: Cell::new(0), zygote_len: 0,
+            zygote_flushed_len: Cell::new(0), fast_zygote_len: Cell::new(0),
+            zygote_len: 0, lane_start: 0,
             pub_tail: Default::default(),
             pub_tail_active: false,
+            file_backed: false,
             lane_layered: false,
             lane_tail_ptr: std::ptr::null(),
             lane_tail_len: 0,
@@ -970,8 +1078,12 @@ pub struct Slab<T: Copy, const LOCAL_CAP: usize> {
     zygote_ptr: *const T,
     /// End of persistent entries flushed contiguously into `zygote_mapping` (`base_plen..zygote_flushed_plen`).
     zygote_flushed_plen: Cell<usize>,
+    /// Equals `zygote_flushed_plen` when `base_plen == 0` (unified base+zygote), else `0`.
+    fast_zygote_plen: Cell<usize>,
     /// Total persistent entries frozen across `base` (`0..base_plen`) and `zygote` + `tail` (`base_plen..zygote_plen`).
     zygote_plen: usize,
+    /// First persisted index residing in `self.mapping` (`usize::MAX` in zygote append mode).
+    lane_start: usize,
     mapping: Arc<MapAllocation<T>>,
     ptr: *mut T,
     /// Active local-segment base pointer (`priv_local.as_ptr()` in zygote, `ptr` in lanes/single-process).
@@ -983,8 +1095,10 @@ pub struct Slab<T: Copy, const LOCAL_CAP: usize> {
     persistent_capacity: usize,
     /// Largest local prefix truncated since unused pages were returned to the OS.
     truncated: usize,
-    /// Number of local entries frozen in `base_mapping` at `freeze_base()`.
+    /// Number of local entries frozen in `base_mapping` (or `base_local` when unified) at `freeze_base()`.
     base_local_len: usize,
+    /// Snapshot of the tiny checkpoint local prefix (`0..base_local_len`) when `base`+`zygote` are unified.
+    base_local: Vec<T>,
     /// Zygote-private local segment (`MADV_DONTFORK`) so transient local expressions in the zygote
     /// never dirty shared mmap pages inherited by live lanes.
     priv_local: Option<Vec<T>>,
@@ -1042,10 +1156,12 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         Self {
             base_mapping: None, base_ptr: std::ptr::null(), base_pptr: std::ptr::null(), base_plen: 0,
             zygote_mapping: None, zygote_ptr: std::ptr::null(),
-            zygote_flushed_plen: Cell::new(0), zygote_plen: 0,
+            zygote_flushed_plen: Cell::new(0), fast_zygote_plen: Cell::new(0),
+            zygote_plen: 0, lane_start: 0,
             mapping, ptr, local_ptr: ptr as *const T, own_pptr: (ptr as *const T).wrapping_add(LOCAL_CAP),
             len: 0, plen: Cell::new(0), persistent_capacity, truncated: 0,
             base_local_len: 0,
+            base_local: Vec::new(),
             priv_local: None,
             pub_tail: Default::default(),
             pub_tail_active: false,
@@ -1070,14 +1186,18 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
             MapAllocation::reserve(cap)
         };
         let fresh_ptr = fresh.ptr;
-        let old = std::mem::replace(&mut self.mapping, fresh);
+        let mut old = std::mem::replace(&mut self.mapping, fresh);
         let old_priv = self.priv_local.take();
         if self.len > 0 {
             let src_slice = if !routing && old_priv.is_some() {
                 // `old_priv` lives in the zygote's `MADV_DONTFORK` heap; the immutable checkpoint
-                // local prefix `0..self.len` is preserved in `self.base_mapping`.
+                // local prefix `0..self.len` is preserved in `base_local` (unified) or `base_mapping`.
                 assert!(self.len <= self.base_local_len, "unrewound zygote local slab entries at fork");
-                self.base_mapping.as_ref().expect("base slab mapping").slice(0, self.len)
+                if !self.base_local.is_empty() {
+                    &self.base_local[..self.len]
+                } else {
+                    self.base_mapping.as_ref().expect("base slab mapping").slice(0, self.len)
+                }
             } else {
                 old.slice(0, self.len)
             };
@@ -1097,21 +1217,63 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
             std::mem::forget(prev);
         }
         if self.base_mapping.is_none() {
-            if routing {
-                let own_pcap = self.persistent_capacity.saturating_sub(frozen_plen).max(1);
-                let zm = MapAllocation::reserve_append(own_pcap);
-                self.zygote_ptr = zm.ptr;
-                self.zygote_mapping = Some(zm);
-                *self.pub_tail.borrow_mut() = PageTail::new(crate::allocator::publish_epoch());
+            if routing
+                && (LOCAL_CAP * size_of::<T>()) % 4096 == 0
+                && Arc::get_mut(&mut old).is_some()
+            {
+                let cur = crate::allocator::publish_epoch();
+                if self.len > 0 {
+                    let _dense = crate::allocator::enter_zygote_dense();
+                    self.base_local = old.slice(0, self.len).to_vec();
+                }
+                let flush_elems = page_flush_elems::<T>();
+                let flushed = (frozen_plen / flush_elems) * flush_elems;
+                let mut tail = PageTail::new(cur);
+                if flushed < frozen_plen {
+                    let rem = frozen_plen - flushed;
+                    tail.ensure_writable(cur, rem);
+                    tail.buf.extend_from_slice(old.slice(LOCAL_CAP + flushed, rem));
+                    old.release_pages(
+                        (LOCAL_CAP + flushed) * size_of::<T>(),
+                        (LOCAL_CAP + frozen_plen) * size_of::<T>(),
+                    );
+                }
+                Arc::get_mut(&mut old).expect("unique old Slab MapAllocation").register_existing_append(LOCAL_CAP, flushed);
+                let base_dummy = self.mapping.clone();
+                self.zygote_ptr = (old.ptr as *const T).wrapping_add(LOCAL_CAP);
+                self.zygote_mapping = Some(old);
+                self.base_ptr = std::ptr::null();
+                self.base_pptr = std::ptr::null();
+                self.base_mapping = Some(base_dummy);
+                self.base_plen = 0;
+                self.base_local_len = self.len;
+                self.zygote_flushed_plen.set(flushed);
+                self.fast_zygote_plen.set(flushed);
+                self.zygote_plen = frozen_plen;
+                self.lane_start = usize::MAX;
+                *self.pub_tail.borrow_mut() = tail;
                 self.pub_tail_active = true;
+            } else {
+                if routing {
+                    let own_pcap = self.persistent_capacity.saturating_sub(frozen_plen).max(1);
+                    let zm = MapAllocation::reserve_append(own_pcap);
+                    self.zygote_ptr = zm.ptr;
+                    self.zygote_mapping = Some(zm);
+                    *self.pub_tail.borrow_mut() = PageTail::new(crate::allocator::publish_epoch());
+                    self.pub_tail_active = true;
+                    self.lane_start = usize::MAX;
+                } else {
+                    self.lane_start = frozen_plen;
+                }
+                self.base_ptr = old.ptr;
+                self.base_pptr = (old.ptr as *const T).wrapping_add(LOCAL_CAP);
+                self.base_mapping = Some(old);
+                self.base_plen = frozen_plen;
+                self.base_local_len = self.len;
+                self.zygote_flushed_plen.set(frozen_plen);
+                self.fast_zygote_plen.set(0);
+                self.zygote_plen = frozen_plen;
             }
-            self.base_ptr = old.ptr;
-            self.base_pptr = (old.ptr as *const T).wrapping_add(LOCAL_CAP);
-            self.base_mapping = Some(old);
-            self.base_plen = frozen_plen;
-            self.base_local_len = self.len;
-            self.zygote_flushed_plen.set(frozen_plen);
-            self.zygote_plen = frozen_plen;
         } else {
             assert!(!self.lane_layered, "a lane forked from a lane");
             self.lane_layered = true;
@@ -1122,13 +1284,18 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
                     self.lane_tail_len = t.buf.len();
                 }
                 self.zygote_plen = frozen_plen;
+                self.lane_start = frozen_plen;
                 self.pub_tail_active = false;
                 std::mem::forget(old);
             } else {
                 self.zygote_ptr = (old.ptr as *const T).wrapping_add(LOCAL_CAP);
                 self.zygote_mapping = Some(old);
                 self.zygote_flushed_plen.set(frozen_plen);
+                if self.base_plen == 0 {
+                    self.fast_zygote_plen.set(frozen_plen);
+                }
                 self.zygote_plen = frozen_plen;
+                self.lane_start = frozen_plen;
             }
         }
         self.ptr = fresh_ptr;
@@ -1154,7 +1321,11 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         if sealed.len > 0 {
             let local = if sealed.priv_local.is_some() {
                 assert!(sealed.len <= sealed.base_local_len, "unrewound zygote local slab entries at seal");
-                sealed.base_mapping.as_ref().expect("base slab mapping").slice(0, sealed.len)
+                if !sealed.base_local.is_empty() {
+                    &sealed.base_local[..sealed.len]
+                } else {
+                    sealed.base_mapping.as_ref().expect("base slab mapping").slice(0, sealed.len)
+                }
             } else {
                 sealed.mapping.slice(0, sealed.len)
             };
@@ -1179,14 +1350,17 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         let base_pptr = base_ptr.wrapping_add(LOCAL_CAP);
         let local_ptr = ptr as *const T;
         let own_pptr = (ptr as *const T).wrapping_add(LOCAL_CAP);
+        let fast_zygote_plen = if base_plen == 0 { zygote_flushed_plen } else { 0 };
         Self {
             base_mapping, base_ptr, base_pptr, base_plen,
             zygote_mapping, zygote_ptr,
             zygote_flushed_plen: Cell::new(zygote_flushed_plen),
+            fast_zygote_plen: Cell::new(fast_zygote_plen),
             zygote_plen: plen,
+            lane_start: plen,
             mapping, ptr, local_ptr, own_pptr,
             len: sealed.len, plen: Cell::new(plen), persistent_capacity: sealed.persistent_capacity,
-            truncated: 0, base_local_len: sealed.base_local_len, priv_local: None,
+            truncated: 0, base_local_len: sealed.base_local_len, base_local: Vec::new(), priv_local: None,
             pub_tail: Default::default(),
             pub_tail_active: false,
             lane_layered: true,
@@ -1219,7 +1393,13 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
     #[cold]
     #[inline(never)]
     fn persisted_at_slow(&self, from: usize) -> &T {
+        if from < self.base_plen {
+            return &self.raw_slice(self.base_pptr, from, 1)[0];
+        }
         let flushed = self.zygote_flushed_plen.get();
+        if from < flushed {
+            return &self.raw_slice(self.zygote_ptr, from - self.base_plen, 1)[0];
+        }
         if !self.lane_tail_ptr.is_null() && from >= flushed && from < self.zygote_plen {
             return &self.raw_slice(self.lane_tail_ptr, from - flushed, 1)[0];
         }
@@ -1236,14 +1416,11 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
     #[inline(always)]
     pub fn persisted_at(&self, from: usize) -> &T {
         debug_assert!(from < self.plen.get());
-        if from < self.base_plen {
-            return &self.raw_slice(self.base_pptr, from, 1)[0];
+        if from < self.fast_zygote_plen.get() {
+            return &self.raw_slice(self.zygote_ptr, from, 1)[0];
         }
-        if from < self.zygote_flushed_plen.get() {
-            return &self.raw_slice(self.zygote_ptr, from - self.base_plen, 1)[0];
-        }
-        if from >= self.zygote_plen && !self.pub_tail_active {
-            return &self.raw_slice(self.own_pptr, from - self.zygote_plen, 1)[0];
+        if from >= self.lane_start {
+            return &self.raw_slice(self.own_pptr, from - self.lane_start, 1)[0];
         }
         self.persisted_at_slow(from)
     }
@@ -1392,7 +1569,11 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         let flushed_off = self.zygote_flushed_plen.get() - self.base_plen;
         let flushed = self.pub_tail.borrow_mut().append(cur, std::slice::from_ref(&x), target, flushed_off);
         if flushed > 0 {
-            self.zygote_flushed_plen.set(self.zygote_flushed_plen.get() + flushed);
+            let next_flushed = self.zygote_flushed_plen.get() + flushed;
+            self.zygote_flushed_plen.set(next_flushed);
+            if self.base_plen == 0 {
+                self.fast_zygote_plen.set(next_flushed);
+            }
         }
     }
 
@@ -1422,7 +1603,9 @@ pub struct StrTable {
     ends: MapVec<u32>,
     zygote_active: bool,
     zygote_base: usize,
-    zygote_strs: Option<MapVec<&'static str, ZYGOTE_STRS_CAP>>,
+    /// Contiguous page-sealed byte + `(start, len)` span arrays for post-base symbols (zero per-symbol `Box::leak`).
+    post_bytes: Option<MapVec<u8>>,
+    post_spans: Option<MapVec<(u32, u32), ZYGOTE_STRS_CAP>>,
 }
 
 /// A read-only published snapshot of a [`StrTable`].
@@ -1443,12 +1626,17 @@ fn validate_str_table(bytes: &[u8], ends: &[u32]) {
 }
 
 #[inline(always)]
+fn utf8_unchecked(bytes: &[u8]) -> &str {
+    // SAFETY: every entry in `StrTable` / `PublishedStrTable` is either pushed from `&str` or validated by
+    // `validate_str_table` on load.
+    unsafe { std::str::from_utf8_unchecked(bytes) }
+}
+
+#[inline(always)]
 fn unchecked_entry<'a>(bytes: &'a [u8], ends: &[u32], id: u32) -> &'a str {
     let start = if id == 0 { 0 } else { ends[id as usize - 1] };
     let range = start as usize..ends[id as usize] as usize;
-    // SAFETY: every entry in `StrTable` / `PublishedStrTable` is either pushed from `&str` or validated by
-    // `validate_str_table` on load.
-    unsafe { std::str::from_utf8_unchecked(&bytes[range]) }
+    utf8_unchecked(&bytes[range])
 }
 
 impl StrTable {
@@ -1460,14 +1648,14 @@ impl StrTable {
         Self {
             bytes, ends,
             zygote_active: false, zygote_base: 0,
-            zygote_strs: None,
+            post_bytes: None, post_spans: None,
         }
     }
 
     #[inline]
     pub fn len(&self) -> usize {
         if self.zygote_active {
-            self.zygote_base + self.zygote_strs.as_ref().map_or(0, MapVec::len)
+            self.zygote_base + self.post_spans.as_ref().map_or(0, MapVec::len)
         } else {
             self.ends.len()
         }
@@ -1482,11 +1670,13 @@ impl StrTable {
         if !self.zygote_active && crate::allocator::zygote_routing() {
             self.zygote_active = true;
             self.zygote_base = self.ends.len();
-            self.zygote_strs = Some(MapVec::new_zygote_only());
+            self.post_bytes = Some(MapVec::new_zygote_only());
+            self.post_spans = Some(MapVec::new_zygote_only());
             return;
         }
         if self.zygote_active {
-            self.zygote_strs.as_mut().expect("zygote_strs").layer_for_lane();
+            self.post_bytes.as_mut().expect("post_bytes").layer_for_lane();
+            self.post_spans.as_mut().expect("post_spans").layer_for_lane();
             return;
         }
         self.bytes.layer_for_lane();
@@ -1500,7 +1690,8 @@ impl StrTable {
             ends: if sealed.zygote_active { MapVec::view_frozen_base(&sealed.ends) } else { MapVec::view(&sealed.ends) },
             zygote_active: sealed.zygote_active,
             zygote_base: sealed.zygote_base,
-            zygote_strs: sealed.zygote_strs.as_ref().map(MapVec::view),
+            post_bytes: sealed.post_bytes.as_ref().map(MapVec::view),
+            post_spans: sealed.post_spans.as_ref().map(MapVec::view),
         }
     }
 
@@ -1509,9 +1700,7 @@ impl StrTable {
         let i = id as usize;
         let start = if id == 0 { 0 } else { self.ends[i - 1] } as usize;
         let end = self.ends[i] as usize;
-        let bytes = self.bytes.slice_range(start, end);
-        // SAFETY: every entry in `StrTable` is pushed from `&str` or validated on load.
-        unsafe { std::str::from_utf8_unchecked(bytes) }
+        utf8_unchecked(self.bytes.slice_range(start, end))
     }
 
     #[inline(always)]
@@ -1521,7 +1710,9 @@ impl StrTable {
             if i < self.zygote_base {
                 return unchecked_entry(self.bytes.as_slice(), self.ends.as_slice(), id);
             }
-            return *self.zygote_strs.as_ref().expect("zygote_strs").get(i - self.zygote_base).expect("StrTable index");
+            let &(start, len) = self.post_spans.as_ref().expect("post_spans").get(i - self.zygote_base).expect("StrTable index");
+            let slice = self.post_bytes.as_ref().expect("post_bytes").slice_range(start as usize, (start + len) as usize);
+            return utf8_unchecked(slice);
         }
         self.get_unlayered(id)
     }
@@ -1530,15 +1721,15 @@ impl StrTable {
     #[inline]
     pub fn push(&self, s: &str) -> u32 {
         if self.zygote_active {
-            let zs = self.zygote_strs.as_ref().expect("zygote_strs");
-            let id = (self.zygote_base + zs.len()) as u32;
-            let leaked: &'static str = if crate::allocator::zygote_routing() {
-                let _dense = crate::allocator::enter_zygote_dense();
-                Box::leak(Box::<str>::from(s))
-            } else {
-                Box::leak(Box::<str>::from(s))
-            };
-            zs.push_shared(leaked);
+            let pb = self.post_bytes.as_ref().expect("post_bytes");
+            let ps = self.post_spans.as_ref().expect("post_spans");
+            let id = (self.zygote_base + ps.len()) as u32;
+            let bytes = s.as_bytes();
+            pb.align_pub_chunk(bytes.len());
+            let start = u32::try_from(pb.len()).expect("string table byte offset fits in u32");
+            pb.extend_from_slice_shared(bytes);
+            let len = u32::try_from(bytes.len()).expect("string length fits in u32");
+            ps.push_shared((start, len));
             return id;
         }
         let id = self.ends.len() as u32;
@@ -1723,6 +1914,7 @@ mod tests {
             mv.zygote = Some(zm);
             mv.zygote_flushed_len.set(3);
             mv.zygote_len = 3;
+            mv.lane_start = usize::MAX;
             *mv.pub_tail.borrow_mut() = PageTail::new(1);
             mv.pub_tail_active = true;
         }
@@ -1781,6 +1973,7 @@ mod tests {
             slab.zygote_mapping = Some(zm);
             slab.zygote_flushed_plen.set(1);
             slab.zygote_plen = 1;
+            slab.lane_start = usize::MAX;
             *slab.pub_tail.borrow_mut() = PageTail::new(1);
             slab.pub_tail_active = true;
         }

@@ -1510,6 +1510,8 @@ fn levels<C: Core>(h: &mut MetaHost<C>, ls: Levels) -> Obj {
                 FxHashSet::default()
             };
             lean_rt::obj::freeze_ref(l.borrow(), &mut visited);
+            h.hs.images.update(&h.im);
+            h.exts.certify_frozen_graph(l.borrow(), &mut h.hs.images);
         }
         h.hs.ensure_zygote_epoch();
         h.hs.lists.insert(ls.0, l.clone());
@@ -1840,6 +1842,8 @@ pub(super) fn literal<C: Core>(h: &mut MetaHost<C>, e: Expr, n: E) -> Obj {
                 FxHashSet::default()
             };
             lean_rt::obj::freeze_ref(o.borrow(), &mut visited);
+            h.hs.images.update(&h.im);
+            h.exts.certify_frozen_graph(o.borrow(), &mut h.hs.images);
         }
         h.hs.ensure_zygote_epoch();
         h.hs.lits.insert(e.0, o.clone());
