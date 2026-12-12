@@ -1182,6 +1182,109 @@ fn constants_data(o: Ref<'_>) -> usize {
 
 /// Extension states: those of the environment (built once, shared), and the versions Lean code made by
 /// modifying them in this declaration (persistent maps from extension index to state).
+/// Flat dense table mapping `ModuleId -> [ModuleEntryPart; 3]` (O(1) array load in forked lanes,
+/// epoch-COW'd in `pub_ded` in the zygote with reclamation of superseded slot slices).
+#[derive(Default)]
+pub(super) struct ModuleEntriesTable {
+    pub_slots: Vec<Option<&'static [ModuleEntryPart; 3]>>,
+    own: rustc_hash::FxHashMap<ModuleId, [ModuleEntryPart; 3]>,
+    epoch: u64,
+    frozen: bool,
+}
+
+impl ModuleEntriesTable {
+    #[inline(always)]
+    pub(super) fn get(&self, id: &ModuleId) -> Option<&[ModuleEntryPart; 3]> {
+        if !self.own.is_empty() && let Some(v) = self.own.get(id) {
+            return Some(v);
+        }
+        self.pub_slots.get(id.0 as usize).copied().flatten()
+    }
+
+    pub(super) fn insert(&mut self, id: ModuleId, parts: [ModuleEntryPart; 3]) {
+        if self.frozen && leap_sys::allocator::zygote_routing() {
+            let idx = id.0 as usize;
+            let cur = leap_sys::allocator::publish_epoch();
+            let need_grow = idx >= self.pub_slots.len();
+            let need_cow = self.epoch < cur && self.pub_slots.capacity() > 0;
+            if need_grow || need_cow {
+                let new_len = self.pub_slots.len().max(idx + 1);
+                let new_cap = if need_grow { new_len.next_power_of_two().max(64) } else { self.pub_slots.capacity().max(new_len) };
+                let mut fresh = {
+                    let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+                    Vec::with_capacity(new_cap)
+                };
+                fresh.extend_from_slice(&self.pub_slots);
+                fresh.resize(new_len, None);
+                let old = std::mem::replace(&mut self.pub_slots, fresh);
+                let old_ptr = old.as_ptr() as usize;
+                let old_bytes = old.capacity() * std::mem::size_of::<Option<&'static [ModuleEntryPart; 3]>>();
+                std::mem::forget(old);
+                if old_bytes > 0 {
+                    crate::shared::retire_published_generation(old_ptr, old_bytes, true);
+                }
+                self.epoch = cur;
+            }
+            let leaked: &'static [ModuleEntryPart; 3] = {
+                let _dense = leap_sys::allocator::enter_zygote_dense();
+                Box::leak(Box::new(parts))
+            };
+            self.pub_slots[idx] = Some(leaked);
+            return;
+        }
+        self.own.insert(id, parts);
+    }
+
+    pub(super) fn remove_own(&mut self, id: &ModuleId) {
+        self.own.remove(id);
+    }
+
+    pub(super) fn values(&self) -> impl Iterator<Item = &[ModuleEntryPart; 3]> {
+        self.pub_slots.iter().flatten().copied().chain(self.own.values())
+    }
+
+    pub(super) fn freeze_base(&mut self) {
+        assert!(!self.frozen, "ModuleEntriesTable base already frozen");
+        self.frozen = true;
+        if !self.own.is_empty() {
+            let max_id = self.own.keys().map(|m| m.0 as usize).max().unwrap_or(0);
+            let mut slots = {
+                let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+                vec![None; (max_id + 1).next_power_of_two().max(64)]
+            };
+            for (id, parts) in std::mem::take(&mut self.own) {
+                let leaked: &'static [ModuleEntryPart; 3] = {
+                    let _dense = leap_sys::allocator::enter_zygote_dense();
+                    Box::leak(Box::new(parts))
+                };
+                slots[id.0 as usize] = Some(leaked);
+            }
+            self.pub_slots = slots;
+        }
+        self.epoch = leap_sys::allocator::publish_epoch();
+    }
+
+    pub(super) fn layer_for_lane(&mut self) {
+        self.frozen = true;
+        self.epoch = 0;
+        if !self.own.is_empty() {
+            let max_id = self.own.keys().map(|m| m.0 as usize).max().unwrap_or(0);
+            let new_len = self.pub_slots.len().max(max_id + 1);
+            let mut slots = Vec::with_capacity(new_len);
+            slots.extend_from_slice(&self.pub_slots);
+            slots.resize(new_len, None);
+            for (id, parts) in std::mem::take(&mut self.own) {
+                slots[id.0 as usize] = Some(Box::leak(Box::new(parts)));
+            }
+            let old = std::mem::replace(&mut self.pub_slots, slots);
+            std::mem::forget(old);
+        } else {
+            let old = std::mem::take(&mut self.own);
+            std::mem::forget(old);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Exts {
     is_build_image: Vec<bool>,
@@ -1416,7 +1519,7 @@ pub struct Exts {
     /// Interned extension names used as keys in `module_entries`.
     pub(super) ext_names: ExtNames,
     /// The entries a build module exports at each olean level, or the entries of a stand-in's olean parts.
-    pub(super) module_entries: crate::shared::LaneMap<ModuleId, [ModuleEntryPart; 3]>,
+    pub(super) module_entries: ModuleEntriesTable,
     /// Unmapped `Section::Entries` descriptors for installed build modules, read-only in forked lanes.
     pending_module_entries: crate::shared::LaneMap<ModuleId, PendingModuleEntries>,
     /// Whether an installed build module may carry `Lean.regularInitAttr` entries in its entries or IR sections.
@@ -6758,16 +6861,19 @@ fn ensure_project_ext_index<C: Core>(rt: &mut Rt<H<C>>) {
     let project = rt.host.exts.project.clone();
     let main_module = rt.host.exts.main_module;
     let entries_revision = rt.host.exts.entries_revision;
-    let mut by_ext: Vec<Vec<(ModuleId, Ref<'static>)>> = Vec::with_capacity(rt.host.exts.ext_names.len());
+    let mut by_ext: Vec<Vec<(ModuleId, Ref<'static>)>> = vec![Vec::new(); rt.host.exts.ext_names.len()];
     for &(m, private) in project.iter() {
         if Some(m) == main_module {
             continue;
         }
-        if rt.host.exts.module_entries.get(&m).is_none() {
-            ensure_module_entries_by_id(rt, m);
-        }
         let level = OLeanLevel::declaration(private) as usize;
-        if let Some(parts) = rt.host.exts.module_entries.get(&m) {
+        let parts = if let Some(p) = rt.host.exts.module_entries.get(&m) {
+            Some(p)
+        } else {
+            ensure_module_entries_by_id(rt, m);
+            rt.host.exts.module_entries.get(&m)
+        };
+        if let Some(parts) = parts {
             for &(ext_id, arr) in parts[level].iter() {
                 if non_empty_array(arr) {
                     let idx = ext_id as usize;
