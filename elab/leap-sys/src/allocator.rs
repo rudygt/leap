@@ -121,6 +121,7 @@ unsafe extern "C" {
     safe fn leap_allocator_swap_views() -> u8;
     safe fn leap_allocator_set_shared_addr_space(on: bool);
     safe fn leap_allocator_set_oldest_reader_epoch(epoch: u64);
+    safe fn leap_allocator_oldest_reader_epoch() -> u64;
     safe fn leap_allocator_restore_mode(prev: u8);
     safe fn leap_allocator_spawn_raw_thread(entry: extern "C" fn(usize), arg: usize, stack_size: usize, detached: bool) -> usize;
     safe fn leap_allocator_join_raw_thread(handle: usize);
@@ -476,6 +477,7 @@ pub struct PubRegionStats {
     pub priv_small_live: usize,
     pub priv_small_chunks_bytes: usize,
     pub priv_large_bytes: usize,
+    pub priv_large_by_owner: [usize; 16],
 }
 
 /// Snapshot of per-region publish cursor, live-byte, and released-byte counters.
@@ -815,6 +817,10 @@ pub fn set_shared_addr_space(on: bool) {
 /// Advance the oldest live reader epoch for M2a shared-address-space reclamation.
 pub fn set_oldest_reader_epoch(epoch: u64) {
     leap_allocator_set_oldest_reader_epoch(epoch);
+}
+
+pub fn oldest_reader_epoch() -> u64 {
+    leap_allocator_oldest_reader_epoch()
 }
 
 /// Like [`enter_zygote_shared`], placing allocations of at least 4 KiB on dedicated whole pages

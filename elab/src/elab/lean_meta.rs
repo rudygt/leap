@@ -1735,6 +1735,7 @@ struct PackedSection {
 struct StartupPack {
     key: [u8; 32],
     base: usize,
+    len: usize,
     entries: FxHashMap<[u8; 32], PackedSection>,
 }
 
@@ -1972,7 +1973,7 @@ fn prepare_startup_pack(roots: &[String]) -> bool {
         if file.metadata().ok()?.len() as usize != pack_len { return None; }
         let base = lean_rt::region::map_pack_readonly(&file, STARTUP_PACK_BASE, pack_len).ok()?;
         let _ = file.set_modified(std::time::SystemTime::now());
-        Some(StartupPack { key, base, entries: entries.into_iter().collect() })
+        Some(StartupPack { key, base, len: pack_len, entries: entries.into_iter().collect() })
     };
     if let Some(pack) = try_load() {
         let _ = STARTUP_PACK.set(pack);
@@ -3173,14 +3174,23 @@ pub fn release_ir_pages<C: Core>(e: &mut Elab<C>) {
 
 /// Release clean `Section::Ir`, `Section::Entries`, and built-module image pages from the
 /// zygote's page tables (`MADV_DONTNEED`) so unused pages are not kept resident or inherited by lanes.
+/// Release clean pages of the two single-VMA read-only region packs (`STARTUP_PACK` and `ZygotePack`)
+/// in at most two `madvise(MADV_DONTNEED)` syscalls.
+pub fn release_region_pack_pages() {
+    if let Some(sp) = STARTUP_PACK.get() {
+        lean_rt::region::release_pack_pages(sp.base, sp.len);
+    }
+    if let Some(range) = env::zygote_pack_used_range() {
+        range.release_pages();
+    }
+}
+
 pub fn release_image_pages<C: Core>(e: &mut Elab<C>) {
     let Some(meta) = Meta::enter(e) else { return };
     image_index::release_ir_pages(&meta.rt.host.im);
     image_index::release_entries_pages(&meta.rt.host.im);
     let pack = env::zygote_pack_used_range();
-    if let Some(range) = pack {
-        range.release_pages();
-    }
+    release_region_pack_pages();
     image_index::release_regions(
         meta.rt.host.exts.mapped_build_regions().iter()
             .filter(|r| !pack.is_some_and(|p| p.contains(r.begin, r.size))),

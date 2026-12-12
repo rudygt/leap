@@ -265,6 +265,16 @@ static SHARED_REGIONS: std::sync::OnceLock<std::sync::RwLock<rustc_hash::FxHashM
 unsafe impl Send for Region {}
 unsafe impl Sync for Region {}
 
+/// Release clean pages of a read-only permanent file pack mapping (`[base, base + len)`).
+pub fn release_pack_pages(base: usize, len: usize) {
+    let lo = (base + 4095) & !4095;
+    let hi = (base + len) & !4095;
+    if hi > lo {
+        // SAFETY: `[lo, hi)` is page-aligned inside an immutable read-only file mapping (`STARTUP_PACK`).
+        unsafe { libc::madvise(lo as *mut libc::c_void, hi - lo, libc::MADV_DONTNEED); }
+    }
+}
+
 /// Release clean pages of all un-displaced read-only shared regions (`MADV_DONTNEED`) so
 /// long-lived threaded builds do not accumulate resident file PTEs in PSS.
 pub fn release_shared_region_pages() {

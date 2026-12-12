@@ -374,6 +374,9 @@ fn restore_artifact_with_trust(
         }
         crate::elab::lean_meta::warm_restored_module_caches(&mut cx.e, module);
         crate::elab::lean_meta::on_zygote_restore(&cx.e, module, warmed || entered_meta);
+        if is_zygote {
+            lean_rt::obj::release_unused_priv_small_objects();
+        }
     }
     if is_zygote && leap_sys::allocator::pub_trace() {
         let pa6 = leap_sys::allocator::pub_used_bytes();
@@ -1065,15 +1068,24 @@ impl<'a> Zygote<'a> {
             self.cx.e.m.info.prepare_for_fork(&self.cx.e.m.st.names);
             self.info_dirty = false;
         }
-        let release_stride = if leap_sys::allocator::threads_mode() { 500 } else { 200 };
-        if installed && self.installed_count / release_stride > installed_before / release_stride {
+        if installed && leap_sys::allocator::threads_mode() {
+            if self.installed_count / 500 > installed_before / 500 {
+                crate::elab::lean_meta::release_image_pages(&mut self.cx.e);
+                self.cx.e.m.st.ex.release_file_pages();
+                self.cx.e.m.env.release_mapped_pages();
+                leap_sys::mmap::release_shared_file_slice_pages();
+                lean_rt::region::release_shared_region_pages();
+                leap_sys::mmap::drain_retired_restage_mmaps();
+            } else if self.installed_count / 200 > installed_before / 200 {
+                crate::elab::lean_meta::release_region_pack_pages();
+                let _ = crate::env::release_zygote_const_pack_pages();
+                leap_sys::mmap::drain_retired_restage_mmaps();
+            }
+        } else if installed && self.installed_count / 200 > installed_before / 200 {
             crate::elab::lean_meta::release_image_pages(&mut self.cx.e);
             self.cx.e.m.st.ex.release_file_pages();
             self.cx.e.m.env.release_mapped_pages();
-            if leap_sys::allocator::threads_mode() {
-                leap_sys::mmap::release_shared_file_slice_pages();
-                lean_rt::region::release_shared_region_pages();
-            } else if !restaged_heap {
+            if !restaged_heap {
                 crate::elab::return_freed_memory();
             }
         }
@@ -1548,7 +1560,9 @@ impl<'a> Zygote<'a> {
             let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
             let _ow = leap_sys::allocator::zygote_routing().then(|| leap_sys::allocator::enter_pub_owner(leap_sys::allocator::PUB_OWNER_ABSORB_LEARNED));
             crate::elab::lean_meta::rebox_for_epoch::<crate::meta::Meta>();
-            crate::elab::lean_meta::absorb_learned(&mut self.cx.e, &fresh_learned, &slots)
+            let res = crate::elab::lean_meta::absorb_learned(&mut self.cx.e, &fresh_learned, &slots);
+            lean_rt::obj::release_unused_priv_small_objects();
+            res
         };
         if leap_sys::allocator::pub_trace() {
             let p1 = leap_sys::allocator::pub_used_bytes();

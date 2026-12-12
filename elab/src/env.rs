@@ -597,7 +597,7 @@ const ZYGOTE_CONST_CAP: usize = 16 << 30;
 
 static ZYGOTE_CONST_ARENA: OnceLock<std::sync::Mutex<Result<lean_rt::region::RegionArena, ()>>> = OnceLock::new();
 
-fn release_zygote_const_pack_pages() -> bool {
+pub(crate) fn release_zygote_const_pack_pages() -> bool {
     let Some(mu) = ZYGOTE_CONST_ARENA.get() else { return false };
     let Ok(guard) = mu.lock() else { return false };
     let Ok(arena) = guard.as_ref() else { return false };

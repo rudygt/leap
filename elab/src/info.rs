@@ -2869,6 +2869,9 @@ impl Info {
                         crate::shared::retire_published(r as *const SimpSet, false);
                     }
                 }
+                if let Some(m) = old_sets.backing.as_ref() {
+                    leap_sys::mmap::record_retired_restage_mmap(m.as_ptr() as usize, m.len());
+                }
                 std::mem::forget((old_sets, old_data));
             }
         }
@@ -2936,6 +2939,9 @@ impl Info {
                     if let Some(r) = set.frozen_ref() {
                         crate::shared::retire_published(r as *const SimpSet, false);
                     }
+                }
+                if let Some(m) = old_sets.backing.as_ref() {
+                    leap_sys::mmap::record_retired_restage_mmap(m.as_ptr() as usize, m.len());
                 }
                 std::mem::forget((old_sets, old_data));
                 // Bulk-reclaim all previously allocated `pub_simp` pages (`MADV_DONTNEED` + `PROT_NONE`).

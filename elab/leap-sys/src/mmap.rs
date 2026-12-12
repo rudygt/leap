@@ -255,6 +255,45 @@ pub fn release_shared_file_slice_pages() {
     }
 }
 
+static RETIRED_RESTAGE_MMAPS: std::sync::Mutex<Vec<(u64, usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// Record a superseded restaged file mapping (`simp-*.bin` / `inst-*.bin`) whose `Mmap` handle was
+/// intentionally forgotten for live readers, so its clean pages can be released (`MADV_DONTNEED`)
+/// once every module thread from `publish_epoch()` has finished.
+pub fn record_retired_restage_mmap(ptr: usize, len: usize) {
+    if !crate::allocator::threads_mode() || len == 0 {
+        return;
+    }
+    let epoch = crate::allocator::publish_epoch();
+    let _host = crate::allocator::enter_process_heap();
+    RETIRED_RESTAGE_MMAPS.lock().unwrap_or_else(|e| e.into_inner()).push((epoch, ptr, len));
+}
+
+/// Release clean pages of any retired restaged file mappings no live module thread can read any longer.
+pub fn drain_retired_restage_mmaps() {
+    if !crate::allocator::threads_mode() {
+        return;
+    }
+    let oldest = crate::allocator::oldest_reader_epoch();
+    let _host = crate::allocator::enter_process_heap();
+    let mut guard = RETIRED_RESTAGE_MMAPS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|&(epoch, ptr, len)| {
+        if epoch < oldest {
+            let lo = (ptr + 4095) & !4095;
+            let hi = (ptr + len) & !4095;
+            if hi > lo {
+                // SAFETY: `[lo, hi)` is page-aligned inside a read-only forgotten `Mmap` of an immutable
+                // restaged `simp-*.bin` / `inst-*.bin` file, and `epoch < oldest_reader_epoch()` ensures
+                // no live reader references this generation.
+                unsafe { libc::madvise(lo as *mut libc::c_void, hi - lo, libc::MADV_DONTNEED); }
+            }
+            false
+        } else {
+            true
+        }
+    });
+}
+
 /// Unmap every cached shared file slice (called at build end after all module threads have joined).
 pub fn drain_shared_file_slices() {
     if let Some(table) = SHARED_FILE_SLICES.get() {

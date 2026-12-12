@@ -459,8 +459,19 @@ fn log_zygote_memory(forks: u64) {
     let vmas: usize = fs::read_to_string("/proc/self/maps").map_or(0, |m| m.lines().count());
     let mb = |b: usize| b as f64 / (1024.0 * 1024.0);
     let (cpu_user, cpu_sys) = self_cpu_seconds();
+    const OWNER_NAMES: [&str; 16] = [
+        "unk", "fbase", "r_ent", "r_ents", "r_cst", "r_krn", "r_rec", "r_wrm",
+        "comp", "info", "abs", "fseal", "o12", "o13", "o14", "o15",
+    ];
+    let mut priv_ow = String::new();
+    for (i, &b) in rs.priv_large_by_owner.iter().enumerate() {
+        if b >= 1024 * 1024 {
+            if !priv_ow.is_empty() { priv_ow.push(','); }
+            priv_ow.push_str(&format!("{}={:.1}", OWNER_NAMES[i], mb(b)));
+        }
+    }
     eprintln!(
-        "[zygote-mem] forks={forks} rss_mib={:.2} anon_mib={:.2} thp_mib={:.2} pub_mib={pub_mib:.2} pub_payload_mib={pub_payload_mib:.2} pub_slack_mib={pub_slack_mib:.2} pub_released_mib={pub_rel_mib:.2} priv_mib={priv_mib:.2} priv_sm={:.1}/{:.1} priv_lg={:.1} dense={:.1} ded={:.1}/{:.1} eph={:.1}(live={:.1},rel={:.1}) simp={:.1}/{:.1} inst={:.1}/{:.1} views={:.1}/{:.1} pins={} vmas={vmas} cpu_user_s={cpu_user:.3} cpu_sys_s={cpu_sys:.3} cpu_total_s={:.3}",
+        "[zygote-mem] forks={forks} rss_mib={:.2} anon_mib={:.2} thp_mib={:.2} pub_mib={pub_mib:.2} pub_payload_mib={pub_payload_mib:.2} pub_slack_mib={pub_slack_mib:.2} pub_released_mib={pub_rel_mib:.2} priv_mib={priv_mib:.2} priv_sm={:.1}/{:.1} priv_lg={:.1}[{priv_ow}] dense={:.1} ded={:.1}/{:.1} eph={:.1}(live={:.1},rel={:.1}) simp={:.1}/{:.1} inst={:.1}/{:.1} views={:.1}/{:.1} pins={} vmas={vmas} cpu_user_s={cpu_user:.3} cpu_sys_s={cpu_sys:.3} cpu_total_s={:.3}",
         rss_kib as f64 / 1024.0,
         anon_kib as f64 / 1024.0,
         thp_kib as f64 / 1024.0,
@@ -775,6 +786,7 @@ fn fork_lanes_in<'scope, 'env>(scope: Option<&'scope std::thread::Scope<'scope, 
                     leap_sys::allocator::drain_module_arena_pool();
                     leap_sys::mmap::drain_map_allocation_pool();
                     leap_sys::mmap::drain_shared_file_slices();
+                    leap_sys::mmap::drain_retired_restage_mmaps();
                     crate::env::drain_shared_const_layouts();
                     lean_rt::drain_stack_pools();
                     lean_rt::region::drain_shared_regions();

@@ -1007,7 +1007,9 @@ impl InstTrie {
             let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             mapped.backing.freeze_in_lane();
             if let Some(ref b) = old_base {
-                crate::shared::retire_published_slice(b.backing.as_bytes(), false);
+                let bytes = b.backing.as_bytes();
+                crate::shared::retire_published_slice(bytes, false);
+                leap_sys::mmap::record_retired_restage_mmap(bytes.as_ptr() as usize, bytes.len());
             }
             if let Some(first) = old_added.nodes.get(0) {
                 crate::shared::retire_published_generation(
@@ -1048,7 +1050,9 @@ impl InstTrie {
             let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             mapped.backing.freeze_in_lane();
             if let Some(ref b) = old_base {
-                crate::shared::retire_published_slice(b.backing.as_bytes(), false);
+                let bytes = b.backing.as_bytes();
+                crate::shared::retire_published_slice(bytes, false);
+                leap_sys::mmap::record_retired_restage_mmap(bytes.as_ptr() as usize, bytes.len());
             }
             if let Some(first) = old_added.nodes.get(0) {
                 crate::shared::retire_published_generation(

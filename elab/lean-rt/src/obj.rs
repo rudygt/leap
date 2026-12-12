@@ -301,6 +301,7 @@ struct Free {
     chunk_size: usize,
     owner: usize,
     reclaim_at: usize,
+    priv_reclaim_at: usize,
     permanent: Permanent,
 }
 
@@ -309,7 +310,7 @@ impl Free {
         Self { heads: [ptr::null_mut(); SMALL / 8 + 1], next: ptr::null_mut(), end: ptr::null_mut(),
             priv_heads: [ptr::null_mut(); SMALL / 8 + 1], priv_next: ptr::null_mut(), priv_end: ptr::null_mut(), priv_chunks: Vec::new(),
             beats: 0, addr_uses: 0, impure_epoch: 0, reserved: 0, tails: 0,
-            chunks: Vec::new(), chunk_size: 0, owner: 0, reclaim_at: 64 << 20, permanent: Permanent::new() }
+            chunks: Vec::new(), chunk_size: 0, owner: 0, reclaim_at: 0, priv_reclaim_at: 16 << 20, permanent: Permanent::new() }
     }
 }
 
@@ -631,7 +632,8 @@ pub fn after_base_freeze() {
         std::mem::forget(old_chunks);
         f.reserved = 0;
         f.tails = 0;
-        f.reclaim_at = 64 << 20;
+        f.reclaim_at = 0;
+        f.priv_reclaim_at = 16 << 20;
         f.owner = NEXT_OWNER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         f.permanent = Permanent::new();
     });
@@ -699,7 +701,8 @@ pub fn after_fork() {
         std::mem::forget(old_chunks);
         f.reserved = 0;
         f.tails = 0;
-        f.reclaim_at = 64 << 20;
+        f.reclaim_at = 0;
+        f.priv_reclaim_at = 16 << 20;
         // Inherited chunks belong to another owner: this thread neither counts nor releases them.
         f.owner = NEXT_OWNER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         f.permanent = Permanent::new();
@@ -804,11 +807,79 @@ pub fn small_object_memory() -> (usize, usize) {
 /// the free-list traversal when live objects occupy most chunks. Allocation and release keep their fast paths.
 pub fn release_unused_small_objects() -> usize {
     with_free(|f| {
-        if f.reserved < f.reclaim_at { return 0; }
+        let min_at = if leap_sys::allocator::in_module_thread() { 16 << 20 } else { 64 << 20 };
+        let thresh = if f.reclaim_at == 0 { min_at } else { f.reclaim_at };
+        if f.reserved < thresh { return 0; }
         let released = release_empty_chunks(f);
-        f.reclaim_at = (f.reserved * 2).max(64 << 20);
+        f.reclaim_at = (f.reserved * 2).max(min_at);
         released
     })
+}
+
+/// Return completely empty zygote-private small-object chunks (`f.priv_chunks`) back to `priv_arena`.
+pub fn release_unused_priv_small_objects() -> usize {
+    if !leap_sys::allocator::zygote_routing() { return 0; }
+    with_free(|f| {
+        if f.priv_chunks.is_empty() || f.chunk_size == 0 { return 0; }
+        let reserved = f.priv_chunks.len() * f.chunk_size;
+        if reserved < f.priv_reclaim_at { return 0; }
+        let released = release_empty_priv_chunks(f);
+        let remaining = f.priv_chunks.len() * f.chunk_size;
+        f.priv_reclaim_at = (remaining * 2).max(16 << 20);
+        released
+    })
+}
+
+fn release_empty_priv_chunks(f: &mut Free) -> usize {
+    if f.priv_chunks.is_empty() { return 0; }
+    let _priv = leap_sys::allocator::enter_zygote_private();
+    // SAFETY: `f` is this thread's exclusive allocator state; every chunk in `f.priv_chunks` was
+    // allocated with `Layout::from_size_align(chunk_size, chunk_size)` in `priv_arena` and only this
+    // owning publisher thread mutates its `Chunk` counters or deallocates it after unlinking every
+    // cell belonging to it from `f.priv_heads`.
+    unsafe {
+        let chunk_size = f.chunk_size;
+        let current = if f.priv_end.is_null() { None } else { Some(f.priv_end.sub(chunk_size)) };
+        if let Some(base) = current { (*(base as *mut Chunk)).used = f.priv_next as usize - base as usize - CHUNK_HEADER; }
+        for &chunk in &f.priv_chunks { (*chunk).free = 0; }
+        for (class, &head) in f.priv_heads.iter().enumerate() {
+            let mut cell = head;
+            while !cell.is_null() {
+                let chunk = cell.map_addr(|a| a & !(chunk_size - 1)) as *mut Chunk;
+                if (*chunk).owner == f.owner { (*chunk).free += class * 8; }
+                cell = *(cell as *const *mut u8);
+            }
+        }
+        let empty = f.priv_chunks.iter().filter(|&&chunk| {
+            debug_assert!((*chunk).free <= (*chunk).used);
+            (*chunk).free == (*chunk).used
+        }).count();
+        if empty == 0 { return 0; }
+        for head in f.priv_heads.iter_mut() {
+            let mut link = head as *mut *mut u8;
+            let mut cell = *link;
+            while !cell.is_null() {
+                let next = *(cell as *const *mut u8);
+                let chunk = cell.map_addr(|a| a & !(chunk_size - 1)) as *mut Chunk;
+                if (*chunk).owner == f.owner && (*chunk).free == (*chunk).used {
+                    *link = next;
+                } else {
+                    link = cell as *mut *mut u8;
+                }
+                cell = next;
+            }
+        }
+        f.priv_chunks.retain(|&chunk| {
+            if (*chunk).free != (*chunk).used { return true; }
+            if current.is_some_and(|base| chunk as usize == base as usize) {
+                f.priv_next = ptr::null_mut();
+                f.priv_end = ptr::null_mut();
+            }
+            dealloc(chunk as *mut u8, Layout::from_size_align_unchecked(chunk_size, chunk_size));
+            false
+        });
+        empty * chunk_size
+    }
 }
 
 fn release_empty_chunks(f: &mut Free) -> usize {
@@ -3310,7 +3381,13 @@ pub fn freeze_persistent(o: O, visited: &mut rustc_hash::FxHashSet<usize>) {
     // Ensure any concurrent blocking worker threads that could share negative-rc objects have
     // quiesced before converting any `rc < 0` header to persistent (`rc == 0`).
     crate::tasks::quiesce_blocking_workers();
-    let clear_rc = |h: &Header| {
+    let clear_rc = |h: &Header, addr: usize| {
+        // Objects in the zygote-private `MADV_DONTFORK` heap are never shared with lanes or module threads;
+        // keep their refcounts live so dropping temporary publisher environments/headers frees them cleanly
+        // instead of leaking `build_imported` arrays and small objects in `priv_arena`.
+        if leap_sys::allocator::is_priv_ptr(addr as *const u8) {
+            return;
+        }
         let rc = h.rc.load(Ordering::Acquire);
         if rc != 0 {
             if rc < 0 {
@@ -3335,10 +3412,10 @@ pub fn freeze_persistent(o: O, visited: &mut rustc_hash::FxHashSet<usize>) {
                         if !is_scalar(c.0) && !c.0.is_null() { todo.push(c.0); }
                     }
                 }
-                clear_rc(h);
+                clear_rc(h, addr);
             }
             STRING | MPZ | SCALAR_ARRAY => {
-                clear_rc(h);
+                clear_rc(h, addr);
             }
             ARRAY | STRUCT_ARRAY | CLOSURE => {
                 if let GraphNode::Compound(fields) = r.graph_node() {
@@ -3346,7 +3423,7 @@ pub fn freeze_persistent(o: O, visited: &mut rustc_hash::FxHashSet<usize>) {
                         if !is_scalar(c.0) && !c.0.is_null() { todo.push(c.0); }
                     }
                 }
-                clear_rc(h);
+                clear_rc(h, addr);
             }
             REF | THUNK => {
                 let v = r.cell_val_atomic().load(Ordering::Acquire);
@@ -3355,7 +3432,7 @@ pub fn freeze_persistent(o: O, visited: &mut rustc_hash::FxHashSet<usize>) {
                     let f = r.cell_fun_atomic().load(Ordering::Acquire);
                     if !is_scalar(f) && !f.is_null() { todo.push(f); }
                 }
-                clear_rc(h);
+                clear_rc(h, addr);
             }
             EXTERNAL => {
                 if let Some(ext) = r.external_fields_header() {
@@ -3364,21 +3441,21 @@ pub fn freeze_persistent(o: O, visited: &mut rustc_hash::FxHashSet<usize>) {
                         if !is_scalar(f) && !f.is_null() { todo.push(f); }
                     }
                 }
-                clear_rc(h);
+                clear_rc(h, addr);
             }
             PROMISE => {
                 let v = r.cell_val_atomic().load(Ordering::Acquire);
                 if !is_scalar(v) && !v.is_null() { todo.push(v); }
                 let f = r.cell_fun_raw_relaxed();
                 if !is_scalar(f) && !f.is_null() { todo.push(f); }
-                clear_rc(h);
+                clear_rc(h, addr);
             }
             TASK => {
                 let result = r.task_result_raw();
                 if !is_scalar(result) && !result.is_null() { todo.push(result); }
                 let f = r.cell_fun_atomic().load(Ordering::Acquire);
                 if !is_scalar(f) && !f.is_null() { todo.push(f); }
-                clear_rc(h);
+                clear_rc(h, addr);
             }
             _ => {}
         }

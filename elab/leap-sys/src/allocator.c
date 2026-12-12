@@ -55,7 +55,7 @@ typedef struct {
     uint16_t bump_div8;  // next uninitialized byte offset >> 3 (0 .. 8192)
     uint16_t live;       // count of live objects in this 64 KiB chunk
     uint8_t  in_avail;   // 1 if linked in st->small_avail[c]
-    uint8_t  _pad;
+    uint8_t  owner;      // low 4 bits of pub_owner for priv_arena large chunks
 } SmallChunkMeta;
 
 typedef struct {
@@ -122,6 +122,8 @@ typedef struct {
     uint32_t warm_64k_n;
     uint32_t warm_128k[2];
     uint32_t warm_128k_n;
+    // Unadvised freed bytes sitting on `large_free_idx[0..6]` when per-free `MADV_DONTNEED` is skipped.
+    size_t unadvised_free_bytes;
     // Publish-arena cursors (used only on `priv_base` so zygote publishes never dirty `.bss`).
     // Six contiguous sub-regions inside the single 32 GiB `pub_arena` reservation:
     //   1. Dense `[pub_base, pub_ded_base)`: 2 MiB huge pages, monotonic append-only immortal data.
@@ -466,6 +468,9 @@ static void* slab_alloc(uintptr_t base, uintptr_t end, const char* name, size_t 
     }
     size_t idx = (slab_addr - base) >> 16;
     st->chunk_tag[idx] = (uint8_t)(SLAB_LARGE_TAG + bucket);
+    if (base == priv_base) {
+        st->chunk_meta[idx].owner = (uint8_t)(st->pub_owner & 0xFu);
+    }
     if (locked) pthread_mutex_unlock(&st->lock);
     if (__builtin_expect(base == priv_base && st->sample_every != 0 && st->sample_mode == 2, 0)) {
         pub_sample(st, cap_chunks << 16);
@@ -479,6 +484,25 @@ static void* slab_zalloc(uintptr_t base, uintptr_t end, const char* name, size_t
         memset(p, 0, size);
     }
     return p;
+}
+
+// Sweep unadvised free chunks on `large_free_idx[0..max_bucket)` of `st` (caller holds `st->lock`
+// if `st->multi_threaded != 0`). Because `warm_64k[4]` and `warm_128k[2]` already keep hot chunks
+// off `large_free_idx`, advising from the head of each bucket keeps warm caches intact while
+// returning all excess freed pages. LIFO push (`SLAB_FREE_TAG`) + head sweep (`SLAB_FREE_ADVISED_TAG`)
+// preserves the invariant that every node after the first `SLAB_FREE_ADVISED_TAG` is already advised.
+static void slab_advise_free_lists_locked(uintptr_t base, SlabState* st, uint32_t max_bucket) {
+    for (uint32_t bucket = 0; bucket < max_bucket; bucket++) {
+        uint32_t idx = st->large_free_idx[bucket];
+        size_t total = (1ULL << bucket) << 16;
+        while (idx != 0 && st->chunk_tag[idx] == SLAB_FREE_TAG) {
+            uintptr_t slab_addr = base + ((uintptr_t)idx << 16);
+            (void)madvise((void*)slab_addr, total, MADV_DONTNEED);
+            st->chunk_tag[idx] = SLAB_FREE_ADVISED_TAG;
+            idx = st->chunk_meta[idx].next_idx;
+        }
+    }
+    st->unadvised_free_bytes = 0;
 }
 
 static void slab_free(uintptr_t base, uintptr_t end, uintptr_t addr) {
@@ -514,9 +538,16 @@ static void slab_free(uintptr_t base, uintptr_t end, uintptr_t addr) {
                     bool skip_madv = (base == tls_arena_base) || (base == proc_base) || (base == priv_base && pub_pages_held);
                     if (!skip_madv) {
                         (void)madvise((void*)slab_addr, SLAB_CHUNK_BYTES, MADV_DONTNEED);
+                        st->chunk_tag[idx] = SLAB_FREE_ADVISED_TAG;
                     }
                     m->next_idx = st->large_free_idx[0];
                     st->large_free_idx[0] = idx;
+                    if (skip_madv) {
+                        st->unadvised_free_bytes += SLAB_CHUNK_BYTES;
+                        if (base == tls_arena_base && st->unadvised_free_bytes >= (8ULL << 20)) {
+                            slab_advise_free_lists_locked(base, st, 6);
+                        }
+                    }
                 }
             }
         } else {
@@ -543,9 +574,16 @@ static void slab_free(uintptr_t base, uintptr_t end, uintptr_t addr) {
                 || ((base == proc_base || (base == priv_base && pub_pages_held)) && bucket < 4);
             if (!skip_madv) {
                 (void)madvise((void*)slab_addr, total, MADV_DONTNEED);
+                st->chunk_tag[idx] = SLAB_FREE_ADVISED_TAG;
             }
             st->chunk_meta[idx].next_idx = st->large_free_idx[bucket];
             st->large_free_idx[bucket] = idx;
+            if (skip_madv) {
+                st->unadvised_free_bytes += total;
+                if (base == tls_arena_base && st->unadvised_free_bytes >= (8ULL << 20)) {
+                    slab_advise_free_lists_locked(base, st, 6);
+                }
+            }
         }
     }
     if (locked) pthread_mutex_unlock(&st->lock);
@@ -1360,28 +1398,15 @@ static void seal_sub_huge(uintptr_t* cursor, uintptr_t* committed, uintptr_t* se
     if (collapse_to > *collapsed) *collapsed = collapse_to;
 }
 
-// Batch-reclaim unadvised free chunks (`bucket < 4`, 64 KiB..512 KiB) in `priv_arena` or `proc_arena`
-// whose per-free `MADV_DONTNEED` was skipped in threads mode to avoid TLB shootdowns on every free.
-// Because `large_free_idx[b]` is a LIFO stack pushed with `SLAB_FREE_TAG` and swept from index `keep`
-// onward to `SLAB_FREE_ADVISED_TAG`, every node after the first `SLAB_FREE_ADVISED_TAG` is already
-// advised, keeping each sweep O(newly freed chunks).
-static void slab_advise_free_lists(uintptr_t base) {
+static void slab_advise_free_lists(uintptr_t base, bool force) {
     if (base == 0) return;
     SlabState* st = (SlabState*)base;
+    if (!force && __atomic_load_n(&st->unadvised_free_bytes, __ATOMIC_RELAXED) < (8ULL << 20)) {
+        return;
+    }
     pthread_mutex_lock(&st->lock);
-    for (uint32_t bucket = 0; bucket < 4; bucket++) {
-        uint32_t keep = (bucket == 0) ? 4u : 2u;
-        uint32_t idx = st->large_free_idx[bucket];
-        for (uint32_t skipped = 0; skipped < keep && idx != 0; skipped++) {
-            idx = st->chunk_meta[idx].next_idx;
-        }
-        size_t total = (1ULL << bucket) << 16;
-        while (idx != 0 && st->chunk_tag[idx] == SLAB_FREE_TAG) {
-            uintptr_t slab_addr = base + ((uintptr_t)idx << 16);
-            (void)madvise((void*)slab_addr, total, MADV_DONTNEED);
-            st->chunk_tag[idx] = SLAB_FREE_ADVISED_TAG;
-            idx = st->chunk_meta[idx].next_idx;
-        }
+    if (force || st->unadvised_free_bytes >= (8ULL << 20)) {
+        slab_advise_free_lists_locked(base, st, 4);
     }
     pthread_mutex_unlock(&st->lock);
 }
@@ -1491,10 +1516,10 @@ static void pub_drain_reclaimable(SlabState* st, bool force) {
         }
         st->pending_bulk_count = keep;
     }
-    // 4. In threads mode, batch-advise excess free chunks in `priv_arena` and `proc_arena`.
+    // 4. In threads mode, batch-advise excess free chunks in `priv_arena` and `proc_arena` once >= 8 MiB accumulates.
     if (pub_shared_addr_space) {
-        slab_advise_free_lists(priv_base);
-        slab_advise_free_lists(proc_base);
+        slab_advise_free_lists(priv_base, force);
+        slab_advise_free_lists(proc_base, force);
     }
 }
 
@@ -1673,6 +1698,7 @@ typedef struct {
     size_t priv_small_live;
     size_t priv_small_chunks_bytes;
     size_t priv_large_bytes;
+    size_t priv_large_by_owner[16];
 } PubRegionStats;
 
 void leap_allocator_pub_region_stats(PubRegionStats* out) {
@@ -1703,7 +1729,9 @@ void leap_allocator_pub_region_stats(PubRegionStats* out) {
             idx++;
         } else if (tag >= SLAB_LARGE_TAG && tag < SLAB_LARGE_TAG + SLAB_NUM_LARGE) {
             size_t chunks = 1ULL << (tag - SLAB_LARGE_TAG);
-            out->priv_large_bytes += chunks << 16;
+            size_t bytes = chunks << 16;
+            out->priv_large_bytes += bytes;
+            out->priv_large_by_owner[st->chunk_meta[idx].owner & 0xFu] += bytes;
             idx += chunks;
         } else {
             idx++;
@@ -1873,6 +1901,10 @@ void leap_allocator_set_shared_addr_space(bool on) {
 
 void leap_allocator_set_oldest_reader_epoch(uint64_t epoch) {
     __atomic_store_n(&pub_oldest_reader_epoch, epoch, __ATOMIC_RELEASE);
+}
+
+uint64_t leap_allocator_oldest_reader_epoch(void) {
+    return pub_load_oldest_reader_epoch();
 }
 
 void leap_allocator_restore_mode(uint8_t prev) {
