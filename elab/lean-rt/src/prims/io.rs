@@ -775,12 +775,36 @@ crate::prim! {
         io_status(std::env::set_current_dir(fs_path!(path)), Some(path))
     }
 }
+thread_local! {
+    static MODULE_STRIPE: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+    static MODULE_EXIT_CODE: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Set the calling module thread's `LEAP_BUILD_STRIPE` value for `IO.getEnv` without mutating process env.
+pub fn set_module_stripe(stripe: Option<(usize, usize)>) {
+    MODULE_STRIPE.with(|s| s.set(stripe));
+}
+
+/// Inspect whether Lean code in this module thread requested `IO.Process.exit` / `forceExit`.
+pub fn peek_module_exit_code() -> Option<i32> {
+    MODULE_EXIT_CODE.with(|c| c.get())
+}
+
+/// Take and clear any exit code recorded by `IO.Process.exit` / `forceExit` in this module thread.
+pub fn take_module_exit_code() -> Option<i32> {
+    MODULE_EXIT_CODE.with(|c| c.take())
+}
+
 crate::prim! {
     pub(crate) fn get_env(rt, name: Ref, _w: Erased) -> Obj {
         if name.str().as_bytes().contains(&0) {
             return Ok(Obj::scalar(0));
         }
         observe(rt, |o| { o.env.insert(name.str().to_owned()); });
+        if name.str() == "LEAP_BUILD_STRIPE" && let Some((lane, lanes)) = MODULE_STRIPE.with(|s| s.get()) {
+            let s = format!("{lane}/{lanes}");
+            return Ok(Obj::<crate::view::Opt<Any>>::some(super::string::string_from_bytes(s.as_bytes()).erase()).erase());
+        }
         match std::env::var_os(name.str()) {
             Some(v) => Ok(Obj::<crate::view::Opt<Any>>::some(super::string::string_from_bytes(std::os::unix::ffi::OsStrExt::as_bytes(v.as_os_str())).erase()).erase()),
             None => Ok(Obj::scalar(0)),
@@ -799,12 +823,20 @@ crate::prim! {
     /// `IO.Process.exit (code)`: the process ends, its output flushed.
     pub(crate) fn exit(rt, _t: Erased, code: u8, _w: Erased) -> Obj {
         let _ = std::io::stdout().flush();
+        if leap_sys::allocator::in_module_thread() {
+            MODULE_EXIT_CODE.with(|c| c.set(Some(code as i32)));
+            return crate::interp::trap(format!("module thread exited with code {code}"));
+        }
         std::process::exit(code as i32)
     }
 }
 crate::prim! {
     /// `IO.Process.forceExit (code)`: the process ends at once.
     pub(crate) fn force_exit(rt, _t: Erased, code: u8, _w: Erased) -> Obj {
+        if leap_sys::allocator::in_module_thread() {
+            MODULE_EXIT_CODE.with(|c| c.set(Some(code as i32)));
+            return crate::interp::trap(format!("module thread exited with code {code}"));
+        }
         leap_sys::process::exit_now(code as i32)
     }
 }

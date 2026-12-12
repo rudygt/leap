@@ -465,11 +465,12 @@ fn lane_trace_keeps_its_units_across_a_crash() {
     std::fs::create_dir(&barrier).unwrap();
     std::fs::create_dir(&crash).unwrap();
     let stderr = run_build(&project, &out, "CompPoly", &[("LEAP_BUILD_LANES", "2".into()), ("LEAP_TEST_LANE_BARRIER", barrier),
-        ("LEAP_TEST_CRASH_ONCE", crash.clone())]);
+        ("LEAP_TEST_CRASH_MODULE", "CompPoly.Data.Option.Lemmas".into()), ("LEAP_TEST_CRASH_DIR", crash.clone())]);
     assert!(crash.join("crashed").is_file(), "{stderr}");
     let rows = rows(&out);
     let crashed = rows.iter().find(|r| r["module"] == "CompPoly.Data.Option.Lemmas").expect("the crashed module's row");
-    assert_eq!((&crashed["status"], &crashed["stage"]), (&serde_json::json!("failed"), &serde_json::json!("crash")), "{crashed}\n{stderr}");
+    assert_eq!(crashed["status"], serde_json::json!("failed"), "{crashed}\n{stderr}");
+    assert!(matches!(crashed["stage"].as_str(), Some("crash" | "panic")), "{crashed}\n{stderr}");
     let units = trace(&out);
     let names: std::collections::HashSet<&str> = units.iter().map(|u| u["unit"].as_str().unwrap()).collect();
     for u in &units {

@@ -1055,7 +1055,7 @@ impl<'a> Zygote<'a> {
             }
             self.restage_kernel(remaining);
             if remaining > 1 {
-                if super::threads::threads().is_none() {
+                if !leap_sys::allocator::threads_mode() {
                     restaged_heap |= self.restage_simp();
                     restaged_heap |= self.restage_inst();
                 } else {

@@ -872,20 +872,83 @@ fn fork_lanes_in<'scope, 'env>(scope: Option<&'scope std::thread::Scope<'scope, 
                 running.insert(pid, process);
             }
         }
-        // A module thread done with its module: the publisher takes what it published, joins it, and unmaps its arena.
+        // A module thread done with its module: the publisher takes what it published, joins it, and recycles its arena.
         let mut k = 0;
         for slot in threads_at..fds.len() {
             if fds[slot].revents == 0 { k += 1; continue; }
             let thread = module_threads.remove(k);
-            if let Err(panic) = thread.handle.join() {
-                std::panic::resume_unwind(panic);
-            }
+            let join_res = thread.handle.join();
             drop(thread.done);
             leap_sys::allocator::ModuleArena::recycle(thread.arena);
-            zygote.lane_ended(thread.lane);
-            zygote.lane_free(thread.lane);
-            std::mem::take(&mut watch[thread.lane]).kill_kernel();
-            idle.insert(thread.lane);
+            let i = thread.lane;
+            zygote.lane_ended(i);
+            let oom_before = watch[i].oom_before;
+            std::mem::take(&mut watch[i]).kill_kernel();
+            match join_res {
+                Ok(leap_sys::allocator::ModuleOutcome::Ok(())) => {
+                    zygote.lane_free(i);
+                    idle.insert(i);
+                }
+                Ok(leap_sys::allocator::ModuleOutcome::Exit(code)) => {
+                    zygote.lane_free(i);
+                    if code != 0 {
+                        let stripe = super::checkpoint::Stripe::lane(lanes.checkpoints.clone(), i, lanes.count);
+                        abandon_lane(&stripe, &lanes.names, &works[i].join("active.json"), code);
+                    }
+                    codes[i] = Some(code);
+                }
+                Ok(leap_sys::allocator::ModuleOutcome::Panic(msg)) => {
+                    let panic_file = works[i].join("panic.txt");
+                    let _ = fs::write(&panic_file, &msg);
+                    lane_dirty[i] = true;
+                    let result = leap_sys::process::wait_status(101 << 8);
+                    let replay = replay_after(result, false, oom_before, &panic_file, &works[i].join("active.json"),
+                        &mut failures[i], &lanes.root.join(i.to_string())).expect("supervise a lane");
+                    match replay {
+                        Some(NEXT_MODULE) => { zygote.lane_free(i); idle.insert(i); }
+                        Some(code) => {
+                            zygote.lane_free(i);
+                            if code != 0 {
+                                let stripe = super::checkpoint::Stripe::lane(lanes.checkpoints.clone(), i, lanes.count);
+                                abandon_lane(&stripe, &lanes.names, &works[i].join("active.json"), code);
+                            }
+                            codes[i] = Some(code);
+                        }
+                        None => {
+                            let oom = oom_kills();
+                            let kernel = zygote.fork_kernel(i);
+                            let save_learning = zygote.remaining_unpublished() > 1;
+                            zygote.freeze_for_fork();
+                            fs::write(works[i].join("skips.json"), serde_json::to_vec(&failures[i]).expect("serialize skips")).expect("write a lane's skips");
+                            lane_dirty[i] = false;
+                            watch[i] = Watch { oom_before: oom, kernel: kernel.as_ref().map(|k| k.1), ..Watch::default() };
+                            let threads_ctx = threads.as_ref().expect("threads mode active");
+                            let sealed = {
+                                let (cx, held) = zygote.sealed_state();
+                                super::threads::capture(threads_ctx.publisher, cx, held)
+                            };
+                            seal_zygote_for_fork();
+                            let dispatch = super::threads::Dispatch {
+                                lane: i,
+                                lanes: lanes.count,
+                                module: zygote.module_of(i),
+                                kernel: kernel.map(|k| k.0),
+                                work: works[i].clone(),
+                                out: lanes.root.join(i.to_string()),
+                                checkpoints: lanes.checkpoints.clone(),
+                                save_learning,
+                                sealed_pub_end: leap_sys::allocator::pub_sealed(),
+                                sealed: threads_ctx.publisher.dispatch(sealed),
+                            };
+                            module_threads.push(super::threads::spawn(scope.expect("the module threads' scope"), dispatch, threads_ctx.shared));
+                            let cur_dispatches = lane_forks.get() + 1;
+                            lane_forks.set(cur_dispatches);
+                            zygote.clear_kernel_lane_extra();
+                        }
+                    }
+                }
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
         }
         // Each lane by its pid: the zygote's other children (kernel workers it replaced) are their owner's to reap.
         let ended: Vec<(libc::pid_t, libc::c_int)> = running.keys().chain(leaving.keys())
@@ -1006,7 +1069,7 @@ mod lanes {
     /// available memory and the modules to build allow, up to [`MAX_LANES`].
     pub(super) fn plan(layout: &super::super::layout::Layout, targets: &super::super::Targets<'_>) -> (usize, usize) {
         let modules = layout.closure(&targets.only).into_iter().filter(|&taken| taken).count();
-        if let Some(threads) = super::super::threads::threads() {
+        if let Some(threads) = super::super::threads::threads_override() {
             return (threads, modules);
         }
         if let Ok(lanes) = std::env::var("LEAP_BUILD_LANES") {

@@ -341,10 +341,25 @@ impl ModuleArena {
     /// exception object and panic payload are freed into this arena rather than across threads.
     /// Any caught panic message is copied onto the process heap before returning `Err`.
     pub fn run_catching<R>(&self, f: impl FnOnce() -> R) -> Result<R, String> {
+        match self.run_catching_outcome(f) {
+            ModuleOutcome::Ok(v) => Ok(v),
+            ModuleOutcome::Exit(code) => Err({
+                let _host = enter_process_heap();
+                format!("module thread exited with code {code}")
+            }),
+            ModuleOutcome::Panic(msg) => Err(msg),
+        }
+    }
+
+    pub fn run_catching_outcome<R>(&self, f: impl FnOnce() -> R) -> ModuleOutcome<R> {
         let _in = self.enter();
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-            Ok(v) => Ok(v),
+            Ok(v) => ModuleOutcome::Ok(v),
             Err(payload) => {
+                if let Some(&ModuleThreadExit(code)) = payload.downcast_ref::<ModuleThreadExit>() {
+                    drop(payload);
+                    return ModuleOutcome::Exit(code);
+                }
                 let msg = {
                     let _host = enter_process_heap();
                     if let Some(s) = payload.downcast_ref::<&str>() {
@@ -356,7 +371,7 @@ impl ModuleArena {
                     }
                 };
                 drop(payload);
-                Err(msg)
+                ModuleOutcome::Panic(msg)
             }
         }
     }
@@ -1561,4 +1576,15 @@ mod tests {
         ModuleArena::recycle(a2);
         drain_module_arena_pool();
     }
+}
+
+/// Unwind payload used by `IO.Process.exit` / `IO.Process.forceExit` inside a module thread so one
+/// module's exit ends only that module's lane without terminating sibling module threads.
+pub struct ModuleThreadExit(pub i32);
+
+/// Outcome of running a module inside its [`ModuleArena`].
+pub enum ModuleOutcome<R> {
+    Ok(R),
+    Exit(i32),
+    Panic(String),
 }

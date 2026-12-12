@@ -670,7 +670,7 @@ fn build_with(
         leap_sys::allocator::set_zygote_default_private();
         // The publisher, when the build builds its modules on threads of this process rather than in lanes' processes.
         // Created before `publish_cached()` so threads-mode region packing and `proc_arena` cover cached restores too.
-        let publisher = (!*startup_only).then(|| super::threads::threads().map(|_| leap_sys::generation::Publisher::new())).flatten();
+        let publisher = (!*startup_only && !super::threads::use_fork_lanes()).then(leap_sys::generation::Publisher::new);
         let mut zygote = super::checkpoint::Zygote::new(&mut cx, &layout, &selected, lanes, &mut held, cached, cache_keys);
         zygote.publish_cached();
         let shared = (crate::instr::count_with_workers() - startup, crate::instr::cycles_with_workers() - startup_cycles);
@@ -1058,6 +1058,37 @@ pub(super) fn build_modules(l: ModuleLoop<'_>) -> Option<i32> {
                 drop(cx.e.take_module_messages());
                 if cache.is_some() { crate::elab::lean_meta::record_file_reads(&mut cx.e); }
                 let s = module(&mut cx, &layout.files[k], m, k, layout.stock[k], start, settings.as_deref().map(|raw| raw.get()), &mut stages);
+                if lean_rt::prims::io::peek_module_exit_code().is_some() {
+                    return None;
+                }
+                if let (Some(target), Some(dir)) = (std::env::var_os("LEAP_TEST_CRASH_MODULE"), std::env::var_os("LEAP_TEST_CRASH_DIR"))
+                    && target == m.as_str()
+                {
+                    let dir = std::path::PathBuf::from(dir);
+                    let marker = dir.join("crashed");
+                    if !marker.is_file() {
+                        let _ = std::fs::write(&marker, b"");
+                        super::threads::record_module_fault(format!("LEAP_TEST_CRASH_MODULE: {m}"));
+                        return None;
+                    }
+                }
+                if leap_sys::allocator::in_module_thread()
+                    && let Some(dir) = std::env::var_os("LEAP_TEST_KILL_KERNEL_ONCE")
+                {
+                    let dir = std::path::PathBuf::from(dir);
+                    let done = dir.join("kernel_killed");
+                    if dir.join("killed").is_file() && !done.is_file() {
+                        let _ = std::fs::write(&done, b"");
+                        // In a threaded build the module runs in the zygote process itself, so `kernel-worker`
+                        // is a direct child of `std::process::id()` rather than a sibling under `ppid`.
+                        let script = format!(
+                            "for p in $(pgrep -P {}); do grep -qa kernel-worker /proc/$p/cmdline 2>/dev/null && kill -KILL $p; done",
+                            std::process::id()
+                        );
+                        let _ = std::process::Command::new("sh").args(["-c", &script]).status();
+
+                    }
+                }
                 let reads = if cache.is_some() { crate::elab::lean_meta::take_file_reads(&mut cx.e) } else { Vec::new() };
                 cx.e.leave_local_simp_scope(0);
                 // The module's messages (`M.messages`, `line:column: severity: text`), as Lean's build prints them.
@@ -2568,7 +2599,7 @@ fn from_olean(cx: &mut Cx, m: &str, k: usize, olean: &std::path::Path, file: &st
 /// The gate's fault at phase `phase` of a conversion of stock's `.olean` (`LEAP_TEST_OLEAN_FAULT`, which only its test
 /// sets): the process aborts there, as a fault converting a file would end it, and the build goes on from source.
 fn olean_fault(phase: &str) {
-    if std::env::var("LEAP_TEST_OLEAN_FAULT").is_ok_and(|p| p == phase) { std::process::abort(); }
+    if std::env::var("LEAP_TEST_OLEAN_FAULT").is_ok_and(|p| p == phase) { if leap_sys::allocator::in_module_thread() { panic!("LEAP_TEST_OLEAN_FAULT: {phase}"); } std::process::abort(); }
 }
 
 /// The mixing rule: a module of stock's build stands in over imports leap built itself (`leap_built`, the toolchain's

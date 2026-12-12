@@ -6,9 +6,21 @@ use super::recovery::Recovery;
 use leap_sys::generation::{Publisher, Shell, Snapshot};
 use std::path::PathBuf;
 
-/// How many modules the build builds on threads at once; none for a build that forks lanes.
-pub(super) fn threads() -> Option<usize> {
-    std::env::var("LEAP_BUILD_THREADS").ok().map(|n| n.parse().expect("LEAP_BUILD_THREADS: a thread count"))
+/// Optional thread-count override from `LEAP_BUILD_THREADS` (alias for `LEAP_BUILD_LANES`).
+/// Threads are always the default execution path; there is no opt-out to forked lanes.
+pub(super) fn threads_override() -> Option<usize> {
+    std::env::var("LEAP_BUILD_THREADS").ok().map(|n| {
+        let count: usize = n.parse().expect("LEAP_BUILD_THREADS: a thread count");
+        assert!(count > 0, "LEAP_BUILD_THREADS must be positive (threads are the default build path)");
+        count
+    })
+}
+
+/// Whether this build must use forked lanes instead of module threads.
+/// Only `LEAP_WRITE_WATCH` needs forked lanes, because it proves copy-on-write isolation via
+/// `mprotect(PROT_READ)` and `SIGSEGV` faults in forked child processes.
+pub(super) fn use_fork_lanes() -> bool {
+    !matches!(leap_sys::write_watch::mode(), leap_sys::write_watch::Mode::Off)
 }
 
 /// What the publisher sealed for a dispatch: read-only shells of its build context and held modules, its runtime,
@@ -126,9 +138,24 @@ impl Drop for ModuleReleaseGuard<'_> {
     fn drop(&mut self) {
         self.workers.drain();
         crate::elab::lean_meta::clear_module_tls();
+        lean_rt::prims::io::set_module_stripe(None);
         self.overlay.drain();
         crate::env::clear_module_mapped_tls();
     }
+}
+
+thread_local! {
+    static MODULE_FAULT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Record a recoverable module fault on the current module thread (works even under `panic = "abort"`).
+pub(super) fn record_module_fault(msg: String) {
+    let _host = leap_sys::allocator::enter_process_heap();
+    MODULE_FAULT.with(|f| *f.borrow_mut() = Some(msg));
+}
+
+fn take_module_fault() -> Option<String> {
+    MODULE_FAULT.with(|f| f.borrow_mut().take())
 }
 
 /// Build the dispatched module on the calling thread, which works for it (its arena, workers and overlay entered).
@@ -141,6 +168,7 @@ pub(super) fn run(
     let Dispatch { lane, lanes, module, kernel, work, out, checkpoints, save_learning, sealed_pub_end: _, sealed } = d;
     let (kernel, work, out, checkpoints) = (kernel.map(adopt), adopt(work), adopt(out), adopt(checkpoints));
     sealed.enter(|s| {
+        lean_rt::prims::io::set_module_stripe(Some((lane, lanes)));
         let _release = ModuleReleaseGuard { workers, overlay };
         crate::parse::tokens::TokenStr::enter_module(&s.tokens);
         crate::elab::hygiene::enter_module(&s.hygiene);
@@ -158,15 +186,23 @@ pub(super) fn run(
         let mut kernel_setup = 0;
         if let Some(name) = kernel {
             let kernel_start = crate::instr::count_with_workers();
-            let mut kernel = crate::kernel::worker::BuildKernel::connect(&name)
-                .unwrap_or_else(|reason| panic!("{}: {reason}", crate::kernel::worker::LOST_IDLE));
+            let mut kernel = match crate::kernel::worker::BuildKernel::connect(&name) {
+                Ok(k) => k,
+                Err(reason) => {
+                    record_module_fault(format!("{}: {reason}", crate::kernel::worker::LOST_IDLE));
+                    return;
+                }
+            };
             let extra = std::mem::take(&mut cx.e.m.kernel_lane_extra);
             let modules = cx.e.m.modules.as_ref().expect("the build's modules");
             for entry in &extra {
                 let &(k, ref at, from_cache) = *entry;
                 let native = cx.artifacts.native(k, modules);
                 let res = if from_cache { kernel.import_cached_section(native, at.clone()) } else { kernel.import_section(native, at.clone()) };
-                res.unwrap_or_else(|reason| panic!("{}: replaying pending kernel import: {reason}", crate::kernel::worker::LOST_IDLE));
+                if let Err(reason) = res {
+                    record_module_fault(format!("{}: replaying pending kernel import: {reason}", crate::kernel::worker::LOST_IDLE));
+                    return;
+                }
             }
             cx.e.m.kernel = Some(kernel);
             kernel_setup = crate::instr::count_with_workers() - kernel_start;
@@ -195,7 +231,7 @@ pub(super) fn run(
 /// the module's arena, which outlives the thread.
 pub(super) struct ModuleThread<'scope> {
     pub(super) lane: usize,
-    pub(super) handle: std::thread::ScopedJoinHandle<'scope, ()>,
+    pub(super) handle: std::thread::ScopedJoinHandle<'scope, leap_sys::allocator::ModuleOutcome<()>>,
     pub(super) done: std::io::PipeReader,
     pub(super) arena: std::sync::Arc<leap_sys::allocator::ModuleArena>,
 }
@@ -212,17 +248,24 @@ pub(super) fn spawn<'scope, 'env>(scope: &'scope std::thread::Scope<'scope, 'env
         .name(format!("module {}", d.module))
         .stack_size(crate::stack::STACK_BYTES)
         .spawn_scoped(scope, move || {
-            let res = in_arena.run_catching(|| {
+            let _ = lean_rt::prims::io::take_module_exit_code();
+            let _ = take_module_fault();
+            let res = in_arena.run_catching_outcome(|| {
                 let overlay = std::sync::Arc::new(lean_rt::obj::ModuleOverlay::new_at(d.sealed_pub_end));
                 let workers = std::sync::Arc::new(lean_rt::tasks::ModuleWorkers::new(in_arena.clone(), overlay.clone()));
                 let _workers = workers.enter();
                 let _overlay = overlay.enter();
                 run(d, shared, &workers, &overlay);
             });
+            let res = if let Some(code) = lean_rt::prims::io::take_module_exit_code() {
+                leap_sys::allocator::ModuleOutcome::Exit(code)
+            } else if let Some(msg) = take_module_fault() {
+                leap_sys::allocator::ModuleOutcome::Panic(msg)
+            } else {
+                res
+            };
             std::io::Write::write_all(&mut done_write, b"1").expect("tell the publisher a module is done");
-            if let Err(msg) = res {
-                panic!("{msg}");
-            }
+            res
         })
         .expect("start a module thread");
     ModuleThread { lane, handle, done, arena }

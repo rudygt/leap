@@ -210,7 +210,7 @@ impl Meta {
         if crate::build::recovery::in_lane() { return Some(f(self.kernel.as_mut()?)); }
         if !self.kernel.as_mut()?.alive() { self.revive_kernel("found ended"); }
         Some(match f(self.kernel.as_mut()?) {
-            Err(e) if lost(&e) => {
+            Err(e) if lost(&e) || !self.kernel.as_mut().is_some_and(|k| k.alive()) => {
                 self.revive_kernel(&e);
                 f(self.kernel.as_mut()?)
             }

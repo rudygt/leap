@@ -578,26 +578,26 @@ impl BuildKernel {
         let addr = std::os::unix::net::SocketAddr::from_abstract_name(fork_socket(w.endpoint.pid))
             .map_err(|e| e.to_string())?;
         let mut stream = std::os::unix::net::UnixStream::connect_addr(&addr)
-            .map_err(|e| format!("connect to kernel fork socket: {e}"))?;
+            .map_err(|e| format!("{LOST_IDLE}: connect to kernel fork socket: {e}"))?;
         let name_bytes = name.as_bytes();
-        stream.write_all(&[CTRL_FORK_FROZEN]).map_err(|e| format!("kernel fork write: {e}"))?;
-        stream.write_all(&(name_bytes.len() as u32).to_le_bytes()).map_err(|e| format!("kernel fork write: {e}"))?;
-        stream.write_all(name_bytes).map_err(|e| format!("kernel fork write: {e}"))?;
-        stream.flush().map_err(|e| format!("kernel fork flush: {e}"))?;
+        stream.write_all(&[CTRL_FORK_FROZEN]).map_err(|e| format!("{LOST_IDLE}: kernel fork write: {e}"))?;
+        stream.write_all(&(name_bytes.len() as u32).to_le_bytes()).map_err(|e| format!("{LOST_IDLE}: kernel fork write: {e}"))?;
+        stream.write_all(name_bytes).map_err(|e| format!("{LOST_IDLE}: kernel fork write: {e}"))?;
+        stream.flush().map_err(|e| format!("{LOST_IDLE}: kernel fork flush: {e}"))?;
         let mut tag = [0u8; 1];
-        stream.read_exact(&mut tag).map_err(|e| format!("kernel fork read: {e}"))?;
+        stream.read_exact(&mut tag).map_err(|e| format!("{LOST_IDLE}: kernel fork read: {e}"))?;
         if tag[0] == 0 {
             let mut buf = [0u8; 24];
-            stream.read_exact(&mut buf).map_err(|e| format!("kernel fork read: {e}"))?;
+            stream.read_exact(&mut buf).map_err(|e| format!("{LOST_IDLE}: kernel fork read: {e}"))?;
             let id = EndpointId::from_bytes(&buf[..16])?;
             let frozen_count = u64::from_le_bytes(buf[16..24].try_into().unwrap()) as usize;
             Ok((id, frozen_count))
         } else {
             let mut len_buf = [0u8; 4];
-            stream.read_exact(&mut len_buf).map_err(|e| format!("kernel fork err len: {e}"))?;
+            stream.read_exact(&mut len_buf).map_err(|e| format!("{LOST_IDLE}: kernel fork err len: {e}"))?;
             let len = u32::from_le_bytes(len_buf) as usize;
             let mut err = vec![0u8; len];
-            stream.read_exact(&mut err).map_err(|e| format!("kernel fork err msg: {e}"))?;
+            stream.read_exact(&mut err).map_err(|e| format!("{LOST_IDLE}: kernel fork err msg: {e}"))?;
             Err(String::from_utf8_lossy(&err).into_owned())
         }
     }
