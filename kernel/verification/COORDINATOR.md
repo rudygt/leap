@@ -31,7 +31,7 @@ Thread ids are `thread:delegated-task:command%3Amcp%3A<parent>%3Adelegate-task%3
 | Role | Model | Thread (parent/id) | VM |
 |---|---|---|---|
 | Reviewer Fable | claude-fable-5-2 | `37d3bf6e…/ac4f0e30-22fd-4a3a-9353-10cdcc6cda79` | — |
-| Reviewer Astra | codex gpt-6.2-astra, reasoning high | `37d3bf6e…/c951782d-757b-4386-bc1c-f81319039fb7` | — |
+| Reviewer Astra | codex gpt-6.3-astra, reasoning high | `37d3bf6e…/c951782d-757b-4386-bc1c-f81319039fb7` | — |
 | Writer 2: lead of the M3/M4 team (also M2's remainder and the twin-transfer layer); daily landing | Claude Opus 5.5 high | `9142a822…/508c5619-e968-4797-9a81-8cd493d38193` | team VM |
 | Sol engineer: M3/M4 team, M4 proofs | codex gpt-6.2-sol, reasoning high | `e13cf324…/7887ed78-b93a-422d-81e1-cc94e1a41ed7` | team VM |
 | Transfer lead: M3/M4 team, twin-transfer layer and its hard rows; steers that layer's DeepSeek provers | codex gpt-6.2-sol, reasoning high | `c080cf32…/67ba8569-2627-46bc-b903-4566ff985591` | team VM |
