@@ -919,8 +919,13 @@ fn build_with(
                 // Messages Lean code logged outside a module's commands are not the module's.
                 drop(cx.e.take_module_messages());
                 if cache.is_some() { crate::elab::lean_meta::record_file_reads(&mut cx.e); }
-                let cw_env = std::env::var("LEAP_COMPILE_WORKER").ok();
-                let cw_log = cw_env.is_some() || std::env::var_os("LEAP_COMPILE_WORKER_LOG").is_some();
+                static CW_ENV: std::sync::OnceLock<(Option<String>, bool)> = std::sync::OnceLock::new();
+                let (cw_env, cw_log) = CW_ENV.get_or_init(|| {
+                    let env = std::env::var("LEAP_COMPILE_WORKER").ok();
+                    let log = env.is_some() || std::env::var_os("LEAP_COMPILE_WORKER_LOG").is_some();
+                    (env, log)
+                });
+                let cw_log = *cw_log;
                 let _planned_compile_worker = match cw_env.as_deref() {
                     Some(ms) => {
                         let eager = ms.split(',').any(|w| w == "*" || w == m);
@@ -2033,13 +2038,11 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
         finalize_error(first_error.take().expect("recorded failure"))
     };
     for k in 0.. {
-        crate::elab::PROBE_COMMAND.store(k, std::sync::atomic::Ordering::Relaxed);
         if let Err(x) = crate::elab::lean_meta::compile_at_command(e, k) {
             take_compile_errors(&mut first_error);
             let reason = message(e, x); return fail(e, &mut first_error, Status::Failed { stage: "elaborate", command: Some(k), line: None, kind: None, reason });
         }
         take_compile_errors(&mut first_error);
-        if std::env::var_os("LEAP_PROBE_COMPILE").is_some() { eprintln!("CMD_PROBE module={m} k={k} at={}", crate::instr::raw()); }
         let i0 = crate::instr::raw();
         let start = fe.file.pos as usize;
         // The parser reads the scope's `doc.verso` options.
@@ -2066,11 +2069,6 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
         if !errors.is_empty() {
             let line = text[..start].matches('\n').count() + 1;
             record_error(&mut first_error, k, Status::Failed { stage: "parse", command: Some(k), line: Some(line), kind: None, reason: errors.join("\n") });
-        }
-        if std::env::var_os("LEAP_PROBE_COMPILE").is_some() {
-            let s = stx.to_syntax();
-            let inner = if s.nargs() > 1 { s.arg(1).kind() } else { s.kind() };
-            eprintln!("CMD_KIND module={m} k={k} kind={} inner={}", e.m.st.names.display(s.kind()), e.m.st.names.display(inner));
         }
         if Frontend::is_eoi(&cx.ps, &stx) {
             if let Err(x) = crate::elab::lean_meta::compile_flush(e) {

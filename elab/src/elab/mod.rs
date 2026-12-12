@@ -3252,8 +3252,3 @@ impl<C: Core> Elab<C> {
 pub(crate) fn return_freed_memory() { crate::kernel::worker::collect_pages(); }
 
 pub(crate) fn allocator_after_fork() { crate::kernel::worker::allocator_after_fork(); }
-
-/// Probe: the command the module elaborates.
-pub static PROBE_COMMAND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// Probe: whether the meta layer runs Lean's compiler.
-pub static PROBE_COMPILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

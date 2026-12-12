@@ -689,7 +689,8 @@ pub(super) fn on_worker<C: Core>(e: &mut Elab<C>, groups: &[CompileGroup], inlin
     // Reserve a dedicated stride-aligned revision slot for this job so consecutive jobs never contend for one gap.
     let from_rev = super::alloc_compile_record_slot();
     let (hb_now, hb_rem, hb_core_init, hb_max) = e.m.compile_heartbeat_budget();
-    let verify_states = std::env::var_os("LEAP_VERIFY_COMPILE_COMMIT").is_some();
+    static VERIFY_STATES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let verify_states = *VERIFY_STATES.get_or_init(|| std::env::var_os("LEAP_VERIFY_COMPILE_COMMIT").is_some());
     let capture_hb_mark = e.m.import_work_begin();
     let capture_res = (|| -> R<_> {
         let mut meta = Meta::enter(e).ok_or_else(|| crate::meta::Ex::error("a compile without the meta layer"))?;

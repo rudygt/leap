@@ -439,9 +439,7 @@ pub(in crate::elab::lean_meta) fn lookup_base_decl_in_env<C: Core>(
     name: Ref<'_, lean::Name>,
 ) -> R<Option<Obj<lean_rt::view::Opt<lean::LcnfDecl>>>> {
     let ext = cached_ext(rt, |e| &mut e.base_ext, "Lean.Compiler.LCNF.baseExt")?;
-    let found = lookup_ext(rt, env, ext, name.erase(), false, false)?;
-    probe_read(rt, "base", name, found.as_ref().map(|o| !o.borrow().erase().is_scalar()));
-    match found {
+    match lookup_ext(rt, env, ext, name.erase(), false, false)? {
         Some(o) => Ok(Some(o.downcast().map_err(Trap)?)),
         None => Ok(None),
     }
@@ -453,9 +451,7 @@ pub(in crate::elab::lean_meta) fn lookup_mono_decl_in_env<C: Core>(
     name: Ref<'_, lean::Name>,
 ) -> R<Option<Obj<lean_rt::view::Opt<lean::LcnfDecl>>>> {
     let ext = cached_ext(rt, |e| &mut e.mono_ext, "Lean.Compiler.LCNF.monoExt")?;
-    let found = lookup_ext(rt, env, ext, name.erase(), false, false)?;
-    probe_read(rt, "mono", name, found.as_ref().map(|o| !o.borrow().erase().is_scalar()));
-    match found {
+    match lookup_ext(rt, env, ext, name.erase(), false, false)? {
         Some(o) => Ok(Some(o.downcast().map_err(Trap)?)),
         None => Ok(None),
     }
@@ -467,9 +463,7 @@ pub(in crate::elab::lean_meta) fn lookup_impure_sig_in_env<C: Core>(
     name: Ref<'_, lean::Name>,
 ) -> R<Option<Obj<lean_rt::view::Opt<lean::LcnfSignature>>>> {
     let ext = cached_ext(rt, |e| &mut e.impure_sig_ext, "Lean.Compiler.LCNF.impureSigExt")?;
-    let found = lookup_ext(rt, env, ext, name.erase(), true, false)?;
-    probe_read(rt, "isig", name, found.as_ref().map(|o| !o.borrow().erase().is_scalar()));
-    match found {
+    match lookup_ext(rt, env, ext, name.erase(), true, false)? {
         Some(o) => Ok(Some(o.downcast().map_err(Trap)?)),
         None => Ok(None),
     }
@@ -481,9 +475,7 @@ pub(in crate::elab::lean_meta) fn lookup_ir_decl_in_env<C: Core>(
     name: Ref<'_, lean::Name>,
 ) -> R<Option<Obj<lean_rt::view::Opt<lean::IrDecl>>>> {
     let ext = cached_ext(rt, |e| &mut e.ir_decl_map_ext, "Lean.IR.declMapExt")?;
-    let found = lookup_ext(rt, env, ext, name.erase(), true, true)?;
-    probe_read(rt, "ir", name, found.as_ref().map(|o| !o.borrow().erase().is_scalar()));
-    match found {
+    match lookup_ext(rt, env, ext, name.erase(), true, true)? {
         Some(o) => Ok(Some(o.downcast().map_err(Trap)?)),
         None => Ok(None),
     }
@@ -495,9 +487,7 @@ pub(in crate::elab::lean_meta) fn lookup_spec_entry_in_env<C: Core>(
     name: Ref<'_, lean::Name>,
 ) -> R<Option<Obj<lean_rt::view::Opt<lean::LcnfSpecEntry>>>> {
     let ext = cached_ext(rt, |e| &mut e.spec_ext, "Lean.Compiler.LCNF.specExtension")?;
-    let found = lookup_ext(rt, env, ext, name.erase(), true, true)?;
-    probe_read(rt, "spec", name, found.as_ref().map(|o| !o.borrow().erase().is_scalar()));
-    match found {
+    match lookup_ext(rt, env, ext, name.erase(), true, true)? {
         Some(o) => Ok(Some(o.downcast().map_err(Trap)?)),
         None => Ok(None),
     }
@@ -873,20 +863,3 @@ pub(in crate::elab::lean_meta) fn mono_type_ext<C: Core>(rt: &mut Rt<H<C>>) -> R
     cached_ext(rt, |e| &mut e.mono_type_ext, "Lean.Compiler.LCNF.monoTypeExt")
 }
 
-/// Probe: a lookup of the compiler's extensions, once per command, extension and name.
-fn probe_read<C: Core>(rt: &mut Rt<H<C>>, ext: &str, name: Ref<'_, lean::Name>, hit: Option<bool>) {
-    if std::env::var_os("LEAP_PROBE_COMPILE").is_none() { return; }
-    let cmd = crate::elab::PROBE_COMMAND.load(std::sync::atomic::Ordering::Relaxed);
-    let compiling = crate::elab::PROBE_COMPILING.load(std::sync::atomic::Ordering::Relaxed);
-    let n = name.to_string();
-    let key = format!("{cmd} {ext} {n} {compiling}");
-    let fresh = PROBE_SEEN.with(|seen| seen.borrow_mut().insert(key));
-    if !fresh { return; }
-    let module = { let m = rt.elab().module; rt.elab().m.st_ref().names.display(m) };
-    let hit = match hit { Some(true) => "hit", Some(false) => "miss", None => "fallback" };
-    eprintln!("READ_PROBE module={module} cmd={cmd} ext={ext} name={n} {hit} compiling={compiling}");
-}
-
-thread_local! {
-    static PROBE_SEEN: std::cell::RefCell<rustc_hash::FxHashSet<String>> = std::cell::RefCell::new(Default::default());
-}
