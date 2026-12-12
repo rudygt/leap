@@ -1,0 +1,5 @@
+kernel/verification/audit
+kernel/verification/refinement
+kernel/verification/metalean
+kernel/verification/aeneas/extract-refinement.sh
+kernel/verification/aeneas/patches/03-aeneas-pp-lean436.patch

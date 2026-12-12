@@ -1,6 +1,6 @@
 import Layered.Check.NdjsonDeps
 import Layered.Check.NameScoping
-import Layered.Check.CheckBlock
+import Layered.Check.CheckBlockBasics
 
 /-!
 # Dependencies of the Validated Block (`inductive.rs:820-836`)
@@ -51,10 +51,6 @@ theorem constReach_of_constIn {nodes : Nat → Option expr_ast.Node} :
     · exact .child h (by simp [nodeChildren]) (ihs hc)
   | _ => intro c hc; exact (hc : False).elim
 
-theorem rawTermDenotes_cell {nodes : Nat → Option expr_ast.Node} {e : U32} {r : RawTerm}
-    (h : RawTermDenotes nodes e r) : ∃ x, nodes e.val = some x := by
-  cases h <;> exact ⟨_, by assumption⟩
-
 /-- The children of a decoded node decode. -/
 theorem decode_child {nodes : Nat → Option expr_ast.Node} {c : U32} {rc : RawTerm} (h : RawTermDenotes nodes c rc)
     {x : expr_ast.Node} (hx : nodes c.val = some x) {d : U32} (hd : d ∈ nodeChildren x) :
@@ -79,12 +75,12 @@ theorem decode_child {nodes : Nat → Option expr_ast.Node} {c : U32} {rc : RawT
   | _ => simp [nodeChildren] at hd
 
 /-- The nodes that decode in an arena are closed under the children of any arena extending it. -/
-theorem decodes_childClosed {a b : verified_arena.Arena expr_ast.Node} (hx : ArenaExtends a b) :
-    ∀ (u : U32) (x : expr_ast.Node), (∃ raw, RawTermDenotes (arenaCell a) u raw) →
-      arenaCell b u.val = some x → ∀ c ∈ nodeChildren x, ∃ raw, RawTermDenotes (arenaCell a) c raw := by
+theorem decodes_childClosed {a b : scope_backend.Storage} (hx : TermArenasExtend a b) :
+    ∀ (u : U32) (x : expr_ast.Node), (∃ raw, RawTermDenotes (termCell a) u raw) →
+      termCell b u.val = some x → ∀ c ∈ nodeChildren x, ∃ raw, RawTermDenotes (termCell a) c raw := by
   rintro u x ⟨raw, hr⟩ hxb c hc
   obtain ⟨y, hy⟩ := rawTermDenotes_cell hr
-  rw [hx _ _ hy] at hxb
+  rw [hx.cells _ _ hy] at hxb
   cases hxb
   exact decode_child hr hy hc
 
@@ -94,19 +90,77 @@ def MarksBelow (inp : parse.Input) (N : Nat) : Prop :=
 
 /-- `check_dependencies` from a root that decodes in an arena of length `N`, which the current one
 extends, marks only nodes below `N`. -/
-theorem MarksBelow.of_dep {self self' : parse.Input} {root : U32} {a : verified_arena.Arena expr_ast.Node}
-    (hwf : InMemoryArenaWF self.t.scope.nodes) (hwa : InMemoryArenaWF a) (hdc : DepClosed self)
-    (hx : ArenaExtends a self.t.scope.nodes) (hroot : ∃ raw, RawTermDenotes (arenaCell a) root raw)
-    (hmb : MarksBelow self (arenaLen a))
+theorem MarksBelow.of_dep {self self' : parse.Input} {root : U32} {a : scope_backend.Storage}
+    (hwf : TermStoreWF self.t.scope) (hwa : TermStoreWF a) (hdc : DepClosed self)
+    (hx : TermArenasExtend a self.t.scope) (hroot : ∃ raw, RawTermDenotes (termCell a) root raw)
+    (hmb : MarksBelow self (termLen a))
     (h : parse.Input.check_dependencies self root = Result.ok (.Ok (), self')) :
-    MarksBelow self' (arenaLen a) := by
+    MarksBelow self' (termLen a) := by
   obtain ⟨-, -, -, -, -, -, hb⟩ := dep_ok hwf hdc h
   intro u hu
   rcases hb _ (decodes_childClosed hx) (fun v hv => by
       simp only [List.mem_singleton] at hv; subst hv; exact hroot) u hu with hm | ⟨raw, hr⟩
   · exact hmb u hm
   · obtain ⟨y, hy⟩ := rawTermDenotes_cell hr
-    exact arenaCell_some_lt hwa hy
+    exact termCell_some_lt hwa.packed hy
+
+private theorem InputFrame.stream_memo {a b : parse.Input} (h : InputFrame a b) : b.stream_memo = a.stream_memo :=
+  h.2.2.2.1.2.2.2
+
+/-- Outside recording mode the plain dependency walk only marks `dependencies` and `dep_todo`: the stream memo
+stays, and so does the rest of the input's frame at the string-literal step. -/
+private theorem check_dependencies_loop_memo :
+    ∀ (todo : alloc.vec.Vec U32) (self : parse.Input) res,
+      parse.Input.check_dependencies_loop_loop todo self = Result.ok res →
+      res.2.1.stream_memo = self.stream_memo := by
+  partial_induct parse.Input.check_dependencies_loop_loop
+  intro loop ih todo self res h
+  unwind h
+  all_goals first
+    | (cases Result.ok_injective h
+       first
+         | rfl
+         | exact InputFrame.stream_memo (string_literal_support_input ‹_›))
+    | (have h1 := ih _ _ _ h
+       first
+         | exact h1
+         | exact h1.trans (InputFrame.stream_memo (string_literal_support_input ‹_›)))
+
+private theorem mark_dependency_memo {a b : parse.Input} {e : U32} {flag : Bool}
+    (call : parse.Input.mark_dependency a e = Result.ok (flag, b)) : b.stream_memo = a.stream_memo := by
+  unfold parse.Input.mark_dependency at call
+  obtain ⟨_, _, call⟩ := bind_eq_ok call
+  obtain ⟨⟨old, _⟩, _, call⟩ := bind_eq_ok call
+  cases old <;> dsimp only at call
+  · split at call
+    · iterate 2 obtain ⟨_, _, call⟩ := bind_eq_ok call
+      cases Result.ok_injective call; rfl
+    · cases Result.ok_injective call; rfl
+  · cases Result.ok_injective call; rfl
+
+/-- Outside recording mode `check_dependencies` keeps the stream memo. -/
+private theorem check_dependencies_memo {a b : parse.Input} {root : U32}
+    (plain : a.recording_deps = false)
+    (call : parse.Input.check_dependencies a root = Result.ok (.Ok (), b)) :
+    b.stream_memo = a.stream_memo := by
+  unfold parse.Input.check_dependencies at call
+  simp only [plain, Bool.false_eq_true, ↓reduceIte, term.Terms.Insts.CoreOpsDerefDerefStorage.deref, bind_ok] at call
+  obtain ⟨_, _, call⟩ := bind_eq_ok call
+  obtain ⟨deps, cover, call⟩ := bind_eq_ok call
+  obtain ⟨⟨old, marked⟩, mark, call⟩ := bind_eq_ok call
+  have hm0 := mark_dependency_memo mark
+  have hm : marked.stream_memo = a.stream_memo := hm0
+  cases old with
+  | true =>
+    obtain ⟨-, rfl⟩ := Prod.mk.inj (Result.ok_injective call)
+    exact hm
+  | false =>
+    obtain ⟨⟨_, v⟩, _, call⟩ := bind_eq_ok call
+    obtain ⟨cleared, _, call⟩ := bind_eq_ok call
+    obtain ⟨todo, _, call⟩ := bind_eq_ok call
+    obtain ⟨⟨r, visited, rest⟩, walk, call⟩ := bind_eq_ok call
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective call)
+    exact (check_dependencies_loop_memo todo _ _ walk).trans hm
 
 /-- `validate_all`'s walk over a recursor's rules (`inductive.rs:828-832`): every rule right-hand side
 names only declared constants, and the dependency table stays closed. -/
@@ -115,14 +169,14 @@ theorem validate_rules_deps {n0 : U32} {iter1 : std.collections.hash.set.IntoIte
     {i4 i5 : U32} {v : alloc.vec.Vec U32} {i6 : U32} {b1 b2 : Bool} {o : Option (alloc.sync.Arc env.Identity)} :
     ∀ (iter : core.slice.iter.Iter env.Rule) (input : parse.Input) res,
       inductive.validate_all_loop0_loop0 iter input n0 iter1 n1 decl i i1 i2 i3 rules b i4 i5 v i6 b1 b2 o =
-        ok res → ∀ inp', res = Sum.inl inp' → InMemoryArenaWF input.t.scope.nodes → DepClosed input →
+        Result.ok res → ∀ inp', res = Sum.inl inp' → TermStoreWF input.t.scope → DepClosed input →
         DepClosed inp' ∧ inp'.t = input.t ∧ inp'.env = input.env ∧ inp'.views = input.views ∧
         inp'.recording_deps = input.recording_deps ∧
-        (input.recording_deps = false → inp'.dep_graph = input.dep_graph) ∧
-        (∀ r ∈ sliceRest iter, ∀ c, ConstReach (arenaCell input.t.scope.nodes) r.rhs c → Declared input c) ∧
-        ∀ a : verified_arena.Arena expr_ast.Node, InMemoryArenaWF a → ArenaExtends a input.t.scope.nodes →
-          (∀ r ∈ sliceRest iter, ∃ raw, RawTermDenotes (arenaCell a) r.rhs raw) →
-          MarksBelow input (arenaLen a) → MarksBelow inp' (arenaLen a) := by
+        (input.recording_deps = false → inp'.stream_memo = input.stream_memo) ∧
+        (∀ r ∈ sliceRest iter, ∀ c, ConstReach (termCell input.t.scope) r.rhs c → Declared input c) ∧
+        ∀ a : scope_backend.Storage, TermStoreWF a → TermArenasExtend a input.t.scope →
+          (∀ r ∈ sliceRest iter, ∃ raw, RawTermDenotes (termCell a) r.rhs raw) →
+          MarksBelow input (termLen a) → MarksBelow inp' (termLen a) := by
   partial_induct inductive.validate_all_loop0_loop0
   intro loop ih iter input res h inp' hres hwf hdc
   obtain ⟨⟨o1, iter2⟩, hnext, h1⟩ := bind_eq_ok h
@@ -150,7 +204,7 @@ theorem validate_rules_deps {n0 : U32} {iter1 : std.collections.hash.set.IntoIte
       obtain ⟨hdc', ht', he', hv', hr', hdg', hall, hmk'⟩ :=
         ih iter2 input1 res h2 inp' hres (by rw [h1t]; exact hwf) hdc1
       refine ⟨hdc', ht'.trans h1t, he'.trans h1e, hv'.trans h1v, hr'.trans h1r,
-        fun h0 => (hdg' (h1r.trans h0)).trans (check_dependencies_dep_graph h0 hcd), fun r hr c hc => ?_,
+        fun h0 => (hdg' (h1r.trans h0)).trans (check_dependencies_memo h0 hcd), fun r hr c hc => ?_,
         fun a hwa hxa hroots hm => hmk' a hwa (by rw [h1t]; exact hxa)
           (fun r hr => hroots r (by rw [hcons]; exact List.mem_cons_of_mem _ hr))
           (MarksBelow.of_dep hwf hwa hdc hxa (hroots rule (by rw [hcons]; exact List.mem_cons_self)) hm hcd)⟩
@@ -159,93 +213,101 @@ theorem validate_rules_deps {n0 : U32} {iter1 : std.collections.hash.set.IntoIte
       · exact hreach c hc
       · exact (declared_congr h1v h1e).mp (hall r hr c (by rw [h1t]; exact hc))
 
+private theorem RawTermDenotes.child_raw' {nodes : Nat → Option expr_ast.Node} {e c : U32} {x : expr_ast.Node}
+    {raw : RawTerm} (h : RawTermDenotes nodes e raw) (hx : nodes e.val = some x) (hc : c ∈ nodeChildren x) :
+    ∃ rc, RawTermDenotes nodes c rc := by
+  cases h with
+  | app hn h1 h2 | lam hn h1 h2 | pi hn h1 h2 =>
+    rw [hn] at hx; cases hx
+    simp only [nodeChildren, List.mem_cons, List.not_mem_nil, or_false] at hc
+    rcases hc with rfl | rfl
+    exacts [⟨_, h1⟩, ⟨_, h2⟩]
+  | letE hn h1 h2 h3 =>
+    rw [hn] at hx; cases hx
+    simp only [nodeChildren, List.mem_cons, List.not_mem_nil, or_false] at hc
+    rcases hc with rfl | rfl | rfl
+    exacts [⟨_, h1⟩, ⟨_, h2⟩, ⟨_, h3⟩]
+  | proj hn h1 =>
+    rw [hn] at hx; cases hx
+    simp only [nodeChildren, List.mem_cons, List.not_mem_nil, or_false] at hc
+    subst hc; exact ⟨_, h1⟩
+  | _ => rename_i hn; rw [hn] at hx; cases hx; simp [nodeChildren] at hc
+
 /-- A constant named below a node of a smaller arena, in a larger one, is named below it in the smaller
 one when the node decodes there. -/
-theorem constReach_back {nb na : verified_arena.Arena expr_ast.Node} (hx : ArenaExtends nb na) :
-    ∀ {c n : U32}, ConstReach (arenaCell na) c n → ∀ {rc : RawTerm}, RawTermDenotes (arenaCell nb) c rc →
-      ConstReach (arenaCell nb) c n := by
+theorem constReach_back {nb na : scope_backend.Storage} (hx : TermArenasExtend nb na) :
+    ∀ {c n : U32}, ConstReach (termCell na) c n → ∀ {rc : RawTerm}, RawTermDenotes (termCell nb) c rc →
+      ConstReach (termCell nb) c n := by
   intro c n h
   induction h with
-  | here hxa hn =>
-    intro rc hr
-    obtain ⟨y, hy⟩ := rawTermDenotes_cell hr
-    have hy' := hx _ _ hy
-    rw [hxa] at hy'
-    cases hy'
-    exact .here hy hn
-  | child hxa hc _ ih =>
-    intro rc hr
-    obtain ⟨y, hy⟩ := rawTermDenotes_cell hr
-    have hy' := hx _ _ hy
-    rw [hxa] at hy'
-    cases hy'
-    obtain ⟨rd, hd⟩ := decode_child hr hy hc
-    exact .child hy hc (ih hd)
+  | here hn hm =>
+    intro raw hr
+    obtain ⟨y, hy⟩ : ∃ y, termCell nb _ = some y := by cases hr <;> exact ⟨_, ‹_›⟩
+    rw [hx.cells _ _ hy] at hn
+    cases hn
+    exact .here hy hm
+  | child hn hc _ ih =>
+    intro raw hr
+    obtain ⟨y, hy⟩ : ∃ y, termCell nb _ = some y := by cases hr <;> exact ⟨_, ‹_›⟩
+    rw [hx.cells _ _ hy] at hn
+    cases hn
+    obtain ⟨rc, hrc⟩ := RawTermDenotes.child_raw' hr hy hc
+    exact .child hy hc (ih hrc)
 
 /-- The dependency table in use stays closed when the node arena grows and every declared constant stays
 declared. -/
 theorem DepClosed.grow {a b : parse.Input} (h : DepClosed b) (hok : StoreOK b.t.u.levels b.t.scope)
-    (hx : ArenaExtends b.t.scope.nodes a.t.scope.nodes) (hdecl : ∀ n, Declared b n → Declared a n)
-    (hr : a.recording_deps = b.recording_deps) (ho : a.dep_graph.owner = b.dep_graph.owner)
+    (hx : TermArenasExtend b.t.scope a.t.scope) (hdecl : ∀ n, Declared b n → Declared a n)
+    (hr : a.recording_deps = b.recording_deps) (ho : a.stream_memo = b.stream_memo)
     (hd : a.dependencies = b.dependencies) : DepClosed a := by
   unfold DepClosed at h ⊢
   rw [hr, ho, hd]
   cases hrb : b.recording_deps
   · simp only [hrb, Bool.false_eq_true, ↓reduceIte] at h ⊢
-    refine ⟨fun u x hm hxa => ?_, fun u hm => ?_⟩
-    · rcases h.2 u hm with hin | ⟨y, hy⟩
-      · cases hin
-      · have hy' := hx _ _ hy
-        rw [hxa] at hy'
-        cases hy'
-        rcases h.1 u x hm hy with hin | ⟨h1, h2⟩
-        · cases hin
-        · exact .inr ⟨fun n hn => hdecl n (h1 n hn), h2⟩
-    · rcases h.2 u hm with hin | ⟨y, hy⟩
-      · cases hin
-      · exact .inr ⟨y, hx _ _ hy⟩
+    refine ⟨fun u x hm hxa => ?_, fun u hm => ?_, h.tail⟩
+    · rcases h.present u hm with hnil | ⟨y, hy⟩
+      · cases hnil
+      · have hyx := Option.some.inj ((hx.cells _ _ hy).symm.trans hxa)
+        subst x
+        rcases h.closed u y hm hy with hnil | ⟨hdeclared, hchildren⟩
+        · cases hnil
+        · exact .inr ⟨fun n hn => hdecl n (hdeclared n hn), hchildren⟩
+    · exact (h.present u hm).imp id (fun ⟨y, hy⟩ => ⟨y, hx.cells _ _ hy⟩)
   · simp only [hrb, ↓reduceIte] at h ⊢
     refine ⟨⟨fun u x hm hxa => ?_, fun u hm => ?_⟩, h.2⟩
-    · obtain ⟨y, hy⟩ := h.1.2 u hm
-      have hy' := hx _ _ hy
-      rw [hxa] at hy'
-      cases hy'
-      obtain ⟨h1, h2⟩ := h.1.1 u x hm hy
-      refine ⟨fun n hn => hdecl n (h1 n hn), fun c hc => ?_⟩
-      rcases h2 c hc with hc' | hc' | hc'
-      · exact .inl hc'
-      · cases hc'
-      · refine .inr (.inr fun n hrn => ?_)
-        obtain ⟨ru, hru⟩ := hok.terms.decodes u (arenaCell_some_lt hok.terms.nodesWF hy)
-        obtain ⟨rc, hrc⟩ := decode_child hru hy hc
-        exact hc' n (constReach_back hx hrn hrc)
-    · obtain ⟨y, hy⟩ := h.1.2 u hm
-      exact ⟨y, hx _ _ hy⟩
+    · rcases h.1.present u hm with hnil | ⟨y, hy⟩
+      · cases hnil
+      · have hyx := Option.some.inj ((hx.cells _ _ hy).symm.trans hxa)
+        subst x
+        rcases h.1.closed u y hm hy with hnil | ⟨hdeclared, hchildren⟩
+        · cases hnil
+        · exact .inr ⟨fun n hn => hdecl n (hdeclared n hn), hchildren⟩
+    · exact (h.1.present u hm).imp id (fun ⟨y, hy⟩ => ⟨y, hx.cells _ _ hy⟩)
 
-theorem ConstReach.mono {a b : verified_arena.Arena expr_ast.Node} (hx : ArenaExtends a b) {c n : U32}
-    (h : ConstReach (arenaCell a) c n) : ConstReach (arenaCell b) c n := by
+theorem ConstReach.mono {a b : scope_backend.Storage} (hx : TermArenasExtend a b) {c n : U32}
+    (h : ConstReach (termCell a) c n) : ConstReach (termCell b) c n := by
   induction h with
-  | here hxa hn => exact .here (hx _ _ hxa) hn
-  | child hxa hc _ ih => exact .child (hx _ _ hxa) hc ih
+  | here hxa hn => exact .here (hx.cells _ _ hxa) hn
+  | child hxa hc _ ih => exact .child (hx.cells _ _ hxa) hc ih
 
 /-- `inductive::validate_all`'s loop (`inductive.rs:820-836`): the type of every name it revisits, and every
 rule right-hand side of a recursor among them, names only constants declared in the input it starts from. -/
 theorem validate_all_loop_deps (hbv : BuiltinsValidateFrame) {rows : U32 → Option env.Decl} :
     ∀ (it : std.collections.hash.set.IntoIter U32 alloc.alloc.Global) (inp : parse.Input) res,
-      inductive.validate_all_loop0 it inp = ok res → res.1 = .Ok () →
+      inductive.validate_all_loop0 it inp = Result.ok res → res.1 = .Ok () →
       EnvRows inp.env rows → StoreOK inp.t.u.levels inp.t.scope → LevelArenaWF inp.t.u.levels → InstOK inp.t →
       DepClosed inp →
-      (res.2.recording_deps = inp.recording_deps ∧ (inp.recording_deps = false → res.2.dep_graph = inp.dep_graph)) ∧
+      (res.2.recording_deps = inp.recording_deps ∧ (inp.recording_deps = false → res.2.stream_memo = inp.stream_memo)) ∧
       DepClosed res.2 ∧
-      (∀ a : verified_arena.Arena expr_ast.Node, InMemoryArenaWF a → ArenaExtends a inp.t.scope.nodes →
-        (∀ n ∈ it.remaining, ∀ d, rows n = some d → (∃ raw, RawTermDenotes (arenaCell a) d.ty raw) ∧
+      (∀ a : scope_backend.Storage, TermStoreWF a → TermArenasExtend a inp.t.scope →
+        (∀ n ∈ it.remaining, ∀ d, rows n = some d → (∃ raw, RawTermDenotes (termCell a) d.ty raw) ∧
           ∀ np ni nm nmin rules k ind, d.kind = .Recursor np ni nm nmin rules k ind → ∀ r ∈ rules.val,
-            ∃ raw, RawTermDenotes (arenaCell a) r.rhs raw) →
-        MarksBelow inp (arenaLen a) → MarksBelow res.2 (arenaLen a)) ∧
+            ∃ raw, RawTermDenotes (termCell a) r.rhs raw) →
+        MarksBelow inp (termLen a) → MarksBelow res.2 (termLen a)) ∧
       ∀ n ∈ it.remaining, ∀ d, rows n = some d →
-        (∀ c, ConstReach (arenaCell inp.t.scope.nodes) d.ty c → Declared inp c) ∧
+        (∀ c, ConstReach (termCell inp.t.scope) d.ty c → Declared inp c) ∧
         ∀ np ni nm nmin rules k ind, d.kind = .Recursor np ni nm nmin rules k ind → ∀ r ∈ rules.val, ∀ c,
-          ConstReach (arenaCell inp.t.scope.nodes) r.rhs c → Declared inp c := by
+          ConstReach (termCell inp.t.scope) r.rhs c → Declared inp c := by
   partial_induct inductive.validate_all_loop0
   intro loop ih it inp res h hok hrows hsok hlw hinst hdc
   obtain ⟨⟨o, it1⟩, hnext, h⟩ := bind_eq_ok h
@@ -276,7 +338,7 @@ theorem validate_all_loop_deps (hbv : BuiltinsValidateFrame) {rows : U32 → Opt
   | Err e => cases Result.ok_injective h; cases hok
   | Ok u =>
   cases u
-  obtain ⟨h1t, h1e, h1v, h1r, hdc1, hreach1, -⟩ := dep_ok hsok.terms.nodesWF hdc hdep
+  obtain ⟨h1t, h1e, h1v, h1r, hdc1, hreach1, -⟩ := dep_ok hsok.terms.store hdc hdep
   try dsimp only at h
   obtain ⟨sk, hsk, h⟩ := bind_eq_ok h
   have hskr : ∀ q, sk = Sum.inr q → q.1 ≠ .Ok () := by
@@ -292,13 +354,13 @@ theorem validate_all_loop_deps (hbv : BuiltinsValidateFrame) {rows : U32 → Opt
     · cases Result.ok_injective hsk
   have hsk' : ∀ p, sk = Sum.inl p → DepClosed p.1 ∧ p.1.t = inp.t ∧ p.1.env = inp.env ∧
       p.1.views = inp.views ∧ p.1.recording_deps = input1.recording_deps ∧
-      (input1.recording_deps = false → p.1.dep_graph = input1.dep_graph) ∧ p.2 = ⟨xs⟩ ∧
+      (input1.recording_deps = false → p.1.stream_memo = input1.stream_memo) ∧ p.2 = ⟨xs⟩ ∧
       (∀ np ni nm nmin rules k ind, val.kind = .Recursor np ni nm nmin rules k ind → ∀ r ∈ rules.val, ∀ c,
-        ConstReach (arenaCell inp.t.scope.nodes) r.rhs c → Declared inp c) ∧
-      ∀ a : verified_arena.Arena expr_ast.Node, InMemoryArenaWF a → ArenaExtends a inp.t.scope.nodes →
+        ConstReach (termCell inp.t.scope) r.rhs c → Declared inp c) ∧
+      ∀ a : scope_backend.Storage, TermStoreWF a → TermArenasExtend a inp.t.scope →
         (∀ np ni nm nmin rules k ind, val.kind = .Recursor np ni nm nmin rules k ind → ∀ r ∈ rules.val,
-          ∃ raw, RawTermDenotes (arenaCell a) r.rhs raw) →
-        MarksBelow input1 (arenaLen a) → MarksBelow p.1 (arenaLen a) := by
+          ∃ raw, RawTermDenotes (termCell a) r.rhs raw) →
+        MarksBelow input1 (termLen a) → MarksBelow p.1 (termLen a) := by
     intro p hp
     subst hp
     split at hsk
@@ -311,7 +373,7 @@ theorem validate_all_loop_deps (hbv : BuiltinsValidateFrame) {rows : U32 → Opt
           at hit2
         cases Result.ok_injective hit2
         obtain ⟨hdc2, ht2, he2, hv2, hr2, hdg2, hall, hmk2⟩ :=
-          validate_rules_deps _ _ _ hs1 _ rfl (by rw [h1t]; exact hsok.terms.nodesWF) hdc1
+          validate_rules_deps _ _ _ hs1 _ rfl (by rw [h1t]; exact hsok.terms.store) hdc1
         refine ⟨hdc2, ht2.trans h1t, he2.trans h1e, hv2.trans h1v, hr2, hdg2, rfl,
           fun np ni nm nmin rules' k ind hk' r hr c hc => ?_,
           fun a hwa hxa hroots hm => hmk2 a hwa (by rw [h1t]; exact hxa)
@@ -322,16 +384,17 @@ theorem validate_all_loop_deps (hbv : BuiltinsValidateFrame) {rows : U32 → Opt
       · cases Result.ok_injective hsk
     · rename_i hne
       cases Result.ok_injective hsk
-      exact ⟨hdc1, h1t, h1e, h1v, rfl, fun _ => rfl, rfl, fun np ni nm nmin rules k ind hk' => absurd hk' (hne _ _ _ _ _ _ _),
-        fun _ _ _ _ hm => hm⟩
+      exact ⟨hdc1, h1t, h1e, h1v, rfl, fun _ => rfl, rfl,
+        fun np ni nm nmin rules k ind hk' => absurd hk' (hne _ _ _ _ _ _ _), fun _ _ _ _ hm => hm⟩
   split at h
   · rename_i p
     obtain ⟨input2, iter2⟩ := p
     obtain ⟨hdc2, ht2, he2, hv2, hr2, hdg2, hiter, hrules, hmk2⟩ := hsk' _ rfl
     subst hiter
     simp only [Aeneas.Std.uncurry_apply_pair] at h
+    obtain ⟨ctx3, hcap, h⟩ := bind_eq_ok h
     obtain ⟨⟨r2, t2⟩, hval, h⟩ := bind_eq_ok h
-    simp only [Aeneas.Std.uncurry_apply_pair] at h
+    simp only [Aeneas.Std.uncurry_apply_pair] at h hval
     cases r2 with
     | Err e => cases Result.ok_injective h; cases hok
     | Ok _ =>
@@ -342,16 +405,16 @@ theorem validate_all_loop_deps (hbv : BuiltinsValidateFrame) {rows : U32 → Opt
       DepClosed.grow hdc2 (by rw [ht2]; exact hsok) hxN3 (fun n hn => (declared_congr rfl rfl).mpr hn) rfl rfl rfl
     obtain ⟨⟨hrR, hdgR⟩, hdcR, hmkR, hrest⟩ :=
       ih _ _ _ h hok (show EnvRows input2.env rows by rw [he2]; exact hrows) hok3 hlw3 hinst3 hdc3
-    have hx' : ArenaExtends inp.t.scope.nodes t2.scope.nodes := by rw [← ht2]; exact hxN3
+    have hx' : TermArenasExtend inp.t.scope t2.scope := by rw [← ht2]; exact hxN3
     have hD : ∀ c, Declared ({ input2 with t := t2 } : parse.Input) c → Declared inp c := fun c hc =>
       (declared_congr hv2 he2).mp ((declared_congr rfl rfl).mp hc)
     have hxmem : x ∈ it.remaining := by rw [hrem]; exact List.mem_cons_self
     refine ⟨⟨hrR.trans (hr2.trans h1r), fun h0 => (hdgR (hr2.trans (h1r.trans h0))).trans
-        ((hdg2 (h1r.trans h0)).trans (check_dependencies_dep_graph h0 hdep))⟩,
+        ((hdg2 (h1r.trans h0)).trans (check_dependencies_memo h0 hdep))⟩,
       hdcR, fun a hwa hxa hroots hm => hmkR a hwa (hxa.trans hx')
       (fun n hn d hd => hroots n (by rw [hrem]; exact List.mem_cons_of_mem _ hn) d hd)
       (hmk2 a hwa hxa (hroots x hxmem val hrx).2
-        (MarksBelow.of_dep hsok.terms.nodesWF hwa hdc hxa (hroots x hxmem val hrx).1 hm hdep)), ?_⟩
+        (MarksBelow.of_dep hsok.terms.store hwa hdc hxa (hroots x hxmem val hrx).1 hm hdep)), ?_⟩
     intro n hn d hd
     simp only [hrem, List.mem_cons] at hn
     rcases hn with rfl | hn
@@ -368,13 +431,13 @@ theorem validate_all_loop_deps (hbv : BuiltinsValidateFrame) {rows : U32 → Opt
 right-hand side of a recursor among them, names only constants declared in the input it starts from. -/
 theorem validate_all_deps (hbv : BuiltinsValidateFrame) {inp inp' : parse.Input} {rows : U32 → Option env.Decl}
     {used : std.collections.hash.set.HashSet U32 rustc_hash.FxBuildHasher alloc.alloc.Global}
-    (h : inductive.validate_all inp used = ok (.Ok (), inp')) (hrows : EnvRows inp.env rows)
+    (h : inductive.validate_all inp used = Result.ok (.Ok (), inp')) (hrows : EnvRows inp.env rows)
     (hok : StoreOK inp.t.u.levels inp.t.scope) (hlw : LevelArenaWF inp.t.u.levels) (hinst : InstOK inp.t)
     (hdc : DepClosed inp) :
     ∀ n, SetMem used n → ∀ d, rows n = some d →
-      (∀ c, ConstReach (arenaCell inp.t.scope.nodes) d.ty c → Declared inp c) ∧
+      (∀ c, ConstReach (termCell inp.t.scope) d.ty c → Declared inp c) ∧
       ∀ np ni nm nmin rules k ind, d.kind = .Recursor np ni nm nmin rules k ind → ∀ r ∈ rules.val, ∀ c,
-        ConstReach (arenaCell inp.t.scope.nodes) r.rhs c → Declared inp c := by
+        ConstReach (termCell inp.t.scope) r.rhs c → Declared inp c := by
   unfold inductive.validate_all
     std.collections.hash.set.HashSet.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter at h
   simp only [bind_ok] at h
@@ -387,14 +450,14 @@ only nodes below the length of an arena in which the types and rule right-hand s
 `used` decode. -/
 theorem validate_all_dep_marks (hbv : BuiltinsValidateFrame) {inp inp' : parse.Input} {rows : U32 → Option env.Decl}
     {used : std.collections.hash.set.HashSet U32 rustc_hash.FxBuildHasher alloc.alloc.Global}
-    (h : inductive.validate_all inp used = ok (.Ok (), inp')) (hrows : EnvRows inp.env rows)
+    (h : inductive.validate_all inp used = Result.ok (.Ok (), inp')) (hrows : EnvRows inp.env rows)
     (hok : StoreOK inp.t.u.levels inp.t.scope) (hlw : LevelArenaWF inp.t.u.levels) (hinst : InstOK inp.t)
     (hdc : DepClosed inp) :
-    DepClosed inp' ∧ ∀ a : verified_arena.Arena expr_ast.Node, InMemoryArenaWF a → ArenaExtends a inp.t.scope.nodes →
-      (∀ n, SetMem used n → ∀ d, rows n = some d → (∃ raw, RawTermDenotes (arenaCell a) d.ty raw) ∧
+    DepClosed inp' ∧ ∀ a : scope_backend.Storage, TermStoreWF a → TermArenasExtend a inp.t.scope →
+      (∀ n, SetMem used n → ∀ d, rows n = some d → (∃ raw, RawTermDenotes (termCell a) d.ty raw) ∧
         ∀ np ni nm nmin rules k ind, d.kind = .Recursor np ni nm nmin rules k ind → ∀ r ∈ rules.val,
-          ∃ raw, RawTermDenotes (arenaCell a) r.rhs raw) →
-      MarksBelow inp (arenaLen a) → MarksBelow inp' (arenaLen a) := by
+          ∃ raw, RawTermDenotes (termCell a) r.rhs raw) →
+      MarksBelow inp (termLen a) → MarksBelow inp' (termLen a) := by
   unfold inductive.validate_all
     std.collections.hash.set.HashSet.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter at h
   simp only [bind_ok] at h
@@ -409,11 +472,11 @@ theorem validate_all_dep_marks (hbv : BuiltinsValidateFrame) {inp inp' : parse.I
 and outside it the dependency graph. -/
 theorem validate_all_frame (hbv : BuiltinsValidateFrame) {inp inp' : parse.Input} {rows : U32 → Option env.Decl}
     {used : std.collections.hash.set.HashSet U32 rustc_hash.FxBuildHasher alloc.alloc.Global}
-    (h : inductive.validate_all inp used = ok (.Ok (), inp')) (hrows : EnvRows inp.env rows)
+    (h : inductive.validate_all inp used = Result.ok (.Ok (), inp')) (hrows : EnvRows inp.env rows)
     (hok : StoreOK inp.t.u.levels inp.t.scope) (hlw : LevelArenaWF inp.t.u.levels) (hinst : InstOK inp.t)
     (hdc : DepClosed inp) :
     DepClosed inp' ∧ inp'.recording_deps = inp.recording_deps ∧
-      (inp.recording_deps = false → inp'.dep_graph = inp.dep_graph) := by
+      (inp.recording_deps = false → inp'.stream_memo = inp.stream_memo) := by
   unfold inductive.validate_all
     std.collections.hash.set.HashSet.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter at h
   simp only [bind_ok] at h
@@ -454,7 +517,7 @@ theorem declared_of_rows {a b : parse.Input} {rows : U32 → Option env.Decl} (h
   refine ⟨d', ?_⟩
   unfold parse.views.Input.get_dependency at h ⊢
   obtain ⟨r, hvis, h⟩ := bind_eq_ok h
-  have hvis' : parse.views.Input.check_dependency_visibility b n = ok r := by
+  have hvis' : parse.views.Input.check_dependency_visibility b n = Result.ok r := by
     cases r with
     | Ok u =>
       unfold parse.views.Input.check_dependency_visibility at hvis ⊢
@@ -470,6 +533,12 @@ theorem declared_of_rows {a b : parse.Input} {rows : U32 → Option env.Decl} (h
   cases r with
   | Ok u => rw [hvis', bind_ok]; exact (env_get_rows hr n d').mpr hd'
   | Err _ => cases Result.ok_injective h
+
+theorem DepFields.marksBelow {a b : parse.Input} {N : Nat} (hd : DepFields a b) (h : MarksBelow b N) :
+    MarksBelow a N := fun u hu => h u (by
+  unfold DepMarked at hu ⊢
+  rw [hd.2.1, hd.2.2.1, hd.2.2.2] at hu
+  exact hu)
 
 #print axioms declared_of_rows
 #print axioms validate_all_deps

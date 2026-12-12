@@ -46,7 +46,9 @@ vmfile=${PROBE_VMS:?}/${PROBE_SLOT:?}
 id=$(cat "$vmfile" 2> /dev/null || true)
 if [ -z "$id" ] || ! vm_state "$id" > /dev/null 2>&1; then
   made=$SECONDS
-  id=$(vm_new xlarge "leap-probe-$(basename "$(dirname "$(dirname "$out")")")-$PROBE_SLOT" 21600 2>> "$out/vm.log") || exit 1
+  # Named for its bisection (validate-bisect.py, this script's parent): a VM whose bisection is gone is reaped
+  # (lib.sh's stateless_reap).
+  id=$(vm_new xlarge "leap-probe-$(basename "$(dirname "$(dirname "$out")")")-$PROBE_SLOT-$PPID" 21600 2>> "$out/vm.log") || exit 1
   sync_shared "$id" "$SHARED_PINNED" >> "$out/vm.log" 2>&1 || { bo delete "$id" --yes > /dev/null || true; exit 1; }
   echo "$id" > "$vmfile"
   say "waited $((SECONDS - made)) s for a probe VM" 2>> "$out/vm.log"

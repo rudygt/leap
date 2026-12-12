@@ -1,7 +1,8 @@
-import Lean
+import ReleaseAudit.Dependencies
 import Kernel
+import Lean.Elab.PreDefinition.PartialFixpoint.Eqns
 
-open Lean
+open Lean Elab ReleaseAudit
 
 /-- Statement entry points and observers for M1 (public API + EndStatement observers). -/
 def m1EntryPoints : List Name :=
@@ -18,6 +19,8 @@ def m1EntryPoints : List Name :=
   , `Kernel.check.check_declaration
   , `Kernel.check.check_typed
   , `Kernel.native.authorized
+  -- The work the checking pool runs: called only from the opaque pool.
+  , `Kernel.parse.Work.run
   ]
 
 /-- Additional M2–M3 statement entry points (transactions + queries). -/
@@ -31,74 +34,15 @@ def m2m3EntryPoints : List Name :=
   , `Kernel.parse.query.Input.is_def_eq_under
   ]
 
-/-- Index all `Kernel.*` closure invocation methods (`*.call_once`, `*.call_mut`, `*.call`)
-by their enclosing closure type prefix, so callbacks passed to higher-order externals
-(`catch_unwind`, `catch_worker`, `checkers.run`, `OnceLock.get_or_init`) are discovered
-mechanically from the environment rather than hand-listed. -/
-def buildClosureMethodIndex (env : Environment) : Std.HashMap String (Array Name) := Id.run do
-  let mut idx : Std.HashMap String (Array Name) := {}
-  for (n, _) in env.constants.map₁.toList do
-    let s := n.toString
-    if s.startsWith "Kernel." &&
-        (s.endsWith ".call_once" || s.endsWith ".call_mut" || s.endsWith ".call") then
-      match s.splitOn ".Insts." with
-      | prefixStr :: _ :: _ =>
-        let cur := idx.getD prefixStr #[]
-        idx := idx.insert prefixStr (cur.push n)
-      | _ => pure ()
-  return idx
-
-/-- Walk the elaborated Lean environment from `roots`, recording:
-  - BFS parent map (`node -> Option parent`)
-  - All direct dependency edges `(caller, callee)` for reachable constants.
-When `followCallbacks = true`, reaching any closure type `T` also enqueues every
-`T.Insts.*.call_{once,mut}` method present in the environment. -/
-def walkEnv (env : Environment) (closureIdx : Std.HashMap String (Array Name))
-    (roots : List Name) (followCallbacks : Bool) :
-    Std.HashMap Name (Option Name) × Array (Name × Name) := Id.run do
-  let mut parent : Std.HashMap Name (Option Name) := {}
-  let mut edges : Array (Name × Name) := #[]
-  let mut queue : Array Name := #[]
-  for r in roots do
-    if env.contains r && !parent.contains r then
-      parent := parent.insert r none
-      queue := queue.push r
-  let mut head : Nat := 0
-  while h : head < queue.size do
-    let u := queue[head]
-    head := head + 1
-    if let some ci := env.find? u then
-      let mut deps : NameSet := {}
-      deps := ci.type.foldConsts deps (fun c s => s.insert c)
-      if let some val := ci.value? (allowOpaque := true) then
-        deps := val.foldConsts deps (fun c s => s.insert c)
-      match ci with
-      | .inductInfo ii =>
-        for ctor in ii.ctors do
-          deps := deps.insert ctor
-      | _ => pure ()
-      if followCallbacks then
-        if let some methods := closureIdx[u.toString]? then
-          for m in methods do
-            deps := deps.insert m
-      for d in deps do
-        edges := edges.push (u, d)
-        if !parent.contains d then
-          parent := parent.insert d (some u)
-          queue := queue.push d
-  return (parent, edges)
-
-def modNameOf (env : Environment) (n : Name) : Name :=
-  match env.getModuleIdxFor? n with
-  | some idx => env.allImportedModuleNames[idx.toNat]!
-  | none => .anonymous
+def isLinkedModel (modName : Name) : Bool :=
+  modName.toString.startsWith "KernelModel." || modName == `Kernel.TypesExternal || modName == `Kernel.FunsExternal
 
 def isTrackedExternal (env : Environment) (n : Name) : Bool :=
   match env.find? n with
   | some (.axiomInfo _) =>
     n != `propext && n != `Classical.choice && n != `Quot.sound
   | some (.opaqueInfo _) => true
-  | _ => (modNameOf env n).toString.startsWith "KernelModel."
+  | _ => isLinkedModel (modNameOf env n)
 
 def transitiveAxOps (env : Environment) (root : Name) : Array Name := Id.run do
   let mut visited : NameSet := {}
@@ -131,14 +75,25 @@ def transitiveAxOps (env : Environment) (root : Name) : Array Name := Id.run do
 def dumpClosure (env : Environment) (closureIdx : Std.HashMap String (Array Name))
     (label : String) (roots : List Name) (followCallbacks : Bool)
     (emitUses : Bool) : IO Unit := do
+  for root in roots do
+    unless env.contains root do throw (IO.userError s!"missing inventory root {root}")
   let (parent, edges) := walkEnv env closureIdx roots followCallbacks
+  if followCallbacks then
+    if let .error message := checkNativeReferenceExclusion label parent then
+      throw (IO.userError message)
+    let some info := PartialFixpoint.eqnInfoExt.find? env `Kernel.native.verify
+      | throw (IO.userError "missing native verifier fixpoint")
+    unless info.declNames.contains `Kernel.native.authorized &&
+        parent.contains info.declNameNonRec &&
+        edges.contains (info.declNameNonRec, `Kernel.native.Verifier.op) do
+      throw (IO.userError s!"{label} does not reach the verifier's schema check through its mutual body")
+    IO.println s!"EXCLUSION\t{label}\tKernel.native.reference\tKernel.native.Reference\t{info.declNameNonRec} -> Kernel.native.Verifier.op"
   let mut axioms : Array (Name × Name × String) := #[]
   let mut opaques : Array (Name × Name × String) := #[]
   let mut modelDefs : Array (Name × Name × String) := #[]
   for (n, pOpt) in parent.toList do
     if let some ci := env.find? n then
       let modName := modNameOf env n
-      let modStr := modName.toString
       let via := match pOpt with | some p => p.toString | none => "<ROOT>"
       match ci with
       | .axiomInfo _ =>
@@ -147,7 +102,7 @@ def dumpClosure (env : Environment) (closureIdx : Std.HashMap String (Array Name
       | .opaqueInfo _ =>
         opaques := opaques.push (n, modName, via)
       | _ =>
-        if modStr.startsWith "KernelModel." then
+        if isLinkedModel modName then
           modelDefs := modelDefs.push (n, modName, via)
   let axiomsSorted := axioms.qsort (fun a b => a.1.toString < b.1.toString)
   let opaquesSorted := opaques.qsort (fun a b => a.1.toString < b.1.toString)

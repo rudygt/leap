@@ -52,11 +52,10 @@ theorem derives_sound {W : World} {g : GenContextC} {Δ : Ctx} {f : Form}
   | strCons d1 h2 h3 h4 h5 h6 h7 d2 d3 d4 d5 _ ih1 _ _ _ _ ih6 =>
     exact sound_strCons hkm d1 ih1 h2 h3 h4 h5 h6 h7 d2 d3 d4 d5 ih6
   | strCtor h1 _ h3 h4 _ ih1 ih2 => exact sound_strCtor hkm h1 ih1 h3 h4 ih2
-  | stringIO h1 h2 => exact sound_stringIO hkm h1 h2
+  | @stringIO Δ _ _ _ h1 h2 h3 =>
+    have hf := sound_stringFullSchema (Δ := Δ) hkm h1 h2 h3
+    exact ⟨hf.1, hf.2.1, fun h => nomatch h⟩
   | stringFullSchema h1 h2 h3 => exact sound_stringFullSchema hkm h1 h2 h3
-  | stringFull h1 h2 h3 h4 h5 h6 d1 h8 h9 d2 d3 _ _ ih1 _ ih3 ih4 ih5 =>
-    have hf := sound_stringFull hkm h1 h2 h3 h4 h5 h6 d1 ih1 h8 h9 d2 d3 ih3 ih4 ih5
-    exact ⟨hf.1, (sound_stringIO hkm h2 h3).2.1, fun _ => hf.2.2⟩
   | asNatLit _ ih => exact sound_asNatLit ih
   | asNatZero _ h2 ih => exact sound_asNatZero ih h2
   | asNatSucc _ h2 _ ih1 ih2 => exact sound_asNatSucc ih1 h2 ih2

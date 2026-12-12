@@ -6,6 +6,8 @@
 
 Rust references are to `kernel/src` at `3cedaf4a3f`. The conclusions are the physical evidence and the judgments at the selected source predecessors of the [module interface](module-interface.md). A section consists of four interrelated tables. Replaying a section changes the declaration keys, and equal terms can acquire different pool indices. The unit of logical admission is a submission or imported block. A directory row can denote one public role of that block.
 
+The source and codec obligations below are for the selection-based module interface. In the stateful theorem the writer supplies `SectionOf` and `Encodes`, and a successful receiver supplies `RefsInstalled` and `Realized`. A failed replay must recover the flushed pre-open state even on arbitrary bytes. [Source obligations for module import and publication](stateful-layer-m6.md#52-named-simulation-lemmas-uniform-34-shape)
+
 ## Captures, ownership and marks
 
 Strengthen the physical induction of the session refinement to remember, at each receiver epoch and mark, its module ordinal/name maps, ordered parents, closures, base prefix, optional current ordinal, native identities, registry, owners, fresh-row counter, repeated display names and their ordered copies, and installed blocks. Remember the effective mask as pairs of the physical key and original row. Store the local resolutions, mints, spelling table, and checking context with each job at its capture. These can be different at two observations with the same settled cut. On rollback identify a restored occurrence by its saved installation event. This works even if a later installation reuses the number of an arena cell or a local declaration row.

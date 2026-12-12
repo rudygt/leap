@@ -21,10 +21,10 @@ open Aeneas Aeneas.Std Result Kernel Leap.Refinement.Fixpoint Leap.Refinement.Le
 namespace Layered.Nbe.Physical
 
 private def ApplyResult (W : World) (G : Ghost) (Δ : Ctx) (en en' : nbe.Engine)
-    (f a : nbe.V) (vf va : CVal) (r : core.result.Result nbe.V nbe.Failure) : Prop :=
+    (f a : nbe.V) (vf va : CVal) (r : core.result.Result nbe.V nbe.Fail) : Prop :=
   ∃ G', EnginePost W G Δ en en' G' ∧
     match r with
-    | .Err _ => True
+    | .Err f => FailureIn W G' Δ en' f
     | .Ok out =>
       ∃ vr, ReadsVal (EngineRd en') out vr ∧
         ScopedBy (fun k => vf.Below k ∧ va.Below k) vr ∧
@@ -84,7 +84,7 @@ private theorem evalOrigin_refines_join {W : World} {Δ : Ctx} {H : Handles}
 
 private theorem apply_neutral_ok {W G Δ} {en en' : nbe.Engine}
     {f a : nbe.V} {hd : nbe.Head} {sp : U32} {ch : CHead} {args : List CVal}
-    {bvs : List nbe.V} {va : CVal} {r : core.result.Result nbe.V nbe.Failure}
+    {bvs : List nbe.V} {va : CVal} {r : core.result.Result nbe.V nbe.Fail}
     (hinv : Inv W G Δ en)
     (hsv : (EngineRd en).slotVal f = some (.Neutral hd sp))
     (hh : Reads (EngineRd en) .head hd ch)
@@ -176,6 +176,7 @@ theorem apply_step {W : World} {fs : Proof.Core.Functions}
                 have hns : W.known.nat_succ = some n := by
                   rw [← hinv.world.known]; exact (hbIff.mp rfl).symm
                 obtain ⟨v2, hv2, h⟩ := bind_eq_ok h
+                simp only [hv2, bind_ok] at h
                 obtain ⟨o, ho, h⟩ := bind_eq_ok h
                 cases o with
                 | some bu0 =>
@@ -258,48 +259,35 @@ theorem apply_step {W : World} {fs : Proof.Core.Functions}
     | @lam _ _ _ _ σ hv hσ =>
       rw [hsv] at hv; cases hv
       obtain ⟨hlamUs, _, hlamFree⟩ := hinv.closureOrigin.1 f d env1 body (.inl hsv)
-      obtain ⟨⟨env2, self1⟩, hext, h⟩ := bind_eq_ok h
-      obtain ⟨G1, hp1, hσ2, hGenv2⟩ := Inv.of_extend hinv hσ hreadA (hlamUs Δ hallowF) hallowA hext
       have hfa := LocalOrigin.join_allows_refines hallowF hallowA
-      have hGf1 : G1.handles.val f = G.handles.val f := hp1.ghost.vals f _ hsv
-      have hGa1 : G1.handles.val a = G.handles.val a := hp1.ghost.valOrigin hreadA
-      have hGenv1 : G1.handles.env env1 = G.handles.env env1 := hp1.ghost.envOrigin hσ
-      have hGenv2' : UsableBy ((G1.handles.env env1).join (G1.handles.val a)) (G1.handles.env env2) := by
-        rw [hGenv1, hGa1]; exact hGenv2
-      have hlamUs1 : UsableBy (G1.handles.val f) (G1.handles.env env1) := by
-        rw [hGf1, hGenv1]; exact hlamUs
-      have hlamFree1 : HasFree W body → ∃ c, G1.handles.val f = .dependent c := by
-        rw [hGf1]; exact hlamFree
-      have hevRef : (evalOrigin W Δ G1.handles env2 body).Refines ((G.handles.val f).join (G.handles.val a)) := by
-        rw [← hGf1, ← hGa1]
-        exact evalOrigin_refines_join (hGf1.symm ▸ hallowF) (hGa1.symm ▸ hallowA)
-          hlamUs1 hlamFree1 hGenv2'
-      have hallowEnv2 : (G1.handles.env env2).Allows Δ :=
-        hGenv2 Δ (LocalOrigin.join_allows_refines (hlamUs Δ hallowF) hallowA).1
-      have hbel2 : (σ.push va).Below self1.d.val :=
-        hp1.sameD.symm ▸ CEnv.Below.push (CVal.Below.lam_inv hbelF) hbelA
-      obtain ⟨G2, hp2, hevOut⟩ := hc.eval hp1.inv hσ2 hbel2 hallowEnv2 h
-      have hp12 := hp1.trans hp2
+      obtain ⟨sl, hsl, h⟩ := bind_eq_ok h
+      have hslVal : sl.val = [a] := by
+        rw [← Result.ok_injective hsl]; simp [Array.to_slice, Array.make]
+      obtain ⟨G2, hp2, hevOut⟩ := hc.eval_under_args (o := (G.handles.val f).join (G.handles.val a))
+        (as_ := [va]) hinv hσ (CVal.Below.lam_inv hbelF) (by rw [hslVal]; exact .cons hreadA .nil)
+        (by intro x hx; simp at hx; subst hx; exact hbelA) hfa.1 (hlamUs.trans hfa.2.1)
+        (by intro u hu; rw [hslVal] at hu; simp at hu; subst hu; exact hfa.2.2)
+        (fun hf => by
+          obtain ⟨c, hcp⟩ := hlamFree hf
+          exact ⟨c, by rw [hcp]; cases G.handles.val a <;> rfl⟩) h
       cases r with
-      | Err e0 => exact ⟨G2, hp12, trivial⟩
+      | Err e0 => exact ⟨G2, hp2, (by receipt)⟩
       | Ok out =>
         obtain ⟨vr, hvr, hsc, hu, hev⟩ := hevOut
-        have hevOrig2 : evalOrigin W Δ G2.handles env2 body = evalOrigin W Δ G1.handles env2 body := by
-          unfold evalOrigin
-          rw [hp2.ghost.envOrigin hσ2]
-        rw [hevOrig2] at hu hev
-        refine ⟨G2, hp12, vr, hvr, ?_, hu.trans hevRef, ?_⟩
+        refine ⟨G2, hp2, vr, hvr, ?_, hu, ?_⟩
         · intro k ⟨hfB, haB⟩
           cases hfB with
           | lam hσB => exact hsc k (CEnv.Below.push hσB haB)
         · intro Δ' hcur hΔ'
-          exact .beta (hev Δ' hcur (hevRef Δ' hΔ'))
+          exact .beta (hev Δ' hcur hΔ')
     | sort hv | nat hv | str hv | neutral hv _ _ | pi hv _ | lamType hv _ _ | unused hv =>
       rw [hsv] at hv; cases hv
   | «Sort» _ | Nat _ | Str _ | Pi _ _ _ | LamType _ _ _ | Unused =>
     obtain ⟨_, _, h⟩ := bind_eq_ok h
-    obtain ⟨_, _, h⟩ := bind_eq_ok h
+    obtain ⟨⟨f1, self1⟩, hdiag, h⟩ := bind_eq_ok h
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-    exact ⟨G, EnginePost.refl hinv, trivial⟩
+    exact ⟨G, EnginePost.of_diagnostic hinv hdiag, diagnostic_failureOK (by
+      simp only [KindAt, ExprAt]
+      exact ⟨⟨vf, hreadF, hbelF, hallowF⟩, ⟨va, hreadA, hbelA, hallowA⟩⟩) hdiag⟩
 
 end Layered.Nbe.Physical

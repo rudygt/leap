@@ -447,7 +447,7 @@ theorem Inductive.PublicSound.propInd {ζ : Sigs} {E : Env ζ} {ι : IndSig}
   intro s vis v hvis hv
   let ε := m.atoms
   let I := (E.get η).block
-  obtain ⟨ζ₁, E₁, I₁, pre₁, hη_eq, hE₁, hI₁⟩ := hE.inductiveWF η
+  obtain ⟨ζ₁, E₁, I₁, pre₁, hη_eq, hE₁, hI₁, -, -⟩ := hE.inductiveWF η
   have hI_eq : I = I₁.map ((Sigs.Prefix.step (sig := .inductive ι) .refl) ≫ pre₁.sigs) := by
     have h1 := Env.get_map pre₁ (Head.here (sig := .inductive ι))
     rw [← hη_eq] at h1
@@ -770,7 +770,7 @@ theorem Inductive.PublicSound.propInd {ζ : Sigs} {E : Env ζ} {ι : IndSig}
           let pre_all : E₁.as ⟶ E.as := Env.Prefix.step .refl ≫ pre₁
           have hpre_sigs : pre_all.sigs = Sigs.Prefix.step .refl ≫ pre₁.sigs :=
             Env.forget.map_comp _ _
-          have hti := Defeq.instLevel ls (((hI₁.ctors s₀ c).targetIndices i).map pre_all)
+          have hti := Defeq.instLevel ls (Defeq.map pre_all ((hI₁.ctors s₀ c).targetIndices i))
           have hE_sem := hsoundE hti (Fin.append vps vfds) (by
             have hctx_eq : ((I₁.params ++ (I₁.ctors s₀ c).ordinaryTele).map pre_all.sigs){ls} =
                 (I.params ++ (I.ctors s₀ c).ordinaryTele){ls} := by
@@ -1192,7 +1192,7 @@ theorem Inductive.PublicSound.propInd {ζ : Sigs} {E : Env ζ} {ι : IndSig}
             (Ctx.denote ε ![] (E.allIndexTele η ls (.inr a) .var))
             (Fin.append vps vis_t) := by
           rw [reachable_allIndexTele_iff]
-          obtain ⟨ζ₂, E₂, I₂, pre₂, hauxH_eq, _, hI₂⟩ := hE.inductiveWF aux.head
+          obtain ⟨ζ₂, E₂, I₂, pre₂, hauxH_eq, _, hI₂, -, -⟩ := hE.inductiveWF aux.head
           have hI_a_eq : I_a = I₂.map ((Sigs.Prefix.step (sig := .inductive aux.containerSig) .refl) ≫ pre₂.sigs) := by
             have h1 := Env.get_map pre₂ (Head.here (sig := .inductive aux.containerSig))
             rw [← hauxH_eq] at h1
@@ -1205,7 +1205,7 @@ theorem Inductive.PublicSound.propInd {ζ : Sigs} {E : Env ζ} {ι : IndSig}
           let pre_a : E₂.as ⟶ E.as := Env.Prefix.step .refl ≫ pre₂
           have hpre_a_sigs : pre_a.sigs = Sigs.Prefix.step .refl ≫ pre₂.sigs :=
             Env.forget.map_comp _ _
-          have hti := Defeq.instLevel ls_a (((hI₂.ctors aux.sort c').targetIndices i').map pre_a)
+          have hti := Defeq.instLevel ls_a (Defeq.map pre_a ((hI₂.ctors aux.sort c').targetIndices i'))
           have hE_sem := hsoundE hti (Fin.append vps_a vfds_a) (by
             have hctx_eq : ((I₂.params ++ (I₂.ctors aux.sort c').ordinaryTele).map pre_a.sigs){ls_a} =
                 (I_a.params ++ (I_a.ctors aux.sort c').ordinaryTele){ls_a} := by

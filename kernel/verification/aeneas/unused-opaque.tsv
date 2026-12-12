@@ -1,0 +1,11 @@
+# The opaque in-house declarations no statement root reaches: kind, Charon path ({impl} stands for an impl or a
+# monomorphised instance), Lean name in FunsExternal. check-opaque-sources.py reads the first two columns;
+# gen-host-graph.py checks each Lean name unreached (Host/Unreached.lean) and that the image translates no other
+# declaration under these paths.
+fun	leap_kernel::main	main
+fun	leap_kernel::ingest::blocks	ingest.blocks
+fun	leap_kernel::ingest::blocks::{impl}	ingest.blocksT0read_innerclosure
+fun	leap_kernel::parse::{impl}::fast_lines_block	parse.Input.fast_lines_block
+fun	leap_kernel::parse::{impl}::fast_line_other	parse.Input.fast_line_other
+fun	leap_kernel::snapshot::path	snapshot.path
+fun	leap_kernel::limits::with_limits	limits.with_limits

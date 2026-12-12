@@ -11,37 +11,14 @@ and induction hypotheses are built from them by binding the locals they mention.
 
 set_option autoImplicit false
 
-open Aeneas Aeneas.Std Result Kernel Leap.EndStatement Leap.Refinement.Terms Layered.Terms Layered.Nbe
+open Aeneas Aeneas.Std Result Kernel
+open Leap.EndStatement hiding World
+open Leap.Refinement.Terms Layered.Terms Layered.Nbe
 open Layered.Nbe.Physical
 
 namespace Layered.Check
 
 /-! ### Free locals of raw terms -/
-
-theorem freeIn_foldl_app {i : U32} : ∀ {xs : List RawTerm} {f : RawTerm}, FreeIn i (xs.foldl .app f) →
-    FreeIn i f ∨ ∃ x ∈ xs, FreeIn i x
-  | [], _, h => .inl h
-  | x :: xs, f, h => by
-    rcases freeIn_foldl_app (xs := xs) h with h | ⟨y, hy, h⟩
-    · rcases h with h | h
-      · exact .inl h
-      · exact .inr ⟨x, List.mem_cons_self, h⟩
-    · exact .inr ⟨y, List.mem_cons_of_mem _ hy, h⟩
-
-theorem freeIn_frees {i : U32} {qs : List (U32 × RawTerm)} {x : RawTerm}
-    (hx : x ∈ qs.map fun q => RawTerm.free q.1) (h : FreeIn i x) : ∃ q ∈ qs, q.1 = i := by
-  obtain ⟨q, hq, rfl⟩ := List.mem_map.mp hx
-  exact ⟨q, hq, h⟩
-
-theorem freeIn_spine_arg {i : U32} : ∀ {r x : RawTerm}, x ∈ (RawTerm.spine r).2 → FreeIn i x → FreeIn i r
-  | .app f a, x, hx, h => by
-    simp only [RawTerm.spine, List.mem_append, List.mem_singleton] at hx
-    rcases hx with hx | rfl
-    · exact .inl (freeIn_spine_arg hx h)
-    · exact .inr h
-  | .bound _, _, hx, _ | .free _, _, hx, _ | .sort _, _, hx, _ | .const _ _, _, hx, _
-  | .lam _ _, _, hx, _ | .pi _ _, _, hx, _ | .letE _ _ _, _, hx, _ | .proj _ _ _, _, hx, _
-  | .natLit _, _, hx, _ | .strLit _, _, hx, _ => by simp [RawTerm.spine] at hx
 
 theorem freeIn_peelRaw {i : U32} {r rbF : RawTerm} {m : Nat} (h : PeelRaw r m rbF) (hi : FreeIn i rbF) :
     FreeIn i r := by
@@ -83,77 +60,6 @@ theorem TeleScoped.of_all {F : Nat → Prop} : ∀ {qs : List (U32 × RawTerm)},
   | [], _ => trivial
   | q :: _, h => ⟨h q List.mem_cons_self, TeleScoped.of_all fun p hp i hi =>
       .inl (h p (List.mem_cons_of_mem _ hp) i hi)⟩
-
-theorem freeIn_spine_head {i : U32} : ∀ {r : RawTerm}, FreeIn i (RawTerm.spine r).1 → FreeIn i r
-  | .app f a, h => by
-    simp only [RawTerm.spine] at h
-    exact .inl (freeIn_spine_head h)
-  | .bound _, h | .free _, h | .sort _, h | .const _ _, h | .lam _ _, h | .pi _ _, h | .letE _ _ _, h
-  | .proj _ _ _, h | .natLit _, h | .strLit _, h => by simpa [RawTerm.spine] using h
-
-theorem freeIn_rawLvlMap {R : U32 → U32 → Prop} {a b : RawTerm} (h : RawLvlMap R a b) {i : U32}
-    (hi : FreeIn i b) : FreeIn i a := by
-  induction h with
-  | free => exact hi
-  | app _ _ ihf iha => exact hi.imp ihf iha
-  | lam _ _ iht ihb => exact hi.imp iht ihb
-  | pi _ _ iht ihb => exact hi.imp iht ihb
-  | letE _ _ _ iht ihv ihb => exact hi.imp iht (Or.imp ihv ihb)
-  | proj _ ihs => exact ihs hi
-  | bound | sort _ | const _ | natLit | strLit => simp [FreeIn] at hi
-
-/-- A head contraction mentions only locals of the contracted term, when the definitions it unfolds
-have closed values. -/
-theorem freeIn_exposeStep {nodes : Nat → Option expr_ast.Node} {levels : Nat → Option level_ast.Univ}
-    {rows : U32 → Option env.Decl}
-    (hrows : ∀ n d value hints V, rows n = some d → d.kind = .Definition value hints → RawTermDenotes nodes value V →
-      ∀ i, ¬ FreeIn i V)
-    {r r1 : RawTerm} (h : ExposeStep nodes levels rows r r1) {i : U32} (hi : FreeIn i r1) : FreeIn i r := by
-  rcases h with ⟨ty, b, a, rest, hsp, rfl⟩ | ⟨ty, v, b, hsp, rfl⟩ |
-    ⟨n, us, d, value, hints, vals, V, V', hsp, hd, hk, -, -, -, -, hV, hmap, rfl⟩
-  · rcases freeIn_foldl_app hi with h1 | ⟨x, hx, h1⟩
-    · rcases freeIn_substBlock h1 with h2 | ⟨y, hy, h2⟩
-      · exact freeIn_spine_head (by rw [hsp]; exact .inr h2)
-      · rw [List.mem_singleton] at hy
-        rw [hy] at h2
-        exact freeIn_spine_arg (r := r) (x := a) (by rw [hsp]; exact List.mem_cons_self) h2
-    · exact freeIn_spine_arg (r := r) (x := x) (by rw [hsp]; exact List.mem_cons_of_mem _ hx) h1
-  · rcases freeIn_foldl_app hi with h1 | ⟨x, hx, h1⟩
-    · rcases freeIn_substBlock h1 with h2 | ⟨y, hy, h2⟩
-      · exact freeIn_spine_head (by rw [hsp]; exact .inr (.inr h2))
-      · rw [List.mem_singleton] at hy
-        rw [hy] at h2
-        exact freeIn_spine_head (by rw [hsp]; exact .inr (.inl h2))
-    · exact freeIn_spine_arg hx h1
-  · rcases freeIn_foldl_app hi with h | ⟨x, hx, h⟩
-    · exact (hrows n d value hints V hd hk hV i (freeIn_rawLvlMap hmap h)).elim
-    · exact freeIn_spine_arg hx h
-
-/-- `positive`'s walk from a term mentioning only allowed locals opens a scoped telescope and ends at a
-residual mentioning only the allowed and opened locals. -/
-theorem PosSteps.scoped {nodes : Nat → Option expr_ast.Node} {levels : Nat → Option level_ast.Univ}
-    {rows : U32 → Option env.Decl} {Avoid Indep : RawTerm → Prop}
-    (hrows : ∀ n d value hints V, rows n = some d → d.kind = .Definition value hints → RawTermDenotes nodes value V →
-      ∀ i, ¬ FreeIn i V)
-    {r r' : RawTerm} {ps : List (U32 × RawTerm)} (h : PosSteps nodes levels rows Avoid Indep r ps r') :
-    ∀ {F : Nat → Prop}, (∀ i, FreeIn i r → F i.val) →
-      TeleScoped F ps ∧ ∀ i, FreeIn i r' → addQs F ps i.val := by
-  induction h with
-  | refl => intro F hr; exact ⟨trivial, fun i hi => .inl (hr i hi)⟩
-  | expose hs _ ih => intro F hr; exact ih fun i hi => hr i (freeIn_exposeStep hrows hs hi)
-  | @peel A A1 B r' x ps _ _ hun _ ih =>
-    intro F hr
-    obtain ⟨un, bin, hU⟩ := hun
-    obtain ⟨hT, hR⟩ := ih (F := fun j => F j ∨ j = x.val) fun i hi => by
-      rcases freeIn_substBlock hi with h | ⟨a, ha, h⟩
-      · exact .inl (hr i (.inr h))
-      · simp only [List.mem_singleton] at ha
-        subst ha
-        simp only [FreeIn] at h
-        exact .inr (by rw [h])
-    refine ⟨⟨fun i hi => hr i (.inl (freeIn_unannotates hU hi)), hT⟩, fun i hi => ?_⟩
-    rw [← addQs_cons_eq]
-    exact hR i hi
 
 theorem bindRaw_append (lam : Bool) (xs ys : List (U32 × RawTerm)) (b : RawTerm) :
     bindRaw lam (xs ++ ys) b = bindRaw lam xs (bindRaw lam ys b) := by
@@ -243,7 +149,7 @@ theorem MinorWalk.scoped {gs : Option inductive.Gadgets} {np : Nat} {inds : List
 /-- A minor premise of a closed constructor type with closed shapes: its fields are a scoped telescope
 after the parameters, its recursive fields' arguments and indices are scoped after the parameters and
 fields, and its type mentions only the parameters and motives. -/
-theorem MinorCert.scoped {N : verified_arena.Arena expr_ast.Node} {L : alloc.vec.Vec (U32 × Option U32)}
+theorem MinorCert.scoped {N : scope_backend.Storage} {L : alloc.vec.Vec (U32 × Option U32)}
     {gs : Option inductive.Gadgets} {n0 np : Nat} {inds : List inductive.Ind} {levels : List U32}
     {pqs mqs : List (U32 × RawTerm)}
     {cr : inductive.Ctor × RawTerm × List (Option (RawTerm × Nat))} {minor : U32} {args : CtorArgsT}
@@ -298,7 +204,7 @@ theorem MotiveCert.scoped {W : World} {T : LocalTable} {Δ : Ctx} {en : nbe.Engi
     {n : Nat}
     {pqs : List (U32 × RawTerm)} {levels : Slice U32} {elim : U32} {i : inductive.Ind} {info : inductive.Info}
     {iq : List (U32 × RawTerm) × (U32 × RawTerm) × (U32 × RawTerm)}
-    (hc : MotiveCert W T Δ en gs n pqs levels elim i info) (hI : InfoIn en.t.scope.nodes en.locals info iq) :
+    (hc : MotiveCert W T Δ en gs n pqs levels elim i info) (hI : InfoIn en.t.scope en.locals info iq) :
     TeleScoped (addQs (fun _ => False) pqs) iq.1 ∧
       (∀ j, FreeIn j iq.2.1.2 → addQs (addQs (fun _ => False) pqs) iq.1 j.val) ∧
       ∀ j, FreeIn j iq.2.2.2 → addQs (fun _ => False) pqs j.val := by
@@ -306,8 +212,8 @@ theorem MotiveCert.scoped {W : World} {T : LocalTable} {Δ : Ctx} {en : nbe.Engi
   obtain ⟨hIi, -, hIM, hIMo⟩ := hI
   obtain ⟨q1, q2, hq, h1, h2⟩ := forall₂_append_left_inv h5.1
   have hq1 : q1 = iq.1 := forall₂_varOK_functional h1 hIi
-  obtain ⟨a, b, rfl, ha, hb⟩ : ∃ a b, q2 = [a, b] ∧ VarOK en.t.scope.nodes en.locals info.major a ∧
-      VarOK en.t.scope.nodes en.locals info.motive b := by
+  obtain ⟨a, b, rfl, ha, hb⟩ : ∃ a b, q2 = [a, b] ∧ VarOK en.t.scope en.locals info.major a ∧
+      VarOK en.t.scope en.locals info.motive b := by
     cases h2 with
     | cons ha h2 => cases h2 with
       | cons hb h2 => cases h2; exact ⟨_, _, rfl, ha, hb⟩
@@ -480,14 +386,14 @@ theorem recursor_rows_closed {W : World} {T : LocalTable} {Δ : Ctx} {en : nbe.E
     {npU nInds : Usize} {kk : Bool} {decls : List env.Decl}
     (hTP : TeleScoped (fun _ => False) pqs)
     (hcertsM : List.Forall₂ (fun i info => ∃ n, MotiveCert W T Δ en gs n pqs levels elim i info) inds infos)
-    (hIs : List.Forall₂ (InfoIn en.t.scope.nodes en.locals) infos Is)
-    (hMiv : List.Forall₂ (VarOK en.t.scope.nodes en.locals) ms Miv)
-    (hcertsMin : List.Forall₂ (fun cr x => MinorCert en.t.scope.nodes en.locals gs n0 np inds levels.val pqs
+    (hIs : List.Forall₂ (InfoIn en.t.scope en.locals) infos Is)
+    (hMiv : List.Forall₂ (VarOK en.t.scope en.locals) ms Miv)
+    (hcertsMin : List.Forall₂ (fun cr x => MinorCert en.t.scope en.locals gs n0 np inds levels.val pqs
       (Is.map (·.2.2)) cr x.1 x.2.1 x.2.2) crs (ms.zip (cas.zip opens)))
-    (hR : List.Forall₂ (RuleIn self en.t.scope.nodes en.locals) (ctors.zip cas) Rs)
+    (hR : List.Forall₂ (RuleIn self en.t.scope en.locals) (ctors.zip cas) Rs)
     (hlen : crs.length = ms.length) (hctors : ctors.length = ms.length)
     (hcr : ∀ cr ∈ crs, (∀ i, ¬ FreeIn i cr.2.1) ∧ ∀ rsh n, some (rsh, n) ∈ cr.2.2 → ∀ i, ¬ FreeIn i rsh)
-    (hdecls : List.Forall₂ (DeclOut self inds en.t.scope.nodes pqs (Is.map (·.2.2)) Miv
+    (hdecls : List.Forall₂ (DeclOut self inds en.t.scope pqs (Is.map (·.2.2)) Miv
         (pqs.map fun q => RawTerm.free q.1) ((Is.map (·.2.2)).map fun q => RawTerm.free q.1)
         (Miv.map fun q => RawTerm.free q.1) Rs Is npU nInds kk) decls (inds.zipIdx 0)) :
     ∀ d ∈ decls, TermClosed en.t d.ty ∧ ∀ np ni nm nmin (rules : alloc.vec.Vec env.Rule) k ind,

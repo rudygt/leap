@@ -55,96 +55,149 @@ theorem occ_of_constIn {names : List U32} {natOcc strOcc : Prop} {c : U32} (hc :
   | natLit => exact (h : False).elim
   | strLit => exact (h : False).elim
 
-/-- `has_occ_any` (`inductive.rs:49-56`) answers `false` only when `has_occ` answers `false` on every
-term. -/
-theorem has_occ_any_loop_false (names : Slice U32) (t : term.Terms) (ev : env.Environment)
-    (ctx : synthetic.Context) :
-    ∀ (iter : core.slice.iter.Iter U32), inductive.has_occ_any_loop names iter t ev ctx = Result.ok false →
-      ∀ e ∈ sliceRest iter, inductive.has_occ t ev ctx e names = Result.ok false := by
-  partial_induct inductive.has_occ_any_loop
-  intro loop ih iter h e he
-  obtain ⟨⟨o, iter1⟩, hnext, h1⟩ := bind_eq_ok h
-  obtain ⟨ho, hrest⟩ := slice_next_rest hnext
-  try simp only [Aeneas.Std.uncurry_apply_pair] at h1
-  cases o with
-  | none =>
-    have hnil : sliceRest iter = [] := List.head?_eq_none_iff.mp ho.symm
-    rw [hnil] at he
-    cases he
-  | some x =>
-    simp only at h1
-    obtain ⟨b, hb, h2⟩ := bind_eq_ok h1
-    have hcons : sliceRest iter = x :: sliceRest iter1 := by
-      rw [hrest]; exact (List.cons_head?_tail ho.symm).symm
-    cases b
-    · simp only [Bool.false_eq_true, ↓reduceIte] at h2
-      rw [hcons] at he
-      rcases List.mem_cons.mp he with rfl | he
-      · exact hb
-      · exact ih iter1 h2 e he
-    · simp only [↓reduceIte] at h2
-      cases Result.ok_injective h2
+private theorem view_node_lt {t : term.Terms} {e : U32} {nv : scope_backend.NodeView}
+    (hw : TermStoreWF t.scope) (h : scope_backend.Storage.view_node t.scope e = Result.ok nv) :
+    e.val < termLen t.scope := by
+  unfold scope_backend.Storage.view_node at h
+  simp only [lift, bind_ok] at h
+  obtain ⟨_, hp, _⟩ := bind_eq_ok h
+  have hc := arenaCell_of_index (α := scope_backend.PackedNode) hp
+  rw [cast_usize_val] at hc
+  exact ArenaWF.some_lt hw.packed hc
+
+private theorem walk_roots_lt {names : Slice U32} {t : term.Terms} {natLit strLit : Bool}
+    (hw : TermStoreWF t.scope) :
+    ∀ (todo : alloc.vec.Vec U32)
+      (seen : std.collections.hash.set.HashSet U32 rustc_hash.FxBuildHasher alloc.alloc.Global)
+      (out : Bool × alloc.vec.Vec U32 ×
+        std.collections.hash.set.HashSet U32 rustc_hash.FxBuildHasher alloc.alloc.Global),
+      inductive.has_occ_walk_loop names todo t seen natLit strLit = Result.ok out →
+      out.1 = false → (∀ e, SetMem seen e → e.val < termLen t.scope) →
+      ∀ e ∈ todo.val, e.val < termLen t.scope := by
+  partial_induct inductive.has_occ_walk_loop
+  intro loop ih todo seen out h hfalse hseen
+  beta_reduce at h
+  peel h as ⟨p, hpop⟩
+  obtain ⟨o, todo1⟩ := p
+  rcases vec_pop_spec hpop with ⟨rfl, hnil⟩ | ⟨e, rfl, hsplit⟩
+  · simp [hnil]
+  peel h as ⟨p, hins⟩
+  obtain ⟨b, seen1⟩ := p
+  simp only [Aeneas.Std.uncurry_apply_pair] at h
+  obtain ⟨_, hbf, hmem⟩ := hashset_insert_mem _ _ _ lawfulEq_u32 hins
+  have finish (todo2 : alloc.vec.Vec U32) (he : e.val < termLen t.scope)
+      (hl : loop todo2 seen1 = Result.ok out)
+      (hkeep : ∀ x ∈ todo1.val, x ∈ todo2.val) :
+      ∀ x ∈ todo.val, x.val < termLen t.scope := by
+    have hseen1 (x) (hx : SetMem seen1 x) : x.val < termLen t.scope :=
+      ((hmem x).mp hx).elim (fun hx => hx ▸ he) (hseen x)
+    intro x hx
+    rw [hsplit, List.mem_append, List.mem_singleton] at hx
+    exact hx.elim (fun hx => ih _ _ _ hl hfalse hseen1 x (hkeep x hx)) (fun hx => hx ▸ he)
+  by_cases hb : b = true
+  · simp only [hb, ↓reduceIte, term.Terms.Insts.CoreOpsDerefDerefStorage.deref, bind_ok] at h
+    peel h as ⟨nv, hview⟩
+    have he := view_node_lt hw hview
+    cases nv <;> unwind h using [Layered.Nbe.vec_push]
+    all_goals first
+      | (cases Result.ok_injective h; cases hfalse)
+      | exact finish _ he h (by intro x hx; clear_steps; simp_all)
+  · simp only [hb] at h
+    exact finish todo1 (hseen e (hbf (by simpa using hb))) h (fun _ hx => hx)
+
+/-- A negative occurrence walk excludes the queried names from every term in the slice. -/
+theorem has_occ_any_false {names exprs : Slice U32} {t : term.Terms} {ev : env.Environment}
+    (hw : TermStoreOK t.u.levels t.scope) (h : inductive.has_occ_any t ev exprs names = Result.ok false) :
+    ∀ e ∈ exprs.val, ∀ raw, RawTermDenotes (termCell t.scope) e raw → ∀ c, ConstIn c raw → c ∉ names.val := by
+  unfold inductive.has_occ_any at h
+  peel h as ⟨empty, hempty⟩
+  cases empty with
+  | true =>
+    have hn : exprs.val = [] := by simpa [core.slice.Slice.is_empty] using hempty
+    simp [hn]
+  | false =>
+    simp only [Bool.false_eq_true, ↓reduceIte] at h
+    peel h as ⟨todo, htodo⟩
+    peel h as ⟨seen, hseen⟩
+    peel h as ⟨out, hwalk⟩
+    have htodo' : todo.val = exprs.val := by
+      have spec := alloc.slice.Slice.to_vec_spec core.clone.CloneU32 exprs (fun _ _ => rfl)
+      rw [htodo, WP.spec_ok] at spec
+      rw [spec]
+      rfl
+    have hout : out.1 = false := by
+      obtain ⟨b, todo', seen'⟩ := out
+      exact Result.ok_injective h
+    have hseen' (x : U32) : ¬ SetMem seen x := by
+      simp only [std.collections.hash.set.HashSetTSGlobal.Insts.CoreDefaultDefault.default,
+        std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default] at hseen
+      unwind hseen
+      all_goals (cases Result.ok_injective hseen; simp [SetMem, KernelModel.FiniteMap.empty])
+    have hloop := hwalk
+    unfold inductive.has_occ_walk at hloop
+    simp only [lift, bind_ok] at hloop
+    peel hloop as ⟨natLit, hnat⟩
+    peel hloop as ⟨strLit, hstr⟩
+    have hden (e : U32) (he : e ∈ todo.val) :=
+      hw.decodes e (walk_roots_lt hw.store _ _ _ hloop hout (fun x hx => (hseen' x hx).elim) e he)
+    intro e he raw hraw c hc hname
+    exact has_occ_walk_false hw.store hseen hwalk hout hden (htodo' ▸ he) hraw (occ_of_constIn hname hc)
 
 /-- `reject_omitted_reductions` (`inductive.rs:1901-1912`): every rule right-hand side of every supplied
 recursor has no occurrence of the omitted names. -/
-theorem reject_omitted_loop_ok (omitted : Slice U32) (input : parse.Input) :
+theorem reject_omitted_loop_ok (omitted : Slice U32) (input : parse.Input)
+    (hw : TermStoreOK input.t.u.levels input.t.scope) :
     ∀ (iter : core.slice.iter.Iter inductive.Rec),
       inductive.reject_omitted_reductions_loop omitted iter input = Result.ok (.Ok ()) →
       ∀ actual ∈ sliceRest iter, ∀ np ni nm nmin rules k ind,
         actual.d.kind = .Recursor np ni nm nmin rules k ind →
-        ∀ r ∈ rules.val, inductive.has_occ input.t input.env synthetic.Context.LIVE r.rhs omitted = Result.ok false := by
+        ∀ r ∈ rules.val, ∀ raw, RawTermDenotes (termCell input.t.scope) r.rhs raw →
+          ∀ c, ConstIn c raw → c ∉ omitted.val := by
   partial_induct inductive.reject_omitted_reductions_loop
-  intro loop ih iter h actual ha np ni nm nmin rules k ind hk r hr
-  obtain ⟨⟨o, iter1⟩, hnext, h1⟩ := bind_eq_ok h
+  intro loop ih iter h actual ha
+  peel h as ⟨p, hnext⟩
+  obtain ⟨o, iter1⟩ := p
   obtain ⟨ho, hrest⟩ := slice_next_rest hnext
-  try simp only [Aeneas.Std.uncurry_apply_pair] at h1
   cases o with
   | none =>
-    have hnil : sliceRest iter = [] := List.head?_eq_none_iff.mp ho.symm
+    have hnil := List.head?_eq_none_iff.mp ho.symm
     rw [hnil] at ha
     cases ha
-  | some x =>
-    simp only at h1
-    have hcons : sliceRest iter = x :: sliceRest iter1 := by
-      rw [hrest]; exact (List.cons_head?_tail ho.symm).symm
-    split at h1
-    case h_2 => simp at h1
-    rename_i rules' _ _ hk'
-    simp only [core.slice.Slice.iter, core.iter.traits.iterator.Iterator.map.default, bind_ok] at h1
-    obtain ⟨rhs, hrhs, h2⟩ := bind_eq_ok h1
-    have hrv : rhs.val = rules'.val.map (·.rhs) := by
-      unfold core.iter.traits.iterator.Iterator.collect.default core.iter.traits.collect.FromIteratorVec
-        alloc.vec.FromIteratorVec.from_iter at hrhs
-      simp only [core.iter.traits.collect.IntoIterator.Blanket.into_iter, bind_ok] at hrhs
-      obtain ⟨l, hl, hrhs⟩ := bind_eq_ok hrhs
-      have hl' := iterToList_spec (map_pops
-        (f := inductive.reject_omitted_reductions.closure.Insts.CoreOpsFunctionFnMutTupleShared0RuleU32) slice_pops
-        (g := fun _ (x : env.Rule) => x.rhs)
-        (fun _ _ _ _ hc => ⟨(Prod.mk.inj (Result.ok_injective hc)).1.symm,
-          (Prod.mk.inj (Result.ok_injective hc)).2.symm⟩)) _ _ _ hl
-      split at hrhs
-      · cases Result.ok_injective hrhs
-        rw [alloc.vec.Vec.from_val, hl']
-        simp [sliceRest, vec_deref_val]
-      · simp at hrhs
-    obtain ⟨b, hb, h3⟩ := bind_eq_ok h2
-    cases b
-    · simp only [Bool.false_eq_true, ↓reduceIte] at h3
-      rw [hcons] at ha
-      rcases List.mem_cons.mp ha with rfl | ha
-      · rw [hk] at hk'
-        cases hk'
-        unfold inductive.has_occ_any at hb
-        obtain ⟨it, hit, hb⟩ := bind_eq_ok hb
-        unfold SharedSlice.Insts.CoreIterTraitsCollectIntoIteratorSharedIter.into_iter at hit
-        cases Result.ok_injective hit
-        refine has_occ_any_loop_false _ _ _ _ _ hb r.rhs ?_
-        simp only [sliceRest, vec_deref_val, hrv]
-        simpa using List.mem_map_of_mem hr
-      · exact ih iter1 h3 actual ha np ni nm nmin rules k ind hk r hr
-    · simp only [↓reduceIte] at h3
-      obtain ⟨_, -, h3⟩ := bind_eq_ok h3
-      cases Result.ok_injective h3
+  | some head =>
+    have hcons : sliceRest iter = head :: sliceRest iter1 := by
+      rw [hrest]
+      exact (List.cons_head?_tail ho.symm).symm
+    simp only [Aeneas.Std.uncurry_apply_pair] at h
+    generalize hk : head.d.kind = kind at h
+    cases kind <;> try dsimp only at h
+    all_goals try (simp at h; done)
+    case Recursor np ni nm nmin rules k ind =>
+      obtain ⟨i, hi, h⟩ := bind_eq_ok h
+      unfold core.slice.Slice.iter at hi
+      cases Result.ok_injective hi
+      peel h as ⟨m, hm⟩
+      cases Result.ok_injective hm
+      peel h as ⟨rhs, hrhs⟩
+      have hrs := collect_map_slice (inst :=
+        inductive.reject_omitted_reductions.closure.Insts.CoreOpsFunctionFnMutTupleShared0RuleU32)
+        (g := env.Rule.rhs) (fun c r => ⟨c, rfl⟩) hrhs
+      simp only [sliceRest, List.drop_zero, vec_deref_val] at hrs
+      peel h as ⟨b, hb⟩
+      cases b with
+      | true =>
+        simp only [↓reduceIte] at h
+        peel h as ⟨err, herr⟩
+        cases Result.ok_injective h
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte] at h
+        rw [hcons, List.mem_cons] at ha
+        rcases ha with rfl | ha
+        · intro np' ni' nm' nmin' rules' k' ind' heq
+          rw [hk] at heq
+          cases heq
+          intro r hr
+          exact has_occ_any_false hw hb _ (by rw [vec_deref_val, hrs]; exact List.mem_map_of_mem hr)
+        · exact ih iter1 h actual ha
 
 /-- The kind `declare_supplied` writes (`inductive.rs:1915-1926`): a supplied recursor's kind with the
 inductive type of the generated recursor of its name. -/
@@ -296,7 +349,7 @@ the rows change. -/
 theorem verify_recs_ok {input out : parse.Input} {recs : Slice inductive.Rec} {generated : Slice env.Decl}
     {names : Slice U32} {rows : U32 → Option env.Decl}
     (hok : StoreOK input.t.u.levels input.t.scope) (hlw : LevelArenaWF input.t.u.levels) (hinst : InstOK input.t)
-    (hgen : GeneratedReads (arenaCell input.t.scope.nodes) generated.val) (hrows : EnvRows input.env rows)
+    (hgen : GeneratedReads (termCell input.t.scope) generated.val) (hrows : EnvRows input.env rows)
     (h : inductive.verify_recs input recs generated names = Result.ok (.Ok (), out)) :
     ∃ ds : List env.Decl, List.Forall₂ (SuppliedRow generated.val) recs.val ds ∧
       EnvRows out.env (fun n => if n ∈ (generated.val.map (·.name)).filter (fun n => recs.val.all (·.d.name != n))
@@ -304,11 +357,11 @@ theorem verify_recs_ok {input out : parse.Input} {recs : Slice inductive.Rec} {g
       out = { input with t := out.t, env := out.env } ∧ out.env.names = input.env.names ∧
       out.env.name_map = input.env.name_map ∧ out.env.name_keys = input.env.name_keys ∧
       out.env.name_intern = input.env.name_intern ∧
-      ArenaExtends input.t.scope.nodes out.t.scope.nodes ∧ ArenaExtends input.t.u.levels out.t.u.levels ∧
+      TermArenasExtend input.t.scope out.t.scope ∧ ArenaExtends input.t.u.levels out.t.u.levels ∧
       StoreOK out.t.u.levels out.t.scope ∧ LevelArenaWF out.t.u.levels ∧ InstOK out.t ∧
-      (∀ actual ∈ recs.val, SuppliedRecCert (arenaCell input.t.scope.nodes) out.t generated.val actual) ∧
+      (∀ actual ∈ recs.val, SuppliedRecCert (termCell input.t.scope) out.t generated.val actual) ∧
       (∀ actual ∈ recs.val, ∀ np ni nm nmin rules k ind, actual.d.kind = .Recursor np ni nm nmin rules k ind →
-        ∀ r ∈ rules.val, ∀ raw, RawTermDenotes (arenaCell input.t.scope.nodes) r.rhs raw → ∀ c, ConstIn c raw →
+        ∀ r ∈ rules.val, ∀ raw, RawTermDenotes (termCell input.t.scope) r.rhs raw → ∀ c, ConstIn c raw →
           c ∉ (generated.val.map (·.name)).filter (fun n => recs.val.all (·.d.name != n))) := by
   unfold inductive.verify_recs at h
   obtain ⟨i, hi, h⟩ := bind_eq_ok h
@@ -361,13 +414,13 @@ theorem verify_recs_ok {input out : parse.Input} {recs : Slice inductive.Rec} {g
     simp [sliceRest]
   rw [hsr] at hds' hcert
   have hrej : ∀ actual ∈ recs.val, ∀ np ni nm nmin rules k ind, actual.d.kind = .Recursor np ni nm nmin rules k ind →
-      ∀ r ∈ rules.val, inductive.has_occ input.t input.env synthetic.Context.LIVE r.rhs
-        (alloc.vec.Vec.deref omitted) = Result.ok false := by
+      ∀ r ∈ rules.val, ∀ raw, RawTermDenotes (termCell input.t.scope) r.rhs raw →
+        ∀ c, ConstIn c raw → c ∉ (alloc.vec.Vec.deref omitted).val := by
     unfold inductive.reject_omitted_reductions at hr
     obtain ⟨it3, hit3, hr⟩ := bind_eq_ok hr
     unfold SharedSlice.Insts.CoreIterTraitsCollectIntoIteratorSharedIter.into_iter at hit3
     cases Result.ok_injective hit3
-    have := reject_omitted_loop_ok _ input _ hr
+    have := reject_omitted_loop_ok _ input hok.terms _ hr
     rw [hsr] at this
     exact this
   have hdv : (alloc.vec.Vec.deref omitted).val = omitted.val := vec_deref_val omitted
@@ -391,8 +444,9 @@ theorem verify_recs_ok {input out : parse.Input} {recs : Slice inductive.Rec} {g
   · simp only; rw [ht2]; exact hok1
   · simp only; rw [ht2]; exact hlw1
   · simp only; rw [ht2]; exact hinst1
-  · exact has_occ_false hok.terms.nodesWF hraw (hrej actual ha np ni nm nmin rules k ind hk r hrr)
-      (occ_of_constIn (by rw [hdv, homv]; exact hcom) hc)
+  · apply hrej actual ha np ni nm nmin rules k ind hk r hrr raw hraw c hc
+    rw [hdv, homv]
+    exact hcom
 
 /-- The environment invariant moves to new rows over the same name tables when every new row is an old
 row or admissible. -/

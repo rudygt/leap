@@ -215,16 +215,8 @@ theorem derives_rescope_aux {W : World} {Δ : Ctx} {f : Form}
     exact ihV rfl ps sc u p ⟨hok, CValMono_of_apply_neutral hPM (CValMono_of_strList hL) hPNeu ha4⟩
   | strCtor h1 _ h3 h4 _ ihL ihA =>
     intro ps sc u p _; exact .strCtor h1 (ihL ps sc u p trivial) h3 h4 (ihA ps sc u p trivial)
-  | stringIO h1 h2 => intro _ _ _ _ _; exact .stringIO h1 h2
+  | stringIO h1 h2 h3 => intro _ _ _ _ _; exact .stringIO h1 h2 h3
   | stringFullSchema h1 h2 h3 => intro _ _ _ _ _; exact .stringFullSchema h1 h2 h3
-  | stringFull h1 h2 h3 hd_str hparams hsafe hL h5 h6 happ _ hdir1 hdir2 ihL ihA ihV ihD1 ihD2 =>
-    intro ps sc u p hok
-    have holM : CValMono _ := CValMono_of_named h6 (fun _ hlv => by cases hlv)
-    rcases h6 with ⟨cls, hfit, rfl⟩
-    exact .stringFull h1 h2 h3 hd_str hparams (fun _ => hsafe hok) (ihL ps sc u p hok) h5 ⟨cls, hfit, rfl⟩
-      (ihA ps sc u p trivial)
-      (ihV ps sc u p ⟨hok, CValMono_of_apply_neutral holM (CValMono_of_strList hL) trivial happ⟩)
-      (fun hd => ihD1 hd ps sc u p trivial) (fun hd => ihD2 hd ps sc u p trivial)
   | asNatLit _ ih => intro ps sc u p _; exact .asNatLit (ih ps sc u p trivial)
   | asNatZero _ h2 ih => intro ps sc u p _; exact .asNatZero (ih ps sc u p trivial) h2
   | asNatSucc _ h2 _ ih1 ih2 => intro ps sc u p _; exact .asNatSucc (ih1 ps sc u p trivial) h2 (ih2 ps sc u p trivial)

@@ -149,6 +149,8 @@ Target of `Input.t` (§1.1). `Terms` derefs to `scope: Storage` (`term.rs:94-104
 | `values` | set: empty | – | – | – | – | set: active `many` argument slice (`set_arguments`, `:1879-1885`) r | same r | – | – (worker forks start empty) | same r | – | – | cleared (`:2733`) | – | `scope_backend.rs:1879-1885, 2733` |
 | `base_len` | set: 0 (`:874`) | – | – | – | – | – | – | – | – (worker forks get `self.packed.len()`, `:2680, 2726`) | – | – | – | – r | – | `scope_backend.rs:874, 2680, 2726` (constant 0 on a fresh `Input.t`; non-zero only on worker forks or thawed bases) |
 
+The head and predecessor hint interners each have an unpacked base. `RepPhysFailed.hintBasesUnpacked` supplies both lookups to `Storage.find_hinted` during reserved-signature validation. For a thawed input the corresponding field is `RepPacked.hintBasesUnpacked`.
+
 ### 3.3 `term::Universes` (`term.rs:431-434`, 2 fields)
 
 | Field | New | Bld | Ins | Dc | Df | Dq | Di | Id | Fl | Qu | Cp | Cm | Rb | Rl | Write sites |

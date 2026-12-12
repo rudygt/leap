@@ -2,12 +2,12 @@ import Layered.Nbe.Physical.Contracts
 import Layered.Nbe.Physical.CoreBodiesA1
 
 /-!
-# Batch A1 Spine Application (`enter_lams`, `apply_many`, `apply_spine`)
+# Batch A1 Spine Application (`apply_many`, `apply_spine`)
 
 Proves:
 - Shared `Derives` spine helpers (`applySpine_append`, `applySpine_neutral_append`)
   and `LocalOrigin` join helpers (`origin_join_refines`, `origin_joinList_refines`),
-- Standalone `enter_lams_loop_spec` and `enter_lams_spec` (via `partial_induct`),
+- Standalone `apply_many_loop0_loop0_spec` for the lambda prefix (via `partial_induct`),
 - `Proof.Core` step theorems: `apply_many_loop_step`, `apply_many_step`, `apply_spine_step`.
 -/
 
@@ -76,13 +76,12 @@ private theorem slice_index_usize_eq' {α : Type} {s : Slice α} {i : Usize} {x 
   rw [h, WP.spec_ok] at hsp
   rw [List.getElem?_eq_getElem hlt, ← hsp]
 
-private theorem usize_add_one_val {i i' : Usize} (h : i + 1#usize = ok i') :
+private theorem usize_add_one_val {α : Type} {args : Slice α} {i i' : Usize} {v : α}
+    (h : lift (Usize.wrapping_add i 1#usize) = ok i') (hentry : args.val[i.val]? = some v) :
     i'.val = i.val + 1 := by
-  have hadd : UScalar.add i 1#usize = ok i' := h
-  unfold UScalar.add UScalar.tryMk UScalar.tryMkOpt at hadd
-  split at hadd
-  · cases Result.ok_injective hadd; rfl
-  · simp at hadd
+  rw [← Result.ok_injective h]
+  exact Leap.Refinement.Models.usize_wrapping_succ_val i
+    (List.getElem?_eq_some_iff.mp hentry).1 args.property
 
 private theorem forall₂_getElem_some' {α β : Type} {P : α → β → Prop} :
     ∀ {xs : List α} {ys : List β} {k : Nat} {x : α},
@@ -161,165 +160,106 @@ private theorem option_u32_eq_iff' {x y : Option U32} {b : Bool}
   · subst h; simp
   · cases h; simp
 
-/-! ### 2. `enter_lams_loop` and `enter_lams` -/
+/-! ### 2. `apply_many_loop0_loop0`: the lambda prefix entered by `apply_many` -/
 
-theorem enter_lams_loop_spec {W : World} (args : Slice nbe.V) :
-    ∀ (en : nbe.Engine) (env1 : nbe.EnvId) (body : U32) (i : Usize) (env2 : nbe.EnvId) (v : nbe.V)
-      (res : nbe.Engine × U32 × Usize × nbe.EnvId),
-      nbe.Engine.enter_lams_loop args en env1 body i env2 v = ok res →
-      ∀ {G Δ} {σ2 : CEnv} {argCodes : List CVal} {o : LocalOrigin},
-        Inv W G Δ en → EnvRep (EngineRd en) env2 σ2 →
-        List.Forall₂ (ReadsVal (EngineRd en)) args.val argCodes →
-        i.val ≤ args.val.length →
-        o.Allows Δ →
-        UsableBy o (G.handles.env env2) →
-        (∀ u ∈ args.val.drop i.val, UsableBy o (G.handles.val u)) →
-        let (en', body', next, env') := res
-        i.val ≤ next.val ∧ next.val ≤ args.val.length ∧
-        ∃ G' σ', EnginePost W G Δ en en' G' ∧
-          EnvRep (EngineRd en') env' σ' ∧
-          UsableBy o (G'.handles.env env') ∧
-          (∀ k, σ2.Below k → (∀ a ∈ (argCodes.drop i.val).take (next.val - i.val), a.Below k) → σ'.Below k) ∧
-          (HasFree W body' → HasFree W body) ∧
-          (∀ Δ' r0, Derives W Δ' (.eval σ' body' r0) →
-            ∃ v0, Derives W Δ' (.eval σ2 body v0) ∧
-              Derives W Δ' (.applySpine v0 ((argCodes.drop i.val).take (next.val - i.val)) r0)) := by
-  partial_induct nbe.Engine.enter_lams_loop
-  intro fn ih en env1 body i env2 v res h G Δ σ2 argCodes o hinv hrep2 hargs hi hoAllow hu2 huArgs
+private theorem slice_index_range_val {α : Type} {s s1 : Slice α} {i j : Usize}
+    (h : core.slice.index.Slice.index
+      (core.slice.index.SliceIndexRangeUsizeSlice α) s { start := i, «end» := j } = ok s1) :
+    s1.val = (s.val.drop i.val).take (j.val - i.val) := by
+  unfold core.slice.index.Slice.index core.slice.index.SliceIndexRangeUsizeSlice
+    core.slice.index.SliceIndexRangeUsizeSlice.index at h
+  dsimp only at h
+  split at h
+  · cases Result.ok_injective h
+    simp [Slice.from_val, List.slice]
+  · simp at h
+
+private theorem pushArgs_below {k : Nat} :
+    ∀ {σ : CEnv} {as_ : List CVal}, σ.Below k → (∀ a ∈ as_, a.Below k) → (pushArgs σ as_).Below k
+  | _, [], hσ, _ => hσ
+  | _, a :: as_, hσ, has =>
+    pushArgs_below (as_ := as_) (CEnv.Below.push hσ (has a (List.mem_cons_self ..)))
+      (fun x hx => has x (List.mem_cons_of_mem _ hx))
+
+private theorem packedKind_ne_false' {k k' : scope_backend.PackedKind}
+    (h : core.cmp.PartialEq.ne.trait_default scope_backend.PackedKind.Insts.CoreCmpPartialEqPackedKind
+      k k' = ok false) : k = k' := by
+  unfold core.cmp.PartialEq.ne.trait_default core.cmp.PartialEq.ne.default at h
+  obtain ⟨c, hc, h⟩ := bind_eq_ok h
+  cases c with
+  | true =>
+    change scope_backend.PackedKind.Insts.CoreCmpPartialEqPackedKind.eq k k' = ok true at hc
+    unfold scope_backend.PackedKind.Insts.CoreCmpPartialEqPackedKind.eq at hc
+    have := Result.ok_injective hc
+    cases k <;> cases k' <;> first | rfl | exact absurd this (by decide)
+  | false => simp at h
+
+/-- The inner loop walks `Lam` cells from `body2` while arguments remain: evaluating the reached
+body under the arguments it consumed is applying the evaluated `body2` to them. -/
+theorem apply_many_loop0_loop0_spec {W : World} (args : Slice nbe.V) :
+    ∀ (e : nbe.Engine) (f : nbe.V) (i : Usize) (i1 : U32) (env1 : nbe.EnvId) (body : U32)
+      (env2 : nbe.EnvId) (body1 : U32) (i2 : Usize) (body2 : U32) (e1 : env.Environment)
+      (c : synthetic.Context) (res : nbe.Engine × Usize × U32),
+      nbe.Engine.apply_many_loop0_loop0 args e f i i1 env1 body env2 body1 i2 body2 e1 c = ok res →
+      ∀ {G Δ}, Inv W G Δ e →
+      res.1 = e ∧ i.val ≤ res.2.1.val ∧ (i.val ≤ args.val.length → res.2.1.val ≤ args.val.length) ∧
+      (HasFree W res.2.2 → HasFree W body2) ∧
+      ∀ Δ' (σ : CEnv) (as_ : List CVal) (r0 : CVal), as_.length = res.2.1.val - i.val →
+        Derives W Δ' (.eval (pushArgs σ as_) res.2.2 r0) →
+        ∃ v0, Derives W Δ' (.eval σ body2 v0) ∧ Derives W Δ' (.applySpine v0 as_ r0) := by
+  partial_induct nbe.Engine.apply_many_loop0_loop0
+  intro fn ih e f i i1 env1 body env2 body1 i2 body2 e1 c res h G Δ hinv
   obtain ⟨s, hs, h⟩ := bind_eq_ok h
   cases s with
   | inl _ =>
     cases Result.ok_injective h
-    refine ⟨Nat.le_refl _, hi, G, σ2, EnginePost.refl hinv, hrep2, hu2,
-      fun _ hσB _ => hσB, fun hf => hf, fun Δ' r0 hev => ?_⟩
-    exact ⟨r0, hev, by simp; exact .applySpineNil⟩
+    refine ⟨rfl, Nat.le_refl _, id, id, fun Δ' σ as_ r0 hlen hev => ?_⟩
+    have has : as_ = [] := List.eq_nil_of_length_eq_zero (by simpa using hlen)
+    subst has
+    exact ⟨r0, hev, .applySpineNil⟩
   | inr t =>
-    obtain ⟨en1, env1', b, i2, env3, v'⟩ := t
     split at hs
     · rename_i hlt
+      have hilt : i.val < args.val.length := hlt
       obtain ⟨vw, hvw, hs⟩ := bind_eq_ok hs
-      obtain ⟨nd, hnd, hs⟩ := bind_eq_ok hs
-      have hndW : W.node body = some nd := hinv.world.node vw body nd hvw hnd
-      cases nd with
-      | Lam d b0 =>
-        obtain ⟨v2, hv2, hs⟩ := bind_eq_ok hs
-        obtain ⟨⟨env3', self1⟩, hext, hs⟩ := bind_eq_ok hs
-        obtain ⟨i2', hi2', hs⟩ := bind_eq_ok hs
-        have htEq := Sum.inr.inj (Result.ok_injective hs)
-        have h1 : self1 = en1 := congrArg Prod.fst htEq
-        have h2 : env1 = env1' := congrArg (fun x => x.2.1) htEq
-        have h3 : b0 = b := congrArg (fun x => x.2.2.1) htEq
-        have h4 : i2' = i2 := congrArg (fun x => x.2.2.2.1) htEq
-        have h5 : env3' = env3 := congrArg (fun x => x.2.2.2.2.1) htEq
-        have h6 : v = v' := congrArg (fun x => x.2.2.2.2.2) htEq
-        subst h1; subst h2; subst h3; subst h4; subst h5; subst h6
-        have hi2Val : i2'.val = i.val + 1 := usize_add_one_val hi2'
-        have hgetV : args.val[i.val]? = some v2 := slice_index_usize_eq' hv2
-        obtain ⟨a_i, hgetA, hv2R⟩ := forall₂_getElem_some' hargs hgetV
-        have hv2Mem : v2 ∈ args.val.drop i.val := by
-          rw [drop_eq_cons_of_getElem? hgetV]; exact List.mem_cons_self ..
-        have hv2Us : UsableBy o (G.handles.val v2) := huArgs v2 hv2Mem
-        obtain ⟨G1, hp1, hrep3, huEnv3⟩ :=
-          Inv.of_extend hinv hrep2 hv2R (hu2 Δ hoAllow) (hv2Us Δ hoAllow) hext
-        have huEnv3O : UsableBy o (G1.handles.env env3') :=
-          huEnv3.trans (origin_join_refines hu2 hv2Us)
-        have hargs1 : List.Forall₂ (ReadsVal (EngineRd self1)) args.val argCodes :=
-          List.Forall₂.imp (fun _ _ hr => hr.mono hp1.ext) hargs
-        have huArgs1 : ∀ u ∈ args.val.drop i2'.val, UsableBy o (G1.handles.val u) := by
-          intro u hu
-          have huDrop : u ∈ args.val.drop i.val := by
-            rw [drop_eq_cons_of_getElem? hgetV]
-            exact List.mem_cons_of_mem _ (hi2Val ▸ hu)
-          have huMem : u ∈ args.val := List.mem_of_mem_drop huDrop
-          rw [forall₂_valOrigin_eq hp1.ghost hargs u huMem]
-          exact huArgs u huDrop
-        have hltNat : i.val < args.val.length := hlt
-        obtain ⟨en', body', next, env'⟩ := res
-        obtain ⟨hnextGe, hnextLe, G2, σ', hp2, hrep', hu', hbel', hfree', hder'⟩ :=
-          ih self1 env1 b0 i2' env3' v (en', body', next, env') h hp1.inv hrep3 hargs1
-            (by omega) hoAllow huEnv3O huArgs1
-        refine ⟨by omega, hnextLe, G2, σ', hp1.trans hp2, hrep', hu', ?_, ?_, ?_⟩
-        · intro k hσB htakeB
-          have hcons := take_drop_succ_cons hgetA (by omega : i.val + 1 ≤ next.val)
-          have ha_iB : a_i.Below k := htakeB a_i (by rw [hcons]; exact List.mem_cons_self ..)
-          refine hbel' k (CEnv.Below.push hσB ha_iB) (fun a ha => ?_)
-          exact htakeB a (by rw [hcons, ← hi2Val]; exact List.mem_cons_of_mem _ ha)
-        · intro hf; exact .lamB hndW (hfree' hf)
-        · intro Δ' r0 hev'
-          obtain ⟨v1, hev1, hsp1⟩ := hder' Δ' r0 hev'
-          refine ⟨.lam d σ2 b0, .lam hndW ⟨rfl, fun _ _ => rfl⟩ (CEnv.Restricts.refl _), ?_⟩
-          rw [take_drop_succ_cons hgetA (by omega : i.val + 1 ≤ next.val), ← hi2Val]
-          exact .applySpineCons (.beta hev1) hsp1
-      | Bound _ | Free _ | «Sort» _ | Const _ _ | App _ _ | Pi _ _ | Let _ _ _ | Nat _ | Str _ | Proj _ _ _ =>
-        cases Result.ok_injective hs
+      obtain ⟨p, hp, hs⟩ := bind_eq_ok hs
+      obtain ⟨pk, hpk, hs⟩ := bind_eq_ok hs
+      have hpkEq : pk = p.kind := (Result.ok_injective hpk).symm
+      obtain ⟨b, hb, hs⟩ := bind_eq_ok hs
+      cases b with
+      | true => simp at hs
+      | false =>
+        have hkind : p.kind = .Lam := hpkEq ▸ packedKind_ne_false' hb
+        simp only [Bool.false_eq_true, ↓reduceIte] at hs
+        obtain ⟨⟨d0, cur⟩, hbin, hs⟩ := bind_eq_ok hs
+        obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hbin).symm
+        obtain ⟨i4, hi4, hs⟩ := bind_eq_ok hs
+        have hi4Val : i4.val = i.val + 1 := by
+          rw [← Result.ok_injective hi4]
+          exact Leap.Refinement.Models.usize_wrapping_succ_val i hilt args.property
+        obtain rfl := Sum.inr.inj (Result.ok_injective hs)
+        simp only [Aeneas.Std.uncurry_apply_pair] at h
+        obtain ⟨n, hWn, -, -, -, -, -, hL, -⟩ := hinv.world.packed vw body2 p hvw hp
+        have hnode : W.node body2 = some (.Lam p.a p.b) := hL hkind ▸ hWn
+        obtain ⟨hres1, hge, hle, hfree, hder⟩ := ih _ _ _ _ _ _ _ _ _ _ _ _ _ h hinv
+        refine ⟨hres1, by omega, fun _ => hle (by omega), fun hf => .lamB hnode (hfree hf), ?_⟩
+        intro Δ' σ as_ r0 hlen hev
+        cases as_ with
+        | nil => simp at hlen; omega
+        | cons a as' =>
+          obtain ⟨v1, hev1, hsp1⟩ := hder Δ' (σ.push a) as' r0 (by simp at hlen; omega) hev
+          exact ⟨.lam p.a σ p.b, .lam hnode ⟨rfl, fun _ _ => rfl⟩ (CEnv.Restricts.refl _),
+            .applySpineCons (.beta hev1) hsp1⟩
     · cases Result.ok_injective hs
 
-theorem enter_lams_spec {W G Δ} {en en' : nbe.Engine}
-    {env1 env' : nbe.EnvId} {d body body' : U32} {args : Slice nbe.V} {i next : Usize}
-    {σ1 : CEnv} {argCodes : List CVal} {o : LocalOrigin}
-    (hinv : Inv W G Δ en) (hrep1 : EnvRep (EngineRd en) env1 σ1)
-    (hargs : List.Forall₂ (ReadsVal (EngineRd en)) args.val argCodes)
-    (hilt : i.val < args.val.length)
-    (hoAllow : o.Allows Δ)
-    (hu1 : UsableBy o (G.handles.env env1))
-    (huArgs : ∀ u ∈ args.val.drop i.val, UsableBy o (G.handles.val u))
-    (h : nbe.Engine.enter_lams en env1 body args i = ok ((env', body', next), en')) :
-    i.val < next.val ∧ next.val ≤ args.val.length ∧
-    ∃ G' σ', EnginePost W G Δ en en' G' ∧
-      EnvRep (EngineRd en') env' σ' ∧
-      UsableBy o (G'.handles.env env') ∧
-      (∀ k, σ1.Below k → (∀ a ∈ (argCodes.drop i.val).take (next.val - i.val), a.Below k) → σ'.Below k) ∧
-      (HasFree W body' → HasFree W body) ∧
-      (∀ Δ' r0, Derives W Δ' (.eval σ' body' r0) →
-        Derives W Δ' (.applySpine (.lam d σ1 body) ((argCodes.drop i.val).take (next.val - i.val)) r0)) := by
-  unfold nbe.Engine.enter_lams at h
-  obtain ⟨v, hv, h⟩ := bind_eq_ok h
-  obtain ⟨⟨env2, self1⟩, hext, h⟩ := bind_eq_ok h
-  obtain ⟨i1, hi1, h⟩ := bind_eq_ok h
-  obtain ⟨⟨e', b', n', ev'⟩, hloop, h⟩ := bind_eq_ok h
-  obtain ⟨htup, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-  cases htup
-  have hi1Val : i1.val = i.val + 1 := usize_add_one_val hi1
-  have hgetV : args.val[i.val]? = some v := slice_index_usize_eq' hv
-  obtain ⟨a_i, hgetA, hvR⟩ := forall₂_getElem_some' hargs hgetV
-  have hvMem : v ∈ args.val.drop i.val := by
-    rw [drop_eq_cons_of_getElem? hgetV]; exact List.mem_cons_self ..
-  have hvUs : UsableBy o (G.handles.val v) := huArgs v hvMem
-  obtain ⟨G1, hp1, hrep2, huEnv2⟩ :=
-    Inv.of_extend hinv hrep1 hvR (hu1 Δ hoAllow) (hvUs Δ hoAllow) hext
-  have huEnv2O : UsableBy o (G1.handles.env env2) :=
-    huEnv2.trans (origin_join_refines hu1 hvUs)
-  have hargs1 : List.Forall₂ (ReadsVal (EngineRd self1)) args.val argCodes :=
-    List.Forall₂.imp (fun _ _ hr => hr.mono hp1.ext) hargs
-  have huArgs1 : ∀ u ∈ args.val.drop i1.val, UsableBy o (G1.handles.val u) := by
-    intro u hu
-    have huDrop : u ∈ args.val.drop i.val := by
-      rw [drop_eq_cons_of_getElem? hgetV]
-      exact List.mem_cons_of_mem _ (hi1Val ▸ hu)
-    rw [forall₂_valOrigin_eq hp1.ghost hargs u (List.mem_of_mem_drop huDrop)]
-    exact huArgs u huDrop
-  obtain ⟨hnextGe, hnextLe, G2, σ', hp2, hrep', hu', hbel', hfree', hder'⟩ :=
-    enter_lams_loop_spec args self1 env1 body i1 env2 v (e', body', next, env') hloop
-      hp1.inv hrep2 hargs1 (by omega) hoAllow huEnv2O huArgs1
-  refine ⟨by omega, hnextLe, G2, σ', hp1.trans hp2, hrep', hu', ?_, hfree', ?_⟩
-  · intro k hσB htakeB
-    have hcons := take_drop_succ_cons hgetA (by omega : i.val + 1 ≤ next.val)
-    have ha_iB : a_i.Below k := htakeB a_i (by rw [hcons]; exact List.mem_cons_self ..)
-    refine hbel' k (CEnv.Below.push hσB ha_iB) (fun a ha => ?_)
-    exact htakeB a (by rw [hcons, ← hi1Val]; exact List.mem_cons_of_mem _ ha)
-  · intro Δ' r0 hev'
-    obtain ⟨v0, hev0, hsp0⟩ := hder' Δ' r0 hev'
-    rw [take_drop_succ_cons hgetA (by omega : i.val + 1 ≤ next.val), ← hi1Val]
-    exact .applySpineCons (.beta hev0) hsp0
-
-/-! ### 3. `apply_many_loop`, `apply_many`, `apply_spine` -/
+/-! ### 3. `apply_many_loop0`, `apply_many`, `apply_spine` -/
 
 private def ApplyManyResult (W : World) (G : Ghost) (Δ : Ctx) (en en' : nbe.Engine)
     (args : Slice nbe.V) (f : nbe.V) (i : Usize) (vf : CVal) (argCodes : List CVal)
-    (r : core.result.Result nbe.V nbe.Failure) : Prop :=
+    (r : core.result.Result nbe.V nbe.Fail) : Prop :=
   ∃ G', EnginePost W G Δ en en' G' ∧
     match r with
-    | .Err _ => True
+    | .Err f => FailureIn W G' Δ en' f
     | .Ok out =>
       ∃ vr, ReadsVal (EngineRd en') out vr ∧
         ScopedBy (fun k => vf.Below k ∧ ∀ a ∈ argCodes.drop i.val, a.Below k) vr ∧
@@ -332,7 +272,7 @@ private def ApplyManyResult (W : World) (G : Ghost) (Δ : Ctx) (en en' : nbe.Eng
 private theorem apply_many_neutral_ok {W G Δ} {en en' : nbe.Engine}
     {args : Slice nbe.V} {f : nbe.V} {i : Usize} {hd : nbe.Head} {sp : U32}
     {ch : CHead} {base argCodes : List CVal} {bvs : List nbe.V}
-    {r : core.result.Result nbe.V nbe.Failure}
+    {r : core.result.Result nbe.V nbe.Fail}
     (hinv : Inv W G Δ en)
     (hsv : (EngineRd en).slotVal f = some (.Neutral hd sp))
     (hh : Reads (EngineRd en) .head hd ch)
@@ -394,10 +334,10 @@ private theorem apply_many_neutral_ok {W G Δ} {en en' : nbe.Engine}
 
 theorem apply_many_loop_step {W : World} {fs : Proof.Core.Functions}
     (hc : CoreContract W fs) :
-    ApplyManyLoopSpec W (Proof.Core.apply_many_loop (Proof.Core.body fs)) := by
-  rw [Proof.Core.apply_many_loop.eq_body]
+    ApplyManyLoopSpec W (Proof.Core.apply_many_loop0 (Proof.Core.body fs)) := by
+  rw [Proof.Core.apply_many_loop0.eq_body]
   intro G Δ en en' args f i e1 c1 vf argCodes r hinv hreadF hargs hi hbelF hbelArgs hallowF hallowArgs h
-  core_opaque dsimp only [Proof.Core.apply_many_loop.body] at h
+  core_opaque dsimp only [Proof.Core.apply_many_loop0.body] at h
   have hlenEq : (Slice.len args).val = args.val.length := rfl
   have hargsLen : argCodes.length = args.val.length := (List.Forall₂.length_eq hargs).symm
   by_cases hlt : i < Slice.len args
@@ -462,6 +402,7 @@ theorem apply_many_loop_step {W : World} {fs : Proof.Core.Functions}
                     rw [← hinv.world.known]; exact (hbIff.mp rfl).symm
                   obtain ⟨v2, hv2, hs⟩ := bind_eq_ok hs
                   obtain ⟨v3, hv3, hs⟩ := bind_eq_ok hs
+                  simp only [hv2, hv3, bind_ok] at hs
                   obtain ⟨opt, hopt, hs⟩ := bind_eq_ok hs
                   have hgetV3 : args.val[i.val]? = some v3 := slice_index_usize_eq' hv3
                   obtain ⟨a_i, hgetA, hv3R⟩ := forall₂_getElem_some' hargs hgetV3
@@ -484,7 +425,7 @@ theorem apply_many_loop_step {W : World} {fs : Proof.Core.Functions}
                     obtain ⟨⟨f1, self1⟩, hnat, hs⟩ := bind_eq_ok hs
                     obtain ⟨i2, hi2, hs⟩ := bind_eq_ok hs
                     cases Result.ok_injective hs
-                    have hi2Val : i2.val = i.val + 1 := usize_add_one_val hi2
+                    have hi2Val := usize_add_one_val hi2 hgetV3
                     cases o1 with
                     | none => exact absurd haEq (view_nat_value_none' hv2 hv3R ho1 bu0.val)
                     | some bu' =>
@@ -521,7 +462,7 @@ theorem apply_many_loop_step {W : World} {fs : Proof.Core.Functions}
                         (by rw [hGf1]; trivial) hdrop1Allow h
                       refine ⟨G2, hp1.trans hp2, ?_⟩
                       cases r with
-                      | Err _ => trivial
+                      | Err _ => receipt
                       | Ok out =>
                         obtain ⟨vr, hvr, hsc2, hu2, hev2⟩ := hrecOut
                         have href2 : ((G1.handles.val f1).join
@@ -572,40 +513,46 @@ theorem apply_many_loop_step {W : World} {fs : Proof.Core.Functions}
       | @lam _ _ _ _ σ1 hv hσ1 =>
         rw [hsv] at hv; cases hv
         obtain ⟨hlamUs, _, hlamFree⟩ := hinv.closureOrigin.1 f d env1 body (.inl hsv)
-        obtain ⟨⟨⟨env2, body1, next⟩, self1⟩, hent, hs⟩ := bind_eq_ok hs
-        obtain ⟨hnextGt, hnextLe, G1, σ', hp1, hrep', huEnv', hbel', hfree', hder'⟩ :=
-          enter_lams_spec (d := d) hinv hσ1 hargs hilt hoAllow (hlamUs.trans hoSplit.2.1) hargUsO hent
-        have hevRef : (evalOrigin W Δ G1.handles env2 body1).Refines o := by
-          unfold evalOrigin
-          by_cases hfb : HasFree W body1
-          · simp only [hfb, ↓reduceIte]
-            obtain ⟨c, hfc⟩ := hlamFree (hfree' hfb)
-            intro Δ' hΔ'
-            have hF' : (G.handles.val f).Allows Δ' := hoSplit.2.1 Δ' hΔ'
-            have hcΔ : Δ.context = c := by rw [hfc] at hallowF; exact hallowF
-            have hcΔ' : Δ'.context = c := by rw [hfc] at hF'; exact hF'
-            change Δ'.context = Δ.context; omega
-          · simp only [hfb, ↓reduceIte]; exact huEnv'
-        have hbelσ' : σ'.Below self1.d.val :=
-          hp1.sameD.symm ▸ hbel' en.d.val (CVal.Below.lam_inv hbelF) (fun a ha =>
-            hbelArgs a (by
-              rw [drop_split_take_drop argCodes i.val next.val (by omega)]
-              exact List.mem_append_left _ ha))
+        obtain ⟨i3, hi3, hs⟩ := bind_eq_ok hs
+        have hgetI : args.val[i.val]? = some (args.val[i.val]'hilt) := List.getElem?_eq_getElem hilt
+        have hi3Val := usize_add_one_val hi3 hgetI
+        obtain ⟨a_i, hgetA, -⟩ := forall₂_getElem_some' hargs hgetI
+        obtain ⟨⟨e1', next, body1⟩, hpeel, hs⟩ := bind_eq_ok hs
+        simp only [Aeneas.Std.uncurry_apply_pair] at hs
+        obtain ⟨he1, hge, hle, hfree', hder'⟩ :=
+          apply_many_loop0_loop0_spec args _ _ _ _ _ _ _ _ _ _ _ _ _ hpeel hinv
+        dsimp only at he1 hge hle hfree' hder'
+        subst e1'
+        have hnextLe : next.val ≤ args.val.length := hle (by omega)
+        obtain ⟨sl, hsl, hs⟩ := bind_eq_ok hs
+        have hslVal := slice_index_range_val hsl
+        have hsplit := drop_split_take_drop argCodes i.val next.val (by omega)
+        have hasEq := take_drop_succ_cons hgetA (by omega : i.val + 1 ≤ next.val)
         obtain ⟨⟨r1, self2⟩, hev, hs⟩ := bind_eq_ok hs
-        obtain ⟨G2, hp2, hevOut⟩ := hc.eval hp1.inv hrep' hbelσ' (huEnv' Δ hoAllow) hev
-        have hp12 := hp1.trans hp2
+        have hbelAs : ∀ a ∈ (argCodes.drop i.val).take (next.val - i.val), a.Below en.d.val :=
+          fun a ha => hbelArgs a (List.mem_of_mem_take ha)
+        have hbelσ' : (pushArgs σ1 ((argCodes.drop i.val).take (next.val - i.val))).Below en.d.val :=
+          pushArgs_below (CVal.Below.lam_inv hbelF) hbelAs
+        obtain ⟨G2, hp2, hevOut⟩ := hc.eval_under_args (o := o)
+          (as_ := (argCodes.drop i.val).take (next.val - i.val)) hinv hσ1 (CVal.Below.lam_inv hbelF)
+          (by rw [hslVal]; exact List.forall₂_take _ (forall₂_drop i.val hargs)) hbelAs hoAllow
+          (hlamUs.trans hoSplit.2.1)
+          (by intro u hu; rw [hslVal] at hu; exact hargUsO u (List.mem_of_mem_take hu))
+          (fun hf => by
+            obtain ⟨c, hcf⟩ := hlamFree (hfree' hf)
+            exact ⟨c, by
+              change (G.handles.val f).join _ = _
+              rw [hcf]; cases LocalOrigin.joinList ((args.val.drop i.val).map G.handles.val) <;> rfl⟩)
+          hev
+        have hp12 := hp2
         cases r1 with
         | Err e0 =>
           cases Result.ok_injective hs
           obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-          exact ⟨G2, hp12, trivial⟩
+          exact ⟨G2, hp12, (by receipt)⟩
         | Ok val =>
           cases Result.ok_injective hs
-          obtain ⟨vVal, hvalR, hscVal, huVal, hevVal⟩ := hevOut
-          have hevOrigB2 : evalOrigin W Δ G2.handles env2 body1 = evalOrigin W Δ G1.handles env2 body1 := by
-            unfold evalOrigin; rw [hp2.ghost.envOrigin hrep']
-          rw [hevOrigB2] at huVal hevVal
-          have huValO : UsableBy o (G2.handles.val val) := huVal.trans hevRef
+          obtain ⟨vVal, hvalR, hscVal, huValO, hevVal⟩ := hevOut
           have hargs2 : List.Forall₂ (ReadsVal (EngineRd self2)) args.val argCodes :=
             List.Forall₂.imp (fun _ _ hr => hr.mono hp12.ext) hargs
           have hdrop2Allow : ∀ u ∈ args.val.drop next.val, (G2.handles.val u).Allows Δ := by
@@ -618,12 +565,12 @@ theorem apply_many_loop_step {W : World} {fs : Proof.Core.Functions}
           obtain ⟨G3, hp3, hrecOut⟩ := hc.apply_many_loop hp2.inv hvalR hargs2
             hnextLe (hp2.sameD.symm ▸ hscVal _ hbelσ')
             (fun a ha => hp12.sameD.symm ▸ hbelArgs a (by
-              rw [drop_split_take_drop argCodes i.val next.val (by omega)]
+              rw [hsplit]
               exact List.mem_append_right _ ha))
             (huValO Δ hoAllow) hdrop2Allow h
           refine ⟨G3, hp12.trans hp3, ?_⟩
           cases r with
-          | Err _ => trivial
+          | Err _ => receipt
           | Ok out =>
             obtain ⟨vr, hvr, hsc3, hu3, hev3⟩ := hrecOut
             have href3 : ((G2.handles.val val).join
@@ -640,16 +587,20 @@ theorem apply_many_loop_step {W : World} {fs : Proof.Core.Functions}
             refine ⟨vr, hvr, fun k ⟨hfB, haB⟩ => ?_, hu3.trans href3, ?_⟩
             · cases hfB with
               | lam hσ1B =>
-                have hsplit := drop_split_take_drop argCodes i.val next.val (by omega)
-                have hσ'B : σ'.Below k := hbel' k hσ1B (fun a ha =>
+                have hσ'B := pushArgs_below hσ1B (fun a ha =>
                   haB a (by rw [hsplit]; exact List.mem_append_left _ ha))
                 exact hsc3 k ⟨hscVal k hσ'B, fun a ha =>
                   haB a (by rw [hsplit]; exact List.mem_append_right _ ha)⟩
             · intro Δ' hcur hΔ'
-              have hevVal3 := Evidence.mono_locals hp3.ghost.locals hevVal
-              have hsp1 := hder' Δ' vVal (hevVal3 Δ' hcur (hevRef Δ' hΔ'))
+              have hevVal3 := Evidence.mono_locals hp3.ghost.locals hevVal Δ' hcur hΔ'
+              rw [hasEq] at hevVal3
+              obtain ⟨v0, hev0, hsp0⟩ := hder' Δ' (σ1.push a_i) _ vVal
+                (by simp only [List.length_take, List.length_drop, hargsLen]; omega) hevVal3
+              have hsp1 : Derives W Δ' (.applySpine (.lam d σ1 body)
+                  ((argCodes.drop i.val).take (next.val - i.val)) vVal) := by
+                rw [hasEq]; exact .applySpineCons (.beta hev0) hsp0
               have hsp2 := hev3 Δ' hcur (href3 Δ' hΔ')
-              rw [drop_split_take_drop argCodes i.val next.val (by omega)]
+              rw [hsplit]
               exact Derives.applySpine_append hsp1 hsp2
       | sort hv | nat hv | str hv | neutral hv _ _ | pi hv _ | lamType hv _ _ | unused hv =>
         rw [hsv] at hv; cases hv
@@ -667,11 +618,11 @@ theorem apply_many_loop_step {W : World} {fs : Proof.Core.Functions}
       | Err e0 =>
         cases Result.ok_injective hs
         obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-        exact ⟨G1, hp1, trivial⟩
+        exact ⟨G1, hp1, (by receipt)⟩
       | Ok val =>
         obtain ⟨i2, hi2, hs⟩ := bind_eq_ok hs
         cases Result.ok_injective hs
-        have hi2Val : i2.val = i.val + 1 := usize_add_one_val hi2
+        have hi2Val := usize_add_one_val hi2 hgetV2
         obtain ⟨vVal, hvalR, hscVal, huVal, happEv⟩ := happOut
         have hfaRef : ((G.handles.val f).join (G.handles.val v2)).Refines o :=
           origin_join_refines hoSplit.2.1 (hargUsO v2 hv2Mem)
@@ -693,7 +644,7 @@ theorem apply_many_loop_step {W : World} {fs : Proof.Core.Functions}
           (huValO Δ hoAllow) hdrop1Allow h
         refine ⟨G2, hp1.trans hp2, ?_⟩
         cases r with
-        | Err _ => trivial
+        | Err _ => receipt
         | Ok out =>
           obtain ⟨vr, hvr, hsc2, hu2, hev2⟩ := hrecOut
           have href2 : ((G1.handles.val val).join

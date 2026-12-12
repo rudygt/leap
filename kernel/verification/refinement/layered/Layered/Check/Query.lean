@@ -1,5 +1,7 @@
 import Layered.Check.Transaction
-import Layered.Check.CheckBlockNested
+import Layered.Check.CheckSoundness
+import Layered.Check.QueryLoop
+import Layered.Stateful.Reframe
 
 /-!
 # Queries (`parse/query.rs`)
@@ -16,6 +18,7 @@ open Aeneas Aeneas.Std Result Kernel KernelModel Leap.EndStatement Leap.Refineme
 open Leap.Refinement.Terms Layered.Terms
 
 namespace Layered.Check
+
 
 /-- `Terms::subst_many` with no values returns its term and keeps the terms. -/
 theorem subst_many_nil_eq {t t' : term.Terms} {e r : U32} {values : Slice U32} (hvs : values.val = [])
@@ -85,7 +88,7 @@ theorem open_loop0_zero (n : Usize) :
     congr 1
     exact (List.drop_eq_getElem_cons hlt).symm
 
-/-- `open` with no binders to open (`parse/query.rs:54-84`) gives back the operands as bodies, with
+/-- `open` with no binders to open (`parse/query.rs:105-135`) gives back the operands as bodies, with
 no locals, and leaves the checker as it is. -/
 theorem open_zero {ck ck' : check.Checker} {es : Slice U32} {n : Usize}
     {r : core.result.Result (alloc.vec.Vec U32 × alloc.vec.Vec U32) (error_ast.Error error.Diagnostic)}
@@ -113,98 +116,173 @@ theorem vec_index_usize_val {α : Type} {v : alloc.vec.Vec α} {i : Usize} {x : 
   | none => rw [alloc.vec.Vec.getElem?_Nat_eq, hg] at h; exact absurd h (by simp)
   | some y => rw [alloc.vec.Vec.getElem?_Nat_eq, hg] at h; cases Result.ok_injective h; rfl
 
-/-- `Input::is_def_eq_under` with no binders to open (`parse/query.rs:41-50`) answers `true` only after
-a successful flush, from `Checker::defeq` on the operands themselves in a fresh checker over the
-flushed terms and environment, whose terms it keeps. -/
+/-- `Input::is_def_eq_under` returns the definitional-equality answer of `Input::query`
+(`parse/query.rs:46-51`). -/
+theorem is_def_eq_under_query {inp inp' : parse.Input} {params : alloc.vec.Vec U32} {a b : U32} {n : Usize}
+    {v : Bool} (h : parse.query.Input.is_def_eq_under inp params a b n = Result.ok (.Ok v, inp')) :
+    parse.query.Input.query inp params (.DefEq a b) n = Result.ok (.Ok (.DefEq v), inp') := by
+  unfold parse.query.Input.is_def_eq_under at h
+  obtain ⟨⟨r, self1⟩, hq, h⟩ := bind_eq_ok h
+  cases r with
+  | Err e => cases (Prod.mk.inj (Result.ok_injective h)).1
+  | Ok ans =>
+    cases ans with
+    | Term _ => simp at h
+    | DefEq w =>
+      obtain ⟨h1, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
+      cases h1
+      exact hq
+
+private theorem clone_u32_val {v v' : alloc.vec.Vec U32}
+    (h : alloc.vec.CloneVec.clone core.clone.CloneU32 v = Result.ok v') : v'.val = v.val := by
+  unfold alloc.vec.CloneVec.clone at h
+  obtain ⟨s, hs, h⟩ := bind_eq_ok h
+  cases Result.ok_injective h
+  have hsp := Slice.clone_spec (s := v.slice) (clone := core.clone.CloneU32.clone) (fun _ _ => rfl)
+  rw [hs, WP.spec_ok] at hsp
+  exact (congrArg Slice.val hsp).symm
+
+open Layered.Nbe Layered.Nbe.Physical in
+private theorem inv_on_demand {W : Layered.Nbe.World} {G : Ghost} {Δ : Ctx} {en : nbe.Engine} (hinv : Inv W G Δ en) :
+    Inv W G Δ { en with native := .OnDemand } := by
+  have hw : WorldMatches W { en with native := .OnDemand } :=
+    { hinv.world with
+      knownReserved := fun k what n en' hc hk => by
+        obtain ⟨e1, he1⟩ := engine_known_ok_of_fields (en1 := { en with native := .OnDemand }) (en2 := en) rfl rfl hk
+        exact hinv.world.knownReserved k what n e1 hc he1
+      knownDecl := fun k what n en' hc hk => by
+        obtain ⟨e1, he1⟩ := engine_known_ok_of_fields (en1 := { en with native := .OnDemand }) (en2 := en) rfl rfl hk
+        exact hinv.world.knownDecl k what n e1 hc he1 }
+  reframe hinv using [] with [hw]
+
+open Layered.Nbe Layered.Nbe.Physical Leap.Refinement.Levels in
+/-- The checker of a query pass starts with the invariants of a fresh checker over the pass's terms, under every store invariant of the store passed to it. -/
+theorem query_checker_ok {rows : U32 → Option env.Decl} {ev : env.Environment} {params : alloc.vec.Vec U32}
+    {t : term.Terms} {s : nbe.Store} {ck : check.Checker} {kn : nbe.Known} {G : Ghost}
+    (hq : QueryChecker ev params t s ck)
+    (hok : StoreOK t.u.levels t.scope) (hlw : LevelArenaWF t.u.levels) (hinst : InstOK t)
+    (hE : EnvOK t ev synthetic.Context.LIVE rows) (hK : nbe.Known.new ev synthetic.Context.LIVE = Result.ok kn)
+    (hNat : ∀ m, (staticWorld t ev synthetic.Context.LIVE kn).authorized m →
+      NatReservedOK (staticWorld t ev synthetic.Context.LIVE kn))
+    (hstore : StoreInv (staticWorld t ev synthetic.Context.LIVE kn) G s ev) :
+    ∃ G' Δ, Inv (engineWorld ck.en) G' Δ ck.en ∧ OuterOK rows ck.en ∧
+      engineWorld ck.en = staticWorld t ev synthetic.Context.LIVE kn ∧
+      StoreInv (staticWorld t ev synthetic.Context.LIVE kn) G' ck.en.s ev ∧ ck.en.t = t ∧ ck.en.env = ev ∧
+      ck.en.context = synthetic.Context.LIVE ∧ ck.en.known = kn ∧ ck.en.locals.val = [] ∧
+      Δ.params = params.val ∧ Δ.unsafe_ = false ∧ Δ.partial_ = false ∧
+      ck.gadgets = none := by
+  obtain ⟨v, ck0, hv, hck0, rfl⟩ := hq
+  unfold check.Checker.new check.Checker.with_safety at hck0
+  obtain ⟨store1, hs1, hck0⟩ := bind_eq_ok hck0
+  obtain ⟨en, hnew, hck0⟩ := bind_eq_ok hck0
+  cases Result.ok_injective hck0
+  obtain ⟨het, heenv, hectx, hekn, hpk, hex, hloc, -, -, -, -, -⟩ := engine_new_fields hnew
+  have hkn : en.known = kn := (Result.ok_injective (hekn.symm.trans hK))
+  have hvv : v.val = params.val := clone_u32_val hv
+  obtain ⟨hsinv1, hctx1, -⟩ := store_new_local_context_inv hstore hs1
+  have hfresh1 : ∀ lid, G.locals store1.context.val lid = none := fun lid =>
+    hstore.localsContextBound _ lid (by omega)
+  have hW : engineWorld en = staticWorld t ev synthetic.Context.LIVE kn :=
+    engineWorld_eq_staticWorld het heenv hectx hkn
+  have hWo : engineWorld { en with native := .OnDemand } = staticWorld t ev synthetic.Context.LIVE kn :=
+    engineWorld_eq_staticWorld het heenv hectx hkn
+  have hnb : ∀ e' : nbe.Engine, e'.packed = en.packed → e'.extra = en.extra → e'.t = en.t → NodeOverlayOK e' :=
+    fun e' hp hx _ => ⟨fun k x h => (by rw [hp, hpk] at h; cases h), fun k x h => (by rw [hx, hex] at h; cases h)⟩
+  have hKO : KnownOK ev synthetic.Context.LIVE kn :=
+    knownOK_of_context (fun h => by simp [synthetic.Context.LIVE] at h) hK
+  have hw : WorldMatches (engineWorld en) en :=
+    engineWorld_matches (rows := rows) (by rw [het]; exact hok) (by rw [het]; exact hlw)
+      (hnb en rfl rfl rfl) (engine_new_declMetaClass hE.table hE.quotKind hnew)
+      (by rw [het, heenv, hectx]; exact hE) (by rw [heenv, hectx, hkn]; exact hKO)
+      (fun n hn => by rw [hW] at hn ⊢; exact hNat n hn)
+  rw [hW] at hw
+  obtain ⟨G', hinv, hsinv', -, -, -⟩ := engine_new_of_store_inv hsinv1 hfresh1 hnew hw
+  refine ⟨G', _, by rw [hWo]; exact inv_on_demand hinv, ⟨by rw [het]; exact hok, by rw [het]; exact hlw,
+    by rw [het]; exact hinst, hnb _ rfl rfl rfl, (engine_new_declMetaClass hE.table hE.quotKind hnew : DeclMetaClassAgrees en.decl_meta en.env),
+    by rw [het, heenv, hectx]; exact hE,
+    by rw [heenv, hectx, hkn]; exact hKO, fun n hn => by rw [hWo] at hn ⊢; exact hNat n hn⟩,
+    hWo, hsinv', het, heenv, hectx, hkn, hloc, hvv, rfl, rfl, rfl⟩
+
+#print axioms query_checker_ok
+
+/-- A definitional-equality answer with no binders to open is `Checker::defeq` on the operands themselves
+(`parse/query.rs:83-102`). -/
+theorem answer_defeq_zero {ck ck' : check.Checker} {a b : U32} {n : Usize} {v : Bool} (hn : n.val = 0)
+    (h : parse.query.answer ck (.DefEq a b) n = Result.ok (.Ok (.DefEq v), ck')) :
+    check.Checker.defeq ck a b = Result.ok (.Ok v, ck') := by
+  unfold parse.query.answer at h
+  obtain ⟨sl, hsl, h1⟩ := bind_eq_ok h
+  obtain ⟨⟨r2, c2⟩, hop, h2⟩ := bind_eq_ok h1
+  obtain ⟨bodies, hr2, hbv, hck2⟩ := open_zero hn hop
+  rw [hr2, hck2] at h2
+  have hslv : sl.val = [a, b] := by
+    rw [← Result.ok_injective hsl]
+    rfl
+  obtain ⟨i3, hi3, h3⟩ := bind_eq_ok h2
+  obtain ⟨i4, hi4, h4⟩ := bind_eq_ok h3
+  have e3 := vec_index_usize_val hi3
+  have e4 := vec_index_usize_val hi4
+  rw [hbv, hslv] at e3 e4
+  have ha3 : a = i3 := Option.some.inj e3
+  have hb4 : b = i4 := Option.some.inj e4
+  subst ha3
+  subst hb4
+  obtain ⟨⟨r3, c3⟩, hdef, h5⟩ := bind_eq_ok h4
+  cases r3 with
+  | Err e => cases (Prod.mk.inj (Result.ok_injective h5)).1
+  | Ok w =>
+    obtain ⟨h6, rfl⟩ := Prod.mk.inj (Result.ok_injective h5)
+    cases h6
+    exact hdef
+
+/-- `Input::is_def_eq_under` with no binders to open (`parse/query.rs:46-51`) answers `true` only from
+`Checker::defeq` on the operands themselves in the last pass of its query, whose terms it keeps. -/
 theorem is_def_eq_under_zero_frame {inp inp' : parse.Input} {params : alloc.vec.Vec U32} {a b : U32}
     {n : Usize} (hn : n.val = 0)
     (h : parse.query.Input.is_def_eq_under inp params a b n = Result.ok (.Ok true, inp')) :
-    ∃ inp1 s ck ck', parse.Input.flush inp = Result.ok (.Ok (), inp1) ∧
-      nbe.Store.Insts.CoreDefaultDefault.default = Result.ok s ∧
-      check.Checker.new inp1.t inp1.env synthetic.Context.LIVE s params = Result.ok ck ∧
-      check.Checker.defeq ck a b = Result.ok (.Ok true, ck') ∧
-      inp' = { inp1 with t := ck'.en.t } := by
-  unfold parse.query.Input.is_def_eq_under at h
-  obtain ⟨⟨r0, self1⟩, hfl, h⟩ := bind_eq_ok h
-  cases r0 with
-  | Err e => cases (Prod.mk.inj (Result.ok_injective h)).1
-  | Ok u =>
-    cases u
-    obtain ⟨⟨t, td⟩, ht, h⟩ := bind_eq_ok h
-    have htt : t = self1.t := by
-      unfold core.mem.take at ht
-      obtain ⟨d, -, ht⟩ := bind_eq_ok ht
-      exact (Prod.mk.inj (Result.ok_injective ht)).1.symm
-    subst htt
-    obtain ⟨s, hs, h⟩ := bind_eq_ok h
-    obtain ⟨ck, hck, h⟩ := bind_eq_ok h
-    obtain ⟨⟨r1, c, cb⟩, hcall, h⟩ := bind_eq_ok h
-    unfold parse.query.Input.is_def_eq_under.closure.Insts.CoreOpsFunctionFnMutTupleResultBoolErrorDiagnostic.call_mut
-      at hcall
-    obtain ⟨sl, hsl, hc1⟩ := bind_eq_ok hcall
-    obtain ⟨rc, hop, hc2⟩ := bind_eq_ok hc1
-    obtain ⟨r2, c2⟩ := rc
-    obtain ⟨bodies, hr2, hbv, hck2⟩ := open_zero hn hop
-    subst hr2
-    subst hck2
-    have hslv : sl.val = [a, b] := by
-      rw [← Result.ok_injective hsl]
-      rfl
-    obtain ⟨i3, hi3, hc3⟩ := bind_eq_ok hc2
-    obtain ⟨i4, hi4, hc4⟩ := bind_eq_ok hc3
-    have h3 := vec_index_usize_val hi3
-    have h4 := vec_index_usize_val hi4
-    rw [hbv, hslv] at h3 h4
-    have ha3 : a = i3 := Option.some.inj h3
-    have hb4 : b = i4 := Option.some.inj h4
-    subst ha3
-    subst hb4
-    obtain ⟨⟨r3, c3⟩, hdef, hc5⟩ := bind_eq_ok hc4
-    have hc := Result.ok_injective hc5
-    simp only [Prod.mk.injEq] at hc
-    obtain ⟨rfl, rfl, rfl⟩ := hc
-    obtain ⟨⟨t1, st⟩, hip, h6⟩ := bind_eq_ok h
-    obtain ⟨hr1, rfl⟩ := Prod.mk.inj (Result.ok_injective h6)
-    unfold check.Checker.into_parts nbe.Engine.into_parts at hip
-    obtain ⟨rfl, -⟩ := Prod.mk.inj (Result.ok_injective hip)
-    rw [hr1] at hdef
-    exact ⟨self1, s, _, c3, hfl, hs, hck, hdef, rfl⟩
+    ∃ ready store t s ck ck', QueryStart inp (.DefEq a b) ready store ∧
+      QueryPasses ready.env params (.DefEq a b) n ready.t store (t, s) ∧
+      QueryChecker ready.env params t s ck ∧ check.Checker.defeq ck a b = Result.ok (.Ok true, ck') ∧
+      ck'.en.wanted = none ∧ inp' = { ready with t := ck'.en.t } := by
+  obtain ⟨ready, store, t, s, ck, ck', start, passes, ⟨hq, hans, hw⟩, hout⟩ :=
+    query_last_pass (is_def_eq_under_query h)
+  exact ⟨ready, store, t, s, ck, ck', start, passes, hq, answer_defeq_zero hn hans, hw, hout⟩
 
 #print axioms is_def_eq_under_zero_frame
 
 open Metalean Layered.Nbe Layered.Nbe.Physical Layered.Nbe.Sound Leap.Refinement.Levels in
-/-- `Input::is_def_eq_under` answering `true` with no binders to open (`parse/query.rs:41-50`): after its
-flush, over a flushed input satisfying the term-store and environment invariants, any two typed
-readings of the operands are definitionally equal in every logical world agreeing with the flushed
-input's static world on the operands' names. -/
+/-- `Input::is_def_eq_under` answering `true` with no binders to open (`parse/query.rs:46-51`): at the
+last pass of its query, over terms satisfying the term-store and environment invariants and any store
+invariant of the pass's store, any two typed readings of the operands are definitionally equal in every
+logical world agreeing with the pass's static world on the operands' names. The store invariant's native field
+is the receipt for the store's verdict map; `VerdictsOK` of that map at the pass's terms gives it
+(`VerdictsOK.nativeOK_static`). -/
 theorem is_def_eq_under_zero_sound {g : GenContextC} {rows : U32 → Option env.Decl} {kn : nbe.Known}
     {inp inp' : parse.Input} {params : alloc.vec.Vec U32} {a b : U32} {n : Usize} (hn : n.val = 0)
     (h : parse.query.Input.is_def_eq_under inp params a b n = Result.ok (.Ok true, inp')) :
-    ∃ inp1, parse.Input.flush inp = Result.ok (.Ok (), inp1) ∧ inp' = { inp1 with t := inp'.t } ∧
-      (StoreOK inp1.t.u.levels inp1.t.scope → LevelArenaWF inp1.t.u.levels → InstOK inp1.t →
-        EnvOK inp1.t inp1.env synthetic.Context.LIVE rows →
-        nbe.Known.new inp1.env synthetic.Context.LIVE = Result.ok kn →
-        (∀ m, (staticWorld inp1.t inp1.env synthetic.Context.LIVE kn).authorized m →
-          NatReservedOK (staticWorld inp1.t inp1.env synthetic.Context.LIVE kn)) →
-        GenKnownMatch (staticWorld inp1.t inp1.env synthetic.Context.LIVE kn) g →
+    ∃ ready store t s, QueryStart inp (.DefEq a b) ready store ∧
+      QueryPasses ready.env params (.DefEq a b) n ready.t store (t, s) ∧ inp' = { ready with t := inp'.t } ∧
+      ∀ G, (StoreOK t.u.levels t.scope → LevelArenaWF t.u.levels → InstOK t →
+        EnvOK t ready.env synthetic.Context.LIVE rows →
+        nbe.Known.new ready.env synthetic.Context.LIVE = Result.ok kn →
+        (∀ m, (staticWorld t ready.env synthetic.Context.LIVE kn).authorized m →
+          NatReservedOK (staticWorld t ready.env synthetic.Context.LIVE kn)) →
+        StoreInv (staticWorld t ready.env synthetic.Context.LIVE kn) G s ready.env →
+        GenKnownMatch (staticWorld t ready.env synthetic.Context.LIVE kn) g →
         ∀ (L : LogicalWorld),
-          WorldAgreesC (staticWorld inp1.t inp1.env synthetic.Context.LIVE kn) g
-            (fun c => CTermNames (staticWorld inp1.t inp1.env synthetic.Context.LIVE kn).node a c ∨
-              CTermNames (staticWorld inp1.t inp1.env synthetic.Context.LIVE kn).node b c) L →
+          WorldAgreesC (staticWorld t ready.env synthetic.Context.LIVE kn) g
+            (fun c => CTermNames (staticWorld t ready.env synthetic.Context.LIVE kn).node a c ∨
+              CTermNames (staticWorld t ready.env synthetic.Context.LIVE kn).node b c) L →
           ∀ (a' b' Ta Tb : Expr L.ζ L.ps.length 0),
             ExprDenotes L.E .all L.B L.nodes L.srcLevels L.ps L.hnodup .nil (fun _ => none) a a' →
             ExprProjTeleOK L.E L.B L.nodes a a' →
             ExprDenotes L.E .all L.B L.nodes L.srcLevels L.ps L.hnodup .nil (fun _ => none) b b' →
             ExprProjTeleOK L.E L.B L.nodes b b' →
             (L.E[.nil] ⊢ a' : Ta) → (L.E[.nil] ⊢ b' : Tb) → L.E[.nil] ⊢ a' ≡ b' : Ta) := by
-  obtain ⟨inp1, s, ck, ck', hfl, hs, hck, hdef, hout⟩ := is_def_eq_under_zero_frame hn h
-  refine ⟨inp1, hfl, by rw [hout], ?_⟩
-  intro hok hlw hinst hE hK hNat hkm L hL a' b' Ta Tb hdA hpA hdB hpB htA htB
-  have hst := (store_default_inv (W := staticWorld inp1.t inp1.env synthetic.Context.LIVE kn)
-    (env := inp1.env) hs).1
-  obtain ⟨G', Δ, hinv, -, hWe, -, -, -, -, -, hloc, -⟩ :=
-    checker_with_safety_ok (rows := rows) (by unfold check.Checker.new at hck; exact hck) hok hlw hinst hE hK
-      (worldOf_static _ _ _) hNat hst
+  obtain ⟨ready, store, t, s, ck, ck', start, passes, hq, hdef, -, hout⟩ := is_def_eq_under_zero_frame hn h
+  refine ⟨ready, store, t, s, start, passes, by rw [hout], ?_⟩
+  intro G hok hlw hinst hE hK hNat hst hkm L hL a' b' Ta Tb hdA hpA hdB hpB htA htB
+  obtain ⟨G', Δ, hinv, -, hWe, -, -, -, -, -, hloc, -⟩ := query_checker_ok (rows := rows) hq hok hlw hinst hE hK hNat hst
   rw [hWe] at hinv
   obtain ⟨G'', va, vb, hpost, -, hEvA, hEvB, hConv⟩ := checker_defeq_true _ hinv hdef
   have hnl : ∀ lid, G''.locals Δ.context lid = none := fun lid => by
@@ -214,8 +292,8 @@ theorem is_def_eq_under_zero_sound {g : GenContextC} {rows : U32 → Option env.
       obtain ⟨_, hget, _⟩ := hpost.inv.extra.openLocals lid l hgl
       rw [hpost.sameLocalsVec, hloc] at hget
       cases hget
-  have hL' : WorldAgreesC (staticWorld inp1.t inp1.env synthetic.Context.LIVE kn) g
-      (OpenPairNames (staticWorld inp1.t inp1.env synthetic.Context.LIVE kn)
+  have hL' : WorldAgreesC (staticWorld t ready.env synthetic.Context.LIVE kn) g
+      (OpenPairNames (staticWorld t ready.env synthetic.Context.LIVE kn)
         { Δ with locals := G''.locals Δ.context } a b) L :=
     hL.of_sub fun c hc => by
       rcases hc with hctx | ha | hb
@@ -236,7 +314,7 @@ theorem is_def_eq_under_zero_sound {g : GenContextC} {rows : U32 → Option env.
 
 /-! ### Opening binders -/
 
-/-- The binders `open` peels off a query operand (`parse/query.rs:54-84`): on the first operand
+/-- The binders `open` peels off a query operand (`parse/query.rs:105-135`): on the first operand
 (`q = 0`) every λ or let opens a checker local over its type, and its value for a let, with the earlier
 locals substituted for the bound variables; on the others it only steps under the binder. -/
 inductive OpenSteps (q : Usize) :
@@ -244,16 +322,14 @@ inductive OpenSteps (q : Usize) :
   | done {c ls e} : OpenSteps q c ls e 0 c ls e
   | lamFirst {c ls e ty b ty1 t1 x c1 ls1 k c' ls' body} :
       q = 0#usize →
-      verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index c.en.t.scope.nodes (UScalar.cast .Usize e) =
-        Result.ok (.Lam ty b) →
+      termCell c.en.t.scope e.val = some (.Lam ty b) →
       term.Terms.subst_many c.en.t ty (alloc.vec.Vec.deref ls) = Result.ok (ty1, t1) →
       check.Checker.local { c with en := { c.en with t := t1 } } ty1 none none = Result.ok (x, c1) →
       alloc.vec.Vec.push ls x = Result.ok ls1 →
       OpenSteps q c1 ls1 b k c' ls' body → OpenSteps q c ls e (k + 1) c' ls' body
   | letFirst {c ls e ty v b ty1 t1 v1 t2 x c1 ls1 k c' ls' body} :
       q = 0#usize →
-      verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index c.en.t.scope.nodes (UScalar.cast .Usize e) =
-        Result.ok (.Let ty v b) →
+      termCell c.en.t.scope e.val = some (.Let ty v b) →
       term.Terms.subst_many c.en.t ty (alloc.vec.Vec.deref ls) = Result.ok (ty1, t1) →
       term.Terms.subst_many t1 v (alloc.vec.Vec.deref ls) = Result.ok (v1, t2) →
       check.Checker.local { c with en := { c.en with t := t2 } } ty1 (some v1) none = Result.ok (x, c1) →
@@ -261,22 +337,14 @@ inductive OpenSteps (q : Usize) :
       OpenSteps q c1 ls1 b k c' ls' body → OpenSteps q c ls e (k + 1) c' ls' body
   | lamLater {c ls e ty b k c' ls' body} :
       q ≠ 0#usize →
-      verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index c.en.t.scope.nodes (UScalar.cast .Usize e) =
-        Result.ok (.Lam ty b) →
+      termCell c.en.t.scope e.val = some (.Lam ty b) →
       OpenSteps q c ls b k c' ls' body → OpenSteps q c ls e (k + 1) c' ls' body
   | letLater {c ls e ty v b k c' ls' body} :
       q ≠ 0#usize →
-      verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index c.en.t.scope.nodes (UScalar.cast .Usize e) =
-        Result.ok (.Let ty v b) →
+      termCell c.en.t.scope e.val = some (.Let ty v b) →
       OpenSteps q c ls b k c' ls' body → OpenSteps q c ls e (k + 1) c' ls' body
 
-theorem usize_add_one_val {x y : Usize} (h : x + 1#usize = Result.ok y) : y.val = x.val + 1 := by
-  have hs := UScalar.add_equiv x 1#usize
-  rw [h] at hs
-  simp only [Result.match.ok] at hs
-  simpa using hs.2.1
-
-/-- The binder loop of `open` (`parse/query.rs:60-80`) peels the binders from position `i` to `n`. -/
+/-- The binder loop of `open` (`parse/query.rs:111-135`) peels the binders from position `i` to `n`. -/
 theorem open_loop0_loop0_ok (n q : Usize) :
     ∀ (c : check.Checker) (locals : alloc.vec.Vec U32) (e : U32) (i : Usize) out,
       parse.query.open_loop0_loop0 c n locals q e i = Result.ok out → i.val ≤ n.val →
@@ -284,77 +352,90 @@ theorem open_loop0_loop0_ok (n q : Usize) :
   partial_induct parse.query.open_loop0_loop0
   intro loop ih c locals e i out h hle c' ls' body hout
   subst hout
-  by_cases hlt : i < n
-  · have hlt' : i.val < n.val := hlt
-    simp only [hlt, ↓reduceIte, term.Terms.Insts.CoreOpsDerefDerefStorage.deref, lift, bind_ok] at h
-    obtain ⟨n1, hn1, h1⟩ := bind_eq_ok h
-    obtain ⟨s1, hs1, h2⟩ := bind_eq_ok h1
+  dsimp only at h
+  split at h
+  · rename_i hlt
+    have hlt' : i.val < n.val := by scalar_tac
+    obtain ⟨sc, hs, h⟩ := bind_eq_ok h
+    simp only [term.Terms.Insts.CoreOpsDerefDerefStorage.deref] at hs
+    cases Result.ok_injective hs
+    obtain ⟨nv, hnv, h⟩ := bind_eq_ok h
+    have hspec := Layered.Terms.view_node_spec hnv
+    have hi1 : (Std.Usize.wrapping_add i 1#usize).val = i.val + 1 :=
+      Leap.Refinement.Models.usize_wrapping_add_val i 1#usize (by scalar_tac)
     have hk : n.val - i.val = (n.val - (i.val + 1)) + 1 := by omega
-    cases n1 with
+    have step : ∀ (ck : check.Checker) (ls1 : alloc.vec.Vec U32) (b : U32),
+        (do
+          let i1 ← lift (Std.Usize.wrapping_add i 1#usize)
+          loop ck ls1 b i1) = Result.ok (Sum.inr (c', ls', body)) →
+        OpenSteps q ck ls1 b (n.val - (i.val + 1)) c' ls' body := by
+      intro ck ls1 b hl
+      obtain ⟨i1, hi, hl⟩ := bind_eq_ok hl
+      simp only [lift] at hi
+      cases Result.ok_injective hi
+      have hst := ih _ _ _ _ _ hl (by rw [hi1]; omega) _ _ _ rfl
+      rwa [hi1] at hst
+    obtain ⟨s1, hs1, h⟩ := bind_eq_ok h
+    rcases s1 with ⟨ck, ls1, b'⟩ | p
+    swap
+    · simp at h
+    dsimp only at h
+    have hst := step _ _ _ h
+    rw [hk]
+    cases nv with
     | Lam ty b =>
+      simp only at hspec
+      try dsimp only at hs1
+      obtain ⟨⟨c1, v1⟩, hin, hs1⟩ := bind_eq_ok hs1
+      try dsimp only at hs1
+      obtain ⟨rfl, rfl, rfl⟩ : c1 = ck ∧ v1 = ls1 ∧ b = b' := by simpa using hs1
       by_cases hq : q = 0#usize
-      · simp only [hq, ↓reduceIte] at hs1
-        obtain ⟨⟨c1, ls1⟩, hin, h3⟩ := bind_eq_ok hs1
-        cases Result.ok_injective h3
-        obtain ⟨⟨ty1, t1⟩, hty, hin1⟩ := bind_eq_ok hin
-        obtain ⟨⟨x, ck⟩, hloc, hin2⟩ := bind_eq_ok hin1
-        obtain ⟨ls2, hpush, hin3⟩ := bind_eq_ok hin2
-        cases Result.ok_injective hin3
-        obtain ⟨i2, hi2, h6⟩ := bind_eq_ok h2
-        rw [hk]
-        refine .lamFirst hq hn1 hty hloc hpush ?_
-        have := usize_add_one_val hi2
-        have h' := ih _ _ _ _ _ h6 (by omega) _ _ _ rfl
-        rwa [this] at h'
-      · simp only [hq, ↓reduceIte] at hs1
-        obtain ⟨_, hx, h3⟩ := bind_eq_ok hs1
-        cases Result.ok_injective hx
-        cases Result.ok_injective h3
-        obtain ⟨i2, hi2, h6⟩ := bind_eq_ok h2
-        rw [hk]
-        refine .lamLater hq hn1 ?_
-        have := usize_add_one_val hi2
-        have h' := ih _ _ _ _ _ h6 (by omega) _ _ _ rfl
-        rwa [this] at h'
+      · simp only [hq, ↓reduceIte] at hin
+        obtain ⟨⟨ty1, t1⟩, hsub, hin⟩ := bind_eq_ok hin
+        try dsimp only at hin
+        obtain ⟨⟨x, c2⟩, hloc, hin⟩ := bind_eq_ok hin
+        try dsimp only at hin
+        obtain ⟨ls2, hpush, hin⟩ := bind_eq_ok hin
+        obtain ⟨rfl, rfl⟩ : c2 = c1 ∧ ls2 = v1 := by simpa using hin
+        exact .lamFirst hq hspec hsub hloc hpush hst
+      · simp only [hq, ↓reduceIte] at hin
+        obtain ⟨rfl, rfl⟩ : c = c1 ∧ locals = v1 := by simpa using hin
+        exact .lamLater hq hspec hst
     | Let ty v b =>
+      simp only at hspec
+      try dsimp only at hs1
+      obtain ⟨⟨c1, v1⟩, hin, hs1⟩ := bind_eq_ok hs1
+      try dsimp only at hs1
+      obtain ⟨rfl, rfl, rfl⟩ : c1 = ck ∧ v1 = ls1 ∧ b = b' := by simpa using hs1
       by_cases hq : q = 0#usize
-      · simp only [hq, ↓reduceIte] at hs1
-        obtain ⟨⟨c1, ls1⟩, hin, h3⟩ := bind_eq_ok hs1
-        cases Result.ok_injective h3
-        obtain ⟨⟨ty1, t1⟩, hty, hin1⟩ := bind_eq_ok hin
-        obtain ⟨⟨v1, t2⟩, hv1, hin2⟩ := bind_eq_ok hin1
-        obtain ⟨⟨x, ck⟩, hloc, hin3⟩ := bind_eq_ok hin2
-        obtain ⟨ls2, hpush, hin4⟩ := bind_eq_ok hin3
-        cases Result.ok_injective hin4
-        obtain ⟨i2, hi2, h6⟩ := bind_eq_ok h2
-        rw [hk]
-        refine .letFirst hq hn1 hty hv1 hloc hpush ?_
-        have := usize_add_one_val hi2
-        have h' := ih _ _ _ _ _ h6 (by omega) _ _ _ rfl
-        rwa [this] at h'
-      · simp only [hq, ↓reduceIte] at hs1
-        obtain ⟨_, hx, h3⟩ := bind_eq_ok hs1
-        cases Result.ok_injective hx
-        cases Result.ok_injective h3
-        obtain ⟨i2, hi2, h6⟩ := bind_eq_ok h2
-        rw [hk]
-        refine .letLater hq hn1 ?_
-        have := usize_add_one_val hi2
-        have h' := ih _ _ _ _ _ h6 (by omega) _ _ _ rfl
-        rwa [this] at h'
+      · simp only [hq, ↓reduceIte] at hin
+        obtain ⟨⟨ty1, t1⟩, hsub, hin⟩ := bind_eq_ok hin
+        try dsimp only at hin
+        obtain ⟨⟨vv, t2⟩, hsub2, hin⟩ := bind_eq_ok hin
+        try dsimp only at hin
+        obtain ⟨⟨x, c2⟩, hloc, hin⟩ := bind_eq_ok hin
+        try dsimp only at hin
+        obtain ⟨ls2, hpush, hin⟩ := bind_eq_ok hin
+        obtain ⟨rfl, rfl⟩ : c2 = c1 ∧ ls2 = v1 := by simpa using hin
+        exact .letFirst hq hspec hsub hsub2 hloc hpush hst
+      · simp only [hq, ↓reduceIte] at hin
+        obtain ⟨rfl, rfl⟩ : c = c1 ∧ locals = v1 := by simpa using hin
+        exact .letLater hq hspec hst
     | _ =>
+      exfalso
+      try dsimp only at hs1
       iterate 6 obtain ⟨_, _, hs1⟩ := bind_eq_ok hs1
-      cases Result.ok_injective hs1
-      cases Result.ok_injective h2
-  · simp only [hlt, ↓reduceIte] at h
+      have := Result.ok_injective hs1
+      simp at this
+  · rename_i hge
     cases Result.ok_injective h
-    have : n.val - i.val = 0 := by have : ¬ i.val < n.val := hlt; omega
+    have : n.val - i.val = 0 := by scalar_tac
     rw [this]
     exact .done
 
 #print axioms open_loop0_loop0_ok
 
-/-- `open` over the operands from the `q`-th on (`parse/query.rs:54-84`): each operand's binders are
+/-- `open` over the operands from the `q`-th on (`parse/query.rs:105-135`): each operand's binders are
 peeled, its body has the opened locals substituted for its bound variables and is collected. -/
 inductive OpenRun (n : Usize) :
     check.Checker → alloc.vec.Vec U32 → alloc.vec.Vec U32 → List U32 → Usize →
@@ -398,7 +479,7 @@ theorem open_loop0_ok (n : Usize) :
       rw [hsl, hi] at hrun
       exact .cons (by simpa using hsteps) hsub hpush hc hrun
 
-/-- `open` (`parse/query.rs:54-84`) peels each operand in turn, opening locals on the first. -/
+/-- `open` (`parse/query.rs:105-135`) peels each operand in turn, opening locals on the first. -/
 theorem open_ok {ck ck' : check.Checker} {es : Slice U32} {n : Usize} {ls bs : alloc.vec.Vec U32}
     (h : parse.query.open ck es n = Result.ok (.Ok (ls, bs), ck')) :
     OpenRun n ck (alloc.vec.Vec.new U32) (alloc.vec.Vec.new U32) es.val 0#usize ck' ls bs := by
@@ -424,6 +505,12 @@ theorem rtd_let_of_cell {nodes : Nat → Option expr_ast.Node} {e t v b : U32} {
       RawTermDenotes nodes b rb := by
   cases h <;> simp_all
 
+private theorem forall2_snoc {α β : Type} {R : α → β → Prop} {l1 : List α} {l2 : List β} {a : α} {b : β}
+    (h : List.Forall₂ R l1 l2) (hab : R a b) : List.Forall₂ R (l1 ++ [a]) (l2 ++ [b]) := by
+  induction h with
+  | nil => exact .cons hab .nil
+  | cons h _ ih => exact .cons h ih
+
 open Layered.Nbe Layered.Nbe.Physical in
 /-- `open`'s binder steps keep the checker invariants, leave the gadgets alone and give the body and the
 opened locals raw readings in the final term store. -/
@@ -431,67 +518,61 @@ theorem openSteps_post (hF : NativeAuthorizedFrame) {rows : U32 → Option env.D
     {c c' : check.Checker} {ls ls' : alloc.vec.Vec U32} {e body : U32} {k : Nat}
     (hs : OpenSteps q c ls e k c' ls' body) :
     ∀ {te : RawTerm} {fs : List RawTerm},
-      Inv (engineWorld c.en) G Δ c.en → OuterOK rows c.en → c.en.«meta».val = [] →
-      RawTermDenotes (arenaCell c.en.t.scope.nodes) e te →
-      List.Forall₂ (RawTermDenotes (arenaCell c.en.t.scope.nodes)) ls.val fs →
+      Inv (engineWorld c.en) G Δ c.en → OuterOK rows c.en → RawTermDenotes (termCell c.en.t.scope) e te →
+      List.Forall₂ (RawTermDenotes (termCell c.en.t.scope)) ls.val fs →
       (ls.val ≠ [] → c.en.locals.val ≠ []) →
-      QuotePost rows G Δ c.en c'.en G ∧ c'.en.«meta».val = [] ∧ c'.gadgets = c.gadgets ∧
+      QuotePost rows G Δ c.en c'.en G ∧ c'.gadgets = c.gadgets ∧
         (ls'.val ≠ [] → c'.en.locals.val ≠ []) ∧
-        ∃ tb fs', RawTermDenotes (arenaCell c'.en.t.scope.nodes) body tb ∧
-          List.Forall₂ (RawTermDenotes (arenaCell c'.en.t.scope.nodes)) ls'.val fs' := by
+        ∃ tb fs', RawTermDenotes (termCell c'.en.t.scope) body tb ∧
+          List.Forall₂ (RawTermDenotes (termCell c'.en.t.scope)) ls'.val fs' := by
   induction hs with
   | done =>
-    intro te fs hinv ho hmeta he hfs hne
-    exact ⟨QuotePost.refl hinv ho, hmeta, rfl, hne, te, fs, he, hfs⟩
-  | @lamFirst c ls e ty b ty1 t1 x c1 ls1 k c' ls' body _ hidx hty hloc hpush _ ih =>
-    intro te fs hinv ho hmeta he hfs hne
-    have hcell := arena_index_cell ho.store.terms.nodesWF hidx
-    rw [cast_usize_val] at hcell
-    obtain ⟨_, _, rfl, hrt, hrb⟩ := rtd_lam_of_cell hcell he
-    obtain ⟨hp1, hr1⟩ := subst_many_post hF (rows := rows) (values := alloc.vec.Vec.deref ls) hinv ho hmeta
-      (by simpa [alloc.vec.Vec.deref] using hne) hrt (by simpa [alloc.vec.Vec.deref] using hfs) hty
-    obtain ⟨x', -, hl1, hxc, hg1, hp2, hm2⟩ := checker_local_post hF (ck := { c with en := { c.en with t := t1 } }) hp1.inv hp1.outer hmeta hloc
-    have hls1 := vec_push_val hpush
-    have hx2 := hp1.xN.trans hp2.xN
-    obtain ⟨hp3, hm3, hg3, hne3, tb, fs', htb, hfs'⟩ := ih hp2.inv hp2.outer hm2
-      (RawTermDenotes.mono hx2 hrb)
-      (fs := fs ++ [.free x']) (by
-        rw [hls1]
-        exact List.rel_append (hfs.imp (fun _ _ h => RawTermDenotes.mono hx2 h)) (.cons (.free hxc) .nil))
-      (fun _ => by rw [hl1]; simp)
-    exact ⟨(hp1.trans hp2).trans hp3, hm3, hg3.trans hg1, hne3, tb, fs', htb, hfs'⟩
-  | @letFirst c ls e ty v b ty1 t1 v1 t2 x c1 ls1 k c' ls' body _ hidx hty hv1 hloc hpush _ ih =>
-    intro te fs hinv ho hmeta he hfs hne
-    have hcell := arena_index_cell ho.store.terms.nodesWF hidx
-    rw [cast_usize_val] at hcell
-    obtain ⟨_, _, _, rfl, hrt, hrv, hrb⟩ := rtd_let_of_cell hcell he
-    obtain ⟨hp1, hr1⟩ := subst_many_post hF (rows := rows) (values := alloc.vec.Vec.deref ls) hinv ho hmeta
-      (by simpa [alloc.vec.Vec.deref] using hne) hrt (by simpa [alloc.vec.Vec.deref] using hfs) hty
-    obtain ⟨hp1v, hr1v⟩ := subst_many_post hF (rows := rows) (en := { c.en with t := t1 }) (values := alloc.vec.Vec.deref ls)
-      hp1.inv hp1.outer hmeta (by simpa [alloc.vec.Vec.deref] using hne) (RawTermDenotes.mono hp1.xN hrv)
-      (by simpa [alloc.vec.Vec.deref] using hfs.imp (fun _ _ h => RawTermDenotes.mono hp1.xN h)) hv1
-    obtain ⟨x', -, hl1, hxc, hg1, hp2, hm2⟩ := checker_local_post hF (ck := { c with en := { c.en with t := t2 } }) hp1v.inv hp1v.outer hmeta hloc
-    have hls1 := vec_push_val hpush
-    have hx2 := (hp1.xN.trans hp1v.xN).trans hp2.xN
-    obtain ⟨hp3, hm3, hg3, hne3, tb, fs', htb, hfs'⟩ := ih hp2.inv hp2.outer hm2
-      (RawTermDenotes.mono hx2 hrb)
-      (fs := fs ++ [.free x']) (by
-        rw [hls1]
-        exact List.rel_append (hfs.imp (fun _ _ h => RawTermDenotes.mono hx2 h)) (.cons (.free hxc) .nil))
-      (fun _ => by rw [hl1]; simp)
-    exact ⟨((hp1.trans hp1v).trans hp2).trans hp3, hm3, hg3.trans hg1, hne3, tb, fs', htb, hfs'⟩
-  | @lamLater c ls e ty b k c' ls' body _ hidx _ ih =>
-    intro te fs hinv ho hmeta he hfs hne
-    have hcell := arena_index_cell ho.store.terms.nodesWF hidx
-    rw [cast_usize_val] at hcell
-    obtain ⟨_, _, rfl, hrt, hrb⟩ := rtd_lam_of_cell hcell he
-    exact ih hinv ho hmeta hrb hfs hne
-  | @letLater c ls e ty v b k c' ls' body _ hidx _ ih =>
-    intro te fs hinv ho hmeta he hfs hne
-    have hcell := arena_index_cell ho.store.terms.nodesWF hidx
-    rw [cast_usize_val] at hcell
-    obtain ⟨_, _, _, rfl, hrt, hrv, hrb⟩ := rtd_let_of_cell hcell he
-    exact ih hinv ho hmeta hrb hfs hne
+    intro te fs hinv ho hte hls hloc
+    exact ⟨QuotePost.refl hinv ho, rfl, hloc, te, fs, hte, hls⟩
+  | @lamFirst c ls e ty b ty1 t1 x c1 ls1 k c' ls' body hq hcell hsub hloc' hpush _ ih =>
+    intro te fs hinv ho hte hls hlne
+    have hdv : (alloc.vec.Vec.deref ls).val = ls.val := by simp [alloc.vec.Vec.deref, Slice.from_val]
+    have hlne' : (alloc.vec.Vec.deref ls).val ≠ [] → c.en.locals.val ≠ [] := by rw [hdv]; exact hlne
+    have hls' : List.Forall₂ (RawTermDenotes (termCell c.en.t.scope)) (alloc.vec.Vec.deref ls).val fs := by
+      rw [hdv]; exact hls
+    obtain ⟨rt, rb, rfl, hty, hb⟩ := rtd_lam_of_cell hcell hte
+    obtain ⟨hq1, -⟩ := subst_many_post hF (values := alloc.vec.Vec.deref ls) hinv ho hlne' hty hls' hsub
+    obtain ⟨xv, -, hlv, hxc, hgad, hq2⟩ :=
+      checker_local_post (ck := { c with en := { c.en with t := t1 } }) hq1.inv hq1.outer hloc'
+    have hx12 := hq1.xN.trans hq2.xN
+    have hls1 := Leap.Refinement.Models.vec_push_val hpush
+    obtain ⟨hpost, hg, hl', tb, fs', hb', hfs'⟩ := ih (te := rb) (fs := fs ++ [.free xv]) hq2.inv hq2.outer
+      (hb.mono hx12.cells)
+      (by rw [hls1]; exact forall2_snoc (hls.imp fun _ _ h => h.mono hx12.cells) (.free hxc))
+      (fun _ => by rw [hlv]; simp)
+    exact ⟨hq1.trans (hq2.trans hpost), by rw [hg, hgad], hl', tb, fs', hb', hfs'⟩
+  | @letFirst c ls e ty v b ty1 t1 v1 t2 x c1 ls1 k c' ls' body hq hcell hsub hsub2 hloc' hpush _ ih =>
+    intro te fs hinv ho hte hls hlne
+    have hdv : (alloc.vec.Vec.deref ls).val = ls.val := by simp [alloc.vec.Vec.deref, Slice.from_val]
+    have hlne' : (alloc.vec.Vec.deref ls).val ≠ [] → c.en.locals.val ≠ [] := by rw [hdv]; exact hlne
+    have hls' : List.Forall₂ (RawTermDenotes (termCell c.en.t.scope)) (alloc.vec.Vec.deref ls).val fs := by
+      rw [hdv]; exact hls
+    obtain ⟨rt, rv, rb, rfl, hty, hv, hb⟩ := rtd_let_of_cell hcell hte
+    obtain ⟨hq1, -⟩ := subst_many_post hF (values := alloc.vec.Vec.deref ls) hinv ho hlne' hty hls' hsub
+    obtain ⟨hq1b, -⟩ := subst_many_post hF (en := { c.en with t := t1 }) (values := alloc.vec.Vec.deref ls)
+      hq1.inv hq1.outer hlne' (hv.mono hq1.xN.cells) (hls'.imp fun _ _ h => h.mono hq1.xN.cells) hsub2
+    obtain ⟨xv, -, hlv, hxc, hgad, hq2⟩ :=
+      checker_local_post (ck := { c with en := { c.en with t := t2 } }) hq1b.inv hq1b.outer hloc'
+    have hx12 := (hq1.xN.trans hq1b.xN).trans hq2.xN
+    have hls1 := Leap.Refinement.Models.vec_push_val hpush
+    obtain ⟨hpost, hg, hl', tb, fs', hb', hfs'⟩ := ih (te := rb) (fs := fs ++ [.free xv]) hq2.inv hq2.outer
+      (hb.mono hx12.cells)
+      (by rw [hls1]; exact forall2_snoc (hls.imp fun _ _ h => h.mono hx12.cells) (.free hxc))
+      (fun _ => by rw [hlv]; simp)
+    exact ⟨hq1.trans (hq1b.trans (hq2.trans hpost)), by rw [hg, hgad], hl', tb, fs', hb', hfs'⟩
+  | lamLater hq hcell _ ih =>
+    intro te fs hinv ho hte hls hlne
+    obtain ⟨rt, rb, rfl, -, hb⟩ := rtd_lam_of_cell hcell hte
+    exact ih hinv ho hb hls hlne
+  | letLater hq hcell _ ih =>
+    intro te fs hinv ho hte hls hlne
+    obtain ⟨rt, rv, rb, rfl, -, -, hb⟩ := rtd_let_of_cell hcell hte
+    exact ih hinv ho hb hls hlne
 
 #print axioms openSteps_post
 
@@ -502,36 +583,31 @@ theorem openRun_post (hF : NativeAuthorizedFrame) {rows : U32 → Option env.Dec
     {n q : Usize} {c c' : check.Checker} {ls bs ls' bs' : alloc.vec.Vec U32} {es : List U32}
     (hr : OpenRun n c ls bs es q c' ls' bs') :
     ∀ {tes fs gs : List RawTerm},
-      Inv (engineWorld c.en) G Δ c.en → OuterOK rows c.en → c.en.«meta».val = [] →
-      List.Forall₂ (RawTermDenotes (arenaCell c.en.t.scope.nodes)) es tes →
-      List.Forall₂ (RawTermDenotes (arenaCell c.en.t.scope.nodes)) ls.val fs →
-      List.Forall₂ (RawTermDenotes (arenaCell c.en.t.scope.nodes)) bs.val gs →
+      Inv (engineWorld c.en) G Δ c.en → OuterOK rows c.en → List.Forall₂ (RawTermDenotes (termCell c.en.t.scope)) es tes →
+      List.Forall₂ (RawTermDenotes (termCell c.en.t.scope)) ls.val fs →
+      List.Forall₂ (RawTermDenotes (termCell c.en.t.scope)) bs.val gs →
       (ls.val ≠ [] → c.en.locals.val ≠ []) →
-      QuotePost rows G Δ c.en c'.en G ∧ c'.en.«meta».val = [] ∧ c'.gadgets = c.gadgets ∧
-        ∃ fs' gs', List.Forall₂ (RawTermDenotes (arenaCell c'.en.t.scope.nodes)) ls'.val fs' ∧
-          List.Forall₂ (RawTermDenotes (arenaCell c'.en.t.scope.nodes)) bs'.val gs' := by
+      QuotePost rows G Δ c.en c'.en G ∧ c'.gadgets = c.gadgets ∧
+        ∃ fs' gs', List.Forall₂ (RawTermDenotes (termCell c'.en.t.scope)) ls'.val fs' ∧
+          List.Forall₂ (RawTermDenotes (termCell c'.en.t.scope)) bs'.val gs' := by
   induction hr with
   | nil =>
-    intro tes fs gs hinv ho hmeta _ hfs hgs _
-    exact ⟨QuotePost.refl hinv ho, hmeta, rfl, fs, gs, hfs, hgs⟩
+    intro tes fs gs hinv ho _ hls hbs _
+    exact ⟨QuotePost.refl hinv ho, rfl, fs, gs, hls, hbs⟩
   | @cons c ls bs e es q q' c1 ls1 body r t1 bs1 c' ls' bs' hs hsub hpush _ _ ih =>
-    intro tes fs gs hinv ho hmeta hes hfs hgs hne
-    cases hes with
-    | cons he hes =>
-      obtain ⟨hp1, hm1, hg1, hne1, tb, fs1, htb, hfs1⟩ := openSteps_post hF hs hinv ho hmeta he hfs hne
-      obtain ⟨hp2, hr2⟩ := subst_many_post hF (rows := rows) (values := alloc.vec.Vec.deref ls1) hp1.inv
-        hp1.outer hm1 (by simpa [alloc.vec.Vec.deref] using hne1) htb
-        (by simpa [alloc.vec.Vec.deref] using hfs1) hsub
-      have hx := hp1.xN.trans hp2.xN
-      have hbs1 := vec_push_val hpush
-      obtain ⟨hp3, hm3, hg3, fs', gs', hfs', hgs'⟩ := ih (tes := _) (fs := fs1) (gs := gs ++ [_]) hp2.inv
-        hp2.outer hm1 (hes.imp (fun _ _ h => RawTermDenotes.mono hx h))
-        (hfs1.imp (fun _ _ h => RawTermDenotes.mono hp2.xN h))
-        (by
-          rw [hbs1]
-          exact List.rel_append (hgs.imp (fun _ _ h => RawTermDenotes.mono hx h)) (.cons hr2 .nil))
-        hne1
-      exact ⟨(hp1.trans hp2).trans hp3, hm3, hg3.trans hg1, fs', gs', hfs', hgs'⟩
+    intro tes fs gs hinv ho hes hls hbs hlne
+    obtain _ | ⟨hte, hes'⟩ := hes
+    rename_i te tes'
+    obtain ⟨hp1, hg1, hl1, tb, fs1, hb1, hfs1⟩ := openSteps_post hF hs hinv ho hte hls hlne
+    have hdv : (alloc.vec.Vec.deref ls1).val = ls1.val := by simp [alloc.vec.Vec.deref, Slice.from_val]
+    obtain ⟨hq, hr⟩ := subst_many_post hF (values := alloc.vec.Vec.deref ls1) hp1.inv hp1.outer
+      (by rw [hdv]; exact hl1) hb1 (by rw [hdv]; exact hfs1) hsub
+    have hx := hp1.xN.trans hq.xN
+    have hbs1 := Leap.Refinement.Models.vec_push_val hpush
+    obtain ⟨hpost, hg, fs', gs', hfs', hgs'⟩ := ih (tes := tes') (fs := fs1) (gs := gs ++ [tb.substBlock fs1 0])
+      hq.inv hq.outer (hes'.imp fun _ _ h => h.mono hx.cells) (hfs1.imp fun _ _ h => h.mono hq.xN.cells)
+      (by rw [hbs1]; exact forall2_snoc (hbs.imp fun _ _ h => h.mono hx.cells) hr) hl1
+    exact ⟨hp1.trans (hq.trans hpost), by rw [hg, ← hg1], fs', gs', hfs', hgs'⟩
 
 #print axioms openRun_post
 
@@ -553,31 +629,52 @@ def OpenedBinders (nodes : Nat → Option expr_ast.Node) :
     i.val = p ∧ OpenedBinder nodes args b z ∧ OpenedBinders nodes (args ++ [.free i]) (p + 1) bs ids zs
   | _, _, _, _, _ => False
 
-theorem OpenedBinders.mono {a a' : verified_arena.Arena expr_ast.Node} (hx : ArenaExtends a a') :
+theorem OpenedBinders.mono {a a' : scope_backend.Storage} (hx : TermArenasExtend a a') :
     ∀ {args : List RawTerm} {p : Nat} {bs : List (U32 ⊕ (U32 × U32))} {ids : List U32}
       {zs : List (U32 × Option U32)},
-      OpenedBinders (arenaCell a) args p bs ids zs → OpenedBinders (arenaCell a') args p bs ids zs
-  | _, _, [], [], [], _ => trivial
-  | _, _, .inl _ :: _, _ :: _, _ :: _, ⟨hi, ⟨hz, rt, h1, h2⟩, hr⟩ =>
-    ⟨hi, ⟨hz, rt, h1.mono hx, h2.mono hx⟩, OpenedBinders.mono hx hr⟩
-  | _, _, .inr _ :: _, _ :: _, _ :: _, ⟨hi, ⟨rt, rv, v1, hz, h1, h2, h3, h4⟩, hr⟩ =>
-    ⟨hi, ⟨rt, rv, v1, hz, h1.mono hx, h2.mono hx, h3.mono hx, h4.mono hx⟩, OpenedBinders.mono hx hr⟩
+      OpenedBinders (termCell a) args p bs ids zs → OpenedBinders (termCell a') args p bs ids zs := by
+  have hc : ∀ i x, termCell a i = some x → termCell a' i = some x := fun i x h => hx.cells i x h
+  intro args p bs
+  induction bs generalizing args p with
+  | nil =>
+    intro ids zs h
+    cases ids <;> cases zs <;> simp_all [OpenedBinders]
+  | cons b bs ih =>
+    intro ids zs h
+    cases ids with
+    | nil => cases zs <;> simp [OpenedBinders] at h
+    | cons i ids =>
+      cases zs with
+      | nil => simp [OpenedBinders] at h
+      | cons z zs =>
+        obtain ⟨hi, hb, hrest⟩ := h
+        refine ⟨hi, ?_, ih hrest⟩
+        cases b with
+        | inl t =>
+          obtain ⟨hz, rt, h1, h2⟩ := hb
+          exact ⟨hz, rt, h1.mono hc, h2.mono hc⟩
+        | inr tv =>
+          obtain ⟨rt, rv, v1, hz, h1, h2, h3, h4⟩ := hb
+          exact ⟨rt, rv, v1, hz, h1.mono hc, h2.mono hc, h3.mono hc, h4.mono hc⟩
 
-theorem peelWrittenBinders_mono {a a' : verified_arena.Arena expr_ast.Node} (hx : ArenaExtends a a') :
-    ∀ (k : Nat) (e : U32) {r}, peelWrittenBinders (arenaCell a) k e = some r →
-      peelWrittenBinders (arenaCell a') k e = some r
-  | 0, _, _, h => h
-  | k + 1, e, r, h => by
-    unfold peelWrittenBinders at h ⊢
-    cases hc : arenaCell a e.val with
-    | none => rw [hc] at h; cases h
+theorem peelWrittenBinders_mono {a a' : scope_backend.Storage} (hx : TermArenasExtend a a') :
+    ∀ (k : Nat) (e : U32) {r}, peelWrittenBinders (termCell a) k e = some r →
+      peelWrittenBinders (termCell a') k e = some r := by
+  intro k
+  induction k with
+  | zero => intro e r h; simpa [peelWrittenBinders] using h
+  | succ k ih =>
+    intro e r h
+    simp only [peelWrittenBinders] at h ⊢
+    cases hn : termCell a e.val with
+    | none => simp [hn] at h
     | some nd =>
-      rw [hc] at h
-      rw [hx _ _ hc]
-      cases nd <;> try cases h
-      all_goals
-        obtain ⟨q, hq, rfl⟩ := Option.map_eq_some_iff.mp h
-        simp [peelWrittenBinders_mono hx k _ hq]
+      rw [hx.cells _ _ hn]
+      rw [hn] at h
+      cases nd <;> simp only at h ⊢
+      all_goals first
+        | (obtain ⟨x, hx', rfl⟩ := Option.map_eq_some_iff.mp h; rw [ih _ hx']; rfl)
+        | exact h
 
 theorem peelWrittenBinders_lam {nodes : Nat → Option expr_ast.Node} {e t b body : U32} {k : Nat}
     {bs : List (U32 ⊕ (U32 × U32))} (hc : nodes e.val = some (.Lam t b))
@@ -594,22 +691,18 @@ theorem peelWrittenBinders_let {nodes : Nat → Option expr_ast.Node} {e t v b b
 /-- On a later operand `open` only steps under the binders. -/
 theorem openSteps_later {q : Usize} {c c' : check.Checker} {ls ls' : alloc.vec.Vec U32} {e body : U32}
     {k : Nat} (hs : OpenSteps q c ls e k c' ls' body) (hq : q ≠ 0#usize)
-    (hwf : InMemoryArenaWF c.en.t.scope.nodes) :
-    c' = c ∧ ls' = ls ∧ ∃ bs, peelWrittenBinders (arenaCell c.en.t.scope.nodes) k e = some (bs, body) := by
+    (hwf : TermStoreWF c.en.t.scope) :
+    c' = c ∧ ls' = ls ∧ ∃ bs, peelWrittenBinders (termCell c.en.t.scope) k e = some (bs, body) := by
   induction hs with
-  | done => exact ⟨rfl, rfl, [], rfl⟩
+  | done => exact ⟨rfl, rfl, [], by simp [peelWrittenBinders]⟩
   | lamFirst h0 => exact absurd h0 hq
   | letFirst h0 => exact absurd h0 hq
-  | lamLater _ hidx _ ih =>
-    obtain ⟨rfl, rfl, bs, hp⟩ := ih hwf
-    have hcell := arena_index_cell hwf hidx
-    rw [cast_usize_val] at hcell
-    exact ⟨rfl, rfl, _, peelWrittenBinders_lam hcell hp⟩
-  | letLater _ hidx _ ih =>
-    obtain ⟨rfl, rfl, bs, hp⟩ := ih hwf
-    have hcell := arena_index_cell hwf hidx
-    rw [cast_usize_val] at hcell
-    exact ⟨rfl, rfl, _, peelWrittenBinders_let hcell hp⟩
+  | lamLater _ hc _ ih =>
+    obtain ⟨rfl, rfl, bs, hb⟩ := ih hwf
+    exact ⟨rfl, rfl, _, peelWrittenBinders_lam hc hb⟩
+  | letLater _ hc _ ih =>
+    obtain ⟨rfl, rfl, bs, hb⟩ := ih hwf
+    exact ⟨rfl, rfl, _, peelWrittenBinders_let hc hb⟩
 
 #print axioms openSteps_later
 
@@ -620,78 +713,233 @@ theorem openSteps_first (hF : NativeAuthorizedFrame) {rows : U32 → Option env.
     {q : Usize} {c c' : check.Checker} {ls ls' : alloc.vec.Vec U32} {e body : U32} {k : Nat}
     (hs : OpenSteps q c ls e k c' ls' body) :
     ∀ {te : RawTerm} {fs : List RawTerm},
-      Inv (engineWorld c.en) G Δ c.en → OuterOK rows c.en → c.en.«meta».val = [] →
-      RawTermDenotes (arenaCell c.en.t.scope.nodes) e te →
-      List.Forall₂ (RawTermDenotes (arenaCell c.en.t.scope.nodes)) ls.val fs →
+      Inv (engineWorld c.en) G Δ c.en → OuterOK rows c.en → RawTermDenotes (termCell c.en.t.scope) e te →
+      List.Forall₂ (RawTermDenotes (termCell c.en.t.scope)) ls.val fs →
       (ls.val ≠ [] → c.en.locals.val ≠ []) → q = 0#usize →
-      ∃ bs xs ids zs, peelWrittenBinders (arenaCell c'.en.t.scope.nodes) k e = some (bs, body) ∧
+      ∃ bs xs ids zs, peelWrittenBinders (termCell c'.en.t.scope) k e = some (bs, body) ∧
         ls'.val = ls.val ++ xs ∧ c'.en.locals.val = c.en.locals.val ++ zs ∧
-        List.Forall₂ (fun (x i : U32) => arenaCell c'.en.t.scope.nodes x.val = some (.Free i)) xs ids ∧
-        OpenedBinders (arenaCell c'.en.t.scope.nodes) fs c.en.locals.val.length bs ids zs := by
+        List.Forall₂ (fun (x i : U32) => termCell c'.en.t.scope x.val = some (.Free i)) xs ids ∧
+        OpenedBinders (termCell c'.en.t.scope) fs c.en.locals.val.length bs ids zs := by
   induction hs with
   | done =>
-    intro te fs _ _ _ _ _ _ _
-    exact ⟨[], [], [], [], rfl, by simp, by simp, .nil, trivial⟩
-  | @lamFirst c ls e ty b ty1 t1 x c1 ls1 k c' ls' body h0 hidx hty hloc hpush htail ih =>
-    intro te fs hinv ho hmeta he hfs hne _
-    have hcell := arena_index_cell ho.store.terms.nodesWF hidx
-    rw [cast_usize_val] at hcell
-    obtain ⟨rt, rb, rfl, hrt, hrb⟩ := rtd_lam_of_cell hcell he
-    obtain ⟨hp1, hr1⟩ := subst_many_post hF (rows := rows) (values := alloc.vec.Vec.deref ls) hinv ho hmeta
-      (by simpa [alloc.vec.Vec.deref] using hne) hrt (by simpa [alloc.vec.Vec.deref] using hfs) hty
-    obtain ⟨x', hxv, hl1, hxc, -, hp2, hm2⟩ :=
-      checker_local_post hF (ck := { c with en := { c.en with t := t1 } }) hp1.inv hp1.outer hmeta hloc
-    have hls1 := vec_push_val hpush
-    have hx2 := hp1.xN.trans hp2.xN
-    have hfs1 : List.Forall₂ (RawTermDenotes (arenaCell c1.en.t.scope.nodes)) ls1.val (fs ++ [.free x']) := by
-      rw [hls1]
-      exact List.rel_append (hfs.imp (fun _ _ h => RawTermDenotes.mono hx2 h)) (.cons (.free hxc) .nil)
-    have hne1 : ls1.val ≠ [] → c1.en.locals.val ≠ [] := fun _ => by rw [hl1]; simp
-    obtain ⟨hp3, -, -, -, -⟩ := openSteps_post hF htail hp2.inv hp2.outer hm2 (hrb.mono hx2) hfs1 hne1
-    obtain ⟨bs, xs, ids, zs, hpeel, hls', hlocs, hxs, hob⟩ :=
-      ih hp2.inv hp2.outer hm2 (hrb.mono hx2) hfs1 hne1 h0
-    have hx3 := hp3.xN
-    refine ⟨.inl ty :: bs, x :: xs, x' :: ids, (ty1, none) :: zs,
-      peelWrittenBinders_lam (hx2.trans hx3 _ _ hcell) hpeel, ?_, ?_, .cons (hx3 _ _ hxc) hxs, ?_⟩
-    · rw [hls', hls1]; simp
-    · rw [hlocs, hl1]; simp
-    · have hlen : c1.en.locals.val.length = c.en.locals.val.length + 1 := by rw [hl1]; simp
-      rw [hlen] at hob
-      exact ⟨hxv, ⟨rfl, rt, (hrt.mono (hx2.trans hx3)), hr1.mono (hp2.xN.trans hx3)⟩, hob⟩
-  | @letFirst c ls e ty v b ty1 t1 v1 t2 x c1 ls1 k c' ls' body h0 hidx hty hv1 hloc hpush htail ih =>
-    intro te fs hinv ho hmeta he hfs hne _
-    have hcell := arena_index_cell ho.store.terms.nodesWF hidx
-    rw [cast_usize_val] at hcell
-    obtain ⟨rt, rv, rb, rfl, hrt, hrv, hrb⟩ := rtd_let_of_cell hcell he
-    obtain ⟨hp1, hr1⟩ := subst_many_post hF (rows := rows) (values := alloc.vec.Vec.deref ls) hinv ho hmeta
-      (by simpa [alloc.vec.Vec.deref] using hne) hrt (by simpa [alloc.vec.Vec.deref] using hfs) hty
-    obtain ⟨hp1v, hr1v⟩ := subst_many_post hF (rows := rows) (en := { c.en with t := t1 })
-      (values := alloc.vec.Vec.deref ls) hp1.inv hp1.outer hmeta (by simpa [alloc.vec.Vec.deref] using hne)
-      (RawTermDenotes.mono hp1.xN hrv)
-      (by simpa [alloc.vec.Vec.deref] using hfs.imp (fun _ _ h => RawTermDenotes.mono hp1.xN h)) hv1
-    obtain ⟨x', hxv, hl1, hxc, -, hp2, hm2⟩ :=
-      checker_local_post hF (ck := { c with en := { c.en with t := t2 } }) hp1v.inv hp1v.outer hmeta hloc
-    have hls1 := vec_push_val hpush
-    have hx2 := (hp1.xN.trans hp1v.xN).trans hp2.xN
-    have hfs1 : List.Forall₂ (RawTermDenotes (arenaCell c1.en.t.scope.nodes)) ls1.val (fs ++ [.free x']) := by
-      rw [hls1]
-      exact List.rel_append (hfs.imp (fun _ _ h => RawTermDenotes.mono hx2 h)) (.cons (.free hxc) .nil)
-    have hne1 : ls1.val ≠ [] → c1.en.locals.val ≠ [] := fun _ => by rw [hl1]; simp
-    obtain ⟨hp3, -, -, -, -⟩ := openSteps_post hF htail hp2.inv hp2.outer hm2 (hrb.mono hx2) hfs1 hne1
-    obtain ⟨bs, xs, ids, zs, hpeel, hls', hlocs, hxs, hob⟩ :=
-      ih hp2.inv hp2.outer hm2 (hrb.mono hx2) hfs1 hne1 h0
-    have hx3 := hp3.xN
-    refine ⟨.inr (ty, v) :: bs, x :: xs, x' :: ids, (ty1, some v1) :: zs,
-      peelWrittenBinders_let (hx2.trans hx3 _ _ hcell) hpeel, ?_, ?_, .cons (hx3 _ _ hxc) hxs, ?_⟩
-    · rw [hls', hls1]; simp
-    · rw [hlocs, hl1]; simp
-    · have hlen : c1.en.locals.val.length = c.en.locals.val.length + 1 := by rw [hl1]; simp
-      rw [hlen] at hob
-      exact ⟨hxv, ⟨rt, rv, v1, rfl, hrt.mono (hx2.trans hx3),
-        hr1.mono ((hp1v.xN.trans hp2.xN).trans hx3), hrv.mono (hx2.trans hx3),
-        hr1v.mono (hp2.xN.trans hx3)⟩, hob⟩
-  | lamLater h0 => intro _ _ _ _ _ _ _ _ hq; exact absurd hq h0
-  | letLater h0 => intro _ _ _ _ _ _ _ _ hq; exact absurd hq h0
+    intro te fs _ _ _ _ _ _
+    exact ⟨[], [], [], [], by simp [peelWrittenBinders], by simp, by simp, .nil, trivial⟩
+  | @lamFirst c ls e ty b ty1 t1 x c1 ls1 k c' ls' body hq hcell hsub hloc' hpush hrest ih =>
+    intro te fs hinv ho hte hls hlne _
+    have hdv : (alloc.vec.Vec.deref ls).val = ls.val := by simp [alloc.vec.Vec.deref, Slice.from_val]
+    have hlne' : (alloc.vec.Vec.deref ls).val ≠ [] → c.en.locals.val ≠ [] := by rw [hdv]; exact hlne
+    have hls' : List.Forall₂ (RawTermDenotes (termCell c.en.t.scope)) (alloc.vec.Vec.deref ls).val fs := by
+      rw [hdv]; exact hls
+    obtain ⟨rt, rb, rfl, hty, hb⟩ := rtd_lam_of_cell hcell hte
+    obtain ⟨hq1, hty1⟩ := subst_many_post hF (values := alloc.vec.Vec.deref ls) hinv ho hlne' hty hls' hsub
+    obtain ⟨xv, hxv, hlv, hxc, -, hq2⟩ :=
+      checker_local_post (ck := { c with en := { c.en with t := t1 } }) hq1.inv hq1.outer hloc'
+    have hx12 := hq1.xN.trans hq2.xN
+    have hls1 := Leap.Refinement.Models.vec_push_val hpush
+    have hls1d : List.Forall₂ (RawTermDenotes (termCell c1.en.t.scope)) ls1.val (fs ++ [.free xv]) := by
+      rw [hls1]; exact forall2_snoc (hls.imp fun _ _ h => h.mono hx12.cells) (.free hxc)
+    have hl1 : ls1.val ≠ [] → c1.en.locals.val ≠ [] := fun _ => by rw [hlv]; simp
+    obtain ⟨hpost, -⟩ := openSteps_post hF hrest hq2.inv hq2.outer (hb.mono hx12.cells) hls1d hl1
+    obtain ⟨bs, xs, ids, zs, hpeel, hls', hloc'', hxs, hob⟩ :=
+      ih hq2.inv hq2.outer (hb.mono hx12.cells) hls1d hl1 hq
+    have hx := hx12.trans hpost.xN
+    refine ⟨.inl ty :: bs, x :: xs, xv :: ids, (ty1, none) :: zs,
+      peelWrittenBinders_lam (hx.cells _ _ hcell) hpeel, by rw [hls', hls1]; simp,
+      by rw [hloc'', hlv]; simp, .cons (hpost.xN.cells _ _ hxc) hxs, ?_⟩
+    refine ⟨hxv, ⟨rfl, rt, hty.mono hx.cells, hty1.mono (hq2.xN.trans hpost.xN).cells⟩, ?_⟩
+    have hlen : c1.en.locals.val.length = c.en.locals.val.length + 1 := by rw [hlv]; simp
+    rw [← hlen]
+    exact hob
+  | @letFirst c ls e ty v b ty1 t1 v1 t2 x c1 ls1 k c' ls' body hq hcell hsub hsub2 hloc' hpush hrest ih =>
+    intro te fs hinv ho hte hls hlne _
+    have hdv : (alloc.vec.Vec.deref ls).val = ls.val := by simp [alloc.vec.Vec.deref, Slice.from_val]
+    have hlne' : (alloc.vec.Vec.deref ls).val ≠ [] → c.en.locals.val ≠ [] := by rw [hdv]; exact hlne
+    have hls' : List.Forall₂ (RawTermDenotes (termCell c.en.t.scope)) (alloc.vec.Vec.deref ls).val fs := by
+      rw [hdv]; exact hls
+    obtain ⟨rt, rv, rb, rfl, hty, hv, hb⟩ := rtd_let_of_cell hcell hte
+    obtain ⟨hq1, hty1⟩ := subst_many_post hF (values := alloc.vec.Vec.deref ls) hinv ho hlne' hty hls' hsub
+    obtain ⟨hq1b, hv1⟩ := subst_many_post hF (en := { c.en with t := t1 }) (values := alloc.vec.Vec.deref ls)
+      hq1.inv hq1.outer hlne' (hv.mono hq1.xN.cells) (hls'.imp fun _ _ h => h.mono hq1.xN.cells) hsub2
+    obtain ⟨xv, hxv, hlv, hxc, -, hq2⟩ :=
+      checker_local_post (ck := { c with en := { c.en with t := t2 } }) hq1b.inv hq1b.outer hloc'
+    have hx12 := (hq1.xN.trans hq1b.xN).trans hq2.xN
+    have hls1 := Leap.Refinement.Models.vec_push_val hpush
+    have hls1d : List.Forall₂ (RawTermDenotes (termCell c1.en.t.scope)) ls1.val (fs ++ [.free xv]) := by
+      rw [hls1]; exact forall2_snoc (hls.imp fun _ _ h => h.mono hx12.cells) (.free hxc)
+    have hl1 : ls1.val ≠ [] → c1.en.locals.val ≠ [] := fun _ => by rw [hlv]; simp
+    obtain ⟨hpost, -⟩ := openSteps_post hF hrest hq2.inv hq2.outer (hb.mono hx12.cells) hls1d hl1
+    obtain ⟨bs, xs, ids, zs, hpeel, hls', hloc'', hxs, hob⟩ :=
+      ih hq2.inv hq2.outer (hb.mono hx12.cells) hls1d hl1 hq
+    have hx := hx12.trans hpost.xN
+    have hx1 := (hq1b.xN.trans hq2.xN).trans hpost.xN
+    have hx2 := hq2.xN.trans hpost.xN
+    refine ⟨.inr (ty, v) :: bs, x :: xs, xv :: ids, (ty1, some v1) :: zs,
+      peelWrittenBinders_let (hx.cells _ _ hcell) hpeel, by rw [hls', hls1]; simp,
+      by rw [hloc'', hlv]; simp, .cons (hpost.xN.cells _ _ hxc) hxs, ?_⟩
+    refine ⟨hxv,
+      ⟨rt, rv, v1, rfl, hty.mono hx.cells, hty1.mono hx1.cells, hv.mono hx.cells, hv1.mono hx2.cells⟩, ?_⟩
+    have hlen : c1.en.locals.val.length = c.en.locals.val.length + 1 := by rw [hlv]; simp
+    rw [← hlen]
+    exact hob
+  | lamLater hq0 => intro _ _ _ _ _ _ _ hq; exact absurd hq hq0
+  | letLater hq0 => intro _ _ _ _ _ _ _ hq; exact absurd hq hq0
+
+private theorem nat_nodup_bound : ∀ (M : Nat) (l : List Nat), l.Nodup → (∀ x ∈ l, x < M) → l.length ≤ M
+  | 0, [], _, _ => Nat.le_refl _
+  | 0, x :: _, _, h => absurd (h x (List.mem_cons_self ..)) (Nat.not_lt_zero _)
+  | M + 1, l, hnd, h => by
+    by_cases hm : M ∈ l
+    · have h1 := nat_nodup_bound M (l.erase M) (hnd.erase M) (fun x hx => by
+        have hx' := (hnd.mem_erase_iff).mp hx
+        have := h x hx'.2
+        omega)
+      have := List.length_erase_of_mem hm
+      omega
+    · have h1 := nat_nodup_bound M l hnd (fun x hx => by
+        have := h x hx
+        have : x ≠ M := fun e => hm (e ▸ hx)
+        omega)
+      omega
+
+open Layered.Nbe Layered.Nbe.Physical in
+/-- The binders `open` steps under form a chain of nodes of the final store whose readings are strictly
+nested. -/
+private theorem openSteps_chain (hF : NativeAuthorizedFrame) {rows : U32 → Option env.Decl} {G : Ghost}
+    {Δ : Ctx} {q : Usize} {c c' : check.Checker} {ls ls' : alloc.vec.Vec U32} {e body : U32} {k : Nat}
+    (hs : OpenSteps q c ls e k c' ls' body) :
+    ∀ {te : RawTerm} {fs : List RawTerm},
+      Inv (engineWorld c.en) G Δ c.en → OuterOK rows c.en → RawTermDenotes (termCell c.en.t.scope) e te →
+      List.Forall₂ (RawTermDenotes (termCell c.en.t.scope)) ls.val fs →
+      (ls.val ≠ [] → c.en.locals.val ≠ []) →
+      ∃ L : List (U32 × RawTerm), L.length = k ∧
+        (∀ x ∈ (e, te) :: L, RawTermDenotes (termCell c'.en.t.scope) x.1 x.2) ∧
+        ((e, te) :: L).Pairwise (fun a b => sizeOf b.2 < sizeOf a.2) := by
+  induction hs with
+  | done =>
+    intro te fs _ _ hte _ _
+    exact ⟨[], rfl, by simpa using hte, List.pairwise_singleton _ _⟩
+  | @lamFirst c ls e ty b ty1 t1 x c1 ls1 k c' ls' body hq hcell hsub hloc' hpush hrest ih =>
+    intro te fs hinv ho hte hls hlne
+    have hdv : (alloc.vec.Vec.deref ls).val = ls.val := by simp [alloc.vec.Vec.deref, Slice.from_val]
+    have hlne' : (alloc.vec.Vec.deref ls).val ≠ [] → c.en.locals.val ≠ [] := by rw [hdv]; exact hlne
+    have hls' : List.Forall₂ (RawTermDenotes (termCell c.en.t.scope)) (alloc.vec.Vec.deref ls).val fs := by
+      rw [hdv]; exact hls
+    obtain ⟨rt, rb, rfl, hty, hb⟩ := rtd_lam_of_cell hcell hte
+    obtain ⟨hq1, -⟩ := subst_many_post hF (values := alloc.vec.Vec.deref ls) hinv ho hlne' hty hls' hsub
+    obtain ⟨xv, -, hlv, hxc, -, hq2⟩ :=
+      checker_local_post (ck := { c with en := { c.en with t := t1 } }) hq1.inv hq1.outer hloc'
+    have hx12 := hq1.xN.trans hq2.xN
+    have hls1 := Leap.Refinement.Models.vec_push_val hpush
+    have hls1d : List.Forall₂ (RawTermDenotes (termCell c1.en.t.scope)) ls1.val (fs ++ [.free xv]) := by
+      rw [hls1]; exact forall2_snoc (hls.imp fun _ _ h => h.mono hx12.cells) (.free hxc)
+    have hl1 : ls1.val ≠ [] → c1.en.locals.val ≠ [] := fun _ => by rw [hlv]; simp
+    obtain ⟨hpost, -⟩ := openSteps_post hF hrest hq2.inv hq2.outer (hb.mono hx12.cells) hls1d hl1
+    obtain ⟨L, hL, hden, hpw⟩ := ih hq2.inv hq2.outer (hb.mono hx12.cells) hls1d hl1
+    refine ⟨(b, rb) :: L, by simp [hL], ?_, ?_⟩
+    · intro y hy
+      rcases List.mem_cons.mp hy with rfl | hy
+      · exact (RawTermDenotes.lam hcell hty hb).mono (hx12.trans hpost.xN).cells
+      · exact hden y hy
+    · refine List.pairwise_cons.mpr ⟨fun y hy => ?_, hpw⟩
+      have hlt : sizeOf rb < sizeOf (RawTerm.lam rt rb) := by simp only [RawTerm.lam.sizeOf_spec]; omega
+      rcases List.mem_cons.mp hy with rfl | hy
+      · exact hlt
+      · exact Nat.lt_trans ((List.pairwise_cons.mp hpw).1 y hy) hlt
+  | @letFirst c ls e ty v b ty1 t1 v1 t2 x c1 ls1 k c' ls' body hq hcell hsub hsub2 hloc' hpush hrest ih =>
+    intro te fs hinv ho hte hls hlne
+    have hdv : (alloc.vec.Vec.deref ls).val = ls.val := by simp [alloc.vec.Vec.deref, Slice.from_val]
+    have hlne' : (alloc.vec.Vec.deref ls).val ≠ [] → c.en.locals.val ≠ [] := by rw [hdv]; exact hlne
+    have hls' : List.Forall₂ (RawTermDenotes (termCell c.en.t.scope)) (alloc.vec.Vec.deref ls).val fs := by
+      rw [hdv]; exact hls
+    obtain ⟨rt, rv, rb, rfl, hty, hv, hb⟩ := rtd_let_of_cell hcell hte
+    obtain ⟨hq1, -⟩ := subst_many_post hF (values := alloc.vec.Vec.deref ls) hinv ho hlne' hty hls' hsub
+    obtain ⟨hq1b, -⟩ := subst_many_post hF (en := { c.en with t := t1 }) (values := alloc.vec.Vec.deref ls)
+      hq1.inv hq1.outer hlne' (hv.mono hq1.xN.cells) (hls'.imp fun _ _ h => h.mono hq1.xN.cells) hsub2
+    obtain ⟨xv, -, hlv, hxc, -, hq2⟩ :=
+      checker_local_post (ck := { c with en := { c.en with t := t2 } }) hq1b.inv hq1b.outer hloc'
+    have hx12 := (hq1.xN.trans hq1b.xN).trans hq2.xN
+    have hls1 := Leap.Refinement.Models.vec_push_val hpush
+    have hls1d : List.Forall₂ (RawTermDenotes (termCell c1.en.t.scope)) ls1.val (fs ++ [.free xv]) := by
+      rw [hls1]; exact forall2_snoc (hls.imp fun _ _ h => h.mono hx12.cells) (.free hxc)
+    have hl1 : ls1.val ≠ [] → c1.en.locals.val ≠ [] := fun _ => by rw [hlv]; simp
+    obtain ⟨hpost, -⟩ := openSteps_post hF hrest hq2.inv hq2.outer (hb.mono hx12.cells) hls1d hl1
+    obtain ⟨L, hL, hden, hpw⟩ := ih hq2.inv hq2.outer (hb.mono hx12.cells) hls1d hl1
+    refine ⟨(b, rb) :: L, by simp [hL], ?_, ?_⟩
+    · intro y hy
+      rcases List.mem_cons.mp hy with rfl | hy
+      · exact (RawTermDenotes.letE hcell hty hv hb).mono (hx12.trans hpost.xN).cells
+      · exact hden y hy
+    · refine List.pairwise_cons.mpr ⟨fun y hy => ?_, hpw⟩
+      have hlt : sizeOf rb < sizeOf (RawTerm.letE rt rv rb) := by simp only [RawTerm.letE.sizeOf_spec]; omega
+      rcases List.mem_cons.mp hy with rfl | hy
+      · exact hlt
+      · exact Nat.lt_trans ((List.pairwise_cons.mp hpw).1 y hy) hlt
+  | @lamLater c ls e ty b k c' ls' body hq hcell hrest ih =>
+    intro te fs hinv ho hte hls hlne
+    obtain ⟨rt, rb, rfl, hty, hb⟩ := rtd_lam_of_cell hcell hte
+    obtain ⟨hpost, -⟩ := openSteps_post hF hrest hinv ho hb hls hlne
+    obtain ⟨L, hL, hden, hpw⟩ := ih hinv ho hb hls hlne
+    refine ⟨(b, rb) :: L, by simp [hL], ?_, ?_⟩
+    · intro y hy
+      rcases List.mem_cons.mp hy with rfl | hy
+      · exact (RawTermDenotes.lam hcell hty hb).mono hpost.xN.cells
+      · exact hden y hy
+    · refine List.pairwise_cons.mpr ⟨fun y hy => ?_, hpw⟩
+      have hlt : sizeOf rb < sizeOf (RawTerm.lam rt rb) := by simp only [RawTerm.lam.sizeOf_spec]; omega
+      rcases List.mem_cons.mp hy with rfl | hy
+      · exact hlt
+      · exact Nat.lt_trans ((List.pairwise_cons.mp hpw).1 y hy) hlt
+  | @letLater c ls e ty v b k c' ls' body hq hcell hrest ih =>
+    intro te fs hinv ho hte hls hlne
+    obtain ⟨rt, rv, rb, rfl, hty, hv, hb⟩ := rtd_let_of_cell hcell hte
+    obtain ⟨hpost, -⟩ := openSteps_post hF hrest hinv ho hb hls hlne
+    obtain ⟨L, hL, hden, hpw⟩ := ih hinv ho hb hls hlne
+    refine ⟨(b, rb) :: L, by simp [hL], ?_, ?_⟩
+    · intro y hy
+      rcases List.mem_cons.mp hy with rfl | hy
+      · exact (RawTermDenotes.letE hcell hty hv hb).mono hpost.xN.cells
+      · exact hden y hy
+    · refine List.pairwise_cons.mpr ⟨fun y hy => ?_, hpw⟩
+      have hlt : sizeOf rb < sizeOf (RawTerm.letE rt rv rb) := by simp only [RawTerm.letE.sizeOf_spec]; omega
+      rcases List.mem_cons.mp hy with rfl | hy
+      · exact hlt
+      · exact Nat.lt_trans ((List.pairwise_cons.mp hpw).1 y hy) hlt
+
+/-- A strictly nested chain of readings in one store has distinct handles, so fewer than `2 ^ 32` of them follow
+its head. -/
+private theorem chain_length_lt {nodes : Nat → Option expr_ast.Node} {e : U32} {te : RawTerm}
+    {L : List (U32 × RawTerm)} (hden : ∀ x ∈ (e, te) :: L, RawTermDenotes nodes x.1 x.2)
+    (hpw : ((e, te) :: L).Pairwise (fun a b => sizeOf b.2 < sizeOf a.2)) : L.length < 2 ^ 32 := by
+  have hne : ((e, te) :: L).Pairwise (fun a b => a.1.val ≠ b.1.val) := by
+    refine List.Pairwise.imp_of_mem (fun {a b} ha hb hab heq => ?_) hpw
+    have hh : a.1 = b.1 := UScalar.eq_of_val_eq heq
+    have := RawTermDenotes.functional (hden a ha) (hh ▸ hden b hb)
+    rw [this] at hab
+    exact Nat.lt_irrefl _ hab
+  have hnd : (((e, te) :: L).map (fun x => x.1.val)).Nodup := List.pairwise_map.mpr hne
+  have hb := nat_nodup_bound (2 ^ 32) _ hnd (fun x hx => by
+    obtain ⟨y, -, rfl⟩ := List.mem_map.mp hx
+    exact y.1.hBounds)
+  simp at hb
+  omega
+
+open Layered.Nbe Layered.Nbe.Physical in
+/-- Opening the binders of a term in a query pass opens fewer than `2 ^ 32` of them: the term denotes a
+raw term, so its nested binders have strictly smaller denotations and are distinct nodes of the term
+store (kept through the run by the checker invariants), which `U32` handles address, and the term
+itself is one more. -/
+theorem OpenRun.count_lt (hF : NativeAuthorizedFrame) {rows : U32 → Option env.Decl} {G : Ghost} {Δ : Ctx}
+    {n : Usize} {c c' : check.Checker} {bs ls' bs' : alloc.vec.Vec U32}
+    {e : U32} {es : List U32} {q : Usize} {ta : RawTerm}
+    (hinv : Inv (engineWorld c.en) G Δ c.en) (ho : OuterOK rows c.en)
+    (hta : RawTermDenotes (termCell c.en.t.scope) e ta)
+    (hrun : OpenRun n c (alloc.vec.Vec.new U32) bs (e :: es) q c' ls' bs') :
+    n.val < 2 ^ 32 := by
+  cases hrun with
+  | cons hs _ _ _ _ =>
+    obtain ⟨L, hL, hden, hpw⟩ := openSteps_chain hF hs hinv ho hta (fs := []) .nil (fun h => absurd rfl h)
+    have := chain_length_lt hden hpw
+    omega
 
 #print axioms openSteps_first
 
@@ -705,71 +953,59 @@ theorem openRun_bodies {n q : Usize} {c c' : check.Checker} {ls bs ls' bs' : all
     rw [vec_push_val hpush] at hrs
     exact ⟨r :: rs, by simp [hrs], by simp [hl]⟩
 
-/-- `Input::is_def_eq_under` answering `true` (`parse/query.rs:41-50`): after a successful flush, a fresh
-checker opens the operands' first `n` binders and `Checker::defeq` answers `true` on the opened bodies. -/
+/-- A definitional-equality answer (`parse/query.rs:83-102`) opens the operands' first `n` binders and
+answers with `Checker::defeq` on the opened bodies. -/
+theorem answer_defeq {ck ck' : check.Checker} {a b : U32} {n : Usize} {v : Bool}
+    (h : parse.query.answer ck (.DefEq a b) n = Result.ok (.Ok (.DefEq v), ck')) :
+    ∃ ck1 ls bs ra rb,
+      OpenRun n ck (alloc.vec.Vec.new U32) (alloc.vec.Vec.new U32) (a :: b :: List.nil) 0#usize ck1 ls bs ∧
+      bs.val = [ra, rb] ∧ check.Checker.defeq ck1 ra rb = Result.ok (.Ok v, ck') := by
+  unfold parse.query.answer at h
+  obtain ⟨sl, hsl, h1⟩ := bind_eq_ok h
+  obtain ⟨⟨r2, c2⟩, hop, h2⟩ := bind_eq_ok h1
+  cases r2 with
+  | Err e => cases (Prod.mk.inj (Result.ok_injective h2)).1
+  | Ok p =>
+    obtain ⟨ls, bs⟩ := p
+    have hrun := open_ok hop
+    have hslv : sl.val = a :: b :: List.nil := by
+      rw [← Result.ok_injective hsl]
+      rfl
+    rw [hslv] at hrun
+    obtain ⟨rs, hrs, hlen⟩ := openRun_bodies hrun
+    simp only [alloc.vec.Vec.new] at hrs
+    obtain ⟨i3, hi3, h3⟩ := bind_eq_ok h2
+    obtain ⟨i4, hi4, h4⟩ := bind_eq_ok h3
+    have e3 := vec_index_usize_val hi3
+    have e4 := vec_index_usize_val hi4
+    match rs, hlen with
+    | [ra, rb], _ =>
+      rw [hrs] at e3 e4
+      obtain rfl : ra = i3 := by simpa using e3
+      obtain rfl : rb = i4 := by simpa using e4
+      obtain ⟨⟨r3, c3⟩, hdef, h5⟩ := bind_eq_ok h4
+      cases r3 with
+      | Err e => cases (Prod.mk.inj (Result.ok_injective h5)).1
+      | Ok w =>
+        obtain ⟨h6, rfl⟩ := Prod.mk.inj (Result.ok_injective h5)
+        cases h6
+        exact ⟨c2, ls, bs, ra, rb, hrun, hrs, hdef⟩
+
+/-- `Input::is_def_eq_under` answering `true` (`parse/query.rs:46-51`): in the last pass of its query, the
+pass's checker opens the operands' first `n` binders and `Checker::defeq` answers `true` on the opened
+bodies. -/
 theorem is_def_eq_under_frame {inp inp' : parse.Input} {params : alloc.vec.Vec U32} {a b : U32}
     {n : Usize} (h : parse.query.Input.is_def_eq_under inp params a b n = Result.ok (.Ok true, inp')) :
-    ∃ inp1 s ck ck1 ls bs ra rb ck', parse.Input.flush inp = Result.ok (.Ok (), inp1) ∧
-      nbe.Store.Insts.CoreDefaultDefault.default = Result.ok s ∧
-      check.Checker.new inp1.t inp1.env synthetic.Context.LIVE s params = Result.ok ck ∧
+    ∃ ready store t s ck ck1 ls bs ra rb ck', QueryStart inp (.DefEq a b) ready store ∧
+      QueryPasses ready.env params (.DefEq a b) n ready.t store (t, s) ∧ QueryChecker ready.env params t s ck ∧
       OpenRun n ck (alloc.vec.Vec.new U32) (alloc.vec.Vec.new U32) (a :: b :: List.nil) 0#usize ck1 ls bs ∧
       bs.val = [ra, rb] ∧
-      check.Checker.defeq ck1 ra rb = Result.ok (.Ok true, ck') ∧
-      inp' = { inp1 with t := ck'.en.t } := by
-  unfold parse.query.Input.is_def_eq_under at h
-  obtain ⟨⟨r0, self1⟩, hfl, h⟩ := bind_eq_ok h
-  cases r0 with
-  | Err e => cases (Prod.mk.inj (Result.ok_injective h)).1
-  | Ok u =>
-    cases u
-    obtain ⟨⟨t, td⟩, ht, h⟩ := bind_eq_ok h
-    have htt : t = self1.t := by
-      unfold core.mem.take at ht
-      obtain ⟨d, -, ht⟩ := bind_eq_ok ht
-      exact (Prod.mk.inj (Result.ok_injective ht)).1.symm
-    subst htt
-    obtain ⟨s, hs, h⟩ := bind_eq_ok h
-    obtain ⟨ck, hck, h⟩ := bind_eq_ok h
-    obtain ⟨⟨r1, c, cb⟩, hcall, h⟩ := bind_eq_ok h
-    unfold parse.query.Input.is_def_eq_under.closure.Insts.CoreOpsFunctionFnMutTupleResultBoolErrorDiagnostic.call_mut
-      at hcall
-    obtain ⟨sl, hsl, hc1⟩ := bind_eq_ok hcall
-    obtain ⟨rc, hop, hc2⟩ := bind_eq_ok hc1
-    obtain ⟨r2, c2⟩ := rc
-    cases r2 with
-    | Err e =>
-      simp only at hc2
-      cases Result.ok_injective hc2
-      obtain ⟨⟨t1, st⟩, hip, h6⟩ := bind_eq_ok h
-      cases (Prod.mk.inj (Result.ok_injective h6)).1
-    | Ok p =>
-      obtain ⟨ls, bs⟩ := p
-      have hrun := open_ok hop
-      have hslv : sl.val = a :: b :: List.nil := by
-        rw [← Result.ok_injective hsl]
-        rfl
-      rw [hslv] at hrun
-      obtain ⟨rs, hrs, hlen⟩ := openRun_bodies hrun
-      simp only [alloc.vec.Vec.new] at hrs
-      obtain ⟨i3, hi3, hc3⟩ := bind_eq_ok hc2
-      obtain ⟨i4, hi4, hc4⟩ := bind_eq_ok hc3
-      have h3 := vec_index_usize_val hi3
-      have h4 := vec_index_usize_val hi4
-      match rs, hlen with
-      | [ra, rb], _ =>
-        rw [hrs] at h3 h4
-        obtain rfl : ra = i3 := by simpa using h3
-        obtain rfl : rb = i4 := by simpa using h4
-        obtain ⟨⟨r3, c3⟩, hdef, hc5⟩ := bind_eq_ok hc4
-        have hc := Result.ok_injective hc5
-        simp only [Prod.mk.injEq] at hc
-        obtain ⟨rfl, rfl, rfl⟩ := hc
-        obtain ⟨⟨t1, st⟩, hip, h6⟩ := bind_eq_ok h
-        obtain ⟨hr1, rfl⟩ := Prod.mk.inj (Result.ok_injective h6)
-        unfold check.Checker.into_parts nbe.Engine.into_parts at hip
-        obtain ⟨rfl, -⟩ := Prod.mk.inj (Result.ok_injective hip)
-        rw [hr1] at hdef
-        exact ⟨self1, s, _, c2, ls, bs, ra, rb, _, hfl, hs, hck, hrun, hrs, hdef, rfl⟩
+      check.Checker.defeq ck1 ra rb = Result.ok (.Ok true, ck') ∧ ck'.en.wanted = none ∧
+      inp' = { ready with t := ck'.en.t } := by
+  obtain ⟨ready, store, t, s, ck, ck', start, passes, ⟨hq, hans, hw⟩, hout⟩ :=
+    query_last_pass (is_def_eq_under_query h)
+  obtain ⟨ck1, ls, bs, ra, rb, hrun, hbs, hdef⟩ := answer_defeq hans
+  exact ⟨ready, store, t, s, ck, ck1, ls, bs, ra, rb, ck', start, passes, hq, hrun, hbs, hdef, hw, hout⟩
 
 #print axioms is_def_eq_under_frame
 
@@ -1238,169 +1474,6 @@ theorem openedTele_sound {W : Nbe.World} {g : GenContextC} {T : LocalTable} {Δ 
 
 #print axioms openedTele_sound
 
-open Layered.Nbe.Physical Leap.Refinement.Levels in
-/-- `Input::is_def_eq_under` answering `true` (`parse/query.rs:41-50`): after its flush, over a flushed
-input satisfying the term-store and environment invariants, for every well-formed telescope read from the
-first operand's peeled binders, any two readings of the peeled bodies typed at a common type are
-definitionally equal in the telescope's context, in every logical world agreeing with the opened checker's
-world on the opened bodies, the opened locals' types and the materialized local frame. The opened checker
-keeps the flushed input's environment, context and known constants and extends its term store, which the
-returned input keeps with its invariants. The hypothesis that no scope record of the flushed input has a free
-variable is the one a fresh checker needs (`CheckSoundness.lean:630-631`); for `n ≥ 1` the returned input holds
-`Free` nodes, so the hypothesis does not carry over to a later query. -/
-theorem is_def_eq_under_sound (hF : NativeAuthorizedFrame) {g : GenContextC} {rows : U32 → Option env.Decl}
-    {kn : nbe.Known} {inp inp' : parse.Input} {params : alloc.vec.Vec U32} {a b : U32} {n : Usize}
-    (h : parse.query.Input.is_def_eq_under inp params a b n = Result.ok (.Ok true, inp')) :
-    ∃ (inp1 : parse.Input) (s : nbe.Store) (ck ck1 ck' : check.Checker) (ls bs : alloc.vec.Vec U32) (ra rb : U32),
-      parse.Input.flush inp = Result.ok (.Ok (), inp1) ∧
-      nbe.Store.Insts.CoreDefaultDefault.default = Result.ok s ∧
-      check.Checker.new inp1.t inp1.env synthetic.Context.LIVE s params = Result.ok ck ∧
-      OpenRun n ck (alloc.vec.Vec.new U32) (alloc.vec.Vec.new U32) (a :: b :: List.nil) 0#usize ck1 ls bs ∧
-      bs.val = [ra, rb] ∧ check.Checker.defeq ck1 ra rb = Result.ok (.Ok true, ck') ∧
-      inp' = { inp1 with t := ck'.en.t } ∧
-      (StoreOK inp1.t.u.levels inp1.t.scope → LevelArenaWF inp1.t.u.levels → InstOK inp1.t →
-        EnvOK inp1.t inp1.env synthetic.Context.LIVE rows →
-        nbe.Known.new inp1.env synthetic.Context.LIVE = Result.ok kn →
-        (∀ m, (staticWorld inp1.t inp1.env synthetic.Context.LIVE kn).authorized m →
-          NatReservedOK (staticWorld inp1.t inp1.env synthetic.Context.LIVE kn)) →
-        a.val < arenaLen inp1.t.scope.nodes → b.val < arenaLen inp1.t.scope.nodes →
-        ck1.en.env = inp1.env ∧ ck1.en.context = synthetic.Context.LIVE ∧ ck1.en.known = kn ∧
-        ArenaExtends inp1.t.scope.nodes ck1.en.t.scope.nodes ∧ ArenaExtends inp1.t.u.levels ck1.en.t.u.levels ∧
-        inp'.t = ck1.en.t ∧ StoreOK inp'.t.u.levels inp'.t.scope ∧ LevelArenaWF inp'.t.u.levels ∧ InstOK inp'.t ∧
-        ∃ Δfin : Ctx, ∀ (L : LogicalWorld),
-          WorldAgreesC (engineWorld ck1.en) g (fun c => OpenPairNames (engineWorld ck1.en) Δfin ra rb c ∨
-            ∃ z ∈ ck1.en.locals.val, CTermNames (engineWorld ck1.en).node z.1 c) L →
-          ∀ (bs₁ : List (U32 ⊕ (U32 × U32))) (body₁ : U32),
-            peelWrittenBinders L.nodes n.val a = some (bs₁, body₁) →
-          ∀ (m : Nat) (Ξ : LocalTele L.ζ L.ps.length n.val m), PeelTeleReads L bs₁ Ξ → LocalTeleWF L.E Ξ →
-          ∀ (bs₂ : List (U32 ⊕ (U32 × U32))) (body₂ : U32),
-            peelWrittenBinders L.nodes n.val b = some (bs₂, body₂) →
-          ∀ (e₁ e₂ : Expr L.ζ L.ps.length n.val) (T : Expr L.ζ L.ps.length m),
-            ExprDenotes L.E .all L.B L.nodes L.srcLevels L.ps L.hnodup Ξ (fun _ => none) body₁ e₁ →
-            ExprProjTeleOK L.E L.B L.nodes body₁ e₁ →
-            ExprDenotes L.E .all L.B L.nodes L.srcLevels L.ps L.hnodup Ξ (fun _ => none) body₂ e₂ →
-            ExprProjTeleOK L.E L.B L.nodes body₂ e₂ →
-            (L.E[Ξ.toCtx] ⊢ e₁.subst Ξ.letSubst : T) → (L.E[Ξ.toCtx] ⊢ e₂.subst Ξ.letSubst : T) →
-            L.E[Ξ.toCtx] ⊢ e₁.subst Ξ.letSubst ≡ e₂.subst Ξ.letSubst : T) := by
-  obtain ⟨inp1, s, ck, ck1, ls, bs, ra, rb, ck', hfl, hs, hck, hrun, hbs, hdef, hout⟩ := is_def_eq_under_frame h
-  refine ⟨inp1, s, ck, ck1, ck', ls, bs, ra, rb, hfl, hs, hck, hrun, hbs, hdef, hout, ?_⟩
-  intro hok hlw hinst hE hK hNat hlta hltb
-  cases hrun with
-  | @cons _ _ _ _ _ _ q1 c1 ls1 bodyA r1 t1 bs1 _ _ _ hsA hsubA hpushA hqA hrun2 =>
-  cases hrun2 with
-  | @cons _ _ _ _ _ _ q2 c2 ls2 bodyB r2 t2 bs2 _ _ _ hsB hsubB hpushB _ hrun3 =>
-  cases hrun3 with
-  | nil =>
-  obtain ⟨rfl, rfl⟩ : r1 = ra ∧ r2 = rb := by
-    have e1 := vec_push_val hpushA
-    have e2 := vec_push_val hpushB
-    rw [e1] at e2
-    rw [e2] at hbs
-    simpa [alloc.vec.Vec.new] using hbs
-  have hst := (store_default_inv (W := staticWorld inp1.t inp1.env synthetic.Context.LIVE kn)
-    (env := inp1.env) hs).1
-  obtain ⟨G', Δ, hinv, ho, -, -, hckt, hcke, hckc, hckk, hloc, hmeta, -⟩ :=
-    checker_with_safety_ok (rows := rows) (by unfold check.Checker.new at hck; exact hck) hok hlw hinst hE hK
-      (worldOf_static _ _ _) hNat hst
-  obtain ⟨ta, hta⟩ := ho.decodes (by rw [hckt]; exact hlta)
-  obtain ⟨tb, htb⟩ := ho.decodes (by rw [hckt]; exact hltb)
-  have hnil : List.Forall₂ (RawTermDenotes (arenaCell ck.en.t.scope.nodes)) (alloc.vec.Vec.new U32).val
-      ([] : List RawTerm) := .nil
-  have hne0 : (alloc.vec.Vec.new U32).val ≠ [] → ck.en.locals.val ≠ [] := fun h => absurd rfl h
-  obtain ⟨hpA, hmA, -, hneA, tbA, fsA, htbA, hfsA⟩ := openSteps_post hF hsA hinv ho hmeta hta hnil hne0
-  obtain ⟨hpSA, hrA⟩ := subst_many_post hF (rows := rows) (values := alloc.vec.Vec.deref ls1) hpA.inv hpA.outer
-    hmA (by simpa [alloc.vec.Vec.deref] using hneA) htbA (by simpa [alloc.vec.Vec.deref] using hfsA) hsubA
-  have hq1 : q1 ≠ 0#usize := fun h0 => by subst h0; simp at hqA
-  obtain ⟨hc2, hls2, bsB, hpeelB⟩ := openSteps_later hsB hq1 hpSA.outer.store.terms.nodesWF
-  rw [hls2] at hsubB
-  have hinv2 : Inv (engineWorld c2.en) G' Δ c2.en := by rw [hc2]; exact hpSA.inv
-  have ho2 : OuterOK rows c2.en := by rw [hc2]; exact hpSA.outer
-  have hm2 : c2.en.«meta».val = [] := by rw [hc2]; exact hmA
-  have hx12 : ArenaExtends c1.en.t.scope.nodes c2.en.t.scope.nodes := by rw [hc2]; exact hpSA.xN
-  rw [← hc2] at hpeelB
-  obtain ⟨tbB, htbB⟩ := peelWrittenBinders_raw n.val hpeelB (htb.mono (hpA.xN.trans hx12))
-  obtain ⟨hpSB, hrB⟩ := subst_many_post hF (rows := rows) (values := alloc.vec.Vec.deref ls1) hinv2
-    ho2 hm2 (by rw [hc2]; simpa [alloc.vec.Vec.deref] using hneA) htbB
-    (by simpa [alloc.vec.Vec.deref] using hfsA.imp (fun _ _ h => RawTermDenotes.mono hx12 h)) hsubB
-  obtain ⟨G'', va, vb, hpost, -, hEvA, hEvB, hConv⟩ :=
-    checker_defeq_true _ hpSB.inv hdef
-  obtain ⟨bsA, xs, ids, zs, hpeelA, hls1, hlocs1, hxs, hob⟩ :=
-    openSteps_first hF hsA hinv ho hmeta hta hnil hne0 rfl
-  have hpAll : QuotePost rows G' Δ ck.en { c2.en with t := t2 } G' :=
-    (show QuotePost rows G' Δ ck.en c2.en G' by rw [hc2]; exact hpA.trans hpSA).trans hpSB
-  have ht' : inp'.t = t2 := by rw [hout]; exact hpost.sameT
-  refine ⟨hpAll.env.trans hcke, hpAll.context.trans hckc, hpAll.known.trans hckk, hckt ▸ hpAll.xN,
-    hckt ▸ hpAll.xL, ht', ?_, ?_, ?_, { Δ with locals := G''.locals Δ.context }, ?_⟩
-  · rw [ht']; exact hpAll.outer.store
-  · rw [ht']; exact hpAll.outer.levels
-  · rw [ht']; exact hpAll.outer.inst
-  intro L hL bs₁ body₁ hpeel1 m Ξ hP hwf bs₂ body₂ hpeel2 e₁ e₂ T hd1 hp1 hd2 hp2 ht1 ht2
-  have hnd : ∀ u : U32, (engineWorld { c2 with en := { c2.en with t := t2 } }.en).node u = L.nodes u.val := by
-    intro u
-    cases hw : (engineWorld { c2 with en := { c2.en with t := t2 } }.en).node u with
-    | some nd => exact (hL.nodesAgree u nd hw).symm
-    | none =>
-      cases hl : L.nodes u.val with
-      | none => rfl
-      | some nd => rw [hL.nodesAgreeInv u nd hl] at hw; cases hw
-  have hnd' : ∀ u : U32, arenaCell t2.scope.nodes u.val = L.nodes u.val := hnd
-  have hx2 : ArenaExtends t1.scope.nodes t2.scope.nodes := by
-    have := hpSB.xN; rw [hc2] at this; exact this
-  have hxA : ArenaExtends c1.en.t.scope.nodes t2.scope.nodes := hx12.trans hpSB.xN
-  have hA1 : peelWrittenBinders L.nodes n.val a = some (bsA, bodyA) := by
-    rw [← peelWrittenBinders_congr hnd' n.val a]; exact peelWrittenBinders_mono hxA n.val a hpeelA
-  have hB1 : peelWrittenBinders L.nodes n.val b = some (bsB, bodyB) := by
-    rw [← peelWrittenBinders_congr hnd' n.val b]; exact peelWrittenBinders_mono hpSB.xN n.val b hpeelB
-  rw [hA1] at hpeel1
-  rw [hB1] at hpeel2
-  obtain ⟨rfl, rfl⟩ : bsA = bs₁ ∧ bodyA = body₁ := by simpa using hpeel1
-  obtain ⟨rfl, rfl⟩ : bsB = bs₂ ∧ bodyB = body₂ := by simpa using hpeel2
-  have hlen0 : ck.en.locals.val.length = 0 := by rw [hloc]; rfl
-  rw [hlen0] at hob
-  have hobL : OpenedBinders L.nodes List.nil 0 bsA ids zs := OpenedBinders.congr hnd' (hob.mono hxA)
-  have hlenids : ids.length = n.val := by rw [(OpenedBinders.length hobL).1, hP.length]
-  have hlocF : ({ c2 with en := { c2.en with t := t2 } } : check.Checker).en.locals.val = zs := by
-    change c2.en.locals.val = zs
-    rw [hc2]
-    change c1.en.locals.val = zs
-    rw [hlocs1, hloc]; rfl
-  have hOL : ∀ lid l, G''.locals Δ.context lid = some l → ∃ tyExpr, zs[l.index]? = some (tyExpr, l.value) ∧
-      Replays (engineWorld ({ c2 with en := { c2.en with t := t2 } } : check.Checker).en) G''.locals Δ
-        (.eval CEnv.empty tyExpr l.ty) := by
-    intro lid l hl
-    obtain ⟨tyExpr, hget, hev⟩ := hpost.inv.extra.openLocals lid l hl
-    rw [hpost.sameLocalsVec, hlocF] at hget
-    exact ⟨tyExpr, hget, Evidence.replays hev rfl⟩
-  obtain ⟨ρ, hΓ, hEnv, hrig, hfresh, hFree, hLoc⟩ := openedTele_sound hL.knownMatch hL hnd hOL
-    (fun c hc => .inl (.inl hc)) (fun z hz c hc => .inr ⟨z, by rw [hlocF]; exact hz, hc⟩) hP hwf hlenids hobL
-    (List.prefix_refl _)
-  have hnd_ids := (OpenedBinders.ids_ge hobL).2
-  have hfsE : fsA = ids.map .free := by
-    have h1 : List.Forall₂ (RawTermDenotes (arenaCell c1.en.t.scope.nodes)) xs fsA := by
-      have := hfsA; rw [hls1] at this; simpa [alloc.vec.Vec.new] using this
-    exact freeArgs_eq hxs h1
-  subst hfsE
-  have hbodyA : RawTermDenotes L.nodes bodyA tbA := rawTermDenotes_congr hnd' (htbA.mono hxA)
-  have hbodyB : RawTermDenotes L.nodes bodyB tbB := rawTermDenotes_congr hnd' (htbB.mono hpSB.xN)
-  have hraL : RawTermDenotes L.nodes r1 (tbA.substBlock (ids.map .free) 0) := rawTermDenotes_congr hnd' (hrA.mono hx2)
-  have hrbL : RawTermDenotes L.nodes r2 (tbB.substBlock (ids.map .free) 0) := rawTermDenotes_congr hnd' hrB
-  have hmbA := exprDenotes_maxBound hd1 hbodyA
-  have hmbB := exprDenotes_maxBound hd2 hbodyB
-  obtain ⟨hdA, hpA'⟩ := exprDenotes_openFree_aux (k := 0) (fun _ => none) ids (fun _ _ => rfl) hnd_ids hd1 hp1
-    0 (by omega) (fun fv => by simp [liftFreeN, liftFreeN_apply]) hbodyA (by omega) hraL
-  obtain ⟨hdB, hpB'⟩ := exprDenotes_openFree_aux (k := 0) (fun _ => none) ids (fun _ _ => rfl) hnd_ids hd2 hp2
-    0 (by omega) (fun fv => by simp [liftFreeN, liftFreeN_apply]) hbodyB (by omega) hrbL
-  have havA : ∀ i, i < n.val → Avoids (engineWorld ({ c2 with en := { c2.en with t := t2 } } : check.Checker).en) r1 i :=
-    fun i _ => avoids_of_maxBound hnd hraL (d := 0)
-      (by simpa using maxBound_substBlock_free ids tbA 0 (by omega)) (Nat.zero_le i)
-  have havB : ∀ i, i < n.val → Avoids (engineWorld ({ c2 with en := { c2.en with t := t2 } } : check.Checker).en) r2 i :=
-    fun i _ => avoids_of_maxBound hnd hrbL (d := 0)
-      (by simpa using maxBound_substBlock_free ids tbB 0 (by omega)) (Nat.zero_le i)
-  exact (checker_defeq_sound hL.knownMatch hEvA hEvB hConv L (hL.of_sub fun c hc => .inl hc) 0 Ξ.toCtx ρ Ξ _
-    Ξ.letSubst e₁ e₂ T T hΓ hEnv (fun lvl h => absurd (hrig lvl) h) hLoc hFree havA havB hdA hpA' hdB hpB'
-    ht1 ht2).1
-
-#print axioms is_def_eq_under_sound
 
 end
 

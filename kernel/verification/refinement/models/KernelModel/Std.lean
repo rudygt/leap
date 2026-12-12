@@ -8,7 +8,6 @@ set_option maxRecDepth 2048
 set_option linter.unusedVariables false
 set_option linter.dupNamespace false
 
-
 namespace Shared0F.Insts
 
 /-- Calling a shared borrow uses the original closure without mutating it. -/
@@ -79,7 +78,7 @@ def positionLoop {I P T : Type _} (it : Iterator I T) (pred : core.ops.function.
     let (keep, p) ← pred.call_mut p x
     if keep then .ok (some index, self)
     else
-      let nextIndex ← index + 1#usize
+      let nextIndex := Usize.wrapping_add index 1#usize
       positionLoop it pred self p nextIndex
 partial_fixpoint
 
@@ -160,7 +159,7 @@ def sumLoop {I : Type _} (it : Iterator I Usize) (self : I) (acc : Usize) : Resu
   match item with
   | none => .ok acc
   | some x =>
-    let acc ← acc + x
+    let acc := Usize.wrapping_add acc x
     sumLoop it self acc
 partial_fixpoint
 
@@ -179,7 +178,7 @@ def jsonNext (self : json.Elements) : Result (Option json.Value × json.Elements
   if self.next = self.end then .ok (none, self)
   else
     let index ← alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice U32) self.array.doc.links self.next
-    let next ← self.next + 1#usize
+    let next := Usize.wrapping_add self.next 1#usize
     .ok (some {self.array with index}, {self with next})
 
 def jsonIterator : Iterator json.Elements json.Value := {next := jsonNext}
@@ -397,31 +396,37 @@ def core.mem.take
 /-- [core::ops::arith::{impl core::ops::arith::Add<&'_0 usize, usize> for &'_1 usize}::add]:
     Source: '/rustc/library/core/src/internal_macros.rs', lines 49:12-49:68; this code is generated from a macro invocation at: '/rustc/library/core/src/ops/arith.rs', lines 113:0-113:82
     Name pattern: [core::ops::arith::{core::ops::arith::Add<&'1 usize, &'0 usize, usize>}::add]
-    Visibility: public -/
+    Visibility: public
+    `#[rustc_inherit_overflow_checks]` (ops/arith.rs): with the kernel's and the extraction's
+    `-Coverflow-checks=no` the addition wraps. -/
 @[rust_fun
   "core::ops::arith::{core::ops::arith::Add<&'1 usize, &'0 usize, usize>}::add"]
 def Shared1Usize.Insts.CoreOpsArithAddShared0UsizeUsize.add
   : Std.Usize → Std.Usize → Result Std.Usize :=
-  fun x y => x + y
+  fun x y => ok (Usize.wrapping_add x y)
 
 /-- [core::ops::arith::{impl core::ops::arith::Add<&'_0 usize, usize> for usize}::add]:
     Source: '/rustc/library/core/src/internal_macros.rs', lines 38:12-38:68; this code is generated from a macro invocation at: '/rustc/library/core/src/ops/arith.rs', lines 113:0-113:82
     Name pattern: [core::ops::arith::{core::ops::arith::Add<usize, &'0 usize, usize>}::add]
-    Visibility: public -/
+    Visibility: public
+    `#[rustc_inherit_overflow_checks]` (ops/arith.rs): with the kernel's and the extraction's
+    `-Coverflow-checks=no` the addition wraps. -/
 @[rust_fun
   "core::ops::arith::{core::ops::arith::Add<usize, &'0 usize, usize>}::add"]
 def Usize.Insts.CoreOpsArithAddShared0UsizeUsize.add
   : Std.Usize → Std.Usize → Result Std.Usize :=
-  fun x y => x + y
+  fun x y => ok (Usize.wrapping_add x y)
 
 /-- [core::ops::bit::{impl core::ops::bit::Shl<&'_0 u32, u64> for u64}::shl]:
     Source: '/rustc/library/core/src/internal_macros.rs', lines 38:12-38:68; this code is generated from a macro invocation at: '/rustc/library/core/src/ops/bit.rs', lines 518:0-518:69
     Name pattern: [core::ops::bit::{core::ops::bit::Shl<u64, &'0 u32, u64>}::shl]
-    Visibility: public -/
+    Visibility: public
+    `#[rustc_inherit_overflow_checks]` (ops/bit.rs): with `-Coverflow-checks=no` the primitive `<<`
+    takes its amount modulo 64, as `wrapping_shl` (num/uint_macros.rs) does. -/
 @[rust_fun "core::ops::bit::{core::ops::bit::Shl<u64, &'0 u32, u64>}::shl"]
 def U64.Insts.CoreOpsBitShlShared0U32U64.shl
   : Std.U64 → Std.U32 → Result Std.U64 :=
-  fun x n => x <<< n
+  fun x n => ok (U64.wrapping_shl x n)
 
 /-- [core::ops::range::{core::ops::range::Range<Idx>}::contains]:
     Source: '/rustc/library/core/src/ops/range.rs', lines 127:4-130:44
@@ -589,6 +594,14 @@ def core.option.Option.unwrap_or_else {T F : Type _}
   match value with
   | some present => Std.Result.ok present
   | none => call.call_once fallback ()
+
+/-- Rust `Option::get_or_insert_with` runs the constructor for an empty slot.
+The returned mutable borrow writes its final value back as an occupied slot. -/
+def core.option.Option.get_or_insert_with {T F : Type _}
+    (call : core.ops.function.FnOnce F Unit T) (value : Option T) (create : F) :
+    Result (T × (T → Option T)) := do
+  let chosen ← core.option.Option.unwrap_or_else call value create
+  ok (chosen, some)
 
 /-- The fallback closure runs only when the option is empty. -/
 @[rust_fun "core::option::{core::option::Option<@T>}::or_else"]
@@ -2656,16 +2669,6 @@ def BoxStr.Insts.CoreConvertFromCow0StrString.from
   | .Borrowed bytes => Std.Result.ok bytes
   | .Owned s => StdModel.strOfString s
 
-/-- [alloc::sync::{impl core::convert::From<alloc::string::String> for alloc::sync::Arc<str>}::from]:
-    Source: '/rustc/library/alloc/src/sync.rs', lines 4174:4-4174:34
-    Name pattern: [alloc::sync::{core::convert::From<alloc::sync::Arc<str>, alloc::string::String>}::from]
-    Visibility: public -/
-@[rust_fun
-  "alloc::sync::{core::convert::From<alloc::sync::Arc<str>, alloc::string::String>}::from"]
-def alloc.sync.ArcStr.Insts.CoreConvertFromString.from
-  : String → Result (alloc.sync.Arc Str) :=
-  StdModel.strOfString
-
 /-- [alloc::string::{impl core::cmp::PartialEq<str> for alloc::borrow::Cow<'_0, str, alloc::string::String>}::eq]:
     Source: '/rustc/library/alloc/src/string.rs', lines 2740:12-2740:46; this code is generated from a macro invocation at: '/rustc/library/alloc/src/string.rs', lines 2766:0-2766:30
     Name pattern: [alloc::string::{core::cmp::PartialEq<alloc::borrow::Cow<'0, str, alloc::string::String>, str>}::eq]
@@ -2732,17 +2735,6 @@ def alloc.vec.Vec.drain
         omega))
   else fail .panic
 
-/-- [core::bool::{bool}::then::<(), leap_kernel::ingest::{leap_kernel::ingest::Exact<'a>}::literal::{closure}<_, _, _, _>>]:
-    Source: '/rustc/library/core/src/bool.rs', lines 65:4-65:94
-    Name pattern: [core::bool::{bool}::then]
-    Visibility: public -/
-@[rust_fun "core::bool::{bool}::then"]
-def core.bool.Bool.thenTupleliteralclosure
-  :
-  Bool → ingest.Exact.literal.closure → Result ((Option Unit) ×
-    ingest.Exact.literal.closure) :=
-  fun b c => Std.Result.ok (if b then (some (), (c.2, c.2)) else (none, c))
-
 /-- [core::num::{u64}::trailing_zeros]:
     Source: '/rustc/library/core/src/num/uint_macros.rs', lines 177:8-177:48; this code is generated from a macro invocation at: '/rustc/library/core/src/num/mod.rs', lines 1324:4-1348:5
     Name pattern: [core::num::{u64}::trailing_zeros]
@@ -2772,26 +2764,6 @@ def core.num.U64.count_ones : Std.U64 → Result Std.U32 :=
   fun n =>
   let count := StdModel.countOnes 64 n.val
   if h : count < 2^32 then Std.Result.ok (U32.ofNatCore count h) else fail .panic
-
-/-- [core::str::iter::{impl core::iter::traits::double_ended::DoubleEndedIterator<char> for core::str::iter::Chars<'a>}::next_back]:
-    Source: '/rustc/library/core/src/str/iter.rs', lines 125:4-125:43
-    Name pattern: [core::str::iter::{core::iter::traits::double_ended::DoubleEndedIterator<core::str::iter::Chars<'a>, char>}::next_back]
-    Visibility: public -/
-@[rust_fun
-  "core::str::iter::{core::iter::traits::double_ended::DoubleEndedIterator<core::str::iter::Chars<'a>, char>}::next_back"]
-def
-  core.str.iter.Chars.Insts.CoreIterTraitsDouble_endedDoubleEndedIteratorChar.next_back
-  : core.str.iter.Chars → Result ((Option Char) × core.str.iter.Chars) :=
-  fun self => do
-  if self.iter.i < self.iter.slice.val.length then
-    let remaining : Str := .from (self.iter.slice.val.drop self.iter.i) (by have := self.iter.slice.property; simp; omega)
-    let text ← StdModel.stringOfStr remaining
-    match text.toList.getLast? with
-    | none => fail .panic
-    | some c =>
-      let slice := Slice.from (self.iter.slice.val.take (self.iter.slice.val.length - c.utf8Size)) (by have := self.iter.slice.property; simp; omega)
-      Std.Result.ok (some c, ⟨{self.iter with slice}⟩)
-  else Std.Result.ok (none, self)
 
 /-- [core::str::traits::{impl core::slice::index::SliceIndex<str, str> for core::ops::range::Range<usize>}::get]:
     Source: '/rustc/library/core/src/str/traits.rs', lines 190:4-190:54
@@ -2980,16 +2952,15 @@ def Shared0A.Insts.CoreCmpOrd.cmp {A : Type _} (ord : core.cmp.Ord A) :
 
 namespace StdModel
 
-/-- Consume the iterator left to right, retaining the first minimum on ties.
-Each comparison receives the retained value before the next yielded value. -/
+/-- Reduce the remaining items using the supplied `Ord::min` method. -/
 def minLoop {I T : Type _} (it : core.iter.traits.iterator.Iterator I T)
     (ord : core.cmp.Ord T) (self : I) (best : T) : Result T := do
   let (item, self) ← it.next self
   match item with
   | none => ok best
   | some item =>
-    let order ← ord.cmp best item
-    minLoop it ord self (if order = .gt then item else best)
+    let best ← ord.min best item
+    minLoop it ord self best
 partial_fixpoint
 
 end StdModel
@@ -3025,3 +2996,29 @@ def alloc.string.String.Insts.CoreCmpPartialEqStr.ne (s : String) (bytes : Str) 
 @[rust_fun "core::option::{core::option::Option<@T>}::replace"]
 def core.option.Option.replace {T : Type _} (self : Option T) (value : T) :
     Result (Option T × Option T) := ok (self, some value)
+
+def alloc.string.String.as_bytes (s : String) : Result (Slice Std.U8) :=
+  StdModel.strOfString s
+
+def core.num.Usize.div_ceil (x y : Std.Usize) : Result Std.Usize := do
+  let quotient ← x / y
+  let remainder ← x % y
+  if remainder = 0#usize then ok quotient else quotient + 1#usize
+
+def Shared0U128.Insts.CoreOpsBitShrI32U128.shr (x : Std.U128) (shift : Std.I32) :
+    Result Std.U128 := ok (Std.UScalar.wrapping_shr_IScalar x shift)
+
+def alloc.vec.Vec.new.Insts.CoreOpsFunctionFnOnceTupleVec.call_once (T : Type _) (_ _ : Unit) :
+    Result (alloc.vec.Vec T) := ok (alloc.vec.Vec.new T)
+
+def Pair.Insts.CoreCmpPartialOrdPair.le {U T : Type _} (first : core.cmp.PartialOrd U U)
+    (last : core.cmp.PartialOrd T T) (x y : U × T) : Result Bool := do
+  let order ← first.partial_cmp x.1 y.1
+  match order with
+  | some .eq => last.le x.2 y.2
+  | some .lt => ok true
+  | _ => ok false
+
+def core.io.seek.Seek.stream_position.default {Self : Type _} (inst : core.io.seek.Seek Self)
+    (self : Self) : Result ((core.result.Result Std.U64 core.io.error.Error) × Self) :=
+  inst.seek self (.Current 0#i64)

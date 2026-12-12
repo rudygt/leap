@@ -306,7 +306,7 @@ theorem NodeSpine.not_lam {node : U32 → Option expr_ast.Node} {e h : U32} {arg
   | head _ => exact hh
   | app hnd _ => intro d b hl; rw [hnd] at hl; cases hl
 
-private theorem forall₂_snoc' {α β : Type} {R : α → β → Prop} {l₁ : List α} {l₂ : List β} {a : α} {b : β}
+private theorem forall₂_snoc_rigid' {α β : Type} {R : α → β → Prop} {l₁ : List α} {l₂ : List β} {a : α} {b : β}
     (h : List.Forall₂ R l₁ l₂) (hab : R a b) : List.Forall₂ R (l₁ ++ [a]) (l₂ ++ [b]) := by
   induction h with
   | nil => exact .cons hab .nil
@@ -321,7 +321,7 @@ theorem nodeSpine_of_raw {nodes : Nat → Option expr_ast.Node} {e : U32} {r : R
   | app hc _ ha ihf _ =>
     obtain ⟨h, args, hs, hh, hargs⟩ := ihf
     exact ⟨h, args ++ [_], .app hc hs, by simpa [RawTerm.spine] using hh,
-      by simpa [RawTerm.spine] using forall₂_snoc' hargs ha⟩
+      by simpa [RawTerm.spine] using forall₂_snoc_rigid' hargs ha⟩
   | bound hc => exact ⟨_, [], .head (fun f a h => by rw [hc] at h; cases h), .bound hc, .nil⟩
   | free hc => exact ⟨_, [], .head (fun f a h => by rw [hc] at h; cases h), .free hc, .nil⟩
   | sort hc => exact ⟨_, [], .head (fun f a h => by rw [hc] at h; cases h), .sort hc, .nil⟩
@@ -342,7 +342,7 @@ inductive PiApps {ζ : Sigs} {ℓ n : Nat} (E : Env ζ) (Γ : Metalean.Ctx ζ �
       PiApps E Γ H xs R → (E[Γ] ⊢ R ≡ .forallE D B typ) → (E[Γ] ⊢ a : D) →
       (E[Γ] ⊢ B.inst a ≡ R' typ) → PiApps E Γ H (xs ++ [a]) R'
 
-private theorem forall₂_snoc {α β : Type} {R : α → β → Prop} {l₁ : List α} {l₂ : List β} {a : α} {b : β}
+private theorem forall₂_snoc_rigid {α β : Type} {R : α → β → Prop} {l₁ : List α} {l₂ : List β} {a : α} {b : β}
     (h : List.Forall₂ R l₁ l₂) (hab : R a b) : List.Forall₂ R (l₁ ++ [a]) (l₂ ++ [b]) := by
   induction h with
   | nil => exact .cons hab .nil
@@ -496,7 +496,7 @@ theorem rigidSpine_read {W₀ W : World} {S : U32 → Bool} {F : Nat → Prop} {
             (.inr ⟨rfl, piAvoids_mask_world_eq hSub.node_eq hAv⟩)
         exact ⟨R, cτ, hτB, hRRep, hBR _ (hB₀Ty.inst_congr haD₀)⟩
     obtain ⟨R, cτ, hτB, hRRep, hBR⟩ := hstep
-    refine ⟨H, xs₀ ++ [a'], R, hPh, forall₂_snoc hden₀ ⟨haDen, fun a₂ h₂ => ⟨_, haAlt a₂ h₂⟩⟩, ?_, cτ, hτB, hRRep,
+    refine ⟨H, xs₀ ++ [a'], R, hPh, forall₂_snoc_rigid hden₀ ⟨haDen, fun a₂ h₂ => ⟨_, haAlt a₂ h₂⟩⟩, ?_, cτ, hτB, hRRep,
       ⟨_, hBR.right⟩⟩
     simp only [List.map_append, List.map_cons, List.map_nil]
     exact hPA.snoc (TypeEq.ofDefEq hRP') haD₀ (TypeEq.ofDefEq hBR)

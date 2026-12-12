@@ -119,12 +119,18 @@ if runs:
                    if regression(c)}
     full = full_projects(prev, out)
     for change in full_changes(prev, out, full.keys()):
-        note = '' if full[change.project] else ' (different CPU or VM size; requires paired confirmation)'
-        # A full project's peak memory goes against the median of its last runs (performance.memory_baseline): a
-        # single run's peak varies with which modules overlap at it.
+        note = ''
+        # A full project's peak memory goes against the median of its last runs on the same CPU model and VM size
+        # (performance.memory_baseline): a single run's peak varies with which modules overlap at it.
         if change.metric == PROJECT_MEMORY and (median := memory_baseline(out, change.project)) is not None:
             change = replace(change, before=median)
-            note = f' against the median of its last {MEMORY_HISTORY} runs' + note
+            note = f' against the median of its last {MEMORY_HISTORY} runs on this CPU'
+        elif change.metric == PROJECT_MEMORY or not full[change.project]:
+            # A peak with no baseline of this machine's runs, or another metric against one run on another CPU model or
+            # VM size, is unconfirmed, not lost: it waits for more runs of this machine, or a paired confirmation.
+            if regression(change):
+                print(f'  unconfirmed (no comparable history on this CPU and VM size): {change.report()}')
+            continue
         if regression(change):
             performance[change.item] = change.report() + note
     # Fixture tests recorded as known failures (bench/fixtures-known.txt: a test, its owner, why) are not newly failing

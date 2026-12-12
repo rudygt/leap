@@ -189,7 +189,7 @@ theorem extendFreeStack_append_lift {k : Nat} (φ₀ : U32 → Option (Var k)) (
 
 /-- A telescope whose entries are the expressions `As` over a base, each weakened past the entries before it. -/
 inductive EmbTele {ζ : Sigs} {ℓ n : Nat} : List (Expr ζ ℓ n) → {m : Nat} → Metalean.Ctx ζ ℓ n m → Prop where
-  | nil : EmbTele [] (m := n) .nil
+  | nil : EmbTele ([] : List _) (m := n) .nil
   | snoc {As : List (Expr ζ ℓ n)} {m : Nat} {Δ : Metalean.Ctx ζ ℓ n m} {A : Expr ζ ℓ n} :
       EmbTele As Δ → EmbTele (As ++ [A]) (Δ.snoc (A.rename (midRen (Tele.le Δ) 0)))
 

@@ -754,7 +754,7 @@ theorem natCtor_retag {W : World} {S_new : Std.U32 → Bool} (hS1 : Stage1World 
     exact ⟨s, rekindWorld_reservedSafe_iff.mpr hrs, retagClass S_new s cls, hS1.classFits_retag hf, rfl⟩
 
 theorem nativeResult_retag {W : World} {S_new : Std.U32 → Bool} (hS1 : Stage1World W S_new)
-    {op : nbe.NatOp} {x y : Nat} {r : CVal} (h : NativeResult W op x y r) :
+    {op : native.Op} {x y : Nat} {r : CVal} (h : NativeResult W op x y r) :
     NativeResult (rekindWorld S_new W) op x y (retagVal S_new r) := by
   cases op with
   | Beq =>
@@ -939,15 +939,12 @@ theorem derives_rekind_stage1 {W : World} {S_new : Std.U32 → Bool}
       (hS1.named_retag h7) ih2 ih3 ih4 ih5 ih6
   | strCtor h1 _ h3 h4 _ ih1 ih2 =>
     exact .strCtor h1 ih1 (hS1.stringWrapper_retag h3) (hS1.named_retag h4) ih2
-  | stringIO h1 h2 => exact .stringIO (rekindWorld_known_iff.mpr h1) (hS1.named_retag h2)
+  | stringIO h1 h2 h3 =>
+    exact .stringIO (rekindWorld_known_iff.mpr h1) (hS1.named_retag h2)
+      (rekindWorld_stringTypeSchema_of h3)
   | stringFullSchema h1 h2 h3 =>
     exact .stringFullSchema (rekindWorld_known_iff.mpr h1) (hS1.named_retag h2)
       (rekindWorld_stringTypeSchema_of h3)
-  | @stringFull Δ e s L ol olC ctor actual n d_str τ dir h1 h2 h3 h4 h5 h6 _ h8 h9 _ _ _ _ ih1 ih2 ih3 ih4 ih5 =>
-    exact .stringFull (d_str := rekindDecl S_new n d_str) h1 (rekindWorld_known_iff.mpr h2)
-      (hS1.named_retag h3) (by simp [rekindWorld, h4]) (by simpa using h5)
-      (fun hu => (rekindDecl_safe S_new n d_str).mpr (h6 hu))
-      ih1 (rekindWorld_known_iff.mpr h8) (hS1.named_retag h9) ih2 ih3 ih4 ih5
   | asNatLit _ ih => exact .asNatLit ih
   | asNatZero _ h2 ih => exact .asNatZero ih (rekindWorld_reservedSafe_iff.mpr h2)
   | asNatSucc _ h2 _ ih1 ih2 => exact .asNatSucc ih1 (rekindWorld_reservedSafe_iff.mpr h2) ih2

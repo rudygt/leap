@@ -19,7 +19,6 @@ Explicitly unchanged beyond Item 1 (held for the logical experiment):
   `ctorProjChecked`, `ioOfFull`, `checkFamily`, `quotFamily`;
 - `projType` checks owner `n` safety when `g = .full` (`Δ.unsafe_ = false → d.Safe`) matching
   `nbe.rs:4209-4234`, and `ctorProjChecked` rescopes both `vtype .full` and `projType .full`;
-- `stringFull` fallback carries no `check_constant(string)` (`nbe.rs:2975-2986`).
 -/
 
 set_option autoImplicit false
@@ -61,7 +60,7 @@ structure World where
   level : Std.U32 → Option Lvl
   decl : Std.U32 → Option DeclInfo
   known : nbe.Known
-  natOp : Std.U32 → Option nbe.NatOp
+  natOp : Std.U32 → Option native.Op
   authorized : Std.U32 → Prop
 
 namespace World
@@ -320,7 +319,7 @@ def CVal.EtaGrade (major : CVal) (grade : Grade) : Prop :=
 def quotMajor : nbe.Class → Nat | .QuotLift => 5 | _ => 4
 
 /-- Result of a native binary `Nat` operation (`nbe.rs:3311-3390`). -/
-def NativeResult (W : World) (op : nbe.NatOp) (x y : Nat) (r : CVal) : Prop :=
+def NativeResult (W : World) (op : native.Op) (x y : Nat) (r : CVal) : Prop :=
   match op with
   | .Add => r = .nat (x + y)
   | .Sub => r = .nat (x - y)
@@ -492,20 +491,9 @@ inductive Derives (W : World) : Ctx → Form → Prop
       Derives W Δ (.strList false s.toList L) → W.StringWrapper ol →
       W.Named ol [] olC → Derives W Δ (.apply olC L r) → Derives W Δ (.strCtor (.str e) r)
   | stringIO {Δ e n τ} : W.Known W.known.string n → W.Named n [] τ →
-      Derives W Δ (.stringType .io (.str e) τ)
+      W.StringTypeSchema e → Derives W Δ (.stringType .io (.str e) τ)
   | stringFullSchema {Δ e n τ} : W.Known W.known.string n → W.Named n [] τ →
       W.StringTypeSchema e → Derives W Δ (.stringType .full (.str e) τ)
-  /-- Fallback `string_type` path (`nbe.rs:2975-2986`, gated per D2 on arity 0 + safety):
-  checks `String` has 0 universe params and is safe in safe scopes (`check_constant(string, [])`),
-  checks `constructor`, and compares `actual` against `string`. -/
-  | stringFull {Δ e s L ol olC ctor actual n d_str τ dir} :
-      W.node e = some (.Str s) → W.Known W.known.string n → W.Named n [] τ →
-      W.decl n = some d_str → d_str.params = [] → (Δ.unsafe_ = false → d_str.Safe) →
-      Derives W Δ (.strList true s.toList L) → W.Known W.known.string_of_list ol →
-      W.Named ol [] olC → Derives W Δ (.apply olC L ctor) →
-      Derives W Δ (.vtype .full ctor actual) →
-      (dir = true → Derives W Δ (.conv actual τ)) → (dir = false → Derives W Δ (.conv τ actual)) →
-      Derives W Δ (.stringType .full (.str e) τ)
   | asNatLit {Δ v k} : Derives W Δ (.whnf v (.nat k)) → Derives W Δ (.asNat v k)
   | asNatZero {Δ v z us c} : Derives W Δ (.whnf v (.neutral (.const z us c) [])) →
       W.ReservedSafe W.known.nat_zero z → Derives W Δ (.asNat v 0)
@@ -1086,10 +1074,8 @@ theorem Derives.mono_locals {W : World} {Δ : Ctx} {f : Form} (h : Derives W Δ 
   | strCons _ h2 h3 h4 h5 h6 h7 _ _ _ _ _ ih1 ih2 ih3 ih4 ih5 ih6 =>
     intro _ hE; exact .strCons (ih1 hE) h2 h3 h4 h5 h6 h7 (ih2 hE) (ih3 hE) (ih4 hE) (ih5 hE) (fun hc => ih6 hc hE)
   | strCtor h1 _ h3 h4 _ ih1 ih2 => intro _ hE; exact .strCtor h1 (ih1 hE) h3 h4 (ih2 hE)
-  | stringIO h1 h2 => intro _ _; exact .stringIO h1 h2
+  | stringIO h1 h2 h3 => intro _ _; exact .stringIO h1 h2 h3
   | stringFullSchema h1 h2 h3 => intro _ _; exact .stringFullSchema h1 h2 h3
-  | stringFull h1 h2 h3 h4 h5 h6 _ h8 h9 _ _ _ _ ih1 ih2 ih3 ih4 ih5 =>
-    intro _ hE; exact .stringFull h1 h2 h3 h4 h5 h6 (ih1 hE) h8 h9 (ih2 hE) (ih3 hE) (fun hd => ih4 hd hE) (fun hd => ih5 hd hE)
   | asNatLit _ ih => intro _ hE; exact .asNatLit (ih hE)
   | asNatZero _ h2 ih => intro _ hE; exact .asNatZero (ih hE) h2
   | asNatSucc _ h2 _ ih1 ih2 => intro _ hE; exact .asNatSucc (ih1 hE) h2 (ih2 hE)

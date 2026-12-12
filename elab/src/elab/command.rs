@@ -980,7 +980,7 @@ impl<C: Core> Elab<C> {
         let inductives = [self.k.inductive, self.k.class_inductive, self.k.coinductive, self.k.structure];
         // `elabMutualInductive`, outside a declaration's quotation context.
         if !cmds.is_empty() && cmds.iter().all(|d| d.kind() == self.k.declaration && inductives.contains(&d.arg(1).kind())) {
-            return self.with_exporting(self.scope.public, |me| me.file_inductives(&cmds, true));
+            return self.with_exporting(self.scope.public, |me| me.with_public_def_view(|me| me.file_inductives(&cmds, true)));
         }
         if cmds.is_empty() || !cmds.iter().all(|d| d.kind() == self.k.declaration && defs.contains(&d.arg(1).kind())) {
             return err("invalid mutual block: either all elements of the block must be inductive/structure declarations, or they must all be definitions/theorems/abbrevs");
@@ -1405,7 +1405,8 @@ impl<C: Core> Elab<C> {
 
     /// Lean's `elabInductives` for one `inductive` or `structure` command of a file.
     fn file_inductive(&mut self, c: &Syntax) -> R<()> {
-        self.with_exporting(!self.decl_private(&c.arg(0)), |me| me.file_inductives(std::slice::from_ref(c), false))
+        // A public type's parameters, constructors and fields are signatures: elaborated in the public scope.
+        self.with_exporting(!self.decl_private(&c.arg(0)), |me| me.with_public_def_view(|me| me.file_inductives(std::slice::from_ref(c), false)))
     }
 
     /// Lean's `elabInductives` for the `inductive` and `structure` commands `cmds` of a file (one, or a `mutual`

@@ -22,7 +22,7 @@ open Aeneas Aeneas.Std Result Kernel Metalean CategoryTheory
 open Metalean.Checker.Value
 open Leap.EndStatement
   (Occurrence RoleCoord IndBlockDecor BindingTable LocalTele ExprDenotes liftFree
-    denoteCoord litC litN litL litS fixedSpellings arenaCell UnivDenotes)
+    denoteCoord litC litN litL litS fixedSpellings arenaCell UnivDenotes termCell)
 open Leap.Refinement.Fixpoint Leap.Refinement.Terms Leap.Refinement.Levels
 open Layered.Terms Layered.Nbe Layered.Nbe.Physical Layered.Nbe.Sound
 
@@ -248,14 +248,14 @@ theorem ctorTarget_idxWF {rows : U32 → Option env.Decl} {W : World} {g : GenCo
     (L : LogicalWorld) (hL : WorldAgreesC (maskWorld W S) g (fun c => S c = false) L)
     (hRes : ∀ c occ, L.B.resolve c = some occ → S c = false)
     (hLps : L.ps = Δ.params) (hLu : L.unsafe_ = false)
-    (hnd : ∀ u : U32, W.node u = arenaCell ckF.en.t.scope.nodes u.val)
-    (hLnd : L.nodes = arenaCell ckF.en.t.scope.nodes)
+    (hnd : ∀ u : U32, W.node u = termCell ckF.en.t.scope u.val)
+    (hLnd : L.nodes = termCell ckF.en.t.scope)
     {ct : inductive.Ctor} {xs : List U32} {sF : CtorWalkState} {ef : U32}
-    (hct : CtorTele (arenaCell ckF.en.t.scope.nodes) (CtorStep rows W T Δc ckF np ps ul .Positive inds lvls)
+    (hct : CtorTele (termCell ckF.en.t.scope) (CtorStep rows W T Δc ckF np ps ul .Positive inds lvls)
       ([], alloc.vec.Vec.new U32, alloc.vec.Vec.new (Option (U32 × Usize))) ct.d.ty xs sF ef)
     (hnpF : np.val ≤ sF.1.length)
     {τ : CVal} (hInf : Derives W Δ (.infer .full CEnv.empty ct.d.ty τ))
-    {rc : RawTerm} (hrc : RawTermDenotes (arenaCell ckF.en.t.scope.nodes) ct.d.ty rc)
+    {rc : RawTerm} (hrc : RawTermDenotes (termCell ckF.en.t.scope) ct.d.ty rc)
     {ι : IndSig} (I : Inductive L.ζ ι) (s : Fin ι.nsorts) (c : Fin (ι.nctors s))
     (hnl : ι.nlevels = L.ps.length) (hnp : ι.nparams = np.val)
     (hM : CtorRigidMatch L.B L.nodes L.srcLevels L.ps L.hnodup I hnl np.val hnp s c ct sF.2.2.val)
@@ -302,7 +302,7 @@ theorem ctorTarget_idxWF {rows : U32 → Option env.Decl} {W : World} {g : GenCo
     rw [hnd, ← hLnd]; exact h
   -- the shape of the final state at a field step
   have hShapeAt : ∀ (st st' : CtorWalkState) (b : U32) (xs' : List U32) (o : Option (U32 × Usize)),
-      CtorTele (arenaCell ckF.en.t.scope.nodes) (CtorStep rows W T Δc ckF np ps ul .Positive inds lvls) st' b xs' sF ef →
+      CtorTele (termCell ckF.en.t.scope) (CtorStep rows W T Δc ckF np ps ul .Positive inds lvls) st' b xs' sF ef →
       st'.2.2.val = st.2.2.val ++ [o] → st.2.2.val.length = st.1.length - np.val → np.val ≤ st.1.length →
       ∃ t, sF.2.2.val = st.2.2.val ++ o :: t ∧ sF.2.2.val[st.1.length - np.val]? = some o := by
     intro st st' b xs' o hrest ho hlen hnpst

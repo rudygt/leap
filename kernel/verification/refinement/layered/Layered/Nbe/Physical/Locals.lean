@@ -196,7 +196,7 @@ theorem Inv.of_alloc_local {W G Δ} {en self2 : nbe.Engine}
       (fun _ _ hk => by dsimp only [en'] at hk; rw [heq] at hk; exact hk)
       (fun _ _ hk => by dsimp only [en'] at hk; rw [heq] at hk; exact hk)
       (by dsimp only [en']; rw [heq]) (by dsimp only [en']; rw [heq])
-      (by dsimp only [en']; rw [heq]) (by dsimp only [en']; rw [heq])
+      (by dsimp only [en']; rw [heq])
       (fun _ _ hk => by dsimp only [en'] at hk; rw [heq] at hk; exact hk)
       ⟨hinv.cache.sorts.mono hx (fun _ _ hk => by dsimp only [en'] at hk; rw [heq] at hk; exact hk),
         hinv.cache.sortsOrigin_mono hg (fun _ _ hk => by dsimp only [en'] at hk; rw [heq] at hk; exact hk)⟩
@@ -226,7 +226,7 @@ theorem Inv.of_alloc_local {W G Δ} {en self2 : nbe.Engine}
       (hinv.cache.keyEnv.mono_same hx hg
         (by dsimp only [en']; rw [heq]) (by dsimp only [en']; rw [heq])
         (by dsimp only [en']; rw [heq]) (by dsimp only [en']; rw [heq])
-        (by dsimp only [en']; rw [heq]))
+        (by dsimp only [en']; rw [heq]) (by dsimp only [en']; rw [heq]))
       (by dsimp only [en']; rw [heq])
       (hinv.cache.substIds.mono hx (fun _ _ hk => by dsimp only [en'] at hk; rw [heq] at hk; exact hk))
   have hLocalHead' : LocalHeadOK G' (EngineRd en') := by
@@ -415,7 +415,8 @@ theorem Inv.of_alloc_local {W G Δ} {en self2 : nbe.Engine}
       hcl2.list2, hcl2.neus, hcl2.heads, hcl2.vars, hcl2.insts, hcl2.sorts, hcl2.extended,
       hcl2.subst_ids, hcl2.subst_levels, hcl2.subst_lists, hcl2.eval, hcl2.consts,
       hcl2.const_infer, hcl2.const_lists, hcl2.const_subst_lists, hcl2.infer, hcl2.checked,
-      hcl2.equal0, hcl2.equal1, hcl2.unequal0, hcl2.unequal1, hcl2.incongruent0, hcl2.incongruent1⟩
+      hcl2.equal0, hcl2.equal1, hcl2.unequal0, hcl2.unequal1, hcl2.incongruent0, hcl2.incongruent1,
+      hcl2.valsBound, hcl2.envsBound, hcl2.listsBound, hcl2.substsBound, hcl2.initialized⟩
   refine ⟨G', ⟨?_, hx, hg,
     by dsimp only [en']; rw [heq], by dsimp only [en']; rw [heq],
     by dsimp only [en']; rw [heq], by dsimp only [en']; rw [heq],
@@ -423,14 +424,15 @@ theorem Inv.of_alloc_local {W G Δ} {en self2 : nbe.Engine}
     by dsimp only [en']; rw [heq], by dsimp only [en']; rw [heq],
     by dsimp only [en']; rw [heq], by dsimp only [en']; rw [heq],
     by dsimp only [en']; rw [heq], by dsimp only [en']; rw [heq],
-    by dsimp only [en']; rw [heq]⟩,
+    by dsimp only [en']; rw [heq], by dsimp only [en']; rw [heq],
+    by dsimp only [en']; rw [heq], by dsimp only [en']; rw [heq]⟩,
     hGlNew, hReadV, hClV, hGv⟩
   exact
     { world := hinv.world.of_same_static
         (by dsimp only [en']; rw [heq]) (by dsimp only [en']; rw [heq])
         (by dsimp only [en']; rw [heq]) (by dsimp only [en']; rw [heq])
         (by dsimp only [en']; rw [heq]) (by dsimp only [en']; rw [heq])
-        (by dsimp only [en']; rw [heq])
+        (by dsimp only [en']; rw [heq]) (by dsimp only [en']; rw [heq])
       levels := by dsimp only [en']; rw [heq]; exact hinv.levels
       clearable := hcl'
       localEvalClearable := by dsimp only [en']; rw [heq]; exact hinv.localEvalClearable
@@ -464,19 +466,13 @@ theorem make_local_step {W : World} {fs : Proof.Core.Functions}
   obtain ⟨o, ho, hcall⟩ := bind_eq_ok hcall
   have hget := slice_get_usize_eq ho
   rw [cast_u32_usize_val] at hget
-  obtain ⟨r0, hr0, hcall⟩ := bind_eq_ok hcall
   cases o with
   | none =>
-    unfold core.option.Option.ok_or_else at hr0
-    obtain ⟨e, _, hr0⟩ := bind_eq_ok hr0
-    cases Result.ok_injective hr0
-    obtain ⟨e1, _, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨⟨f, en1⟩, hf, hcall⟩ := bind_eq_ok hcall
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall)
-    exact ⟨G, EnginePost.refl hinv, trivial⟩
+    exact ⟨G, EnginePost.of_fail_str hinv hf, FailureIn.of_plain (fail_str_plain hf)⟩
   | some p =>
     obtain ⟨ty, value⟩ := p
-    unfold core.option.Option.ok_or_else at hr0
-    cases Result.ok_injective hr0
     have hslot : en.locals.val[i.val]? = some (ty, value) := by
       simpa [alloc.vec.Vec.deref, Slice.from_val] using hget.symm
     obtain ⟨o1, ho1, hcall⟩ := bind_eq_ok hcall
@@ -502,7 +498,7 @@ theorem make_local_step {W : World} {fs : Proof.Core.Functions}
       cases r1 with
       | Err e =>
         obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall)
-        exact ⟨G1, hp1, trivial⟩
+        exact ⟨G1, hp1, (by receipt)⟩
       | Ok val1 =>
         obtain ⟨a, haR, haSc, haUs, haEv⟩ := hevOut
         obtain ⟨id, hid, hcall⟩ := bind_eq_ok hcall
@@ -616,11 +612,11 @@ theorem local_step {W : World} {fs : Proof.Core.Functions}
     cases r1 with
     | Err e =>
       obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall)
-      exact ⟨G1, hp1, trivial⟩
+      exact ⟨G1, hp1, (by receipt)⟩
     | Ok val =>
       obtain ⟨lid, l, hgl, hidx, hr, hcl, hGv⟩ := hmlPost
       have hcall' : (if self1.local_values.len ≤ UScalar.cast .Usize i then do
-          let i2 ← UScalar.cast .Usize i + 1#usize
+          let i2 := Usize.wrapping_add (UScalar.cast .Usize i) 1#usize
           let v ← alloc.vec.Vec.resize (core.option.Option.Insts.CoreCloneClone
             nbe.V.Insts.CoreCloneClone) self1.local_values i2 none
           let (_, index_mut_back) ← alloc.vec.Vec.index_mut
@@ -631,8 +627,7 @@ theorem local_step {W : World} {fs : Proof.Core.Functions}
             (core.slice.index.SliceIndexUsizeSlice (Option nbe.V)) self1.local_values (UScalar.cast .Usize i)
           ok (core.result.Result.Ok val, { self1 with local_values := index_mut_back (some val) })) = ok (r, en') := hcall
       split at hcall'
-      · obtain ⟨i2, _, hcall'⟩ := bind_eq_ok hcall'
-        obtain ⟨vRes, hvRes, hcall'⟩ := bind_eq_ok hcall'
+      · obtain ⟨vRes, hvRes, hcall'⟩ := bind_eq_ok hcall'
         obtain ⟨⟨cur, back⟩, hmut, hcall'⟩ := bind_eq_ok hcall'
         obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall')
         have hlv' : LocalValuesOK G1 Δ { self1 with local_values := back (some val) } := by

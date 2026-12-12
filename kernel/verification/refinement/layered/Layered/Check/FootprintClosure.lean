@@ -1119,9 +1119,8 @@ theorem derives_swap_nat_known
   | strNil _ _ _ _ _ _ _ _ _ _ _ => exact False.elim hin
   | strCons _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ => exact False.elim hin
   | strCtor _ _ _ _ _ _ _ => exact False.elim hin
-  | stringIO _ _ => exact False.elim hin
+  | stringIO _ _ _ => exact False.elim hin
   | stringFullSchema _ _ _ => exact False.elim hin
-  | stringFull _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ => exact False.elim hin
   | asNatLit _ _ => exact False.elim hin
   | asNatZero _ _ _ => exact False.elim hin
   | asNatSucc _ _ _ _ _ => exact False.elim hin

@@ -408,10 +408,10 @@ for p in "${pids[@]:1}"; do wait "$p" || true; done
 echo "total: $(elapsed $start)" >> "$out/timing.txt"
 [ -e "$products/built" ] || { say "the build failed; see $out/build.log"; exit 1; }
 "$repo/bench/validate-board.sh" "$out"
-# The stock exports of fixture modules the fixtures part made (fixture-stock.py) join the shared data, so that the next
-# runs and every VM have them.
+# The stock exports of fixture modules the fixtures part made (fixture-stock.py) join the shared data of the validated
+# revision's series (shared-write's, by the checkout it runs in), so that the next runs and every VM have them.
 if [ -n "$(ls -A "$out/fixture-stock" 2> /dev/null)" ]; then
-  "$REMOTE_DIR/shared-write" bash -c 'mkdir -p "$HOME/code/leap-scratch/fixture-stock" && cp -a --update=none "$1"/. "$HOME/code/leap-scratch/fixture-stock/"' \
-    _ "$out/fixture-stock" || true
+  (cd "$repo" && "$REMOTE_DIR/shared-write" bash -c 'mkdir -p "$HOME/code/leap-scratch/fixture-stock" && cp -a --update=none "$1"/. "$HOME/code/leap-scratch/fixture-stock/"' \
+    _ "$out/fixture-stock") || say "publishing the fixtures' stock exports ($out/fixture-stock) failed"
 fi
 python3 -B "$HOME/code/leap/bench/dashboard/collect.py" || true

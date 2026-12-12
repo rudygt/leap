@@ -5,9 +5,9 @@ import Layered.Nbe.Physical.BindersEtaUnit
 import Layered.Nbe.Physical.Conv
 
 /-!
-# Route L Physical-Half Closure: All 178 `Proof.Core` Components via `Proof.Core.induct`
+# Route L Physical-Half Closure: All `Proof.Core` Components via `Proof.Core.induct`
 
-Closes the simultaneous fixed-point induction over the entire 178-component mutual `Proof.Core`
+Closes the simultaneous fixed-point induction over the entire mutual `Proof.Core`
 block of `kernel/src/nbe.rs`, yielding `CoreContract W Proof.Core.functions` unconditionally,
 plus direct specializations to the actual Aeneas-generated `Kernel.nbe.Engine.*` entry points.
 
@@ -21,7 +21,7 @@ open Kernel
 
 namespace Layered.Nbe.Physical
 
-/-- One-step closure of all 178 components of `Proof.Core.body` under `CoreContract W`. -/
+/-- One-step closure of all components of `Proof.Core.body` under `CoreContract W`. -/
 theorem core_body_step (W : World)
     (fs : Proof.Core.Functions) (hc : CoreContract W fs) :
     CoreContract W (Proof.Core.body fs) where
@@ -30,7 +30,10 @@ theorem core_body_step (W : World)
   eval_memo := eval_memo_step hc
   eval_memo_c0 := eval_memo_closure_step hc
   eval_memo_c1 := eval_memo_closure1_step hc
-  eval_memo_c2 := eval_memo_closure2_step hc
+  eval_memo_keyed := eval_memo_keyed_step hc
+  eval_memo_keyed_c := eval_memo_keyed_closure_step hc
+  eval_under_args_mut := eval_under_args_mut_step hc
+  eval_under_args := eval_under_args_step hc
   eval_compound := eval_compound_step hc
   scoped_eval := scoped_eval_step hc
   scoped_eval_c := scoped_eval_closure_step hc
@@ -39,50 +42,16 @@ theorem core_body_step (W : World)
   eval_lam_args_loop := eval_lam_args_loop_step hc
   eval_lam_args := eval_lam_args_step hc
   eval_app := eval_app_step hc
+  eval_app_loop0 := eval_app_loop0_step hc
+  eval_app_loop1 := eval_app_loop1_step hc
+  eval_app_loop2 := eval_app_loop2_step hc
   eval_app_loop3 := eval_app_loop3_step hc
   eval_app_loop4 := eval_app_loop4_step hc
   eval_app_loop5 := eval_app_loop5_step hc
-  eval_app_loop6 := eval_app_loop6_step hc
-  eval_app_loop0 := eval_app_loop0_step hc
-  eval_app_loop0_0 := eval_app_loop0_loop0_step hc
-  eval_app_loop0_1 := eval_app_loop0_loop1_step hc
-  eval_app_loop0_2 := eval_app_loop0_loop2_step hc
-  eval_app_loop1 := eval_app_loop1_step hc
-  eval_app_loop1_0 := eval_app_loop1_loop0_step hc
-  eval_app_loop1_1 := eval_app_loop1_loop1_step hc
-  eval_app_loop1_2 := eval_app_loop1_loop2_step hc
-  eval_app_loop2 := eval_app_loop2_step hc
-  eval_app_loop2_0 := eval_app_loop2_loop0_step hc
-  eval_app_loop2_1 := eval_app_loop2_loop1_step hc
-  eval_app_loop2_2 := eval_app_loop2_loop2_step hc
-  eval_app_loop7 := eval_app_loop7_step hc
-  eval_app_loop7_0 := eval_app_loop7_loop0_step hc
-  eval_app_loop7_1 := eval_app_loop7_loop1_step hc
-  eval_app_loop7_2 := eval_app_loop7_loop2_step hc
-  eval_app_loop8 := eval_app_loop8_step hc
-  eval_app_loop8_0 := eval_app_loop8_loop0_step hc
-  eval_app_loop8_1 := eval_app_loop8_loop1_step hc
-  eval_app_loop8_2 := eval_app_loop8_loop2_step hc
-  eval_app_loop9 := eval_app_loop9_step hc
-  eval_app_loop9_0 := eval_app_loop9_loop0_step hc
-  eval_app_loop9_1 := eval_app_loop9_loop1_step hc
-  eval_app_loop9_2 := eval_app_loop9_loop2_step hc
-  eval_app_loop10 := eval_app_loop10_step hc
-  eval_app_loop10_0 := eval_app_loop10_loop0_step hc
-  eval_app_loop10_1 := eval_app_loop10_loop1_step hc
-  eval_app_loop10_2 := eval_app_loop10_loop2_step hc
-  eval_app_loop11 := eval_app_loop11_step hc
-  eval_app_loop11_0 := eval_app_loop11_loop0_step hc
-  eval_app_loop11_1 := eval_app_loop11_loop1_step hc
-  eval_app_loop11_2 := eval_app_loop11_loop2_step hc
-  eval_app_loop12 := eval_app_loop12_step hc
-  eval_app_loop12_0 := eval_app_loop12_loop0_step hc
-  eval_app_loop12_1 := eval_app_loop12_loop1_step hc
-  eval_app_loop12_2 := eval_app_loop12_loop2_step hc
-  eval_app_loop13 := eval_app_loop13_step hc
-  eval_app_loop13_0 := eval_app_loop13_loop0_step hc
-  eval_app_loop13_1 := eval_app_loop13_loop1_step hc
-  eval_app_loop13_2 := eval_app_loop13_loop2_step hc
+  eval_app_loop5_0 := eval_app_loop5_loop0_step hc
+  eval_app_loop5_1 := eval_app_loop5_loop1_step hc
+  eval_app_loop5_2 := eval_app_loop5_loop2_step hc
+  eval_app_loop5_3 := eval_app_loop5_loop3_step hc
   local_ := local_step hc
   apply := apply_step hc
   apply_many_loop := apply_many_loop_step hc
@@ -113,7 +82,6 @@ theorem core_body_step (W : World)
   value_type := value_type_step hc
   value_type_c := value_type_closure_step hc
   spine_type := spine_type_step hc
-  string_type := string_type_step hc
   infer := infer_step hc
   value_sort_level := value_sort_level_step hc
   source_sort_level := source_sort_level_step hc
@@ -130,10 +98,9 @@ theorem core_body_step (W : World)
   as_nat := as_nat_step hc
   nat_from_whnf_loop := nat_from_whnf_loop_step hc
   nat_from_whnf := nat_from_whnf_step hc
-  delta_step := delta_step_step hc
-  delta_step_c := delta_step_closure_step hc
   definition := definition_step hc
   unfold_body := unfold_body_step hc
+  native_operands := native_operands_step hc
   native_arithmetic := native_arithmetic_step hc
   increment_operand_loop := increment_operand_loop_step hc
   increment_operand := increment_operand_step hc
@@ -164,10 +131,12 @@ theorem core_body_step (W : World)
   infer_c2 := infer_c2_step hc
   infer_compound_loop0 := infer_compound_loop0_step hc
   infer_compound_loop1 := infer_compound_loop1_step hc
+  infer_compound_loop1_1 := infer_compound_loop1_1_step hc
+  infer_compound_loop1_2 := infer_compound_loop1_2_step hc
   infer_compound := infer_compound_step hc
   infer_compound_c := infer_compound_c_step hc
+  infer_compound_c1 := infer_compound_c1_step hc
   infer_compound_c2 := infer_compound_c2_step hc
-  infer_compound_c4 := infer_compound_c4_step hc
   check_argument := check_argument_step hc
   under_congruent_step := under01Boolcongruent_stepclosure_step hc
   congruent := congruent_fn_step hc
@@ -204,7 +173,7 @@ theorem core_body_step (W : World)
   conv_loop0 := conv_loop0_step hc
   conv := conv_fn_step hc
 
-/-- **Headline physical-half theorem:** the entire 178-component mutual fixed point
+/-- **Headline physical-half theorem:** the entire mutual fixed point
 `Proof.Core.functions` satisfies `CoreContract W`, proved by one simultaneous fixed-point
 induction `Proof.Core.induct`. -/
 theorem core_fixpoint_contract (W : World) :

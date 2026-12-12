@@ -6,6 +6,8 @@
 
 The inputs are a predecessor `Cut H` and a fresh `RecordView H` whose submitted value is an inductive block. The input cells for the original family and constructor signatures are `q.before`. The output cells for installed family, constructor and recursor declarations are `q.after`. Each prior container is read in its own placement and its own cells. The names, cells, tables, reading judgments, diagram and `BlockArm` are those of [the session interface](session-interface.md). This interface concerns a single successful, safe declaration. The frame for a refusal or a flagged declaration is in [the refinement](inductive-refinement.md). Rust references are to `kernel/src` at `574a24aeff`. The two nested-copy binds satisfy the specialization contract below at their pin `0e0f5ccd8b`.
 
+The interface below states evidence at a cut for a submitted block. In the stateful proof, the tree-level fields are `BlockEv` and the layout predicates, and the source stages provide them at their actual saved and restored environments. [Tree-level interface](stateful-layer-m1c.md) and [source-stage obligations](stateful-layer-m3-inductive.md#22-stage-by-stage).
+
 ## What survives a checker call
 
 Keep the following independently indexed data. The original constructor order occurs in all three indices: first by family, then by constructor, then by written field. A local introduced while opening an expression is identified by its binder position after closing it. Names of older declarations in a substitution are resolved in the predecessor catalogue. A private family, constructor or recursor used by expansion is indexed by the registry member and its role. Equality of private occurrences uses those indices.

@@ -720,14 +720,15 @@ writer_waiting() {
 }
 
 # stateless_reap: delete each ephemeral VM of the CI and the nightlies (stateless-run.sh's, named leap-ci-…-PID and
-# leap-nightly-…-PID, and stateless-base.sh's leap-ci-base-build-PID) whose creator, process PID on this host running
-# that script, is gone, and tell infra.
+# leap-nightly-…-PID, and stateless-base.sh's leap-ci-base-build-PID) and of the validation's bisections (probe.sh's,
+# leap-probe-…-PID) whose creator, process PID on this host running that script (validate-bisect.py for a probe VM),
+# is gone, and tell infra.
 stateless_reap() {
   local id name pid
-  bo list | jq -r '.sandboxes[] | select(.name | test("^leap-(ci|nightly)-.*-[0-9]+$")) | "\(.id) \(.name)"' |
+  bo list | jq -r '.sandboxes[] | select(.name | test("^leap-(ci|nightly|probe)-.*-[0-9]+$")) | "\(.id) \(.name)"' |
     while read -r id name; do
       pid=${name##*-}
-      grep -qsE 'stateless-(run|base)\.sh' "/proc/$pid/cmdline" && continue
+      grep -qsE 'stateless-(run|base)\.sh|validate-bisect\.py' "/proc/$pid/cmdline" && continue
       bo delete "$id" --yes > /dev/null || continue
       thread_event "$(cat "$R/kernel-audit/infra")" "reaped-$id" "$(jq -nc --arg vm "$id" --arg name "$name" \
         '{event: "reaped an ephemeral VM whose creator is gone", vm: $vm, name: $name}')"

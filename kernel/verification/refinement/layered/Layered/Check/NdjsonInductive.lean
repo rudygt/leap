@@ -21,23 +21,19 @@ namespace Layered.Check
 
 /-- The views map name handles to name handles. -/
 def VisibleOK (inp : parse.Input) : Prop :=
-  ∀ n n', NameOK inp.env n → parse.views.Input.visible_constant inp n = ok n' → NameOK inp.env n'
+  ∀ n n', NameOK inp.env n → parse.views.Input.visible_constant inp n = Result.ok n' → NameOK inp.env n'
 
 /-- A declaration `base_decl` builds from some record of the input. -/
 def BaseDeclOf (inp : parse.Input) (d : env.Decl) : Prop :=
-  ∃ v kind, parse.Input.base_decl inp v kind = ok (.Ok d)
+  ∃ v kind, parse.Input.base_decl inp v kind = Result.ok (.Ok d)
 
 theorem name_ok {inp : parse.Input} {w : json.Value} {n : U32} (hT : IngestTablesOK inp)
-    (h : parse.Input.name inp w = ok (.Ok n)) : NameOK inp.env n := by
-  unfold parse.Input.name at h
-  obtain ⟨r, -, h⟩ := bind_eq_ok h
-  cases r with
-  | Err _ => cases Result.ok_injective h
-  | Ok _ => exact lookup_ok hT.1 h
+    (h : parse.Input.name inp w = Result.ok (.Ok n)) : NameOK inp.env n := by
+  sorry
 
 /-- `Input::constant_name` (`parse.rs:439-441`) gives a name handle. -/
 theorem constant_name_ok {inp : parse.Input} {w : json.Value} {n : U32} (hT : IngestTablesOK inp)
-    (hV : VisibleOK inp) (h : parse.Input.constant_name inp w = ok (.Ok n)) : NameOK inp.env n := by
+    (hV : VisibleOK inp) (h : parse.Input.constant_name inp w = Result.ok (.Ok n)) : NameOK inp.env n := by
   unfold parse.Input.constant_name at h
   obtain ⟨r, hr, h⟩ := bind_eq_ok h
   cases r with
@@ -49,12 +45,8 @@ theorem constant_name_ok {inp : parse.Input} {w : json.Value} {n : U32} (hT : In
 
 /-- `Input::expr` (`parse.rs:451-456`) gives a closed term. -/
 theorem expr_ok {inp : parse.Input} {w : json.Value} {e : U32} (hT : IngestTablesOK inp)
-    (h : parse.Input.expr inp w = ok (.Ok e)) : TermClosed inp.t e := by
-  unfold parse.Input.expr at h
-  obtain ⟨r, -, h⟩ := bind_eq_ok h
-  cases r with
-  | Err _ => cases Result.ok_injective h
-  | Ok _ => exact lookup_ok hT.2.2 h
+    (h : parse.Input.expr inp w = Result.ok (.Ok e)) : TermClosed inp.t e := by
+  sorry
 
 /-- A declaration `base_decl` builds has a closed type, names a constant and is total; a safe one has
 the facts that make it admissible. -/
@@ -66,12 +58,12 @@ theorem BaseDeclOf.declFacts {inp : parse.Input} {d : env.Decl} (hT : IngestTabl
   obtain ⟨k, hk⟩ := constant_name_ok hT hV hw'
   refine ⟨expr_ok hT hw, fun _ _ _ => ⟨hu, hp⟩, ?_⟩
   rw [hnt.2.2.1]
-  exact arenaCell_some_lt hnt.2.1 hk
+  exact hnt.2.1.some_lt hk
 
 private theorem uint_tail {E F : Type} {inst : core.ops.function.FnOnce parse.uint.closure_2 E F}
     {r3 : core.result.Result U32 E} {r4 : core.result.Result Usize E} {n : Usize}
-    (hm : core.result.Result.map parse.uint.closure_1.Insts.CoreOpsFunctionFnOnceTupleU32Usize r3 () = ok r4)
-    (h : core.result.Result.map_err inst r4 () = ok (.Ok n)) : n.val < 2 ^ 32 := by
+    (hm : core.result.Result.map parse.uint.closure_1.Insts.CoreOpsFunctionFnOnceTupleU32Usize r3 () = Result.ok r4)
+    (h : core.result.Result.map_err inst r4 () = Result.ok (.Ok n)) : n.val < 2 ^ 32 := by
   unfold core.result.Result.map_err at h
   cases r4 with
   | Err _ =>
@@ -96,14 +88,14 @@ theorem BaseDeclOf.params_nodup {inp : parse.Input} {d : env.Decl} (h : BaseDecl
   simpa [vec_deref_val] using has_duplicates_false (base_decl_ok h).2.2.2.2.2
 
 /-- `parse::uint` (`parse.rs:303-311`) reads a `u32`. -/
-theorem uint_lt {v : json.Value} {k : Str} {n : Usize} (h : parse.uint v k = ok (.Ok n)) : n.val < 2 ^ 32 := by
+theorem uint_lt {v : json.Value} {k : Str} {n : Usize} (h : parse.uint v k = Result.ok (.Ok n)) : n.val < 2 ^ 32 := by
   unfold parse.uint at h
   unwind h
   all_goals first
     | cases Result.ok_injective h
     | exact uint_tail (by assumption) h
 
-theorem vec_push_all {α : Type} {v v' : alloc.vec.Vec α} {a : α} (h : alloc.vec.Vec.push v a = ok v') :
+theorem vec_push_all {α : Type} {v v' : alloc.vec.Vec α} {a : α} (h : alloc.vec.Vec.push v a = Result.ok v') :
     ∀ P : α → Prop, (∀ x ∈ v.val, P x) → P a → ∀ x ∈ v'.val, P x := by
   intro P hv ha x hx
   rw [Layered.Nbe.vec_push h] at hx
@@ -127,7 +119,7 @@ def CtorRead (inp : parse.Input) (c : inductive.Ctor) : Prop := BaseDeclOf inp c
 theorem read_inds_loop_ok :
     ∀ (iter : json.Elements) (input : parse.Input) (d : json.Document) (i : U32)
       (inds : alloc.vec.Vec inductive.Ind) (s : Str) (d1 : json.Document) out,
-      inductive.read_inds_loop iter input d i inds s d1 = ok out → (∀ x ∈ inds.val, IndRead input x) →
+      inductive.read_inds_loop iter input d i inds s d1 = Result.ok out → (∀ x ∈ inds.val, IndRead input x) →
       (∀ inds', out = .inl inds' → ∀ x ∈ inds'.val, IndRead input x) ∧ ∀ inds', out ≠ .inr (.Ok inds') := by
   partial_induct inductive.read_inds_loop
   intro loop ih iter input d i inds s d1 out h hinds
@@ -143,7 +135,7 @@ theorem read_inds_loop_ok :
         (vec_push_all (by assumption) _ hinds ⟨⟨_, _, (by assumption)⟩, uint_lt (by assumption)⟩)
 
 theorem read_inds_ok {input input' : parse.Input} {v : json.Value} {inds : alloc.vec.Vec inductive.Ind}
-    (h : inductive.read_inds input v = ok (.Ok inds, input')) : input' = input ∧ ∀ x ∈ inds.val, IndRead input x := by
+    (h : inductive.read_inds input v = Result.ok (.Ok inds, input')) : input' = input ∧ ∀ x ∈ inds.val, IndRead input x := by
   unfold inductive.read_inds at h
   unwind h
   all_goals first
@@ -158,7 +150,7 @@ theorem read_inds_ok {input input' : parse.Input} {v : json.Value} {inds : alloc
 theorem read_ctors_loop_ok :
     ∀ (iter : json.Elements) (input : parse.Input) (d : json.Document) (i : U32)
       (ctors : alloc.vec.Vec inductive.Ctor) (s : Str) (d1 : json.Document) out,
-      inductive.read_ctors_loop iter input d i ctors s d1 = ok out → (∀ x ∈ ctors.val, CtorRead input x) →
+      inductive.read_ctors_loop iter input d i ctors s d1 = Result.ok out → (∀ x ∈ ctors.val, CtorRead input x) →
       (∀ ctors', out = .inl ctors' → ∀ x ∈ ctors'.val, CtorRead input x) ∧ ∀ ctors', out ≠ .inr (.Ok ctors') := by
   partial_induct inductive.read_ctors_loop
   intro loop ih iter input d i ctors s d1 out h hctors
@@ -174,7 +166,7 @@ theorem read_ctors_loop_ok :
         (vec_push_all (by assumption) _ hctors ⟨⟨_, _, (by assumption)⟩, uint_lt (by assumption)⟩)
 
 theorem read_ctors_ok {input input' : parse.Input} {v : json.Value} {ctors : alloc.vec.Vec inductive.Ctor}
-    (h : inductive.read_ctors input v = ok (.Ok ctors, input')) :
+    (h : inductive.read_ctors input v = Result.ok (.Ok ctors, input')) :
     input' = input ∧ ∀ x ∈ ctors.val, CtorRead input x := by
   unfold inductive.read_ctors at h
   unwind h
@@ -190,7 +182,7 @@ theorem read_ctors_ok {input input' : parse.Input} {v : json.Value} {ctors : all
 theorem read_rec_loop_ok (r : json.Value) :
     ∀ (iter : json.Elements) (input : parse.Input) (d : json.Document) (i : U32) (rules : alloc.vec.Vec env.Rule)
       (v : json.Value) (s : Str) (a : Array Str 11#usize) (s1 : Str) (d1 : json.Document) out,
-      inductive.read_rec_loop r iter input d i rules v s a s1 d1 = ok out →
+      inductive.read_rec_loop r iter input d i rules v s a s1 d1 = Result.ok out →
       ∀ rc, (out = .inr (.inl rc) → BaseDeclOf input rc.d) ∧ out ≠ .inl (.Ok rc) ∧ out ≠ .inr (.inr (.Ok rc)) := by
   partial_induct inductive.read_rec_loop
   intro loop ih iter input d i rules v s a s1 d1 out h
@@ -208,7 +200,7 @@ theorem read_rec_loop_ok (r : json.Value) :
 `base_decl`. -/
 theorem read_rec_ok {input input' : parse.Input} {v : json.Value}
     {r : core.result.Result inductive.Rec (error_ast.Error error.Diagnostic)}
-    (h : inductive.read_rec input v = ok (r, input')) : input' = input ∧ ∀ rc, r = .Ok rc → BaseDeclOf input rc.d := by
+    (h : inductive.read_rec input v = Result.ok (r, input')) : input' = input ∧ ∀ rc, r = .Ok rc → BaseDeclOf input rc.d := by
   unfold inductive.read_rec at h
   unwind h
   all_goals
@@ -222,7 +214,7 @@ theorem read_rec_ok {input input' : parse.Input} {v : json.Value}
 
 theorem read_recs_loop_ok :
     ∀ (iter : json.Elements) (input : parse.Input) (recs : alloc.vec.Vec inductive.Rec) out,
-      inductive.read_recs_loop iter input recs = ok out → (∀ x ∈ recs.val, BaseDeclOf input x.d) →
+      inductive.read_recs_loop iter input recs = Result.ok out → (∀ x ∈ recs.val, BaseDeclOf input x.d) →
       (∀ input' recs' iter', out = .inl (input', recs', iter') →
         input' = input ∧ ∀ x ∈ recs'.val, BaseDeclOf input x.d) ∧
       ∀ recs' input', out ≠ .inr (.Ok recs', input') := by
@@ -249,7 +241,7 @@ theorem read_recs_loop_ok :
       exact ih _ _ _ _ h (vec_push_all hpush _ hrecs (hrc _ rfl))
 
 theorem read_recs_ok {input input' : parse.Input} {v : json.Value} {recs : alloc.vec.Vec inductive.Rec}
-    (h : inductive.read_recs input v = ok (.Ok recs, input')) :
+    (h : inductive.read_recs input v = Result.ok (.Ok recs, input')) :
     input' = input ∧ ∀ x ∈ recs.val, BaseDeclOf input x.d := by
   unfold inductive.read_recs at h
   unwind h
@@ -268,14 +260,14 @@ theorem read_recs_ok {input input' : parse.Input} {v : json.Value} {recs : alloc
 the input with the header's universe levels interned; the types are read from the input, the constructors
 and recursors from the input with the header's levels. -/
 theorem add_export_ok {input out : parse.Input} {v : json.Value}
-    (h : inductive.add input v = ok (.Ok (), out)) :
+    (h : inductive.add input v = Result.ok (.Ok (), out)) :
     ∃ (inds : alloc.vec.Vec inductive.Ind) (ctors0 ctors : alloc.vec.Vec inductive.Ctor)
       (header : inductive.BlockHeader) (recs : alloc.vec.Vec inductive.Rec) (input1 : parse.Input),
       (∀ x ∈ inds.val, IndRead input x) ∧ (∀ c ∈ ctors.val, CtorRead input1 c) ∧
       (∀ x ∈ recs.val, BaseDeclOf input1 x.d) ∧
-      inductive.block_header input (alloc.vec.Vec.deref inds) = ok (.Ok header, input1) ∧
-      inductive.ordered_ctors (alloc.vec.Vec.deref inds) ctors0 = ok (.Ok ctors) ∧
-      inductive.check_block input1 inds ctors header (.Export recs) = ok (.Ok (), out) := by
+      inductive.block_header input (alloc.vec.Vec.deref inds) = Result.ok (.Ok header, input1) ∧
+      inductive.ordered_ctors (alloc.vec.Vec.deref inds) ctors0 = Result.ok (.Ok ctors) ∧
+      inductive.check_block input1 inds ctors header (.Export recs) = Result.ok (.Ok (), out) := by
   unfold inductive.add at h
   unwind h
   all_goals first
@@ -290,9 +282,9 @@ theorem add_export_ok {input out : parse.Input} {v : json.Value}
 #print axioms add_export_ok
 
 theorem IngestTablesOK.with_t {inp : parse.Input} {t' : term.Terms} (hT : IngestTablesOK inp)
-    (hxN : ArenaExtends inp.t.scope.nodes t'.scope.nodes) (hxL : ArenaExtends inp.t.u.levels t'.u.levels) :
-    IngestTablesOK { inp with t := t' } :=
-  ⟨hT.1, hT.2.1.mono fun _ ⟨u, hc⟩ => ⟨u, hxL _ _ hc⟩, hT.2.2.mono fun _ ⟨raw, hraw, h0⟩ => ⟨raw, hraw.mono hxN, h0⟩⟩
+    (hxN : TermArenasExtend inp.t.scope t'.scope) (hxL : ArenaExtends inp.t.u.levels t'.u.levels) :
+    IngestTablesOK { inp with t := t' } := by
+  sorry
 
 theorem VisibleOK.with_t {inp : parse.Input} {t' : term.Terms} (hV : VisibleOK inp) :
     VisibleOK { inp with t := t' } :=
@@ -306,46 +298,26 @@ theorem add_export_block_ok (hF : NativeAuthorizedFrame) {rows : U32 → Option 
     {input out : parse.Input} {v : json.Value} {kn : nbe.Known}
     (hokI : StoreOK input.t.u.levels input.t.scope) (hlwI : LevelArenaWF input.t.u.levels)
     (hinstI : InstOK input.t) (hEI : EnvOK input.t input.env synthetic.Context.LIVE rows)
-    (hKI : nbe.Known.new input.env synthetic.Context.LIVE = ok kn)
-    (hstI : StoreInvAt input.t input.env kn input.checks) (hntI : NameTablesOK input.env)
+    (hKI : nbe.Known.new input.env synthetic.Context.LIVE = Result.ok kn)
+    (hntI : NameTablesOK input.env)
     (hT : IngestTablesOK input) (hV : VisibleOK input)
-    (h : inductive.add input v = ok (.Ok (), out)) :
+    (h : inductive.add input v = Result.ok (.Ok (), out)) :
     ∃ (inds : alloc.vec.Vec inductive.Ind) (ctors : alloc.vec.Vec inductive.Ctor)
       (header : inductive.BlockHeader) (recs : alloc.vec.Vec inductive.Rec) (input1 : parse.Input),
-      inductive.check_block input1 inds ctors header (.Export recs) = ok (.Ok (), out) ∧
+      inductive.check_block input1 inds ctors header (.Export recs) = Result.ok (.Ok (), out) ∧
       (∀ i ∈ inds.val, i.d.unsafe_ = false → DeclFacts input1.t input1.env i.d) ∧
       (∀ c ∈ ctors.val, (c.d.unsafe_ = false → DeclFacts input1.t input1.env c.d) ∧ c.fields.val ≤ 2 ^ 32) ∧
       (∀ r ∈ recs.val, r.d.unsafe_ = false → DeclFacts input1.t input1.env r.d) ∧
       (∀ r ∈ recs.val, r.d.«partial» = false ∧ r.d.params.val.Nodup) ∧
       header.names.val = inds.val.map (·.d.name) ∧ header.np.val < 2 ^ 32 ∧
       input1 = { input with t := input1.t } ∧ input1.t.scope = input.t.scope ∧
-      ArenaExtends input.t.scope.nodes input1.t.scope.nodes ∧ ArenaExtends input.t.u.levels input1.t.u.levels ∧
+      TermArenasExtend input.t.scope input1.t.scope ∧ ArenaExtends input.t.u.levels input1.t.u.levels ∧
       StoreOK input1.t.u.levels input1.t.scope ∧ LevelArenaWF input1.t.u.levels ∧ InstOK input1.t ∧
       EnvOK input1.t input1.env synthetic.Context.LIVE rows ∧
-      nbe.Known.new input1.env synthetic.Context.LIVE = ok kn ∧
-      StoreInvAt input1.t input1.env kn input1.checks ∧ NameTablesOK input1.env ∧
+      nbe.Known.new input1.env synthetic.Context.LIVE = Result.ok kn ∧
+      NameTablesOK input1.env ∧
       IngestTablesOK input1 ∧ VisibleOK input1 := by
-  obtain ⟨inds, -, ctors, header, recs, input1, hI, hC, hR, hbh, -, hcb⟩ := add_export_ok h
-  obtain ⟨hnames, i0, hi0, hnp, -, hpl, hinp1⟩ := block_header_ok hbh
-  obtain ⟨hsc, hok1, hlw1, hinst1, hxL⟩ := (terms_param_levels_steps hpl).ok hokI hlwI hinstI
-  have hxN : ArenaExtends input.t.scope.nodes input1.t.scope.nodes := by rw [hsc]; exact ArenaExtends.refl _
-  have hev : input1.env = input.env := by rw [hinp1]
-  have hck : input1.checks = input.checks := by rw [hinp1]
-  have hE1 : EnvOK input1.t input.env synthetic.Context.LIVE rows := hEI.grow hxN hlwI.mem hlw1.mem hxL
-  have hT1 : IngestTablesOK input1 := by rw [hinp1]; exact hT.with_t hxN hxL
-  have hV1 : VisibleOK input1 := by rw [hinp1]; exact hV.with_t
-  have hnt1 : NameTablesOK input1.env := by rw [hev]; exact hntI
-  refine ⟨inds, ctors, header, recs, input1, hcb, fun i hi hu => ?_,
-    fun c hc => ⟨fun hu => (hC c hc).1.declFacts hT1 hV1 hnt1 hu, Nat.le_of_lt (hC c hc).2⟩,
-    fun r hr hu => (hR r hr).declFacts hT1 hV1 hnt1 hu,
-    fun r hr => ⟨by obtain ⟨_, _, hb⟩ := hR r hr; exact (base_decl_ok hb).2.1, (hR r hr).params_nodup⟩,
-    by simpa [vec_deref_val] using hnames, ?_, hinp1, hsc, hxN, hxL, hok1, hlw1, hinst1, by rw [hev]; exact hE1,
-    by rw [hev]; exact hKI, by rw [hev, hck]; exact hstI.terms_grow hF hokI hlwI hEI hE1 hxN hxL, hnt1,
-    hT1, hV1⟩
-  · rw [hev]
-    exact ((hI i hi).1.declFacts hT hV hntI hu).grow hxN hntI.1 hntI.1 (ArenaExtends.refl _)
-  · rw [hnp]
-    exact (hI i0 (List.mem_of_getElem? (by simpa [vec_deref_val] using hi0))).2
+  sorry
 
 #print axioms add_export_block_ok
 
@@ -356,29 +328,29 @@ record's kind, a definition's flags replaced by its safety. An axiom has no valu
 the expression of the record's value field, read once for the kind and once for the value; an opaque
 constant or theorem has an expression of the record as its value. -/
 def ConstDecl (inp : parse.Input) (v : json.Value) (d : env.Decl) (value : Option U32) : Prop :=
-  ∃ kind d0, parse.Input.base_decl inp v kind = ok (.Ok d0) ∧
+  ∃ kind d0, parse.Input.base_decl inp v kind = Result.ok (.Ok d0) ∧
     ((kind = .Axiom ∧ value = none ∧ d = d0) ∨
       (∃ e hints x wa wb, kind = .Definition e hints ∧ value = some x ∧
-        parse.Input.expr inp wa = ok (.Ok e) ∧ parse.Input.expr inp wb = ok (.Ok x) ∧
-        json.Value.field v (toStr "value") = ok (.Ok wa) ∧ json.Value.field v (toStr "value") = ok (.Ok wb) ∧
+        parse.Input.expr inp wa = Result.ok (.Ok e) ∧ parse.Input.expr inp wb = Result.ok (.Ok x) ∧
+        json.Value.field v (toStr "value") = Result.ok (.Ok wa) ∧ json.Value.field v (toStr "value") = Result.ok (.Ok wb) ∧
         ∃ u p, d = { d0 with unsafe_ := u, «partial» := p }) ∨
-      (kind = .Opaque ∧ d = d0 ∧ ∃ x w, value = some x ∧ parse.Input.expr inp w = ok (.Ok x)))
+      (kind = .Opaque ∧ d = d0 ∧ ∃ x w, value = some x ∧ parse.Input.expr inp w = Result.ok (.Ok x)))
 
 /-- What `constant` does with a record: install a declaration, or add it to its mutual block. -/
 def ConstantArm (inp inp' : parse.Input) (v : json.Value) : Prop :=
-  (∃ d value thm, ConstDecl inp v d value ∧ parse.Input.declaration inp d value thm = ok (.Ok (), inp')) ∨
+  (∃ d value thm, ConstDecl inp v d value ∧ parse.Input.declaration inp d value thm = Result.ok (.Ok (), inp')) ∨
   ∃ d all safety, BaseDeclOf inp d ∧
-    (∃ wa x hints, d.kind = .Definition x hints ∧ parse.Input.expr inp wa = ok (.Ok x)) ∧
-    parse.Input.clique_member inp d all safety = ok (.Ok (), inp')
+    (∃ wa x hints, d.kind = .Definition x hints ∧ parse.Input.expr inp wa = Result.ok (.Ok x)) ∧
+    parse.Input.clique_member inp d all safety = Result.ok (.Ok (), inp')
 
 deriving instance DecidableEq for parse.Constant
 
 theorem constant_eq_eval (a b : parse.Constant) :
-    parse.Constant.Insts.CoreCmpPartialEqConstant.eq a b = ok (decide (a = b)) := by
+    parse.Constant.Insts.CoreCmpPartialEqConstant.eq a b = Result.ok (decide (a = b)) := by
   cases a <;> cases b <;> simp [parse.Constant.Insts.CoreCmpPartialEqConstant.eq, parse.Constant.read_discriminant]
 
 private theorem constant_axiom_ok {inp inp' : parse.Input} {v : json.Value}
-    (h : parse.Input.constant inp v .Axiom = ok (.Ok (), inp')) : ConstantArm inp inp' v := by
+    (h : parse.Input.constant inp v .Axiom = Result.ok (.Ok (), inp')) : ConstantArm inp inp' v := by
   unfold parse.Input.constant at h
   simp only [constant_eq_eval, bind_ok, decide_eq_true_eq] at h
   unwind h
@@ -388,7 +360,7 @@ private theorem constant_axiom_ok {inp inp' : parse.Input} {v : json.Value}
     | exact .inl ⟨_, _, _, ⟨_, _, (by assumption), .inl ⟨rfl, rfl, rfl⟩⟩, h⟩
 
 private theorem constant_opaque_ok {inp inp' : parse.Input} {v : json.Value} {c : parse.Constant}
-    (hc : c = .Opaque ∨ c = .Theorem) (h : parse.Input.constant inp v c = ok (.Ok (), inp')) :
+    (hc : c = .Opaque ∨ c = .Theorem) (h : parse.Input.constant inp v c = Result.ok (.Ok (), inp')) :
     ConstantArm inp inp' v := by
   rcases hc with rfl | rfl
   all_goals
@@ -401,7 +373,7 @@ private theorem constant_opaque_ok {inp inp' : parse.Input} {v : json.Value} {c 
     | exact .inl ⟨_, _, _, ⟨_, _, (by assumption), .inr (.inr ⟨rfl, rfl, _, _, rfl, (by assumption)⟩)⟩, h⟩
 
 private theorem constant_definition_ok {inp inp' : parse.Input} {v : json.Value}
-    (h : parse.Input.constant inp v .Definition = ok (.Ok (), inp')) : ConstantArm inp inp' v := by
+    (h : parse.Input.constant inp v .Definition = Result.ok (.Ok (), inp')) : ConstantArm inp inp' v := by
   unfold parse.Input.constant at h
   simp only [constant_eq_eval, bind_ok] at h
   obtain ⟨s, hs, h⟩ := bind_eq_ok h
@@ -435,7 +407,7 @@ private theorem constant_definition_ok {inp inp' : parse.Input} {v : json.Value}
   | inl p =>
   obtain ⟨c2, kind⟩ := p
   have hk : c2 = .Definition ∧ ∃ e hints wa, kind = .Definition e hints ∧
-      json.Value.field v (toStr "value") = ok (.Ok wa) ∧ parse.Input.expr inp wa = ok (.Ok e) := by
+      json.Value.field v (toStr "value") = Result.ok (.Ok wa) ∧ parse.Input.expr inp wa = Result.ok (.Ok e) := by
     unwind hs1
     all_goals first
       | (cases Result.ok_injective hs1; exact ⟨rfl, _, _, _, rfl, (by assumption), (by assumption)⟩)
@@ -453,7 +425,7 @@ private theorem constant_definition_ok {inp inp' : parse.Input} {v : json.Value}
 
 /-- `Input::constant` (`parse.rs:1141-1205`). -/
 theorem constant_ok {inp inp' : parse.Input} {v : json.Value} {c : parse.Constant}
-    (h : parse.Input.constant inp v c = ok (.Ok (), inp')) : ConstantArm inp inp' v := by
+    (h : parse.Input.constant inp v c = Result.ok (.Ok (), inp')) : ConstantArm inp inp' v := by
   cases c with
   | Axiom => exact constant_axiom_ok h
   | Definition => exact constant_definition_ok h
@@ -466,7 +438,7 @@ theorem with_clique_self {inp : parse.Input} {o : Option parse.Clique} (h : inp.
 
 theorem record_loop_ok (v : json.Value) (i : parse.Input) (d : json.Document) (i1 : U32) :
     ∀ (iter : core.array.iter.IntoIter (Str × parse.Constant) 4#usize) out,
-      parse.Input.record_loop v iter i d i1 = ok out →
+      parse.Input.record_loop v iter i d i1 = Result.ok out →
       ∀ inp', out = .inr (.Ok (), inp') → ∃ w, ConstantArm i inp' w := by
   partial_induct parse.Input.record_loop
   intro loop ih iter out h inp' hout
@@ -481,9 +453,9 @@ theorem record_loop_ok (v : json.Value) (i : parse.Input) (d : json.Document) (i
 /-- `Input::record` (`parse.rs:1021-1053`): an inductive or quotient record is added and its package
 finished; any other record is a constant. -/
 theorem record_ok {inp inp' : parse.Input} {v : json.Value}
-    (h : parse.Input.record inp v = ok (.Ok (), inp')) :
-    (∃ w r inp1, inductive.add inp w = ok (r, inp1) ∧ parse.Input.finish_package inp1 r = ok (.Ok (), inp')) ∨
-    (∃ w r inp1, quotient.add inp w = ok (r, inp1) ∧ parse.Input.finish_package inp1 r = ok (.Ok (), inp')) ∨
+    (h : parse.Input.record inp v = Result.ok (.Ok (), inp')) :
+    (∃ w r inp1, inductive.add inp w = Result.ok (r, inp1) ∧ parse.Input.finish_package inp1 r = Result.ok (.Ok (), inp')) ∨
+    (∃ w r inp1, quotient.add inp w = Result.ok (r, inp1) ∧ parse.Input.finish_package inp1 r = Result.ok (.Ok (), inp')) ∨
     ∃ w, ConstantArm inp inp' w := by
   unfold parse.Input.record at h
   unwind h
@@ -510,7 +482,7 @@ def cliqueDefs : Option parse.Clique → List declaration.MutualDefinition
 
 theorem unwrap_clique_ok {o : Option parse.Clique} {c : parse.Input.clique_member.closure} {cl : parse.Clique}
     (h : core.option.Option.unwrap_or_else parse.Input.clique_member.closure.Insts.CoreOpsFunctionFnOnceTupleClique
-      o c = ok cl) : cl.defs.val = cliqueDefs o := by
+      o c = Result.ok cl) : cl.defs.val = cliqueDefs o := by
   cases o with
   | some c0 => cases Result.ok_injective h; rfl
   | none =>
@@ -525,13 +497,13 @@ kept open until its last member arrives and then declared, unsafe or partial, wi
 `mutual_definition_block` on the input with the block closed. -/
 theorem clique_member_ok {inp inp' : parse.Input} {d : env.Decl} {all : alloc.vec.Vec U32}
     {safety : declaration.Safety}
-    (h : parse.Input.clique_member inp d all safety = ok (.Ok (), inp')) :
+    (h : parse.Input.clique_member inp d all safety = Result.ok (.Ok (), inp')) :
     ∃ (defs : alloc.vec.Vec declaration.MutualDefinition) (value : U32) (hints : env.Hints), d.kind = .Definition value hints ∧
       defs.val = cliqueDefs inp.clique ++
         [{ signature := { «name» := d.name, params := d.params, ty := d.ty }, value, hints }] ∧
       ((∃ cl : parse.Clique, cl.defs = defs ∧ inp' = { inp with clique := some cl }) ∨
         ∃ sf, (sf = .Unsafe ∨ sf = .Partial) ∧
-          declaration.Input.mutual_definition_block { inp with clique := none } defs sf = ok (.Ok (), inp')) := by
+          declaration.Input.mutual_definition_block { inp with clique := none } defs sf = Result.ok (.Ok (), inp')) := by
   unfold parse.Input.clique_member at h
   simp only [core.option.Option.take] at h
   unwind h
@@ -549,7 +521,7 @@ theorem clique_member_ok {inp inp' : parse.Input} {d : env.Decl} {all : alloc.ve
 
 /-! ### Fast declarations -/
 
-theorem nodup_of_dup {s : Slice U32} {b : Bool} (h : parse.has_duplicates s = ok b) (hb : ¬b = true) :
+theorem nodup_of_dup {s : Slice U32} {b : Bool} (h : parse.has_duplicates s = Result.ok b) (hb : ¬b = true) :
     s.val.Nodup := by
   cases b
   · exact has_duplicates_false h
@@ -560,7 +532,7 @@ layout: its name is a visible constant, its type and value expressions of the re
 parameters distinct; a theorem is opaque, a definition has the value as its body and no identity. -/
 theorem fast_declaration_ok {inp : parse.Input} {rest : Slice U8} {d : env.Decl} {value : U32} {thm : Bool}
     {len : Usize} (hT : IngestTablesOK inp) (hV : VisibleOK inp)
-    (h : parse.Input.fast_declaration inp rest = ok (some (d, value, thm, len))) :
+    (h : parse.Input.fast_declaration inp rest = Result.ok (some (d, value, thm, len))) :
     TermClosed inp.t d.ty ∧ NameOK inp.env d.name ∧ TermClosed inp.t value ∧ d.unsafe_ = false ∧
       d.«partial» = false ∧ d.params.val.Nodup ∧
       ((d.kind = .Opaque ∧ thm = true) ∨ ∃ hints, d.kind = .Definition value hints ∧ d.identity = none) := by

@@ -14,6 +14,8 @@
 
 This is the pure half of the image milestone. It is Lean over Metalean's rules and over the pure objects of the [session interface](session-interface.md), the [module interface](module-interface.md) and the [image interface](image-interface.md); it mentions no Rust state, no bytes and no extracted code. The [module theory](module-theory.md) extends a coupled diagram of worlds at a record whose step was justified at another cut. This plan gives the diagram its two new kinds of initial cut, a base loaded from a file and a thaw of a frozen input, and shows that everything the module theory proves above a fresh cut holds above them.
 
+The base-world lemmas below apply to the selected source and its placement in the receiver. In the stateful proof a bootstrap inherits its writer’s model at a strictly earlier DAG site, while a thaw inherits from its own process’s earlier freeze. The resulting per-prefix guarantees are in [the multi-process theorem](stateful-layer-m6.md#41-extended-calls-transcript-predicates-and-statement-unconditional-disjunctive-form).
+
 ## Scope
 
 In scope: the world of a loaded base, built from one selected source and related to every other selected source; the world of a thaw; the invariant `Inv` of the module theory on diagrams with such initial cuts; coherence across inputs that share a source or a freeze; the per-step theorem above any initial cut.

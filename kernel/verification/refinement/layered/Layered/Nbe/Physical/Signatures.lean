@@ -31,20 +31,6 @@ private theorem origin_join_refines_sg {o o₁ o₂ : LocalOrigin}
     (h1 : UsableBy o o₁) (h2 : UsableBy o o₂) : (o₁.join o₂).Refines o := fun Δ' hΔ =>
   (LocalOrigin.join_allows_refines (h1 Δ' hΔ) (h2 Δ' hΔ)).1
 
-private theorem u32_add_val_sg {a b r : U32} (h : a + b = ok r) : r.val = a.val + b.val := by
-  have h1 : UScalar.add a b = ok r := h
-  unfold UScalar.add UScalar.tryMk UScalar.tryMkOpt at h1
-  split at h1
-  · cases Result.ok_injective h1; rfl
-  · simp at h1
-
-private theorem usize_add_val_sg {a b r : Usize} (h : a + b = ok r) : r.val = a.val + b.val := by
-  have h1 : UScalar.add a b = ok r := h
-  unfold UScalar.add UScalar.tryMk UScalar.tryMkOpt at h1
-  split at h1
-  · cases Result.ok_injective h1; rfl
-  · simp at h1
-
 private theorem usize_cast_u32_val_sg (x : U32) : (UScalar.cast .Usize x).val = x.val := by
   change (BitVec.setWidth System.Platform.numBits x.bv).toNat = x.bv.toNat
   rw [BitVec.toNat_setWidth]
@@ -69,7 +55,7 @@ private theorem range_next_usize_sg {iter iter1 : core.ops.range.Range Usize} {o
     (o = none ∧ iter.start.val ≥ iter.«end».val) ∨
     (o = some iter.start ∧ iter.start.val < iter.«end».val ∧
       iter1.start.val = iter.start.val + 1 ∧ iter1.«end» = iter.«end») := by
-  have hs := range_next_usize_spec h
+  have hs := Leap.Refinement.Models.range_next_usize_spec h
   by_cases hlt : iter.start.val < iter.«end».val
   · obtain ⟨ho, hs', he'⟩ := hs.1 hlt
     exact .inr ⟨ho, hlt, hs', he'⟩
@@ -124,40 +110,30 @@ private theorem neu_spine_info_sg {W G Δ en x hx sp ch xs}
     | neutral _ hargs => exact hargs
 
 private theorem u64_shiftLeft_u32_testBit {k : U32} {sh : U64}
-    (_hk : k.val < 64) (hsh : (1#u64 <<< k : Result U64) = ok sh) :
+    (hk : k.val < 64) (hsh : lift (U64.wrapping_shl 1#u64 k) = ok sh) :
     ∀ j, j < 64 → sh.val.testBit j = decide (j = k.val) := by
-  have h1 : UScalar.shiftLeft 1#u64 k = ok sh := hsh
-  unfold UScalar.shiftLeft at h1
-  split at h1
-  · cases Result.ok_injective h1
-    intro j hj
-    change ((1#u64).bv <<< k.val).toNat.testBit j = decide (j = k.val)
-    rw [← BitVec.getElem_eq_testBit_toNat (h := hj), BitVec.getElem_shiftLeft]
-    by_cases hjk : j = k.val
-    · subst hjk; simp
-    · by_cases hjlt : j < k.val
-      · simp [hjlt, hjk]
-      · have hne0 : j - k.val ≠ 0 := by omega
-        simp [hjlt, hjk, hne0]
-  · simp at h1
+  intro j _
+  rw [← Result.ok_injective hsh, u64_shift_one_val hk, Nat.testBit_two_pow]
+  by_cases he : j = k.val
+  · subst j; rfl
+  · simp [he, Ne.symm he]
 
 private theorem u64_shiftLeft_usize_testBit {i : Usize} {sh : U64}
-    (_hi : i.val < 64) (hsh : (1#u64 <<< i : Result U64) = ok sh) :
+    (hi : i.val < 64) (hsh : lift (UScalar.wrapping_shl_UScalar 1#u64 i) = ok sh) :
     ∀ j, j < 64 → sh.val.testBit j = decide (j = i.val) := by
-  have h1 : UScalar.shiftLeft 1#u64 i = ok sh := hsh
-  unfold UScalar.shiftLeft at h1
-  split at h1
-  · cases Result.ok_injective h1
-    intro j hj
-    change ((1#u64).bv <<< i.val).toNat.testBit j = decide (j = i.val)
-    rw [← BitVec.getElem_eq_testBit_toNat (h := hj), BitVec.getElem_shiftLeft]
-    by_cases hji : j = i.val
-    · subst hji; simp
-    · by_cases hjlt : j < i.val
-      · simp [hjlt, hji]
-      · have hne0 : j - i.val ≠ 0 := by omega
-        simp [hjlt, hji, hne0]
-  · simp at h1
+  intro j _
+  rw [← Result.ok_injective hsh]
+  have hv : (UScalar.wrapping_shl_UScalar 1#u64 i).val = 2 ^ i.val := by
+    change (UScalar.wrapping_shl_UScalar 1#u64 i).bv.toNat = _
+    rw [UScalar.wrapping_shl_UScalar_bv_eq]
+    change (((1#u64).bv) <<< (i.val % 64)).toNat = _
+    rw [Nat.mod_eq_of_lt hi, BitVec.toNat_shiftLeft]
+    change (1 <<< i.val) % 2 ^ 64 = _
+    rw [Nat.shiftLeft_eq, Nat.one_mul, Nat.mod_eq_of_lt (Nat.pow_lt_pow_right (by omega) hi)]
+  rw [hv, Nat.testBit_two_pow]
+  by_cases he : j = i.val
+  · subst j; rfl
+  · simp [he, Ne.symm he]
 
 private theorem u64_or_testBit (a b : U64) (j : Nat) (hj : j < 64) :
     (a ||| b).val.testBit j = (a.val.testBit j || b.val.testBit j) := by
@@ -167,7 +143,7 @@ private theorem u64_or_testBit (a b : U64) (j : Nat) (hj : j < 64) :
   rfl
 
 private theorem u64_and_bit_ne_zero {m sh : U64} {i : Usize}
-    (hi : i.val < 64) (hsh : (1#u64 <<< i : Result U64) = ok sh)
+    (hi : i.val < 64) (hsh : lift (UScalar.wrapping_shl_UScalar 1#u64 i) = ok sh)
     (hne : (m &&& sh) ≠ 0#u64) : m.val.testBit i.val = true := by
   by_contra hf
   have hm0 : m.val.testBit i.val = false := Bool.eq_false_iff.mpr hf
@@ -273,22 +249,26 @@ private theorem view_spine_spec_sg {en : nbe.Engine} {vw : nbe.View} {v : nbe.V}
 theorem telescope_signature_closure_step {W : World} {fs : Proof.Core.Functions}
     (ih : CoreContract W fs) :
     TelescopeSignatureClosureSpec W
-      (Proof.Core.telescope_signature.closure.Insts.CoreOpsFunctionFnOncePairMut4EngineVResultSignatureFailure.call_once
+      (Proof.Core.telescope_signature.closure.Insts.CoreOpsFunctionFnOncePairMut4EngineVResultSignatureFail.call_once
         (Proof.Core.body fs)) := by
   unfold TelescopeSignatureClosureSpec
   intro G Δ p x k en en' P vx o r hinv hpR hpi hxR hPB hvxB hoA huP huX hkLt h
-  rw [Proof.Core.telescope_signature.closure.Insts.CoreOpsFunctionFnOncePairMut4EngineVResultSignatureFailure.call_once.eq_body] at h
-  core_opaque dsimp only [Proof.Core.telescope_signature.closure.Insts.CoreOpsFunctionFnOncePairMut4EngineVResultSignatureFailure.call_once.body] at h
+  rw [Proof.Core.telescope_signature.closure.Insts.CoreOpsFunctionFnOncePairMut4EngineVResultSignatureFail.call_once.eq_body] at h
+  core_opaque dsimp only [Proof.Core.telescope_signature.closure.Insts.CoreOpsFunctionFnOncePairMut4EngineVResultSignatureFail.call_once.body] at h
   obtain ⟨⟨r1, en1⟩, hinst, h⟩ := bind_eq_ok h
   obtain ⟨G1, hp1, hinstPost⟩ := ih.instantiate hinv hpR hpi hxR hPB hvxB (huP Δ hoA) (huX Δ hoA) hinst
   cases r1 with
   | Err e1 =>
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-    exact ⟨G1, hp1, trivial⟩
+    exact ⟨G1, hp1, (by receipt)⟩
   | Ok valB =>
     obtain ⟨B, hBR, hBSc, hBU, hBEv⟩ := hinstPost
     obtain ⟨k1, hk1, h⟩ := bind_eq_ok h
-    have hk1Val : k1.val = k.val + 1 := u32_add_val_sg hk1
+    have hk1Val : k1.val = k.val + 1 := by
+      rw [← Result.ok_injective hk1]
+      apply Leap.Refinement.Models.u32_wrapping_add_val
+      change k.val + 1 < 2 ^ 32
+      omega
     have hJoin : ((G.handles.val p).join (G.handles.val x)).Refines o :=
       origin_join_refines_sg huP huX
     have huB1 : UsableBy o (G1.handles.val valB) := hBU.trans hJoin
@@ -297,7 +277,7 @@ theorem telescope_signature_closure_step {W : World} {fs : Proof.Core.Functions}
     have hp12 := hp1.trans hp2
     refine ⟨G2, hp12, ?_⟩
     cases r with
-    | Err _ => trivial
+    | Err _ => receipt
     | Ok sig =>
       refine ⟨B, fun Δ' hcur hal => (Evidence.mono_locals hp2.ghost.locals hBEv) Δ' hcur (hJoin Δ' hal),
         fun j hj hbit => ?_⟩
@@ -330,7 +310,7 @@ theorem telescope_signature_step {W : World} {fs : Proof.Core.Functions}
     cases r0 with
     | Err e0 =>
       obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-      exact ⟨G1, hp1, trivial⟩
+      exact ⟨G1, hp1, (by receipt)⟩
     | Ok l0 =>
       obtain ⟨u0, hu0R, _⟩ := htl0Post
       obtain ⟨⟨b0, self2⟩, hleq0, h⟩ := bind_eq_ok h
@@ -341,6 +321,7 @@ theorem telescope_signature_step {W : World} {fs : Proof.Core.Functions}
         cases b0 with
         | true =>
           simp only [↓reduceIte] at hsig1
+          obtain ⟨_, _, hsig1⟩ := bind_eq_ok hsig1
           obtain ⟨_, _, hsig1⟩ := bind_eq_ok hsig1
           obtain ⟨_, _, hsig1⟩ := bind_eq_ok hsig1
           obtain ⟨_, _, hsig1⟩ := bind_eq_ok hsig1
@@ -371,7 +352,7 @@ theorem telescope_signature_step {W : World} {fs : Proof.Core.Functions}
       cases r1 with
       | Err e1 =>
         obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-        exact ⟨G4, hp14, trivial⟩
+        exact ⟨G4, hp14, (by receipt)⟩
       | Ok val1 =>
         obtain ⟨P, hPR, hPSc, hPU, hPEv⟩ := hwhPost
         have hG1t : G1.handles.val t = G.handles.val t := hp12.ghost.valOrigin htR
@@ -392,7 +373,7 @@ theorem telescope_signature_step {W : World} {fs : Proof.Core.Functions}
           cases r2 with
           | Err e2 =>
             obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-            exact ⟨G5, hp15, trivial⟩
+            exact ⟨G5, hp15, (by receipt)⟩
           | Ok val2 =>
             obtain ⟨D, hDR, hDSc, hDU, hDEv⟩ := hdomPost
             have hDUt : UsableBy (G.handles.val t) (G5.handles.val val2) := hDU.trans hPU
@@ -403,7 +384,7 @@ theorem telescope_signature_step {W : World} {fs : Proof.Core.Functions}
             cases r3 with
             | Err e3 =>
               obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-              exact ⟨G6, hp16, trivial⟩
+              exact ⟨G6, hp16, (by receipt)⟩
             | Ok val3 =>
               obtain ⟨uD, huDR, huDEv⟩ := htlDPost
               obtain ⟨⟨b2, self7⟩, hleqD, h⟩ := bind_eq_ok h
@@ -427,6 +408,7 @@ theorem telescope_signature_step {W : World} {fs : Proof.Core.Functions}
                       u64_shiftLeft_u32_testBit hkLt hsh j hj] at hbit
                   exact ⟨of_decide_eq_true hbit, rfl⟩
               obtain ⟨⟨r4, self8⟩, hunder, h⟩ := bind_eq_ok h
+              have hdomV : ValAt G5 Δ (EngineRd self5) self5.d val2 := ⟨D, hDR, hDB5, hDUt Δ htA⟩
               obtain ⟨G7a, en7a, xv, d7, r0', en7b, hp7a, hxvR, hG7xv, hd7Val, hinv7d, hcall, hunderWrap⟩ :=
                 under_spec hp7.inv (hDR.mono (hp6.ext.trans hp7.ext)) hunder
               have hPUs7 : UsableBy (G.handles.val t) (G7a.handles.val val1) := by
@@ -448,9 +430,14 @@ theorem telescope_signature_step {W : World} {fs : Proof.Core.Functions}
               have hp18 := hp17.trans hp78
               cases r0' with
               | Err _ =>
-                obtain ⟨e4, rfl⟩ := hr0Match
+                obtain ⟨e4, rfl, hbf⟩ := hr0Match
                 obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-                exact ⟨G8, hp18, trivial⟩
+                have hdom8 : ValAt G8 Δ (EngineRd en7b) self7.d val2 := by
+                  have h7a := ValAt.post hp7a (ValAt.post (hp6.trans hp7) hdomV)
+                  rw [hp7a.sameD] at h7a
+                  exact ValAt.mono hp8.ext hp8.ghost h7a
+                exact ⟨G8, hp18, binder_failure_failureIn (en := { en7b with d := self7.d }) (u0 := ())
+                  (FailureIn.of_rd_failure (en := en7b) (u := ()) (u' := ()) rfl rfl hcallPost) hdom8 hbf⟩
               | Ok val4 =>
                 subst hr0Match
                 obtain ⟨B, hBEv, hval4Bits⟩ := hcallPost
@@ -498,14 +485,19 @@ theorem declared_signature_step {W : World} {fs : Proof.Core.Functions}
   intro G Δ en en' n r hinv h
   rw [Proof.Core.declared_signature.eq_body] at h
   core_opaque dsimp only [Proof.Core.declared_signature.body] at h
-  obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
-  obtain ⟨rDecl, hrDecl, h⟩ := bind_eq_ok h
+  obtain ⟨⟨rDecl, en1⟩, hrDecl, h⟩ := bind_eq_ok h
+  obtain ⟨hpD, hokD⟩ := hinv.of_decl hrDecl
   cases rDecl with
   | Err e =>
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-    exact ⟨G, EnginePost.refl hinv, trivial⟩
+    exact ⟨G, hpD, (by receipt)⟩
   | Ok d =>
-    obtain ⟨di, hdW, hdiPar, _⟩ := hinv.world.decl vw n d hvw hrDecl
+    obtain ⟨hen1, hget⟩ := hokD d rfl
+    subst en1
+    obtain ⟨vw, hvw⟩ : ∃ vw, nbe.Engine.view en = ok vw := ⟨_, rfl⟩
+    have hrDecl' : nbe.View.decl vw n = ok (some d) := by
+      unfold nbe.View.decl; rw [(view_spec hvw).2.2.2.2.1]; exact hget
+    obtain ⟨di, hdW, hdiPar, _⟩ := hinv.world.decl vw n d hvw hrDecl'
     obtain ⟨⟨levels, u'⟩, hpl, h⟩ := bind_eq_ok h
     obtain ⟨hp1, hplReads⟩ := Inv.of_param_levels hinv hpl
     obtain ⟨⟨l, self1⟩, hlist, h⟩ := bind_eq_ok h
@@ -523,7 +515,7 @@ theorem declared_signature_step {W : World} {fs : Proof.Core.Functions}
     cases r1 with
     | Err e1 =>
       obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-      exact ⟨G3, hp13, trivial⟩
+      exact ⟨G3, hp13, (by receipt)⟩
     | Ok val1 =>
       obtain ⟨T, hTR, hTCl, hG3v, hctEv⟩ := hctPost
       obtain ⟨G4, hp4, htelePost⟩ := ih.telescope_signature hp3.inv hTR (hTCl _)
@@ -531,7 +523,7 @@ theorem declared_signature_step {W : World} {fs : Proof.Core.Functions}
       have hp14 := hp13.trans hp4
       refine ⟨G4, hp14, ?_⟩
       cases r with
-      | Err _ => trivial
+      | Err _ => receipt
       | Ok sig =>
         intro j hj hbit
         obtain ⟨_, hteleEv⟩ := htelePost j hj hbit
@@ -574,19 +566,24 @@ theorem signature_step {W : World} {fs : Proof.Core.Functions}
       change (if self1.aborted = true then _ else _) = ok (r, en') at h
       split at h
       · obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-        exact ⟨G1, hp1, trivial⟩
-      · obtain ⟨sig0, hsig0, h2⟩ := bind_eq_ok h
-        have hsig0Arg := sig_default_eq hsig0
-        obtain ⟨⟨absMask, self2⟩, habs, h3⟩ := bind_eq_ok h2
-        obtain ⟨hself2Eq, habsSound⟩ := Inv.of_absent_arguments hp1.inv habs
-        rw [hself2Eq] at h3
-        obtain ⟨⟨_, hm⟩, hhm, h4⟩ := bind_eq_ok h3
-        obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h4)
-        have hVac : ∀ j, j < 64 → sig0.argument_props.val.testBit j = true →
-            Evidence W G1.locals .independent (.sigArg n j) := fun j _ hbit => by
-          rw [hsig0Arg, u64_zero_testBit] at hbit; cases hbit
-        have hpIns := Inv.setSignature hp1.inv hhm hVac habsSound
-        exact ⟨G1, hp1.trans hpIns, hVac, habsSound⟩
+        exact ⟨G1, hp1, (by receipt)⟩
+      · obtain ⟨spent, _, h⟩ := bind_eq_ok h
+        split at h
+        · obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
+          exact ⟨G1, hp1, (by receipt)⟩
+        · obtain ⟨sig0, hsig0, h2⟩ := bind_eq_ok h
+          have hsig0Arg := sig_default_eq hsig0
+          obtain ⟨⟨absMask, self2⟩, habs, h3⟩ := bind_eq_ok h2
+          have hpN := EnginePost.of_failure (o := none) hp1.inv
+          obtain ⟨hself2Eq, habsSound⟩ := Inv.of_absent_arguments hpN.inv habs
+          rw [hself2Eq] at h3
+          obtain ⟨⟨_, hm⟩, hhm, h4⟩ := bind_eq_ok h3
+          obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h4)
+          have hVac : ∀ j, j < 64 → sig0.argument_props.val.testBit j = true →
+              Evidence W G1.locals .independent (.sigArg n j) := fun j _ hbit => by
+            rw [hsig0Arg, u64_zero_testBit] at hbit; cases hbit
+          have hpIns := Inv.setSignature hpN.inv hhm hVac habsSound
+          exact ⟨G1, (hp1.trans hpN).trans hpIns, hVac, habsSound⟩
 
 /-! ### 5. `static_proof` -/
 
@@ -598,6 +595,7 @@ theorem static_proof_step {W : World} {fs : Proof.Core.Functions}
   rw [Proof.Core.static_proof.eq_body] at h
   core_opaque dsimp only [Proof.Core.static_proof.body] at h
   obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
+  simp only [hvw, bind_ok] at h
   obtain ⟨v2, _, h⟩ := bind_eq_ok h
   cases v2 with
   | Neutral hd sp =>
@@ -607,35 +605,36 @@ theorem static_proof_step {W : World} {fs : Proof.Core.Functions}
       split at h
       · obtain ⟨v3, _, h⟩ := bind_eq_ok h
         obtain ⟨b, _, h⟩ := bind_eq_ok h
-        cases b <;> (obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h); exact ⟨G, EnginePost.refl hinv⟩)
+        cases b <;> (obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h); exact ⟨G, EnginePost.refl hinv, fun _ hf => by cases hf⟩)
       · obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-        exact ⟨G, EnginePost.refl hinv⟩
+        exact ⟨G, EnginePost.refl hinv, fun _ hf => by cases hf⟩
     | Const n _ _ =>
       obtain ⟨k, _, h⟩ := bind_eq_ok h
       by_cases hge : k ≥ 64#u32
       · simp only [hge, ↓reduceIte] at h
         obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-        exact ⟨G, EnginePost.refl hinv⟩
+        exact ⟨G, EnginePost.refl hinv, fun _ hf => by cases hf⟩
       · simp only [hge, ↓reduceIte] at h
         obtain ⟨⟨r1, self1⟩, hsig, h⟩ := bind_eq_ok h
         obtain ⟨G1, hp1, _⟩ := ih.signature hinv hsig
         cases r1 with
         | Err _ =>
           obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-          exact ⟨G1, hp1⟩
+          exact ⟨G1, hp1, fun _ hf => by cases hf; receipt⟩
         | Ok val =>
           obtain ⟨_, _, h⟩ := bind_eq_ok h
           obtain ⟨_, _, h⟩ := bind_eq_ok h
           obtain ⟨_, _, h⟩ := bind_eq_ok h
           obtain ⟨_, _, h⟩ := bind_eq_ok h
+          obtain ⟨_, _, h⟩ := bind_eq_ok h
           obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-          exact ⟨G1, hp1⟩
+          exact ⟨G1, hp1, fun _ hf => by cases hf⟩
     | Local _ | Proj _ _ _ =>
       obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-      exact ⟨G, EnginePost.refl hinv⟩
+      exact ⟨G, EnginePost.refl hinv, fun _ hf => by cases hf⟩
   | Lam _ _ _ | Pi _ _ _ | LamType _ _ _ | «Sort» _ | Nat _ | Str _ | Unused =>
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-    exact ⟨G, EnginePost.refl hinv⟩
+    exact ⟨G, EnginePost.refl hinv, fun _ hf => by cases hf⟩
 
 /-! ### 6. `proof_irrelevant` -/
 
@@ -647,6 +646,7 @@ theorem proof_irrelevant_step {W : World} {fs : Proof.Core.Functions}
   rw [Proof.Core.proof_irrelevant.eq_body] at h
   core_opaque dsimp only [Proof.Core.proof_irrelevant.body] at h
   obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
+  simp only [hvw, bind_ok] at h
   obtain ⟨bx, hbx, h⟩ := bind_eq_ok h
   cases bx with
   | true =>
@@ -662,11 +662,11 @@ theorem proof_irrelevant_step {W : World} {fs : Proof.Core.Functions}
     | false =>
       have hnotY : ¬ IsTypeOrLit ay := view_is_type_or_literal_spec hvw hyR hby
       obtain ⟨⟨r1, self1⟩, hsp1, h⟩ := bind_eq_ok h
-      obtain ⟨G1, hp1⟩ := ih.static_proof hinv hsp1
+      obtain ⟨G1, hp1, hspR1⟩ := ih.static_proof hinv hsp1
       cases r1 with
       | Err _ =>
         obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-        exact ⟨G1, hp1, trivial⟩
+        exact ⟨G1, hp1, (by receipt)⟩
       | Ok val =>
         obtain ⟨b2, _, h⟩ := bind_eq_ok h
         cases b2 with
@@ -675,12 +675,12 @@ theorem proof_irrelevant_step {W : World} {fs : Proof.Core.Functions}
           exact ⟨G1, hp1, fun hc => by cases hc⟩
         | false =>
           obtain ⟨⟨r2, self2⟩, hsp2, h⟩ := bind_eq_ok h
-          obtain ⟨G2, hp2⟩ := ih.static_proof hp1.inv hsp2
+          obtain ⟨G2, hp2, hspR2⟩ := ih.static_proof hp1.inv hsp2
           have hp12 := hp1.trans hp2
           cases r2 with
           | Err _ =>
             obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-            exact ⟨G2, hp12, trivial⟩
+            exact ⟨G2, hp12, (by receipt)⟩
           | Ok val1 =>
             obtain ⟨b3, _, h⟩ := bind_eq_ok h
             cases b3 with
@@ -697,7 +697,7 @@ theorem proof_irrelevant_step {W : World} {fs : Proof.Core.Functions}
               cases r3 with
               | Err _ =>
                 obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-                exact ⟨G3, hp13, trivial⟩
+                exact ⟨G3, hp13, (by receipt)⟩
               | Ok txV =>
                 obtain ⟨tx, htxR, htxSc, htxU, htxEv⟩ := hvtXPost
                 rw [hG2x] at htxU htxEv
@@ -708,7 +708,7 @@ theorem proof_irrelevant_step {W : World} {fs : Proof.Core.Functions}
                 cases r4 with
                 | Err _ =>
                   obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-                  exact ⟨G4, hp14, trivial⟩
+                  exact ⟨G4, hp14, (by receipt)⟩
                 | Ok isP =>
                   cases isP with
                   | false =>
@@ -723,7 +723,7 @@ theorem proof_irrelevant_step {W : World} {fs : Proof.Core.Functions}
                     cases r5 with
                     | Err _ =>
                       obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-                      exact ⟨G5, hp15, trivial⟩
+                      exact ⟨G5, hp15, (by receipt)⟩
                     | Ok tyV =>
                       obtain ⟨ty, htyR, htySc, htyU, htyEv⟩ := hvtYPost
                       rw [hG4y] at htyU htyEv
@@ -742,7 +742,7 @@ theorem proof_irrelevant_step {W : World} {fs : Proof.Core.Functions}
                       cases r6 with
                       | Err e6 =>
                         cases Result.ok_injective hr7
-                        exact ⟨G6, hp16, trivial⟩
+                        exact ⟨G6, hp16, (by receipt)⟩
                       | Ok bEq =>
                         unfold core.option.Option.Some.Insts.CoreOpsFunctionFnOnceTupleTOption
                           core.option.Option.Some.Insts.CoreOpsFunctionFnOnceTupleTOption.call_once at hr7
@@ -775,14 +775,14 @@ theorem conv_spines_loop_step {W : World} {fs : Proof.Core.Functions}
     (ih : CoreContract W fs) :
     ConvSpinesLoopSpec W (Proof.Core.conv_spines_loop (Proof.Core.body fs)) := by
   unfold ConvSpinesLoopSpec
-  intro G Δ iter en x y sx sy ax lenx ay leny ignorable e1 c s s1 e2 c1
+  intro G Δ iter en x y sx sy ax lenx ay leny ignorable e1 c s s1 sdm e2 c1
     hx xVs yVs xs ys o out hinv hle hEndX hEndY hXArgs hYArgs hforX hforY hxB hyB hoA hxU hyU hIgn h
   rw [Proof.Core.conv_spines_loop.eq_body] at h
   core_opaque dsimp only [Proof.Core.conv_spines_loop.body] at h
   obtain ⟨⟨opt, iter1⟩, hnext, h⟩ := bind_eq_ok h
   rcases range_next_usize_sg hnext with ⟨rfl, hge⟩ | ⟨rfl, hlt, hiter1S, hiter1E⟩
   · cases Result.ok_injective h
-    refine ⟨fun en' hc => ?_, fun _ _ hc => by cases hc⟩
+    refine ⟨fun en' hc => ?_, fun _ _ _ _ hc => by cases hc⟩
     cases hc
     exact ⟨G, EnginePost.refl hinv, fun Δ' _ _ hprev => by
       rw [List.take_of_length_le (by omega), List.take_of_length_le (by omega)] at hprev
@@ -802,7 +802,7 @@ theorem conv_spines_loop_step {W : World} {fs : Proof.Core.Functions}
         (∀ it2, s2 = .inl it2 → it2 = iter1) ∧
         (∀ t, s2 = .inr t →
           iter.start.val < 64 ∧ ignorable.val.testBit iter.start.val = true ∧
-          t = (en, x, y, sx, sy, ax, lenx, ay, leny, ignorable, iter1, e1, c, s, s1, e2, c1)) := by
+          t = (en, x, y, sx, sy, ax, lenx, ay, leny, ignorable, iter1, e1, c, s, s1, sdm, e2, c1)) := by
       by_cases hi64 : iter.start < 64#usize
       · simp only [hi64, ↓reduceIte] at hs2
         have hi64v : iter.start.val < 64 := hi64
@@ -829,7 +829,7 @@ theorem conv_spines_loop_step {W : World} {fs : Proof.Core.Functions}
         (hiter1E ▸ hEndX) (hiter1E ▸ hEndY)
         (fun j hj => hXArgs j (hiter1E ▸ hj)) (fun j hj => hYArgs j (hiter1E ▸ hj))
         hforX hforY hxB hyB hoA hxU hyU hIgn h
-      refine ⟨fun en' hc => ?_, fun r' en' hc => hrec.2 r' en' hc⟩
+      refine ⟨fun en' hc => ?_, fun r' en' it' bk hc => hrec.2 r' en' it' bk hc⟩
       obtain ⟨G', hp', hcont⟩ := hrec.1 en' hc
       refine ⟨G', hp', fun Δ' hext hal hprev => ?_⟩
       rw [hiter1S, htakeX, htakeY] at hcont
@@ -846,8 +846,10 @@ theorem conv_spines_loop_step {W : World} {fs : Proof.Core.Functions}
       obtain ⟨bV, hbIdx, h⟩ := bind_eq_ok h
       obtain ⟨bne, hbne, h⟩ := bind_eq_ok h
       obtain ⟨s3, hs3, h⟩ := bind_eq_ok h
-      have hi1Val : i1.val = ax.val + iter.start.val := usize_add_val_sg hi1
-      have hi2Val : i2.val = ay.val + iter.start.val := usize_add_val_sg hi2
+      have hi1Val : i1.val = ax.val + iter.start.val := usize_wrapping_add_index_val (slots := en.s.spine_args) hi1
+          (by rw [hXArgs iter.start.val hlt, List.getElem?_eq_getElem hltXVs])
+      have hi2Val : i2.val = ay.val + iter.start.val := usize_wrapping_add_index_val (slots := en.s.spine_args) hi2
+          (by rw [hYArgs iter.start.val hlt, List.getElem?_eq_getElem hltYVs])
       have haGet := vec_index_usize_sg haIdx
       rw [hi1Val, hXArgs iter.start.val hlt, List.getElem?_eq_getElem hltXVs, Option.some.injEq] at haGet
       have hbGet := vec_index_usize_sg hbIdx
@@ -862,8 +864,9 @@ theorem conv_spines_loop_step {W : World} {fs : Proof.Core.Functions}
           (∀ self1, s3 = .inl self1 →
             ∃ G1, EnginePost W G Δ en self1 G1 ∧
               ConversionEvidence W G1.locals o (xs[iter.start.val]'hltXs) (ys[iter.start.val]'hltYs)) ∧
-          (∀ r' self1, s3 = .inr (r', self1) →
-            ∃ G1, EnginePost W G Δ en self1 G1 ∧ (∀ val, r' = .Ok val → val = false)) := by
+          (∀ r' self1 it bk, s3 = .inr (r', self1, it, bk) →
+            ∃ G1, EnginePost W G Δ en self1 G1 ∧ (∀ val, r' = .Ok val → val = false) ∧
+          (∀ f, r' = .Err f → FailureIn W G1 Δ self1 f)) := by
         cases bne with
         | false =>
           cases Result.ok_injective hs3
@@ -876,37 +879,36 @@ theorem conv_spines_loop_step {W : World} {fs : Proof.Core.Functions}
           exact ⟨fun _ hc => by
               cases hc
               exact ⟨G, EnginePost.refl hinv, fun _ _ _ => .inl (hValEq ▸ .convRefl)⟩,
-            fun _ _ hc => by cases hc⟩
+            fun _ _ _ _ hc => by cases hc⟩
         | true =>
           obtain ⟨⟨rConv, self1⟩, hconv, hs3⟩ := bind_eq_ok hs3
-          obtain ⟨s4, hs4, hs3⟩ := bind_eq_ok hs3
           obtain ⟨G1, hp1, hconvPost⟩ := ih.conv hinv haR hbR
             (hxB _ (List.getElem_mem hltXs)) (hyB _ (List.getElem_mem hltYs))
             (hxU aV haMem Δ hoA) (hyU bV hbMem Δ hoA) hconv
           cases rConv with
           | Err eConv =>
-            cases Result.ok_injective hs4; cases Result.ok_injective hs3
+            cases Result.ok_injective hs3
             exact ⟨(fun _ hc => by cases hc),
-              (fun _ _ hc => by cases hc; exact ⟨G1, hp1, fun _ h => by cases h⟩)⟩
+              (fun _ _ _ _ hc => by cases hc; exact ⟨G1, hp1, fun _ h => (by cases h), fun _ hf => (by cases hf; receipt)⟩)⟩
           | Ok bConv =>
             cases bConv with
             | false =>
-              cases Result.ok_injective hs4; cases Result.ok_injective hs3
+              cases Result.ok_injective hs3
               exact ⟨(fun _ hc => by cases hc),
-                (fun _ _ hc => by cases hc; exact ⟨G1, hp1, fun _ h => by cases h; rfl⟩)⟩
+                (fun _ _ _ _ hc => by cases hc; exact ⟨G1, hp1, fun _ h => (by cases h; rfl), fun _ hf => (by cases hf)⟩)⟩
             | true =>
-              cases Result.ok_injective hs4; cases Result.ok_injective hs3
+              cases Result.ok_injective hs3
               have hJoin := origin_join_refines_sg (hxU aV haMem) (hyU bV hbMem)
               exact ⟨(fun _ hc => by
                   cases hc
                   exact ⟨G1, hp1, fun Δ' hcur hal => hconvPost rfl Δ' hcur (hJoin Δ' hal)⟩),
-                (fun _ _ hc => by cases hc)⟩
+                (fun _ _ _ _ hc => by cases hc)⟩
       cases s3 with
       | inr p =>
-        rcases p with ⟨r', self1⟩
+        rcases p with ⟨r', self1, it, bk⟩
         cases Result.ok_injective h
         exact ⟨(fun _ hc => by cases hc),
-          (fun _ _ hc => by cases hc; exact hs3Spec.2 r' self1 rfl)⟩
+          (fun _ _ _ _ hc => by cases hc; exact hs3Spec.2 r' self1 it bk rfl)⟩
       | inl self1 =>
         obtain ⟨G1, hp1, hConvStep⟩ := hs3Spec.1 self1 rfl
         have hXArgs1 : ∀ j < iter1.«end».val, self1.s.spine_args.val[ax.val + j]? = xVs[j]? := by
@@ -941,7 +943,7 @@ theorem conv_spines_loop_step {W : World} {fs : Proof.Core.Functions}
           (hforY.imp (fun _ _ hr => hr.mono hp1.ext))
           (fun a ha => hp1.sameD.symm ▸ hxB a ha) (fun b hb => hp1.sameD.symm ▸ hyB b hb)
           hoA hxU1 hyU1 hIgn1 h
-        refine ⟨fun en' hc => ?_, fun r' en' hc => ?_⟩
+        refine ⟨fun en' hc => ?_, fun r' en' it' bk hc => ?_⟩
         · obtain ⟨G2, hp2, hcont⟩ := hrec.1 en' hc
           refine ⟨G2, hp1.trans hp2, fun Δ' hext hal hprev => ?_⟩
           rw [hiter1S, htakeX, htakeY] at hcont
@@ -949,7 +951,7 @@ theorem conv_spines_loop_step {W : World} {fs : Proof.Core.Functions}
           rcases convEvidence_of_extends (ConversionEvidence.mono_locals hp2.ghost.locals hConvStep) hext hal with h1 | h2
           · exact .spinesApp (dir := true) hprev (fun _ => h1) (fun h => by cases h)
           · exact .spinesApp (dir := false) hprev (fun h => by cases h) (fun _ => h2)
-        · obtain ⟨G2, hp2, hfalse⟩ := hrec.2 r' en' hc
+        · obtain ⟨G2, hp2, hfalse⟩ := hrec.2 r' en' it' bk hc
           exact ⟨G2, hp1.trans hp2, hfalse⟩
 
 /-! ### 8. `conv_spines` -/
@@ -963,9 +965,10 @@ theorem conv_spines_step {W : World} {fs : Proof.Core.Functions}
   core_opaque dsimp only [Proof.Core.conv_spines.body] at h
   obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
   obtain ⟨⟨hdx, sx⟩, hspX, h⟩ := bind_eq_ok h
+  obtain ⟨_, hViewY, h⟩ := bind_eq_ok h
   obtain ⟨⟨hdy, sy⟩, hspY, h⟩ := bind_eq_ok h
   have hslotX := view_spine_spec_sg hvw hspX
-  have hslotY := view_spine_spec_sg hvw hspY
+  have hslotY := view_spine_spec_sg hViewY hspY
   by_cases hsxy : sx = sy
   · subst hsxy
     simp at h
@@ -1004,7 +1007,7 @@ theorem conv_spines_step {W : World} {fs : Proof.Core.Functions}
                 ∃ n us cls, hx = .const n us cls ∧
                   (Evidence W G1.locals .independent (.sigArg n j) ∨ AbsentArg W n j)) ∧
           (∀ r' self1, s2 = .inr (r', self1) →
-            ∃ G1, EnginePost W G Δ en self1 G1 ∧ ∃ e, r' = .Err e) := by
+            ∃ G1, EnginePost W G Δ en self1 G1 ∧ ∃ e, r' = .Err e ∧ FailureIn W G1 Δ self1 e) := by
         cases hdx with
         | Const n lvls cls =>
           obtain ⟨⟨rSig, self1⟩, hsig, hs2⟩ := bind_eq_ok hs2
@@ -1013,7 +1016,7 @@ theorem conv_spines_step {W : World} {fs : Proof.Core.Functions}
           | Err eSig =>
             cases Result.ok_injective hs2
             exact ⟨(fun _ _ hc => by cases hc),
-              (fun _ _ hc => by cases hc; exact ⟨G1, hp1, eSig, rfl⟩)⟩
+              (fun _ _ hc => by cases hc; exact ⟨G1, hp1, eSig, rfl, by receipt⟩)⟩
           | Ok sig =>
             obtain ⟨ign, hign, hs2⟩ := bind_eq_ok hs2
             cases Result.ok_injective hs2
@@ -1039,8 +1042,8 @@ theorem conv_spines_step {W : World} {fs : Proof.Core.Functions}
       | inr p2 =>
         rcases p2 with ⟨r', self1⟩
         obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-        obtain ⟨G1, hp1, e, rfl⟩ := hs2Spec.2 r' self1 rfl
-        exact ⟨G1, hp1, trivial⟩
+        obtain ⟨G1, hp1, e, rfl, hfe⟩ := hs2Spec.2 r' self1 rfl
+        exact ⟨G1, hp1, (by receipt)⟩
       | inl p2 =>
         rcases p2 with ⟨self1, ign⟩
         obtain ⟨G1, hp1, hIgn⟩ := hs2Spec.1 self1 ign rfl
@@ -1090,13 +1093,13 @@ theorem conv_spines_step {W : World} {fs : Proof.Core.Functions}
           refine ⟨G2, hp1.trans hp2, fun _ Δ' hcur hal => ?_⟩
           exact hcont Δ' (fun i l hl => by rw [hcur i]; exact hl) hal .spinesNil
         | inr p3 =>
-          rcases p3 with ⟨r', e2⟩
-          obtain ⟨G2, hp2, hfalse⟩ := hloop.2 r' e2 rfl
+          rcases p3 with ⟨r', e2, it, bk⟩
+          obtain ⟨G2, hp2, hfalse⟩ := hloop.2 r' e2 it bk rfl
           obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
           refine ⟨G2, hp1.trans hp2, ?_⟩
           cases r' with
-          | Err _ => trivial
-          | Ok b => intro hb; exact absurd (hfalse b rfl) (by rw [hb]; decide)
+          | Err _ => receipt
+          | Ok b => intro hb; exact absurd (hfalse.1 b rfl) (by rw [hb]; decide)
     · obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
       exact ⟨G, EnginePost.refl hinv, fun hc => by cases hc⟩
 
@@ -1106,7 +1109,7 @@ theorem probe_spines_loop_step {W : World} {fs : Proof.Core.Functions}
     (ih : CoreContract W fs) :
     ProbeSpinesLoopSpec W (Proof.Core.probe_spines_loop (Proof.Core.body fs)) := by
   unfold ProbeSpinesLoopSpec
-  intro G Δ iter en x y sx sy ax lenx ay leny ignorable decided e1 c s s1 e2 c1
+  intro G Δ iter en x y sx sy ax lenx ay leny ignorable decided e1 c s s1 sdm e2 c1
     hx xVs yVs xs ys o out hinv hle hEndX hEndY hXArgs hYArgs hforX hforY hxB hyB hoA hxU hyU hIgn h
   rw [Proof.Core.probe_spines_loop.eq_body] at h
   core_opaque dsimp only [Proof.Core.probe_spines_loop.body] at h
@@ -1163,12 +1166,13 @@ theorem probe_spines_loop_step {W : World} {fs : Proof.Core.Functions}
                 Derives W Δ' (.spines hx (xs.take (iter.start.val + 1)) (ys.take (iter.start.val + 1))))) ∧
         (∀ t, s3 = .inr (.inl t) →
           ∃ G1 e3, EnginePost W G Δ en e3 G1 ∧
-            t = (e3, x, y, sx, sy, ax, lenx, ay, leny, ignorable, decided, iter1, e1, c, s, s1, e2, c1) ∧
+            t = (e3, x, y, sx, sy, ax, lenx, ay, leny, ignorable, decided, iter1, e1, c, s, s1, sdm, e2, c1) ∧
             ∀ Δ', LocalsExtends (G1.locals Δ'.context) Δ'.locals → o.Allows Δ' →
               Derives W Δ' (.spines hx (xs.take iter.start.val) (ys.take iter.start.val)) →
               Derives W Δ' (.spines hx (xs.take (iter.start.val + 1)) (ys.take (iter.start.val + 1)))) ∧
         (∀ t, s3 = .inr (.inr t) →
-          ∃ G1, EnginePost W G Δ en (probeSpinesErrEngine t) G1 ∧ (∀ val, t.1 = .Ok val → val = false)) := by
+          ∃ G1, EnginePost W G Δ en (probeSpinesErrEngine t) G1 ∧ (∀ val, t.1 = .Ok val → val = false) ∧
+          (∀ f, t.1 = .Err f → FailureIn W G1 Δ (probeSpinesErrEngine t) f)) := by
       cases s2 with
       | inr p =>
         rcases p with ⟨e', dec', it2⟩
@@ -1190,9 +1194,10 @@ theorem probe_spines_loop_step {W : World} {fs : Proof.Core.Functions}
         obtain ⟨i2, hi2, hs3⟩ := bind_eq_ok hs3
         obtain ⟨bV, hbIdx, hs3⟩ := bind_eq_ok hs3
         obtain ⟨beq, hbeq, hs3⟩ := bind_eq_ok hs3
-        obtain ⟨s4, hs4, hs3⟩ := bind_eq_ok hs3
-        have hi1Val : i1.val = ax.val + iter.start.val := usize_add_val_sg hi1
-        have hi2Val : i2.val = ay.val + iter.start.val := usize_add_val_sg hi2
+        have hi1Val : i1.val = ax.val + iter.start.val := usize_wrapping_add_index_val (slots := en.s.spine_args) hi1
+          (by rw [hXArgs iter.start.val hlt, List.getElem?_eq_getElem hltXVs])
+        have hi2Val : i2.val = ay.val + iter.start.val := usize_wrapping_add_index_val (slots := en.s.spine_args) hi2
+          (by rw [hYArgs iter.start.val hlt, List.getElem?_eq_getElem hltYVs])
         have haGet := vec_index_usize_sg haIdx
         rw [hi1Val, hXArgs iter.start.val hlt, List.getElem?_eq_getElem hltXVs, Option.some.injEq] at haGet
         have hbGet := vec_index_usize_sg hbIdx
@@ -1205,7 +1210,7 @@ theorem probe_spines_loop_step {W : World} {fs : Proof.Core.Functions}
         have hbMem : bV ∈ yVs := by rw [← hbGet]; exact List.getElem_mem hltYVs
         cases beq with
         | true =>
-          cases Result.ok_injective hs4; cases Result.ok_injective hs3
+          cases Result.ok_injective hs3
           have habEq : aV = bV := by
             unfold nbe.V.Insts.CoreCmpPartialEqV.eq at hbeq
             exact of_decide_eq_true (Result.ok_injective hbeq)
@@ -1218,7 +1223,7 @@ theorem probe_spines_loop_step {W : World} {fs : Proof.Core.Functions}
           exact .spinesApp (dir := true) hprev (fun _ => .convRefl) (fun h => by cases h)
         | false =>
           have hpProbe := Inv.withProbe hinv (some nbe.PROBE_BUDGET)
-          obtain ⟨⟨rConv, self1⟩, hconv, hs4⟩ := bind_eq_ok hs4
+          obtain ⟨⟨rConv, self1⟩, hconv, hs4⟩ := bind_eq_ok hs3
           obtain ⟨G1, hp1, hconvPost⟩ := ih.conv hpProbe.inv haR hbR
             (hxB _ (List.getElem_mem hltXs)) (hyB _ (List.getElem_mem hltYs))
             (hxU aV haMem Δ hoA) (hyU bV hbMem Δ hoA) hconv
@@ -1227,24 +1232,26 @@ theorem probe_spines_loop_step {W : World} {fs : Proof.Core.Functions}
             (hpProbe.trans hp1).trans (Inv.withProbeAborted hp1.inv none b3)
           cases b2 with
           | true =>
-            cases Result.ok_injective hs4; cases Result.ok_injective hs3
-            exact ⟨(fun _ _ _ hc => by cases hc; exact ⟨rfl, G1, hp01, fun hf => by cases hf⟩),
+            cases Result.ok_injective hs4
+            exact ⟨(fun _ _ _ hc => by
+                cases hc
+                exact ⟨rfl, G1, hp01.trans (EnginePost.of_failure (o := none) hp01.inv), fun hf => by cases hf⟩),
               (fun _ hc => by cases hc), (fun _ hc => by cases hc)⟩
           | false =>
-            obtain ⟨s5, hs5, hs4⟩ := bind_eq_ok hs4
+            try simp only [Bool.false_eq_true, ↓reduceIte] at hs4
             cases rConv with
             | Err eConv =>
-              cases Result.ok_injective hs5; cases Result.ok_injective hs4; cases Result.ok_injective hs3
+              cases Result.ok_injective hs4
               exact ⟨(fun _ _ _ hc => by cases hc), (fun _ hc => by cases hc),
-                (fun _ hc => by cases hc; exact ⟨G1, hp01, fun _ h => by cases h⟩)⟩
+                (fun _ hc => by cases hc; exact ⟨G1, hp01, fun _ h => (by cases h), fun _ hf => (by cases hf; receipt)⟩)⟩
             | Ok val =>
               cases val with
               | false =>
-                cases Result.ok_injective hs5; cases Result.ok_injective hs4; cases Result.ok_injective hs3
+                cases Result.ok_injective hs4
                 exact ⟨(fun _ _ _ hc => by cases hc), (fun _ hc => by cases hc),
-                  (fun _ hc => by cases hc; exact ⟨G1, hp01, fun _ h => by cases h; rfl⟩)⟩
+                  (fun _ hc => by cases hc; exact ⟨G1, hp01, fun _ h => (by cases h; rfl), fun _ hf => (by cases hf)⟩)⟩
               | true =>
-                cases Result.ok_injective hs5; cases Result.ok_injective hs4; cases Result.ok_injective hs3
+                cases Result.ok_injective hs4
                 have hJoin := origin_join_refines_sg (hxU aV haMem) (hyU bV hbMem)
                 refine ⟨(fun _ _ _ hc => by cases hc), fun _ hc => ?_, (fun _ hc => by cases hc)⟩
                 cases hc
@@ -1369,9 +1376,10 @@ theorem probe_spines_step {W : World} {fs : Proof.Core.Functions}
     rw [hpr] at h
     obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
     obtain ⟨⟨hdx, sx⟩, hspX, h⟩ := bind_eq_ok h
+    obtain ⟨_, hViewY, h⟩ := bind_eq_ok h
     obtain ⟨⟨hdy, sy⟩, hspY, h⟩ := bind_eq_ok h
     have hslotX := view_spine_spec_sg hvw hspX
-    have hslotY := view_spine_spec_sg hvw hspY
+    have hslotY := view_spine_spec_sg hViewY hspY
     by_cases hsxy : sx = sy
     · subst hsxy
       simp at h
@@ -1410,7 +1418,7 @@ theorem probe_spines_step {W : World} {fs : Proof.Core.Functions}
                   ∃ n us cls, hx = .const n us cls ∧
                     (Evidence W G1.locals .independent (.sigArg n j) ∨ AbsentArg W n j)) ∧
             (∀ r' self1, s2 = .inr (r', self1) →
-              ∃ G1, EnginePost W G Δ en self1 G1 ∧ ∃ e, r' = .Err e) := by
+              ∃ G1, EnginePost W G Δ en self1 G1 ∧ ∃ e, r' = .Err e ∧ FailureIn W G1 Δ self1 e) := by
           cases hdx with
           | Const n lvls cls =>
             obtain ⟨⟨rSig, self1⟩, hsig, hs2⟩ := bind_eq_ok hs2
@@ -1419,7 +1427,7 @@ theorem probe_spines_step {W : World} {fs : Proof.Core.Functions}
             | Err eSig =>
               cases Result.ok_injective hs2
               exact ⟨(fun _ _ hc => by cases hc),
-                (fun _ _ hc => by cases hc; exact ⟨G1, hp1, eSig, rfl⟩)⟩
+                (fun _ _ hc => by cases hc; exact ⟨G1, hp1, eSig, rfl, by receipt⟩)⟩
             | Ok sig =>
               obtain ⟨ign, hign, hs2⟩ := bind_eq_ok hs2
               cases Result.ok_injective hs2
@@ -1445,8 +1453,8 @@ theorem probe_spines_step {W : World} {fs : Proof.Core.Functions}
         | inr p2 =>
           rcases p2 with ⟨r', self1⟩
           obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-          obtain ⟨G1, hp1, e, rfl⟩ := hs2Spec.2 r' self1 rfl
-          exact ⟨G1, hp1, trivial⟩
+          obtain ⟨G1, hp1, e, rfl, hfe⟩ := hs2Spec.2 r' self1 rfl
+          exact ⟨G1, hp1, (by receipt)⟩
         | inl p2 =>
           rcases p2 with ⟨self1, ign⟩
           obtain ⟨G1, hp1, hIgn⟩ := hs2Spec.1 self1 ign rfl
@@ -1501,8 +1509,8 @@ theorem probe_spines_step {W : World} {fs : Proof.Core.Functions}
             obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
             refine ⟨G2, hp1.trans hp2, ?_⟩
             cases ht1 : t.1 with
-            | Err _ => trivial
-            | Ok b => intro hb; exact absurd (hfalse b ht1) (by rw [hb]; decide)
+            | Err _ => exact hfalse.2 _ ht1
+            | Ok b => intro hb; exact absurd (hfalse.1 b ht1) (by rw [hb]; decide)
       · obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
         exact ⟨G, EnginePost.refl hinv, fun hc => by cases hc⟩
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# unit-watch.sh: wakes a worker's thread when a unit it started on its own VM ends, as remote-run does for a submitted
-# job, and tells the stall watcher which threads have work pending. Run every minute by unit-watch.timer.
+# unit-watch.sh: wakes a worker's thread when a unit it started on its own VM to be woken by ends (a unit named wake-*,
+# `systemd-run --user --unit=wake-NAME …`), as remote-run does for a submitted job, and tells the stall watcher which
+# threads have work pending (any unit). Run every minute by unit-watch.timer.
 # The units: the transient services of the VM's user manager (`systemd-run --user …`) on each VM of $VMS with a thread,
 # while Boat runs the VM (a stopped VM is not resumed for it). A unit seen running that has ended since (gone, or
 # failed), or a transient service recorded in the user journal as having started and ended between polls, becomes an
@@ -218,6 +219,8 @@ while IFS=$'\t' read -r id owner thread <&3; do
   while read -r inv unit <&4; do
     [ -n "${inv:-}" ] || continue
     grep -Fxq "$inv" "$notified" && continue
+    # Only a unit its owner asked to be woken by (wake-*) becomes an event: the others are followed by whoever runs them.
+    [[ $unit == wake-* ]] || continue
     if fields=$(ended "$id" "$unit" "$inv"); then
       thread_event "$thread" "unit-$id-${unit%.service}-${inv:0:8}" "$(jq -c --arg vm "$id" --arg owner "$owner" --arg unit "$unit" \
         --arg at "$(date -u +%FT%TZ)" '{kind: "unit", vm: $vm, owner: $owner, unit: $unit, seenEndedAt: $at} + .' <<< "$fields")"

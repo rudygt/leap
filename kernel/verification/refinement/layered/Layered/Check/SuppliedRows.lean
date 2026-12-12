@@ -1,4 +1,5 @@
-import Layered.Check.VerifyRecs
+import Layered.Check.SuppliedRecs
+import Layered.Check.Iter
 
 /-!
 # Supplied Recursor Rows
@@ -111,15 +112,6 @@ theorem exprProjTeleOK_rename {ζ : Sigs} {E : Env ζ} {pre : Metalean.Checker.V
       | proj hc₁ hs₁ => exact .proj hc₁ hres hco hdec huniq hlt hfi (ihs _ _ _ hs₁ hs hms) hpt
 
 #print axioms exprProjTeleOK_rename
-
-theorem forall₂_left_exists {α β : Type} {R : α → β → Prop} :
-    ∀ {xs : List α} {ys : List β}, List.Forall₂ R xs ys → ∀ x ∈ xs, ∃ y ∈ ys, R x y
-  | _, _, .nil, _, h => by cases h
-  | _, _, .cons hr hs, x, h => by
-    rcases List.mem_cons.mp h with rfl | h
-    · exact ⟨_, List.mem_cons_self, hr⟩
-    · obtain ⟨y, hy, hxy⟩ := forall₂_left_exists hs x h
-      exact ⟨y, List.mem_cons_of_mem _ hy, hxy⟩
 
 /-- The positional renaming between two parameter lists of the same length. -/
 def posRename {n m : Nat} (h : n = m) : Param n → Level m := fun j => Level.param (Fin.cast h j)

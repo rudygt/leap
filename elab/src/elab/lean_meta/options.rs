@@ -491,6 +491,9 @@ pub(super) fn with_core_rt<C: Core, T>(rt: &mut Rt<MetaHost<C>>, ctx: Ref<'_, le
         }
         rt.elab().replace_exporting(checked.exporting())
     };
+    // Lean code's exporting environment: in the public scope, where the view follows the flag (a definition whose body
+    // is not exposed seen as its axiom while exporting), as for the module's own signatures.
+    let public_scope = rt.elab().m.enter_public_view();
     let caller = super::messages::Caller::Core(csref.to_owned());
     let scope = (rt.host.message_scope.as_ref() != Some(&caller)).then(|| super::messages::enter(rt, caller));
     let outer_frames = std::mem::take(&mut rt.host.exts.frames_epoch);
@@ -515,8 +518,8 @@ pub(super) fn with_core_rt<C: Core, T>(rt: &mut Rt<MetaHost<C>>, ctx: Ref<'_, le
     let left = match layer { Some(layer) => super::layers::leave_into(rt, layer, csref), None => Ok(()) };
     rt.host.exts.frames_epoch = outer_frames;
     let messages = scope.map(|s| super::messages::leave(rt, s)).transpose();
-    // The elaborator's own flag as it was before the Lean code ran (not a mirror of a Lean environment's): in a public
-    // scope `set_exporting` puts the matching view back with it.
+    rt.elab().m.leave_view(public_scope);
+    // The elaborator's own flag as it was before the Lean code ran (in a public scope its view with it).
     rt.elab().set_exporting(exporting);
     let ngen = super::boundary::decl_ngen_to_core(rt, csref);
     let scope = ngen.and_then(|()| super::frame::give_macro_scope(rt, csref));

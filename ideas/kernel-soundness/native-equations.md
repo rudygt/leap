@@ -2,6 +2,8 @@
 
 leap-kernel computes the fourteen binary `Nat` operations (`add`, `sub`, `mul`, `pow`, `div`, `mod`, `gcd`, `beq`, `ble`, `land`, `lor`, `xor`, `shiftLeft`, `shiftRight`) on numerals with big integers. An operation computes natively only after its installed definition is shown to satisfy a fixed, finite set of equation schemas, from which `op (N a) (N b) ≡ N (f a b)` (or the `Bool` literal of `f a b`) follows for all numerals by induction in the metatheory. The schemas are those of metalean's verified accelerations (`Checker/Fast/Acceleration/`), targeting Lean 4.35's definitions; leap supports one Lean version at a time. Rust: `kernel/src/native.rs`.
 
+The numeral induction and its row-level application are `verified_eq` and `native_row_sound` in `theory/Model/Native/Ops.lean`. The source-side transfer must supply the verified schemas in the environment where the operation runs. [Milestone 1b](stateful-layer-m1b.md)
+
 ## Schemas
 
 A schema is static first-order data `Γ ⊢ lhs ≡ rhs : T`, or a typing schema `Γ ⊢ e : T` (`lhs = rhs`). Rust checks it on closed terms: `Π Γ, T` is a type, `fun Γ => lhs` and `fun Γ => rhs` both check against `Π Γ, T`, and the two lambdas convert. All three steps are leap-kernel's own closed-term inference and conversion. A single generic lemma recovers an open metalean `Rule Γ lhs rhs T` from such a check: invert the Π typing (`pi_isType_inv`), weaken, apply both lambdas to the context variables with dependent application congruence and β-reduce. No η or Π-extensionality is involved.

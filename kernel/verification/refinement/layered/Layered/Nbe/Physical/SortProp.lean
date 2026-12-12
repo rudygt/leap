@@ -29,7 +29,7 @@ theorem sort_level_step {W : World} {fs : Proof.Core.Functions}
   cases r0 with
   | Err e =>
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-    exact ⟨G1, hp1, trivial⟩
+    exact ⟨G1, hp1, (by receipt)⟩
   | Ok val =>
     obtain ⟨b, hvalR, _, _, hwhEv⟩ := hwhOut
     obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
@@ -44,16 +44,44 @@ theorem sort_level_step {W : World} {fs : Proof.Core.Functions}
         exact ⟨G1, hp1, _, hl, hwhEv⟩
       | _ => simp only [hsv, Option.some.injEq, reduceCtorEq] at *
     | _ =>
-      obtain ⟨f, _, h⟩ := bind_eq_ok h
+      obtain ⟨⟨f, en2⟩, hf, h⟩ := bind_eq_ok h
       obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-      exact ⟨G1, hp1, trivial⟩
+      exact ⟨G1, hp1.trans (EnginePost.of_fail_str hp1.inv hf), FailureIn.of_plain (fail_str_plain hf)⟩
+
+/-- `take_error_if_msg` leaves the engine as it is or clears its pending failure. -/
+private theorem take_error_if_msg_spec {W G Δ} {en en' : nbe.Engine} {msg : Str}
+    {o : Option (error_ast.Error error.Diagnostic)}
+    (hinv : Inv W G Δ en) (h : nbe.Engine.take_error_if_msg en msg = ok (o, en')) :
+    EnginePost W G Δ en en' G ∧ (en' = en ∨ en' = { en with failure := none }) := by
+  have hcase : en' = en ∨ en' = { en with failure := none } := by
+    unfold nbe.Engine.take_error_if_msg at h
+    obtain ⟨o0, ho0, h⟩ := bind_eq_ok h
+    unfold core.option.Option.as_ref at ho0
+    cases Result.ok_injective ho0
+    split at h
+    · exact .inl (Prod.mk.inj (Result.ok_injective h)).2.symm
+    · split at h
+      · obtain ⟨_, _, h⟩ := bind_eq_ok h
+        obtain ⟨b, _, h⟩ := bind_eq_ok h
+        split at h
+        · unfold core.option.Option.take at h
+          simp only [uncurry] at h
+          split at h
+          · exact .inr (Prod.mk.inj (Result.ok_injective h)).2.symm
+          · split at h <;> exact .inr (Prod.mk.inj (Result.ok_injective h)).2.symm
+        · exact .inl (Prod.mk.inj (Result.ok_injective h)).2.symm
+      · exact .inl (Prod.mk.inj (Result.ok_injective h)).2.symm
+  refine ⟨?_, hcase⟩
+  rcases hcase with rfl | rfl
+  · exact EnginePost.refl hinv
+  · exact EnginePost.of_failure hinv
 
 /-- Batch B step theorem for `nbe.Engine.value_sort_level` on `Proof.Core`. -/
 theorem value_sort_level_step {W : World} {fs : Proof.Core.Functions}
     (hc : CoreContract W fs) :
     ValueSortLevelSpec W (Proof.Core.value_sort_level (Proof.Core.body fs)) := by
   rw [Proof.Core.value_sort_level.eq_body]
-  intro G Δ en en' ty source a r hinv hread hbel hallow h
+  intro G Δ en en' ty source a r hinv hread hbel hallow hsrcV h
   core_opaque dsimp only [Proof.Core.value_sort_level.body] at h
   obtain ⟨⟨r0, self1⟩, hsl, h⟩ := bind_eq_ok h
   obtain ⟨G1, hp1, hslOut⟩ := hc.sort_level hinv hread hbel hallow hsl
@@ -62,31 +90,26 @@ theorem value_sort_level_step {W : World} {fs : Proof.Core.Functions}
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
     exact ⟨G1, hp1, hslOut⟩
   | Err f =>
-    cases f with
-    | Diagnostic d =>
+    obtain ⟨⟨o, self2⟩, htk, h⟩ := bind_eq_ok h
+    obtain ⟨hp2, hcase⟩ := take_error_if_msg_spec hp1.inv htk
+    have hp12 := hp1.trans hp2
+    dsimp only [uncurry] at h
+    split at h
+    · obtain ⟨⟨f1, self3⟩, hvte, h⟩ := bind_eq_ok h
       obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-      exact ⟨G1, hp1, trivial⟩
-    | Error err =>
-      obtain ⟨ke, _, h⟩ := bind_eq_ok h
-      obtain ⟨b, _, h⟩ := bind_eq_ok h
-      cases b with
-      | false =>
-        simp only [Bool.false_eq_true, ↓reduceIte] at h
-        obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-        exact ⟨G1, hp1, trivial⟩
-      | true =>
-        simp only [↓reduceIte] at h
-        obtain ⟨⟨f1, self2⟩, hvte, h⟩ := bind_eq_ok h
-        obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-        rw [value_type_expected_spec hvte]
-        exact ⟨G1, hp1, trivial⟩
+      exact ⟨G1, hp12.trans (value_type_expected_spec hp12.inv hvte),
+        value_type_expected_failureIn W (ValAt.post hp12 hsrcV) hvte⟩
+    · obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
+      rcases hcase with rfl | rfl
+      · exact ⟨G1, hp12, hslOut⟩
+      · exact ⟨G1, hp12, fun _ hf => by cases hf⟩
 
 /-- Batch B step theorem for `nbe.Engine.source_sort_level` on `Proof.Core`. -/
 theorem source_sort_level_step {W : World} {fs : Proof.Core.Functions}
     (hc : CoreContract W fs) :
     SourceSortLevelSpec W (Proof.Core.source_sort_level (Proof.Core.body fs)) := by
   rw [Proof.Core.source_sort_level.eq_body]
-  intro G Δ en en' t env1 source a r hinv hread hbel hallow h
+  intro G Δ en en' t env1 source a r hinv hread hbel hallow henvV hnode h
   core_opaque dsimp only [Proof.Core.source_sort_level.body] at h
   obtain ⟨⟨r0, self1⟩, hsl, h⟩ := bind_eq_ok h
   obtain ⟨G1, hp1, hslOut⟩ := hc.sort_level hinv hread hbel hallow hsl
@@ -95,39 +118,36 @@ theorem source_sort_level_step {W : World} {fs : Proof.Core.Functions}
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
     exact ⟨G1, hp1, hslOut⟩
   | Err f =>
-    cases f with
-    | Diagnostic d =>
+    obtain ⟨⟨o, self2⟩, htk, h⟩ := bind_eq_ok h
+    obtain ⟨hp2, hcase⟩ := take_error_if_msg_spec hp1.inv htk
+    have hp12 := hp1.trans hp2
+    dsimp only [uncurry] at h
+    split at h
+    · obtain ⟨⟨f1, self3⟩, hdiag, h⟩ := bind_eq_ok h
       obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-      exact ⟨G1, hp1, trivial⟩
-    | Error err =>
-      obtain ⟨ke, _, h⟩ := bind_eq_ok h
-      obtain ⟨b, _, h⟩ := bind_eq_ok h
-      cases b with
-      | false =>
-        simp only [Bool.false_eq_true, ↓reduceIte] at h
-        obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-        exact ⟨G1, hp1, trivial⟩
-      | true =>
-        simp only [↓reduceIte] at h
-        obtain ⟨f1, _, h⟩ := bind_eq_ok h
-        obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-        exact ⟨G1, hp1, trivial⟩
+      exact ⟨G1, hp12.trans (EnginePost.of_diagnostic hp12.inv hdiag), diagnostic_failureOK (by
+        simp only [KindAt, ExprAt]
+        exact ⟨EnvAt.post hp12 henvV, hnode⟩) hdiag⟩
+    · obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
+      rcases hcase with rfl | rfl
+      · exact ⟨G1, hp12, hslOut⟩
+      · exact ⟨G1, hp12, fun _ hf => by cases hf⟩
 
 /-- Batch B step theorem for `nbe.Engine.type_level.closure.closure` on `Proof.Core`. -/
 theorem type_level_inner_closure_step {W : World} {fs : Proof.Core.Functions}
     (hc : CoreContract W fs) :
     TypeLevelInnerClosureSpec W
-      (Proof.Core.type_level.closure.closure.Insts.CoreOpsFunctionFnOncePairMut3EngineVResultU32Failure.call_once
+      (Proof.Core.type_level.closure.closure.Insts.CoreOpsFunctionFnOncePairMut3EngineVResultU32Fail.call_once
         (Proof.Core.body fs)) := by
-  rw [Proof.Core.type_level.closure.closure.Insts.CoreOpsFunctionFnOncePairMut3EngineVResultU32Failure.call_once.eq_body]
+  rw [Proof.Core.type_level.closure.closure.Insts.CoreOpsFunctionFnOncePairMut3EngineVResultU32Fail.call_once.eq_body]
   intro G Δ en en' c x P vx r hinv hcR hpi hxR hPBel hxBel hallowC hallowX h
-  core_opaque dsimp only [Proof.Core.type_level.closure.closure.Insts.CoreOpsFunctionFnOncePairMut3EngineVResultU32Failure.call_once.body] at h
+  core_opaque dsimp only [Proof.Core.type_level.closure.closure.Insts.CoreOpsFunctionFnOncePairMut3EngineVResultU32Fail.call_once.body] at h
   obtain ⟨⟨r0, en1⟩, hinst, h⟩ := bind_eq_ok h
   obtain ⟨G1, hp1, hinstOut⟩ := hc.instantiate hinv hcR hpi hxR hPBel hxBel hallowC hallowX hinst
   cases r0 with
   | Err e1 =>
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-    exact ⟨G1, hp1, trivial⟩
+    exact ⟨G1, hp1, (by receipt)⟩
   | Ok val =>
     obtain ⟨B, hBR, hscB, huB, hevInst⟩ := hinstOut
     have hallowCX : ((G.handles.val c).join (G.handles.val x)).Allows Δ :=
@@ -137,7 +157,7 @@ theorem type_level_inner_closure_step {W : World} {fs : Proof.Core.Functions}
     have hp12 := hp1.trans hp2
     refine ⟨G2, hp12, ?_⟩
     cases r with
-    | Err _ => trivial
+    | Err _ => receipt
     | Ok l =>
       obtain ⟨u, hl, hevLv⟩ := htlOut
       exact ⟨B, u, Evidence.mono_locals hp2.ghost.locals hevInst, hl,
@@ -145,7 +165,7 @@ theorem type_level_inner_closure_step {W : World} {fs : Proof.Core.Functions}
 
 private theorem type_level_pi_branch {W G G1 Δ} {en en1 en' : nbe.Engine}
     {fs : Proof.Core.Functions} (hc : CoreContract W fs)
-    {ty val : nbe.V} {a P : CVal} {r : core.result.Result U32 nbe.Failure}
+    {ty val : nbe.V} {a P : CVal} {r : core.result.Result U32 nbe.Fail}
     (hp1 : EnginePost W G Δ en en1 G1)
     (hvalR : ReadsVal (EngineRd en1) val P)
     (hpi : IsPi P)
@@ -161,9 +181,9 @@ private theorem type_level_pi_branch {W G G1 Δ} {en en1 en' : nbe.Engine}
         match r2 with
         | core.result.Result.Ok val2 =>
           let (r3, en4) ← nbe.Engine.under
-            ({ call_once := Proof.Core.type_level.closure.closure.Insts.CoreOpsFunctionFnOncePairMut3EngineVResultU32Failure.call_once fs } :
+            ({ call_once := Proof.Core.type_level.closure.closure.Insts.CoreOpsFunctionFnOncePairMut3EngineVResultU32Fail.call_once fs } :
               core.ops.function.FnOnce nbe.Engine.type_level.closure.closure (nbe.Engine × nbe.V)
-                ((core.result.Result U32 nbe.Failure) × nbe.Engine)) en3 val1 val
+                ((core.result.Result U32 nbe.Fail) × nbe.Engine)) en3 val1 val
           match r3 with
           | core.result.Result.Ok val3 =>
             let (i, u) ← term.Universes.imax en4.s.u val2 val3
@@ -178,7 +198,7 @@ private theorem type_level_pi_branch {W G G1 Δ} {en en1 en' : nbe.Engine}
   cases r1 with
   | Err e =>
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-    exact ⟨G2, hp12, trivial⟩
+    exact ⟨G2, hp12, (by receipt)⟩
   | Ok val1 =>
     obtain ⟨D, hDR, hscD, huD, hevDom⟩ := hdomOut
     have hDBel2 : D.Below en2.d.val := hp2.sameD ▸ hscD en1.d.val hPBel
@@ -189,10 +209,11 @@ private theorem type_level_pi_branch {W G G1 Δ} {en en1 en' : nbe.Engine}
     cases r2 with
     | Err e =>
       obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-      exact ⟨G3, hp13, trivial⟩
+      exact ⟨G3, hp13, (by receipt)⟩
     | Ok val2 =>
       obtain ⟨u1, hl1, hevLv1⟩ := htl1Out
       obtain ⟨⟨r3, en4⟩, hunder, h⟩ := bind_eq_ok h
+      have hdomV : ValAt G2 Δ (EngineRd en2) en2.d val1 := ⟨D, hDR, hDBel2, huVal1 Δ hallowTy⟩
       obtain ⟨G4, en3', x, d1, r0, en3'', hpU1, hxR, hGx, hd1Val, hinv3d, hcall, hfinish⟩ :=
         under_spec hp3.inv (hDR.mono hp3.ext) hunder
       have hPBel3 : P.Below en3.d.val := hp3.sameD ▸ hp2.sameD ▸ hPBel
@@ -214,9 +235,14 @@ private theorem type_level_pi_branch {W G G1 Δ} {en en1 en' : nbe.Engine}
       have hp15 := hp13.trans hp35
       cases r0 with
       | Err e0 =>
-        obtain ⟨e', rfl⟩ := hr0Match
+        obtain ⟨e', rfl, hbf⟩ := hr0Match
         obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-        exact ⟨G5, hp15, trivial⟩
+        have hdom5 : ValAt G5 Δ (EngineRd en3'') en3.d val1 := by
+          have h4 := ValAt.post hpU1 (ValAt.post hp3 hdomV)
+          rw [hpU1.sameD] at h4
+          exact ValAt.mono hp5.ext hp5.ghost h4
+        exact ⟨G5, hp15, binder_failure_failureIn (en := { en3'' with d := en3.d }) (u0 := ())
+          (FailureIn.of_rd_failure (en := en3'') (u := ()) (u' := ()) rfl rfl hccOut) hdom5 hbf⟩
       | Ok val3 =>
         subst hr0Match
         obtain ⟨B, u2, hevInst, hl2, hevLv2⟩ := hccOut
@@ -245,20 +271,21 @@ private theorem type_level_pi_branch {W G G1 Δ} {en en1 en' : nbe.Engine}
 theorem type_level_closure_step {W : World} {fs : Proof.Core.Functions}
     (hc : CoreContract W fs) :
     TypeLevelClosureSpec W
-      (Proof.Core.type_level.closure.Insts.CoreOpsFunctionFnOnceTupleMut3EngineResultU32Failure.call_once
+      (Proof.Core.type_level.closure.Insts.CoreOpsFunctionFnOnceTupleMut3EngineResultU32Fail.call_once
         (Proof.Core.body fs)) := by
-  rw [Proof.Core.type_level.closure.Insts.CoreOpsFunctionFnOnceTupleMut3EngineResultU32Failure.call_once.eq_body]
+  rw [Proof.Core.type_level.closure.Insts.CoreOpsFunctionFnOnceTupleMut3EngineResultU32Fail.call_once.eq_body]
   intro G Δ en en' ty a r hinv hread hbel hallow h
-  core_opaque dsimp only [Proof.Core.type_level.closure.Insts.CoreOpsFunctionFnOnceTupleMut3EngineResultU32Failure.call_once.body] at h
+  core_opaque dsimp only [Proof.Core.type_level.closure.Insts.CoreOpsFunctionFnOnceTupleMut3EngineResultU32Fail.call_once.body] at h
   obtain ⟨⟨r0, en1⟩, hwh, h⟩ := bind_eq_ok h
   obtain ⟨G1, hp1, hwhOut⟩ := hc.whnf hinv hread hbel hallow hwh
   cases r0 with
   | Err e =>
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-    exact ⟨G1, hp1, trivial⟩
+    exact ⟨G1, hp1, (by receipt)⟩
   | Ok val =>
     obtain ⟨b, hvalR, hscB, huVal, hwhEv⟩ := hwhOut
     have hBBel1 : b.Below en1.d.val := hp1.sameD ▸ hscB en.d.val hbel
+    have hvalV : ValAt G1 Δ (EngineRd en1) en1.d val := ⟨b, hvalR, hBBel1, huVal Δ hallow⟩
     obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
     obtain ⟨v1, hv1, h⟩ := bind_eq_ok h
     obtain ⟨_, _, _, hsv⟩ := view_val_spec hvw hv1
@@ -274,16 +301,16 @@ theorem type_level_closure_step {W : World} {fs : Proof.Core.Functions}
         cases r1 with
         | Err e =>
           obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-          exact ⟨G2, hp12, trivial⟩
+          exact ⟨G2, hp12, (by receipt)⟩
         | Ok val1 =>
           obtain ⟨S, hSR, hscS, huS, hevVt⟩ := hvtOut
           have huVal1 : UsableBy (G.handles.val ty) (G2.handles.val val1) := huS.trans huVal
           obtain ⟨G3, hp3, hvslOut⟩ := hc.value_sort_level hp2.inv hSR
-            (hp2.sameD ▸ hscS en1.d.val hBBel1) (huVal1 Δ hallow) h
+            (hp2.sameD ▸ hscS en1.d.val hBBel1) (huVal1 Δ hallow) (ValAt.post hp2 hvalV) h
           have hp13 := hp12.trans hp3
           refine ⟨G3, hp13, ?_⟩
           cases r with
-          | Err _ => trivial
+          | Err _ => receipt
           | Ok l =>
             obtain ⟨u, hl, hevWs⟩ := hvslOut
             have hp13g : GhostExtends G1 G3 (EngineRd en1) := hp2.ghost.trans hp3.ghost hp2.ext
@@ -313,8 +340,7 @@ theorem type_level_closure_step {W : World} {fs : Proof.Core.Functions}
     | _ =>
       obtain ⟨⟨f, en2⟩, hvte, h⟩ := bind_eq_ok h
       obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-      rw [value_type_expected_spec hvte]
-      exact ⟨G1, hp1, trivial⟩
+      exact ⟨G1, hp1.trans (value_type_expected_spec hp1.inv hvte), value_type_expected_failureIn W hvalV hvte⟩
 
 /-- Batch B step theorem for `nbe.Engine.type_level` on `Proof.Core`. -/
 theorem type_level_step {W : World} {fs : Proof.Core.Functions}
@@ -323,33 +349,33 @@ theorem type_level_step {W : World} {fs : Proof.Core.Functions}
   rw [Proof.Core.type_level.eq_body]
   intro G Δ en en' ty a r hinv hread hbel hallow h
   core_opaque dsimp only [Proof.Core.type_level.body] at h
-  rcases guarded_spec hinv h with ⟨e0, rfl, hp⟩ | ⟨d1, d2, en2, hcall, rfl, hinv1⟩
-  · exact ⟨G, hp, trivial⟩
+  rcases guarded_spec hinv h with ⟨rfl, hp, hfi⟩ | ⟨d1, d2, en2, hcall, rfl, hinv1⟩
+  · exact ⟨G, hp, hfi⟩
   · have hpA : EnginePost W G Δ en { en with depth := d1 } G :=
-      hinv.of_control rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl hinv.trialEvals
+      hinv.of_control rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl hinv.trialEvals
     obtain ⟨G2, hpB, hcallOut⟩ := hc.type_level_c hinv1 hread hbel hallow hcall
     have hpC : EnginePost W G2 Δ en2 { en2 with depth := d2 } G2 :=
-      hpB.inv.of_control rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl hpB.inv.trialEvals
+      hpB.inv.of_control rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl hpB.inv.trialEvals
     refine ⟨G2, (hpA.trans hpB).trans hpC, ?_⟩
     cases r with
-    | Err _ => trivial
+    | Err _ => receipt
     | Ok l => exact hcallOut
 
 /-- Batch B step theorem for `nbe.Engine.is_prop_type.closure.closure` on `Proof.Core`. -/
 theorem is_prop_type_inner_closure_step {W : World} {fs : Proof.Core.Functions}
     (hc : CoreContract W fs) :
     IsPropTypeInnerClosureSpec W
-      (Proof.Core.is_prop_type.closure.closure.Insts.CoreOpsFunctionFnOncePairMut3EngineVResultBoolFailure.call_once
+      (Proof.Core.is_prop_type.closure.closure.Insts.CoreOpsFunctionFnOncePairMut3EngineVResultBoolFail.call_once
         (Proof.Core.body fs)) := by
-  rw [Proof.Core.is_prop_type.closure.closure.Insts.CoreOpsFunctionFnOncePairMut3EngineVResultBoolFailure.call_once.eq_body]
+  rw [Proof.Core.is_prop_type.closure.closure.Insts.CoreOpsFunctionFnOncePairMut3EngineVResultBoolFail.call_once.eq_body]
   intro G Δ en en' c x P vx r hinv hcR hpi hxR hPBel hxBel hallowC hallowX h
-  core_opaque dsimp only [Proof.Core.is_prop_type.closure.closure.Insts.CoreOpsFunctionFnOncePairMut3EngineVResultBoolFailure.call_once.body] at h
+  core_opaque dsimp only [Proof.Core.is_prop_type.closure.closure.Insts.CoreOpsFunctionFnOncePairMut3EngineVResultBoolFail.call_once.body] at h
   obtain ⟨⟨r0, en1⟩, hinst, h⟩ := bind_eq_ok h
   obtain ⟨G1, hp1, hinstOut⟩ := hc.instantiate hinv hcR hpi hxR hPBel hxBel hallowC hallowX hinst
   cases r0 with
   | Err e1 =>
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-    exact ⟨G1, hp1, trivial⟩
+    exact ⟨G1, hp1, (by receipt)⟩
   | Ok val =>
     obtain ⟨B, hBR, hscB, huB, hevInst⟩ := hinstOut
     have hallowCX : ((G.handles.val c).join (G.handles.val x)).Allows Δ :=
@@ -359,14 +385,14 @@ theorem is_prop_type_inner_closure_step {W : World} {fs : Proof.Core.Functions}
     have hp12 := hp1.trans hp2
     refine ⟨G2, hp12, ?_⟩
     cases r with
-    | Err _ => trivial
+    | Err _ => receipt
     | Ok b =>
       exact ⟨B, Evidence.mono_locals hp2.ghost.locals hevInst,
         fun Δ' hcur hΔ' => hipOut Δ' hcur (huB Δ' hΔ')⟩
 
 private theorem is_prop_pi_branch {W G Δ} {en en' : nbe.Engine}
     {fs : Proof.Core.Functions} (hc : CoreContract W fs)
-    {c : nbe.V} {P : CVal} {r : core.result.Result Bool nbe.Failure}
+    {c : nbe.V} {P : CVal} {r : core.result.Result Bool nbe.Fail}
     (hinv : Inv W G Δ en)
     (hcR : ReadsVal (EngineRd en) c P)
     (hpi : IsPi P)
@@ -377,9 +403,9 @@ private theorem is_prop_pi_branch {W G Δ} {en en' : nbe.Engine}
       match r0 with
       | core.result.Result.Ok val =>
         nbe.Engine.under
-          ({ call_once := Proof.Core.is_prop_type.closure.closure.Insts.CoreOpsFunctionFnOncePairMut3EngineVResultBoolFailure.call_once fs } :
+          ({ call_once := Proof.Core.is_prop_type.closure.closure.Insts.CoreOpsFunctionFnOncePairMut3EngineVResultBoolFail.call_once fs } :
             core.ops.function.FnOnce nbe.Engine.is_prop_type.closure.closure (nbe.Engine × nbe.V)
-              ((core.result.Result Bool nbe.Failure) × nbe.Engine)) en1 val c
+              ((core.result.Result Bool nbe.Fail) × nbe.Engine)) en1 val c
       | core.result.Result.Err e => ok (core.result.Result.Err e, en1)) = ok (r, en')) :
     IsPropResult W G Δ en en' c P r := by
   obtain ⟨⟨r0, en1⟩, hdom, h⟩ := bind_eq_ok h
@@ -387,11 +413,12 @@ private theorem is_prop_pi_branch {W G Δ} {en en' : nbe.Engine}
   cases r0 with
   | Err e =>
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-    exact ⟨G1, hp1, trivial⟩
+    exact ⟨G1, hp1, (by receipt)⟩
   | Ok val =>
     obtain ⟨D, hDR, hscD, huD, hevDom⟩ := hdomOut
     have hPBel1 : P.Below en1.d.val := hp1.sameD ▸ hPBel
     have hDBel1 : D.Below en1.d.val := hp1.sameD ▸ hscD en.d.val hPBel
+    have hdomV : ValAt G1 Δ (EngineRd en1) en1.d val := ⟨D, hDR, hDBel1, huD Δ hallowC⟩
     obtain ⟨G2, en1', x, d1, r1, en1'', hpU1, hxR, hGx, hd1Val, hinv1d, hcall, hfinish⟩ :=
       under_spec hp1.inv hDR h
     have hcR2 : ReadsVal (EngineRd { en1' with d := d1 }) c P := hcR.mono (hp1.ext.trans hpU1.ext)
@@ -408,8 +435,13 @@ private theorem is_prop_pi_branch {W G Δ} {en en' : nbe.Engine}
     have hp03 := hp1.trans hp13
     cases r1 with
     | Err e1 =>
-      obtain ⟨e', rfl⟩ := hr1Match
-      exact ⟨G3, hp03, trivial⟩
+      obtain ⟨e', rfl, hbf⟩ := hr1Match
+      have hdom3 : ValAt G3 Δ (EngineRd en1'') en1.d val := by
+        have h2 := ValAt.post hpU1 hdomV
+        rw [hpU1.sameD] at h2
+        exact ValAt.mono hp3.ext hp3.ghost h2
+      exact ⟨G3, hp03, binder_failure_failureIn (en := { en1'' with d := en1.d }) (u0 := ())
+        (FailureIn.of_rd_failure (en := en1'') (u := ()) (u' := ()) rfl rfl hccOut) hdom3 hbf⟩
     | Ok b =>
       subst hr1Match
       obtain ⟨B, hevInst, hevProp⟩ := hccOut
@@ -428,11 +460,12 @@ private theorem is_prop_pi_branch {W G Δ} {en en' : nbe.Engine}
 theorem is_prop_type_closure_step {W : World} {fs : Proof.Core.Functions}
     (hc : CoreContract W fs) :
     IsPropTypeClosureSpec W
-      (Proof.Core.is_prop_type.closure.Insts.CoreOpsFunctionFnOnceTupleMut3EngineResultBoolFailure.call_once
+      (Proof.Core.is_prop_type.closure.Insts.CoreOpsFunctionFnOnceTupleMut3EngineResultBoolFail.call_once
         (Proof.Core.body fs)) := by
-  rw [Proof.Core.is_prop_type.closure.Insts.CoreOpsFunctionFnOnceTupleMut3EngineResultBoolFailure.call_once.eq_body]
+  rw [Proof.Core.is_prop_type.closure.Insts.CoreOpsFunctionFnOnceTupleMut3EngineResultBoolFail.call_once.eq_body]
   intro G Δ en en' c a r hinv hcR hbel hallow h
-  core_opaque dsimp only [Proof.Core.is_prop_type.closure.Insts.CoreOpsFunctionFnOnceTupleMut3EngineResultBoolFailure.call_once.body] at h
+  core_opaque dsimp only [Proof.Core.is_prop_type.closure.Insts.CoreOpsFunctionFnOnceTupleMut3EngineResultBoolFail.call_once.body] at h
+  have hcV : ValAt G Δ (EngineRd en) en.d c := ⟨a, hcR, hbel, hallow⟩
   obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
   obtain ⟨v1, hv1, h⟩ := bind_eq_ok h
   obtain ⟨_, _, _, hsv⟩ := view_val_spec hvw hv1
@@ -446,17 +479,17 @@ theorem is_prop_type_closure_step {W : World} {fs : Proof.Core.Functions}
       cases r0 with
       | Err e =>
         obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-        exact ⟨G1, hp1, trivial⟩
+        exact ⟨G1, hp1, (by receipt)⟩
       | Ok val =>
         obtain ⟨S, hSR, hscS, huS, hevVt⟩ := hvtOut
         obtain ⟨⟨r1, en2⟩, hvsl, h⟩ := bind_eq_ok h
         obtain ⟨G2, hp2, hvslOut⟩ := hc.value_sort_level hp1.inv hSR
-          (hp1.sameD ▸ hscS en.d.val hbel) (huS Δ hallow) hvsl
+          (hp1.sameD ▸ hscS en.d.val hbel) (huS Δ hallow) (ValAt.post hp1 hcV) hvsl
         have hp12 := hp1.trans hp2
         cases r1 with
         | Err e =>
           obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-          exact ⟨G2, hp12, trivial⟩
+          exact ⟨G2, hp12, (by receipt)⟩
         | Ok val1 =>
           obtain ⟨l, hl, hevWs⟩ := hvslOut
           obtain ⟨⟨b, en3⟩, hleq, h⟩ := bind_eq_ok h
@@ -494,8 +527,7 @@ theorem is_prop_type_closure_step {W : World} {fs : Proof.Core.Functions}
   | _ =>
     obtain ⟨⟨f, en1⟩, hvte, h⟩ := bind_eq_ok h
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-    rw [value_type_expected_spec hvte]
-    exact ⟨G, EnginePost.refl hinv, trivial⟩
+    exact ⟨G, value_type_expected_spec hinv hvte, value_type_expected_failureIn W hcV hvte⟩
 
 /-- Batch B step theorem for `nbe.Engine.is_prop_type` on `Proof.Core`:
 caches both `true` and `false` polarities into `s.props` via `Inv.setProps` and lifts
@@ -511,9 +543,10 @@ theorem is_prop_type_step {W : World} {fs : Proof.Core.Functions}
   cases r0 with
   | Err e =>
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-    exact ⟨G1, hp1, trivial⟩
+    exact ⟨G1, hp1, (by receipt)⟩
   | Ok val =>
     obtain ⟨b, hvalR, hscB, huVal, hwhEv⟩ := hwhOut
+    have hvalV : ValAt G1 Δ (EngineRd self1) self1.d val := ⟨b, hvalR, hp1.sameD ▸ hscB en.d.val hbel, huVal Δ hallow⟩
     obtain ⟨o, ho, h⟩ := bind_eq_ok h
     cases o with
     | some r1 =>
@@ -526,24 +559,24 @@ theorem is_prop_type_step {W : World} {fs : Proof.Core.Functions}
     | none =>
       obtain ⟨⟨r1, self2⟩, hguard, h⟩ := bind_eq_ok h
       have hres : IsPropResult W G1 Δ self1 self2 val b r1 := by
-        rcases guarded_spec hp1.inv hguard with ⟨e0, rfl, hp⟩ | ⟨d1, d2, en2, hcall, rfl, hinv1⟩
-        · exact ⟨G1, hp, trivial⟩
+        rcases guarded_spec hp1.inv hguard with ⟨rfl, hp, hfi⟩ | ⟨d1, d2, en2, hcall, rfl, hinv1⟩
+        · exact ⟨G1, hp, hfi⟩
         · have hpA : EnginePost W G1 Δ self1 { self1 with depth := d1 } G1 :=
-            hp1.inv.of_control rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl hp1.inv.trialEvals
+            hp1.inv.of_control rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl hp1.inv.trialEvals
           obtain ⟨G2, hpB, hcallOut⟩ := hc.is_prop_type_c hinv1 hvalR
             (hp1.sameD ▸ hscB en.d.val hbel) (huVal Δ hallow) hcall
           have hpC : EnginePost W G2 Δ en2 { en2 with depth := d2 } G2 :=
-            hpB.inv.of_control rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl hpB.inv.trialEvals
+            hpB.inv.of_control rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl hpB.inv.trialEvals
           refine ⟨G2, (hpA.trans hpB).trans hpC, ?_⟩
           cases r1 with
-          | Err _ => trivial
+          | Err _ => receipt
           | Ok res => exact hcallOut
       obtain ⟨G2, hp2, hok2⟩ := hres
       have hp12 := hp1.trans hp2
       cases r1 with
       | Err e1 =>
         obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-        exact ⟨G2, hp12, trivial⟩
+        exact ⟨G2, hp12, (by receipt)⟩
       | Ok val1 =>
         obtain ⟨⟨_, hm⟩, hins, h⟩ := bind_eq_ok h
         obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)

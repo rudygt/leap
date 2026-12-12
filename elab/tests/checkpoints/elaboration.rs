@@ -620,3 +620,18 @@ fn hygienic_names_take_stocks_scopes() {
         instImpl._@.Aeneas.968124086._hygCtx._hyg.21]";
     assert!(messages.contains(stock), "{messages}");
 }
+
+/// The parts of a public declaration stock elaborates with exporting on (headers, constructor and field types,
+/// default values, axioms, opaques, theorem statements, class parameters, instance types) see a definition whose body
+/// is not exposed as an axiom.
+#[test]
+fn exporting_scopes_hide_definitions() {
+    check_project(&[("CompPoly", include_str!("../fixtures/exporting_scopes_hide_definitions.lean"))]);
+}
+
+/// Native term elaboration that Lean code calls with exporting on sees a definition whose body is not exposed as an
+/// axiom, as stock does, also outside any declaration's header.
+#[test]
+fn exporting_lean_callback_hides_definitions() {
+    check_project(&[("CompPoly", include_str!("../fixtures/exporting_lean_callback.lean"))]);
+}

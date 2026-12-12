@@ -1,9 +1,10 @@
 import Layered.Check.GenerateNested
+import Layered.Check.IntoDecl
 
 /-!
 # Adding a Typed Inductive Block
 
-`inductive::add_typed` (`inductive.rs:518-557`) reads a typed block into its inductive types and
+`inductive::add_typed` (`inductive.rs:678-718`) reads a typed block into its inductive types and
 constructors, computes the block header, orders the constructors and checks the block.
 -/
 
@@ -14,14 +15,14 @@ open Leap.Refinement.Terms Leap.Refinement.Levels Layered.Terms Layered.Nbe Laye
 
 namespace Layered.Check
 
-/-- `inductive::block_header` (`inductive.rs:493-509`): the header of a non-empty block lists its
+/-- `inductive::block_header` (`inductive.rs:654-668`): the header of a non-empty block lists its
 types' names, takes the first type's parameter count and universe parameters, and interns their levels,
 which only changes the terms. -/
 theorem block_header_ok {input input1 : parse.Input} {inds : Slice inductive.Ind} {header : inductive.BlockHeader}
-    (h : inductive.block_header input inds = ok (.Ok header, input1)) :
+    (h : inductive.block_header input inds = Result.ok (.Ok header, input1)) :
     header.names.val = inds.val.map (·.d.name) ∧ ∃ i0, inds.val[0]? = some i0 ∧ header.np = i0.params ∧
       header.ps = i0.d.params ∧
-      term.Terms.param_levels input.t (alloc.vec.Vec.deref header.ps) = ok (header.levels, input1.t) ∧
+      term.Terms.param_levels input.t (alloc.vec.Vec.deref header.ps) = Result.ok (header.levels, input1.t) ∧
       input1 = { input with t := input1.t } := by
   unfold inductive.block_header at h
   obtain ⟨b, -, h1⟩ := bind_eq_ok h
@@ -36,6 +37,9 @@ theorem block_header_ok {input input1 : parse.Input} {inds : Slice inductive.Ind
   cases Result.ok_injective hm
   obtain ⟨names, hnames, h4⟩ := bind_eq_ok h3
   obtain ⟨i1, hi1, h5⟩ := bind_eq_ok h4
+  obtain ⟨i2, hi2, h5⟩ := bind_eq_ok h5
+  rw [hi1] at hi2
+  cases Result.ok_injective hi2
   obtain ⟨ps, hps, h6⟩ := bind_eq_ok h5
   rw [vec_clone_ok (fun _ => rfl) i1.d.params] at hps
   obtain rfl := Result.ok_injective hps
@@ -50,233 +54,8 @@ theorem block_header_ok {input input1 : parse.Input} {inds : Slice inductive.Ind
 
 #print axioms block_header_ok
 
-theorem intoIter_next {T : Type} {it it' : alloc.vec.into_iter.IntoIter T} {o : Option T}
-    (h : alloc.vec.into_iter.IteratorIntoIter.next it = ok (o, it')) :
-    (o = none ∧ it.val = []) ∨ ∃ x, o = some x ∧ it.val = x :: it'.val := by
-  unfold alloc.vec.into_iter.IteratorIntoIter.next at h
-  split at h
-  · rename_i he
-    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-    exact .inl ⟨rfl, he⟩
-  · rename_i hd tl he
-    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-    exact .inr ⟨hd, rfl, he.trans (by simp [alloc.vec.Vec.from, alloc.vec.Vec.val, Slice.from_val])⟩
-
-theorem enumIntoIter_next {T : Type}
-    {e e' : core.iter.adapters.enumerate.Enumerate (alloc.vec.into_iter.IntoIter T)} {o : Option (Usize × T)}
-    (h : core.iter.adapters.enumerate.IteratorEnumerate.next (core.iter.traits.iterator.IteratorVecIntoIter T) e =
-      ok (o, e')) :
-    (o = none ∧ e.iter.val = []) ∨ ∃ k x, o = some (k, x) ∧ e.iter.val = x :: e'.iter.val := by
-  unfold core.iter.adapters.enumerate.IteratorEnumerate.next at h
-  obtain ⟨⟨o1, it1⟩, hn, h1⟩ := bind_eq_ok h
-  rcases intoIter_next hn with ⟨rfl, he⟩ | ⟨x, rfl, he⟩
-  · obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h1)
-    exact .inl ⟨rfl, he⟩
-  · obtain ⟨c, -, h2⟩ := bind_eq_ok h1
-    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h2)
-    exact .inr ⟨_, x, rfl, he⟩
-
-theorem has_duplicates_loop_false :
-    ∀ (iter : core.slice.iter.Iter U32)
-      (seen : std.collections.hash.set.HashSet U32 rustc_hash.FxBuildHasher alloc.alloc.Global),
-      parse.has_duplicates_loop iter seen = ok false →
-      (sliceRest iter).Nodup ∧ ∀ p ∈ sliceRest iter, ¬ SetMem seen p := by
-  partial_induct parse.has_duplicates_loop
-  intro loop ih iter seen h
-  obtain ⟨⟨o, iter1⟩, hnext, h1⟩ := bind_eq_ok h
-  obtain ⟨ho1, hrest⟩ := slice_next_rest hnext
-  try simp only [Aeneas.Std.uncurry_apply_pair] at h1
-  cases o with
-  | none =>
-    have hnil : sliceRest iter = [] := by
-      cases hr : sliceRest iter with
-      | nil => rfl
-      | cons _ _ => rw [hr] at ho1; simp at ho1
-    rw [hnil]; simp
-  | some n =>
-    simp only at h1
-    have hcons : sliceRest iter = n :: sliceRest iter1 := by
-      cases hr : sliceRest iter with
-      | nil => rw [hr] at ho1; simp at ho1
-      | cons x xs => rw [hr] at ho1 hrest; simp at ho1; rw [ho1, hrest]; rfl
-    obtain ⟨⟨b, seen1⟩, hins, h2⟩ := bind_eq_ok h1
-    try simp only [Aeneas.Std.uncurry_apply_pair] at h2
-    obtain ⟨hbt, -, hmem⟩ := hashset_insert_mem _ _ _ lawfulEq_u32 hins
-    cases b with
-    | false => simp at h2
-    | true =>
-      simp only [↓reduceIte] at h2
-      obtain ⟨hnd, hdis⟩ := ih iter1 seen1 h2
-      rw [hcons]
-      refine ⟨List.nodup_cons.mpr ⟨fun hn => hdis n hn ((hmem n).mpr (.inl rfl)), hnd⟩, fun p hp => ?_⟩
-      rcases List.mem_cons.mp hp with rfl | hp
-      · exact hbt rfl
-      · exact fun hs => hdis p hp ((hmem p).mpr (.inr hs))
-
-theorem has_duplicates_false {ps : Slice U32} (h : parse.has_duplicates ps = ok false) : ps.val.Nodup := by
-  unfold parse.has_duplicates at h
-  obtain ⟨seen, hseen, h1⟩ := bind_eq_ok h
-  obtain ⟨iter, hiter, h2⟩ := bind_eq_ok h1
-  unfold SharedSlice.Insts.CoreIterTraitsCollectIntoIteratorSharedIter.into_iter at hiter
-  cases Result.ok_injective hiter
-  simpa [sliceRest] using (has_duplicates_loop_false _ _ h2).1
-
-theorem valid_name_ok {inp : parse.Input} {n : U32} (h : declaration.Input.valid_name inp n = ok (.Ok ())) :
-    ∃ x, arenaCell inp.env.names n.val = some x := by
-  unfold declaration.Input.valid_name at h
-  simp only [env.Environment.impl.names, lift, bind_ok] at h
-  obtain ⟨o, ho, h1⟩ := bind_eq_ok h
-  cases o with
-  | none =>
-    simp only [core.option.Option.is_none] at h1
-    obtain ⟨_, _, h2⟩ := bind_eq_ok h1
-    cases Result.ok_injective h2
-  | some x => exact ⟨x, by simpa [cast_usize_val] using try_get_cell ho⟩
-
-theorem valid_expr_ok {inp : parse.Input} {e : U32} (h : declaration.Input.valid_expr inp e = ok (.Ok ())) :
-    ∃ x, arenaCell inp.t.scope.nodes e.val = some x := by
-  unfold declaration.Input.valid_expr term.Terms.Insts.CoreOpsDerefDerefStorage.deref at h
-  simp only [lift, bind_ok] at h
-  obtain ⟨o, ho, h1⟩ := bind_eq_ok h
-  cases o with
-  | none =>
-    simp only [core.option.Option.is_none] at h1
-    obtain ⟨_, _, h2⟩ := bind_eq_ok h1
-    cases Result.ok_injective h2
-  | some x => exact ⟨x, by simpa [cast_usize_val] using try_get_cell ho⟩
-
-/-- What `Signature::into_decl` (`declaration.rs:167-191`) guarantees of the declaration it builds. -/
-def IntoDeclFacts (inp : parse.Input) (sig : declaration.Signature) (u : Bool) (d : env.Decl) : Prop :=
-  d.name = sig.name ∧ d.params = sig.params ∧ d.ty = sig.ty ∧ d.kind = .Axiom ∧ d.unsafe_ = u ∧
-    d.«partial» = false ∧ (∃ x, arenaCell inp.env.names d.name.val = some x) ∧
-    (∀ p ∈ d.params.val, ∃ x, arenaCell inp.env.names p.val = some x) ∧ d.params.val.Nodup ∧
-    ∃ x, arenaCell inp.t.scope.nodes d.ty.val = some x
-
-theorem into_decl_loop_ok (s : declaration.Signature) (inp : parse.Input) (u p : Bool) :
-    ∀ (iter : core.slice.iter.Iter U32) (nm ty : U32) (u' p' : Bool),
-      declaration.Signature.into_decl_loop iter s inp u p = ok (.inr (nm, ty, u', p')) →
-      (∀ q ∈ sliceRest iter, ∃ x, arenaCell inp.env.names q.val = some x) ∧ s.params.val.Nodup ∧
-        (∃ x, arenaCell inp.t.scope.nodes s.ty.val = some x) ∧ nm = s.name ∧ ty = s.ty ∧ u' = u ∧ p' = p := by
-  partial_induct declaration.Signature.into_decl_loop
-  intro loop ih iter nm ty u' p' h
-  obtain ⟨⟨o, iter1⟩, hnext, h1⟩ := bind_eq_ok h
-  obtain ⟨ho1, hrest⟩ := slice_next_rest hnext
-  try simp only [Aeneas.Std.uncurry_apply_pair] at h1
-  cases o with
-  | none =>
-    have hnil : sliceRest iter = [] := by
-      cases hr : sliceRest iter with
-      | nil => rfl
-      | cons _ _ => rw [hr] at ho1; simp at ho1
-    simp only at h1
-    obtain ⟨b, hb, h2⟩ := bind_eq_ok h1
-    cases b with
-    | true =>
-      simp only [↓reduceIte] at h2
-      obtain ⟨_, -, h3⟩ := bind_eq_ok h2
-      cases Result.ok_injective h3
-    | false =>
-      simp only [Bool.false_eq_true, ↓reduceIte] at h2
-      obtain ⟨r, hr, h3⟩ := bind_eq_ok h2
-      cases r with
-      | Err _ => cases Result.ok_injective h3
-      | Ok u0 =>
-        cases u0
-        have h4 := Result.ok_injective h3
-        simp only [Sum.inr.injEq, Prod.mk.injEq] at h4
-        obtain ⟨rfl, rfl, rfl, rfl⟩ := h4
-        refine ⟨by rw [hnil]; simp, ?_, valid_expr_ok hr, rfl, rfl, rfl, rfl⟩
-        simpa [vec_deref_val] using has_duplicates_false hb
-  | some q =>
-    simp only at h1
-    have hcons : sliceRest iter = q :: sliceRest iter1 := by
-      cases hr : sliceRest iter with
-      | nil => rw [hr] at ho1; simp at ho1
-      | cons x xs => rw [hr] at ho1 hrest; simp at ho1; rw [ho1, hrest]; rfl
-    obtain ⟨r, hr, h2⟩ := bind_eq_ok h1
-    cases r with
-    | Err _ => cases Result.ok_injective h2
-    | Ok u0 =>
-      cases u0
-      obtain ⟨hall, h3⟩ := ih iter1 nm ty u' p' h2
-      refine ⟨fun x hx => ?_, h3⟩
-      rw [hcons] at hx
-      rcases List.mem_cons.mp hx with rfl | hx
-      · exact valid_name_ok hr
-      · exact hall x hx
-
-theorem into_decl_loop_err (s : declaration.Signature) (inp : parse.Input) (u p : Bool) :
-    ∀ (iter : core.slice.iter.Iter U32) r,
-      declaration.Signature.into_decl_loop iter s inp u p = ok (.inl r) → ∃ e, r = .Err e := by
-  partial_induct declaration.Signature.into_decl_loop
-  intro loop ih iter r h
-  unwind h
-  all_goals first
-    | (have h' := Result.ok_injective h; simp only [Sum.inl.injEq] at h'; subst h'; exact ⟨_, rfl⟩)
-    | (cases Result.ok_injective h)
-    | exact ih _ _ h
-
-/-- `Signature::into_decl` (`declaration.rs:167-191`) with kind `Axiom` and not partial. -/
-theorem into_decl_ok {inp : parse.Input} {sig : declaration.Signature} {u : Bool} {d : env.Decl}
-    (h : declaration.Signature.into_decl sig inp .Axiom u false = ok (.Ok d)) : IntoDeclFacts inp sig u d := by
-  unfold declaration.Signature.into_decl at h
-  obtain ⟨r, hr, h1⟩ := bind_eq_ok h
-  cases r with
-  | Err _ => cases Result.ok_injective h1
-  | Ok u0 =>
-  cases u0
-  simp only at h1
-  obtain ⟨iter, hiter, h2⟩ := bind_eq_ok h1
-  unfold SharedAVec.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter at hiter
-  cases Result.ok_injective hiter
-  obtain ⟨sres, hs, h3⟩ := bind_eq_ok h2
-  cases sres with
-  | inl r1 =>
-    cases Result.ok_injective h3
-    obtain ⟨e, he⟩ := into_decl_loop_err sig inp u false _ _ hs
-    cases he
-  | inr t =>
-    obtain ⟨nm, ty, u', p'⟩ := t
-    obtain ⟨hall, hnd, hty, rfl, rfl, rfl, rfl⟩ := into_decl_loop_ok sig inp u false _ nm ty u' p' hs
-    cases Result.ok_injective h3
-    exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, valid_name_ok hr, fun q hq => hall q (by simpa [sliceRest, alloc.vec.Vec.val] using hq),
-      hnd, hty⟩
-
-
-/-- General specification of `declaration.Signature.into_decl` for any `kind`, `unsafe_`, and
-`partial` flags (reuses `valid_name_ok`, `into_decl_loop_ok`, and `into_decl_loop_err`). -/
-theorem signature_into_decl_ok {inp : parse.Input} {sig : declaration.Signature}
-    {k : env.Kind} {u p : Bool} {d : env.Decl}
-    (h : declaration.Signature.into_decl sig inp k u p = Result.ok (.Ok d)) :
-    d.name = sig.name ∧ d.params = sig.params ∧ d.ty = sig.ty ∧
-    d.kind = k ∧ d.unsafe_ = u ∧ d.«partial» = p ∧ d.identity = none ∧
-    (∃ x, arenaCell inp.env.names d.name.val = some x) ∧
-    d.params.val.Nodup ∧
-    (∃ x, arenaCell inp.t.scope.nodes d.ty.val = some x) := by
-  unfold declaration.Signature.into_decl at h
-  obtain ⟨r, hr, h1⟩ := bind_eq_ok h
-  cases r with
-  | Err _ => cases Result.ok_injective h1
-  | Ok u0 =>
-    cases u0
-    simp only at h1
-    obtain ⟨iter, hiter, h2⟩ := bind_eq_ok h1
-    unfold SharedAVec.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter at hiter
-    cases Result.ok_injective hiter
-    obtain ⟨sres, hs, h3⟩ := bind_eq_ok h2
-    cases sres with
-    | inl r1 =>
-      cases Result.ok_injective h3
-      obtain ⟨e, he⟩ := into_decl_loop_err sig inp u p _ _ hs
-      cases he
-    | inr t =>
-      rcases t with ⟨nm, ty, u', p'⟩
-      cases Result.ok_injective h3
-      obtain ⟨_, hnd, hty, rfl, rfl, rfl, rfl⟩ := into_decl_loop_ok sig inp u p _ _ _ _ _ hs
-      exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, valid_name_ok hr, hnd, hty⟩
-
 theorem insertByKey_perm {T K : Type} (cmp : K → K → Result Ordering) (item : T × K) :
-    ∀ (l r : List (T × K)), StdModel.insertByKey cmp item l = ok r → r.Perm (item :: l)
+    ∀ (l r : List (T × K)), StdModel.insertByKey cmp item l = Result.ok r → r.Perm (item :: l)
   | [], r, h => by
     simp only [StdModel.insertByKey] at h
     cases Result.ok_injective h
@@ -296,7 +75,7 @@ theorem insertByKey_perm {T K : Type} (cmp : K → K → Result Ordering) (item 
       exact ((insertByKey_perm cmp item xs rest hr).cons x).trans (List.Perm.swap _ _ _)
 
 theorem insertionSortByKeyGo_perm {T K : Type} (cmp : K → K → Result Ordering) :
-    ∀ (l acc r : List (T × K)), StdModel.insertionSortByKeyGo cmp acc l = ok r → r.Perm (acc ++ l)
+    ∀ (l acc r : List (T × K)), StdModel.insertionSortByKeyGo cmp acc l = Result.ok r → r.Perm (acc ++ l)
   | [], acc, r, h => by
     simp only [StdModel.insertionSortByKeyGo] at h
     cases Result.ok_injective h
@@ -309,17 +88,17 @@ theorem insertionSortByKeyGo_perm {T K : Type} (cmp : K → K → Result Orderin
     simp [List.perm_middle.symm]
 
 theorem insertionSortByKey_perm {T K : Type} (cmp : K → K → Result Ordering) :
-    ∀ (l r : List (T × K)), StdModel.insertionSortByKey cmp l = ok r → r.Perm l
+    ∀ (l r : List (T × K)), StdModel.insertionSortByKey cmp l = Result.ok r → r.Perm l
   | [], r, h => by
     simp only [StdModel.insertionSortByKey] at h
     cases Result.ok_injective h
     exact List.Perm.refl _
   | x :: xs, r, h => by
     simp only [StdModel.insertionSortByKey] at h
-    simpa using insertionSortByKeyGo_perm cmp xs [x] r h
+    simpa using insertionSortByKeyGo_perm cmp xs ([x]) r h
 
 theorem mapKeys_fst {T K F : Type} (cm : F → T → Result (K × F)) :
-    ∀ (l : List T) (f : F) (r : List (T × K)) (f' : F), StdModel.mapKeys cm f l = ok (r, f') → r.map Prod.fst = l
+    ∀ (l : List T) (f : F) (r : List (T × K)) (f' : F), StdModel.mapKeys cm f l = Result.ok (r, f') → r.map Prod.fst = l
   | [], f, r, f', h => by
     simp only [StdModel.mapKeys] at h
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
@@ -334,32 +113,159 @@ theorem mapKeys_fst {T K F : Type} (cm : F → T → Result (K × F)) :
     simp [mapKeys_fst cm xs f1 rest f2 hr]
 
 /-- `[T]::sort_by_key` permutes the slice. -/
-theorem sort_by_key_mem {T K F : Type} {inst : core.ops.function.FnMut F T K} {ord : core.cmp.Ord K}
-    {s s' : Slice T} {f : F} (h : alloc.slice.Slice.sort_by_key inst ord s f = ok s') :
-    ∀ x ∈ s'.val, x ∈ s.val := by
+theorem sort_by_key_perm {T K F : Type} {inst : core.ops.function.FnMut F T K} {ord : core.cmp.Ord K}
+    {s s' : Slice T} {f : F} (h : alloc.slice.Slice.sort_by_key inst ord s f = Result.ok s') : s'.val.Perm s.val := by
   unfold alloc.slice.Slice.sort_by_key at h
   obtain ⟨⟨keyed, f1⟩, hk, h1⟩ := bind_eq_ok h
   try simp only [Aeneas.Std.uncurry_apply_pair] at h1
   obtain ⟨sorted, hs, h2⟩ := bind_eq_ok h1
   split at h2
   · cases Result.ok_injective h2
-    intro x hx
-    simp only [Slice.from_val] at hx
-    obtain ⟨p, hp, rfl⟩ := List.mem_map.mp hx
+    simp only [Slice.from_val]
     rw [← mapKeys_fst _ _ _ _ _ hk]
-    exact List.mem_map.mpr ⟨p, (insertionSortByKey_perm _ _ _ hs).subset hp, rfl⟩
+    exact (insertionSortByKey_perm _ _ _ hs).map _
   · simp at h2
 
-/-- `inductive::ordered_ctors` (`inductive.rs:510-517`) reorders the constructors. -/
-theorem ordered_ctors_mem {inds : Slice inductive.Ind} {ctors ctorsO : alloc.vec.Vec inductive.Ctor}
-    (h : inductive.ordered_ctors inds ctors = ok (.Ok ctorsO)) : ∀ c ∈ ctorsO.val, c ∈ ctors.val := by
+theorem vec_extend_from_slice_u32 {v v' : alloc.vec.Vec U32} {s : Slice U32}
+    (h : alloc.vec.Vec.extend_from_slice core.clone.CloneU32 v s = Result.ok v') : v'.val = v.val ++ s.val := by
+  unfold alloc.vec.Vec.extend_from_slice at h
+  split at h
+  · obtain ⟨s', hs', h⟩ := bind_eq_ok h
+    cases Result.ok_injective h
+    have haux : ∀ (xs : List U32) (ys : { l : List U32 // l.length = xs.length }),
+        List.clone core.clone.CloneU32.clone xs = Result.ok ys → ys.val = xs := by
+      intro xs
+      induction xs with
+      | nil => intro ys h0; unfold List.clone at h0; cases Result.ok_injective h0; rfl
+      | cons x xs ih =>
+        intro ys h0
+        unfold List.clone at h0
+        obtain ⟨⟨l, hl⟩, htl, h0⟩ := bind_eq_ok h0
+        obtain ⟨a', ha', h0⟩ := bind_eq_ok h0
+        cases Result.ok_injective ha'
+        cases Result.ok_injective h0
+        exact congrArg (x :: ·) (ih ⟨l, hl⟩ htl)
+    rw [alloc.vec.Vec.from_val, haux s.val s' hs']
+  · simp at h
+
+/-- `inductive::ctor_order`'s loop (`inductive.rs:869-871`) appends the constructor names of the types it
+still yields. -/
+theorem ctor_order_loop_val :
+    ∀ (iter : core.slice.iter.Iter inductive.Ind) (order r : alloc.vec.Vec U32),
+      inductive.ctor_order_loop iter order = Result.ok r →
+      r.val = order.val ++ (sliceRest iter).flatMap (fun x => x.ctors.val) := by
+  partial_induct inductive.ctor_order_loop
+  intro loop ih iter order r h
+  obtain ⟨⟨o, iter1⟩, hn, h⟩ := bind_eq_ok h
+  obtain ⟨ho, hrest⟩ := slice_next_rest hn
+  try simp only [Aeneas.Std.uncurry_apply_pair] at h
+  cases o with
+  | none =>
+    cases Result.ok_injective h
+    cases hr : sliceRest iter with
+    | nil => simp
+    | cons y ys => rw [hr] at ho; cases ho
+  | some x =>
+    simp only at h
+    obtain ⟨order1, he, h⟩ := bind_eq_ok h
+    rw [ih _ _ _ h, vec_extend_from_slice_u32 he, hrest]
+    cases hr : sliceRest iter with
+    | nil => rw [hr] at ho; cases ho
+    | cons y ys =>
+      rw [hr] at ho
+      simp only [List.head?_cons, Option.some.injEq] at ho
+      subst ho
+      simp [alloc.vec.Vec.deref]
+
+/-- `inductive::ctor_order` (`inductive.rs:867-873`) lists the types' constructor names, type by type. -/
+theorem ctor_order_val {inds : Slice inductive.Ind} {order : alloc.vec.Vec U32}
+    (h : inductive.ctor_order inds = Result.ok order) : order.val = inds.val.flatMap (fun x => x.ctors.val) := by
+  unfold inductive.ctor_order at h
+  obtain ⟨iter, hit, h⟩ := bind_eq_ok h
+  unfold SharedSlice.Insts.CoreIterTraitsCollectIntoIteratorSharedIter.into_iter at hit
+  cases Result.ok_injective hit
+  rw [ctor_order_loop_val _ _ _ h]
+  simp [sliceRest, alloc.vec.Vec.new]
+
+/-- `inductive::ctor_position` (`inductive.rs:874-876`) finds a constructor's place only when its name is in
+the order. -/
+theorem ctor_position_mem {order : Slice U32} {c : inductive.Ctor} {k : Usize}
+    (h : inductive.ctor_position order c = Result.ok (some k)) : c.d.name ∈ order.val := by
+  unfold inductive.ctor_position at h
+  simp only [core.slice.Slice.iter, bind_ok] at h
+  obtain ⟨⟨o, it1⟩, hpos, h⟩ := bind_eq_ok h
+  try simp only [Aeneas.Std.uncurry_apply_pair] at h
+  cases Result.ok_injective h
+  unfold core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.position StdModel.position at hpos
+  obtain ⟨x, -, hx, hQ⟩ := position_some (Q := fun x : U32 => x = c.d.name) (p0 := c)
+    slice_pops (fun x b p' hx => by
+      simp only [inductive.ctor_position.closure.Insts.CoreOpsFunctionFnMutTupleShared0U32Bool.call_mut] at hx
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hx)
+      exact ⟨rfl, fun hb => of_decide_eq_true hb⟩) _ _ _ _ _ hpos rfl (by simp [sliceRest])
+  subst hQ
+  exact List.mem_of_getElem? (by simpa [sliceRest] using hx)
+
+/-- `inductive::all_ordered`'s loop (`inductive.rs:879-885`) accepts only when every constructor it still
+yields has its name in the order. -/
+theorem all_ordered_loop_mem (order : Slice U32) :
+    ∀ (iter : core.slice.iter.Iter inductive.Ctor), inductive.all_ordered_loop order iter = Result.ok true →
+      ∀ c ∈ sliceRest iter, c.d.name ∈ order.val := by
+  partial_induct inductive.all_ordered_loop
+  intro loop ih iter h
+  obtain ⟨⟨o, iter1⟩, hn, h⟩ := bind_eq_ok h
+  obtain ⟨ho, hrest⟩ := slice_next_rest hn
+  try simp only [Aeneas.Std.uncurry_apply_pair] at h
+  cases o with
+  | none =>
+    intro c hc
+    cases hr : sliceRest iter with
+    | nil => rw [hr] at hc; cases hc
+    | cons y ys => rw [hr] at ho; cases ho
+  | some x =>
+    simp only at h
+    obtain ⟨o1, hp, h⟩ := bind_eq_ok h
+    cases o1 with
+    | none => simp [core.option.Option.is_none] at h
+    | some k =>
+      simp only [core.option.Option.is_none, Option.isNone_some, Bool.false_eq_true, ↓reduceIte] at h
+      have ih' := ih _ h
+      rw [hrest] at ih'
+      intro c hc
+      cases hr : sliceRest iter with
+      | nil => rw [hr] at hc; cases hc
+      | cons y ys =>
+        rw [hr] at ho hc ih'
+        simp only [List.head?_cons, Option.some.injEq] at ho
+        subst ho
+        rcases List.mem_cons.mp hc with rfl | hc
+        · exact ctor_position_mem hp
+        · exact ih' c hc
+
+/-- `inductive::all_ordered` (`inductive.rs:878-885`) accepts only when every constructor's name is in the
+order. -/
+theorem all_ordered_mem {order : Slice U32} {ctors : Slice inductive.Ctor}
+    (h : inductive.all_ordered order ctors = Result.ok true) : ∀ c ∈ ctors.val, c.d.name ∈ order.val := by
+  unfold inductive.all_ordered at h
+  obtain ⟨iter, hit, h⟩ := bind_eq_ok h
+  unfold SharedSlice.Insts.CoreIterTraitsCollectIntoIteratorSharedIter.into_iter at hit
+  cases Result.ok_injective hit
+  simpa [sliceRest] using all_ordered_loop_mem order _ h
+
+/-- `inductive::ordered_ctors` (`inductive.rs:669-677`) permutes the constructors, accepting only when the
+types' constructor names are as many as the constructors and contain each constructor's name. -/
+theorem ordered_ctors_ok {inds : Slice inductive.Ind} {ctors ctorsO : alloc.vec.Vec inductive.Ctor}
+    (h : inductive.ordered_ctors inds ctors = Result.ok (.Ok ctorsO)) :
+    ctorsO.val.Perm ctors.val ∧ (∀ c ∈ ctors.val, c.d.name ∈ inds.val.flatMap (·.ctors.val)) ∧
+      (inds.val.flatMap (·.ctors.val)).length = ctors.val.length := by
   unfold inductive.ordered_ctors at h
-  obtain ⟨order, -, h1⟩ := bind_eq_ok h
+  obtain ⟨order, ho, h1⟩ := bind_eq_ok h
+  have hov := ctor_order_val ho
   dsimp only at h1
   split at h1
   · obtain ⟨_, -, h2⟩ := bind_eq_ok h1
     cases Result.ok_injective h2
-  · obtain ⟨b, -, h2⟩ := bind_eq_ok h1
+  · rename_i hlen
+    obtain ⟨b, hb, h2⟩ := bind_eq_ok h1
     cases b with
     | false =>
       simp only [Bool.false_eq_true, ↓reduceIte] at h2
@@ -369,20 +275,47 @@ theorem ordered_ctors_mem {inds : Slice inductive.Ind} {ctors ctorsO : alloc.vec
       simp only [↓reduceIte, lift, alloc.vec.Vec.deref_mut, bind_ok] at h2
       obtain ⟨s3, hs3, h3⟩ := bind_eq_ok h2
       cases Result.ok_injective h3
-      exact sort_by_key_mem hs3
+      refine ⟨sort_by_key_perm hs3, fun c hc => ?_, ?_⟩
+      · rw [← hov]
+        simpa [alloc.vec.Vec.deref] using all_ordered_mem hb c (by simpa [alloc.vec.Vec.deref] using hc)
+      · rw [← hov]
+        simpa [alloc.vec.Vec.len, bne_iff_ne] using hlen
+
+/-- `inductive::ordered_ctors` (`inductive.rs:669-677`) reorders the constructors. -/
+theorem ordered_ctors_mem {inds : Slice inductive.Ind} {ctors ctorsO : alloc.vec.Vec inductive.Ctor}
+    (h : inductive.ordered_ctors inds ctors = Result.ok (.Ok ctorsO)) : ∀ c ∈ ctorsO.val, c ∈ ctors.val :=
+  fun _ hc => (ordered_ctors_ok h).1.subset hc
+
+/-- The member link `ordered_ctors`' acceptance gives (`inductive.rs:669-677`): when the block's names are
+distinct, each constructor's name is among the types' constructor names and those are as many as the
+constructors, every constructor name a type lists is some constructor's name. -/
+theorem ordered_ctors_member_link {inds : List inductive.Ind} {ctors : List inductive.Ctor}
+    (hnd : (blockNames inds ctors ([])).Nodup) (hmem : ∀ c ∈ ctors, c.d.name ∈ inds.flatMap (·.ctors.val))
+    (hlen : (inds.flatMap (·.ctors.val)).length = ctors.length) :
+    ∀ x ∈ inds, ∀ n ∈ x.ctors.val, ∃ c ∈ ctors, c.d.name = n := by
+  have hnd' : (ctors.map (·.d.name)).Nodup := by
+    unfold blockNames at hnd
+    exact (List.nodup_append.mp (List.nodup_append.mp hnd).1).2.1
+  have hsub : ctors.map (·.d.name) ⊆ inds.flatMap (·.ctors.val) := by
+    intro n hn
+    obtain ⟨c, hc, rfl⟩ := List.mem_map.mp hn
+    exact hmem c hc
+  have hperm := (hnd'.subperm hsub).perm_of_length_le (by rw [List.length_map, hlen])
+  intro x hx n hn
+  exact List.mem_map.mp (hperm.symm.subset (List.mem_flatMap.mpr ⟨x, hx, hn⟩))
 
 /-- A constructor `add_typed` reads from the typed constructor `cb` of the type named `nm`, in a block with
 `np` parameters. -/
 def CtorFromBlock (inp : parse.Input) (np nm : U32) (cb : declaration.Constructor) (c : inductive.Ctor) : Prop :=
   IntoDeclFacts inp cb.signature cb.unsafe_ c.d ∧ c.induct = nm ∧ c.params.val = np.val ∧ c.fields.val = cb.fields.val
 
-/-- `inductive::add_typed`'s constructor loop (`inductive.rs:538-550`): the constructors read are the
+/-- `inductive::add_typed`'s constructor loop (`inductive.rs:703-713`): the constructors read are the
 type's constructors. -/
 theorem add_typed_ctors_ok (input : parse.Input) (i : U32) (names : alloc.vec.Vec U32)
     (inds : alloc.vec.Vec inductive.Ind) (iter1 : alloc.vec.into_iter.IntoIter declaration.Inductive) (i1 : U32)
     (b : Bool) (nm : U32) :
     ∀ iter (ctors ctors' : alloc.vec.Vec inductive.Ctor),
-      inductive.add_typed_loop0_loop0 iter input i names inds ctors iter1 i1 b nm = ok (.inl ctors') →
+      inductive.add_typed_loop0_loop0 iter input i names inds ctors iter1 i1 b nm = Result.ok (.inl ctors') →
       ∀ c ∈ ctors'.val, c ∈ ctors.val ∨ ∃ cb ∈ iter.iter.val, CtorFromBlock input i nm cb c := by
   partial_induct inductive.add_typed_loop0_loop0
   intro loop ih iter ctors ctors' h
@@ -437,12 +370,12 @@ theorem add_typed_ctors_ok (input : parse.Input) (i : U32) (names : alloc.vec.Ve
               into_decl_ok hid, rfl, cast_usize_val i, cast_usize_val cb.fields⟩
         · exact .inr ⟨cb', by rw [he]; exact List.mem_cons_of_mem _ hcb', hf⟩
 
-/-- `inductive::add_typed`'s constructor loop (`inductive.rs:538-550`) stops early only on an error. -/
+/-- `inductive::add_typed`'s constructor loop (`inductive.rs:703-713`) stops early only on an error. -/
 theorem add_typed_ctors_err (input : parse.Input) (i : U32) (names : alloc.vec.Vec U32)
     (inds : alloc.vec.Vec inductive.Ind) (iter1 : alloc.vec.into_iter.IntoIter declaration.Inductive) (i1 : U32)
     (b : Bool) (nm : U32) :
     ∀ iter (ctors : alloc.vec.Vec inductive.Ctor) r,
-      inductive.add_typed_loop0_loop0 iter input i names inds ctors iter1 i1 b nm = ok (.inr r) → ∃ e, r = .Err e := by
+      inductive.add_typed_loop0_loop0 iter input i names inds ctors iter1 i1 b nm = Result.ok (.inr r) → ∃ e, r = .Err e := by
   partial_induct inductive.add_typed_loop0_loop0
   intro loop ih iter ctors r h
   unwind h
@@ -455,25 +388,26 @@ theorem add_typed_ctors_err (input : parse.Input) (i : U32) (names : alloc.vec.V
 def IndFromBlock (inp : parse.Input) (np : U32) (tyb : declaration.Inductive) (ind : inductive.Ind) : Prop :=
   IntoDeclFacts inp tyb.signature tyb.unsafe_ ind.d ∧ ind.params.val = np.val ∧ ind.indices.val = tyb.indices.val
 
-/-- `inductive::add_typed` loop (`inductive.rs:525-557`): every type of the block becomes an inductive type
+/-- `inductive::add_typed` loop (`inductive.rs:689-714`): every type of the block becomes an inductive type
 and every constructor a constructor of it, as `Signature::into_decl` reads them, and the block is checked
 over the header the types give. -/
 theorem add_typed_loop_ok (input : parse.Input) (i : U32) (names : alloc.vec.Vec U32) :
     ∀ iter (inds : alloc.vec.Vec inductive.Ind) (ctors : alloc.vec.Vec inductive.Ctor) out,
-      inductive.add_typed_loop0 iter input i names inds ctors = ok (.Ok (), out) →
+      inductive.add_typed_loop0 iter input i names inds ctors = Result.ok (.Ok (), out) →
       ∃ (inds' : alloc.vec.Vec inductive.Ind) (ctors0 ctorsO : alloc.vec.Vec inductive.Ctor)
         (header : inductive.BlockHeader) (input1 : parse.Input),
         (∀ ind ∈ inds'.val, ind ∈ inds.val ∨ ∃ tyb ∈ iter.val, IndFromBlock input i tyb ind) ∧
+        (∀ ind ∈ inds.val, ind ∈ inds'.val) ∧ (∀ tyb ∈ iter.val, ∃ ind ∈ inds'.val, IndFromBlock input i tyb ind) ∧
         (∀ c ∈ ctors0.val, c ∈ ctors.val ∨
           ∃ tyb ∈ iter.val, ∃ cb ∈ tyb.constructors.val, CtorFromBlock input i tyb.signature.name cb c) ∧
-        inductive.block_header input (alloc.vec.Vec.deref inds') = ok (.Ok header, input1) ∧
-        inductive.ordered_ctors (alloc.vec.Vec.deref inds') ctors0 = ok (.Ok ctorsO) ∧
-        inductive.check_block input1 inds' ctorsO header .Generated = ok (.Ok (), out) := by
+        inductive.block_header input (alloc.vec.Vec.deref inds') = Result.ok (.Ok header, input1) ∧
+        inductive.ordered_ctors (alloc.vec.Vec.deref inds') ctors0 = Result.ok (.Ok ctorsO) ∧
+        inductive.check_block input1 inds' ctorsO header .Generated = Result.ok (.Ok (), out) := by
   partial_induct inductive.add_typed_loop0
   intro loop ih iter inds ctors out h
   obtain ⟨⟨o, iter1⟩, hn, h1⟩ := bind_eq_ok h
   try simp only [Aeneas.Std.uncurry_apply_pair] at h1
-  rcases intoIter_next hn with ⟨rfl, -⟩ | ⟨tyb, rfl, he⟩
+  rcases intoIter_next hn with ⟨rfl, hnil⟩ | ⟨tyb, rfl, he⟩
   · simp only at h1
     obtain ⟨⟨r, input1⟩, hbh, h2⟩ := bind_eq_ok h1
     try simp only [Aeneas.Std.uncurry_apply_pair] at h2
@@ -485,7 +419,8 @@ theorem add_typed_loop_ok (input : parse.Input) (i : U32) (names : alloc.vec.Vec
     cases r1 with
     | Err _ => cases (Prod.mk.inj (Result.ok_injective h3)).1
     | Ok ctorsO =>
-      exact ⟨inds, ctors, ctorsO, header, input1, fun ind h => .inl h, fun c h => .inl h, hbh, hoc, h3⟩
+      exact ⟨inds, ctors, ctorsO, header, input1, fun ind h => .inl h, fun ind h => h, by simp [hnil], fun c h => .inl h,
+        hbh, hoc, h3⟩
   · simp only at h1
     obtain ⟨_, -, h2⟩ := bind_eq_ok h1
     obtain ⟨_, -, h3⟩ := bind_eq_ok h2
@@ -513,11 +448,18 @@ theorem add_typed_loop_ok (input : parse.Input) (i : U32) (names : alloc.vec.Vec
       cases (Prod.mk.inj (Result.ok_injective h12)).1
     | inl v1 =>
     have hcs := add_typed_ctors_ok _ _ _ _ _ _ _ _ _ _ _ hs1
-    obtain ⟨inds', ctors0, ctorsO, header, input1, hinds, hctors, hbh, hoc, hcb⟩ := ih iter1 inds1 v1 out h12
+    obtain ⟨inds', ctors0, ctorsO, header, input1, hinds, hsub, hall, hctors, hbh, hoc, hcb⟩ :=
+      ih iter1 inds1 v1 out h12
     simp only [lift] at hi3 hi4
     cases Result.ok_injective hi3
     cases Result.ok_injective hi4
-    refine ⟨inds', ctors0, ctorsO, header, input1, fun ind hind => ?_, fun c hc => ?_, hbh, hoc, hcb⟩
+    have hlast : ∃ ind ∈ inds1.val, IndFromBlock input i tyb ind := by
+      rw [Layered.Nbe.vec_push hpush]
+      exact ⟨_, List.mem_append_right _ (List.mem_singleton_self _), into_decl_ok hid, cast_usize_val i,
+        cast_usize_val tyb.indices⟩
+    refine ⟨inds', ctors0, ctorsO, header, input1, fun ind hind => ?_,
+      fun ind hind => hsub ind (by rw [Layered.Nbe.vec_push hpush]; exact List.mem_append_left _ hind),
+      fun tyb' ht' => ?_, fun c hc => ?_, hbh, hoc, hcb⟩
     · rcases hinds ind hind with h | ⟨tyb', ht', hf⟩
       · rw [Layered.Nbe.vec_push hpush] at h
         rcases List.mem_append.mp h with h | h
@@ -527,75 +469,97 @@ theorem add_typed_loop_ok (input : parse.Input) (i : U32) (names : alloc.vec.Vec
           exact .inr ⟨tyb, by rw [he]; exact List.mem_cons_self, into_decl_ok hid, cast_usize_val i,
             cast_usize_val tyb.indices⟩
       · exact .inr ⟨tyb', by rw [he]; exact List.mem_cons_of_mem _ ht', hf⟩
+    · rw [he] at ht'
+      rcases List.mem_cons.mp ht' with rfl | ht'
+      · obtain ⟨ind, hind, hf⟩ := hlast
+        exact ⟨ind, hsub ind hind, hf⟩
+      · exact hall tyb' ht'
     · rcases hctors c hc with h | ⟨tyb', ht', hf⟩
       · rcases hcs c h with h' | ⟨cb, hcb', hf'⟩
         · exact .inl h'
         · exact .inr ⟨tyb, by rw [he]; exact List.mem_cons_self, cb, hcb', hf'⟩
       · exact .inr ⟨tyb', by rw [he]; exact List.mem_cons_of_mem _ ht', hf⟩
 
-/-- `inductive::add_typed` (`inductive.rs:518-557`): the typed block is checked as a block of generated
+/-- `inductive::add_typed` (`inductive.rs:678-718`): the typed block is checked as a block of generated
 recursors over the header of its types, on the input with the header's universe levels interned; its
-inductive types and constructors are the block's, as `Signature::into_decl` reads them. -/
+inductive types and constructors are the block's, as `Signature::into_decl` reads them. The constructors are
+ordered (`ordered_ctors`, `inductive.rs:669-677`): each one's name is among the types' constructor names, which
+are as many as the constructors, and each one's type is one of the block's types. -/
 theorem add_typed_ok {input out : parse.Input} {block : declaration.InductiveBlock}
-    (h : inductive.add_typed input block = ok (.Ok (), out)) :
+    (h : inductive.add_typed input block = Result.ok (.Ok (), out)) :
     ∃ (inds : alloc.vec.Vec inductive.Ind) (ctors0 ctorsO : alloc.vec.Vec inductive.Ctor)
       (header : inductive.BlockHeader) (input1 : parse.Input),
       (∀ ind ∈ inds.val, ∃ tyb ∈ block.types.val, IndFromBlock input block.params tyb ind) ∧
       (∀ c ∈ ctorsO.val, ∃ tyb ∈ block.types.val, ∃ cb ∈ tyb.constructors.val,
         CtorFromBlock input block.params tyb.signature.name cb c) ∧
-      inductive.block_header input (alloc.vec.Vec.deref inds) = ok (.Ok header, input1) ∧
-      inductive.ordered_ctors (alloc.vec.Vec.deref inds) ctors0 = ok (.Ok ctorsO) ∧
-      inductive.check_block input1 inds ctorsO header .Generated = ok (.Ok (), out) := by
+      inductive.block_header input (alloc.vec.Vec.deref inds) = Result.ok (.Ok header, input1) ∧
+      inductive.ordered_ctors (alloc.vec.Vec.deref inds) ctors0 = Result.ok (.Ok ctorsO) ∧
+      inductive.check_block input1 inds ctorsO header .Generated = Result.ok (.Ok (), out) ∧
+      (∀ c ∈ ctorsO.val, c.d.name ∈ inds.val.flatMap (·.ctors.val)) ∧
+      (inds.val.flatMap (·.ctors.val)).length = ctorsO.val.length ∧
+      (∀ c ∈ ctorsO.val, ∃ x ∈ inds.val, x.d.name = c.induct) := by
   unfold inductive.add_typed at h
   iterate 3 obtain ⟨_, -, h⟩ := bind_eq_ok h
   obtain ⟨iter, hiter, h1⟩ := bind_eq_ok h
   unfold alloc.vec.IntoIteratorVec.into_iter at hiter
   cases Result.ok_injective hiter
-  obtain ⟨inds, ctors0, ctorsO, header, input1, hinds, hctors, hbh, hoc, hcb⟩ :=
+  obtain ⟨inds, ctors0, ctorsO, header, input1, hinds, -, hall, hctors, hbh, hoc, hcb⟩ :=
     add_typed_loop_ok _ _ _ _ _ _ _ h1
-  refine ⟨inds, ctors0, ctorsO, header, input1, fun ind hind => ?_, fun c hc => ?_, hbh, hoc, hcb⟩
+  obtain ⟨hperm, hnm, hlen⟩ := ordered_ctors_ok hoc
+  have hc0 : ∀ c ∈ ctorsO.val, ∃ tyb ∈ block.types.val, ∃ cb ∈ tyb.constructors.val,
+      CtorFromBlock input block.params tyb.signature.name cb c := by
+    intro c hc
+    rcases hctors c (hperm.subset hc) with h | h
+    · simp [alloc.vec.Vec.new] at h
+    · exact h
+  have hd : (alloc.vec.Vec.deref inds).val = inds.val := by simp [alloc.vec.Vec.deref]
+  refine ⟨inds, ctors0, ctorsO, header, input1, fun ind hind => ?_, hc0, hbh, hoc, hcb,
+    fun c hc => ?_, ?_, fun c hc => ?_⟩
   · rcases hinds ind hind with h | h
     · simp [alloc.vec.Vec.new] at h
     · exact h
-  · rcases hctors c (ordered_ctors_mem hoc c hc) with h | h
-    · simp [alloc.vec.Vec.new] at h
-    · exact h
+  · rw [← hd]
+    exact hnm c (hperm.subset hc)
+  · rw [← hd, hlen, hperm.length_eq]
+  · obtain ⟨tyb, htyb, cb, -, hcf⟩ := hc0 c hc
+    obtain ⟨x, hx, hxf⟩ := hall tyb htyb
+    exact ⟨x, hx, hxf.1.1.trans hcf.2.1.symm⟩
 
 #print axioms add_typed_ok
 
-/-- `inductive::add_typed` (`inductive.rs:518-557`) on an input satisfying the invariants: the block is
+/-- `inductive::add_typed` (`inductive.rs:678-718`) on an input satisfying the invariants: the block is
 `check_block`'s run on the input with the header's universe levels interned, which satisfies every
 invariant `check_block_generated_ok` reads, with the header's names the types' names. -/
-theorem add_typed_block_ok (hF : NativeAuthorizedFrame) {rows : U32 → Option env.Decl}
+theorem add_typed_block_ok {ctx : synthetic.Context} (hF : NativeAuthorizedFrame) {rows : U32 → Option env.Decl}
     {input out : parse.Input} {block : declaration.InductiveBlock} {kn : nbe.Known}
     (hokI : StoreOK input.t.u.levels input.t.scope) (hlwI : LevelArenaWF input.t.u.levels)
-    (hinstI : InstOK input.t) (hEI : EnvOK input.t input.env synthetic.Context.LIVE rows)
-    (hKI : nbe.Known.new input.env synthetic.Context.LIVE = ok kn)
-    (hstI : StoreInvAt input.t input.env kn input.checks) (hntI : NameTablesOK input.env)
-    (h : inductive.add_typed input block = ok (.Ok (), out)) :
+    (hinstI : InstOK input.t) (hEI : EnvOK input.t input.env ctx rows)
+    (hKI : nbe.Known.new input.env ctx = Result.ok kn)
+    (hntI : NameTablesOK input.env)
+    (h : inductive.add_typed input block = Result.ok (.Ok (), out)) :
     ∃ (inds : alloc.vec.Vec inductive.Ind) (ctors : alloc.vec.Vec inductive.Ctor)
       (header : inductive.BlockHeader) (input1 : parse.Input),
-      inductive.check_block input1 inds ctors header .Generated = ok (.Ok (), out) ∧
+      inductive.check_block input1 inds ctors header .Generated = Result.ok (.Ok (), out) ∧
       (∀ ind ∈ inds.val, ∃ tyb ∈ block.types.val, IndFromBlock input block.params tyb ind) ∧
       (∀ c ∈ ctors.val, ∃ tyb ∈ block.types.val, ∃ cb ∈ tyb.constructors.val,
         CtorFromBlock input block.params tyb.signature.name cb c) ∧
       header.names.val = inds.val.map (·.d.name) ∧ header.np.val < 2 ^ 32 ∧
       input1 = { input with t := input1.t } ∧
-      ArenaExtends input.t.scope.nodes input1.t.scope.nodes ∧ ArenaExtends input.t.u.levels input1.t.u.levels ∧
+      TermArenasExtend input.t.scope input1.t.scope ∧ ArenaExtends input.t.u.levels input1.t.u.levels ∧
       StoreOK input1.t.u.levels input1.t.scope ∧ LevelArenaWF input1.t.u.levels ∧ InstOK input1.t ∧
-      EnvOK input1.t input1.env synthetic.Context.LIVE rows ∧
-      nbe.Known.new input1.env synthetic.Context.LIVE = ok kn ∧
-      StoreInvAt input1.t input1.env kn input1.checks ∧ NameTablesOK input1.env := by
-  obtain ⟨inds, -, ctorsO, header, input1, hindsB, hctorsB, hbh, -, hcb⟩ := add_typed_ok h
+      EnvOK input1.t input1.env ctx rows ∧
+      nbe.Known.new input1.env ctx = Result.ok kn ∧
+      NameTablesOK input1.env := by
+  obtain ⟨inds, -, ctorsO, header, input1, hindsB, hctorsB, hbh, -, hcb, -, -, -⟩ := add_typed_ok h
   obtain ⟨hnames, i0, hi0, hnp, -, hpl, hinp1⟩ := block_header_ok hbh
   obtain ⟨hsc, hok1, hlw1, hinst1, hxL⟩ := (terms_param_levels_steps hpl).ok hokI hlwI hinstI
-  have hxN : ArenaExtends input.t.scope.nodes input1.t.scope.nodes := by rw [hsc]; exact ArenaExtends.refl _
+  have hxN : TermArenasExtend input.t.scope input1.t.scope := by rw [hsc]; exact TermArenasExtend.refl _
   have hev : input1.env = input.env := by rw [hinp1]
-  have hck : input1.checks = input.checks := by rw [hinp1]
-  have hE1 : EnvOK input1.t input.env synthetic.Context.LIVE rows := hEI.grow hxN hlwI.mem hlw1.mem hxL
+  have hck : input1.package_verdicts = input.package_verdicts := by rw [hinp1]
+  have hE1 : EnvOK input1.t input.env ctx rows := hEI.grow hxN hlwI.mem hlw1.mem hxL
   refine ⟨inds, ctorsO, header, input1, hcb, hindsB, hctorsB, by simpa [vec_deref_val] using hnames, ?_, hinp1, hxN, hxL, hok1,
     hlw1, hinst1, by rw [hev]; exact hE1, by rw [hev]; exact hKI,
-    by rw [hev, hck]; exact hstI.terms_grow hF hokI hlwI hEI hE1 hxN hxL, by rw [hev]; exact hntI⟩
+    by rw [hev]; exact hntI⟩
   obtain ⟨tyb, -, -, hp0, -⟩ := hindsB i0 (List.mem_of_getElem? (by simpa [vec_deref_val] using hi0))
   rw [hnp, hp0]
   exact block.params.hBounds

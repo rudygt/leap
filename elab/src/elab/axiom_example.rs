@@ -36,7 +36,8 @@ impl<C: Core> Elab<C> {
         let lctx = self.m.lctx();
         let before = self.aux_decls.len();
         let attrs = self.elab_attr_instances(mods.arg(1).arg(0).arg(1).args())?;
-        let r = self.axiom_type(&d.arg(2), short, &user_univs, &attrs);
+        // A public axiom's type is a signature: elaborated in the public scope, as stock's `withExporting`.
+        let r = self.with_public_def_view(|me| me.axiom_type(&d.arg(2), short, &user_univs, &attrs));
         self.m.set_lctx(lctx);
         self.level_names = saved_univs;
         let (lparams, ty) = r?;

@@ -7,6 +7,7 @@ module
 
 public import Lean.Data.Json.Parser
 public import Std.Data.HashMap.Basic
+public import Metalean.Export.Flags
 
 @[expose] public section
 
@@ -125,25 +126,6 @@ structure HashExpr where
 
 instance : Hashable HashExpr := ⟨fun x => x.expr.cachedHash⟩
 instance : BEq HashExpr := ⟨fun a b => (Expr.beqSpec a.expr b.expr).1⟩
-
-inductive Safety where
-  | safe
-  | «unsafe»
-  | «partial»
-deriving DecidableEq, Repr
-
-inductive Hints where
-  | «opaque»
-  | abbrev
-  | regular (height : Nat)
-deriving DecidableEq, Repr
-
-inductive QuotKind where
-  | type
-  | ctor
-  | lift
-  | ind
-deriving DecidableEq, Repr
 
 structure ConstantDecl where
   name : Name

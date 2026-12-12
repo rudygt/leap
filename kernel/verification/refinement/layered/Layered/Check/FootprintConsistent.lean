@@ -1,3 +1,4 @@
+import Layered.Nbe.FieldExchangeZero
 import Layered.Check.FootprintRestrict
 import Metalean.SetSemantics.Consistency.Arithmetic
 import Metalean.SetSemantics.Consistency.Builtin.False
@@ -265,7 +266,7 @@ private theorem usize_max_ge_2 : 2 ≤ Usize.max := by
   · rw [U64.max_eq]; decide
 
 private def vec0 {α : Type} : alloc.vec.Vec α :=
-  alloc.vec.Vec.from [] (by simp)
+  alloc.vec.Vec.from ([] : List _) (by simp)
 
 private def vec1 {α : Type} (x : α) : alloc.vec.Vec α :=
   alloc.vec.Vec.from [x] (by have := usize_max_ge_2; simp; omega)
@@ -1150,7 +1151,8 @@ private def tr1 : RawOpTrace S0 S1 :=
                       · exact ⟨occBoolFalse, hResBF, hCoBF⟩
                       · exact ⟨occBoolTrue, hResBT, hCoBT⟩⟩,
                     (fun _ => ⟨rfl, fun s c => by fin_cases s; fin_cases c <;> rfl⟩),
-                    (fun c => by fin_cases c <;> exact fun j => Fin.elim0 j),
+                    (fun c => Layered.Nbe.rowFieldExchange_arity_zero (.snoc L₀.hE (.inductive hBlock)) _
+                      (by fin_cases c <;> rfl)),
                     (fun _ => ⟨fun s c f => by fin_cases s; fin_cases c <;> exact Fin.elim0 f,
                       fun s c r => by fin_cases s; fin_cases c <;> exact Fin.elim0 r⟩),
                     ⟨Lvl.zero.succ, rfl, .succ rfl (.zero rfl), .succ .zero⟩⟩),
@@ -1900,7 +1902,7 @@ private theorem usize_max_ge_2 : 2 ≤ Usize.max := by
   · rw [U64.max_eq]; decide
 
 private def vec0 {α : Type} : alloc.vec.Vec α :=
-  alloc.vec.Vec.from [] (by simp)
+  alloc.vec.Vec.from ([] : List _) (by simp)
 
 private def vec1 {α : Type} (x : α) : alloc.vec.Vec α :=
   alloc.vec.Vec.from [x] (by have := usize_max_ge_2; simp; omega)
@@ -2499,10 +2501,8 @@ theorem str_preErasureClosed : PreErasureClosed strTrace strKeep := by
     stateClosed_S2,
     (fun hk => by simp [strKeep, occSorry, occString, occStrOfList] at hk)⟩
 
-/-- **Non-vacuous `String.ofList` witness:** exercises `snocDef.hStrOfList` non-trivially
-(`S2.g.resolve `String.ofList = some nStrOfList`, `S2.g.resolve `String = some nString`) while
-dropping `sorryAx`, proving `WorldAgreesC.reservedBuiltins.string_of_list_ok` in BOTH `R.E'` and
-`R.E`, together with model existence and consistency of `R.E'`. -/
+/-- The fixture's declared `String → String` type denotes the type of its `String.ofList`
+entry in the restricted environment and transports to the full environment. -/
 theorem stringOfList_footprint_witness :
     let R := footprint_structural_restriction strTrace strKeep strSeed' str_preErasureClosed
     strKeep occSorry = false ∧
@@ -2544,9 +2544,9 @@ theorem stringOfList_footprint_witness :
     simp [maskWorld, dropOfKeep, KeepName, S3, resOcc3, resOcc2, strKeep, mkWorld, decl3, decl2, nStrOfList, nSorry]
   have hDeclStr' : (maskWorld S3.W (dropOfKeep S3.resOcc strKeep)).decl nString = some dString := by
     simp [maskWorld, dropOfKeep, KeepName, S3, resOcc3, resOcc2, resOcc1, strKeep, mkWorld, decl3, decl2, decl1, nString, nStrOfList, nSorry]
-  obtain ⟨rcO', _, _, _, hcoO', _, _, _, hdenO', _⟩ := R.hAgrees'.declSound nStrOfList dStrOfList occStrOfList hDeclOfL' hResOfL'
+  obtain ⟨rcO', _, tyO', _, hcoO', hReadTy, _, _, hdenO', _⟩ := R.hAgrees'.declSound nStrOfList dStrOfList occStrOfList hDeclOfL' hResOfL'
   have hcoO'1 : R.B'.coord occStrOfList = some rcO' := hcoO'
-  obtain ⟨ofL', hdenOfL', _⟩ := hdenO' (ℓ := 0) List.nil rfl
+  obtain ⟨ofL', hdenOfL', hTyInst⟩ := hdenO' (ℓ := 0) List.nil rfl
   have hSupOfL' : R.B'.support `String.ofList = some occStrOfList := by
     rw [R.hSupportEq']
     change supportOf gen2 (maskWorld S3.W (dropOfKeep S3.resOcc strKeep)) R.B'.resolve `String.ofList = some occStrOfList
@@ -2556,10 +2556,31 @@ theorem stringOfList_footprint_witness :
   have hLitOfL' : litC R.E' R.B' `String.ofList List.nil = some ofL' := by
     simp only [litC, Bind.bind, hSupOfL', hcoO'1, Option.bind_some]
     exact hdenOfL'
-  obtain ⟨strT', A', hLitStr', hTyOfL'⟩ := R.hAgrees'.reservedBuiltins.2.2.2.2 ofL' hLitOfL'
-  have hLitOfLFull : litC R.E R.B `String.ofList List.nil = some (ofL'.mapHead R.ι.toHeadRen) :=
-    litC_mapHead R.hSub.toEnvMap R.hBMap hLitOfL'
-  obtain ⟨strT, A, hLitStrFull, hTyOfLFull⟩ := R.hAgrees.reservedBuiltins.2.2.2.2 _ hLitOfLFull
+  have hPi := R.hAgrees'.nodesAgree eStrOfListTy (.Pi eString eString) rfl
+  have hConst := R.hAgrees'.nodesAgree eString (.Const nString none) rfl
+  obtain ⟨A', cod, rfl, _, hCod⟩ := exprDenotes_pi_inv hPi hReadTy
+  obtain ⟨occ, rc, strT', hRes, hCo, hDen, rfl⟩ := exprDenotes_const_nil_inv hConst rfl hCod
+  rw [hResStr'] at hRes
+  cases hRes
+  have hSupStr' : R.B'.support `String = some occString := by
+    rw [R.hSupportEq']
+    change supportOf gen2 (maskWorld S3.W (dropOfKeep S3.resOcc strKeep)) R.B'.resolve `String = some occString
+    simp [supportOf, gen2, hDeclStr', dString, hResStr']
+  have hLitStr' : litC R.E' R.B' `String List.nil = some strT' := by
+    change R.B'.coord occString = some rc at hCo
+    simpa only [litC, Bind.bind, hSupStr', hCo, Option.bind_some] using hDen
+  have hTyOfL' : R.E'[.nil] ⊢ ofL' : .forallE A' strT'.wk := by
+    have hId : (fun i : Param 0 => (List.nil : List (Level 0))[i.val]'(by exact i.elim0)) = Level.param :=
+      funext fun i => i.elim0
+    change R.E'[.nil] ⊢ ofL' : Expr.instL (fun i : Param 0 => (List.nil : List (Level 0))[i.val]'(by exact i.elim0)) (.forallE A' strT'.wk) at hTyInst
+    rw [hId] at hTyInst
+    exact (Expr.instL_param (ℓ := 0) (.forallE A' strT'.wk)) ▸ hTyInst
+  have hLitOfLFull := litC_mapHead R.hSub.toEnvMap R.hBMap hLitOfL'
+  have hLitStrFull := litC_mapHead R.hSub.toEnvMap R.hBMap hLitStr'
+  have hTyOfLFull := defeq_mapHead R.hSub.toEnvMap hTyOfL'
+  change R.E[.nil] ⊢ ofL'.mapHead R.ι.toHeadRen :
+    .forallE (A'.mapHead R.ι.toHeadRen) (strT'.wk.mapHead R.ι.toHeadRen) at hTyOfLFull
+  rw [Expr.mapHead_wk] at hTyOfLFull
   -- Discharge `PreModeledOn R.pre'` cleanly via `preModeledOn_of_entriesCovered`:
   obtain ⟨rcS', _, _, _, hcoS', _, _, _, _, _, hIndS', _, _, _⟩ := R.hAgrees'.declSound nString dString occString hDeclStr' hResStr'
   obtain ⟨ιS, ηS', sS', _, hrcS', _, hnpS, hniS, hnsS, ⟨hctS, _⟩, hrecS, _, _, ⟨_, hnlS, _, _⟩⟩ :=
@@ -2615,7 +2636,7 @@ theorem stringOfList_footprint_witness :
   obtain ⟨m', hCon', hNoFalse', _, _, _⟩ :=
     footprint_relative_soundness_and_consistency strTrace strKeep strSeed' str_preErasureClosed punitModel hSupp'
   exact ⟨hDropSorry, hResSorryNone, hResOfL', ⟨ofL', strT', A', hLitOfL', hLitStr', hTyOfL'⟩,
-    ⟨ofL'.mapHead R.ι.toHeadRen, strT, A, hLitOfLFull, hLitStrFull, hTyOfLFull⟩, ⟨m', hCon', hNoFalse'⟩⟩
+    ⟨_, _, _, hLitOfLFull, hLitStrFull, hTyOfLFull⟩, ⟨m', hCon', hNoFalse'⟩⟩
 
 end StringOfListWitness
 
@@ -4180,7 +4201,7 @@ private def tr1 : RawOpTrace S0 S1 :=
                      have hj0 : j = 0 := by simp [vec1] at hj; omega
                      subst hj0; exact ⟨occEqRefl, hResRefl, hCoRefl⟩⟩,
                    (fun _ => ⟨rfl, fun s c => by fin_cases s; fin_cases c; rfl⟩),
-                   (fun c => by fin_cases c; exact fun f => Fin.elim0 f),
+                   (fun c => Layered.Nbe.rowFieldExchange_arity_zero hE₁ _ (by fin_cases c; rfl)),
                    (fun hne => (hne rfl).elim),
                    ⟨Lvl.zero, rfl, .zero rfl, .zero⟩⟩),
                (fun _ _ _ hk => by cases hk), (fun _ _ _ _ _ _ _ hk => by cases hk), (fun _ hk => by cases hk)⟩

@@ -21,7 +21,7 @@ core_component_body Proof.Core.structure_eta
 core_component_body Proof.Core.proof_only_structure_loop
 core_component_body Proof.Core.proof_only_structure
 core_component_body Proof.Core.fields_are_proofs
-core_component_body Proof.Core.fields_are_proofs.closure.Insts.CoreOpsFunctionFnOncePairMut3EngineVResultBoolFailure.call_once
+core_component_body Proof.Core.fields_are_proofs.closure.Insts.CoreOpsFunctionFnOncePairMut3EngineVResultBoolFail.call_once
 core_component_body Proof.Core.major_premise_loop
 core_component_body Proof.Core.major_premise
 core_component_body Proof.Core.same_family_instance_loop

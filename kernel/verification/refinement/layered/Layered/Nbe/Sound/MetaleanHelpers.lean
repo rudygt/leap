@@ -767,6 +767,49 @@ theorem CEnvRepOn.wk_snoc_rigid {W : World} {L : LogicalWorld} {n : Nat}
     hΓ.var (Fin.last n)
   exact hσw.push (RepC.rigidVar hdxB hdx) ⟨_, hvar⟩
 
+/-- `ExprDenotes` reads only cells of `nodes`, so it survives extending them. -/
+theorem _root_.Leap.EndStatement.ExprDenotes.mono_nodes {ζ : Sigs} {E : Env ζ} {K : HeadRuleSet ζ}
+    {pre : Metalean.Checker.Value.punitEnv.as ⟶ E.as} {B : BindingTable E pre}
+    {nodes nodes' : Nat → Option expr_ast.Node} {levels : Nat → Option level_ast.Univ}
+    {ps : List Std.U32} {hnodup : ps.Nodup}
+    (hn : ∀ i x, nodes i = some x → nodes' i = some x)
+    {n m : Nat} {Ξ : LocalTele ζ ps.length n m} {φ : Std.U32 → Option (Var n)} {e : Std.U32}
+    {t : Expr ζ ps.length n} (h : ExprDenotes E K B nodes levels ps hnodup Ξ φ e t) :
+    ExprDenotes E K B nodes' levels ps hnodup Ξ φ e t := by
+  induction h with
+  | bound hlt hc => exact .bound hlt (hn _ _ hc)
+  | free hc hv => exact .free (hn _ _ hc) hv
+  | sort hc hu => exact .sort (hn _ _ hc) hu
+  | const hc hr hco hus hd => exact .const (hn _ _ hc) hr hco hus hd
+  | app hc _ _ ih1 ih2 => exact .app (hn _ _ hc) ih1 ih2
+  | lam hc _ _ ih1 ih2 => exact .lam (hn _ _ hc) ih1 ih2
+  | pi hc _ _ ih1 ih2 => exact .pi (hn _ _ hc) ih1 ih2
+  | letE hc _ _ _ ih1 ih2 ih3 => exact .letE (hn _ _ hc) ih1 ih2 ih3
+  | natLit hc hl => exact .natLit (hn _ _ hc) hl
+  | strLit hc hl => exact .strLit (hn _ _ hc) hl
+  | proj hc hr hco hd hu hlt hf _ hty hst htp ih =>
+    exact .proj (hn _ _ hc) hr hco hd hu hlt hf ih hty hst htp
+
+/-- `ExprProjTeleOK` reads only cells of `nodes`, so it survives extending them. -/
+theorem ExprProjTeleOK.mono_nodes {ζ : Sigs} {E : Env ζ}
+    {pre : Metalean.Checker.Value.punitEnv.as ⟶ E.as} {B : BindingTable E pre}
+    {nodes nodes' : Nat → Option expr_ast.Node}
+    (hn : ∀ i x, nodes i = some x → nodes' i = some x)
+    {ℓ n : Nat} {e : Std.U32} {t : Expr ζ ℓ n} (h : ExprProjTeleOK E B nodes e t) :
+    ExprProjTeleOK E B nodes' e t := by
+  induction h with
+  | bound hc => exact .bound (hn _ _ hc)
+  | free hc => exact .free (hn _ _ hc)
+  | sort hc => exact .sort (hn _ _ hc)
+  | const hc => exact .const (hn _ _ hc)
+  | natLit hc => exact .natLit (hn _ _ hc)
+  | strLit hc => exact .strLit (hn _ _ hc)
+  | app hc _ _ ih1 ih2 => exact .app (hn _ _ hc) ih1 ih2
+  | lam hc _ _ ih1 ih2 => exact .lam (hn _ _ hc) ih1 ih2
+  | pi hc _ _ ih1 ih2 => exact .pi (hn _ _ hc) ih1 ih2
+  | letE hc _ _ _ ih1 ih2 ih3 => exact .letE (hn _ _ hc) ih1 ih2 ih3
+  | proj hc hr hco hd hu hlt hf _ hp ih => exact .proj (hn _ _ hc) hr hco hd hu hlt hf ih hp
+
 end Layered.Nbe
 
 namespace Layered.Nbe.Sound

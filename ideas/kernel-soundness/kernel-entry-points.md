@@ -1,5 +1,7 @@
 # An entry-point contract for the incremental kernel
 
+**Scope.** This page proposes a contract for the kernel's incremental interface: an abstract state, an invariant over arbitrary call sequences, and what each returned call lets its caller conclude. It reads the kernel at the revisions named under "Builds on". It is not the kernel's end statement, which is `kernel_sound` in [kernel-end-statement-leap.md](kernel-end-statement-leap.md), and it is not the plan of the proof, which is [stateful-layer-plan.md](stateful-layer-plan.md). Its open questions, its proposed changes to the Rust entry points, its list of statements to take from the paused proof and its comparison of the kernel README with the code are about those revisions; none of them is a step of the plan.
+
 ## Goals
 
 Goal 1, fast building and checking, and goal 5, the formal theory of Lean. The kernel's proof should cover the entry points the leap stack calls: a long-lived `parse::Input` that is declared into, flushed, checkpointed, rolled back and queried, and that loads and writes module sections and snapshots. After every returned call, including a refusal, a rollback and a publication, it should be stated what the caller can conclude. Each surviving fresh safe declaration should have a derivation at its predecessor. Each imported declaration should carry the evidence on which its acceptance depends.

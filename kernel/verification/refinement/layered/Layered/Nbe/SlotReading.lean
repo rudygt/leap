@@ -8,7 +8,7 @@ Lifted from `origin/kernel-proof@163810d336:Proof/Nbe/SlotReading.lean` (197 old
 updated for extraction pin `9f5a5d8b4d` and zero `ConLeche` dependency:
 - Flat spines (`nbe.Spine` + `s.spine_args`) replace linked `nbe.SpineNode` / `nbe.Elim` / `CElim`;
 - `nbe.Head.Proj` / `CHead.proj` replaces `nbe.Head.Str` / `CHead.str` and `CElim.proj`;
-- `EnvCore` adds `base` and `Reads` adds `dense` for dense-collapsed frames (`nbe.is_dense_frame`);
+- `EnvCore` decodes each node’s tagged `link` into the frame word `frameWord` (`NONE` for cons/root, `DENSE_FRAME_MASK ||| start` for dense, `start` for sparse) and its `base`, and `Reads` adds `dense` for dense-collapsed frames (`nbe.is_dense_frame`);
 - `LvlReads`, `SubstReads`, and `NatAt` read directly from `arenaCell s.u.levels`, `Std.U32`
   parameter IDs, and `BigUint.val` without `ConLeche`.
 -/
@@ -50,12 +50,24 @@ structure Rd where
   s : nbe.Store
   environment : env.Environment
 
-/-- The portion of the frame-value vector addressed by an inlined sparse environment frame. -/
+/-- The portion of the frame-value store addressed by a sparse environment frame.
+When `mask` has a single set bit (`mask = 2 ^ i`), the value lives inline in `inlineVal`
+(`EnvNode.value`) with no `frame_values` entry; otherwise values live at `start + bitsBelow`. -/
 structure FrameRegion where
   mask : U64
   start : U32
+  inlineVal : nbe.V
 
-def FrameRegion.ofNode (node : nbe.EnvNode) : FrameRegion := ⟨node.presence, node.frame_start⟩
+/-- The frame word an environment node's tagged `link` denotes (`nbe.rs` `EnvNode`): `NONE` for a
+cons or root node (`link < ENV_PRUNED`), `DENSE_FRAME_MASK ||| start` for a dense frame
+(`ENV_DENSE` set), and `start` for a sparse frame, where `start = link &&& ENV_LINK_MASK`. -/
+def frameWord (link : U32) : U32 :=
+  if link.val < 2 ^ 30 then nbe.NONE
+  else if (link &&& DENSE_FRAME_MASK) ≠ 0#u32 then DENSE_FRAME_MASK ||| (link &&& 0x3fffffff#u32)
+  else link &&& 0x3fffffff#u32
+
+def FrameRegion.ofNode (node : nbe.EnvNode) : FrameRegion :=
+  ⟨node.presence, frameWord node.link, node.value⟩
 
 /-- Direct semantic evaluation of a `level_ast.Univ` arena cell to `Lvl` (no `ConLeche`). -/
 inductive LvlEval (levels : Nat → Option level_ast.Univ) : Std.U32 → Lvl → Prop where
@@ -82,10 +94,10 @@ structure EnvCore where
   base : nbe.EnvId
   presence : U64
 
-def EnvCore.region (node : EnvCore) : FrameRegion := ⟨node.presence, node.frame_start⟩
+def EnvCore.region (node : EnvCore) : FrameRegion := ⟨node.presence, node.frame_start, node.value⟩
 
 def EnvCore.ofNode (node : nbe.EnvNode) : EnvCore :=
-  ⟨node.parent, node.value, node.len, node.subst, node.frame_start, node.base, node.presence⟩
+  ⟨node.parent, node.value, node.len, node.subst, frameWord node.link, node.link, node.presence⟩
 
 def envAt (R : Rd) (e : nbe.EnvId) : Option EnvCore :=
   (R.s.envs.val[e.val]?).map EnvCore.ofNode
@@ -129,9 +141,11 @@ end Rd
 /-- The number of set bits of `m` below bit `i`: a pruned frame's offset for variable `i`. -/
 def bitsBelow (m i : Nat) : Nat := ((List.range i).filter (m.testBit ·)).length
 
-/-- The value a pruned sparse frame stores for variable `i`. -/
+/-- The value a pruned sparse frame stores for variable `i`: inline in `inlineVal`
+when `mask` is the singleton `2 ^ i`, otherwise in `s.frame_values`. -/
 def frameValue (s : nbe.Store) (fr : FrameRegion) (i : Nat) : Option nbe.V :=
-  s.frame_values.val[fr.start.val + bitsBelow fr.mask.val i]?
+  if fr.mask.val = 2 ^ i then some fr.inlineVal
+  else s.frame_values.val[fr.start.val + bitsBelow fr.mask.val i]?
 
 /-- The value a dense-collapsed frame stores for variable `i`. -/
 def denseFrameValue (s : nbe.Store) (frameStart : U32) (i : Nat) : Option nbe.V :=
@@ -200,6 +214,7 @@ inductive Reads (R : Rd) : (k : RKind) → k.Handle → k.Code → Prop
         denseFrameValue R.s node.frame_start i = some (vs[i]'hi)) →
       (∀ (i : Nat) (hi : i < vs.length),
         Reads R .val (vs[i]'hi) (vals[i]'(hlen ▸ hi))) →
+      node.frame_start.val - DENSE_FRAME_MASK.val + node.len.val < DENSE_FRAME_MASK.val →
       Reads R .env env (.mk f (vals.map some))
   | frame {env node fr f cells} : R.envAt env = some node →
       node.frame_start ≠ nbe.NONE →

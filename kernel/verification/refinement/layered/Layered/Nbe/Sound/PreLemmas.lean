@@ -431,15 +431,11 @@ theorem footprintClosed {W : World} {g : GenContextC} (hkm : GenKnownMatch W g) 
     · cases CValNames.of_named holN hx
       exact .ofSpelling ⟨`String.ofList, fixed_mem_string_of_list, hkm.string_of_list ▸ hwrap.1⟩
     · exact (ihL x hx).of_sub (fun y hy => by rcases hy with hy | hy; exact .inl hy; cases hy)
-  | stringIO hst hstN =>
+  | stringIO hst hstN _ =>
     intro c hc
     cases CValNames.of_named hstN hc
     exact .ofSpelling ⟨`String, fixed_mem_string, hkm.string ▸ hst.1⟩
   | stringFullSchema hst hstN _ =>
-    intro c hc
-    cases CValNames.of_named hstN hc
-    exact .ofSpelling ⟨`String, fixed_mem_string, hkm.string ▸ hst.1⟩
-  | stringFull _ hst hstN _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
     intro c hc
     cases CValNames.of_named hstN hc
     exact .ofSpelling ⟨`String, fixed_mem_string, hkm.string ▸ hst.1⟩

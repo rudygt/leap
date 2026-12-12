@@ -58,13 +58,8 @@ theorem universeArgs_same_loop_spec
     · simp only [hne, Bool.false_eq_true, ↓reduceIte] at h2
       have heqAt : a.val[i.val]'hltNat = b.val[i.val]'(by omega) :=
         UScalar.eq_of_val_eq (by simpa using hne)
-      obtain ⟨i', hi', hrec⟩ := bind_eq_ok h2
-      have hi'Val : i'.val = i.val + 1 := by
-        have hs := UScalar.add_equiv i 1#usize
-        rw [hi'] at hs
-        simp only [Result.match.ok] at hs
-        exact hs.2.1
-      have hih := ih i' s (by omega) hrec
+      have hi'Val := Models.usize_wrapping_succ_val i hltNat (alloc.vec.Vec.len_ineq a)
+      have hih := ih _ s (by omega) h2
       rw [hih]
       constructor
       · intro hall k hk hge

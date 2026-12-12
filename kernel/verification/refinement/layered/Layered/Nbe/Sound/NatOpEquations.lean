@@ -18,7 +18,7 @@ structure `Decidable` via `Metalean.Checker.Acceleration.Decide.Reduces`:
    `natGcd_eq` (`Nat.gcd`), `natBitwise_eq`, `natLand_eq` (`Nat.land`), `natLor_eq` (`Nat.lor`),
    and `natXor_eq` (`Nat.xor`).
 4. **End-to-end `WorldAgreesC.nativeSound` discharge** (`litN_defeq_natLit`,
-   `nativeSound_of_all_natOpEq`) covering all 14 `nbe.NatOp` variants.
+   `nativeSound_of_all_natOpEq`) covering all 14 `native.Op` variants.
 -/
 
 set_option autoImplicit false
@@ -1103,7 +1103,7 @@ private theorem op2_congr_litN {ζ : Sigs} {E : Env ζ}
   exact h2.trans hOpEq
 
 /-- **Complete 14-op discharge of `WorldAgreesC.nativeSound`:**
-once `Nat`/`Bool` literals denote their `Metalean` heads and every authorized `nbe.NatOp`
+once `Nat`/`Bool` literals denote their `Metalean` heads and every authorized `native.Op`
 definition satisfies `NatOpEq` (for the 12 `Nat`-valued ops, including `div`, `mod`, `gcd`,
 `land`, `lor`, `xor`, `shiftRight`) or `BoolOpEq` (for `beq`, `ble`), the entire
 `WorldAgreesC.nativeSound` obligation holds unconditionally. -/

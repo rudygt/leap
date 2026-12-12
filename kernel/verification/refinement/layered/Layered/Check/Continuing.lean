@@ -25,7 +25,7 @@ theorem checker_continuing_inv {W : World} {G : Ghost} {t : term.Terms} {ev : en
     (hopen : ∀ (lid : Nat) (l : LocalCode), G.locals s.context.val lid = some l →
       ∃ tyExpr, locals.val[l.index]? = some (tyExpr, l.value) ∧
         Evidence W G.locals (.dependent s.context.val) (.eval CEnv.empty tyExpr l.ty))
-    (h : check.Checker.continuing t ev ctx s params unsafe_ locals lbs = ok ck)
+    (h : check.Checker.continuing t ev ctx s params unsafe_ locals lbs = Result.ok ck)
     (hw : WorldMatches W ck.en) :
     ∃ (G' : Ghost) (Δ : Ctx), Inv W G' Δ ck.en ∧ StoreInv W G' ck.en.s ev ∧ G'.locals = G.locals ∧
       ck.en.s.context = s.context ∧ Δ.context = s.context.val ∧ Δ.locals = G.locals s.context.val ∧

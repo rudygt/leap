@@ -5,7 +5,7 @@ import Layered.Nbe.TableHas
 # Application Spines
 
 `small_args::Arguments` (`small_args.rs`) holds up to eight handles inline and spills to a vector;
-`argsVal` is the sequence it holds. `Terms::spine` (`verified_structural.rs:72-100`) returns the
+`argsVal` is the sequence it holds. `Terms::spine` (`verified_structural.rs:47-56`) returns the
 head of an application and its arguments in order, which on the decoded term is `RawTerm.spine`.
 -/
 
@@ -63,12 +63,9 @@ private theorem array_index_mut_prefix {data : Array U32 8#usize} {m : Usize} {s
     exact take_setSlice_zero _ _ (by rw [hs', array8_len]; exact hm)
   · simp at h
 
-theorem usize_add_one {i i' : Usize} (h : i + 1#usize = ok i') : i'.val = i.val + 1 := by
-  have hadd : UScalar.add i 1#usize = ok i' := h
-  unfold UScalar.add UScalar.tryMk UScalar.tryMkOpt at hadd
-  split at hadd
-  · cases Result.ok_injective hadd; rfl
-  · simp at hadd
+private theorem inline_max : 8 ≤ Usize.max := by
+  change (8#usize).val ≤ Usize.max
+  scalar_tac
 
 theorem args_new {a : small_args.Arguments} (h : small_args.Arguments.new = ok a) :
     ArgsOK a ∧ argsVal a = [] := by
@@ -93,7 +90,10 @@ private theorem spilled_loop_val {data : Array U32 8#usize} :
       unfold Array.index_usize at hx
       split at hx <;> simp_all
     have hv' := Layered.Nbe.vec_push hv
-    have hi2' : i2.val = i.val + 1 := usize_add_one hi2
+    simp only [lift] at hi2
+    have hi2' : i2.val = i.val + 1 := by
+      rw [← Result.ok_injective hi2]
+      exact Leap.Refinement.Models.usize_wrapping_succ_val i hlt' inline_max
     rw [ih _ _ _ h (by rw [hi2']; omega), hv', hi2', List.append_assoc]
     congr 1
     rw [List.drop_eq_getElem_cons (i := i.val) (l := data.val) (by rw [array8_len]; omega)]
@@ -121,7 +121,10 @@ theorem args_push {a a' : small_args.Arguments} {v : U32} (hok : ArgsOK a)
       obtain ⟨data1, hd, h⟩ := bind_eq_ok h
       obtain ⟨length1, hl, h⟩ := bind_eq_ok h
       cases Result.ok_injective h
-      have hl' : length1.val = length.val + 1 := usize_add_one hl
+      simp only [lift] at hl
+      have hl' : length1.val = length.val + 1 := by
+        rw [← Result.ok_injective hl]
+        exact Leap.Refinement.Models.usize_wrapping_succ_val length hlt' inline_max
       have hd' : data1.val = data.val.set length.val v := by
         unfold Array.update at hd
         split at hd
@@ -241,74 +244,80 @@ private theorem forall2_append {α β : Type} {R : α → β → Prop} :
   | _, _, _, _, .nil, h => h
   | _, _, _, _, .cons a h1, h2 => .cons a (forall2_append h1 h2)
 
-private theorem rtd_not_app {nodes : verified_arena.Arena expr_ast.Node} {e : U32} {raw : RawTerm}
-    {n : expr_ast.Node} (hr : RawTermDenotes (arenaCell nodes) e raw) (hc : arenaCell nodes e.val = some n)
-    (hn : ∀ f a, n ≠ .App f a) : RawTerm.spine raw = (raw, []) := by
+/-- A handle whose term cell is an application views as that application. -/
+private theorem view_node_app_of_cell {sc : scope_backend.Storage} {e f a : U32}
+    {nv : scope_backend.NodeView} (h : scope_backend.Storage.view_node sc e = ok nv)
+    (hc : termCell sc e.val = some (.App f a)) : nv = .App f a := by
+  unfold scope_backend.Storage.view_node scope_backend.Storage.view_packed
+    scope_backend.PackedNode.decode_view at h
+  simp only [lift, bind_ok] at h
+  obtain ⟨p, hp, h⟩ := bind_eq_ok h
+  have hcell : arenaCell sc.packed e.val = some p := by
+    have := arenaCell_of_index (α := scope_backend.PackedNode) hp
+    rwa [cast_usize_val] at this
+  rw [termCell_eq, hcell, Option.bind_some] at hc
+  unfold packedTerm at hc
+  cases hk : p.kind <;> simp only [hk] at hc h
+  case App =>
+    cases Result.ok_injective h
+    cases hc
+    rfl
+  all_goals simp [Option.bind_eq_some_iff] at hc
+
+private theorem rtd_not_app {sc : scope_backend.Storage} {e : U32} {raw : RawTerm}
+    {nv : scope_backend.NodeView} (hr : RawTermDenotes (termCell sc) e raw)
+    (hv : scope_backend.Storage.view_node sc e = ok nv)
+    (hn : ∀ f a, nv ≠ .App f a) : RawTerm.spine raw = (raw, []) := by
   cases hr with
-  | app hc' _ _ => rw [hc] at hc'; cases hc'; exact absurd rfl (hn _ _)
+  | app hc' _ _ => exact absurd (view_node_app_of_cell hv hc') (hn _ _)
   | _ => rfl
 
-private theorem spine_loop_spec {nodes : verified_arena.Arena expr_ast.Node} (hw : InMemoryArenaWF nodes) :
+private theorem spine_loop_spec {sc : scope_backend.Storage} :
     ∀ (head : U32) (args : small_args.Arguments) res,
-      verified_structural.spine_loop nodes head args = ok res → ArgsOK args →
-      ∀ (raw : RawTerm) (rargs : List RawTerm), RawTermDenotes (arenaCell nodes) head raw →
-        List.Forall₂ (RawTermDenotes (arenaCell nodes)) (argsVal args) rargs →
-        ArgsOK res.2 ∧ RawTermDenotes (arenaCell nodes) res.1 (RawTerm.spine raw).1 ∧
-          List.Forall₂ (RawTermDenotes (arenaCell nodes)) (argsVal res.2)
+      verified_structural.spine_loop head sc args = ok res → ArgsOK args →
+      ∀ (raw : RawTerm) (rargs : List RawTerm), RawTermDenotes (termCell sc) head raw →
+        List.Forall₂ (RawTermDenotes (termCell sc)) (argsVal args) rargs →
+        ArgsOK res.2 ∧ RawTermDenotes (termCell sc) res.1 (RawTerm.spine raw).1 ∧
+          List.Forall₂ (RawTermDenotes (termCell sc)) (argsVal res.2)
             (rargs ++ (RawTerm.spine raw).2.reverse) := by
   partial_induct verified_structural.spine_loop
   intro loop ih head args res h hok raw rargs hr hargs
   beta_reduce at h
-  simp only [lift, bind_ok] at h
-  obtain ⟨n, hn, h⟩ := bind_eq_ok h
-  have hc := arena_index_cell hw hn
-  rw [cast_usize_val] at hc
-  obtain ⟨b, hb, h⟩ := bind_eq_ok h
-  split at h
-  · rename_i hbt
-    rw [hn, bind_ok] at h
-    cases n with
-    | App f a =>
-      dsimp only at h
-      obtain ⟨args1, hpush, h⟩ := bind_eq_ok h
-      obtain ⟨hok1, hv1⟩ := args_push hok hpush
-      cases hr with
-      | app hc' hf ha =>
-        rw [hc] at hc'
-        cases hc'
-        obtain ⟨h1, h2, h3⟩ := ih _ _ _ h hok1 _ (rargs ++ [_]) hf
-          (by rw [hv1]; exact forall2_append hargs (.cons ha .nil))
-        refine ⟨h1, h2, ?_⟩
-        simpa [RawTerm.spine] using h3
-      | _ => rename_i hc'; rw [hc] at hc'; cases hc'
-    | _ =>
-      simp at hb
-      subst hb
-      cases hbt
-  · rename_i hbf
+  obtain ⟨nv, hnv, h⟩ := bind_eq_ok h
+  cases nv with
+  | App f a =>
+    have hc : termCell sc head.val = some (.App f a) := view_node_spec hnv
+    dsimp only at h
+    obtain ⟨args1, hpush, h⟩ := bind_eq_ok h
+    obtain ⟨hok1, hv1⟩ := args_push hok hpush
+    cases hr with
+    | app hc' hf ha =>
+      rw [hc] at hc'
+      cases hc'
+      obtain ⟨h1, h2, h3⟩ := ih _ _ _ h hok1 _ (rargs ++ [_]) hf
+        (by rw [hv1]; exact forall2_append hargs (.cons ha .nil))
+      refine ⟨h1, h2, ?_⟩
+      simpa [RawTerm.spine] using h3
+    | _ => rename_i hc'; rw [hc] at hc'; cases hc'
+  | _ =>
     cases Result.ok_injective h
-    have hnot : ∀ f a, n ≠ .App f a := by
-      rintro f a rfl
-      simp at hb
-      exact hbf hb
-    rw [rtd_not_app hr hc hnot]
+    rw [rtd_not_app hr hnv (by intro _ _ h; cases h)]
     exact ⟨hok, hr, by simpa using hargs⟩
 
 /-- `Terms::spine` returns the head of the decoded application and handles of its arguments in
 order. -/
 theorem terms_spine_spec {t : term.Terms} {e h : U32} {args : small_args.Arguments} {raw : RawTerm}
-    (hw : InMemoryArenaWF t.scope.nodes) (hr : RawTermDenotes (arenaCell t.scope.nodes) e raw)
+    (hr : RawTermDenotes (termCell t.scope) e raw)
     (hs : term.Terms.spine t e = ok (h, args)) :
-    ArgsOK args ∧ RawTermDenotes (arenaCell t.scope.nodes) h (RawTerm.spine raw).1 ∧
-      List.Forall₂ (RawTermDenotes (arenaCell t.scope.nodes)) (argsVal args) (RawTerm.spine raw).2 := by
-  unfold term.Terms.spine term.Terms.Insts.CoreOpsDerefDerefStorage.deref verified_structural.spine at hs
-  simp only [bind_ok] at hs
+    ArgsOK args ∧ RawTermDenotes (termCell t.scope) h (RawTerm.spine raw).1 ∧
+      List.Forall₂ (RawTermDenotes (termCell t.scope)) (argsVal args) (RawTerm.spine raw).2 := by
+  unfold term.Terms.spine verified_structural.spine at hs
   obtain ⟨a0, ha0, hs⟩ := bind_eq_ok hs
   obtain ⟨hok0, hv0⟩ := args_new ha0
   obtain ⟨⟨h1, a1⟩, hl, hs⟩ := bind_eq_ok hs
   obtain ⟨a2, hrev, hs⟩ := bind_eq_ok hs
   obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hs)
-  obtain ⟨hok1, hh, hargs⟩ := spine_loop_spec hw _ _ _ hl hok0 raw [] hr (by rw [hv0]; exact .nil)
+  obtain ⟨hok1, hh, hargs⟩ := spine_loop_spec _ _ _ hl hok0 raw [] hr (by rw [hv0]; exact .nil)
   obtain ⟨hok2, hv2⟩ := args_reverse hok1 hrev
   refine ⟨hok2, hh, ?_⟩
   rw [hv2]

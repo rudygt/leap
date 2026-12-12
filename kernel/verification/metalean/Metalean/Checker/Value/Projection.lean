@@ -2769,7 +2769,7 @@ theorem of_allRecAllowed {ζ : Sigs} {E : Env ζ} {ℓ : Nat} {ι : IndSig}
             rfl
         change E[_] ⊢ _ : canonicalOrdProjMotive E η ηU s c hi ls Subst.id (prior.castLE g.isLt.le) at hgt
         rwa [htyEq] at hgt
-      have hmtRaw := ((hB.ordinary s c g).typeExact.instLevel ls).substitution hσ
+      have hmtRaw := ((hB.ordinary s c g).instLevel ls).substitution hσ
       have hmotive : E[(E.get η).block.params{ls}.snoc (.ind η s ls Subst.id hi.elim)] ⊢
           canonicalOrdProjMotive E η ηU s c hi ls Subst.id g :
           .sort (((E.get η).block.ctors s c).ordinary g).level{ls} := by

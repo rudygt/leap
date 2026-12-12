@@ -55,11 +55,11 @@ private theorem vec_index_mut_usize_spec' {α : Type} {v : alloc.vec.Vec α} {i 
 theorem step_closure_step {W : World} {fs : Proof.Core.Functions}
     (hc : CoreContract W fs) :
     StepClosureSpec W
-      (Proof.Core.step.closure.Insts.CoreOpsFunctionFnOnceTupleMut6EngineResultOptionVFailure.call_once
+      (Proof.Core.step.closure.Insts.CoreOpsFunctionFnOnceTupleMut6EngineResultOptionVFail.call_once
         (Proof.Core.body fs)) := by
-  rw [Proof.Core.step.closure.Insts.CoreOpsFunctionFnOnceTupleMut6EngineResultOptionVFailure.call_once.eq_body]
+  rw [Proof.Core.step.closure.Insts.CoreOpsFunctionFnOnceTupleMut6EngineResultOptionVFail.call_once.eq_body]
   intro G Δ en en' hd sp v whnfFlag a r hinv hsv hread hbel hallow h
-  core_opaque dsimp only [Proof.Core.step.closure.Insts.CoreOpsFunctionFnOnceTupleMut6EngineResultOptionVFailure.call_once.body] at h
+  core_opaque dsimp only [Proof.Core.step.closure.Insts.CoreOpsFunctionFnOnceTupleMut6EngineResultOptionVFail.call_once.body] at h
   cases hread with
   | neutral hv hh hspR =>
     rw [hsv] at hv; cases hv
@@ -103,7 +103,7 @@ theorem step_closure_step {W : World} {fs : Proof.Core.Functions}
           cases r0 with
           | Err e0 =>
             obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-            exact ⟨G1, hp1, trivial⟩
+            exact ⟨G1, hp1, (by receipt)⟩
           | Ok val =>
             obtain ⟨h0, hvalR, hsc0, hu0, hev0⟩ := hevOut
             have hrootOrig1 : G1.handles.env nbe.ROOT = .independent :=
@@ -129,7 +129,7 @@ theorem step_closure_step {W : World} {fs : Proof.Core.Functions}
             | Err e0 =>
               unfold core.result.Result.map at hr2
               cases Result.ok_injective hr2
-              exact ⟨G2, hp12, trivial⟩
+              exact ⟨G2, hp12, (by receipt)⟩
             | Ok out =>
               unfold core.result.Result.map core.option.Option.Some.Insts.CoreOpsFunctionFnOnceTupleTOption
                 core.option.Option.Some.Insts.CoreOpsFunctionFnOnceTupleTOption.call_once at hr2
@@ -168,7 +168,7 @@ theorem step_closure_step {W : World} {fs : Proof.Core.Functions}
         cases r0 with
         | Err e0 =>
           obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h0)
-          exact ⟨G1, hp1, trivial⟩
+          exact ⟨G1, hp1, (by receipt)⟩
         | Ok val =>
           obtain ⟨vrecv', hvalR, hscW, huW, hwhEv⟩ := hwhOut
           obtain ⟨b1, _, h1⟩ := bind_eq_ok h0
@@ -206,7 +206,7 @@ theorem step_closure_step {W : World} {fs : Proof.Core.Functions}
             cases r1 with
             | Err e0 =>
               obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h3)
-              exact ⟨G2, hp12, trivial⟩
+              exact ⟨G2, hp12, (by receipt)⟩
             | Ok val1 =>
               obtain ⟨vg, hval1R, hscP, huP, hprojEv⟩ := hprojOut
               obtain ⟨s2, hs2, h4⟩ := bind_eq_ok h3
@@ -248,7 +248,7 @@ theorem step_closure_step {W : World} {fs : Proof.Core.Functions}
                 cases r2 with
                 | Err e0 =>
                   obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h5)
-                  exact ⟨G3, hp13, trivial⟩
+                  exact ⟨G3, hp13, (by receipt)⟩
                 | Ok val2 =>
                   obtain ⟨b2, _, h6⟩ := bind_eq_ok h5
                   obtain ⟨o, ho, h7⟩ := bind_eq_ok h6
@@ -348,28 +348,28 @@ theorem step_step {W : World} {fs : Proof.Core.Functions}
       cases r0 with
       | Err e0 =>
         obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-        exact ⟨G, hp1, trivial⟩
+        exact ⟨G, hp1, (by receipt)⟩
       | Ok _ =>
         obtain ⟨⟨r1, self2⟩, hguard, h⟩ := bind_eq_ok h
         have hstepRes : StepResult W G Δ self1 self2 v a r1 := by
-          rcases guarded_spec hp1.inv hguard with ⟨e0, rfl, hp⟩ | ⟨d1, d2, en2, hcall, rfl, hinv1⟩
-          · exact ⟨G, hp, trivial⟩
+          rcases guarded_spec hp1.inv hguard with ⟨rfl, hp, hfG⟩ | ⟨d1, d2, en2, hcall, rfl, hinv1⟩
+          · exact ⟨G, hp, (by receipt)⟩
           · have hpA : EnginePost W G Δ self1 { self1 with depth := d1 } G :=
-              hp1.inv.of_control rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl hp1.inv.trialEvals
+              hp1.inv.of_control rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl hp1.inv.trialEvals
             obtain ⟨G2, hpB, hres⟩ := hc.step_c
               hinv1 (hp1.ext.vals v _ hsv) (hread.mono hp1.ext) (hp1.sameD.symm ▸ hbel) hallow hcall
             have hpC : EnginePost W G2 Δ en2 { en2 with depth := d2 } G2 :=
-              hpB.inv.of_control rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl hpB.inv.trialEvals
+              hpB.inv.of_control rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl hpB.inv.trialEvals
             refine ⟨G2, (hpA.trans hpB).trans hpC, ?_⟩
             cases r1 with
-            | Err _ => trivial
+            | Err _ => receipt
             | Ok opt => exact hres
         obtain ⟨G2, hp2, hres2⟩ := hstepRes
         have hp12 := hp1.trans hp2
         cases r1 with
         | Err e0 =>
           obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-          exact ⟨G2, hp12, trivial⟩
+          exact ⟨G2, hp12, (by receipt)⟩
         | Ok opt =>
           obtain ⟨i1, hi1, h⟩ := bind_eq_ok h
           obtain ⟨i2, hi2, h⟩ := bind_eq_ok h

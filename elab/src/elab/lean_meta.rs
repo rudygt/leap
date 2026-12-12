@@ -5462,11 +5462,12 @@ impl<C: Core> Elab<C> {
         let before = run_instructions::<C>();
         // Under `Elab.async`, `compileDecls` compiles in a snapshot task: its messages come after the command's own, and
         // the macro scopes it takes are the task's state (`wrapAsyncAsSnapshot`), not the command's.
-        let r = if self.m.opts().elab_async {
-            self.with_scopes_restored(|me| me.in_task_log(|me| me.lean_meta_compile_go(groups, inlines, impls, recovering)))
+        // `compileDecls` compiles `withoutExporting`.
+        let r = self.with_exporting(false, |me| if me.m.opts().elab_async {
+            me.with_scopes_restored(|me| me.in_task_log(|me| me.lean_meta_compile_go(groups, inlines, impls, recovering)))
         } else {
-            self.lean_meta_compile_go(groups, inlines, impls, recovering)
-        };
+            me.lean_meta_compile_go(groups, inlines, impls, recovering)
+        });
         let after = run_instructions::<C>();
         let elapsed = crate::instr::raw() - start;
         let mut compile = COMPILE_INSTRUCTIONS.get();

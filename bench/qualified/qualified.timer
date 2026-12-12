@@ -2,7 +2,7 @@
 Description=leap qualified speed session, nightly
 
 [Timer]
-OnCalendar=*-*-* 20:00 UTC
+OnCalendar=*-*-* 00:30 UTC
 Persistent=true
 
 [Install]

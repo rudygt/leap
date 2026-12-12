@@ -2,7 +2,7 @@
 # Reproduce the Lean 4.36.0-rc2 refinement workspace (`kernel/verification/refinement/`)
 # from a stated `kernel/src` commit in one command:
 #   1. Populate & patch `kernel/verification/refinement/.lake/aeneas` from
-#      `zksecurity/aeneas-pp@03c159c3` + `patches/03-aeneas-pp-lean436.patch`.
+#      `zksecurity/aeneas-pp@2b744668` + `patches/03-aeneas-pp-lean436.patch`.
 #   2. Extract the stated `kernel/src` commit with Charon + Aeneas + `normalize-image.py`
 #      into `kernel/verification/refinement/generated/Kernel/` and write `Generated.stamp`.
 #
@@ -17,11 +17,11 @@ repo=$(cd "$here/../../.." && pwd)
 refinement="$here/../refinement"
 gen_dir="$refinement/generated/Kernel"
 
-commit=a5413c7ef6e2c2de3853841d3985f6eef2360f9a
+commit=fd7185ea7f627c08c4ea1aaaf748914cfb017492
 mode=whole
 apply_probe_patches=0
 setup_only=0
-aeneas_pp_rev=03c159c3d4c1269a5654d4fc290604a59b5a9563
+aeneas_pp_rev=2b7446685e2406e4b67bd3b9d0e42f3e4ed345cd
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -38,7 +38,8 @@ done
 # 1. Setup patched Aeneas Lean backend (4.36.0-rc2) inside refinement/.lake/aeneas.
 aeneas_dst="$refinement/.lake/aeneas"
 setup_aeneas_backend() {
-  if [[ -f "$aeneas_dst/.patched-436" ]] && grep -q "^${aeneas_pp_rev} " "$aeneas_dst/.patched-436"; then
+  local sentinel="$aeneas_pp_rev + 03-aeneas-pp-lean436.patch + 08-aeneas-pp-chars-next.patch"
+  if [[ -f "$aeneas_dst/.patched-436" ]] && [[ "$(cat "$aeneas_dst/.patched-436")" == "$sentinel" ]]; then
     echo "Aeneas 4.36 backend ($aeneas_pp_rev) already present at $aeneas_dst"
     return
   fi
@@ -64,6 +65,12 @@ setup_aeneas_backend() {
   if grep -q 'enumToBitVecSuffix' "$aeneas_dst/AeneasMeta/BvEnumToBitVec.lean"; then
     (cd "$aeneas_dst" && git apply -p3 "$here/patches/03-aeneas-pp-lean436.patch")
   fi
+  if grep -q 'opaque core.str.iter.IteratorChars.next' "$aeneas_dst/Aeneas/Std/StringIter.lean"; then
+    (cd "$aeneas_dst" && git apply -p3 "$here/patches/08-aeneas-pp-chars-next.patch")
+  elif ! grep -q 'def core.str.iter.IteratorChars.next' "$aeneas_dst/Aeneas/Std/StringIter.lean"; then
+    echo "extract-refinement.sh: neither the opaque nor the patched Chars::next is in the Aeneas backend" >&2
+    exit 1
+  fi
   # Align Aeneas's Mathlib/toolchain requirement with Metalean (v4.36.0-rc2).
   sed -i 's|"https://github.com/leanprover-community/mathlib4.git" @ "v4.35.0"|"https://github.com/leanprover-community/mathlib4" @ "v4.36.0-rc2"|' "$aeneas_dst/lakefile.lean"
   printf 'leanprover/lean4:v4.36.0-rc2\n' > "$aeneas_dst/lean-toolchain"
@@ -77,7 +84,7 @@ setup_aeneas_backend() {
     mkdir -p "$aeneas_dst/.lake"
     cp -a "/home/agent/aeneas-probe/lean436-q3/.lake/packages/aeneas/.lake/build" "$aeneas_dst/.lake/build"
   fi
-  echo "$aeneas_pp_rev + 03-aeneas-pp-lean436.patch" > "$aeneas_dst/.patched-436"
+  echo "$sentinel" > "$aeneas_dst/.patched-436"
   echo "Prepared Aeneas 4.36 backend at $aeneas_dst"
 }
 
@@ -117,7 +124,7 @@ src_digest=$(
   {
     find src -name '*.rs' | LC_ALL=C sort | xargs sha256sum
     sha256sum Cargo.toml Cargo.lock
-    sha256sum "$here/translate.sh" "$here/normalize-image.py"
+    (cd "$here" && sha256sum translate.sh normalize-image.py)
   } | sha256sum | cut -d' ' -f1
 )
 
@@ -125,12 +132,18 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/leap-extract-target}"
 out="$work/out"
 llbc="$CARGO_TARGET_DIR/kernel-${mode}.llbc"
 
+# Required two-read control: confirm repeated calls (direct opaque and through a transparent wrapper) are preserved.
+"$here/check-two-read-control.sh"
+
 KERNEL_DIR="$work/kernel" DEST="$out" LLBC="$llbc" \
   "$here/translate.sh" --mode="$mode" --fix-codegen --keep-templates
 
 mkdir -p "$gen_dir"
 cp "$out/Kernel/Types.lean" "$gen_dir/Types.lean"
 cp "$out/Kernel/Funs.lean" "$gen_dir/Funs.lean"
+# Host-site stand-ins generated from the kernel sources are sealed like the model ones in FunsExternal.lean.
+python3 "$here/seal-stand-ins.py" "$gen_dir/Funs.lean" \
+  snapshot.pages.decoded_bytes nbe.Store.size storage.page_cache.unlock
 cp "$out/Kernel/TypesExternal_Template.lean" "$gen_dir/TypesExternal_Template.lean"
 cp "$out/Kernel/FunsExternal_Template.lean" "$gen_dir/FunsExternal_Template.lean"
 cp "$here/lean/Kernel/Monotonicity.lean" "$gen_dir/Monotonicity.lean"
@@ -149,6 +162,7 @@ lean_tc=$(cat "$refinement/lean-toolchain")
   echo "patches $patches_desc"
   echo "mode $mode"
   echo "sources $src_digest"
+  echo "translate $(cd "$here" && sha256sum translate.sh | cut -d' ' -f1)"
   echo "generated $gen_digest"
   echo "charon $charon_ver"
   echo "aeneas $aeneas_rev"
@@ -164,3 +178,7 @@ for name in ("TypesExternal.lean", "FunsExternal.lean"):
     n = len(re.findall(r"(?m)^axiom\b", (g / name).read_text()))
     print(f"external_axioms {name} {n}")
 PY
+
+if [[ "$mode" == whole && "$apply_probe_patches" -eq 0 ]]; then
+  python3 "$refinement/scripts/check_external_values.py" "$refinement/.lake/build/external-values"
+fi

@@ -18,9 +18,17 @@ boundaries; composite delegations (`Pair`, `TupleTBC`, `TupleTBCD`, `Box`, `Stri
 are pure Lean definitions calling their component dictionaries.
 -/
 
+@[rust_fun "core::hash::impls::{core::hash::Hash<u8>}::hash"]
+axiom U8.Insts.CoreHashHash.hash
+  {H : Type _} (HasherInst : core.hash.Hasher H) : Std.U8 → H → Result H
+
 @[rust_fun "core::hash::impls::{core::hash::Hash<u32>}::hash"]
 axiom U32.Insts.CoreHashHash.hash
   {H : Type _} (HasherInst : core.hash.Hasher H) : Std.U32 → H → Result H
+
+@[rust_fun "core::hash::impls::{core::hash::Hash<usize>}::hash"]
+axiom Usize.Insts.CoreHashHash.hash
+  {H : Type _} (HasherInst : core.hash.Hasher H) : Std.Usize → H → Result H
 
 @[rust_fun "core::hash::impls::{core::hash::Hash<u64>}::hash"]
 axiom U64.Insts.CoreHashHash.hash
@@ -117,3 +125,22 @@ noncomputable def alloc.vec.Vec.Insts.CoreHashHash.hash
   alloc.vec.Vec T → H → Result H :=
   fun value state =>
     Slice.Insts.CoreHashHash.hash corehashHashInst corehashHasherInst value.slice state
+
+@[rust_fun "core::hash::impls::{core::hash::Hash<&'0 @T>}::hash"]
+def Shared0T.Insts.CoreHashHash.hash
+  {T : Type _} {H : Type _}
+  (HashInst : core.hash.Hash T) (HasherInst : core.hash.Hasher H) :
+  T → H → Result H :=
+  fun value state => HashInst.hash HasherInst value state
+
+@[trait_default, rust_fun "core::hash::BuildHasher::hash_one"]
+def core.hash.BuildHasher.hash_one.default
+  {Self : Type _} {T : Type _} {Clause0_Hasher : Type _}
+  (BuildHasherInst : core.hash.BuildHasher Self Clause0_Hasher)
+  (HashInst : core.hash.Hash T)
+  (HasherInst : core.hash.Hasher Clause0_Hasher) :
+  Self → T → Result Std.U64 :=
+  fun bh value => do
+    let h ← BuildHasherInst.build_hasher bh
+    let h ← HashInst.hash HasherInst value h
+    HasherInst.finish h

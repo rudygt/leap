@@ -290,6 +290,227 @@ theorem SemTele.mem_pi_of_proj_eq {ζ₁ ζ₂ : Sigs}
     simpa only [Fin.append_right] using h
   simpa only [Fin.append_right] using hcod δ hs1 happ
 
+private theorem Ctx.take_snoc_le' {ζ : Sigs} {ℓ a d : Nat} (Δ : Ctx ζ ℓ a (a + d))
+    (t : Expr ζ ℓ (a + d)) (k : Nat) (hk : k ≤ d) :
+    Ctx.take (d := d + 1) (Δ.snoc t) k (Nat.le_trans hk (Nat.le_succ d)) =
+      Ctx.take (d := d) Δ k hk := by
+  induction k with
+  | zero => rfl
+  | succ k ih =>
+    change (Ctx.take (d := d + 1) (Δ.snoc t) k _).snoc
+        (Ctx.proj (k := d + 1) ⟨k, by omega⟩ (Δ.snoc t)) =
+      (Ctx.take (d := d) Δ k _).snoc (Ctx.proj (k := d) ⟨k, hk⟩ Δ)
+    rw [ih (by omega)]
+    exact congrArg (Tele.snoc _) (Ctx.proj_castSucc Δ t ⟨k, hk⟩)
+
+private theorem Ctx.take_take' {ζ : Sigs} {ℓ a d : Nat} (Δ : Ctx ζ ℓ a (a + d))
+    {k j : Nat} (hk : k ≤ d) (hj : j ≤ k) :
+    (Δ.take k hk).take j hj = Δ.take j (Nat.le_trans hj hk) := by
+  induction j with
+  | zero => rfl
+  | succ j ih =>
+    change ((Δ.take k hk).take j _).snoc ((Δ.take k hk).proj ⟨j, hj⟩) =
+      (Δ.take j _).snoc (Δ.proj ⟨j, Nat.le_trans hj hk⟩)
+    rw [ih (by omega), Ctx.take_proj]
+    rfl
+
+theorem SemTele.reachable_iff_of_proj_eq_reachable {ζ₁ ζ₂ : Sigs}
+    {ε₁ : Atom ζ₁ 0 → ZFSet.{u}} {ε₂ : Atom ζ₂ 0 → ZFSet.{u}}
+    {a₁ a₂ k : Nat} {Δ₁ : Ctx ζ₁ 0 a₁ (a₁ + k)} {Δ₂ : Ctx ζ₂ 0 a₂ (a₂ + k)}
+    {γ₁ : Slots.{u} a₁} {γ₂ : Slots.{u} a₂}
+    (hdom : ∀ (j : Fin k) (δ : Slots.{u} j.val),
+      Reachable (· = γ₁) (Ctx.denote ε₁ ![] (Δ₁.take j.val j.isLt.le)) (Fin.append γ₁ δ) →
+      ε₁[Fin.append γ₁ δ]⟦Δ₁.proj j⟧ = ε₂[Fin.append γ₂ δ]⟦Δ₂.proj j⟧)
+    (δ : Slots.{u} k) :
+    Reachable (· = γ₁) (Ctx.denote ε₁ ![] Δ₁) (Fin.append γ₁ δ) ↔
+    Reachable (· = γ₂) (Ctx.denote ε₂ ![] Δ₂) (Fin.append γ₂ δ) := by
+  induction k with
+  | zero =>
+    cases Δ₁ with
+    | nil =>
+      cases Δ₂ with
+      | nil =>
+        have h1 : Fin.append γ₁ δ = γ₁ := by funext x; simp
+        have h2 : Fin.append γ₂ δ = γ₂ := by funext x; simp
+        rw [h1, h2]
+        constructor <;> intro _ <;> exact .nil rfl
+      | snoc Δ _ => exact absurd Δ.le (Nat.not_succ_le_self _)
+    | snoc Δ _ => exact absurd Δ.le (Nat.not_succ_le_self _)
+  | succ k ih =>
+    cases Δ₁ with
+    | snoc Δ₁ t₁ =>
+      cases Δ₂ with
+      | snoc Δ₂ t₂ =>
+        have hprev : ∀ (j : Fin k) (δ' : Slots.{u} j.val),
+            Reachable (· = γ₁) (Ctx.denote ε₁ ![] (Ctx.take Δ₁ j.val j.isLt.le)) (Fin.append γ₁ δ') →
+            ε₁[Fin.append γ₁ δ']⟦Ctx.proj j Δ₁⟧ = ε₂[Fin.append γ₂ δ']⟦Ctx.proj j Δ₂⟧ := by
+          intro j δ' hr
+          have h := hdom j.castSucc δ'
+          simp only [Fin.val_castSucc] at h
+          rw [Ctx.take_snoc_le' Δ₁ t₁ j.val j.isLt.le, Ctx.proj_castSucc, Ctx.proj_castSucc] at h
+          exact h hr
+        have hlast : ∀ (δ' : Slots.{u} k),
+            Reachable (· = γ₁) (Ctx.denote ε₁ ![] Δ₁) (Fin.append γ₁ δ') →
+            ε₁[Fin.append γ₁ δ']⟦t₁⟧ = ε₂[Fin.append γ₂ δ']⟦t₂⟧ := by
+          intro δ' hr
+          have h := hdom (Fin.last k) δ'
+          simp only [Fin.val_last] at h
+          rw [Ctx.take_snoc_le' Δ₁ t₁ k le_rfl, Ctx.take_full, Ctx.proj_last, Ctx.proj_last] at h
+          exact h hr
+        have hsnoc {a : Nat} (γ : Slots.{u} a) :
+            Fin.append γ δ = Slots.snoc (Fin.append γ (Fin.init δ)) (δ (Fin.last k)) := by
+          funext x
+          cases x using Fin.lastCases with
+          | last =>
+            have hx : (Fin.last (a + k) : Fin (a + k + 1)) = Fin.natAdd a (Fin.last k) := by ext; simp
+            change Fin.append γ δ (Fin.last (a + k)) = _
+            rw [hx, Fin.append_right]; simp [Slots.snoc]
+          | cast x =>
+            simp only [Slots.snoc, Fin.snoc_castSucc]
+            cases x using Fin.addCases with
+            | left p =>
+              change Fin.append γ δ (p.castAdd (k + 1)) = Fin.append γ (Fin.init δ) (p.castAdd k)
+              rw [Fin.append_left, Fin.append_left]
+            | right g =>
+              have hx : ((Fin.natAdd a g).castSucc : Fin (a + (k + 1))) = Fin.natAdd a g.castSucc := by ext; simp
+              rw [hx, Fin.append_right, Fin.append_right]; rfl
+        have hih := ih (Δ₁ := Δ₁) (Δ₂ := Δ₂) hprev (Fin.init δ)
+        rw [hsnoc γ₁, hsnoc γ₂]
+        change Reachable (· = γ₁) ((Ctx.denote ε₁ ![] Δ₁).snoc (fun γ => ε₁[γ]⟦t₁⟧))
+            (Slots.snoc (Fin.append γ₁ (Fin.init δ)) (δ (Fin.last k))) ↔
+          Reachable (· = γ₂) ((Ctx.denote ε₂ ![] Δ₂).snoc (fun γ => ε₂[γ]⟦t₂⟧))
+            (Slots.snoc (Fin.append γ₂ (Fin.init δ)) (δ (Fin.last k)))
+        constructor <;> intro h
+        · have hinit₁ : Reachable (· = γ₁) (Ctx.denote ε₁ ![] Δ₁) (Fin.append γ₁ (Fin.init δ)) := by
+            simpa only [Slots.snoc, Fin.init_snoc] using Reachable.init h
+          have hl₁ : δ (Fin.last k) ∈ ε₁[Fin.append γ₁ (Fin.init δ)]⟦t₁⟧ := by
+            simpa only [Slots.snoc, Fin.init_snoc, Fin.snoc_last] using Reachable.last h
+          rw [hlast (Fin.init δ) hinit₁] at hl₁
+          exact .snoc (by simpa only [Slots.snoc, Fin.init_snoc] using hih.mp hinit₁)
+            (by simpa only [Slots.snoc, Fin.init_snoc, Fin.snoc_last] using hl₁)
+        · have hinit₂ : Reachable (· = γ₂) (Ctx.denote ε₂ ![] Δ₂) (Fin.append γ₂ (Fin.init δ)) := by
+            simpa only [Slots.snoc, Fin.init_snoc] using Reachable.init h
+          have hinit₁ := hih.mpr hinit₂
+          have hl₂ : δ (Fin.last k) ∈ ε₂[Fin.append γ₂ (Fin.init δ)]⟦t₂⟧ := by
+            simpa only [Slots.snoc, Fin.init_snoc, Fin.snoc_last] using Reachable.last h
+          rw [← hlast (Fin.init δ) hinit₁] at hl₂
+          exact .snoc (by simpa only [Slots.snoc, Fin.init_snoc] using hinit₁)
+            (by simpa only [Slots.snoc, Fin.init_snoc, Fin.snoc_last] using hl₂)
+
+theorem SemTele.lam_eq_of_proj_eq_reachable {ζ₁ ζ₂ : Sigs}
+    {ε₁ : Atom ζ₁ 0 → ZFSet.{u}} {ε₂ : Atom ζ₂ 0 → ZFSet.{u}}
+    {a₁ a₂ k : Nat} {Δ₁ : Ctx ζ₁ 0 a₁ (a₁ + k)} {Δ₂ : Ctx ζ₂ 0 a₂ (a₂ + k)}
+    {γ₁ : Slots.{u} a₁} {γ₂ : Slots.{u} a₂} {f : Slots.{u} k → ZFSet.{u}}
+    (hdom : ∀ (j : Fin k) (δ : Slots.{u} j.val),
+      Reachable (· = γ₁) (Ctx.denote ε₁ ![] (Δ₁.take j.val j.isLt.le)) (Fin.append γ₁ δ) →
+      ε₁[Fin.append γ₁ δ]⟦Δ₁.proj j⟧ = ε₂[Fin.append γ₂ δ]⟦Δ₂.proj j⟧) :
+    (Ctx.denote ε₁ ![] Δ₁).lam (fun s => f (fun j => s (Fin.natAdd a₁ j))) γ₁ =
+    (Ctx.denote ε₂ ![] Δ₂).lam (fun s => f (fun j => s (Fin.natAdd a₂ j))) γ₂ := by
+  induction k with
+  | zero =>
+    cases Δ₁ with
+    | nil =>
+      cases Δ₂ with
+      | nil => exact congrArg f (funext fun j => Fin.elim0 j)
+      | snoc Δ _ => exact absurd Δ.le (Nat.not_succ_le_self _)
+    | snoc Δ _ => exact absurd Δ.le (Nat.not_succ_le_self _)
+  | succ k ih =>
+    cases Δ₁ with
+    | snoc Δ₁ t₁ =>
+      cases Δ₂ with
+      | snoc Δ₂ t₂ =>
+        have hprev : ∀ (j : Fin k) (δ : Slots.{u} j.val),
+            Reachable (· = γ₁) (Ctx.denote ε₁ ![] (Ctx.take Δ₁ j.val j.isLt.le)) (Fin.append γ₁ δ) →
+            ε₁[Fin.append γ₁ δ]⟦Ctx.proj j Δ₁⟧ = ε₂[Fin.append γ₂ δ]⟦Ctx.proj j Δ₂⟧ := by
+          intro j δ hr
+          have h := hdom j.castSucc δ
+          simp only [Fin.val_castSucc] at h
+          rw [Ctx.take_snoc_le' Δ₁ t₁ j.val j.isLt.le, Ctx.proj_castSucc, Ctx.proj_castSucc] at h
+          exact h hr
+        have hlast : ∀ (δ : Slots.{u} k),
+            Reachable (· = γ₁) (Ctx.denote ε₁ ![] Δ₁) (Fin.append γ₁ δ) →
+            ε₁[Fin.append γ₁ δ]⟦t₁⟧ = ε₂[Fin.append γ₂ δ]⟦t₂⟧ := by
+          intro δ hr
+          have h := hdom (Fin.last k) δ
+          simp only [Fin.val_last] at h
+          rw [Ctx.take_snoc_le' Δ₁ t₁ k le_rfl, Ctx.take_full, Ctx.proj_last, Ctx.proj_last] at h
+          exact h hr
+        change (Ctx.denote ε₁ ![] Δ₁).lam (fun s =>
+            Aczel.lam ε₁[s]⟦t₁⟧ fun x => f (fun j => (s.snoc x) (Fin.natAdd a₁ j))) γ₁ =
+          (Ctx.denote ε₂ ![] Δ₂).lam (fun s =>
+            Aczel.lam ε₂[s]⟦t₂⟧ fun x => f (fun j => (s.snoc x) (Fin.natAdd a₂ j))) γ₂
+        have h1 : (Ctx.denote ε₁ ![] Δ₁).lam (fun s =>
+              Aczel.lam ε₁[s]⟦t₁⟧ fun x => f (fun j => (s.snoc x) (Fin.natAdd a₁ j))) γ₁ =
+            (Ctx.denote ε₁ ![] Δ₁).lam (fun s =>
+              Aczel.lam ε₂[Fin.append γ₂ (fun j => s (Fin.natAdd a₁ j))]⟦t₂⟧
+                fun x => f (Fin.snoc (fun j => s (Fin.natAdd a₁ j)) x)) γ₁ := by
+          apply SemTele.fold_congr (Ctx.denote ε₁ ![] Δ₁) Aczel.lam (fun _ _ _ h => Aczel.lam_congr h) γ₁
+          intro s hs
+          have hbase : (fun p : Fin a₁ => s (p.castAdd k)) = γ₁ := by
+            simpa [Fin.castAdd, Fin.castLE] using Reachable.base (reach := (· = γ₁)) hs
+          have hsEq : Fin.append γ₁ (fun j => s (Fin.natAdd a₁ j)) = s := by
+            rw [← hbase]; exact Fin.append_castAdd_natAdd
+          have hs' : Reachable (· = γ₁) (Ctx.denote ε₁ ![] Δ₁) (Fin.append γ₁ (fun j => s (Fin.natAdd a₁ j))) := by
+            rwa [hsEq]
+          have htEq : ε₁[s]⟦t₁⟧ = ε₂[Fin.append γ₂ (fun j => s (Fin.natAdd a₁ j))]⟦t₂⟧ :=
+            (congrArg (fun γ => ε₁[γ]⟦t₁⟧) hsEq.symm).trans (hlast _ hs')
+          rw [htEq]
+          exact Aczel.lam_congr fun x _ => congrArg f (funext fun j => by
+            cases j using Fin.lastCases with
+            | last => simp [Slots.snoc]
+            | cast j => simp [Slots.snoc, Fin.snoc, j.isLt]; rfl)
+        have h2 : (Ctx.denote ε₂ ![] Δ₂).lam (fun s =>
+              Aczel.lam ε₂[s]⟦t₂⟧ fun x => f (fun j => (s.snoc x) (Fin.natAdd a₂ j))) γ₂ =
+            (Ctx.denote ε₂ ![] Δ₂).lam (fun s =>
+              Aczel.lam ε₂[Fin.append γ₂ (fun j => s (Fin.natAdd a₂ j))]⟦t₂⟧
+                fun x => f (Fin.snoc (fun j => s (Fin.natAdd a₂ j)) x)) γ₂ := by
+          apply SemTele.fold_congr (Ctx.denote ε₂ ![] Δ₂) Aczel.lam (fun _ _ _ h => Aczel.lam_congr h) γ₂
+          intro s hs
+          have hbase : (fun p : Fin a₂ => s (p.castAdd k)) = γ₂ := by
+            simpa [Fin.castAdd, Fin.castLE] using Reachable.base (reach := (· = γ₂)) hs
+          have hsEq : Fin.append γ₂ (fun j => s (Fin.natAdd a₂ j)) = s := by
+            rw [← hbase]; exact Fin.append_castAdd_natAdd
+          rw [hsEq]
+          exact Aczel.lam_congr fun x _ => congrArg f (funext fun j => by
+            cases j using Fin.lastCases with
+            | last => simp [Slots.snoc]
+            | cast j => simp [Slots.snoc, Fin.snoc, j.isLt]; rfl)
+        rw [h1, h2]
+        exact ih (Δ₁ := Δ₁) (Δ₂ := Δ₂)
+          (f := fun δ => Aczel.lam ε₂[Fin.append γ₂ δ]⟦t₂⟧ fun x => f (Fin.snoc δ x)) hprev
+
+theorem SemTele.mem_pi_of_proj_eq_reachable {ζ₁ ζ₂ : Sigs}
+    {ε₁ : Atom ζ₁ 0 → ZFSet.{u}} {ε₂ : Atom ζ₂ 0 → ZFSet.{u}}
+    {a₁ a₂ k : Nat} {Δ₁ : Ctx ζ₁ 0 a₁ (a₁ + k)} {Δ₂ : Ctx ζ₂ 0 a₂ (a₂ + k)}
+    {γ₁ : Slots.{u} a₁} {γ₂ : Slots.{u} a₂}
+    {cod₁ : Dom.{u} (a₁ + k)} {cod₂ : Dom.{u} (a₂ + k)} {fn : ZFSet.{u}}
+    (hdom : ∀ (j : Fin k) (δ : Slots.{u} j.val),
+      Reachable (· = γ₁) (Ctx.denote ε₁ ![] (Δ₁.take j.val j.isLt.le)) (Fin.append γ₁ δ) →
+      ε₁[Fin.append γ₁ δ]⟦Δ₁.proj j⟧ = ε₂[Fin.append γ₂ δ]⟦Δ₂.proj j⟧)
+    (hcod : ∀ δ : Slots.{u} k,
+      Reachable (· = γ₁) (Δ₁.denote ε₁ ![]) (Fin.append γ₁ δ) →
+      Aczel.apps fn δ ∈ cod₁ (Fin.append γ₁ δ) →
+      Aczel.apps fn δ ∈ cod₂ (Fin.append γ₂ δ))
+    (hfn : fn ∈ (Δ₁.denote ε₁ ![]).pi cod₁ γ₁) :
+    fn ∈ (Δ₂.denote ε₂ ![]).pi cod₂ γ₂ := by
+  have hid := (SemTele.lamAt_id (Ctx.denote ε₁ ![] Δ₁) cod₁ γ₁ fn hfn).symm
+  simp only [SemTele.lamAt, SemTele.foldAt, SemTele.app_eq_apps] at hid
+  change fn = (Ctx.denote ε₁ ![] Δ₁).lam (fun final => Aczel.apps fn fun f => final (Fin.natAdd a₁ f)) γ₁ at hid
+  rw [hid, SemTele.lam_eq_of_proj_eq_reachable hdom (f := fun δ => Aczel.apps fn δ)]
+  refine Reachable.lam_mem_pi (reach := (· = γ₂)) (fun s hs => ?_) γ₂ rfl
+  let δ : Slots k := fun j => s (Fin.natAdd a₂ j)
+  have hbase : (fun p : Fin a₂ => s (p.castAdd k)) = γ₂ := by
+    simpa [Fin.castAdd, Fin.castLE] using Reachable.base (reach := (· = γ₂)) hs
+  have hsEq : Fin.append γ₂ δ = s := by
+    rw [← hbase]; exact Fin.append_castAdd_natAdd
+  rw [← hsEq] at hs ⊢
+  have hs1 : Reachable (· = γ₁) (Δ₁.denote ε₁ ![]) (Fin.append γ₁ δ) :=
+    (SemTele.reachable_iff_of_proj_eq_reachable hdom δ).mpr hs
+  have happ : Aczel.apps fn δ ∈ cod₁ (Fin.append γ₁ δ) := by
+    have h := Reachable.apps_mem_of_base hs1 (fun p => by simp) hfn
+    simpa only [Fin.append_right] using h
+  simpa only [Fin.append_right] using hcod δ hs1 happ
+
 theorem SemCtx.of_reachable_denote {ζ : Sigs} {ε : Atom ζ 0 → ZFSet.{u}} {a b : Nat}
     {Γ : Ctx ζ 0 0 a} {Δ : Ctx ζ 0 a b}
     {γ : Slots.{u} a} (hγ : ε[![]] ⊨ γ : Γ)
@@ -690,6 +911,70 @@ theorem ctorOrdCtx_semCtx (hvps : m.atoms[![]] ⊨ vps : I.params{ls})
     simp only [Ctx.proj_instL, InstLevel.inst_apply]
     exact hf
 
+/-- Lifting `SemCtx` for `I_st.params ++ ordinaryTele` together with reachability in a prefix
+`tele.take len` of a recursive-field telescope to `ctorOrdCtx ++ substTele₂ (tele.take len)`. -/
+theorem ctorOrdCtx_recTake_semCtx (hvps : m.atoms[![]] ⊨ vps : I.params{ls})
+    (k : Fin nStates) (X : ZFSet.{u})
+    (c : Fin ((S k).sig.nctors (S k).sort))
+    (r : Fin ((S k).sig.ctors (S k).sort c).nrecFields)
+    (vfds : Slots.{u} ((S k).sig.ctors (S k).sort c).nfields)
+    (hord : m.atoms[![]] ⊨ Fin.append (stateParams m S ls vps level k X) vfds :
+      ((E₀.get (S k).head).block.params ++
+        ((E₀.get (S k).head).block.ctors (S k).sort c).ordinaryTele){(S k).levels{ls}})
+    {len : Nat} (hlen : len ≤ ((S k).sig.ctors (S k).sort c).recursiveArity r)
+    (δ : Slots.{u} len)
+    (hreach : Reachable (· = Fin.append (stateParams m S ls vps level k X) vfds)
+      (Ctx.denote m.atoms ![] (((((E₀.get (S k).head).block.ctors (S k).sort c).recursive r).tele.take len hlen){(S k).levels{ls}}))
+      (Fin.append (Fin.append (stateParams m S ls vps level k X) vfds) δ)) :
+    (candAtoms m ls vps level X)[![]] ⊨ Fin.append (Fin.append vps vfds) δ :
+      ((S k).ctorOrdCtx c ((S k).sig.ctors (S k).sort c).nfields le_rfl ++
+        (S k).substTele₂ ((((E₀.get (S k).head).block.ctors (S k).sort c).recursive r).tele.take len hlen)){ls} := by
+  have hord' := ctorOrdCtx_semCtx m S ls vps level hvps k X c le_rfl vfds hord
+  rw [Ctx.instL_append, SemCtx.append_iff]
+  refine ⟨hord', fun j => ?_⟩
+  have hsem := SemCtx.of_reachable_denote hord hreach
+  rw [Ctx.instL_append, SemCtx.append_iff] at hsem
+  have hj := hsem.2 j
+  rw [← Ctx.proj_instL, NestedState.substTele₂, Ctx.proj_substN, ← Ctx.proj_instL, ← Ctx.map_proj,
+    Expr.instL_subst, Subst.instL_liftN, Subst.instL_liftN,
+    Expr.denote_substLiftN_append,
+    show (fun v => (candAtoms m ls vps level X)[Fin.append vps vfds]⟦Subst.liftN ((S k).params{ls}) _ v⟧) =
+        Fin.append (stateParams m S ls vps level k X) vfds from by
+      funext v
+      have h := Expr.denote_substLiftN_append (ε := candAtoms m ls vps level X) (ν := ![])
+        vps ((S k).params{ls}) vfds (.var v)
+      simp only [Expr.subst, Expr.denote, InstLevel.inst_apply] at h
+      exact h,
+    ← Expr.map_instL, ← Expr.map_instL,
+    Expr.denote_map (.step .refl) (candAtoms_map m ls vps level X), Expr.instL_instL]
+  simpa only [Ctx.proj_instL, InstLevel.inst_apply] using hj
+
+/-- Two container states related by `StateEqNoRec` denote identical fibres under `candAtoms X`. -/
+theorem stateFibre_eq_of_stateEqNoRec (hvps : m.atoms[![]] ⊨ vps : I.params{ls})
+    (hlevel : I.level{ls}.eval ![] = level + 1)
+    {st₁ st₂ : NestedState E₀ I} (heq : StateEqNoRec E₀ I st₁ st₂) (X : ZFSet.{u})
+    (vis₁ : Slots.{u} (st₁.sig.nindices st₁.sort))
+    (vis₂ : Slots.{u} (st₂.sig.nindices st₂.sort))
+    (hvis : ∀ i : Fin (st₁.sig.nindices st₁.sort), vis₁ i = vis₂ (i.cast heq.nindices_eq)) :
+    m.atoms (.ind st₁.head st₁.sort (st₁.levels{ls})
+      (fun q => (candAtoms m ls vps level X)[vps]⟦(st₁.params q){ls}⟧) vis₁) =
+    m.atoms (.ind st₂.head st₂.sort (st₂.levels{ls})
+      (fun q => (candAtoms m ls vps level X)[vps]⟦(st₂.params q){ls}⟧) vis₂) := by
+  obtain ⟨ps₁, hst₁, hps⟩ := heq
+  subst hst₁
+  have hvps' : (candAtoms m ls vps level X)[![]] ⊨ vps : (I.params.map (.step .refl)){ls} := by
+    intro v
+    rw [← Ctx.get_instL, Ctx.get_map, ← Expr.map_instL,
+      Expr.denote_map (.step .refl) (candAtoms_map m ls vps level X)]
+    simpa only [Ctx.get_instL] using hvps v
+  have hpsEq : (fun q => (candAtoms m ls vps level X)[vps]⟦(ps₁ q){ls}⟧) =
+      (fun q => (candAtoms m ls vps level X)[vps]⟦(st₂.params q){ls}⟧) := by
+    funext q
+    exact (soundness_noRec m (candAtoms_map m ls vps level X)
+      (candAtoms_hself m ls vps level hlevel X) ((hps q).instLevel ls) vps hvps').eq
+  have hvisEq : vis₁ = vis₂ := funext fun i => hvis i
+  rw [hpsEq, hvisEq]
+
 /-- Evaluating `NestedTarget.sortExpr` under `candAtoms X`. -/
 theorem denote_targetSortExpr (k₁ arity : Nat) (tgt : Sum (Fin ι.nsorts) (Fin nStates))
     (is₀ : Fin (NestedTarget.nindices S tgt) → Expr ζ₀ ι.nlevels (ι.nparams + k₁ + arity))
@@ -735,7 +1020,9 @@ theorem denote_targetSortExpr (k₁ arity : Nat) (tgt : Sum (Fin ι.nsorts) (Fin
     rw [← Expr.map_instL, Expr.denote_map (.step .refl) (candAtoms_map m ls vps level X)]
 
 /-- Evaluating container recursive-field target sort under `m.atoms` matches `stateFibre k' X`. -/
-theorem denote_recTargetSort (k : Fin nStates) (c : Fin ((S k).sig.nctors (S k).sort))
+theorem denote_recTargetSort (hvps : m.atoms[![]] ⊨ vps : I.params{ls})
+    (hlevel : I.level{ls}.eval ![] = level + 1)
+    (k : Fin nStates) (c : Fin ((S k).sig.nctors (S k).sort))
     (r : Fin ((S k).sig.ctors (S k).sort c).nrecFields)
     (k' : Fin nStates) (hk' : NestedRecTargetMatches S (S k) c r k')
     (X : ZFSet.{u}) (vfds : Slots.{u} ((S k).sig.ctors (S k).sort c).nfields)
@@ -765,12 +1052,7 @@ theorem denote_recTargetSort (k : Fin nStates) (c : Fin ((S k).sig.nctors (S k).
   let nOrd := (st.sig.ctors st.sort c).nfields
   let arity := (st.sig.ctors st.sort c).recursiveArity r
   suffices ∀ (tgt : st.sig.SortIdx),
-      (match tgt with
-      | .inl s₁ => S k' = ⟨st.sig, st.head, s₁, st.levels, st.params⟩
-      | .inr a₁ =>
-        let aux₁ := I_st.auxSorts a₁
-        S k' = ⟨aux₁.containerSig, aux₁.head, aux₁.sort, I_st.auxLevels a₁ st.levels,
-          fun q => (((aux₁.params q).instSelf st.head).map (.step .refl)){st.levels}.subst st.params⟩) →
+      StateEqNoRec E₀ I (S k') (st.fam tgt) →
       ∀ (idxs : Fin (st.sig.allNindices tgt) → Expr (ζ₀.snoc (.inductive st.sig)) st.sig.nlevels (st.sig.nparams + nOrd + arity)),
       ∃ vis : Slots.{u} ((S k').sig.nindices (S k').sort),
         ∀ (Y : ZFSet.{u}),
@@ -791,7 +1073,7 @@ theorem denote_recTargetSort (k : Fin nStates) (c : Fin ((S k).sig.nctors (S k).
     let vis₀ : Slots (st.sig.nindices s₁) := fun i =>
       m.atoms[Fin.append (Fin.append (stateParams m S ls vps level k X) vfds) vd]⟦
         ((idxs i).instSelf st.head){st.levels{ls}}⟧
-    have hidxEq : (S k').sig.nindices (S k').sort = st.sig.nindices s₁ := by rw [hmatch]
+    have hidxEq : (S k').sig.nindices (S k').sort = st.sig.nindices s₁ := hmatch.nindices_eq
     refine ⟨fun i => vis₀ (i.cast hidxEq), fun Y hidx => ?_⟩
     have hpsEq : (fun p : Fin st.sig.nparams =>
         m.atoms[Fin.append (Fin.append (stateParams m S ls vps level k Y) vfds) vd]⟦
@@ -811,19 +1093,17 @@ theorem denote_recTargetSort (k : Fin nStates) (c : Fin ((S k).sig.nctors (S k).
           (fun i => ((idxs i).instSelf st.head){st.levels{ls}})⟧ =
         m.atoms (.ind st.head s₁ (st.levels{ls}) (stateParams m S ls vps level k Y) vis₀) := by
       simp only [Inductive.sortType_inl, Expr.denote, hpsEq, hvisEq]
-    have hfin : m.atoms (.ind st.head s₁ (st.levels{ls}) (stateParams m S ls vps level k Y) vis₀) =
-        stateFibre m S ls vps level k' Y (fun i => vis₀ (i.cast hidxEq)) := by
-      unfold stateFibre stateParams
-      generalize hstEq : S k' = st' at hmatch hidxEq ⊢
-      subst hmatch
-      rfl
-    exact hst.trans hfin
+    have hfin : stateFibre m S ls vps level k' Y (fun i => vis₀ (i.cast hidxEq)) =
+        m.atoms (.ind st.head s₁ (st.levels{ls}) (stateParams m S ls vps level k Y) vis₀) :=
+      stateFibre_eq_of_stateEqNoRec m ls vps level hvps hlevel hmatch Y
+        (fun i => vis₀ (i.cast hidxEq)) vis₀ (fun _ => rfl)
+    exact hst.trans hfin.symm
   | inr a₁ =>
     let aux₁ := I_st.auxSorts a₁
     let vis₀ : Slots (aux₁.containerSig.nindices aux₁.sort) := fun i =>
       m.atoms[Fin.append (Fin.append (stateParams m S ls vps level k X) vfds) vd]⟦
         ((idxs (i.cast aux₁.nindices_eq)).instSelf st.head){st.levels{ls}}⟧
-    have hidxEq : (S k').sig.nindices (S k').sort = aux₁.containerSig.nindices aux₁.sort := by rw [hmatch]
+    have hidxEq : (S k').sig.nindices (S k').sort = aux₁.containerSig.nindices aux₁.sort := hmatch.nindices_eq
     refine ⟨fun i => vis₀ (i.cast hidxEq), fun Y hidx => ?_⟩
     have hpsEq : (fun q : Fin aux₁.containerSig.nparams =>
         m.atoms[Fin.append (Fin.append (stateParams m S ls vps level k Y) vfds) vd]⟦
@@ -858,17 +1138,17 @@ theorem denote_recTargetSort (k : Fin nStates) (c : Fin ((S k).sig.nctors (S k).
           vis₀) := by
       simp only [Inductive.sortType_inr, Expr.denote]
       rw [hpsEq, hvisEq]
-    have hfin : m.atoms (.ind aux₁.head aux₁.sort (I_st.auxLevels a₁ (st.levels{ls}))
+    have hfin : stateFibre m S ls vps level k' Y (fun i => vis₀ (i.cast hidxEq)) =
+        m.atoms (.ind aux₁.head aux₁.sort (I_st.auxLevels a₁ (st.levels{ls}))
           (fun q => (candAtoms m ls vps level Y)[vps]⟦
             ((((aux₁.params q).instSelf st.head).map (.step .refl)){st.levels}.subst st.params){ls}⟧)
-          vis₀) =
-        stateFibre m S ls vps level k' Y (fun i => vis₀ (i.cast hidxEq)) := by
-      unfold stateFibre stateParams
-      generalize hstEq : S k' = st' at hmatch hidxEq ⊢
-      subst hmatch
-      simp only [Inductive.auxLevels_instL]
-      rfl
-    exact hst.trans hfin
+          vis₀) := by
+      have h := stateFibre_eq_of_stateEqNoRec m ls vps level hvps hlevel hmatch Y
+        (fun i => vis₀ (i.cast hidxEq)) vis₀ (fun _ => rfl)
+      dsimp only [NestedState.fam] at h
+      rw [← Inductive.auxLevels_instL]
+      exact h
+    exact hst.trans hfin.symm
 
 include hvalid hlevel in
 /-- Monotonicity of every container fibre `stateFibre k X vis` in `X`, proved directly by
@@ -997,31 +1277,84 @@ theorem stateFibre_mono (hvps : m.atoms[![]] ⊨ vps : I.params{ls})
         simp only [RecField.instantiatedType, RecField.instantiatedTelescope_id,
           RecField.instantiatedIndices_id] at hrX ⊢
         rw [Realizes.denotes_pi rfl (fun _ _ => rfl) Realizes.denote] at hrX ⊢
-        have hdom_rec (j : Fin ((st.sig.ctors st.sort c).recursiveArity r)) (δ : Slots j.val) :
+        have hdom_rec (j : Fin ((st.sig.ctors st.sort c).recursiveArity r)) (δ : Slots j.val)
+            (hreachX : Reachable (· = Fin.append (stateParams m S ls vps level k X) vfds)
+              (Ctx.denote m.atoms ![] ((((I_st.ctors st.sort c).recursive r).tele{st.levels{ls}}).take j.val j.isLt.le))
+              (Fin.append (Fin.append (stateParams m S ls vps level k X) vfds) δ)) :
             m.atoms[Fin.append (Fin.append (stateParams m S ls vps level k X) vfds) δ]⟦
               Ctx.proj j (((I_st.ctors st.sort c).recursive r).tele{st.levels{ls}})⟧ =
             m.atoms[Fin.append (Fin.append (stateParams m S ls vps level k Y) vfds) δ]⟦
               Ctx.proj j (((I_st.ctors st.sort c).recursive r).tele{st.levels{ls}})⟧ := by
-          obtain ⟨b₀, hb₀, _⟩ := hc.recTeleNoHere r j
-          rw [← Ctx.proj_instL, ← denote_substParams₂ m S ls vps level k X _ vfds δ,
-            ← denote_substParams₂ m S ls vps level k Y _ vfds δ, hb₀,
-            ← Expr.map_instL,
-            Expr.denote_map (.step .refl) (candAtoms_map m ls vps level X),
-            Expr.denote_map (.step .refl) (candAtoms_map m ls vps level Y)]
+          revert δ hreachX
+          suffices ∀ (n : Nat) (hn : n < (st.sig.ctors st.sort c).recursiveArity r) (δ : Slots n),
+              Reachable (· = Fin.append (stateParams m S ls vps level k X) vfds)
+                (Ctx.denote m.atoms ![] ((((I_st.ctors st.sort c).recursive r).tele{st.levels{ls}}).take n hn.le))
+                (Fin.append (Fin.append (stateParams m S ls vps level k X) vfds) δ) →
+              m.atoms[Fin.append (Fin.append (stateParams m S ls vps level k X) vfds) δ]⟦
+                Ctx.proj ⟨n, hn⟩ (((I_st.ctors st.sort c).recursive r).tele{st.levels{ls}})⟧ =
+              m.atoms[Fin.append (Fin.append (stateParams m S ls vps level k Y) vfds) δ]⟦
+                Ctx.proj ⟨n, hn⟩ (((I_st.ctors st.sort c).recursive r).tele{st.levels{ls}})⟧ from
+            this j.val j.isLt
+          intro n
+          induction n using Nat.strongRecOn with
+          | ind n ihN =>
+            intro hn δ hreachX
+            have hdomPrev : ∀ (i : Fin n) (δ' : Slots i.val),
+                Reachable (· = Fin.append (stateParams m S ls vps level k X) vfds)
+                  (Ctx.denote m.atoms ![] (((((I_st.ctors st.sort c).recursive r).tele{st.levels{ls}}).take n hn.le).take i.val i.isLt.le))
+                  (Fin.append (Fin.append (stateParams m S ls vps level k X) vfds) δ') →
+                m.atoms[Fin.append (Fin.append (stateParams m S ls vps level k X) vfds) δ']⟦
+                  Ctx.proj i ((((I_st.ctors st.sort c).recursive r).tele{st.levels{ls}}).take n hn.le)⟧ =
+                m.atoms[Fin.append (Fin.append (stateParams m S ls vps level k Y) vfds) δ']⟦
+                  Ctx.proj i ((((I_st.ctors st.sort c).recursive r).tele{st.levels{ls}}).take n hn.le)⟧ := by
+              intro i δ' hri
+              rw [Ctx.take_take'] at hri
+              rw [Ctx.take_proj]
+              exact ihN i.val i.isLt (Nat.lt_trans i.isLt hn) δ' hri
+            have hreachY := (SemTele.reachable_iff_of_proj_eq_reachable hdomPrev δ).mp hreachX
+            rw [← Ctx.take_instL] at hreachX hreachY
+            have hctx_recX := ctorOrdCtx_recTake_semCtx m S ls vps level hvps k X c r vfds hctxX hn.le δ hreachX
+            have hctx_recY := ctorOrdCtx_recTake_semCtx m S ls vps level hvps k Y c r vfds hctxY hn.le δ hreachY
+            obtain ⟨b₀, hb₀, _⟩ := hc.recTeleNoHere r ⟨n, hn⟩
+            have heqX := typeEq_noRec_denote m (candAtoms_map m ls vps level X)
+              (candAtoms_hself m ls vps level hlevel X) (hb₀.instLevel ls) _ hctx_recX
+            have heqY := typeEq_noRec_denote m (candAtoms_map m ls vps level Y)
+              (candAtoms_hself m ls vps level hlevel Y) (hb₀.instLevel ls) _ hctx_recY
+            rw [denote_substParams₂, ← Expr.map_instL,
+              Expr.denote_map (.step .refl) (candAtoms_map m ls vps level X)] at heqX
+            rw [denote_substParams₂, ← Expr.map_instL,
+              Expr.denote_map (.step .refl) (candAtoms_map m ls vps level Y)] at heqY
+            rw [← Ctx.proj_instL, heqX, ← heqY]
         obtain ⟨k', hk'⟩ := hc.recTarget r
-        refine SemTele.mem_pi_of_proj_eq hdom_rec (fun δ _ happ => ?_) hrX
-        obtain ⟨vis_d, hvis_d⟩ := denote_recTargetSort m S ls vps level k c r k' hk' X vfds δ
+        refine SemTele.mem_pi_of_proj_eq_reachable hdom_rec (fun δ hreachX happ => ?_) hrX
+        have hreachY := (SemTele.reachable_iff_of_proj_eq_reachable hdom_rec δ).mp hreachX
+        have hreachX' : Reachable (· = Fin.append (stateParams m S ls vps level k X) vfds)
+            (Ctx.denote m.atoms ![] ((((I_st.ctors st.sort c).recursive r).tele.take _ le_rfl){st.levels{ls}}))
+            (Fin.append (Fin.append (stateParams m S ls vps level k X) vfds) δ) := by
+          rwa [Ctx.take_full]
+        have hreachY' : Reachable (· = Fin.append (stateParams m S ls vps level k Y) vfds)
+            (Ctx.denote m.atoms ![] ((((I_st.ctors st.sort c).recursive r).tele.take _ le_rfl){st.levels{ls}}))
+            (Fin.append (Fin.append (stateParams m S ls vps level k Y) vfds) δ) := by
+          rwa [Ctx.take_full]
+        have hctx_recX := ctorOrdCtx_recTake_semCtx m S ls vps level hvps k X c r vfds hctxX le_rfl δ hreachX'
+        have hctx_recY := ctorOrdCtx_recTake_semCtx m S ls vps level hvps k Y c r vfds hctxY le_rfl δ hreachY'
+        rw [Ctx.take_full] at hctx_recX hctx_recY
+        obtain ⟨vis_d, hvis_d⟩ := denote_recTargetSort m S ls vps level hvps hlevel k c r k' hk' X vfds δ
         have hidxEq (i : Fin (st.sig.allNindices ((st.sig.ctors st.sort c).recursiveTarget r))) :
             m.atoms[Fin.append (Fin.append (stateParams m S ls vps level k X) vfds) δ]⟦
               ((((I_st.ctors st.sort c).recursive r).indices i).instSelf st.head){st.levels{ls}}⟧ =
             m.atoms[Fin.append (Fin.append (stateParams m S ls vps level k Y) vfds) δ]⟦
               ((((I_st.ctors st.sort c).recursive r).indices i).instSelf st.head){st.levels{ls}}⟧ := by
-          obtain ⟨r₀, hr₀⟩ := hc.recIdxNoHere r i
-          rw [← denote_substParams₂ m S ls vps level k X _ vfds δ,
-            ← denote_substParams₂ m S ls vps level k Y _ vfds δ, hr₀,
-            ← Expr.map_instL,
-            Expr.denote_map (.step .refl) (candAtoms_map m ls vps level X),
-            Expr.denote_map (.step .refl) (candAtoms_map m ls vps level Y)]
+          obtain ⟨r₀, T, hr₀⟩ := hc.recIdxNoHere r i
+          have heqX := (soundness_noRec m (candAtoms_map m ls vps level X)
+            (candAtoms_hself m ls vps level hlevel X) (hr₀.instLevel ls) _ hctx_recX).eq
+          have heqY := (soundness_noRec m (candAtoms_map m ls vps level Y)
+            (candAtoms_hself m ls vps level hlevel Y) (hr₀.instLevel ls) _ hctx_recY).eq
+          rw [denote_substParams₂, ← Expr.map_instL,
+            Expr.denote_map (.step .refl) (candAtoms_map m ls vps level X)] at heqX
+          rw [denote_substParams₂, ← Expr.map_instL,
+            Expr.denote_map (.step .refl) (candAtoms_map m ls vps level Y)] at heqY
+          exact heqX.trans heqY.symm
         have hsimpX : m.atoms[Fin.append (Fin.append (stateParams m S ls vps level k X) vfds) δ]⟦
             I_st.sortType st.head ((st.sig.ctors st.sort c).recursiveTarget r) (st.levels{ls})
               (fun p => (Expr.var (p.castAdd nOrd)).wkN ((st.sig.ctors st.sort c).recursiveArity r))
@@ -1042,13 +1375,19 @@ theorem stateFibre_mono (hvps : m.atoms[![]] ⊨ vps : I.params{ls})
       -- Step C: target indices agree between X and Y
       have htgtY : (fun i => m.atoms[Fin.append (stateParams m S ls vps level k Y) vfds]⟦
           ((I_st.ctors st.sort c).targetIndices i){st.levels{ls}}⟧) = vis := by
+        have hctx_candX := ctorOrdCtx_semCtx m S ls vps level hvps k X c le_rfl vfds hctxX
+        have hctx_candY := ctorOrdCtx_semCtx m S ls vps level hvps k Y c le_rfl vfds hctxY
         funext i
-        obtain ⟨ti₀, hti₀⟩ := hc.targetNoHere i
-        have heq := (denote_substParams m S ls vps level k Y ((I_st.ctors st.sort c).targetIndices i) vfds).symm
-        rw [hti₀, ← Expr.map_instL, Expr.denote_map (.step .refl) (candAtoms_map m ls vps level Y)] at heq
-        have heqX := (denote_substParams m S ls vps level k X ((I_st.ctors st.sort c).targetIndices i) vfds).symm
-        rw [hti₀, ← Expr.map_instL, Expr.denote_map (.step .refl) (candAtoms_map m ls vps level X)] at heqX
-        exact heq.trans (heqX.symm.trans (htgtX i))
+        obtain ⟨ti₀, T, hti₀⟩ := hc.targetNoHere i
+        have heqX := (soundness_noRec m (candAtoms_map m ls vps level X)
+          (candAtoms_hself m ls vps level hlevel X) (hti₀.instLevel ls) _ hctx_candX).eq
+        have heqY := (soundness_noRec m (candAtoms_map m ls vps level Y)
+          (candAtoms_hself m ls vps level hlevel Y) (hti₀.instLevel ls) _ hctx_candY).eq
+        rw [denote_substParams, ← Expr.map_instL,
+          Expr.denote_map (.step .refl) (candAtoms_map m ls vps level X)] at heqX
+        rw [denote_substParams, ← Expr.map_instL,
+          Expr.denote_map (.step .refl) (candAtoms_map m ls vps level Y)] at heqY
+        exact heqY.trans (heqX.symm.trans (htgtX i))
       -- Step D: apply `ctor_mem` + `ctorPack` at `stateParams k Y`
       have hctor := hpub.ctor_mem st.sort c (stateParams m S ls vps level k Y) vfds vrecFds hctxY hrecY
       rw [hpub.ctorPack st.sort c (stateParams m S ls vps level k Y) vfds vrecFds hnz hctxY hrecY,
@@ -1192,7 +1531,7 @@ include hvalid hlevel in
 /-- Monotonicity of `primaryStep` on `U_ level`-fibred tables. -/
 theorem primaryStep_mono
     (auxIdx : Fin ι.nnested → Fin nStates)
-    (haux : ∀ a, S (auxIdx a) = NestedState.ofAux I a)
+    (haux : ∀ a, StateEqNoRec E₀ I (S (auxIdx a)) (NestedState.ofAux I a))
     (hrecIdx : ∀ s c r i, ∃ e₀ : Expr ζ₀ ι.nlevels
       (ι.nparams + (ι.ctors s c).nfields + (ι.ctors s c).recursiveArity r),
       ((I.ctors s c).recursive r).indices i = e₀.map (.step .refl))
@@ -1300,7 +1639,7 @@ theorem primaryStep_mono
     rw [hpsEq X, hvis] at happ'
     rw [hpsEq Y]
     have hidxA : (S (auxIdx a)).sig.nindices (S (auxIdx a)).sort =
-        (I.auxSorts a).containerSig.nindices (I.auxSorts a).sort := by rw [haux a]; rfl
+        (I.auxSorts a).containerSig.nindices (I.auxSorts a).sort := (haux a).nindices_eq
     let visA : Slots ((S (auxIdx a)).sig.nindices (S (auxIdx a)).sort) :=
       fun i => (candAtoms m ls vps level Y)[γ]⟦(idxs ((i.cast hidxA).cast (I.auxSorts a).nindices_eq)){ls}⟧
     have hmapZ (Z : ZFSet.{u}) : candAtoms m ls vps level Z
@@ -1308,15 +1647,14 @@ theorem primaryStep_mono
           (fun q => (candAtoms m ls vps level Z)[vps]⟦((I.auxSorts a).params q){ls}⟧)
           (fun i => (candAtoms m ls vps level Y)[γ]⟦(idxs (i.cast (I.auxSorts a).nindices_eq)){ls}⟧)) =
         stateFibre m S ls vps level (auxIdx a) Z visA := by
-      have haEq := haux a
-      unfold stateFibre stateParams visA
       have hstep := congrFun (candAtoms_map m ls vps level Z)
         (.ind (I.auxSorts a).head (I.auxSorts a).sort ((I.auxSorts a).levels{ls})
           (fun q => (candAtoms m ls vps level Z)[vps]⟦((I.auxSorts a).params q){ls}⟧)
           (fun i => (candAtoms m ls vps level Y)[γ]⟦(idxs (i.cast (I.auxSorts a).nindices_eq)){ls}⟧))
-      generalize hstEq : S (auxIdx a) = st' at haEq hidxA ⊢
-      subst haEq
-      exact hstep
+      have hstEq := stateFibre_eq_of_stateEqNoRec m ls vps level hvps hlevel (haux a) Z visA
+        (fun i => (candAtoms m ls vps level Y)[γ]⟦(idxs (i.cast (I.auxSorts a).nindices_eq)){ls}⟧)
+        (fun _ => rfl)
+      exact hstep.trans hstEq.symm
     rw [hmapZ X] at happ'
     rw [hmapZ Y]
     exact stateFibre_mono m S hvalid ls vps level hlevel hvps hXY hX hY _ (auxIdx a) visA happ'
@@ -1792,7 +2130,7 @@ theorem EnvWF.inductiveOrdType {ζ : Sigs} {E : Env ζ} (hE : EnvWF E)
     let J := (E.get η).block
     E[J.params ++ (J.ctors s c).ordinaryTeleAux f.val (Nat.le_of_lt f.isLt)] ⊢
       ((J.ctors s c).ordinary f).type : .sort ((J.ctors s c).ordinary f).level := by
-  obtain ⟨ζ₁, E₁, I₁, pre₁, rfl, _, hB₁⟩ := hE.inductiveWF η
+  obtain ⟨ζ₁, E₁, I₁, pre₁, rfl, _, hB₁, -, -⟩ := hE.inductiveWF η
   let pre : E₁.as ⟶ E.as := Env.Prefix.step (entry := .inductive I₁) .refl ≫ pre₁
   have hblk : (E.get (Head.here.map pre₁.sigs)).block = I₁.map pre.sigs := by
     have h1 := congrArg Entry.block (Env.get_map pre₁ (Head.here (sig := .inductive ι')))
@@ -1808,7 +2146,7 @@ theorem EnvWF.inductiveOrdType {ζ : Sigs} {E : Env ζ} (hE : EnvWF E)
       | step _ ih => exact congrArg Sigs.Prefix.step (ih p₁)
     rw [h1, Inductive.map_comp]
     exact congrArg (fun p => Inductive.map p I₁) (hsigsAux (Env.Prefix.step .refl) pre₁)
-  have hty := (((hB₁.ctors s c).ordinary f).typeExact).map pre
+  have hty := Defeq.map pre ((hB₁.ctors s c).ordinary f).typeExact
   have hmap : Ctx.map pre.sigs (I₁.params ++ (I₁.ctors s c).ordinaryTeleAux f.val (Nat.le_of_lt f.isLt)) =
       (I₁.map pre.sigs).params ++ ((I₁.map pre.sigs).ctors s c).ordinaryTeleAux f.val (Nat.le_of_lt f.isLt) := by
     rw [Ctx.map_append, Ctor.ordinaryTeleAux_map]
@@ -2111,7 +2449,10 @@ theorem stateFibre_subset_closedSet (hvps : m.atoms[![]] ⊨ vps : I.params{ls})
           exact (Nat.le_of_imax_le h1' hnz).trans hle) hctxX
       -- Build a `Ctx ζ₀` matching `stateRecGuard` so we can reuse `guardTele_reachable_iff` / `guardTele_lam_eq`
       have hrecTeleProj (r : Fin (st.sig.ctors st.sort c).nrecFields)
-          (j : Fin ((st.sig.ctors st.sort c).recursiveArity r)) (δ : Slots j.val) :
+          (j : Fin ((st.sig.ctors st.sort c).recursiveArity r)) (δ : Slots j.val)
+          (hreach : Reachable (· = Fin.append (stateParams m S ls vps level k X) vfds)
+            (Ctx.denote m.atoms ![] ((((I_st.ctors st.sort c).recursive r).tele{st.levels{ls}}).take j.val j.isLt.le))
+            (Fin.append (Fin.append (stateParams m S ls vps level k X) vfds) δ)) :
           let b₀ := (hc.recTeleNoHere r j).choose
           m.atoms[Fin.append (Fin.append (stateParams m S ls vps level k X) vfds) δ]⟦
             (((I_st.ctors st.sort c).recursive r).tele{st.levels{ls}}).proj j⟧ =
@@ -2119,17 +2460,17 @@ theorem stateFibre_subset_closedSet (hvps : m.atoms[![]] ⊨ vps : I.params{ls})
         dsimp only
         have hb₀ := (hc.recTeleNoHere r j).choose_spec.1
         have havoid := (hc.recTeleNoHere r j).choose_spec.2
-        have hsub := denote_substParams₂ m S ls vps level k X
-          (Ctx.proj j (((I_st.ctors st.sort c).recursive r).tele)) vfds δ
+        rw [← Ctx.take_instL] at hreach
+        have hctx_rec := ctorOrdCtx_recTake_semCtx m S ls vps level hvps k X c r vfds hctxX j.isLt.le δ hreach
+        have heqX := typeEq_noRec_denote m (candAtoms_map m ls vps level X)
+          (candAtoms_hself m ls vps level hlevel X) (hb₀.instLevel ls) _ hctx_rec
+        rw [denote_substParams₂] at heqX
         rw [← Ctx.proj_instL]
         calc
           m.atoms[Fin.append (Fin.append (stateParams m S ls vps level k X) vfds) δ]⟦
               (Ctx.proj j ((I_st.ctors st.sort c).recursive r).tele){st.levels{ls}}⟧
             = (candAtoms m ls vps level X)[Fin.append (Fin.append vps vfds) δ]⟦
-                (st.substParams₂ (Ctx.proj j ((I_st.ctors st.sort c).recursive r).tele)){ls}⟧ := hsub.symm
-          _ = (candAtoms m ls vps level X)[Fin.append (Fin.append vps vfds) δ]⟦
-                ((hc.recTeleNoHere r j).choose.map (.step .refl)){ls}⟧ :=
-                congrArg (fun e => (candAtoms m ls vps level X)[Fin.append (Fin.append vps vfds) δ]⟦e{ls}⟧) hb₀
+                ((hc.recTeleNoHere r j).choose.map (.step .refl)){ls}⟧ := heqX
           _ = m.atoms[Fin.append (Fin.append vps vfds) δ]⟦(hc.recTeleNoHere r j).choose{ls}⟧ := by
                 rw [← Expr.map_instL, Expr.denote_map (.step .refl) (candAtoms_map m ls vps level X)]
           _ = m.atoms[Fin.append (Fin.append vps stripped) δ]⟦(hc.recTeleNoHere r j).choose{ls}⟧ := by
@@ -2149,6 +2490,9 @@ theorem stateFibre_subset_closedSet (hvps : m.atoms[![]] ⊨ vps : I.params{ls})
         suffices ∀ (len : Nat) (hlen : len ≤ arity) (b : Nat) (hb : b = st.sig.nparams + nOrd + len)
             (Δ : Ctx ζ₀ 0 (st.sig.nparams + nOrd) b),
             (∀ (j : Fin len) (δ' : Slots j.val),
+              Reachable (· = Fin.append (stateParams m S ls vps level k X) vfds)
+                (Ctx.denote m.atoms ![] ((hb ▸ Δ).take j.val j.isLt.le))
+                (Fin.append (Fin.append (stateParams m S ls vps level k X) vfds) δ') →
               m.atoms[Fin.append (Fin.append (stateParams m S ls vps level k X) vfds) δ']⟦Ctx.proj j (hb ▸ Δ)⟧ =
               m.atoms[Fin.append (Fin.append vps stripped) δ']⟦(hc.recTeleNoHere r (j.castLE hlen)).choose{ls}⟧) →
             SemTele.DomsMemAt level (· = Fin.append (stateParams m S ls vps level k X) vfds) (Ctx.denote m.atoms ![] (hb ▸ Δ)) →
@@ -2158,7 +2502,7 @@ theorem stateFibre_subset_closedSet (hvps : m.atoms[![]] ⊨ vps : I.params{ls})
               Reachable (· = Fin.append (stateParams m S ls vps level k X) vfds) (Ctx.denote m.atoms ![] (hb ▸ Δ))
                 (Fin.append (Fin.append (stateParams m S ls vps level k X) vfds) δ') from
           this arity le_rfl _ rfl (((I_st.ctors st.sort c).recursive r).tele{st.levels{ls}})
-            (fun j δ' => by simpa only [Fin.castLE_refl] using hrecTeleProj r j δ') (hrecDomsMem r) δ
+            (fun j δ' hr => by simpa only [Fin.castLE_refl] using hrecTeleProj r j δ' hr) (hrecDomsMem r) δ
         intro len
         induction len with
         | zero =>
@@ -2184,11 +2528,18 @@ theorem stateFibre_subset_closedSet (hvps : m.atoms[![]] ⊨ vps : I.params{ls})
             subst hb'
             intro hproj hmem δ'
             obtain ⟨hmemΔ, ht⟩ := hmem
-            have hprevProj (j : Fin len) (δ₀ : Slots j.val) :
+            have hprevProj (j : Fin len) (δ₀ : Slots j.val)
+                (hr : Reachable (· = Fin.append (stateParams m S ls vps level k X) vfds)
+                  (Ctx.denote m.atoms ![] (Ctx.take Δ j.val j.isLt.le))
+                  (Fin.append (Fin.append (stateParams m S ls vps level k X) vfds) δ₀)) :
                 m.atoms[Fin.append (Fin.append (stateParams m S ls vps level k X) vfds) δ₀]⟦Ctx.proj j Δ⟧ =
                 m.atoms[Fin.append (Fin.append vps stripped) δ₀]⟦
                   (hc.recTeleNoHere r (j.castLE (Nat.le_of_succ_le hlen))).choose{ls}⟧ := by
-              simpa using hproj j.castSucc δ₀
+              have h := hproj j.castSucc δ₀
+              dsimp only at h
+              simp only [Fin.val_castSucc] at h
+              rw [Ctx.take_snoc_le' Δ t j.val j.isLt.le, Ctx.proj_castSucc] at h
+              exact h hr
             have hih := ihLen (Nat.le_of_succ_le hlen) _ rfl Δ hprevProj hmemΔ (Fin.init δ')
             have hsnoc {a : Nat} (base : Slots a) :
                 Fin.append base δ' = Slots.snoc (Fin.append base (Fin.init δ')) (δ' (Fin.last len)) := by
@@ -2224,7 +2575,11 @@ theorem stateFibre_subset_closedSet (hvps : m.atoms[![]] ⊨ vps : I.params{ls})
               have htEq : m.atoms[Fin.append (Fin.append (stateParams m S ls vps level k X) vfds) (Fin.init δ')]⟦t⟧ =
                   m.atoms[Fin.append (Fin.append vps stripped) (Fin.init δ')]⟦
                     (hc.recTeleNoHere r ⟨len, hlen⟩).choose{ls}⟧ := by
-                simpa using hproj (Fin.last len) (Fin.init δ')
+                have h0 := hproj (Fin.last len) (Fin.init δ')
+                dsimp only at h0
+                simp only [Fin.val_last] at h0
+                rw [Ctx.take_snoc_le' Δ t len le_rfl, Ctx.take_full, Ctx.proj_last] at h0
+                exact h0 hinit
               rw [← htEq, guardU_eq_of_mem (ht _ hinit)] at hlast
               exact .snoc (by simpa only [Slots.snoc, Fin.init_snoc] using hinit)
                 (by simpa only [Slots.snoc, Fin.init_snoc, Fin.snoc_last] using hlast)
@@ -2237,7 +2592,11 @@ theorem stateFibre_subset_closedSet (hvps : m.atoms[![]] ⊨ vps : I.params{ls})
               have htEq : m.atoms[Fin.append (Fin.append (stateParams m S ls vps level k X) vfds) (Fin.init δ')]⟦t⟧ =
                   m.atoms[Fin.append (Fin.append vps stripped) (Fin.init δ')]⟦
                     (hc.recTeleNoHere r ⟨len, hlen⟩).choose{ls}⟧ := by
-                simpa using hproj (Fin.last len) (Fin.init δ')
+                have h0 := hproj (Fin.last len) (Fin.init δ')
+                dsimp only at h0
+                simp only [Fin.val_last] at h0
+                rw [Ctx.take_snoc_le' Δ t len le_rfl, Ctx.take_full, Ctx.proj_last] at h0
+                exact h0 hinit
               refine .snoc (by simpa only [Slots.snoc, Fin.init_snoc] using hih.mpr hinit) ?_
               have hlast' : δ' (Fin.last len) ∈ guardU level m.atoms[Fin.append (Fin.append vps stripped) (Fin.init δ')]⟦
                   (hc.recTeleNoHere r ⟨len, hlen⟩).choose{ls}⟧ := by
@@ -2254,6 +2613,9 @@ theorem stateFibre_subset_closedSet (hvps : m.atoms[![]] ⊨ vps : I.params{ls})
         suffices ∀ (len : Nat) (hlen : len ≤ arity) (b : Nat) (hb : b = st.sig.nparams + nOrd + len)
             (Δ : Ctx ζ₀ 0 (st.sig.nparams + nOrd) b),
             (∀ (j : Fin len) (δ' : Slots j.val),
+              Reachable (· = Fin.append (stateParams m S ls vps level k X) vfds)
+                (Ctx.denote m.atoms ![] ((hb ▸ Δ).take j.val j.isLt.le))
+                (Fin.append (Fin.append (stateParams m S ls vps level k X) vfds) δ') →
               m.atoms[Fin.append (Fin.append (stateParams m S ls vps level k X) vfds) δ']⟦Ctx.proj j (hb ▸ Δ)⟧ =
               m.atoms[Fin.append (Fin.append vps stripped) δ']⟦(hc.recTeleNoHere r (j.castLE hlen)).choose{ls}⟧) →
             SemTele.DomsMemAt level (· = Fin.append (stateParams m S ls vps level k X) vfds) (Ctx.denote m.atoms ![] (hb ▸ Δ)) →
@@ -2264,7 +2626,7 @@ theorem stateFibre_subset_closedSet (hvps : m.atoms[![]] ⊨ vps : I.params{ls})
                 (fun d => g (fun j => d (Fin.natAdd (st.sig.nparams + nOrd) j)))
                 (Fin.append (stateParams m S ls vps level k X) vfds) from
           this arity le_rfl _ rfl (((I_st.ctors st.sort c).recursive r).tele{st.levels{ls}})
-            (fun j δ' => by simpa only [Fin.castLE_refl] using hrecTeleProj r j δ') (hrecDomsMem r) f
+            (fun j δ' hr => by simpa only [Fin.castLE_refl] using hrecTeleProj r j δ' hr) (hrecDomsMem r) f
         intro len
         induction len with
         | zero =>
@@ -2281,11 +2643,18 @@ theorem stateFibre_subset_closedSet (hvps : m.atoms[![]] ⊨ vps : I.params{ls})
             subst hb'
             intro hproj hmem g
             obtain ⟨hmemΔ, ht⟩ := hmem
-            have hprevProj (j : Fin len) (δ₀ : Slots j.val) :
+            have hprevProj (j : Fin len) (δ₀ : Slots j.val)
+                (hr : Reachable (· = Fin.append (stateParams m S ls vps level k X) vfds)
+                  (Ctx.denote m.atoms ![] (Ctx.take Δ j.val j.isLt.le))
+                  (Fin.append (Fin.append (stateParams m S ls vps level k X) vfds) δ₀)) :
                 m.atoms[Fin.append (Fin.append (stateParams m S ls vps level k X) vfds) δ₀]⟦Ctx.proj j Δ⟧ =
                 m.atoms[Fin.append (Fin.append vps stripped) δ₀]⟦
                   (hc.recTeleNoHere r (j.castLE (Nat.le_of_succ_le hlen))).choose{ls}⟧ := by
-              simpa using hproj j.castSucc δ₀
+              have h := hproj j.castSucc δ₀
+              dsimp only at h
+              simp only [Fin.val_castSucc] at h
+              rw [Ctx.take_snoc_le' Δ t j.val j.isLt.le, Ctx.proj_castSucc] at h
+              exact h hr
             have hsnocArg {a : Nat} (s : Slots (a + len)) (x : ZFSet.{u}) (j : Fin (len + 1)) :
                 (s.snoc x) (Fin.natAdd a j) = Fin.snoc (α := fun _ => ZFSet.{u}) (fun i => s (Fin.natAdd a i)) x j := by
               cases j using Fin.lastCases with
@@ -2335,10 +2704,12 @@ theorem stateFibre_subset_closedSet (hvps : m.atoms[![]] ⊨ vps : I.params{ls})
                 have htEq : m.atoms[s]⟦t⟧ =
                     m.atoms[Fin.append (Fin.append vps stripped) (fun j => s (Fin.natAdd (st.sig.nparams + nOrd) j))]⟦(hc.recTeleNoHere r ⟨len, hlen⟩).choose{ls}⟧ := by
                   have h0 := hproj (Fin.last len) (fun j => s (Fin.natAdd (st.sig.nparams + nOrd) j))
-                  rw [Ctx.proj_last] at h0
+                  dsimp only at h0
+                  simp only [Fin.val_last] at h0
+                  rw [Ctx.take_snoc_le' Δ t len le_rfl, Ctx.take_full, Ctx.proj_last] at h0
                   have hLHS : m.atoms[s]⟦t⟧ = m.atoms[Fin.append (Fin.append (stateParams m S ls vps level k X) vfds) (fun j => s (Fin.natAdd (st.sig.nparams + nOrd) j))]⟦t⟧ :=
                     congrArg (fun γ => m.atoms[γ]⟦t⟧) hsEq.symm
-                  exact hLHS.trans h0
+                  exact hLHS.trans (h0 hs')
                 have hguard : guardU level m.atoms[Fin.append (Fin.append vps stripped) (fun j => s (Fin.natAdd (st.sig.nparams + nOrd) j))]⟦(hc.recTeleNoHere r ⟨len, hlen⟩).choose{ls}⟧ =
                     m.atoms[s]⟦t⟧ := by
                   rw [← htEq]; exact guardU_eq_of_mem (ht _ hs)
@@ -2457,7 +2828,7 @@ theorem stateFibre_subset_closedSet (hvps : m.atoms[![]] ⊨ vps : I.params{ls})
             funext fun f => Fin.append_right _ _ f
           rw [hδEq] at happ
           obtain ⟨k', hk'⟩ := hc.recTarget r
-          obtain ⟨vis_d, hvis_d⟩ := denote_recTargetSort m S ls vps level k c r k' hk' X vfds δ
+          obtain ⟨vis_d, hvis_d⟩ := denote_recTargetSort m S ls vps level hvps hlevel k c r k' hk' X vfds δ
           rw [hvis_d X (fun _ => rfl)] at happ
           have hrank : ZFSet.rank (Aczel.apps (vrecFds r) δ) < ZFSet.rank v := by
             rw [hvEq]
@@ -2657,7 +3028,7 @@ include hE₀ hvalid hlevel in
 /-- `primaryStep` maps `Set.Iic (prod (U_ (keyBound ...)) (closedSet ...))` into itself. -/
 theorem primaryStep_mapsTo
     (auxIdx : Fin ι.nnested → Fin nStates)
-    (haux : ∀ a, S (auxIdx a) = NestedState.ofAux I a)
+    (haux : ∀ a, StateEqNoRec E₀ I (S (auxIdx a)) (NestedState.ofAux I a))
     (hordSmall : ∀ s c f, I.LevelOK ((I.ctors s c).ordinary f).level)
     (hrecSmall : ∀ s c r, TeleWF E₀ I.LevelOK (I.params ++ (I.ctors s c).ordinaryTele)
       ((I.ctors s c).recursive r).tele)
@@ -2793,7 +3164,7 @@ theorem primaryStep_mapsTo
               (candAtoms m ls vps level X)[γ]⟦(idxs (i.cast (I.auxSorts a).nindices_eq)){ls}⟧)) at happ'
       rw [hpsEq] at happ'
       have hidxA : (S (auxIdx a)).sig.nindices (S (auxIdx a)).sort =
-          (I.auxSorts a).containerSig.nindices (I.auxSorts a).sort := by rw [haux a]; rfl
+          (I.auxSorts a).containerSig.nindices (I.auxSorts a).sort := (haux a).nindices_eq
       let visA : Slots ((S (auxIdx a)).sig.nindices (S (auxIdx a)).sort) :=
         fun i => (candAtoms m ls vps level X)[γ]⟦(idxs ((i.cast hidxA).cast (I.auxSorts a).nindices_eq)){ls}⟧
       have hmapX : candAtoms m ls vps level X
@@ -2801,15 +3172,14 @@ theorem primaryStep_mapsTo
             (fun q => (candAtoms m ls vps level X)[vps]⟦((I.auxSorts a).params q){ls}⟧)
             (fun i => (candAtoms m ls vps level X)[γ]⟦(idxs (i.cast (I.auxSorts a).nindices_eq)){ls}⟧)) =
           stateFibre m S ls vps level (auxIdx a) X visA := by
-        have haEq := haux a
-        unfold stateFibre stateParams visA
         have hstep := congrFun (candAtoms_map m ls vps level X)
           (.ind (I.auxSorts a).head (I.auxSorts a).sort ((I.auxSorts a).levels{ls})
             (fun q => (candAtoms m ls vps level X)[vps]⟦((I.auxSorts a).params q){ls}⟧)
             (fun i => (candAtoms m ls vps level X)[γ]⟦(idxs (i.cast (I.auxSorts a).nindices_eq)){ls}⟧))
-        generalize hstEq : S (auxIdx a) = st' at haEq hidxA ⊢
-        subst haEq
-        exact hstep
+        have hstEq := stateFibre_eq_of_stateEqNoRec m ls vps level hvps hlevel (haux a) X visA
+          (fun i => (candAtoms m ls vps level X)[γ]⟦(idxs (i.cast (I.auxSorts a).nindices_eq)){ls}⟧)
+          (fun _ => rfl)
+        exact hstep.trans hstEq.symm
       rw [hmapX] at happ'
       exact stateFibre_subset_closedSet m hE₀ S hvalid ls vps level hlevel hvps hXsub _ (auxIdx a) visA happ'
   have heval : evalNode m S hvalid ls vps level I sh ch =
@@ -2878,7 +3248,7 @@ theorem fixTable_fibre_mem_type (key : ZFSet.{u}) :
 include hvalid hlevel in
 theorem fixTable_fixed
     (auxIdx : Fin ι.nnested → Fin nStates)
-    (haux : ∀ a, S (auxIdx a) = NestedState.ofAux I a)
+    (haux : ∀ a, StateEqNoRec E₀ I (S (auxIdx a)) (NestedState.ofAux I a))
     (hordSmall : ∀ s c f, I.LevelOK ((I.ctors s c).ordinary f).level)
     (hrecSmall : ∀ s c r, TeleWF E₀ I.LevelOK (I.params ++ (I.ctors s c).ordinaryTele)
       ((I.ctors s c).recursive r).tele)
@@ -2901,7 +3271,7 @@ theorem fixTable_fixed
 include hvalid hlevel in
 theorem fixTable_emptySort
     (auxIdx : Fin ι.nnested → Fin nStates)
-    (haux : ∀ a, S (auxIdx a) = NestedState.ofAux I a)
+    (haux : ∀ a, StateEqNoRec E₀ I (S (auxIdx a)) (NestedState.ofAux I a))
     (hordSmall : ∀ s c f, I.LevelOK ((I.ctors s c).ordinary f).level)
     (hrecSmall : ∀ s c r, TeleWF E₀ I.LevelOK (I.params ++ (I.ctors s c).ordinaryTele)
       ((I.ctors s c).recursive r).tele)
@@ -2924,7 +3294,7 @@ theorem fixTable_emptySort
 include hvalid hlevel in
 theorem fixTable_ctor_mem
     (auxIdx : Fin ι.nnested → Fin nStates)
-    (haux : ∀ a, S (auxIdx a) = NestedState.ofAux I a)
+    (haux : ∀ a, StateEqNoRec E₀ I (S (auxIdx a)) (NestedState.ofAux I a))
     (hordSmall : ∀ s c f, I.LevelOK ((I.ctors s c).ordinary f).level)
     (hrecSmall : ∀ s c r, TeleWF E₀ I.LevelOK (I.params ++ (I.ctors s c).ordinaryTele)
       ((I.ctors s c).recursive r).tele)
@@ -2946,7 +3316,7 @@ theorem fixTable_ctor_mem
 include hvalid hlevel in
 theorem fixTable_posDecode
     (auxIdx : Fin ι.nnested → Fin nStates)
-    (haux : ∀ a, S (auxIdx a) = NestedState.ofAux I a)
+    (haux : ∀ a, StateEqNoRec E₀ I (S (auxIdx a)) (NestedState.ofAux I a))
     (hordSmall : ∀ s c f, I.LevelOK ((I.ctors s c).ordinary f).level)
     (hrecSmall : ∀ s c r, TeleWF E₀ I.LevelOK (I.params ++ (I.ctors s c).ordinaryTele)
       ((I.ctors s c).recursive r).tele)

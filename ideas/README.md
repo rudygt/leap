@@ -30,7 +30,8 @@ One page per idea, named `<short-name>.md`. Each page has:
 - [A set model for nested inductive blocks](kernel-soundness/nested-inductive-consistency.md)
 - [An entry-point contract for the incremental kernel](kernel-soundness/kernel-entry-points.md)
 - [Admission of inductive blocks and quotients](kernel-soundness/inductive-admission.md)
-- [End statement for the verified Rust kernel](kernel-soundness/kernel-end-statement.md)
+- [The kernel's end statement in leap's terms](kernel-soundness/kernel-end-statement-leap.md)
+- [The signed statement `KernelSound` and the definitions of `EndStatement/`](kernel-soundness/kernel-end-statement.md)
 - [Refinement of the Rust kernel](kernel-soundness/kernel-refinement.md)
 - [Macro-scope parity](macro-scope-parity.md)
 

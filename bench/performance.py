@@ -181,25 +181,29 @@ def full_projects(before, after):
 # A full project build's peak memory varies from run to run with the build's timing, which modules' processes overlap at
 # the peak: three builds of one commit spanned 6% on CompPoly and Aeneas and 1.5% on CompStark, and a single run can land
 # far higher (CompPoly +29% at 95d8ff9c4b, not reproduced). Validation compares it with the median of the project's last
-# MEMORY_HISTORY measured runs, and builds a project again whose peak is above that median by more than the memory
-# limit, keeping the lower peak (validate.sh, memory_repeat).
+# MEMORY_HISTORY runs measured on the same CPU model and VM size (another chip's runs are not its baseline; fewer than
+# MEMORY_MIN of them are no baseline: a peak varies by several percent between runs of one commit), and builds a
+# project again whose peak is above that median by more than the memory limit, keeping the lower peak (validate.sh,
+# memory_repeat).
 MEMORY_HISTORY = 5
+MEMORY_MIN = 3
 
 
 def memory_baseline(out, project):
     """The median of PROJECT's full-build peak memory over the last MEMORY_HISTORY runs beside OUT before it (by name)
-    that measured it the same way and in as many lanes (full_projects), or None when no such run has the peak."""
+    that measured it the same way, on the same CPU model and VM size and in as many lanes (full_projects), or None when
+    fewer than MEMORY_MIN such runs have the peak."""
     peaks = []
     runs = sorted((d for d in out.parent.iterdir() if d.is_dir() and d.name < out.name and (d / 'revision').is_file()),
                   reverse=True)
     for run in runs:
         if len(peaks) == MEMORY_HISTORY:
             break
-        if project in full_projects(run, out) and lanes(run, project) == lanes(out, project):
+        if full_projects(run, out).get(project) and lanes(run, project) == lanes(out, project):
             value = peak(run / 'files' / project)
             if value is not None:
                 peaks.append(value)
-    if not peaks:
+    if len(peaks) < MEMORY_MIN:
         return None
     peaks.sort()
     middle = len(peaks) // 2

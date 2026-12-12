@@ -1,4 +1,5 @@
 import Layered.Nbe.Physical.Inv
+import Layered.Nbe.Physical.FailureTac
 import LeapRefinement.Levels.Universe
 
 /-!
@@ -17,6 +18,7 @@ Provides all `Inv` preservation lemmas and helper specifications needed by Batch
 set_option autoImplicit false
 
 open Aeneas Aeneas.Std Result Kernel Leap.EndStatement Leap.Refinement.Fixpoint Leap.Refinement.Levels Leap.Refinement.Terms
+open Leap.Refinement.Models
 
 namespace Layered.Nbe.Physical
 
@@ -75,12 +77,11 @@ theorem CVal.Below.neutral_inv {k : Nat} {h : CHead} {args : List CVal}
   cases hb with
   | neutral hh ha => exact ⟨hh, ha⟩
 
-theorem value_type_expected_spec {en en' : nbe.Engine} {v : nbe.V} {f : nbe.Failure}
-    (h : nbe.Engine.value_type_expected en v = ok (f, en')) :
-    en' = en := by
+theorem value_type_expected_spec {W G Δ} {en en' : nbe.Engine} {v : nbe.V} {f : nbe.Fail}
+    (hinv : Inv W G Δ en) (h : nbe.Engine.value_type_expected en v = ok (f, en')) :
+    EnginePost W G Δ en en' G := by
   unfold nbe.Engine.value_type_expected at h
-  obtain ⟨_, _, h⟩ := bind_eq_ok h
-  exact (Prod.mk.inj (Result.ok_injective h)).2.symm
+  exact EnginePost.of_diagnostic hinv h
 
 private theorem slotVal_none_of_ge_b {R : Rd} {v : nbe.V}
     (hge : R.s.vals.val.length ≤ v.val) : R.slotVal v = none := by
@@ -216,11 +217,11 @@ theorem Inv.setDomain {W G Δ} {en : nbe.Engine}
     by_cases heq : u.val = i.val
     · rw [heq, List.getElem?_set_self hlt, hgetI]; rfl
     · rw [List.getElem?_set_ne (Ne.symm heq)]
-  refine ⟨?_, hx, .refl _ _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  refine ⟨?_, hx, .refl _ _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
   exact
-    { world := hinv.world.of_same_static rfl rfl rfl rfl rfl rfl
+    { world := hinv.world.of_same_static rfl rfl rfl rfl rfl rfl rfl
       levels := hinv.levels
-      clearable := by cases hinv.clearable; constructor <;> assumption
+      clearable := hinv.clearable.set_val
       localEvalClearable := hinv.localEvalClearable
       cache := hinv.cache.setDomain hget hdomSlot ha hD hsc hu hev
       valsRead := fun u sl hgetU => by
@@ -245,24 +246,21 @@ theorem Inv.setDomain {W G Δ} {en : nbe.Engine}
       extra := hinv.extra.mono hx (.refl _ _) (hvalsStr := .inr (fun u e hsv => hinv.extra.valsStr u e (hslotEq u ▸ hsv))) }
 
 theorem Inv.setInsts {W G Δ} {en : nbe.Engine}
-    {l' : table.Lossy nbe.V 16#u32} {k : U64} {p a v : nbe.V} {vp va vr : CVal}
+    {l' : table.Lossy 16#u32} {k : U64} {p a v : nbe.V} {vp va vr : CVal}
     (hinv : Inv W G Δ en)
-    (hl' : table.Lossy.insert nbe.V.Insts.CoreMarkerCopy nbe.V.Insts.CoreDefaultDefault
-      en.s.insts k v = ok l')
+    (hl' : table.Lossy.insert en.s.insts k v = ok l')
     (hkVal : k.val = p.val * 2 ^ 32 + a.val)
     (hp : ReadsVal (EngineRd en) p vp) (ha : ReadsVal (EngineRd en) a va) (hv : ReadsVal (EngineRd en) v vr)
     (hsc : ScopedBy (fun lvl => vp.Below lvl ∧ va.Below lvl) vr)
     (hu : UsableBy ((G.handles.val p).join (G.handles.val a)) (G.handles.val v))
     (hev : Evidence W G.locals ((G.handles.val p).join (G.handles.val a)) (.inst vp va vr)) :
     EnginePost W G Δ en { en with s := { en.s with insts := l' } } G := by
-  have hcloneV : ∀ x : nbe.V, nbe.V.Insts.CoreMarkerCopy.cloneInst.clone x = ok x := fun _ => rfl
-  obtain ⟨hready', hins⟩ := lossy_insert_spec nbe.V.Insts.CoreMarkerCopy
-    nbe.V.Insts.CoreDefaultDefault hcloneV hinv.clearable.insts hl'
+  obtain ⟨hready', hins⟩ := lossy_insert_spec hinv.clearable.insts hl'
   have hx : StoreExtends (EngineRd en) (EngineRd { en with s := { en.s with insts := l' } }) :=
     StoreExtends.of_same_arenas rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl
-  refine ⟨?_, hx, .refl _ _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  refine ⟨?_, hx, .refl _ _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
   exact
-    { world := hinv.world.of_same_static rfl rfl rfl rfl rfl rfl
+    { world := hinv.world.of_same_static rfl rfl rfl rfl rfl rfl rfl
       levels := hinv.levels
       clearable := by cases hinv.clearable; constructor <;> assumption
       localEvalClearable := hinv.localEvalClearable
@@ -292,9 +290,9 @@ theorem Inv.setConstTypes {W G Δ} {en : nbe.Engine}
     EnginePost W G Δ en { en with s := { en.s with const_types := m' } } G := by
   have hx : StoreExtends (EngineRd en) (EngineRd { en with s := { en.s with const_types := m' } }) :=
     StoreExtends.of_same_arenas rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl
-  refine ⟨?_, hx, .refl _ _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  refine ⟨?_, hx, .refl _ _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
   exact
-    { world := hinv.world.of_same_static rfl rfl rfl rfl rfl rfl
+    { world := hinv.world.of_same_static rfl rfl rfl rfl rfl rfl rfl
       levels := hinv.levels
       clearable := by cases hinv.clearable; constructor <;> assumption
       localEvalClearable := hinv.localEvalClearable
@@ -325,9 +323,9 @@ theorem Inv.setTypes {W G Δ} {en : nbe.Engine}
     EnginePost W G Δ en { en with s := { en.s with types := m' } } G := by
   have hx : StoreExtends (EngineRd en) (EngineRd { en with s := { en.s with types := m' } }) :=
     StoreExtends.of_same_arenas rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl
-  refine ⟨?_, hx, .refl _ _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  refine ⟨?_, hx, .refl _ _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
   exact
-    { world := hinv.world.of_same_static rfl rfl rfl rfl rfl rfl
+    { world := hinv.world.of_same_static rfl rfl rfl rfl rfl rfl rfl
       levels := hinv.levels
       clearable := by cases hinv.clearable; constructor <;> assumption
       localEvalClearable := hinv.localEvalClearable
@@ -357,9 +355,9 @@ theorem Inv.setLevelEqs {W G Δ} {en : nbe.Engine}
     EnginePost W G Δ en { en with s := { en.s with level_eqs := m' } } G := by
   have hx : StoreExtends (EngineRd en) (EngineRd { en with s := { en.s with level_eqs := m' } }) :=
     StoreExtends.of_same_arenas rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl
-  refine ⟨?_, hx, .refl _ _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  refine ⟨?_, hx, .refl _ _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
   exact
-    { world := hinv.world.of_same_static rfl rfl rfl rfl rfl rfl
+    { world := hinv.world.of_same_static rfl rfl rfl rfl rfl rfl rfl
       levels := hinv.levels
       clearable := by cases hinv.clearable; constructor <;> assumption
       localEvalClearable := hinv.localEvalClearable
@@ -409,7 +407,7 @@ theorem Inv.of_push_lamType {W G Δ} {en en' : nbe.Engine}
       (by rw [heq])
       (fun _ _ hk => by rw [heq] at hk; exact hk)
       (fun _ _ hk => by rw [heq] at hk; exact hk)
-      (by rw [heq]) (by rw [heq]) (by rw [heq]) (by rw [heq])
+      (by rw [heq]) (by rw [heq]) (by rw [heq])
       (fun _ _ hk => by rw [heq] at hk; exact hk)
       ⟨hinv.cache.sorts.mono hx (fun _ _ hk => by rw [heq] at hk; exact hk),
         hinv.cache.sortsOrigin_mono hg (fun _ _ hk => by rw [heq] at hk; exact hk)⟩
@@ -435,13 +433,13 @@ theorem Inv.of_push_lamType {W G Δ} {en en' : nbe.Engine}
       (hinv.cache.envChain.mono_same_envs (by rw [heq]))
       (hinv.cache.substRoots_mono hx hg (by rw [heq]))
       (by rw [heq])
-      (hinv.cache.keyEnv.mono_same hx hg (by rw [heq]) (by rw [heq]) (by rw [heq]) (by rw [heq]) (by rw [heq]))
+      (hinv.cache.keyEnv.mono_same hx hg (by rw [heq]) (by rw [heq]) (by rw [heq]) (by rw [heq]) (by rw [heq]) (by rw [heq]))
       (by rw [heq]) (hinv.cache.substIds.mono hx (fun _ _ hk => by rw [heq] at hk; exact hk))
   refine ⟨G', ⟨?_, hx, hg, by rw [heq], by rw [heq], by rw [heq], by rw [heq], by rw [heq],
-    by rw [heq], by rw [heq], by rw [heq], by rw [heq], by rw [heq], by rw [heq], by rw [heq], by rw [heq]⟩,
+    by rw [heq], by rw [heq], by rw [heq], by rw [heq], by rw [heq], by rw [heq], by rw [heq], by rw [heq], by rw [heq], by rw [heq], by rw [heq]⟩,
     hread, hGv⟩
   exact
-    { world := hinv.world.of_same_static (by rw [heq]) (by rw [heq]) (by rw [heq]) (by rw [heq]) (by rw [heq]) (by rw [heq]) (by rw [heq])
+    { world := hinv.world.of_same_static (by rw [heq]) (by rw [heq]) (by rw [heq]) (by rw [heq]) (by rw [heq]) (by rw [heq]) (by rw [heq]) (by rw [heq])
       levels := by rw [heq]; exact hinv.levels
       clearable := hcl1 hinv.clearable
       localEvalClearable := by rw [heq]; exact hinv.localEvalClearable
@@ -495,6 +493,7 @@ theorem Inv.of_fresh {W G Δ} {en en' : nbe.Engine} {lv : U32} {ty v : nbe.V} {D
       ReadsVal (EngineRd en') v (.rigidVar lv.val D) ∧
       G'.handles.val v = G.handles.val ty := by
   unfold nbe.Engine.fresh at h
+  obtain ⟨⟨⟩, _, h⟩ := bind_eq_ok h
   obtain ⟨key, hkey, h⟩ := bind_eq_ok h
   obtain ⟨⟨p, t⟩, hprobe, h⟩ := bind_eq_ok h
   have htCl : TableClearable t := hinv.clearable.vars.probe hprobe
@@ -519,7 +518,7 @@ theorem Inv.of_fresh {W G Δ} {en en' : nbe.Engine} {lv : U32} {ty v : nbe.V} {D
         (same_vals_dom hinv.cache hx (.refl _ _) rfl)
         (same_vals_red hinv.cache hx (.refl _ _) rfl)
         rfl (fun _ _ h => h) (fun _ _ h => h) rfl (fun _ _ h => h) (fun _ _ h => h)
-        rfl rfl rfl rfl (fun _ _ h => h)
+        rfl rfl rfl (fun _ _ h => h)
         ⟨hinv.cache.sorts.mono hx (fun _ _ h => h), hinv.cache.sortsOrigin_mono (.refl _ _) (fun _ _ h => h)⟩
         ⟨hinv.cache.vars.mono hx htSub, hinv.cache.varsOrigin_mono hx (.refl _ _) htSub⟩
         ⟨hinv.cache.heads.mono hx rfl (fun _ _ h => h), hinv.cache.headsOrigin_mono hx (.refl _ _) (fun _ _ h => h)⟩
@@ -531,12 +530,12 @@ theorem Inv.of_fresh {W G Δ} {en en' : nbe.Engine} {lv : U32} {ty v : nbe.V} {D
         (hinv.cache.substLevels.mono hx rfl) (hinv.cache.substLists.mono hx rfl)
         ⟨hinv.cache.extended.mono hx (fun _ h => h), hinv.cache.extendedOrigin_mono hx (.refl _ _) (fun _ h => h)⟩
         hinv.cache.envChain (hinv.cache.substRoots_mono hx (.refl _ _) rfl) rfl
-        (hinv.cache.keyEnv.mono_same hx (.refl _ _) rfl rfl rfl rfl rfl)
+        (hinv.cache.keyEnv.mono_same hx (.refl _ _) rfl rfl rfl rfl rfl rfl)
         rfl (hinv.cache.substIds.mono hx (fun _ _ h => h))
-    refine ⟨G, ⟨?_, hx, .refl _ _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
+    refine ⟨G, ⟨?_, hx, .refl _ _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
       hread, hGv0⟩
     exact
-      { world := hinv.world.of_same_static rfl rfl rfl rfl rfl rfl
+      { world := hinv.world.of_same_static rfl rfl rfl rfl rfl rfl rfl
         levels := hinv.levels
         clearable := by cases hinv.clearable; constructor <;> assumption
         localEvalClearable := hinv.localEvalClearable
@@ -569,7 +568,11 @@ theorem Inv.of_fresh {W G Δ} {en en' : nbe.Engine} {lv : U32} {ty v : nbe.V} {D
       cases hinv.clearable; constructor <;> assumption
     have hcl1' := hcl1 hclMid
     have hcl' : StoreClearable en'.s := by
-      have hvars : TableClearable t1 := TableClearable.insert_at ht1
+      obtain ⟨old, vacant, empty⟩ := probe_vacant hprobe
+      have hvarsEq : e1.s.vars = t := congrArg (fun x : nbe.Engine => x.s.vars) he1
+      rw [hvarsEq] at ht1
+      have hvars : TableClearable t1 := htCl.insert_at vacant empty
+        (pack_ne_empty_right hkey (val_read_lt_max hinv.clearable hD)) ht1
       cases hcl1'; constructor <;> assumption
     let G' := G.withVal v1 (G.handles.val ty)
     have hg : GhostExtends G G' (EngineRd en) :=
@@ -608,12 +611,14 @@ theorem Inv.of_fresh {W G Δ} {en en' : nbe.Engine} {lv : U32} {ty v : nbe.V} {D
         exact ⟨l0, ty0, hk0, by rw [hx.vals w xw hxw]; rfl, by rw [hx.vals ty0 xt hxt]; rfl,
           by rw [hg.vals ty0 xt hxt, hg.vals w xw hxw]; exact hu0⟩
     have hEq' : en'.s = { en.s with vars := t1, vals := e1.s.vals } ∧
-        en'.env = en.env ∧ en'.t = en.t ∧ en'.nodes = en.nodes ∧ en'.«meta» = en.«meta» ∧
+        en'.env = en.env ∧ en'.t = en.t ∧ en'.packed = en.packed ∧ en'.extra = en.extra ∧
+        en'.decl_meta = en.decl_meta ∧
         en'.known = en.known ∧ en'.locals = en.locals ∧ en'.context = en.context ∧ en'.d = en.d ∧
         en'.params = en.params ∧ en'.scope = en.scope ∧ en'.unsafe_ = en.unsafe_ ∧
         en'.local_eval = en.local_eval ∧ en'.trial_evals = en.trial_evals := by
-      dsimp only [en']; rw [he1]; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-    have hRdS : (EngineRd en').s = { en.s with vars := t1, vals := e1.s.vals } := hEq'.1
+      dsimp only [en']; rw [he1]; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    obtain ⟨hEs, hEenv, hEt, hEpacked, hEextra, hEdm, hEknown, hElocs, hEctx, hEd, hEpar, hEsc, hEuns, hEle, hEtrial⟩ := hEq'
+    have hRdS : (EngineRd en').s = { en.s with vars := t1, vals := e1.s.vals } := hEs
     have hc' : CacheOK W G' (EngineRd en') :=
       hinv.cache.of_growth hx hg (by rw [hRdS])
         (whnf_memo_push_blank hinv.cache hx hg hvalsEq (by simp [nbe.Slot.whnfMemo]))
@@ -625,12 +630,12 @@ theorem Inv.of_fresh {W G Δ} {en en' : nbe.Engine} {lv : U32} {ty v : nbe.V} {D
         (by rw [hRdS])
         (fun _ _ hk => by rw [hRdS] at hk; exact hk)
         (fun _ _ hk => by rw [hRdS] at hk; exact hk)
-        (by rw [hRdS]) (by rw [hRdS]) (by rw [hRdS]) (by rw [hRdS])
+        (by rw [hRdS]) (by rw [hRdS]) (by rw [hRdS])
         (fun _ _ hk => by rw [hRdS] at hk; exact hk)
         ⟨hinv.cache.sorts.mono hx (fun _ _ hk => by rw [hRdS] at hk; exact hk),
           hinv.cache.sortsOrigin_mono hg (fun _ _ hk => by rw [hRdS] at hk; exact hk)⟩
         ⟨hvarsOk', hvarsOrig'⟩
-        ⟨hinv.cache.heads.mono hx hEq'.2.1 (fun _ _ hk => by rw [hRdS] at hk; exact hk),
+        ⟨hinv.cache.heads.mono hx hEenv (fun _ _ hk => by rw [hRdS] at hk; exact hk),
           hinv.cache.headsOrigin_mono hx hg (fun _ _ hk => by rw [hRdS] at hk; exact hk)⟩
         ⟨hinv.cache.literals.mono hx (fun _ _ hk => by rw [hRdS] at hk; exact hk),
           hinv.cache.literalsOrigin_mono hg (fun _ _ hk => by rw [hRdS] at hk; exact hk)⟩
@@ -651,19 +656,17 @@ theorem Inv.of_fresh {W G Δ} {en en' : nbe.Engine} {lv : U32} {ty v : nbe.V} {D
         (hinv.cache.substRoots_mono hx hg (by rw [hRdS]))
         (by rw [hRdS])
         (hinv.cache.keyEnv.mono_same hx hg
-          (by rw [hRdS]) (by rw [hRdS]) (by rw [hRdS]) (by rw [hRdS]) (by rw [hRdS]))
+          (by rw [hRdS]) (by rw [hRdS]) (by rw [hRdS]) (by rw [hRdS]) (by rw [hRdS]) (by rw [hRdS]))
         (by rw [hRdS])
         (hinv.cache.substIds.mono hx (fun _ _ hk => by rw [hRdS] at hk; exact hk))
-    refine ⟨G', ⟨?_, hx, hg, hEq'.2.1, hEq'.2.2.1, hEq'.2.2.2.1, hEq'.2.2.2.2.1, hEq'.2.2.2.2.2.1,
-      hEq'.2.2.2.2.2.2.1, by rw [hEq'.1], by rw [hEq'.1], hEq'.2.2.2.2.2.2.2.2.2.1, hEq'.2.2.2.2.2.2.2.2.2.2.1,
-      hEq'.2.2.2.2.2.2.2.2.2.2.2.1, hEq'.2.2.2.2.2.2.2.1, hEq'.2.2.2.2.2.2.2.2.1⟩,
+    refine ⟨G', ⟨?_, hx, hg, hEenv, hEt, hEpacked, hEextra, hEdm, hEknown, hElocs,
+      by rw [hEs], by rw [hEs], hEpar, hEsc, hEuns, hEctx, hEd, by rw [hEs], by rw [hEs]⟩,
       hread, hGv1⟩
     exact
-      { world := hinv.world.of_same_static hEq'.2.2.1 hEq'.2.2.2.1 hEq'.2.2.2.2.1 hEq'.2.1
-          hEq'.2.2.2.2.2.1 hEq'.2.2.2.2.2.2.1 hEq'.2.2.2.2.2.2.2.1
-        levels := by rw [hEq'.1]; exact hinv.levels
+      { world := hinv.world.of_same_static hEt hEpacked hEextra hEdm hEenv hEknown hElocs hEctx
+        levels := by rw [hEs]; exact hinv.levels
         clearable := hcl'
-        localEvalClearable := hEq'.2.2.2.2.2.2.2.2.2.2.2.2.1 ▸ hinv.localEvalClearable
+        localEvalClearable := hEle ▸ hinv.localEvalClearable
         cache := hc'
         valsRead := valsRead_push_one hinv.valsRead hx hvalsEq hvLen hread
         envsRead := envsRead_same_envs hinv.envsRead hx (by rw [hRdS])
@@ -680,21 +683,22 @@ theorem Inv.of_fresh {W G Δ} {en en' : nbe.Engine} {lv : U32} {ty v : nbe.V} {D
             refine ⟨?_, fun _ hm => nomatch hm⟩
             simp [headOrigin, hGv1, hGty, LocalOrigin.joinList, LocalOrigin.join_independent_right])
         localHead := localHead_mono hinv.localHead hx hg (by rw [hRdS])
-        frame := frame_mono hinv.frame hg (by rw [hEq'.1]) hEq'.2.2.2.2.2.2.2.2.2.1
-          hEq'.2.2.2.2.2.2.2.2.2.2.1 hEq'.2.2.2.2.2.2.2.2.2.2.2.1
-        localEval := localEval_mono hinv.localEval hx hg hEq'.2.2.2.2.2.2.2.2.2.2.2.2.1
-        trialEvals := trialEvals_mono hinv.trialEvals hx hg hEq'.2.2.2.2.2.2.2.2.2.2.2.2.2
-        spinesPos := by rw [hEq'.1]; exact hinv.spinesPos
+        frame := frame_mono hinv.frame hg (by rw [hEs]) hEpar
+          hEsc hEuns
+        localEval := localEval_mono hinv.localEval hx hg hEle
+        trialEvals := trialEvals_mono hinv.trialEvals hx hg hEtrial
+        spinesPos := by rw [hEs]; exact hinv.spinesPos
         extra := hinv.extra.mono hx hg (by rw [he1]) (by rw [he1]) (by rw [he1]) (by rw [he1]) (by rw [he1]) (by rw [he1]) rfl
           (.inr (valsStr_push_one hinv.extra.valsStr hvalsEq (fun _ h' => by cases h')))
           (by rw [he1]) (by rw [he1]) (by rw [he1]) (by rw [he1]) (by rw [he1]) (by rw [he1]) (by rw [he1]) }
 
 /-- `nbe.Engine.under` allocates a fresh rigid variable at depth `en.d`, increments `d` by 1,
-calls `f`, and decrements `d` back to `en.d` on both `Ok` and `Err` exits. -/
+calls `f`, and decrements `d` back to `en.d` on both `Ok` and `Err` exits; a refusal of `f` leaves with the
+binder recorded at the restored depth. -/
 theorem under_spec {T T2 : Type}
-    {inst : core.ops.function.FnOnce T2 (nbe.Engine × nbe.V) ((core.result.Result T nbe.Failure) × nbe.Engine)}
+    {inst : core.ops.function.FnOnce T2 (nbe.Engine × nbe.V) ((core.result.Result T nbe.Fail) × nbe.Engine)}
     {W G Δ} {en en' : nbe.Engine} {dom : nbe.V} {D : CVal} {f : T2}
-    {r : core.result.Result T nbe.Failure}
+    {r : core.result.Result T nbe.Fail}
     (hinv : Inv W G Δ en) (hD : ReadsVal (EngineRd en) dom D)
     (h : nbe.Engine.under inst en dom f = ok (r, en')) :
     ∃ G1 en1 x d1 r0 en2,
@@ -709,7 +713,7 @@ theorem under_spec {T T2 : Type}
         EngineRd en' = EngineRd en2 ∧
         match r0 with
         | .Ok v => r = .Ok v
-        | .Err _ => ∃ e, r = .Err e) := by
+        | .Err _ => ∃ f, r = .Err f ∧ nbe.diagnostic.Engine.binder_failure { en2 with d := en.d } dom = ok (f, en')) := by
   unfold nbe.Engine.under at h
   obtain ⟨⟨x, self1⟩, hfr, h⟩ := bind_eq_ok h
   obtain ⟨d1, hd1, h⟩ := bind_eq_ok h
@@ -717,15 +721,12 @@ theorem under_spec {T T2 : Type}
   obtain ⟨d2, hd2, h⟩ := bind_eq_ok h
   obtain ⟨G1, hp1, hxRead, hGx⟩ := Inv.of_fresh hinv hD hfr
   have hd1Val : d1.val = en.d.val + 1 := by
-    have hadd : UScalar.add self1.d 1#u32 = ok d1 := hd1
-    unfold UScalar.add UScalar.tryMk UScalar.tryMkOpt at hadd
-    split at hadd
-    · cases Result.ok_injective hadd
-      change self1.d.val + 1 = en.d.val + 1
-      rw [hp1.sameD]
-    · simp at hadd
+    rw [← Result.ok_injective hd1]
+    change (self1.d.wrapping_add 1#u32).val = _
+    rw [hp1.sameD]
+    exact u32_wrapping_add_val _ _ (fresh_level_succ_fits hfr)
   have hinv1d : Inv W G1 Δ { self1 with d := d1 } :=
-    { world := hp1.inv.world.of_same_static rfl rfl rfl rfl rfl rfl
+    { world := hp1.inv.world.of_same_static rfl rfl rfl rfl rfl rfl rfl
       levels := hp1.inv.levels
       clearable := hp1.inv.clearable
       localEvalClearable := hp1.inv.localEvalClearable
@@ -744,19 +745,18 @@ theorem under_spec {T T2 : Type}
       extra := hp1.inv.extra.mono (.refl _) (.refl _ _) }
   refine ⟨G1, self1, x, d1, r0, self2, hp1, hxRead, hGx, hd1Val, hinv1d, hcall, fun G2 hp2 => ?_⟩
   have hd2Eq : d2 = en.d := by
-    have hsub : self2.d - 1#u32 = ok d2 := hd2
     have hsd : self2.d = d1 := hp2.sameD
     have hge1 : (1#u32 : U32).val ≤ self2.d.val := by
       change 1 ≤ self2.d.val; rw [hsd, hd1Val]; omega
-    have hsp := UScalar.sub_spec (x := self2.d) (y := 1#u32) hge1
-    rw [hsub, WP.spec_ok] at hsp
+    rw [← Result.ok_injective hd2]
     apply UScalar.eq_of_val_eq
-    have hsubVal : d2.val = self2.d.val - 1 := hsp.1
-    rw [hsd, hd1Val] at hsubVal
+    change (UScalar.wrapping_sub self2.d 1#u32).val = en.d.val
+    rw [uscalar_wrapping_sub_val _ _ hge1, hsd, hd1Val]
+    change en.d.val + 1 - 1 = en.d.val
     omega
   have hp2Full : EnginePost W G Δ en { self2 with d := d2 } G2 := by
     have hinv2d : Inv W G2 Δ { self2 with d := d2 } :=
-      { world := hp2.inv.world.of_same_static rfl rfl rfl rfl rfl rfl
+      { world := hp2.inv.world.of_same_static rfl rfl rfl rfl rfl rfl rfl
         levels := hp2.inv.levels
         clearable := hp2.inv.clearable
         localEvalClearable := hp2.inv.localEvalClearable
@@ -779,8 +779,9 @@ theorem under_spec {T T2 : Type}
         ghost := hp1.ghost.trans hp2.ghost hp1.ext
         sameEnv := hp2.sameEnv.trans hp1.sameEnv
         sameT := hp2.sameT.trans hp1.sameT
-        sameNodes := hp2.sameNodes.trans hp1.sameNodes
-        sameMeta := hp2.sameMeta.trans hp1.sameMeta
+        samePacked := hp2.samePacked.trans hp1.samePacked
+        sameExtra := hp2.sameExtra.trans hp1.sameExtra
+        sameDeclMeta := hp2.sameDeclMeta.trans hp1.sameDeclMeta
         sameKnown := hp2.sameKnown.trans hp1.sameKnown
         sameLocalsVec := hp2.sameLocalsVec.trans hp1.sameLocalsVec
         sameContext := hp2.sameContext.trans hp1.sameContext
@@ -789,15 +790,23 @@ theorem under_spec {T T2 : Type}
         sameScope := hp2.sameScope.trans hp1.sameScope
         sameUnsafe := hp2.sameUnsafe.trans hp1.sameUnsafe
         sameSynContext := hp2.sameSynContext.trans hp1.sameSynContext
-        sameD := hd2Eq }
+        sameD := hd2Eq
+        sameNative := hp2.sameNative.trans hp1.sameNative
+        sameVerdictKnown := hp2.sameVerdictKnown.trans hp1.sameVerdictKnown }
   cases r0 with
   | Ok v0 =>
+    unfold core.result.Result.is_err at h
+    simp only [bind_ok, Bool.false_eq_true, ↓reduceIte] at h
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
     exact ⟨hp2Full, rfl, rfl⟩
   | Err e0 =>
-    obtain ⟨f1, _, h⟩ := bind_eq_ok h
+    unfold core.result.Result.is_err at h
+    simp only [bind_ok, ↓reduceIte] at h
+    obtain ⟨⟨f1, self3⟩, hbf, h⟩ := bind_eq_ok h
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-    exact ⟨hp2Full, rfl, ⟨f1, rfl⟩⟩
+    have hbfPost := EnginePost.of_binder_failure hp2Full.inv hbf
+    obtain ⟨_, hself3Eq⟩ := binder_failure_engine_eq hbf
+    exact ⟨hp2Full.trans hbfPost, by rw [hself3Eq], ⟨f1, rfl, hd2Eq ▸ hbf⟩⟩
 
 /-! ### 4. Universe Level Construction (`term.Universes.succ` & `term.Universes.imax`) -/
 
@@ -824,7 +833,7 @@ theorem Inv.of_univ_growth {W G Δ} {en : nbe.Engine} {u' : term.Universes}
       (same_vals_dom hinv.cache hx (.refl _ _) rfl)
       (same_vals_red hinv.cache hx (.refl _ _) rfl)
       rfl (fun _ _ h => h) (fun _ _ h => h) rfl (fun _ _ h => h) (fun _ _ h => h)
-      rfl rfl rfl rfl (fun _ _ h => h)
+      rfl rfl rfl (fun _ _ h => h)
       ⟨hinv.cache.sorts.mono hx (fun _ _ h => h), hinv.cache.sortsOrigin_mono (.refl _ _) (fun _ _ h => h)⟩
       ⟨hinv.cache.vars.mono hx (fun _ _ h => h), hinv.cache.varsOrigin_mono hx (.refl _ _) (fun _ _ h => h)⟩
       ⟨hinv.cache.heads.mono hx rfl (fun _ _ h => h), hinv.cache.headsOrigin_mono hx (.refl _ _) (fun _ _ h => h)⟩
@@ -836,11 +845,11 @@ theorem Inv.of_univ_growth {W G Δ} {en : nbe.Engine} {u' : term.Universes}
       (hinv.cache.substLevels.mono hx rfl) (hinv.cache.substLists.mono hx rfl)
       ⟨hinv.cache.extended.mono hx (fun _ h => h), hinv.cache.extendedOrigin_mono hx (.refl _ _) (fun _ h => h)⟩
       hinv.cache.envChain (hinv.cache.substRoots_mono hx (.refl _ _) rfl) rfl
-      (hinv.cache.keyEnv.mono_same hx (.refl _ _) rfl rfl rfl rfl rfl)
+      (hinv.cache.keyEnv.mono_same hx (.refl _ _) rfl rfl rfl rfl rfl rfl)
       rfl (hinv.cache.substIds.mono hx (fun _ _ h => h))
-  refine ⟨?_, hx, .refl _ _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  refine ⟨?_, hx, .refl _ _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
   exact
-    { world := hinv.world.of_same_static rfl rfl rfl rfl rfl rfl
+    { world := hinv.world.of_same_static rfl rfl rfl rfl rfl rfl rfl
       levels := hw'
       clearable := by cases hinv.clearable; constructor <;> assumption
       localEvalClearable := hinv.localEvalClearable
@@ -909,7 +918,7 @@ private theorem substOf_map_param (ps : List U32) :
         · exact ih hm'
     simp only [hzip hmem, hqp, Lvl.param]
 
-private theorem identity_levels_loop_spec {s : nbe.Store} (hw : InMemoryArenaWF s.u.levels) :
+private theorem identity_levels_loop_spec {s : nbe.Store} (hw : ArenaWF s.u.levels) :
     ∀ {ps ls : List U32} {us : List Lvl}
       (iter : core.iter.adapters.zip.Zip (core.slice.iter.Iter U32) (core.slice.iter.Iter U32)),
       iter.fst.slice.val.drop iter.fst.i = ps →
@@ -959,7 +968,7 @@ private theorem identity_levels_loop_spec {s : nbe.Store} (hw : InMemoryArenaWF 
         obtain ⟨b0, hb0, h2⟩ := bind_eq_ok h1
         have hcell : arenaCell s.u.levels l.val = some u0 := by
           unfold verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index at hu0
-          have hg := arena_get hu0 hw
+          have hg := arenaCell_of_get hu0
           rw [cast_u32_usize_val] at hg; exact hg
         cases b0 with
         | false => simp at h2
@@ -1049,26 +1058,32 @@ private theorem vec_clone_u32_val_b {v v' : alloc.vec.Vec U32}
 /-- `nbe.Engine.subst_root` returns a root environment handle representing `CEnv.IsRoot d.params us`
 with independent origin, preserving `Inv` and `EnginePost` on both `Ok` and `Err`. -/
 theorem Inv.of_subst_root {W G Δ} {en en' : nbe.Engine} {n : U32} {levels : nbe.List}
-    {d : DeclInfo} {us : List Lvl} {r : core.result.Result nbe.EnvId nbe.Failure}
+    {d : DeclInfo} {us : List Lvl} {r : core.result.Result nbe.EnvId nbe.Fail}
     (hinv : Inv W G Δ en)
     (hd : W.decl n = some d) (hl : (EngineRd en).LvlsReads levels us)
     (hlen : d.params.length = us.length)
     (h : nbe.Engine.subst_root en n levels = ok (r, en')) :
     ∃ G', EnginePost W G Δ en en' G' ∧
       match r with
-      | .Err _ => True
+      | .Err f => FailureIn W G' Δ en' f
       | .Ok root =>
         ∃ σ, EnvRep (EngineRd en') root σ ∧ σ.IsRoot d.params us ∧
           G'.handles.env root = .independent := by
   unfold nbe.Engine.subst_root at h
-  obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
-  obtain ⟨rd, hrd, h⟩ := bind_eq_ok h
+  obtain ⟨⟨rd, enDecl⟩, hrd, h1⟩ := bind_eq_ok h
+  obtain ⟨hpDecl, hDeclOk⟩ := hinv.of_decl hrd
   cases rd with
   | Err e =>
-    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-    exact ⟨G, EnginePost.refl hinv, trivial⟩
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h1)
+    exact ⟨G, hpDecl, (by receipt)⟩
   | Ok declVal =>
-    obtain ⟨di, hdi, hdiP, _, _, _, _⟩ := hinv.world.decl vw n declVal hvw hrd
+    obtain ⟨henDecl, hgetDecl⟩ := hDeclOk declVal rfl
+    subst enDecl
+    obtain ⟨vw, hvw, h⟩ := bind_eq_ok h1
+    have hvd : nbe.View.decl vw n = ok (some declVal) := by
+      have ⟨_, _, _, _, henv, _, _⟩ := view_spec hvw
+      unfold nbe.View.decl; rw [henv]; exact hgetDecl
+    obtain ⟨di, hdi, hdiP, _, _, _, _⟩ := hinv.world.decl vw n declVal hvw hvd
     rw [hd] at hdi; cases hdi
     obtain ⟨bid, hbid, h⟩ := bind_eq_ok h
     cases bid with
@@ -1116,10 +1131,19 @@ theorem Inv.of_subst_root {W G Δ} {en en' : nbe.Engine} {n : U32} {levels : nbe
         obtain ⟨tSub, htSub, h⟩ := bind_eq_ok h
         obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
         have hs1Props : s1.val = en.s.substs.val.length ∧ s1 ≠ nbe.NONE := nbe_id_spec_b hs1
-        have hi2Props : i2.val = en.s.envs.val.length ∧ i2 ≠ nbe.NONE := nbe_id_spec_b hi2
+        have hi2Env := env_id_spec hi2
+        have hi2Props : i2.val = en.s.envs.val.length ∧ i2 ≠ nbe.NONE :=
+          ⟨hi2Env.1, fun heq => by
+            have h1 : i2.val = nbe.NONE.val := congrArg UScalar.val heq
+            have h2 : nbe.NONE.val = U32.max := by
+              simp [nbe.NONE, core.num.U32.MAX, U32.max, U32.numBits, U32.rMax]
+            have h3 : U32.max = 2 ^ 32 - 1 := by
+              simp [U32.max, U32.numBits]
+            omega⟩
+        have hi2Fw : frameWord i2 = nbe.NONE := frameWord_of_lt hi2Env.2
         let newEnvNode : nbe.EnvNode :=
-          { parent := i2, value := 0#u32, len := 0#u32, subst := s1, frame_start := nbe.NONE,
-            base := i2, presence := 0#u64, pruned := nbe.ROOT, pruned_before := nbe.ROOT }
+          { parent := i2, value := 0#u32, len := 0#u32, subst := s1,
+            link := i2, pruned := nbe.ROOT, presence := 0#u64 }
         let newSubst : nbe.Subst := { params := aArc, levels := levels, root := i2 }
         have hv1Val : v1.val = en.s.envs.val ++ [newEnvNode] := by
           unfold alloc.vec.Vec.push at hv1
@@ -1173,8 +1197,9 @@ theorem Inv.of_subst_root {W G Δ} {en en' : nbe.Engine} {n : U32} {levels : nbe
           change v3.val[s1.val]? = some newSubst
           rw [hv3Val, hs1Props.1, List.getElem?_append_right (Nat.le_refl _)]; simp
         have hrepNew : EnvRep (EngineRd en1) i2 (CEnv.mk (some (substOf d.params us)) []) :=
-          .root hnewEnvAt rfl rfl (.inr ⟨hs1Props.2, newSubst, us, hnewSubstAt, hx.lvls hl,
-            by simp [newSubst, haArcVal, hlen]⟩)
+          .root hnewEnvAt (by simp [Rd.EnvCore.ofNode, newEnvNode, hi2Fw]) rfl
+            (.inr ⟨hs1Props.2, newSubst, us, hnewSubstAt, hx.lvls hl,
+              by simp [newSubst, haArcVal, hlen]⟩)
         have hch1 : EnvChainOK (EngineRd en1) := by
           intro e nd he hfs hne0
           simp only [Rd.envAt, Option.map_eq_some_iff] at he
@@ -1193,7 +1218,7 @@ theorem Inv.of_subst_root {W G Δ} {en en' : nbe.Engine} {n : U32} {levels : nbe
             have heLen : e.val = en.s.envs.val.length := by omega
             rw [heLen, List.getElem?_append_right (Nat.le_refl _)] at hraw
             simp only [Nat.sub_self, List.getElem?_cons_zero, Option.some.injEq] at hraw
-            subst hraw; exact absurd rfl hne0
+            subst hraw; exact absurd (by simp [Rd.EnvCore.ofNode, newEnvNode, hi2Fw]) hne0
         have hsroots1 : SubstRootsOK (EngineRd en1) ∧ G'.handles.env nbe.ROOT = .independent ∧
             ∀ (idx : Nat) (sb : nbe.Subst), en1.s.substs.val[idx]? = some sb →
               G'.handles.env sb.root = .independent := by
@@ -1212,7 +1237,8 @@ theorem Inv.of_subst_root {W G Δ} {en en' : nbe.Engine} {n : U32} {levels : nbe
               rw [hidxEq, List.getElem?_append_right (Nat.le_refl _)] at hsb
               simp only [Nat.sub_self, List.getElem?_cons_zero, Option.some.injEq] at hsb
               subst hsb
-              exact ⟨Rd.EnvCore.ofNode newEnvNode, hnewEnvAt, rfl, rfl, hs1Props.1.trans hidxEq.symm⟩
+              exact ⟨Rd.EnvCore.ofNode newEnvNode, hnewEnvAt,
+                by simp [Rd.EnvCore.ofNode, newEnvNode, hi2Fw], rfl, hs1Props.1.trans hidxEq.symm⟩
           · change v3.val[idx]? = some sb at hsb
             rw [hv3Val] at hsb
             by_cases hlt : idx < en.s.substs.val.length
@@ -1237,8 +1263,8 @@ theorem Inv.of_subst_root {W G Δ} {en en' : nbe.Engine} {n : U32} {levels : nbe
                 have heLen : e.val = en.s.envs.val.length := by omega
                 rw [heLen, List.getElem?_append_right (Nat.le_refl _)] at hraw
                 simp only [Nat.sub_self, List.getElem?_cons_zero, Option.some.injEq] at hraw
-                subst hraw; exact .inr ⟨rfl, rfl, .inl rfl⟩)
-            (fun _ _ _ h => h) (fun _ _ h => h)
+                subst hraw; exact .inr ⟨rfl, .inl hi2Fw⟩)
+            (fun _ h _ => h) (fun _ _ _ h => h) (fun _ _ h => h)
         have hsids1 : SubstIdsOK W (EngineRd en1) := by
           intro k s0 hhas
           rcases table_insert_has htSub hhas with ⟨rfl, rfl⟩ | hold
@@ -1246,15 +1272,28 @@ theorem Inv.of_subst_root {W G Δ} {en en' : nbe.Engine} {n : U32} {levels : nbe
           · obtain ⟨n0, ls0, d0, sb0, hk0, hne0, hd0, hsb0, hpar0, hls0⟩ := hinv.cache.substIds k s0 hold
             exact ⟨n0, ls0, d0, sb0, hk0, hne0, hd0, hx.substs _ _ hsb0, hpar0, hls0⟩
         have hcl1 : StoreClearable en1.s := by
-          have hts : TableClearable tSub := hinv.clearable.subst_ids.insert htSub
-          cases hinv.clearable; constructor <;> assumption
+          have envBound : v1.val.length ≤ U32.max := by
+            rw [hv1Val, List.length_append, List.length_singleton, ← hi2Props.1]
+            have : U32.max = 2 ^ 32 - 1 := by simp [U32.max, U32.numBits]
+            omega
+          have substBound : v3.val.length ≤ U32.max := by
+            rw [hv3Val, List.length_append, List.length_singleton, ← hs1Props.1]
+            exact Nat.succ_le_of_lt (nbe_id_spec hs1).2
+          exact { hinv.clearable with
+            subst_ids := hinv.clearable.subst_ids.insert (pack_ne_empty_right hkey
+              (list_read_lt_max hinv.clearable hl)) htSub
+            envsBound := envBound
+            substsBound := substBound
+            initialized := fun hs => ⟨(hinv.clearable.initialized hs).1, by
+              change v1.val ≠ []
+              simp [hv1Val]⟩ }
         have hc' : CacheOK W G' (EngineRd en1) :=
           hinv.cache.of_growth hx hg rfl
             (same_vals_whnf hinv.cache hx hg rfl)
             (same_vals_dom hinv.cache hx hg rfl)
             (same_vals_red hinv.cache hx hg rfl)
             rfl (fun _ _ h => h) (fun _ _ h => h) rfl (fun _ _ h => h) (fun _ _ h => h)
-            rfl rfl rfl rfl (fun _ _ h => h)
+            rfl rfl rfl (fun _ _ h => h)
             ⟨hinv.cache.sorts.mono hx (fun _ _ h => h), hinv.cache.sortsOrigin_mono hg (fun _ _ h => h)⟩
             ⟨hinv.cache.vars.mono hx (fun _ _ h => h), hinv.cache.varsOrigin_mono hx hg (fun _ _ h => h)⟩
             ⟨hinv.cache.heads.mono hx rfl (fun _ _ h => h), hinv.cache.headsOrigin_mono hx hg (fun _ _ h => h)⟩
@@ -1294,11 +1333,11 @@ theorem Inv.of_subst_root {W G Δ} {en en' : nbe.Engine} {n : U32} {levels : nbe
           by_cases heq : e0 = i2
           · subst heq
             cases hcell0 with
-            | consZero he _ hne => rw [hnewEnvAt] at he; cases he; exact absurd rfl hne
-            | consSucc he _ hne _ => rw [hnewEnvAt] at he; cases he; exact absurd rfl hne
-            | dense he hne _ _ _ => rw [hnewEnvAt] at he; cases he; exact absurd rfl hne
-            | frame he hne _ _ _ _ _ => rw [hnewEnvAt] at he; cases he; exact absurd rfl hne
-            | chain he hne _ _ _ _ _ => rw [hnewEnvAt] at he; cases he; exact absurd rfl hne
+            | consZero he _ hne => rw [hnewEnvAt] at he; cases he; exact absurd (by simp [Rd.EnvCore.ofNode, newEnvNode, hi2Fw]) hne
+            | consSucc he _ hne _ => rw [hnewEnvAt] at he; cases he; exact absurd (by simp [Rd.EnvCore.ofNode, newEnvNode, hi2Fw]) hne
+            | dense he hne _ _ _ => rw [hnewEnvAt] at he; cases he; exact absurd (by simp [Rd.EnvCore.ofNode, newEnvNode, hi2Fw]) hne
+            | frame he hne _ _ _ _ _ => rw [hnewEnvAt] at he; cases he; exact absurd (by simp [Rd.EnvCore.ofNode, newEnvNode, hi2Fw]) hne
+            | chain he hne _ _ _ _ _ => rw [hnewEnvAt] at he; cases he; exact absurd (by simp [Rd.EnvCore.ofNode, newEnvNode, hi2Fw]) hne
           · have hndOld : (EngineRd en).envAt e0 = some nd0 := by
               simp only [Rd.envAt, Option.map_eq_some_iff] at hnd0 ⊢
               obtain ⟨raw, hraw, rfl⟩ := hnd0
@@ -1313,10 +1352,10 @@ theorem Inv.of_subst_root {W G Δ} {en en' : nbe.Engine} {n : U32} {levels : nbe
             have hcellOld := hcell0.back_of_envRep hx hσOld
             rw [hg.envOrigin hσOld]
             exact hinv.envOrigin e0 σOld j v0 hσOld hcellOld
-        refine ⟨G', ⟨?_, hx, hg, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
+        refine ⟨G', ⟨?_, hx, hg, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
           _, hrepNew, ⟨rfl, rfl⟩, hGi2⟩
         exact
-          { world := hinv.world.of_same_static rfl rfl rfl rfl rfl rfl
+          { world := hinv.world.of_same_static rfl rfl rfl rfl rfl rfl rfl
             levels := hinv.levels
             clearable := hcl1
             localEvalClearable := hinv.localEvalClearable
@@ -1349,7 +1388,7 @@ theorem lvlEval_to_valueReads {source : verified_arena.Arena level_ast.Univ}
 
 theorem verified_universe_equivalent_sound_lvlEval
     {source : verified_arena.Arena level_ast.Univ} {a b : U32} {u v : Lvl}
-    (hw : InMemoryArenaWF source)
+    (hw : ArenaWF source)
     (hu : LvlEval (arenaCell source) a u) (hv : LvlEval (arenaCell source) b v)
     (h : verified_universe.equivalent source a b = ok true) :
     u = v := by
@@ -1374,7 +1413,7 @@ theorem verified_universe_equivalent_sound_lvlEval
 
 theorem verified_universe_less_or_equal_sound_lvlEval
     {source : verified_arena.Arena level_ast.Univ} {a b : U32} {u v : Lvl}
-    (hw : InMemoryArenaWF source)
+    (hw : ArenaWF source)
     (hu : LvlEval (arenaCell source) a u) (hv : LvlEval (arenaCell source) b v)
     (h : verified_universe.less_or_equal source a b = ok true) :
     ∀ ρ, u ρ ≤ v ρ := by
@@ -1391,8 +1430,8 @@ private def zeroPoly : alloc.vec.Vec (Option U32 × U32) :=
 
 private theorem zeroPoly_val : zeroPoly.val = [(none, 0#u32)] := rfl
 
-private theorem arena_try_get_of_cell {α : Type} {a : verified_arena.Arena α} {i : Usize} {x : α}
-    (hc : arenaCell a i.val = some x) : verified_arena.Arena.try_get a i = ok (some x) := by
+private theorem arena_try_get_of_cell {α : Type} [ArenaRecord α] {a : verified_arena.Arena α} {i : Usize} {x : α}
+    (hc : arenaCell a i.val = some x) : verified_arena.Arena.try_get ArenaRecord.record a i = ok (some x) := by
   unfold arenaCell at hc
   split at hc
   · dsimp only at hc
@@ -1405,11 +1444,12 @@ private theorem arena_try_get_of_cell {α : Type} {a : verified_arena.Arena α} 
     · cases hc
   · cases hc
 
-private theorem usize_zero_add_one : (0#usize : Usize) + 1#usize = ok 1#usize := by
-  change UScalar.add 0#usize 1#usize = ok 1#usize
-  unfold UScalar.add UScalar.tryMk UScalar.tryMkOpt
-  rw [dite_eq_left (by scalar_tac)]
-  rfl
+private theorem usize_zero_add_one : Usize.wrapping_add 0#usize 1#usize = 1#usize := by
+  apply UScalar.eq_of_val_eq
+  have fits : 1 ≤ Usize.max := by
+    rcases System.Platform.numBits_eq with hbits | hbits <;>
+      simp [Usize.max, Usize.numBits, hbits]
+  exact usize_wrapping_succ_val 0#usize (len := 1) (by decide) fits
 
 private theorem zeroPoly_len : alloc.vec.Vec.len zeroPoly = 1#usize :=
   UScalar.eq_of_val_eq (by simp [alloc.vec.Vec.len, zeroPoly_val])
@@ -1462,15 +1502,15 @@ private theorem merge_zeroPoly :
     let (o, lhs1) ← verified_universe.insert zeroPoly m
     match o with
     | some _ => do
-      let index1 ← (0#usize : Usize) + 1#usize
+      let index1 ← lift (Usize.wrapping_add 0#usize 1#usize)
       verified_universe.merge_loop (alloc.vec.Vec.deref zeroPoly) lhs1 index1
     | none => ok (none, lhs1)
   else ok (some (), zeroPoly)) = ok (some (), zeroPoly)
   rw [zeroPoly_deref_len, ite_eq_left hlt0, zeroPoly_deref_idx0, bind_ok, hins, bind_ok]
   change (do
-    let index1 ← (0#usize : Usize) + 1#usize
+    let index1 ← lift (Usize.wrapping_add 0#usize 1#usize)
     verified_universe.merge_loop (alloc.vec.Vec.deref zeroPoly) zeroPoly index1) = ok (some (), zeroPoly)
-  rw [usize_zero_add_one, bind_ok]
+  rw [usize_zero_add_one, lift, bind_ok]
   rw [verified_universe.merge_loop.eq_def]
   simp [zeroPoly_deref_len]
 
@@ -1484,23 +1524,13 @@ private theorem classify_zeroPoly :
   have hloop0 : verified_universe.classify_loop (alloc.vec.Vec.deref zeroPoly) none 0#usize =
       ok (Sum.inr none) := by
     rw [verified_universe.classify_loop.eq_def]
-    change (if (0#usize : Usize) < Slice.len (alloc.vec.Vec.deref zeroPoly) then do
-      let p ← Slice.index_usize (alloc.vec.Vec.deref zeroPoly) 0#usize
-      let (key, _) := p
-      let (_, offset) := p
-      if offset > 0#u32 then ok (Sum.inl ())
-      else do
-        let variable1 ← if core.option.Option.is_some key = true then ok key else ok none
-        let index1 ← (0#usize : Usize) + 1#usize
-        verified_universe.classify_loop (alloc.vec.Vec.deref zeroPoly) variable1 index1
-    else ok (Sum.inr none)) = ok (Sum.inr none)
-    rw [zeroPoly_deref_len, ite_eq_left hlt0, zeroPoly_deref_idx0, bind_ok]
+    simp only [zeroPoly_deref_len, ite_eq_left hlt0, zeroPoly_deref_idx0, bind_ok]
     change (if (0#u32 : U32) > 0#u32 then ok (Sum.inl ())
       else do
         let variable1 ← if core.option.Option.is_some (none : Option U32) = true then ok none else ok none
-        let index1 ← (0#usize : Usize) + 1#usize
+        let index1 ← lift (Usize.wrapping_add 0#usize 1#usize)
         verified_universe.classify_loop (alloc.vec.Vec.deref zeroPoly) variable1 index1) = ok (Sum.inr none)
-    rw [ite_eq_right (by decide), ite_eq_right (by decide), bind_ok, usize_zero_add_one, bind_ok]
+    rw [ite_eq_right (by decide), ite_eq_right (by decide), bind_ok, usize_zero_add_one, lift, bind_ok]
     exact hloop1
   unfold verified_universe.classify
   rw [hloop0, bind_ok]
@@ -1514,22 +1544,22 @@ private theorem polynomial_le_zeroPoly :
     rw [verified_level.polynomial_le.eq_def]
     simp [zeroPoly_len]
   rw [verified_level.polynomial_le.eq_def]
-  change (if (0#usize : Usize) ≥ alloc.vec.Vec.len zeroPoly then ok true
+  change (if (0#usize : Usize) = alloc.vec.Vec.len zeroPoly then ok true
     else do
       let (key, value) ← alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (Option U32 × U32)) zeroPoly 0#usize
       let head ← verified_level.has_dominator key value zeroPoly 0#usize
       if head = true then do
-        let i1 ← (0#usize : Usize) + 1#usize
+        let i1 ← lift (Usize.wrapping_add 0#usize 1#usize)
         verified_level.polynomial_le zeroPoly zeroPoly i1
       else ok false) = ok true
   rw [zeroPoly_len, ite_eq_right (by decide), zeroPoly_idx0, bind_ok]
   change (do
     let head ← verified_level.has_dominator none 0#u32 zeroPoly 0#usize
     if head = true then do
-      let i1 ← (0#usize : Usize) + 1#usize
+      let i1 ← lift (Usize.wrapping_add 0#usize 1#usize)
       verified_level.polynomial_le zeroPoly zeroPoly i1
     else ok false) = ok true
-  rw [hdom, bind_ok, ite_eq_left rfl, usize_zero_add_one, bind_ok]
+  rw [hdom, bind_ok, ite_eq_left rfl, usize_zero_add_one, lift, bind_ok]
   exact hle1
 
 private theorem normalize_of_zero {source : verified_arena.Arena level_ast.Univ}
@@ -1541,7 +1571,7 @@ private theorem normalize_of_zero {source : verified_arena.Arena level_ast.Univ}
   | @zero l hi =>
     rw [verified_universe.normalize.eq_def]
     simp only [lift, bind_ok]
-    have hget := arena_try_get_of_cell (i := UScalar.cast .Usize l) (by rw [cast_u32_usize_val]; exact hi)
+    have hget : verified_arena.Arena.try_get level_ast.Univ.Insts.Leap_kernelStoragePageRecord source (UScalar.cast .Usize l) = ok (some _) := arena_try_get_of_cell (i := UScalar.cast .Usize l) (by rw [cast_u32_usize_val]; exact hi)
     rw [hget]
     simp only [bind_ok]
     rfl
@@ -1568,7 +1598,7 @@ private theorem normalize_of_zero {source : verified_arena.Arena level_ast.Univ}
     have hnb : ¬ b ≥ l := by scalar_tac
     rw [verified_universe.normalize.eq_def]
     simp only [lift, bind_ok]
-    have hget := arena_try_get_of_cell (i := UScalar.cast .Usize l) (by rw [cast_u32_usize_val]; exact hi)
+    have hget : verified_arena.Arena.try_get level_ast.Univ.Insts.Leap_kernelStoragePageRecord source (UScalar.cast .Usize l) = ok (some _) := arena_try_get_of_cell (i := UScalar.cast .Usize l) (by rw [cast_u32_usize_val]; exact hi)
     rw [hget]
     simp only [bind_ok, hna, hnb, ↓reduceIte, iha hua0, ihb hub0, merge_zeroPoly]
     rfl
@@ -1586,7 +1616,7 @@ private theorem normalize_of_zero {source : verified_arena.Arena level_ast.Univ}
     have hnb : ¬ b ≥ l := by scalar_tac
     rw [verified_universe.normalize.eq_def]
     simp only [lift, bind_ok]
-    have hget := arena_try_get_of_cell (i := UScalar.cast .Usize l) (by rw [cast_u32_usize_val]; exact hi)
+    have hget : verified_arena.Arena.try_get level_ast.Univ.Insts.Leap_kernelStoragePageRecord source (UScalar.cast .Usize l) = ok (some _) := arena_try_get_of_cell (i := UScalar.cast .Usize l) (by rw [cast_u32_usize_val]; exact hi)
     rw [hget]
     simp only [bind_ok, hna, hnb, ↓reduceIte, ihb hub0, classify_zeroPoly]
     rfl

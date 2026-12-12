@@ -25,7 +25,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 sys.path.insert(0, str(REPO / 'bench/lean-tests'))
 sys.path.insert(0, str(HERE))
-from verdict import MILESTONE, milestone_regressions, previous_milestone
+from verdict import MILESTONE, lean_version, milestone_regressions, previous_milestone
 SPLIT, REPS, HOURS = 3, 4, 3
 # Each cold-build shard's workspace (nightly.sh's, the Lake projects' from nightly-lake.txt).
 WORKSPACES = {'mathlib-compstark': 'projects/CompStark',
@@ -139,15 +139,20 @@ def probe(out, commit, part, items, again):
 def main():
     out = Path(sys.argv[1]).resolve()
     head = (out / 'revision').read_text().strip()
-    earlier = sorted(d for d in out.parent.iterdir() if d.name < out.name and full(d))
+    # Only a nightly on the same Lean version compares: across a cutover the inputs and references are another
+    # series', and every commit between the two is not a candidate.
+    lean = lean_version(head)
+    earlier = sorted(d for d in out.parent.iterdir() if d.name < out.name and full(d)
+                     and lean_version((d / 'revision').read_text().strip()) == lean)
     if not earlier:
-        (out / 'culprits.txt').write_text('no earlier full nightly to compare with: nothing bisected\n')
+        (out / 'culprits.txt').write_text(f'no earlier full nightly on Lean {lean} to compare with: nothing bisected\n')
         return
     previous = earlier[-1]
     prev = (previous / 'revision').read_text().strip()
     new = {k: v for k, v in failures(out).items() if k not in failures(previous)}
     for part in MILESTONE:
-        found = previous_milestone(out, part)
+        path = out / part / 'result.json'
+        found = path.is_file() and previous_milestone(out, part, json.loads(path.read_text()))
         if found:
             baseline[part] = found[1]
     # One representative per shard and signature, at most REPS per shard.

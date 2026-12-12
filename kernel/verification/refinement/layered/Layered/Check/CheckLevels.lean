@@ -1,6 +1,8 @@
 import Layered.Check.HasOcc
+import Layered.Check.Instantiate
 import Layered.Check.QuoteMotive
 import Layered.Nbe.Physical.InvBatchD
+import LeapRefinement.Models.Host
 
 /-!
 # Level Checks of Query Results
@@ -13,7 +15,7 @@ accepted walk over a well-formed store certifies `TermLevelsIn` of the result in
 set_option autoImplicit false
 
 open Aeneas Aeneas.Std Result Kernel Leap.EndStatement Leap.Refinement.Fixpoint Leap.Refinement.Terms
-open Leap.Refinement.Levels Layered.Terms Layered.Nbe Layered.Nbe.Physical
+open Leap.Refinement.Levels Leap.Refinement.Models Layered.Terms Layered.Nbe Layered.Nbe.Physical
 
 namespace Layered.Check
 
@@ -27,11 +29,7 @@ theorem lvlMatchesSrc_self {en : nbe.Engine} (hw : LevelArenaWF en.t.u.levels) :
   | _ n ih =>
     intro l hn hlt
     obtain ⟨node, hnode⟩ : ∃ node, arenaCell en.t.u.levels l.val = some node := by
-      rw [arenaCell_eq_append hw.mem]
-      refine ⟨_, List.getElem?_eq_getElem ?_⟩
-      unfold arenaLen at hlt
-      simp only [List.length_append, ← hw.mem.baseLen]
-      exact hlt
+      exact hw.mem.cells _ (by omega)
     have hsrc : (engineWorld en).srcLevel l = some node := hnode
     have hear := hw.earlier _ _ hnode
     cases node with
@@ -58,8 +56,8 @@ theorem level_allowed_usesOnly {en : nbe.Engine} {l : U32} {ps : alloc.vec.Vec U
 
 /-- A set of nodes closed under children whose levels use only `ps` holds terms whose levels use only `ps`. -/
 theorem closedClean_termLevelsIn {en : nbe.Engine} {ps : List U32} {F : U32 → Prop}
-    (hF : ClosedClean (arenaCell en.t.scope.nodes) (NodeLevelsOK (fun l => (engineWorld en).LevelUsesOnly l ps)) F) :
-    ∀ {x : U32} {raw : RawTerm}, RawTermDenotes (arenaCell en.t.scope.nodes) x raw → F x →
+    (hF : ClosedClean (termCell en.t.scope) (NodeLevelsOK (fun l => (engineWorld en).LevelUsesOnly l ps)) F) :
+    ∀ {x : U32} {raw : RawTerm}, RawTermDenotes (termCell en.t.scope) x raw → F x →
       TermLevelsIn (engineWorld en) ps x := by
   intro x raw hr
   induction hr with
@@ -124,50 +122,45 @@ and returns the terms unchanged. -/
 theorem check_levels_args_ok {ck : check.Checker} {t : term.Terms} {s : nbe.Store}
     {params : alloc.vec.Vec U32} {v : alloc.vec.Vec (U32 × Option U32)} {v1 : alloc.vec.Vec (U32 × U32)}
     {t1 t2 : table.Table nbe.V} {v2 : alloc.vec.Vec (Option nbe.V)} {i : U32} {b : Bool} {k : nbe.Known}
-    {o : Option Bool} {b1 : Bool} {i1 i2 i3 : U32} {b2 : limits.Budget} {a : nbe.reduction.Admission}
+    {o : Option Bool} {b1 : Bool} {native : nbe.Native} {wanted : Option U32} {i1 i2 i3 : U32} {b2 : limits.Budget} {a : nbe.reduction.Admission}
     {b3 : Bool} {i4 : U32} {v3 : alloc.vec.Vec nbe.reduction.Evaluation} {o1 : Option U32} {b4 : Bool}
-    {o2 : Option inductive.Gadgets} {root : U32} {t3 : term.Terms}
+    {fl : Option nbe.Failure} {o2 : Option inductive.Gadgets} {root : U32} {t3 : term.Terms}
     {seen : std.collections.hash.set.HashSet U32 rustc_hash.FxBuildHasher alloc.alloc.Global}
-    {todo : alloc.vec.Vec U32} {expr expr1 i5 : U32} {levels : expr_ast.universe_args.UniverseArgs}
-    {s1 : scope_backend.Storage} {ls : Slice U32} :
+    {todo : alloc.vec.Vec U32} {expr expr1 i5 : U32} {empty empty1 : Bool}
+    {s1 : scope_backend.Storage} {ls : smallvec.SmallVec (Array U32 4#usize) U32} :
     ∀ (i6 : Usize) (t4 : term.Terms),
-      parse.query.check_levels_loop0_loop0 ck t s params v v1 t1 t2 v2 i b k o b1 i1 i2 i3 b2 a b3 i4 v3 o1 b4
-        o2 root t3 seen todo expr expr1 i5 levels s1 ls i6 = Result.ok (Sum.inr t4) →
-      t4 = t3 ∧ ∀ (j : Nat) (hj : j < ls.val.length), i6.val ≤ j →
-        term.Universes.level_allowed t3.u ls.val[j] (alloc.vec.Vec.deref ck.en.params) = Result.ok true := by
+      parse.query.check_levels_loop0_loop0 ck t s params v v1 t1 t2 v2 i b k o b1 native wanted i1 i2 i3 b2 a b3 i4 v3 o1 b4
+        fl o2 root t3 seen todo expr expr1 i5 empty s1 empty1 ls i6 = Result.ok (Sum.inr t4) →
+      t4 = t3 ∧ ∀ (j : Nat) (hj : j < ls.data.val.length), i6.val ≤ j →
+        term.Universes.level_allowed t3.u ls.data.val[j] (alloc.vec.Vec.deref ck.en.params) = Result.ok true := by
   partial_induct parse.query.check_levels_loop0_loop0
   intro loop ih i6 t4 h
-  beta_reduce at h
-  dsimp only at h
-  split at h
-  · rename_i hlt
-    obtain ⟨level, hlev, h⟩ := bind_eq_ok h
-    obtain ⟨b5, hb5, h⟩ := bind_eq_ok h
-    have hlv := slice_index_usize_eq hlev
-    split at h
-    · rename_i hb
-      subst hb
-      obtain ⟨i8, hi8, h⟩ := bind_eq_ok h
-      have hi8v : i8.val = i6.val + 1 := by
-        have := UScalar.add_equiv i6 1#usize
-        rw [hi8] at this
-        exact this.2.1
-      obtain ⟨rfl, hrest⟩ := ih i8 t4 h
-      refine ⟨rfl, fun j hj hle => ?_⟩
-      rcases Nat.eq_or_lt_of_le hle with heq | hgt
-      · have hget : ls.val[j] = level := by
-          subst heq
-          rw [List.getElem?_eq_getElem hj] at hlv
-          exact Option.some.inj hlv
-        rw [hget]; exact hb5
-      · exact hrest j hj (by omega)
-    · obtain ⟨e, -, h⟩ := bind_eq_ok h
+  simp only [smallvec_len_spec, bind_ok] at h
+  by_cases hlt : i6 < ls.data.len
+  · simp only [hlt, ↓reduceIte] at h
+    obtain ⟨l, hl, h⟩ := bind_eq_ok h
+    have hi : i6.val < ls.data.val.length := by simpa [alloc.vec.Vec.len] using hlt
+    have hread := KernelModel.smallvec_index_usize_spec (ArrayT4.Insts.SmallvecArray U32) ls i6 hi
+    rw [hl, WP.spec_ok] at hread
+    obtain ⟨b, hb, h⟩ := bind_eq_ok h
+    cases b
+    · simp only [Bool.false_eq_true, ↓reduceIte] at h
+      obtain ⟨_, _, h⟩ := bind_eq_ok h
       cases Result.ok_injective h
-  · rename_i hge
+    · simp only [↓reduceIte, lift, bind_ok] at h
+      obtain ⟨ht, hrest⟩ := ih _ _ h
+      refine ⟨ht, fun j hj hle => ?_⟩
+      by_cases he : j = i6.val
+      · subst j
+        simpa only [hread] using hb
+      · have hs := usize_wrapping_succ_val i6 hi ls.data.property
+        exact hrest j hj (by omega)
+  · simp only [hlt, ↓reduceIte] at h
     cases Result.ok_injective h
     refine ⟨rfl, fun j hj hle => ?_⟩
-    have : ls.len.val = ls.val.length := Slice.len_val ls
-    scalar_tac
+    have hge : ls.data.val.length ≤ i6.val := by
+      exact Nat.le_of_not_gt (by simpa [alloc.vec.Vec.len] using hlt)
+    omega
 
 /-- The walk's clean nodes: every `Sort` level and constant argument is allowed. -/
 abbrev LevelsAllowed (u : term.Universes) (ps : Slice U32) : expr_ast.Node → Prop :=
@@ -176,155 +169,140 @@ abbrev LevelsAllowed (u : term.Universes) (ps : Slice U32) : expr_ast.Node → P
 private theorem check_levels_loop_ok {ck : check.Checker} {t : term.Terms} {s : nbe.Store}
     {params : alloc.vec.Vec U32} {v : alloc.vec.Vec (U32 × Option U32)} {v1 : alloc.vec.Vec (U32 × U32)}
     {t1 t2 : table.Table nbe.V} {v2 : alloc.vec.Vec (Option nbe.V)} {i : U32} {b : Bool} {k : nbe.Known}
-    {o : Option Bool} {b1 : Bool} {i1 i2 i3 : U32} {b2 : limits.Budget} {a : nbe.reduction.Admission}
+    {o : Option Bool} {b1 : Bool} {native : nbe.Native} {wanted : Option U32} {i1 i2 i3 : U32} {b2 : limits.Budget} {a : nbe.reduction.Admission}
     {b3 : Bool} {i4 : U32} {v3 : alloc.vec.Vec nbe.reduction.Evaluation} {o1 : Option U32} {b4 : Bool}
-    {o2 : Option inductive.Gadgets} {root : U32} :
+    {fl : Option nbe.Failure} {o2 : Option inductive.Gadgets} {root : U32} :
     ∀ (todo : alloc.vec.Vec U32) (t3 : term.Terms)
       (seen : std.collections.hash.set.HashSet U32 rustc_hash.FxBuildHasher alloc.alloc.Global)
       (r : core.result.Result Unit (error_ast.Error error.Diagnostic)),
-      parse.query.check_levels_loop0 ck todo t s params v v1 t1 t2 v2 i b k o b1 i1 i2 i3 b2 a b3 i4 v3 o1 b4
-        o2 root t3 seen = Result.ok r → r = .Ok () → InMemoryArenaWF t3.scope.nodes →
-      WalkOK (arenaCell t3.scope.nodes) (LevelsAllowed t3.u (alloc.vec.Vec.deref ck.en.params)) seen todo.val →
+      parse.query.check_levels_loop0 ck todo t s params v v1 t1 t2 v2 i b k o b1 native wanted i1 i2 i3 b2 a b3 i4 v3 o1 b4
+        fl o2 root t3 seen = Result.ok r → r = .Ok () → TermStoreOK t3.u.levels t3.scope →
+      WalkOK (termCell t3.scope) (LevelsAllowed t3.u (alloc.vec.Vec.deref ck.en.params)) seen todo.val →
       ∃ F : U32 → Prop, (∀ x, SetMem seen x → F x) ∧ (∀ x ∈ todo.val, F x) ∧
-        ClosedClean (arenaCell t3.scope.nodes) (LevelsAllowed t3.u (alloc.vec.Vec.deref ck.en.params)) F := by
+        ClosedClean (termCell t3.scope) (LevelsAllowed t3.u (alloc.vec.Vec.deref ck.en.params)) F := by
   partial_induct parse.query.check_levels_loop0
-  intro loop ih todo t3 seen r h hr hw hinv
-  beta_reduce at h
-  obtain ⟨⟨o, todo1⟩, hpop, h⟩ := bind_eq_ok h
-  simp only [Aeneas.Std.uncurry_apply_pair] at h
-  rcases vec_pop_spec hpop with ⟨rfl, hnil⟩ | ⟨e, rfl, hsplit⟩
-  · refine ⟨SetMem seen, fun _ h => h, by simp [hnil], fun x hx => ?_⟩
-    obtain ⟨n, hn, hc, hch⟩ := hinv x hx
-    exact ⟨n, hn, hc, fun c hc' => by simpa [hnil] using hch c hc'⟩
-  dsimp only at h
-  obtain ⟨⟨b5, seen1⟩, hins, h⟩ := bind_eq_ok h
-  obtain ⟨hbt, hbf, hmem⟩ := hashset_insert_mem _ _ _ lawfulEq_u32 hins
-  simp only [Aeneas.Std.uncurry_apply_pair] at h
-  have he1 : SetMem seen1 e := (hmem e).mpr (.inl rfl)
-  have finish : ∀ (todo2 : alloc.vec.Vec U32), loop todo2 t3 seen1 = Result.ok r →
-      WalkOK (arenaCell t3.scope.nodes) (LevelsAllowed t3.u (alloc.vec.Vec.deref ck.en.params)) seen1 todo2.val →
-      (∀ x ∈ todo1.val, x ∈ todo2.val) →
-      ∃ F : U32 → Prop, (∀ x, SetMem seen x → F x) ∧ (∀ x ∈ todo.val, F x) ∧
-        ClosedClean (arenaCell t3.scope.nodes) (LevelsAllowed t3.u (alloc.vec.Vec.deref ck.en.params)) F := by
-    intro todo2 hl hw2 hsub
-    obtain ⟨F, hF1, hF2, hF3⟩ := ih _ _ _ _ hl hr hw hw2
-    refine ⟨F, fun x hx => hF1 x ((hmem x).mpr (.inr hx)), fun x hx => ?_, hF3⟩
-    rw [hsplit] at hx
-    rcases List.mem_append.mp hx with hx | hx
-    · exact hF2 x (hsub x hx)
-    · simp only [List.mem_singleton] at hx
-      subst hx
-      exact hF1 _ he1
-  have hold : ∀ (extra : List U32) x, SetMem seen x →
-      ∃ n, arenaCell t3.scope.nodes x.val = some n ∧ LevelsAllowed t3.u (alloc.vec.Vec.deref ck.en.params) n ∧
-        ∀ c ∈ nodeChildren n, SetMem seen1 c ∨ c ∈ todo1.val ++ extra := by
-    intro extra x hx
-    obtain ⟨n, hn, hc, hch⟩ := hinv x hx
-    refine ⟨n, hn, hc, fun c hc' => ?_⟩
-    rcases hch c hc' with h1 | h1
-    · exact .inl ((hmem c).mpr (.inr h1))
-    · rw [hsplit] at h1
-      rcases List.mem_append.mp h1 with h2 | h2
-      · exact .inr (List.mem_append_left _ h2)
-      · simp only [List.mem_singleton] at h2
-        subst h2
-        exact .inl he1
-  split at h
-  · rename_i hb
-    simp only [term.Terms.Insts.CoreOpsDerefDerefStorage.deref, lift, bind_ok] at h
-    obtain ⟨n, hn, h⟩ := bind_eq_ok h
-    have hcell := arena_index_cell hw hn
-    rw [cast_usize_val] at hcell
-    have step : ∀ (todo2 : alloc.vec.Vec U32) (extra : List U32), loop todo2 t3 seen1 = Result.ok r →
-        todo2.val = todo1.val ++ extra → LevelsAllowed t3.u (alloc.vec.Vec.deref ck.en.params) n →
-        (∀ c ∈ nodeChildren n, c ∈ extra) →
+  intro loop ih todo t3 seen r h hr hw inv
+  subst r
+  peel h as ⟨popped, hpop⟩
+  obtain ⟨head, rest⟩ := popped
+  rcases vec_pop_spec hpop with ⟨rfl, htodo⟩ | ⟨expr, rfl, htodo⟩
+  · refine ⟨SetMem seen, fun _ hx => hx, ?_, ?_⟩
+    · simp [htodo]
+    · intro x hx
+      obtain ⟨nd, hc, hgood, hchild⟩ := inv x hx
+      exact ⟨nd, hc, hgood, fun c hc => (hchild c hc).resolve_right (by simp [htodo])⟩
+  · simp only [Aeneas.Std.uncurry_apply_pair] at h
+    peel h as ⟨inserted, hins⟩
+    obtain ⟨fresh, seen1⟩ := inserted
+    have hm := hashset_insert_mem _ _ _ lawfulEq_u32 hins
+    have advance {next : alloc.vec.Vec U32} {nd : expr_ast.Node}
+        (hcell : termCell t3.scope expr.val = some nd)
+        (hgood : LevelsAllowed t3.u (alloc.vec.Vec.deref ck.en.params) nd)
+        (hnext : next.val = rest.val ++ nodeChildren nd)
+        (step : loop next t3 seen1 = .ok (.Ok ())) :
         ∃ F : U32 → Prop, (∀ x, SetMem seen x → F x) ∧ (∀ x ∈ todo.val, F x) ∧
-          ClosedClean (arenaCell t3.scope.nodes) (LevelsAllowed t3.u (alloc.vec.Vec.deref ck.en.params)) F := by
-      intro todo2 extra hl hv hcl hch
-      refine finish todo2 hl (fun x hx => ?_) (fun x hx => by rw [hv]; exact List.mem_append_left _ hx)
-      rw [hv]
-      rcases (hmem x).mp hx with rfl | hx
-      · exact ⟨n, hcell, hcl, fun c hc => .inr (List.mem_append_right _ (hch c hc))⟩
-      · exact hold extra x hx
-    obtain ⟨s2, hs2, h2⟩ := bind_eq_ok h
-    clear h
-    have h := h2
-    clear h2
-    cases n with
-    | «Sort» l =>
-      obtain ⟨b6, hb6, hs2⟩ := bind_eq_ok hs2
-      cases b6
-      · obtain ⟨e', -, hs2⟩ := bind_eq_ok hs2
-        cases Result.ok_injective hs2
-        simp only [bind_ok] at h
-        rw [← Result.ok_injective h] at hr
-        cases hr
-      · cases Result.ok_injective hs2
-        simp only [bind_ok] at h
-        exact step todo1 ([] : List U32) h (by simp) hb6 (by simp [nodeChildren])
-    | Const c us =>
-      obtain ⟨ls, hls, hs2⟩ := bind_eq_ok hs2
-      obtain ⟨s3, hl3, hs2⟩ := bind_eq_ok hs2
-      cases s3 with
-      | inl e' =>
-        cases Result.ok_injective hs2
-        simp only [bind_ok] at h
-        rw [← Result.ok_injective h] at hr
-        cases hr
-      | inr t4 =>
-        cases Result.ok_injective hs2
-        simp only [bind_ok] at h
-        obtain ⟨ht4, hall⟩ := check_levels_args_ok _ _ hl3
-        rw [ht4] at h
-        have hlsv := universe_args_slice hls
-        refine step todo1 ([] : List U32) h (by simp) (fun j hj => ?_) (by simp [nodeChildren])
-        rw [← hlsv] at hj
-        obtain ⟨m, hm, rfl⟩ := List.getElem_of_mem hj
-        exact hall m hm (Nat.zero_le _)
-    | App x y =>
-      cases Result.ok_injective hs2
-      unwind h using [Layered.Nbe.vec_push]
-      exact step _ ([x, y] : List U32) h (by clear_steps; simp_all) trivial (by simp [nodeChildren])
-    | Lam x y =>
-      cases Result.ok_injective hs2
-      unwind h using [Layered.Nbe.vec_push]
-      exact step _ ([x, y] : List U32) h (by clear_steps; simp_all) trivial (by simp [nodeChildren])
-    | Pi x y =>
-      cases Result.ok_injective hs2
-      unwind h using [Layered.Nbe.vec_push]
-      exact step _ ([x, y] : List U32) h (by clear_steps; simp_all) trivial (by simp [nodeChildren])
-    | Let x y z =>
-      unwind hs2 using [Layered.Nbe.vec_push]
-      cases Result.ok_injective hs2
-      simp only [bind_ok] at h
-      exact step _ ([x, y, z] : List U32) h (by clear_steps; simp_all) trivial (by simp [nodeChildren])
-    | Proj p q x =>
-      unwind hs2 using [Layered.Nbe.vec_push]
-      cases Result.ok_injective hs2
-      simp only [bind_ok] at h
-      exact step _ ([x] : List U32) h (by clear_steps; simp_all) trivial (by simp [nodeChildren])
-    | Bound _ =>
-      cases Result.ok_injective hs2
-      simp only [bind_ok] at h
-      exact step todo1 ([] : List U32) h (by simp) trivial (by simp [nodeChildren])
-    | Free _ =>
-      cases Result.ok_injective hs2
-      simp only [bind_ok] at h
-      exact step todo1 ([] : List U32) h (by simp) trivial (by simp [nodeChildren])
-    | Nat _ =>
-      cases Result.ok_injective hs2
-      simp only [bind_ok] at h
-      exact step todo1 ([] : List U32) h (by simp) trivial (by simp [nodeChildren])
-    | Str _ =>
-      cases Result.ok_injective hs2
-      simp only [bind_ok] at h
-      exact step todo1 ([] : List U32) h (by simp) trivial (by simp [nodeChildren])
-  · rename_i hb
-    have hin := hbf (by simpa using hb)
-    refine finish todo1 h (fun x hx => ?_) (fun _ hx => hx)
-    rcases (hmem x).mp hx with rfl | hx
-    · simpa using hold [] x hin
-    · simpa using hold [] x hx
+          ClosedClean (termCell t3.scope) (LevelsAllowed t3.u (alloc.vec.Vec.deref ck.en.params)) F := by
+      have oldPending (x : U32) (hx : x ∈ todo.val) : SetMem seen1 x ∨ x ∈ next.val := by
+        rw [htodo, List.mem_append, List.mem_singleton] at hx
+        exact hx.elim (fun hx => .inr (hnext ▸ List.mem_append_left _ hx)) (fun hx => .inl ((hm.2.2 x).2 (.inl hx)))
+      have inv' : WalkOK (termCell t3.scope) (LevelsAllowed t3.u (alloc.vec.Vec.deref ck.en.params)) seen1 next.val := by
+        intro x hx
+        rcases (hm.2.2 x).1 hx with rfl | hx
+        · exact ⟨nd, hcell, hgood, fun c hc => .inr (hnext ▸ List.mem_append_right _ hc)⟩
+        · obtain ⟨old, hc, hg, kids⟩ := inv x hx
+          exact ⟨old, hc, hg, fun c hc => (kids c hc).elim
+            (fun hs => .inl ((hm.2.2 c).2 (.inr hs))) (oldPending c)⟩
+      obtain ⟨F, visited, pending, closed⟩ := ih _ _ _ _ step rfl hw inv'
+      exact ⟨F, fun x hx => visited x ((hm.2.2 x).2 (.inr hx)),
+        fun x hx => (oldPending x hx).elim (visited x) (pending x), closed⟩
+    cases fresh
+    · simp only [Bool.false_eq_true, ↓reduceIte, Aeneas.Std.uncurry_apply_pair] at h
+      have mem (x : U32) : SetMem seen1 x ↔ SetMem seen x := by
+        rw [hm.2.2]
+        exact ⟨fun h => h.elim (fun ht => ht ▸ hm.2.1 rfl) id, Or.inr⟩
+      have pending (x : U32) (hx : x ∈ todo.val) : SetMem seen1 x ∨ x ∈ rest.val := by
+        rw [htodo, List.mem_append, List.mem_singleton] at hx
+        exact hx.elim Or.inr (fun eq => .inl (eq ▸ (mem expr).2 (hm.2.1 rfl)))
+      have inv' : WalkOK (termCell t3.scope) (LevelsAllowed t3.u (alloc.vec.Vec.deref ck.en.params)) seen1 rest.val := by
+        intro x hx
+        obtain ⟨nd, hnd, hgood, kids⟩ := inv x ((mem x).1 hx)
+        exact ⟨nd, hnd, hgood, fun c hc => (kids c hc).elim (fun hs => .inl ((mem c).2 hs)) (pending c)⟩
+      obtain ⟨F, visit, work, closed⟩ := ih _ _ _ _ h rfl hw inv'
+      exact ⟨F, fun x hx => visit x ((mem x).2 hx), fun x hx => (pending x hx).elim (visit x) (work x), closed⟩
+    · simp only [term.Terms.Insts.CoreOpsDerefDerefStorage.deref, bind_ok] at h
+      obtain ⟨view, hv, h⟩ := bind_eq_ok h
+      have hex : ∃ nd, termCell t3.scope expr.val = some nd := by
+        unfold scope_backend.Storage.view_node at hv
+        simp only [lift, bind_ok] at hv
+        obtain ⟨p, hp, _⟩ := bind_eq_ok hv
+        have hcell := arenaCell_of_index (α := scope_backend.PackedNode) hp
+        rw [Layered.Terms.cast_usize_val] at hcell
+        obtain ⟨raw, hraw⟩ := hw.decodes expr (hw.store.packed.some_lt hcell)
+        exact rawTermDenotes_cell hraw
+      obtain ⟨nd, hcell⟩ := hex
+      have viewOK := view_node_cell hv hcell
+      cases view <;> simp only [bind_ok, Aeneas.Std.uncurry_apply_pair] at viewOK h
+      case «Sort» l =>
+        subst nd
+        peel h as ⟨allowed, ha⟩
+        cases allowed
+        · simp only [Bool.false_eq_true, ↓reduceIte] at h
+          peel h as ⟨err, herr⟩
+          cases Result.ok_injective h
+        · simp only [↓reduceIte, bind_ok, Aeneas.Std.uncurry_apply_pair] at h
+          exact advance hcell ha (by simp [nodeChildren]) h
+      case Const c isEmpty =>
+        obtain ⟨p, levels, us, hp, hlevels, hus, rfl, hemp⟩ := viewOK
+        cases isEmpty
+        · simp only [Bool.false_eq_true, ↓reduceIte] at h
+          peel h as ⟨sv, hsv⟩
+          have hsvList : sv.data.val = levels := by
+            unfold scope_backend.Storage.const_universe_args at hsv
+            simp only [lift, bind_ok] at hsv
+            obtain ⟨p', hp', hsv⟩ := bind_eq_ok hsv
+            have hpCell := arenaCell_of_index (α := scope_backend.PackedNode) hp'
+            rw [Layered.Terms.cast_usize_val, hp] at hpCell
+            cases Option.some.inj hpCell
+            exact const_universe_args_spec hw.store.level_args hw.store.levelArgsBound hlevels hsv
+          peel h as ⟨argResult, hargs⟩
+          cases argResult with
+          | inl err =>
+            simp only [bind_ok] at h
+            cases Result.ok_injective h
+          | inr t4 =>
+            obtain ⟨ht4, hallowed⟩ := check_levels_args_ok _ _ hargs
+            subst t4
+            have clean : LevelsAllowed t3.u (alloc.vec.Vec.deref ck.en.params) (.Const c us) := by
+              intro l hm
+              rw [universeArgsOfList_toList hus, ← hsvList] at hm
+              obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp hm
+              exact hallowed j hj (by simp)
+            simp only [bind_ok, Aeneas.Std.uncurry_apply_pair] at h
+            exact advance hcell clean (by simp [nodeChildren]) h
+        · simp only [↓reduceIte, bind_ok, Aeneas.Std.uncurry_apply_pair] at h
+          apply advance hcell (next := rest) _ (by simp [nodeChildren]) h
+          simp [LevelsAllowed, NodeLevelsOK, universeArgsOfList_toList hus, hemp rfl]
+      case App | Lam | Pi =>
+        subst nd
+        peel h as ⟨v1, hv1⟩
+        peel h as ⟨v2, hv2⟩
+        exact advance hcell trivial (by rw [vec_push_val hv2, vec_push_val hv1]; simp [nodeChildren, List.append_assoc]) h
+      case Let =>
+        subst nd
+        peel h as ⟨v1, hv1⟩
+        peel h as ⟨v2, hv2⟩
+        peel h as ⟨v3, hv3⟩
+        exact advance hcell trivial (by rw [vec_push_val hv3, vec_push_val hv2, vec_push_val hv1]; simp [nodeChildren, List.append_assoc]) h
+      case Proj =>
+        subst nd
+        peel h as ⟨v1, hv1⟩
+        exact advance hcell trivial (by rw [vec_push_val hv1]; simp [nodeChildren]) h
+      case Bound | Free =>
+        subst nd
+        exact advance hcell trivial (by simp [nodeChildren]) h
+      case Nat | Str =>
+        obtain ⟨_, rfl⟩ := viewOK
+        exact advance hcell trivial (by simp [nodeChildren]) h
 
 /-- `parse::query::check_levels` (`parse/query.rs:90-132`): an accepted walk over a well-formed store
 certifies that every level in the decoded `root` uses only the checker's parameters. -/
@@ -333,29 +311,27 @@ theorem check_levels_sound {ck : check.Checker} {root : U32}
     (h : parse.query.check_levels ck root = Result.ok (.Ok ())) :
     TermLevelsIn (engineWorld ck.en) ck.en.params.val root := by
   unfold parse.query.check_levels at h
-  obtain ⟨seen, hs, h⟩ := bind_eq_ok h
-  simp only [lift, bind_ok] at h
-  have hnone : ∀ k, ¬ SetMem seen k := by
+  peel h as ⟨seen, hseen⟩
+  have empty : ∀ x, ¬ SetMem seen x := by
     simp only [std.collections.hash.set.HashSetTSGlobal.Insts.CoreDefaultDefault.default,
-      std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default] at hs
-    unwind hs
-    all_goals (cases Result.ok_injective hs; simp [SetMem, KernelModel.FiniteMap.empty])
-  obtain ⟨F, -, hF2, hF3⟩ := check_levels_loop_ok _ _ _ _ h rfl hok.terms.nodesWF
-    (fun x hx => absurd hx (hnone x))
-  have hroot : F root := hF2 root (List.mem_singleton_self root)
-  have hF : ClosedClean (arenaCell ck.en.t.scope.nodes)
+      std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default] at hseen
+    unwind hseen
+    all_goals (cases Result.ok_injective hseen; simp [SetMem, KernelModel.FiniteMap.empty])
+  obtain ⟨F, _, pending, closed⟩ := check_levels_loop_ok _ _ _ _ h rfl hok.terms
+    (fun x hx => absurd hx (empty x))
+  have hr := pending root (by change root ∈ [root]; simp)
+  have close' : ClosedClean (termCell ck.en.t.scope)
       (NodeLevelsOK (fun l => (engineWorld ck.en).LevelUsesOnly l ck.en.params.val)) F := by
     intro x hx
-    obtain ⟨n, hn, hcl, hch⟩ := hF3 x hx
-    refine ⟨n, hn, ?_, hch⟩
-    have hin := hok.terms.levelsIn _ _ hn
-    cases n with
-    | «Sort» l => exact level_allowed_usesOnly hlw hin hcl
-    | Const c us => exact fun j hj => level_allowed_usesOnly hlw (hin j hj) (hcl j hj)
-    | _ => trivial
-  obtain ⟨n, hn, -⟩ := hF3 root hroot
-  obtain ⟨raw, hraw⟩ := hok.terms.decodes root (arenaCell_some_lt hok.terms.nodesWF hn)
-  exact closedClean_termLevelsIn hF hraw hroot
+    obtain ⟨nd, hc, hg, kids⟩ := closed x hx
+    have hlt := hok.terms.levelsIn _ _ hc
+    refine ⟨nd, hc, ?_, kids⟩
+    cases nd <;> simp only [LevelsAllowed, NodeLevelsOK] at hlt hg ⊢
+    case «Sort» => exact level_allowed_usesOnly hlw hlt hg
+    case Const => exact fun l hm => level_allowed_usesOnly hlw (hlt l hm) (hg l hm)
+  obtain ⟨nd, hc, _, _⟩ := closed root hr
+  obtain ⟨raw, hraw⟩ := hok.terms.decodes root (termCell_some_lt hok.terms.store.packed hc)
+  exact closedClean_termLevelsIn close' hraw hr
 
 #print axioms check_levels_sound
 

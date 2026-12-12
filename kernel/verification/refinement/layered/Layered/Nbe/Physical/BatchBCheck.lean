@@ -20,12 +20,18 @@ namespace Layered.Nbe.Physical
 
 theorem batch_b_domains_steps {W : World} {fs : Proof.Core.Functions}
     (hc : CoreContract W fs) :
-    LamDomainSpec W (Proof.Core.lam_domain (Proof.Core.body fs)) ∧
-    TyValueSpec W (Proof.Core.ty_value (Proof.Core.body fs)) ∧
-    TyPiSpec W (Proof.Core.ty_pi (Proof.Core.body fs)) ∧
-    PiDomainSpec W (Proof.Core.pi_domain (Proof.Core.body fs)) ∧
-    PiApplySpec W (Proof.Core.pi_apply (Proof.Core.body fs)) ∧
-    InstantiateSpec W (Proof.Core.instantiate (Proof.Core.body fs)) :=
+    LamDomainSpec W
+      (Proof.Core.lam_domain (Proof.Core.body fs)) ∧
+    TyValueSpec W
+      (Proof.Core.ty_value (Proof.Core.body fs)) ∧
+    TyPiSpec W
+      (Proof.Core.ty_pi (Proof.Core.body fs)) ∧
+    PiDomainSpec W
+      (Proof.Core.pi_domain (Proof.Core.body fs)) ∧
+    PiApplySpec W
+      (Proof.Core.pi_apply (Proof.Core.body fs)) ∧
+    InstantiateSpec W
+      (Proof.Core.instantiate (Proof.Core.body fs)) :=
   ⟨lam_domain_step hc,
    ty_value_step hc,
    ty_pi_step hc,
@@ -35,12 +41,14 @@ theorem batch_b_domains_steps {W : World} {fs : Proof.Core.Functions}
 
 theorem batch_b_value_type_steps {W : World} {fs : Proof.Core.Functions}
     (hc : CoreContract W fs) :
-    ConstTypeSpec W (Proof.Core.const_type (Proof.Core.body fs)) ∧
-    HeadTypeSpec W (Proof.Core.head_type (Proof.Core.body fs)) ∧
-    ValueTypeSpec W (Proof.Core.value_type (Proof.Core.body fs)) ∧
+    ConstTypeSpec W
+      (Proof.Core.const_type (Proof.Core.body fs)) ∧
+    HeadTypeSpec W
+      (Proof.Core.head_type (Proof.Core.body fs)) ∧
+    ValueTypeSpec W
+      (Proof.Core.value_type (Proof.Core.body fs)) ∧
     ValueTypeClosureSpec W
-      (Proof.Core.value_type.closure.Insts.CoreOpsFunctionFnOnceTupleMut4EngineResultVFailure.call_once
-        (Proof.Core.body fs)) :=
+      (Proof.Core.value_type.closure.Insts.CoreOpsFunctionFnOnceTupleMut4EngineResultVFail.call_once (Proof.Core.body fs)) :=
   ⟨const_type_step hc,
    head_type_step hc,
    value_type_step hc,
@@ -48,23 +56,24 @@ theorem batch_b_value_type_steps {W : World} {fs : Proof.Core.Functions}
 
 theorem batch_b_sort_prop_steps {W : World} {fs : Proof.Core.Functions}
     (hc : CoreContract W fs) :
-    SortLevelSpec W (Proof.Core.sort_level (Proof.Core.body fs)) ∧
-    ValueSortLevelSpec W (Proof.Core.value_sort_level (Proof.Core.body fs)) ∧
-    SourceSortLevelSpec W (Proof.Core.source_sort_level (Proof.Core.body fs)) ∧
-    TypeLevelSpec W (Proof.Core.type_level (Proof.Core.body fs)) ∧
+    SortLevelSpec W
+      (Proof.Core.sort_level (Proof.Core.body fs)) ∧
+    ValueSortLevelSpec W
+      (Proof.Core.value_sort_level (Proof.Core.body fs)) ∧
+    SourceSortLevelSpec W
+      (Proof.Core.source_sort_level (Proof.Core.body fs)) ∧
+    TypeLevelSpec W
+      (Proof.Core.type_level (Proof.Core.body fs)) ∧
     TypeLevelClosureSpec W
-      (Proof.Core.type_level.closure.Insts.CoreOpsFunctionFnOnceTupleMut3EngineResultU32Failure.call_once
-        (Proof.Core.body fs)) ∧
+      (Proof.Core.type_level.closure.Insts.CoreOpsFunctionFnOnceTupleMut3EngineResultU32Fail.call_once (Proof.Core.body fs)) ∧
     TypeLevelInnerClosureSpec W
-      (Proof.Core.type_level.closure.closure.Insts.CoreOpsFunctionFnOncePairMut3EngineVResultU32Failure.call_once
-        (Proof.Core.body fs)) ∧
-    IsPropTypeSpec W (Proof.Core.is_prop_type (Proof.Core.body fs)) ∧
+      (Proof.Core.type_level.closure.closure.Insts.CoreOpsFunctionFnOncePairMut3EngineVResultU32Fail.call_once (Proof.Core.body fs)) ∧
+    IsPropTypeSpec W
+      (Proof.Core.is_prop_type (Proof.Core.body fs)) ∧
     IsPropTypeClosureSpec W
-      (Proof.Core.is_prop_type.closure.Insts.CoreOpsFunctionFnOnceTupleMut3EngineResultBoolFailure.call_once
-        (Proof.Core.body fs)) ∧
+      (Proof.Core.is_prop_type.closure.Insts.CoreOpsFunctionFnOnceTupleMut3EngineResultBoolFail.call_once (Proof.Core.body fs)) ∧
     IsPropTypeInnerClosureSpec W
-      (Proof.Core.is_prop_type.closure.closure.Insts.CoreOpsFunctionFnOncePairMut3EngineVResultBoolFailure.call_once
-        (Proof.Core.body fs)) :=
+      (Proof.Core.is_prop_type.closure.closure.Insts.CoreOpsFunctionFnOncePairMut3EngineVResultBoolFail.call_once (Proof.Core.body fs)) :=
   ⟨sort_level_step hc,
    value_sort_level_step hc,
    source_sort_level_step hc,

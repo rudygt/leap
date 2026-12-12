@@ -1,10 +1,10 @@
 # Milestone 1c, nested support: uniform auxiliary parameters (M-A and N2)
 
-Part of [section 5 of the milestone 1c plan](../stateful-layer-m1c.md). The text has not been compiled. Lean is cited on `origin/model-m1c` at `147c5d8b94` (`kernel/verification/metalean/` and `kernel/verification/refinement/theory/`).
+Part of [section 5 of the milestone 1c plan](../stateful-layer-m1c.md). The proof is in `theory/Model/Inductive/Uniform.lean`. The excerpts below describe its construction. Lean is cited on `origin/model-m1c` at `147c5d8b94` (`kernel/verification/metalean/` and `kernel/verification/refinement/theory/`).
 
-## 1. Why `Expr.SelfUniform` alone is too strict (two blockers)
+## 1. Why `Expr.SelfUniform` alone is too strict
 
-In `Metalean/Typing/NestedSupported.lean:749, 1078`, `Inductive.NestedSupported(₀).primAuxParamsUniform` requires syntactic `((I.auxSorts a).params q).SelfUniform le_rfl`. This fails for `blockOf P b syn bev` for two independent reasons:
+In `Metalean/Typing/NestedSupported.lean:749, 1078`, the syntactic condition considered here would require `((I.auxSorts a).params q).SelfUniform le_rfl`. This fails for `blockOf P b syn bev` for two independent reasons:
 
 1. **`primTerm` λ-wrapper:** `auxParams` (`Model/Inductive/Block.lean`) maps each primary family axiom `famAxHead (.inl s)` to `primTerm s = λ (p₀ … p_{np-1}) (i₀ … i_{ni-1}), .ind .here s Level.param (var p) (var i)`. Under `wkClosed`, its parameter variable `var q` sits inside the λ-wrapper rather than at the outer parameter slot `0..np-1`, failing `Expr.SelfUniform` whenever `b.params ≥ 1` (e.g. `inductive Tree (α : Type) | node : List (Tree α) → Tree α`).
 2. **Primitive projections (`.proj`):** `Term.UniformOccs.proj` (`Model/Inductive/Layout.lean:219`) allows `.proj o i s` for any predecessor structure `o ∉ primaryNames` with `s.UniformOccs`. `Reads.proj` (`Model/Reads.lean:183-196`) compiles `.proj o i s` into `canonicalProjTerm … ps_raw … s'`, where `ps_raw` is an existentially chosen `Expr` witnessing `s' : .ind (.there η₀) sSort ls ps_raw hi.elim`. Even when `s'` is `SelfUniform`, `ps_raw` is not guaranteed syntactically `SelfUniform` (and producing a `SelfUniform` `ps_raw'` syntactically would require WHNF preservation of `SelfUniform` in `E₀.snoc (.inductive I)`).

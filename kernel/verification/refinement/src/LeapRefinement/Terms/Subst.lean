@@ -157,11 +157,11 @@ theorem binder_bound_spec (domain body : U64) :
       by_contra hlt
       have hb0 : body.val = 0 := by omega
       exact h0 (UScalar.eq_of_val_eq hb0)
-    obtain ⟨bsub, hsub, hsubVal⟩ := Models.spec_exists (UScalar.sub_spec (x := body) (y := 1#u64) (by scalar_tac))
+    let bsub := U64.wrapping_sub body 1#u64
     obtain ⟨r, hr, hv⟩ := scope_join_spec domain bsub
-    refine ⟨r, by simp [h0, hsub, hr], ?_⟩
-    have hsubVal' : bsub.val = body.val - 1 := by scalar_tac
-    omega
+    have hsub : bsub.val = body.val - 1 := by
+      exact (Models.uscalar_wrapping_sub_val body 1#u64 (by simpa using hpos)).trans (by simp)
+    exact ⟨r, by simpa [h0, lift, bind_ok, bsub] using hr, by rw [hv, hsub]⟩
 
 theorem let_bound_spec (domain value body : U64) :
     ∃ r, verified_scope.let_bound domain value body = ok r ∧
@@ -178,9 +178,12 @@ theorem variable_bound_spec (index : U32) :
     rw [UScalar.cast_val_eq]
     have h : index.val < 2 ^ 32 := index.hBounds
     exact Nat.mod_eq_of_lt (by simp [UScalarTy.numBits]; omega)
-  obtain ⟨r, hadd, hrVal⟩ := Models.spec_exists
-    (UScalar.add_spec (x := UScalar.cast .U64 index) (y := 1#u64) (by scalar_tac))
-  refine ⟨r, by simp [lift, hadd], by scalar_tac⟩
+  refine ⟨U64.wrapping_add (UScalar.cast .U64 index) 1#u64, by simp only [lift, bind_ok], ?_⟩
+  rw [U64.wrapping_add_val_eq, hcast, show (1#u64).val = 1 by simp,
+    Nat.mod_eq_of_lt]
+  have hi : index.val < 2 ^ 32 := index.hBounds
+  rw [UScalar.size_def, UScalarTy.U64_numBits_eq]
+  omega
 
 private theorem u32_checked_add_val {x y z : U32} (h : U32.checked_add x y = some z) :
     z.val = x.val + y.val := by
@@ -218,26 +221,42 @@ theorem substitution_index_spec (index depth count : U32) (replace : Bool) (out 
   · have hge : depth.val ≤ index.val := by
       have : ¬ index.val < depth.val := hlt
       omega
-    obtain ⟨rel, hsub1, hrelVal⟩ := Models.spec_exists (UScalar.sub_spec (x := index) (y := depth) (by scalar_tac))
-    simp only [hlt, ↓reduceIte, hsub1, bind_ok] at h
+    let rel := U32.wrapping_sub index depth
+    have hrelVal : rel.val = index.val - depth.val := Models.uscalar_wrapping_sub_val index depth hge
+    simp only [hlt, ↓reduceIte, lift, bind_ok] at h
+    change (if rel < count then ok (true, U32.wrapping_sub (U32.wrapping_sub count 1#u32) rel)
+      else ok (false, U32.wrapping_sub index count)) = ok (replace, out) at h
     by_cases hrc : rel < count
     · have hrcNat : index.val - depth.val < count.val := by
         have : rel.val < count.val := hrc
         omega
-      obtain ⟨cm1, hsub2, hcm1Val⟩ := Models.spec_exists (UScalar.sub_spec (x := count) (y := 1#u32) (by scalar_tac))
-      obtain ⟨res, hsub3, hresVal⟩ := Models.spec_exists (UScalar.sub_spec (x := cm1) (y := rel) (by scalar_tac))
-      simp only [hrc, ↓reduceIte, hsub2, bind_ok, hsub3] at h
+      let cm1 := U32.wrapping_sub count 1#u32
+      have hcm1Val : cm1.val = count.val - 1 := by
+        have hpos : (1#u32).val ≤ count.val := by
+          have : rel.val < count.val := hrc
+          simp; omega
+        exact (Models.uscalar_wrapping_sub_val count 1#u32 hpos).trans (by simp)
+      have hresVal := Models.uscalar_wrapping_sub_val cm1 rel (by omega)
+      simp only [hrc, ↓reduceIte] at h
       cases Result.ok_injective h
-      refine ⟨fun h1 => by omega, fun _ _ => ⟨rfl, by scalar_tac⟩, fun _ h2 => by omega⟩
+      refine ⟨fun h1 => by omega, fun _ _ => ⟨rfl, ?_⟩, fun _ h2 => by omega⟩
+      change (UScalar.wrapping_sub cm1 rel).val = _
+      rw [hresVal, hcm1Val, hrelVal]
     · have hrcNat : count.val ≤ index.val - depth.val := by
         have : ¬ rel.val < count.val := hrc
         omega
-      obtain ⟨res, hsub4, hresVal⟩ := Models.spec_exists (UScalar.sub_spec (x := index) (y := count) (by scalar_tac))
-      simp only [hrc, ↓reduceIte, hsub4, bind_ok] at h
+      have hresVal := Models.uscalar_wrapping_sub_val index count (by omega)
+      simp only [hrc, ↓reduceIte] at h
       cases Result.ok_injective h
-      refine ⟨fun h1 => by omega, fun _ h1 => by omega, fun _ _ => ⟨rfl, by omega⟩⟩
+      exact ⟨fun h1 => by omega, fun _ h1 => by omega, fun _ _ => ⟨rfl, hresVal⟩⟩
 
 /-! ### Generic `scope_store.Store` contract & `verified_scope_engine` soundness -/
+
+/-- A `Proj` shape names the projection of a term the store denotes; the engine rebuilds projections
+only from projections it read. -/
+def ShapeFrom {S : Type} (denotes : S → U32 → RawTerm → Prop) (s : S) : scope_store.Shape → Prop
+  | .Proj n idx _ => ∃ e ta, denotes s e (.proj n idx ta)
+  | _ => True
 
 /-- Abstract soundness contract for a `scope_store.Store S` implementation relative to a decoding
 `denotes : S → U32 → RawTerm → Prop` and an invariant `inv : S → Prop` (with `extendsSt` ordering):
@@ -265,7 +284,7 @@ structure ScopeStoreContract {S : Type} (inst : scope_store.Store S) where
     | .Bind false a b => ∃ ta tb, t = .pi ta tb ∧ denotes s a ta ∧ denotes s b tb
     | .Let a v b => ∃ ta tv tb, t = .letE ta tv tb ∧ denotes s a ta ∧ denotes s v tv ∧ denotes s b tb
     | .Proj n idx a => ∃ ta, t = .proj n idx ta ∧ denotes s a ta
-  intern_spec : ∀ {s sh o s'}, inv s → inst.intern s sh = ok (o, s') →
+  intern_spec : ∀ {s sh o s'}, inv s → inst.intern s sh = ok (o, s') → ShapeFrom denotes s sh →
     inv s' ∧ extendsSt s s' ∧
     (∀ r, o = some r →
       match sh with
@@ -365,7 +384,7 @@ theorem scope_engine_shift_sound {S : Type} {inst : scope_store.Store S}
         | some v =>
           have hint := finishShiftIntern store (.Bound v) (Result.ok_injective hsRet).symm
           have hv := shifted_index_spec i2 cutoff amount v hoSh
-          obtain ⟨hinv', hext', hintern⟩ := C.intern_spec hinv hint
+          obtain ⟨hinv', hext', hintern⟩ := C.intern_spec hinv hint trivial
           refine ⟨hinv', hext', fun r hr => ?_⟩
           have hrDen := hintern r hr
           simp only [RawTerm.shift]
@@ -396,7 +415,7 @@ theorem scope_engine_shift_sound {S : Type} {inst : scope_store.Store S}
             exact ⟨hinv2, C.ext_trans hext1 hext2, fun _ hr => by cases hr⟩
           | some vb =>
             have hint := finishShiftIntern st2 (.App va vb) (Result.ok_injective hs2).symm
-            obtain ⟨hinv3, hext3, hintern⟩ := C.intern_spec hinv2 hint
+            obtain ⟨hinv3, hext3, hintern⟩ := C.intern_spec hinv2 hint trivial
             refine ⟨hinv3, C.ext_trans (C.ext_trans hext1 hext2) hext3, fun r hr => ?_⟩
             exact hintern r hr _ _ (C.denotes_mono hext2 (hres1 va rfl)) (hres2 vb rfl)
       | Bind k a b =>
@@ -429,7 +448,7 @@ theorem scope_engine_shift_sound {S : Type} {inst : scope_store.Store S}
                 exact ⟨hinv2, C.ext_trans hext1 hext2, fun _ hr => by cases hr⟩
               | some vb =>
                 have hint := finishShiftIntern st2 (.Bind true va vb) (Result.ok_injective hs2).symm
-                obtain ⟨hinv3, hext3, hintern⟩ := C.intern_spec hinv2 hint
+                obtain ⟨hinv3, hext3, hintern⟩ := C.intern_spec hinv2 hint trivial
                 refine ⟨hinv3, C.ext_trans (C.ext_trans hext1 hext2) hext3, fun r hr => ?_⟩
                 rw [RawTerm.shift, ← hc1Val]
                 exact hintern r hr _ _ (C.denotes_mono hext2 (hres1 va rfl)) (hres2 vb rfl)
@@ -451,7 +470,7 @@ theorem scope_engine_shift_sound {S : Type} {inst : scope_store.Store S}
                 exact ⟨hinv2, C.ext_trans hext1 hext2, fun _ hr => by cases hr⟩
               | some vb =>
                 have hint := finishShiftIntern st2 (.Bind false va vb) (Result.ok_injective hs2).symm
-                obtain ⟨hinv3, hext3, hintern⟩ := C.intern_spec hinv2 hint
+                obtain ⟨hinv3, hext3, hintern⟩ := C.intern_spec hinv2 hint trivial
                 refine ⟨hinv3, C.ext_trans (C.ext_trans hext1 hext2) hext3, fun r hr => ?_⟩
                 rw [RawTerm.shift, ← hc1Val]
                 exact hintern r hr _ _ (C.denotes_mono hext2 (hres1 va rfl)) (hres2 vb rfl)
@@ -491,7 +510,7 @@ theorem scope_engine_shift_sound {S : Type} {inst : scope_store.Store S}
                 exact ⟨hinv3, C.ext_trans (C.ext_trans hext1 hext2) hext3, fun _ hr => by cases hr⟩
               | some vb =>
                 have hint := finishShiftIntern st3 (.Let va vv vb) (Result.ok_injective hs3).symm
-                obtain ⟨hinv4, hext4, hintern⟩ := C.intern_spec hinv3 hint
+                obtain ⟨hinv4, hext4, hintern⟩ := C.intern_spec hinv3 hint trivial
                 refine ⟨hinv4, C.ext_trans (C.ext_trans (C.ext_trans hext1 hext2) hext3) hext4, fun r hr => ?_⟩
                 rw [RawTerm.shift, ← hc1Val]
                 exact hintern r hr _ _ _
@@ -508,7 +527,7 @@ theorem scope_engine_shift_sound {S : Type} {inst : scope_store.Store S}
           exact ⟨hinv1, hext1, fun _ hr => by cases hr⟩
         | some va =>
           have hint := finishShiftIntern st1 (.Proj n idx va) (Result.ok_injective hs1).symm
-          obtain ⟨hinv2, hext2, hintern⟩ := C.intern_spec hinv1 hint
+          obtain ⟨hinv2, hext2, hintern⟩ := C.intern_spec hinv1 hint ⟨e, ta, C.denotes_mono hext1 hden⟩
           refine ⟨hinv2, C.ext_trans hext1 hext2, fun r hr => ?_⟩
           exact hintern r hr _ (hres1 va rfl)
 
@@ -553,15 +572,15 @@ theorem scope_engine_block_sound {S : Type} {inst : scope_store.Store S}
       obtain ⟨sVal, hsVal, h5⟩ := bind_eq_ok h4
       have finishIntern : ∀ (st1 : S) (rebuilt : scope_store.Shape),
           sVal = Sum.inl (st1, rebuilt) →
-          C.inv st1 → C.extendsSt store st1 →
+          C.inv st1 → ShapeFrom C.denotes st1 rebuilt → C.extendsSt store st1 →
           (∀ r o1 st2, inst.intern st1 rebuilt = ok (o1, st2) → o1 = some r →
             C.denotes st2 r (t.substBlock (C.argsOf store) depth.val)) →
           C.inv store' ∧ C.extendsSt store store' ∧
           (∀ r, o = some r → C.denotes store' r (t.substBlock (C.argsOf store) depth.val)) := by
-        intro st1 rebuilt hsEq hinv1 hext1 hres
+        intro st1 rebuilt hsEq hinv1 hprov hext1 hres
         rw [hsEq] at h5
         obtain ⟨⟨o1, st2⟩, hint, h6⟩ := bind_eq_ok h5
-        obtain ⟨hinv2, hext2, _⟩ := C.intern_spec hinv1 hint
+        obtain ⟨hinv2, hext2, _⟩ := C.intern_spec hinv1 hint hprov
         cases o1 with
         | none =>
           cases Result.ok_injective h6
@@ -641,9 +660,9 @@ theorem scope_engine_block_sound {S : Type} {inst : scope_store.Store S}
             simpa [hidxEq] using hrDen
           · simp only [hrepl] at hs4
             cases Result.ok_injective hs4
-            refine finishIntern store (.Bound idx) rfl hinv (C.ext_refl store) ?_
+            refine finishIntern store (.Bound idx) rfl hinv trivial (C.ext_refl store) ?_
             intro r o1 st2 hint ho1
-            obtain ⟨_, _, hintern⟩ := C.intern_spec hinv hint
+            obtain ⟨_, _, hintern⟩ := C.intern_spec hinv hint trivial
             have hrDen := hintern r ho1
             by_cases hltD : i2.val < depth.val
             · have hidxEq := (hcase1 hltD).2
@@ -683,9 +702,9 @@ theorem scope_engine_block_sound {S : Type} {inst : scope_store.Store S}
             exact ⟨hinv2, C.ext_trans hext1 hext2, fun _ hr => by cases hr⟩
           | some vb =>
             cases Result.ok_injective hs2
-            refine finishIntern st2 (.App va vb) rfl hinv2 (C.ext_trans hext1 hext2) ?_
+            refine finishIntern st2 (.App va vb) rfl hinv2 trivial (C.ext_trans hext1 hext2) ?_
             intro r o1 st3 hint ho1
-            obtain ⟨_, _, hintern⟩ := C.intern_spec hinv2 hint
+            obtain ⟨_, _, hintern⟩ := C.intern_spec hinv2 hint trivial
             have hargs1 := C.args_mono hext1
             have hbDen := hres2 vb rfl
             rw [hargs1] at hbDen
@@ -720,9 +739,9 @@ theorem scope_engine_block_sound {S : Type} {inst : scope_store.Store S}
                 exact ⟨hinv2, C.ext_trans hext1 hext2, fun _ hr => by cases hr⟩
               | some vb =>
                 cases Result.ok_injective hs2
-                refine finishIntern st2 (.Bind true va vb) rfl hinv2 (C.ext_trans hext1 hext2) ?_
+                refine finishIntern st2 (.Bind true va vb) rfl hinv2 trivial (C.ext_trans hext1 hext2) ?_
                 intro r o1 st3 hint ho1
-                obtain ⟨_, _, hintern⟩ := C.intern_spec hinv2 hint
+                obtain ⟨_, _, hintern⟩ := C.intern_spec hinv2 hint trivial
                 have hbDen := hres2 vb rfl
                 rw [C.args_mono hext1, hd1Val] at hbDen
                 exact hintern r ho1 _ _ (C.denotes_mono hext2 (hres1 va rfl)) hbDen
@@ -744,9 +763,9 @@ theorem scope_engine_block_sound {S : Type} {inst : scope_store.Store S}
                 exact ⟨hinv2, C.ext_trans hext1 hext2, fun _ hr => by cases hr⟩
               | some vb =>
                 cases Result.ok_injective hs2
-                refine finishIntern st2 (.Bind false va vb) rfl hinv2 (C.ext_trans hext1 hext2) ?_
+                refine finishIntern st2 (.Bind false va vb) rfl hinv2 trivial (C.ext_trans hext1 hext2) ?_
                 intro r o1 st3 hint ho1
-                obtain ⟨_, _, hintern⟩ := C.intern_spec hinv2 hint
+                obtain ⟨_, _, hintern⟩ := C.intern_spec hinv2 hint trivial
                 have hbDen := hres2 vb rfl
                 rw [C.args_mono hext1, hd1Val] at hbDen
                 exact hintern r ho1 _ _ (C.denotes_mono hext2 (hres1 va rfl)) hbDen
@@ -786,10 +805,10 @@ theorem scope_engine_block_sound {S : Type} {inst : scope_store.Store S}
                 exact ⟨hinv3, C.ext_trans (C.ext_trans hext1 hext2) hext3, fun _ hr => by cases hr⟩
               | some vb =>
                 cases Result.ok_injective hs3
-                refine finishIntern st3 (.Let va vv vb) rfl hinv3
+                refine finishIntern st3 (.Let va vv vb) rfl hinv3 trivial
                   (C.ext_trans (C.ext_trans hext1 hext2) hext3) ?_
                 intro r o1 st4 hint ho1
-                obtain ⟨_, _, hintern⟩ := C.intern_spec hinv3 hint
+                obtain ⟨_, _, hintern⟩ := C.intern_spec hinv3 hint trivial
                 have hvDen := hres2 vv rfl
                 rw [C.args_mono hext1] at hvDen
                 have hbDen := hres3 vb rfl
@@ -808,9 +827,9 @@ theorem scope_engine_block_sound {S : Type} {inst : scope_store.Store S}
           exact ⟨hinv1, hext1, fun _ hr => by cases hr⟩
         | some va =>
           cases Result.ok_injective hs1
-          refine finishIntern st1 (.Proj n idx va) rfl hinv1 hext1 ?_
+          refine finishIntern st1 (.Proj n idx va) rfl hinv1 ⟨e, ta, C.denotes_mono hext1 hden⟩ hext1 ?_
           intro r o1 st2 hint ho1
-          obtain ⟨_, _, hintern⟩ := C.intern_spec hinv1 hint
+          obtain ⟨_, _, hintern⟩ := C.intern_spec hinv1 hint ⟨e, ta, C.denotes_mono hext1 hden⟩
           exact hintern r ho1 _ (hres1 va rfl)
 
 /-- Soundness of `verified_scope_engine.subst` (single-variable substitution) via `partial_induct`. -/
@@ -852,15 +871,15 @@ theorem scope_engine_subst_sound {S : Type} {inst : scope_store.Store S}
       obtain ⟨sVal, hsVal, h5⟩ := bind_eq_ok h4
       have finishIntern : ∀ (st1 : S) (rebuilt : scope_store.Shape),
           sVal = Sum.inl (st1, rebuilt) →
-          C.inv st1 → C.extendsSt store st1 →
+          C.inv st1 → ShapeFrom C.denotes st1 rebuilt → C.extendsSt store st1 →
           (∀ r o1 st2, inst.intern st1 rebuilt = ok (o1, st2) → o1 = some r →
             C.denotes st2 r (te.substOne tv depth.val)) →
           C.inv store' ∧ C.extendsSt store store' ∧
           (∀ r, o = some r → C.denotes store' r (te.substOne tv depth.val)) := by
-        intro st1 rebuilt hsEq hinv1 hext1 hres
+        intro st1 rebuilt hsEq hinv1 hprov hext1 hres
         rw [hsEq] at h5
         obtain ⟨⟨o1, st2⟩, hint, h6⟩ := bind_eq_ok h5
-        obtain ⟨hinv2, hext2, _⟩ := C.intern_spec hinv1 hint
+        obtain ⟨hinv2, hext2, _⟩ := C.intern_spec hinv1 hint hprov
         cases o1 with
         | none =>
           cases Result.ok_injective h6
@@ -898,9 +917,9 @@ theorem scope_engine_subst_sound {S : Type} {inst : scope_store.Store S}
           simpa using hshRes r hr
         · simp only [hrepl] at hs1
           cases Result.ok_injective hs1
-          refine finishIntern store (.Bound idx) rfl hinv (C.ext_refl store) ?_
+          refine finishIntern store (.Bound idx) rfl hinv trivial (C.ext_refl store) ?_
           intro r o1 st2 hint ho1
-          obtain ⟨_, _, hintern⟩ := C.intern_spec hinv hint
+          obtain ⟨_, _, hintern⟩ := C.intern_spec hinv hint trivial
           have hrDen := hintern r ho1
           by_cases hltD : i2.val < depth.val
           · have hidxEq := (hcase1 hltD).2
@@ -938,9 +957,9 @@ theorem scope_engine_subst_sound {S : Type} {inst : scope_store.Store S}
             exact ⟨hinv2, C.ext_trans hext1 hext2, fun _ hr => by cases hr⟩
           | some vb =>
             cases Result.ok_injective hs2
-            refine finishIntern st2 (.App va vb) rfl hinv2 (C.ext_trans hext1 hext2) ?_
+            refine finishIntern st2 (.App va vb) rfl hinv2 trivial (C.ext_trans hext1 hext2) ?_
             intro r o1 st3 hint ho1
-            obtain ⟨_, _, hintern⟩ := C.intern_spec hinv2 hint
+            obtain ⟨_, _, hintern⟩ := C.intern_spec hinv2 hint trivial
             exact hintern r ho1 _ _ (C.denotes_mono hext2 (hres1 va rfl)) (hres2 vb rfl)
       | Bind k a b =>
         obtain ⟨oc1, hoc1, hs0⟩ := bind_eq_ok hsVal
@@ -972,9 +991,9 @@ theorem scope_engine_subst_sound {S : Type} {inst : scope_store.Store S}
                 exact ⟨hinv2, C.ext_trans hext1 hext2, fun _ hr => by cases hr⟩
               | some vb =>
                 cases Result.ok_injective hs2
-                refine finishIntern st2 (.Bind true va vb) rfl hinv2 (C.ext_trans hext1 hext2) ?_
+                refine finishIntern st2 (.Bind true va vb) rfl hinv2 trivial (C.ext_trans hext1 hext2) ?_
                 intro r o1 st3 hint ho1
-                obtain ⟨_, _, hintern⟩ := C.intern_spec hinv2 hint
+                obtain ⟨_, _, hintern⟩ := C.intern_spec hinv2 hint trivial
                 have hbDen := hres2 vb rfl
                 rw [hd1Val] at hbDen
                 exact hintern r ho1 _ _ (C.denotes_mono hext2 (hres1 va rfl)) hbDen
@@ -996,9 +1015,9 @@ theorem scope_engine_subst_sound {S : Type} {inst : scope_store.Store S}
                 exact ⟨hinv2, C.ext_trans hext1 hext2, fun _ hr => by cases hr⟩
               | some vb =>
                 cases Result.ok_injective hs2
-                refine finishIntern st2 (.Bind false va vb) rfl hinv2 (C.ext_trans hext1 hext2) ?_
+                refine finishIntern st2 (.Bind false va vb) rfl hinv2 trivial (C.ext_trans hext1 hext2) ?_
                 intro r o1 st3 hint ho1
-                obtain ⟨_, _, hintern⟩ := C.intern_spec hinv2 hint
+                obtain ⟨_, _, hintern⟩ := C.intern_spec hinv2 hint trivial
                 have hbDen := hres2 vb rfl
                 rw [hd1Val] at hbDen
                 exact hintern r ho1 _ _ (C.denotes_mono hext2 (hres1 va rfl)) hbDen
@@ -1040,10 +1059,10 @@ theorem scope_engine_subst_sound {S : Type} {inst : scope_store.Store S}
                 exact ⟨hinv3, C.ext_trans (C.ext_trans hext1 hext2) hext3, fun _ hr => by cases hr⟩
               | some vb =>
                 cases Result.ok_injective hs3
-                refine finishIntern st3 (.Let va vv vb) rfl hinv3
+                refine finishIntern st3 (.Let va vv vb) rfl hinv3 trivial
                   (C.ext_trans (C.ext_trans hext1 hext2) hext3) ?_
                 intro r o1 st4 hint ho1
-                obtain ⟨_, _, hintern⟩ := C.intern_spec hinv3 hint
+                obtain ⟨_, _, hintern⟩ := C.intern_spec hinv3 hint trivial
                 have hbDen := hres3 vb rfl
                 rw [hd1Val] at hbDen
                 exact hintern r ho1 _ _ _
@@ -1060,9 +1079,9 @@ theorem scope_engine_subst_sound {S : Type} {inst : scope_store.Store S}
           exact ⟨hinv1, hext1, fun _ hr => by cases hr⟩
         | some va =>
           cases Result.ok_injective hs1
-          refine finishIntern st1 (.Proj n idx va) rfl hinv1 hext1 ?_
+          refine finishIntern st1 (.Proj n idx va) rfl hinv1 ⟨e, ta, C.denotes_mono hext1 hde⟩ hext1 ?_
           intro r o1 st2 hint ho1
-          obtain ⟨_, _, hintern⟩ := C.intern_spec hinv1 hint
+          obtain ⟨_, _, hintern⟩ := C.intern_spec hinv1 hint ⟨e, ta, C.denotes_mono hext1 hde⟩
           exact hintern r ho1 _ (hres1 va rfl)
 
 end Leap.Refinement.Terms

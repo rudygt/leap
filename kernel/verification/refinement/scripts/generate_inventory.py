@@ -21,6 +21,7 @@ Exits non-zero if any template type/function, closure_mono axiom, or reachable
 non-logical axiom / opaque constant is missing or unclassified.
 """
 import hashlib
+import os
 import pathlib
 import re
 import sys
@@ -130,6 +131,20 @@ def classify_axiom(kind: str, name: str, defined_in: str, reachable_m3: bool) ->
     if not reachable_m3:
         return ("U", "unreachable-from-roots")
 
+    # A sealed host-site stand-in (`aeneas/seal-stand-ins.py`): the opaque carries its definition's value, which the
+    # theorem `<stand-in>.eq_source` states.
+    if name.endswith(".sealed"):
+        base = name.removesuffix(".sealed").removeprefix("Kernel.")
+        path = ROOT / defined_in
+        if defined_in.startswith("<module:"):
+            module = defined_in.removeprefix("<module:").removesuffix(">")
+            src_dir = {"Kernel": "generated", "KernelModel": "models"}.get(module.split(".")[0])
+            path = ROOT / src_dir / (module.replace(".", "/") + ".lean") if src_dir else None
+        text = path.read_text() if path else ""
+        if (re.search(rf"^opaque {re.escape(base)}\.sealed\b", text, re.M)
+                and re.search(rf"^theorem {re.escape(base)}\.eq_source\b", text, re.M)):
+            return ("D", "sealed-stand-in")
+
     if kind in ("model_axiom", "model_opaque"):
         if name.startswith("KernelModel."):
             return ("H", "model-collection-order-cap")
@@ -159,26 +174,18 @@ def classify_axiom(kind: str, name: str, defined_in: str, reachable_m3: bool) ->
     ):
         return ("O", "unproved-dead-trait-slot")
 
-    # M4 flat-image / packed-artifact branches (behind `flat = some _`; open until proved dead).
-    if name.startswith("flat.") or name.startswith("storage.packed."):
+    # The alignment of the caller's image backing (the `mappedAligned` site).
+    if name == "flat.mapped.aligned":
+        return ("H", "host-mapped-backing")
+
+    # M4 flat-image branches (behind `flat = some _`; open until proved dead).
+    if name.startswith("flat."):
         return ("O", "unproved-flat-m4-only")
 
-    # In-house concurrent shell boundary: ONLY pool delivery and catch.
-    if name.startswith("parse.checkers."):
-        return ("I", "in-house-pool-delivery")
-    if name in ("parse.claim_range", "parse.catch_worker", "parse.Input.ensure_quiescent"):
-        return ("I", "in-house-pool-catch")
+    # The in-house opaque site: the work-queue claim (pinned by check-opaque-sources).
+    if name == "parse.claim_range":
+        return ("I", "in-house-claim")
 
-    # Host / atomic / TLS cancellation & checkpoint counter primitives.
-    if name.startswith("limits.CancelToken") or name in (
-        "limits.NEVER",
-        "limits.DECLARING",
-        "limits.with_limits",
-        "limits.Limits.declaring",
-    ):
-        return ("H", "host-limits-cancel-tls")
-    if name in ("parse.transaction.CHECKPOINTS", "parse.transaction.next_checkpoint"):
-        return ("H", "host-checkpoint-counter")
     if name.startswith("core.result.Result.map_err"):
         return ("H", "host-monomorphized-map-err")
 
@@ -197,15 +204,27 @@ def classify_axiom(kind: str, name: str, defined_in: str, reachable_m3: bool) ->
         return ("H", "host-atomic")
     if name.startswith("std.sync.poison.mutex."):
         return ("H", "host-mutex")
+    if name.startswith("std.sync.mpsc."):
+        return ("H", "host-channel")
+    if name == "std.thread.builder.Builder.spawn":
+        return ("H", "host-thread-spawn")
+    if name.startswith("alloc.io.read."):
+        return ("H", "host-io-read")
     if name.startswith("std.sync.once_lock."):
         return ("H", "host-oncelock")
+    # A thread's own cell of a thread-local key (`LocalKey<Cell<T>>::get`, the declaring limits).
+    if name.startswith("std.thread.local.") or name == "core.cell.Cell":
+        return ("H", "host-thread-local")
     if name.startswith("std.panic.catch_unwind"):
         return ("H", "host-catch-unwind")
     if name == "core.any.TypeId":
         return ("H", "host-any-typeid")
     if name in ("std.env.var_os", "std.io.stdio._eprint"):
         return ("H", "host-env-stderr")
-    if name in ("alloc.vec.Vec.capacity", "core.mem.size_of"):
+    if name.startswith("core.slice.Slice.sort_unstable"):
+        # The order of elements that compare equal is std's choice.
+        return ("H", "host-unstable-sort-order")
+    if name in ("core.mem.size_of", "core.mem.size_of_val"):
         return ("H", "host-abi-capacity")
 
     raise ValueError(f"Unclassified reachable axiom: ({kind}) {name} in {defined_in}")
@@ -218,28 +237,18 @@ def main() -> int:
     dump_path = pathlib.Path(sys.argv[1])
     secs, km_deps, use_scopes = parse_dump(dump_path)
 
+    exclusions = [line for line in dump_path.read_text().splitlines() if line.startswith("EXCLUSION\t")]
+    expected = [
+        f"EXCLUSION\t{scope}\tKernel.native.reference\tKernel.native.Reference\tKernel.native.authorized.mutual -> Kernel.native.Verifier.op"
+        for scope in ("M1_CALLBACKS", "M1_M3_CALLBACKS")
+    ]
+    if exclusions != expected:
+        raise SystemExit(f"Missing or unexpected callback site exclusions in {dump_path}: {exclusions}")
+
     type_tmpl = cet.parse_template_axioms(GEN / "TypesExternal_Template.lean")
     fun_tmpl = cet.parse_template_axioms(GEN / "FunsExternal_Template.lean")
     fun_monos = cet.parse_template_closure_monos(GEN / "FunsExternal_Template.lean")
-    type_impl = cet.parse_defined_names(
-        [
-            MODELS / "BigUintTypes.lean",
-            MODELS / "StdTypes.lean",
-            MODELS / "CollectionsTypes.lean",
-            GEN / "TypesExternal.lean",
-        ]
-    )
-    fun_impl = cet.parse_defined_names(
-        [
-            MODELS / "FxHash.lean",
-            MODELS / "BigUint.lean",
-            MODELS / "Std.lean",
-            MODELS / "Collections.lean",
-            MODELS / "HashExternal.lean",
-            MODELS / "StdExtra.lean",
-            GEN / "FunsExternal.lean",
-        ]
-    )
+    type_impl, fun_impl = cet.linked_declarations()
     model_internals = parse_model_internal_axioms_and_opaques()
 
     use_counts: dict[str, int] = {}
@@ -299,6 +308,15 @@ def main() -> int:
             raise SystemExit(f"Missing template fun: {f}")
         decl_kind, rel = fun_impl[f]
         add_item("fun", f, decl_kind != "axiom", rel)
+
+    # The externals' own std primitives, which no template names (`catch_unwind`, `read_exact`'s end-of-input error).
+    externals = cet.strip_lean_comments((ROOT / "generated/Kernel/FunsExternal.lean").read_text())
+    for name in re.findall(r"^axiom\s+([A-Za-z0-9_.\u00ab\u00bb']+)", externals, re.M):
+        if name not in seen_names:
+            add_item("fun", name, False, "generated/Kernel/FunsExternal.lean")
+    for name in re.findall(r"^axiom_closure_mono\s+([A-Za-z0-9_.\u00ab\u00bb']+)", externals, re.M):
+        if name not in fun_monos:
+            add_item("closure_mono", f"{name}.closure_mono", False, "generated/Kernel/FunsExternal.lean")
 
     for m in fun_monos:
         add_item("closure_mono", f"{m}.closure_mono", False, "generated/Kernel/FunsExternal.lean")
@@ -375,6 +393,8 @@ def main() -> int:
     stamp_lines.append("")
     stamp_lines.append("[generated_stamp]")
     stamp_lines.extend((GEN / "Generated.stamp").read_text().splitlines())
+    stamp_lines.extend(["", "[callback_site_exclusions]"])
+    stamp_lines.extend(exclusions)
     stamp_lines.append("")
     stamp_lines.append("[counts]")
     n_mod_ax = sum(1 for k, _, _ in model_internals if k == "model_axiom")
@@ -410,9 +430,11 @@ def main() -> int:
             callsites_path,
         ]
         + list(MODELS.glob("*.lean"))
+        # The Aeneas patches shape the backend the closure is elaborated against.
+        + list((ROOT.parent / "aeneas" / "patches").glob("*-aeneas-pp-*.patch"))
     )
     for p in digest_files:
-        stamp_lines.append(f"{sha256(p)}  {p.relative_to(ROOT)}")
+        stamp_lines.append(f"{sha256(p)}  {os.path.relpath(p, ROOT)}")
 
     stamp_path = INV / "m1-closure.stamp"
     stamp_path.write_text("\n".join(stamp_lines) + "\n")

@@ -1006,6 +1006,23 @@ impl<C: Core> Elab<C> {
             None => t.head_token(names),
         })
     }
+    /// Lean's `setExporting`, which every exporting change of the elaborator goes through (`replace_exporting`,
+    /// `with_exporting`). In a `module` file the engine's view follows the flag in the public scope
+    /// (`Meta::set_exporting`): there, while exporting, a definition whose body is not exposed is seen as its axiom, as
+    /// in Lean's exporting environment. The public scope is entered where stock elaborates with exporting on: public
+    /// signatures (definition headers, axiom types, inductive types with their constructors and fields) and exposed
+    /// bodies (`with_public_def_view`), and native elaboration that Lean code calls (`options::with_core_rt`). Outside
+    /// it the flag decides visibility only and constants are seen in the declaration's view, as stock sees them in
+    /// private declarations and bodies that are not exposed (the fixtures' controls), in realizations
+    /// (`private_nested_structural_fun_induction`) and in compilation (`compileDecls` runs `withoutExporting`). So
+    /// each site is one of:
+    /// - a stock `withExporting`/`withoutExporting` around elaboration, lookups or reduction: in the public scope the
+    ///   view follows, outside it the declaration's view is in force;
+    /// - a read of the flag for a visibility decision (a private name, a declaration's export, an auxiliary's name);
+    /// - the flag put back to a value saved from it.
+    /// Private constants stay in every view; name resolution rejects them in an exporting scope (`resolve.rs`). The
+    /// checkpoint fixtures `exporting_scopes_hide_definitions` and `exporting_lean_callback` test the public scope's
+    /// reach, with controls where the body unfolds.
     pub fn set_exporting(&mut self, exporting: bool) {
         self.m.set_exporting(exporting);
     }

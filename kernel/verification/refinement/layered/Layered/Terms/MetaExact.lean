@@ -1,4 +1,4 @@
-import Layered.Terms.Builders
+import Layered.Terms.Build
 
 /-!
 # Exact Term Metadata (`scope_backend.rs`: `Meta`)
@@ -116,11 +116,14 @@ theorem u64_shr1 {a z : U64} (h : a >>> (1#i32 : I32) = ok z) : z.val = a.val >>
 theorem u64_shl_one {a : U32} {z : U64} (ha : a.val < 64)
     (h : U64.Insts.CoreOpsBitShlShared0U32U64.shl 1#u64 a = ok z) : z.val = 2 ^ a.val := by
   unfold U64.Insts.CoreOpsBitShlShared0U32U64.shl at h
-  have := UScalar.ShiftLeft_spec (1#u64) a (UScalar.size .U64) (by simpa using ha) rfl
-  rw [h, WP.spec_ok] at this
-  rw [this.1, show (1#u64 : U64).val = 1 from rfl, Nat.one_shiftLeft, Nat.mod_eq_of_lt]
-  rw [show UScalar.size UScalarTy.U64 = 2 ^ 64 by simp [U64.size, U64.numBits]]
-  exact Nat.pow_lt_pow_right (by norm_num) ha
+  cases Result.ok_injective h
+  change (U64.wrapping_shl 1#u64 a).bv.toNat = _
+  rw [U64.wrapping_shl_bv_eq, Nat.mod_eq_of_lt ha]
+  change (((1#u64).bv) <<< a.val).toNat = 2 ^ a.val
+  rw [BitVec.toNat_shiftLeft]
+  have fit : 2 ^ a.val < 2 ^ 64 := Nat.pow_lt_pow_right (by omega) ha
+  change (1 <<< a.val) % 2 ^ 64 = 2 ^ a.val
+  rw [Nat.shiftLeft_eq, Nat.one_mul, Nat.mod_eq_of_lt fit]
 
 theorem u16_sat_sub_val (b x : U16) :
     (core.num.U16.saturating_sub b x).val = b.val - x.val := by
@@ -233,6 +236,7 @@ structure MetaExact (m : scope_backend.Meta) (raw : RawTerm) : Prop where
   free : m.free.val = raw.freeBound
   sbound : m.short_bound ≠ core.num.U16.MAX → m.short_bound.val = raw.looseBound
   lbound : m.short_bound = core.num.U16.MAX → m.support_or_bound.val = raw.looseBound
+  lboundGe : m.short_bound = core.num.U16.MAX → core.num.U16.MAX.val ≤ raw.looseBound
   mask : m.short_bound ≠ core.num.U16.MAX → MaskP m.support_or_bound raw.Occurs
   closed : m.key_support = .Closed ↔ m.short_bound = 0#u16
   masked : m.key_support = .Masked →
@@ -242,7 +246,7 @@ theorem MetaExact.congr {m : scope_backend.Meta} {r r' : RawTerm} (h : MetaExact
     (hf : r'.freeBound = r.freeBound) (hl : r'.looseBound = r.looseBound)
     (ho : ∀ i, r'.Occurs i ↔ r.Occurs i) : MetaExact m r' :=
   ⟨h.free.trans hf.symm, fun hne => (h.sbound hne).trans hl.symm, fun he => (h.lbound he).trans hl.symm,
-    fun hne => (h.mask hne).congr (fun i => (ho i).symm), h.closed, h.masked⟩
+    fun he => hl.symm ▸ h.lboundGe he, fun hne => (h.mask hne).congr (fun i => (ho i).symm), h.closed, h.masked⟩
 
 theorem MetaExact.loose_ok {m : scope_backend.Meta} {raw : RawTerm} {x : U64} (h : MetaExact m raw)
     (hx : scope_backend.Meta.loose m = ok x) : x.val = raw.looseBound := by
@@ -295,7 +299,7 @@ theorem meta_new_exact {l mk : U64} {f : U32} {p : Bool} {m : scope_backend.Meta
       have := congrArg UScalar.val he
       rw [hsb, u16max_val] at this
       omega
-    exact ⟨hf, fun _ => hsb.trans hl, fun h' => absurd h' hne, fun _ => hmk, hc,
+    exact ⟨hf, fun _ => hsb.trans hl, fun h' => absurd h' hne, fun h' => absurd h' hne, fun _ => hmk, hc,
       fun hk => ⟨hne, hm hk⟩⟩
   · rename_i hge
     obtain ⟨ks, hks, h⟩ := bind_eq_ok h
@@ -305,53 +309,38 @@ theorem meta_new_exact {l mk : U64} {f : U32} {p : Bool} {m : scope_backend.Meta
       have := massert_ok hass
       simp only [Bool.or_eq_true, decide_eq_true_eq] at this
       exact this.resolve_left hge
-    exact ⟨hf, fun h' => absurd rfl h', fun _ => hl, fun h' => absurd rfl h', hc,
+    have hge' : core.num.U16.MAX.val ≤ raw.looseBound := by
+      have hnl : ¬ l.val < (core.convert.num.FromU64U16.from core.num.U16.MAX).val := hge
+      rw [hmax] at hnl
+      rw [u16max_val, ← hl]; omega
+    exact ⟨hf, fun h' => absurd rfl h', fun _ => hl, fun _ => hge', fun h' => absurd rfl h', hc,
       fun hk => absurd hall (hm hk)⟩
 
 /-! ### Scope arithmetic -/
 
 theorem scope_join_val {a b z : U64} (h : verified_scope.scope_join a b = ok z) :
     z.val = max a.val b.val := by
-  unfold verified_scope.scope_join at h
-  split at h
-  · rename_i hab; cases Result.ok_injective h; have : b.val ≤ a.val := hab; omega
-  · rename_i hab; cases Result.ok_injective h; have : ¬ b.val ≤ a.val := hab; omega
+  obtain ⟨r, hr, hval⟩ := scope_join_spec a b
+  rw [Result.ok_injective (h.symm.trans hr)]
+  exact hval
 
 theorem binder_bound_val {d b z : U64} (h : verified_scope.binder_bound d b = ok z) :
     z.val = max d.val (b.val - 1) := by
-  unfold verified_scope.binder_bound at h
-  split at h
-  · rename_i hb
-    rw [scope_join_val h, hb]; rfl
-  · rename_i hb
-    obtain ⟨o, ho, h⟩ := bind_eq_ok h
-    have hbv : b.val ≠ 0 := fun h0 => hb (UScalar.eq_of_val_eq (by rw [h0]; rfl))
-    have hov : o.val = b.val - 1 := by
-      have h1v : (1#u64 : U64).val = 1 := rfl
-      have := UScalar.sub_equiv b 1#u64
-      rw [ho] at this
-      obtain ⟨_, h2, _⟩ := this
-      omega
-    rw [scope_join_val h, hov]
+  obtain ⟨r, hr, hval⟩ := binder_bound_spec d b
+  rw [Result.ok_injective (h.symm.trans hr)]
+  exact hval
 
 theorem let_bound_val {d v b z : U64} (h : verified_scope.let_bound d v b = ok z) :
     z.val = max d.val (max v.val (b.val - 1)) := by
-  unfold verified_scope.let_bound at h
-  obtain ⟨i, hi, h⟩ := bind_eq_ok h
-  rw [scope_join_val h, binder_bound_val hi]
+  obtain ⟨r, hr, hval⟩ := let_bound_spec d v b
+  rw [Result.ok_injective (h.symm.trans hr)]
+  exact hval
 
 theorem variable_bound_val {i : U32} {z : U64} (h : verified_scope.variable_bound i = ok z) :
     z.val = i.val + 1 := by
-  unfold verified_scope.variable_bound at h
-  simp only [lift, bind_ok] at h
-  have hc : (UScalar.cast .U64 i).val = i.val := by
-    change (BitVec.setWidth 64 i.bv).toNat = i.bv.toNat
-    rw [BitVec.toNat_setWidth]
-    exact Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le i.bv.isLt (by norm_num))
-  have := UScalar.add_equiv (UScalar.cast .U64 i) 1#u64
-  rw [h] at this
-  rw [this.2.1, hc]
-  rfl
+  obtain ⟨r, hr, hval⟩ := variable_bound_spec i
+  rw [Result.ok_injective (h.symm.trans hr)]
+  exact hval
 
 /-! ### `Meta::combine` -/
 
@@ -422,7 +411,7 @@ theorem meta_combine_exact {a b : scope_backend.Meta} {binder : Bool} {f : U32}
             have := congrArg UScalar.val he
             rw [u16_max_val, u16_sat_sub_val, bool_to_u16_true, u16max_val] at this
             omega
-          refine ⟨hf, fun _ => hsbv, fun he => absurd he hne, fun _ => ?_, hc,
+          refine ⟨hf, fun _ => hsbv, fun he => absurd he hne, fun he => absurd he hne, fun _ => ?_, hc,
             fun hk => ⟨hne, hm hk⟩⟩
           exact ((ha.mask hsa').or (under_maskP hrm (hb.mask hsb'))).congr
             (fun i => by rw [ho]; rfl)
@@ -443,7 +432,7 @@ theorem meta_combine_exact {a b : scope_backend.Meta} {binder : Bool} {f : U32}
             have := congrArg UScalar.val he
             rw [u16_max_val, u16_sat_sub_val, bool_to_u16_false, u16max_val] at this
             omega
-          refine ⟨hf, fun _ => hsbv, fun he => absurd he hne, fun _ => ?_, hc,
+          refine ⟨hf, fun _ => hsbv, fun he => absurd he hne, fun he => absurd he hne, fun _ => ?_, hc,
             fun hk => ⟨hne, hm hk⟩⟩
           exact ((ha.mask hsa').or (hb.mask hsb')).congr (fun i => by rw [ho]; rfl)
       · simp at hs

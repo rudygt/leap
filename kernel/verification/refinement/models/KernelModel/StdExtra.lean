@@ -15,7 +15,7 @@ set_option maxRecDepth 2048
 
 Covers pure operations beyond `KernelModel.Std` (`NonZeroUsize`, `core.mem.drop`,
 `Shared0U64.bitand`, `String.{new,ne}`, `Option.{is_none,is_some,map_or_else,unwrap_or_default}`,
-`Result.or`, `Vec.{reserve,extend_from_within}`, `Into.into`, `Range.{start_bound,end_bound}`,
+`Vec.{reserve,extend_from_within}`, `Range.{start_bound,end_bound}`,
 `SharedABoxSlice.into_iter`, `Vec.into_iter.next_back`, `TakeWhile`, `Rev`, and `Iterator.count`).
 -/
 
@@ -45,12 +45,6 @@ def core.num.nonzero.NonZeroUsizeNonZeroUsizeInner.MIN
 @[rust_fun "core::mem::drop"]
 def core.mem.drop {T : Type _} : T → Result Unit :=
   fun _ => ok ()
-
-@[rust_fun "core::convert::{core::ops::function::FnOnce<core::convert::Into::into<@T, @U>, (@T,), @U>}::call_once"]
-def core.convert.Into.into.Insts.CoreOpsFunctionFnOnceTupleTU.call_once
-  {T : Type _} {U : Type _} (FromInst : core.convert.From U T) :
-  Unit → T → Result U :=
-  fun _ x => FromInst.from x
 
 @[rust_fun "core::ops::bit::{core::ops::bit::BitAnd<&'0 u64, u64, u64>}::bitand"]
 def Shared0U64.Insts.CoreOpsBitBitAndU64U64.bitand
@@ -94,15 +88,6 @@ def core.option.Option.unwrap_or_default
     match opt with
     | none => defaultDefaultInst.default
     | some x => ok x
-
-@[rust_fun "core::result::{core::result::Result<@T, @E>}::or"]
-def core.result.Result.or
-  {T : Type _} {E : Type _} {F : Type _} :
-  core.result.Result T E → core.result.Result T F → Result (core.result.Result T F) :=
-  fun r res =>
-    match r with
-    | .Ok x => Std.Result.ok (.Ok x)
-    | .Err _ => Std.Result.ok res
 
 @[rust_fun "alloc::string::{alloc::string::String}::new"]
 def alloc.string.String.new : Result String := ok ""
@@ -177,7 +162,7 @@ def countLoop {I T : Type _} (it : Iterator I T) (self : I) (acc : Usize) : Resu
   match item with
   | none => .ok acc
   | some _ =>
-    let acc ← acc + 1#usize
+    let acc := Usize.wrapping_add acc 1#usize
     countLoop it self acc
 partial_fixpoint
 
@@ -191,7 +176,8 @@ def takeWhileNext {I P T : Type _} (it : Iterator I T) (p : core.ops.function.Fn
   else
     let (item, iter) ← it.next self.iter
     match item with
-    | none => .ok (none, { self with iter, flag := true })
+    -- An exhausted source ends this call only: as in `self.iter.next()?`, the flag is set by the predicate alone.
+    | none => .ok (none, { self with iter })
     | some x =>
       let (keep, predicate) ← p.call_mut self.predicate x
       if keep then .ok (some x, ⟨iter, false, predicate⟩)
@@ -200,11 +186,6 @@ def takeWhileNext {I P T : Type _} (it : Iterator I T) (p : core.ops.function.Fn
 def takeWhileIterator {I P T : Type _} (it : Iterator I T) (p : core.ops.function.FnMut P T Bool) :
     Iterator (core.iter.adapters.take_while.TakeWhile I P) T :=
   { next := takeWhileNext it p }
-
-def revIterator {I T : Type _}
-    (de : core.iter.traits.double_ended.DoubleEndedIterator I T) :
-    Iterator (core.iter.adapters.rev.Rev I) T :=
-  { next := core.iter.adapters.rev.Rev.Insts.CoreIterTraitsIteratorIterator.next de }
 
 end StdModel
 
@@ -338,115 +319,6 @@ def core.iter.adapters.take_while.TakeWhile.Insts.CoreIterTraitsIteratorIterator
   traitsaccumSumInst.sum (StdModel.takeWhileIterator traitsiteratorIteratorInst opsfunctionFnMutPTupleSharedClause0_ItemBoolInst)
 
 /-! #### `Rev` iterator methods -/
-
-@[rust_fun "core::iter::adapters::rev::{core::iter::traits::iterator::Iterator<core::iter::adapters::rev::Rev<@I>, @Clause0_Clause0_Item>}::count"]
-def core.iter.adapters.rev.Rev.Insts.CoreIterTraitsIteratorIterator.count
-  {I : Type _} {Clause0_Clause0_Item : Type _}
-  (traitsdouble_endedDoubleEndedIteratorInst :
-    core.iter.traits.double_ended.DoubleEndedIterator I Clause0_Clause0_Item) :
-  core.iter.adapters.rev.Rev I → Result Std.Usize :=
-  StdModel.count (StdModel.revIterator traitsdouble_endedDoubleEndedIteratorInst)
-
-@[rust_fun "core::iter::adapters::rev::{core::iter::traits::iterator::Iterator<core::iter::adapters::rev::Rev<@I>, @Clause0_Clause0_Item>}::chain"]
-def core.iter.adapters.rev.Rev.Insts.CoreIterTraitsIteratorIterator.chain
-  {I : Type _} {Clause0_Clause0_Item : Type _} {U : Type _} {Clause0_IntoIter : Type _}
-  (traitsdouble_endedDoubleEndedIteratorInst :
-    core.iter.traits.double_ended.DoubleEndedIterator I Clause0_Clause0_Item)
-  (traitscollectIntoIteratorInst :
-    core.iter.traits.collect.IntoIterator U Clause0_Clause0_Item Clause0_IntoIter) :
-  core.iter.adapters.rev.Rev I → U →
-    Result (core.iter.adapters.chain.Chain (core.iter.adapters.rev.Rev I) Clause0_IntoIter) :=
-  fun self other => do
-    let second ← traitscollectIntoIteratorInst.into_iter other
-    ok ⟨some self, second⟩
-
-@[rust_fun "core::iter::adapters::rev::{core::iter::traits::iterator::Iterator<core::iter::adapters::rev::Rev<@I>, @Clause0_Clause0_Item>}::map"]
-def core.iter.adapters.rev.Rev.Insts.CoreIterTraitsIteratorIterator.map
-  {I : Type _} {Clause0_Clause0_Item : Type _} {B : Type _} {F : Type _}
-  (traitsdouble_endedDoubleEndedIteratorInst :
-    core.iter.traits.double_ended.DoubleEndedIterator I Clause0_Clause0_Item)
-  (opsfunctionFnMutFTupleClause0_Clause0_ItemBInst :
-    core.ops.function.FnMut F Clause0_Clause0_Item B) :
-  core.iter.adapters.rev.Rev I → F →
-    Result (core.iter.adapters.map.Map (core.iter.adapters.rev.Rev I) F) :=
-  fun self f => ok ⟨self, f⟩
-
-@[rust_fun "core::iter::adapters::rev::{core::iter::traits::iterator::Iterator<core::iter::adapters::rev::Rev<@I>, @Clause0_Clause0_Item>}::filter"]
-def core.iter.adapters.rev.Rev.Insts.CoreIterTraitsIteratorIterator.filter
-  {I : Type _} {Clause0_Clause0_Item : Type _} {P : Type _}
-  (traitsdouble_endedDoubleEndedIteratorInst :
-    core.iter.traits.double_ended.DoubleEndedIterator I Clause0_Clause0_Item)
-  (opsfunctionFnMutPTupleSharedClause0_Clause0_ItemBoolInst :
-    core.ops.function.FnMut P Clause0_Clause0_Item Bool) :
-  core.iter.adapters.rev.Rev I → P →
-    Result (core.iter.adapters.filter.Filter (core.iter.adapters.rev.Rev I) P) :=
-  fun self p => ok ⟨self, p⟩
-
-@[rust_fun "core::iter::adapters::rev::{core::iter::traits::iterator::Iterator<core::iter::adapters::rev::Rev<@I>, @Clause0_Clause0_Item>}::take_while"]
-def core.iter.adapters.rev.Rev.Insts.CoreIterTraitsIteratorIterator.take_while
-  {I : Type _} {Clause0_Clause0_Item : Type _} {P : Type _}
-  (traitsdouble_endedDoubleEndedIteratorInst :
-    core.iter.traits.double_ended.DoubleEndedIterator I Clause0_Clause0_Item)
-  (opsfunctionFnMutPTupleSharedClause0_Clause0_ItemBoolInst :
-    core.ops.function.FnMut P Clause0_Clause0_Item Bool) :
-  core.iter.adapters.rev.Rev I → P →
-    Result (core.iter.adapters.take_while.TakeWhile (core.iter.adapters.rev.Rev I) P) :=
-  fun self p => ok ⟨self, false, p⟩
-
-@[rust_fun "core::iter::adapters::rev::{core::iter::traits::iterator::Iterator<core::iter::adapters::rev::Rev<@I>, @Clause0_Clause0_Item>}::all"]
-def core.iter.adapters.rev.Rev.Insts.CoreIterTraitsIteratorIterator.all
-  {I : Type _} {Clause0_Clause0_Item : Type _} {F : Type _}
-  (traitsdouble_endedDoubleEndedIteratorInst :
-    core.iter.traits.double_ended.DoubleEndedIterator I Clause0_Clause0_Item)
-  (opsfunctionFnMutFTupleClause0_Clause0_ItemBoolInst :
-    core.ops.function.FnMut F Clause0_Clause0_Item Bool) :
-  core.iter.adapters.rev.Rev I → F → Result (Bool × (core.iter.adapters.rev.Rev I)) :=
-  StdModel.all (StdModel.revIterator traitsdouble_endedDoubleEndedIteratorInst)
-    opsfunctionFnMutFTupleClause0_Clause0_ItemBoolInst
-
-@[rust_fun "core::iter::adapters::rev::{core::iter::traits::iterator::Iterator<core::iter::adapters::rev::Rev<@I>, @Clause0_Clause0_Item>}::any"]
-def core.iter.adapters.rev.Rev.Insts.CoreIterTraitsIteratorIterator.any
-  {I : Type _} {Clause0_Clause0_Item : Type _} {F : Type _}
-  (traitsdouble_endedDoubleEndedIteratorInst :
-    core.iter.traits.double_ended.DoubleEndedIterator I Clause0_Clause0_Item)
-  (opsfunctionFnMutFTupleClause0_Clause0_ItemBoolInst :
-    core.ops.function.FnMut F Clause0_Clause0_Item Bool) :
-  core.iter.adapters.rev.Rev I → F → Result (Bool × (core.iter.adapters.rev.Rev I)) :=
-  StdModel.any (StdModel.revIterator traitsdouble_endedDoubleEndedIteratorInst)
-    opsfunctionFnMutFTupleClause0_Clause0_ItemBoolInst
-
-@[rust_fun "core::iter::adapters::rev::{core::iter::traits::iterator::Iterator<core::iter::adapters::rev::Rev<@I>, @Clause0_Clause0_Item>}::find"]
-def core.iter.adapters.rev.Rev.Insts.CoreIterTraitsIteratorIterator.find
-  {I : Type _} {P : Type _} {Clause0_Clause0_Item : Type _}
-  (traitsdouble_endedDoubleEndedIteratorInst :
-    core.iter.traits.double_ended.DoubleEndedIterator I Clause0_Clause0_Item)
-  (opsfunctionFnMutPTupleShared0Clause0_Clause0_ItemBoolInst :
-    core.ops.function.FnMut P Clause0_Clause0_Item Bool) :
-  core.iter.adapters.rev.Rev I → P →
-    Result ((Option Clause0_Clause0_Item) × (core.iter.adapters.rev.Rev I)) :=
-  StdModel.find (StdModel.revIterator traitsdouble_endedDoubleEndedIteratorInst)
-    opsfunctionFnMutPTupleShared0Clause0_Clause0_ItemBoolInst
-
-@[rust_fun "core::iter::adapters::rev::{core::iter::traits::iterator::Iterator<core::iter::adapters::rev::Rev<@I>, @Clause0_Clause0_Item>}::position"]
-def core.iter.adapters.rev.Rev.Insts.CoreIterTraitsIteratorIterator.position
-  {I : Type _} {Clause0_Clause0_Item : Type _} {P : Type _}
-  (traitsdouble_endedDoubleEndedIteratorInst :
-    core.iter.traits.double_ended.DoubleEndedIterator I Clause0_Clause0_Item)
-  (opsfunctionFnMutPTupleClause0_Clause0_ItemBoolInst :
-    core.ops.function.FnMut P Clause0_Clause0_Item Bool) :
-  core.iter.adapters.rev.Rev I → P →
-    Result ((Option Std.Usize) × (core.iter.adapters.rev.Rev I)) :=
-  StdModel.position (StdModel.revIterator traitsdouble_endedDoubleEndedIteratorInst)
-    opsfunctionFnMutPTupleClause0_Clause0_ItemBoolInst
-
-@[rust_fun "core::iter::adapters::rev::{core::iter::traits::iterator::Iterator<core::iter::adapters::rev::Rev<@I>, @Clause0_Clause0_Item>}::sum"]
-def core.iter.adapters.rev.Rev.Insts.CoreIterTraitsIteratorIterator.sum
-  {I : Type _} {Clause0_Clause0_Item : Type _} {S : Type _}
-  (traitsdouble_endedDoubleEndedIteratorInst :
-    core.iter.traits.double_ended.DoubleEndedIterator I Clause0_Clause0_Item)
-  (traitsaccumSumInst : core.iter.traits.accum.Sum S Clause0_Clause0_Item) :
-  core.iter.adapters.rev.Rev I → Result S :=
-  traitsaccumSumInst.sum (StdModel.revIterator traitsdouble_endedDoubleEndedIteratorInst)
 
 /-! #### Remaining `*.count` and `*.take_while` adapter methods -/
 
@@ -617,21 +489,25 @@ def cmpByteList : List Std.U8 → List Std.U8 → Ordering
     else if b.val < a.val then .gt
     else cmpByteList xs ys
 
-def binarySearchAux {T : Type _} (cmp : T → T → Result Ordering)
-    (xs : List T) (target : T) : Nat → Nat → Nat → Result (core.result.Result Nat Nat)
-  | 0, lo, _ => ok (.Err lo)
-  | fuel + 1, lo, hi =>
-    if lo ≥ hi then ok (.Err lo)
-    else
-      let mid := lo + (hi - lo) / 2
-      match xs[mid]? with
-      | none => ok (.Err lo)
-      | some v => do
-        let ord ← cmp v target
-        match ord with
-        | .eq => ok (.Ok mid)
-        | .lt => binarySearchAux cmp xs target fuel (mid + 1) hi
-        | .gt => binarySearchAux cmp xs target fuel lo mid
+/-- Rust slice search compares each midpoint, including equal midpoints, then compares the final base. -/
+def binarySearchAux {T : Type _} (cmp : T → T → Result Ordering) (xs : List T)
+    (target : T) (base size : Nat) (bound : base + size ≤ xs.length) :
+    Result (core.result.Result Nat Nat) :=
+  if empty : size = 0 then ok (.Err base)
+  else if more : 1 < size then do
+    let half := size / 2
+    let mid := base + half
+    let ord ← cmp (xs[mid]'(by dsimp [mid, half]; omega)) target
+    let next := if ord == .gt then base else mid
+    binarySearchAux cmp xs target next (size - half) (by dsimp [next, mid, half]; split <;> omega)
+  else do
+    let ord ← cmp (xs[base]'(by omega)) target
+    match ord with
+    | .eq => ok (.Ok base)
+    | .lt => ok (.Err (base + 1))
+    | .gt => ok (.Err base)
+termination_by size
+decreasing_by omega
 
 def insertByKey {T K : Type _} (cmpK : K → K → Result Ordering)
     (item : T × K) : List (T × K) → Result (List (T × K))
@@ -730,7 +606,7 @@ def core.slice.Slice.binary_search
   {T : Type _} (cmpOrdInst : core.cmp.Ord T) :
   Slice T → T → Result (core.result.Result Std.Usize Std.Usize) :=
   fun s target => do
-    let r ← StdModel.binarySearchAux cmpOrdInst.cmp s.val target (s.val.length + 1) 0 s.val.length
+    let r ← StdModel.binarySearchAux cmpOrdInst.cmp s.val target 0 s.val.length (by simp)
     match r with
     | .Ok idx =>
       if h : idx < 2 ^ UScalarTy.Usize.numBits then
@@ -753,3 +629,433 @@ def alloc.slice.Slice.sort_by_key
     if h : out.length ≤ Usize.max then
       ok (Slice.from out h)
     else fail .panic
+
+/-- Stable insertion sort; every comparison calls the closure as passed. -/
+@[rust_fun "alloc::slice::{[@T]}::sort_by"]
+def alloc.slice.Slice.sort_by
+  {T : Type _} {F : Type _}
+  (coreopsfunctionFnMutFPairShared0TSharedTOrderingInst :
+  core.ops.function.FnMut F (T × T) Ordering) :
+  Slice T → F → Result (Slice T) :=
+  fun s f => do
+    let cmp := fun (a b : T) => do
+      let (ord, _) ← coreopsfunctionFnMutFPairShared0TSharedTOrderingInst.call_mut f (a, b)
+      ok ord
+    let sorted ← StdModel.insertionSortByKey cmp (s.val.map fun x => (x, x))
+    let out := sorted.map Prod.fst
+    if h : out.length ≤ Usize.max then
+      ok (Slice.from out h)
+    else fail .panic
+
+namespace StdModel
+
+/-- The nonempty window of Rust's slice binary search. The callback at its last
+remaining index is invoked even when that index was visited in an earlier round. -/
+def partitionPointLoop {T P : Type _} (call : P → T → Result (Bool × P))
+    (xs : List T) (state : P) (base size : Nat) (npos : 0 < size)
+    (bound : base + size ≤ xs.length) : Result (Fin (xs.length + 1)) := do
+  if more : 1 < size then
+    let mid := base + size / 2
+    let (keep, next) ← call state (xs[mid]'(by dsimp [mid]; omega))
+    let start := if keep then mid else base
+    partitionPointLoop call xs next start (size - size / 2) (by omega)
+      (by dsimp only [start, mid]; split <;> omega)
+  else
+    let (keep, _) ← call state (xs[base]'(by omega))
+    ok ⟨if keep then base + 1 else base, by split <;> omega⟩
+termination_by size
+decreasing_by omega
+
+theorem partitionPointLoop_cut {T P : Type _} {call : P → T → Result (Bool × P)}
+    {xs : List T} (cut : Fin (xs.length + 1)) (Inv : P → Prop)
+    (step : ∀ p, Inv p → ∀ i : Fin xs.length,
+      ∃ q, call p xs[i.val] = ok (decide (i.val < cut.val), q) ∧ Inv q)
+    (p : P) (hp : Inv p) (base size : Nat) (npos : 0 < size)
+    (bound : base + size ≤ xs.length) (lo : base ≤ cut.val) (hi : cut.val ≤ base + size) :
+    partitionPointLoop call xs p base size npos bound = ok cut := by
+  rw [partitionPointLoop]
+  split <;> rename_i hsize
+  · obtain ⟨q, hstep, hq⟩ := step p hp ⟨base + size / 2, by omega⟩
+    simp only [hstep, bind_ok]
+    apply partitionPointLoop_cut cut Inv step q hq
+    · split <;> simp_all; omega
+    · split <;> simp_all <;> omega
+  · obtain ⟨q, hstep, _⟩ := step p hp ⟨base, by omega⟩
+    simp only [hstep, bind_ok]
+    apply congrArg Result.ok
+    apply Fin.ext
+    dsimp
+    split <;> simp_all <;> omega
+termination_by size
+decreasing_by omega
+
+end StdModel
+
+/-- The stateful predicate is consumed by the search. Only the resulting index escapes. -/
+@[rust_fun "core::slice::{[@T]}::partition_point"]
+def core.slice.Slice.partition_point {T P : Type _} (pred : core.ops.function.FnMut P T Bool)
+    (s : Slice T) (state : P) : Result Usize := do
+  if nonempty : 0 < s.val.length then
+    let i ← StdModel.partitionPointLoop pred.call_mut s.val state 0 s.val.length nonempty (by omega)
+    ok (Usize.ofNatCore i.val (by
+      have hlen : s.val.length < 2 ^ UScalarTy.Usize.numBits := by scalar_tac
+      have := i.isLt
+      omega))
+  else ok 0#usize
+
+/-- A predicate separating the slice at `cut` computes that exact index. -/
+theorem StdModel.partitionPoint_cut {T P : Type _} (pred : core.ops.function.FnMut P T Bool)
+    (s : Slice T) (state : P) (cut : Fin (s.val.length + 1)) (Inv : P → Prop)
+    (hp : Inv state) (step : ∀ p, Inv p → ∀ i : Fin s.val.length,
+      ∃ q, pred.call_mut p s.val[i.val] = ok (decide (i.val < cut.val), q) ∧ Inv q) :
+    ∃ r, core.slice.Slice.partition_point pred s state = ok r ∧ r.val = cut.val := by
+  unfold core.slice.Slice.partition_point
+  split
+  · rename_i h
+    rw [StdModel.partitionPointLoop_cut cut Inv step state hp 0 _ h _ (Nat.zero_le _) (by have := cut.isLt; omega)]
+    simp [bind_ok]
+  · have := cut.isLt
+    have hc : cut.val = 0 := by omega
+    exact ⟨_, rfl, by simp [hc]⟩
+
+@[rust_fun "alloc::string::{core::cmp::PartialEq<alloc::string::String, &'0 str>}::eq"]
+def alloc.string.String.Insts.CoreCmpPartialEqShared0Str.eq : String → Str → Result Bool :=
+  alloc.string.String.Insts.CoreCmpPartialEqStr.eq
+
+@[rust_fun "core::option::{core::clone::Clone<core::option::Option<@T>>}::clone_from"]
+def core.option.Option.Insts.CoreCloneClone.clone_from
+    {T : Type _} (inst : core.clone.Clone T) : Option T → Option T → Result (Option T)
+  | some dst, some src => do
+    let value ← inst.clone_from dst src
+    ok (some value)
+  | _, src => core.option.Option.Insts.CoreCloneClone.clone inst src
+
+/-- Rust's slice-to-vector clone updates the overlapping prefix with element `clone_from`
+and clones the remaining source elements into the destination. -/
+def StdModel.cloneIntoList {T : Type _} (inst : core.clone.Clone T) :
+    List T → (src : List T) → Result {ys : List T // ys.length = src.length}
+  | _, [] => ok ⟨[], rfl⟩
+  | [], x :: xs => StdModel.cloneList inst (x :: xs)
+  | y :: ys, x :: xs => do
+    let z ← inst.clone_from y x
+    let zs ← StdModel.cloneIntoList inst ys xs
+    ok ⟨z :: zs.val, congrArg Nat.succ zs.property⟩
+
+@[rust_fun "alloc::vec::{core::clone::Clone<alloc::vec::Vec<@T, @A>>}::clone_from"]
+def alloc.vec.Vec.Insts.CoreCloneClone.clone_from {T A : Type _}
+    (inst : core.clone.Clone T) (_ : core.clone.Clone A)
+    (dst src : alloc.vec.Vec T) : Result (alloc.vec.Vec T) := do
+  let ys ← StdModel.cloneIntoList inst dst.val src.val
+  ok (.from ys.val (by rw [ys.property]; exact src.property))
+
+def Slice.Insts.CoreCmpPartialEqArray.eq {T U : Type _} {N : Usize} (eq : core.cmp.PartialEq T U)
+    (s : Slice T) (a : Array U N) : Result Bool :=
+  StdModel.sliceEq eq s (Array.to_slice a)
+
+def Slice.Insts.CoreCmpPartialEqArray.ne {T U : Type _} {N : Usize} (eq : core.cmp.PartialEq T U)
+    (s : Slice T) (a : Array U N) : Result Bool :=
+  Shared0Slice.Insts.CoreCmpPartialEqArray.ne eq s a
+
+def core.ops.range.Range.Insts.CoreCloneClone.clone {Idx : Type _} (clone : core.clone.Clone Idx)
+    (r : core.ops.range.Range Idx) : Result (core.ops.range.Range Idx) := do
+  let start ← clone.clone r.start
+  let stop ← clone.clone r.end
+  ok ⟨start, stop⟩
+
+def alloc.string.String.from_utf8 (bytes : alloc.vec.Vec U8) :
+    Result (core.result.Result String alloc.string.FromUtf8Error) := do
+  let result ← core.str.converts.from_utf8 (alloc.vec.Vec.deref bytes)
+  match result with
+  | .Err e => ok (.Err ⟨bytes, e⟩)
+  | .Ok s => do
+    let text ← StdModel.stringOfStr s
+    ok (.Ok text)
+
+/-- Rust's slice iterator calls the stateful reducer once per remaining element in order. -/
+def core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.fold
+    {T B F : Type _} (op : core.ops.function.FnMut F (B × T) B)
+    (it : core.slice.iter.Iter T) (init : B) (f : F) : Result B := do
+  let (acc, _) ← (it.slice.val.drop it.i).foldlM
+    (fun (state : B × F) item => op.call_mut state.2 (state.1, item)) (init, f)
+  ok acc
+
+@[rust_fun "core::marker::{core::clone::Clone<core::marker::PhantomData<@T>>}::clone"]
+def core.marker.PhantomData.Insts.CoreCloneClone.clone
+    {T : Type _} (p : core.marker.PhantomData T) : Result (core.marker.PhantomData T) :=
+  ok p
+
+@[rust_fun "core::num::{usize}::saturating_mul"]
+def core.num.Usize.saturating_mul (a b : Std.Usize) : Result Std.Usize :=
+  let prod := min (a.val * b.val) Usize.max
+  ok (Usize.ofNatCore prod (by
+    have hle : prod ≤ Usize.max := Nat.min_le_right _ _
+    simp only [Usize.max, Usize.numBits, UScalarTy.numBits] at hle ⊢
+    have hpos : 0 < 2 ^ System.Platform.numBits := Nat.two_pow_pos _
+    omega))
+
+@[rust_fun "core::num::{usize}::next_power_of_two"]
+def core.num.Usize.next_power_of_two (value : Std.Usize) : Result Std.Usize :=
+  let power := value.val.nextPowerOfTwo
+  if h : power < 2 ^ UScalarTy.Usize.numBits then ok (Usize.ofNatCore power h)
+  else ok 0#usize
+
+@[rust_fun "alloc::vec::{alloc::vec::Vec<@T>}::into_boxed_slice"]
+def alloc.vec.Vec.into_boxed_slice {T : Type _} (_ : Type _) (v : alloc.vec.Vec T) :
+    Result (Slice T) :=
+  ok v.slice
+
+@[rust_fun "alloc::string::{alloc::string::String}::clear"]
+def alloc.string.String.clear (_ : String) : Result String :=
+  ok ""
+
+@[rust_fun "core::result::{core::result::Result<@T, @E>}::unwrap_or_else"]
+def core.result.Result.unwrap_or_else
+    {T E F : Type _} (op : core.ops.function.FnOnce F E T)
+    (r : core.result.Result T E) (f : F) : Result T :=
+  match r with
+  | .Ok v => Std.Result.ok v
+  | .Err e => op.call_once f e
+
+@[rust_fun "core::iter::range::{core::iter::traits::exact_size::ExactSizeIterator<core::ops::range::Range<usize>, usize>}::len"]
+def core.ops.range.RangeUsize.Insts.CoreIterTraitsExact_sizeExactSizeIteratorUsize.len
+    (r : core.ops.range.Range Std.Usize) : Result Std.Usize :=
+  ok (UScalar.ofNatCore (r.end.val - r.start.val) (Nat.lt_of_le_of_lt (Nat.sub_le _ _) r.end.hBounds))
+
+@[rust_fun "core::slice::{core::slice::SlicePattern<[@T], @T>}::as_slice"]
+def Slice.Insts.CoreSliceSlicePattern.as_slice {T : Type _} (s : Slice T) : Result (Slice T) :=
+  ok s
+
+@[rust_fun "core::slice::{core::slice::SlicePattern<[@T; @N], @T>}::as_slice"]
+def Array.Insts.CoreSliceSlicePattern.as_slice {T : Type _} {N : Std.Usize} (a : Array T N) :
+    Result (Slice T) :=
+  ok (Array.to_slice a)
+
+@[rust_fun "core::slice::{[@T]}::strip_prefix"]
+def core.slice.Slice.strip_prefix
+    {T P : Type _} (pat : core.slice.SlicePattern P T) (eq : core.cmp.PartialEq T T)
+    (s : Slice T) (p : P) : Result (Option (Slice T)) := do
+  let pfx ← pat.as_slice p
+  let n := pfx.val.length
+  if s.val.length < n then
+    ok none
+  else
+    let head : Slice T := Slice.from (s.val.take n) (by
+      have hs := s.property
+      simp only [List.length_take]
+      omega)
+    let matches_ ← StdModel.sliceEq eq head pfx
+    if matches_ then
+      ok (some (Slice.from (s.val.drop n) (by
+        have hs := s.property
+        simp only [List.length_drop]
+        omega)))
+    else
+      ok none
+
+@[rust_fun "core::tuple::{core::cmp::Ord<(@V, @U, @T)>}::cmp"]
+def TupleVUT.Insts.CoreCmpOrd.cmp
+    {V U T : Type _} (ordV : core.cmp.Ord V) (ordU : core.cmp.Ord U) (ordT : core.cmp.Ord T)
+    (a b : V × U × T) : Result Ordering := do
+  let first ← ordV.cmp a.1 b.1
+  match first with
+  | .eq =>
+    let second ← ordU.cmp a.2.1 b.2.1
+    match second with
+    | .eq => ordT.cmp a.2.2 b.2.2
+    | o => ok o
+  | o => ok o
+
+@[rust_fun "core::tuple::{core::cmp::PartialOrd<(@V, @U, @T), (@V, @U, @T)>}::partial_cmp"]
+def TupleVUT.Insts.CoreCmpPartialOrdTupleVUT.partial_cmp
+    {V U T : Type _} (poV : core.cmp.PartialOrd V V) (poU : core.cmp.PartialOrd U U)
+    (poT : core.cmp.PartialOrd T T) (a b : V × U × T) : Result (Option Ordering) := do
+  let first ← poV.partial_cmp a.1 b.1
+  match first with
+  | some .eq =>
+    let second ← poU.partial_cmp a.2.1 b.2.1
+    match second with
+    | some .eq => poT.partial_cmp a.2.2 b.2.2
+    | o => ok o
+  | o => ok o
+
+/-- `lt` on 3-tuples: lexicographic through `partial_cmp` on the leading components and `lt` on the last. This equals std's `__chaining_lt` chain (core/src/tuple.rs:74-86, 194-205) for any component type with the default chaining methods or std's primitive specializations. -/
+@[rust_fun "core::tuple::{core::cmp::PartialOrd<(@V, @U, @T), (@V, @U, @T)>}::lt"]
+def TupleVUT.Insts.CoreCmpPartialOrdTupleVUT.lt
+    {V U T : Type _} (poV : core.cmp.PartialOrd V V) (poU : core.cmp.PartialOrd U U)
+    (poT : core.cmp.PartialOrd T T) (a b : V × U × T) : Result Bool := do
+  let first ← poV.partial_cmp a.1 b.1
+  match first with
+  | some .eq =>
+    let second ← poU.partial_cmp a.2.1 b.2.1
+    match second with
+    | some .eq => poT.lt a.2.2 b.2.2
+    | some .lt => ok true
+    | _ => ok false
+  | some .lt => ok true
+  | _ => ok false
+
+/-- `le` on 3-tuples: lexicographic through `partial_cmp` on the leading components and `le` on the last. This equals std's `__chaining_le` chain (core/src/tuple.rs:74-86, 194-205) for any component type with the default chaining methods or std's primitive specializations. -/
+@[rust_fun "core::tuple::{core::cmp::PartialOrd<(@V, @U, @T), (@V, @U, @T)>}::le"]
+def TupleVUT.Insts.CoreCmpPartialOrdTupleVUT.le
+    {V U T : Type _} (poV : core.cmp.PartialOrd V V) (poU : core.cmp.PartialOrd U U)
+    (poT : core.cmp.PartialOrd T T) (a b : V × U × T) : Result Bool := do
+  let first ← poV.partial_cmp a.1 b.1
+  match first with
+  | some .eq =>
+    let second ← poU.partial_cmp a.2.1 b.2.1
+    match second with
+    | some .eq => poT.le a.2.2 b.2.2
+    | some .lt => ok true
+    | _ => ok false
+  | some .lt => ok true
+  | _ => ok false
+
+/-- `gt` on 3-tuples: lexicographic through `partial_cmp` on the leading components and `gt` on the last. This equals std's `__chaining_gt` chain (core/src/tuple.rs:74-86, 194-205) for any component type with the default chaining methods or std's primitive specializations. -/
+@[rust_fun "core::tuple::{core::cmp::PartialOrd<(@V, @U, @T), (@V, @U, @T)>}::gt"]
+def TupleVUT.Insts.CoreCmpPartialOrdTupleVUT.gt
+    {V U T : Type _} (poV : core.cmp.PartialOrd V V) (poU : core.cmp.PartialOrd U U)
+    (poT : core.cmp.PartialOrd T T) (a b : V × U × T) : Result Bool := do
+  let first ← poV.partial_cmp a.1 b.1
+  match first with
+  | some .eq =>
+    let second ← poU.partial_cmp a.2.1 b.2.1
+    match second with
+    | some .eq => poT.gt a.2.2 b.2.2
+    | some .gt => ok true
+    | _ => ok false
+  | some .gt => ok true
+  | _ => ok false
+
+/-- `ge` on 3-tuples: lexicographic through `partial_cmp` on the leading components and `ge` on the last. This equals std's `__chaining_ge` chain (core/src/tuple.rs:74-86, 194-205) for any component type with the default chaining methods or std's primitive specializations. -/
+@[rust_fun "core::tuple::{core::cmp::PartialOrd<(@V, @U, @T), (@V, @U, @T)>}::ge"]
+def TupleVUT.Insts.CoreCmpPartialOrdTupleVUT.ge
+    {V U T : Type _} (poV : core.cmp.PartialOrd V V) (poU : core.cmp.PartialOrd U U)
+    (poT : core.cmp.PartialOrd T T) (a b : V × U × T) : Result Bool := do
+  let first ← poV.partial_cmp a.1 b.1
+  match first with
+  | some .eq =>
+    let second ← poU.partial_cmp a.2.1 b.2.1
+    match second with
+    | some .eq => poT.ge a.2.2 b.2.2
+    | some .gt => ok true
+    | _ => ok false
+  | some .gt => ok true
+  | _ => ok false
+
+@[rust_fun "core::tuple::{core::cmp::Ord<(@W, @V, @U, @T)>}::cmp"]
+def TupleWVUT.Insts.CoreCmpOrd.cmp
+    {W V U T : Type _} (ordW : core.cmp.Ord W) (ordV : core.cmp.Ord V) (ordU : core.cmp.Ord U)
+    (ordT : core.cmp.Ord T) (a b : W × V × U × T) : Result Ordering := do
+  let first ← ordW.cmp a.1 b.1
+  match first with
+  | .eq =>
+    let second ← ordV.cmp a.2.1 b.2.1
+    match second with
+    | .eq =>
+      let third ← ordU.cmp a.2.2.1 b.2.2.1
+      match third with
+      | .eq => ordT.cmp a.2.2.2 b.2.2.2
+      | o => ok o
+    | o => ok o
+  | o => ok o
+
+@[rust_fun "core::tuple::{core::cmp::PartialOrd<(@W, @V, @U, @T), (@W, @V, @U, @T)>}::partial_cmp"]
+def TupleWVUT.Insts.CoreCmpPartialOrdTupleWVUT.partial_cmp
+    {W V U T : Type _} (poW : core.cmp.PartialOrd W W) (poV : core.cmp.PartialOrd V V)
+    (poU : core.cmp.PartialOrd U U) (poT : core.cmp.PartialOrd T T) (a b : W × V × U × T) : Result (Option Ordering) := do
+  let first ← poW.partial_cmp a.1 b.1
+  match first with
+  | some .eq =>
+    let second ← poV.partial_cmp a.2.1 b.2.1
+    match second with
+    | some .eq =>
+      let third ← poU.partial_cmp a.2.2.1 b.2.2.1
+      match third with
+      | some .eq => poT.partial_cmp a.2.2.2 b.2.2.2
+      | o => ok o
+    | o => ok o
+  | o => ok o
+
+/-- `lt` on 4-tuples: lexicographic through `partial_cmp` on the leading components and `lt` on the last. This equals std's `__chaining_lt` chain (core/src/tuple.rs:74-86, 194-205) for any component type with the default chaining methods or std's primitive specializations. -/
+@[rust_fun "core::tuple::{core::cmp::PartialOrd<(@W, @V, @U, @T), (@W, @V, @U, @T)>}::lt"]
+def TupleWVUT.Insts.CoreCmpPartialOrdTupleWVUT.lt
+    {W V U T : Type _} (poW : core.cmp.PartialOrd W W) (poV : core.cmp.PartialOrd V V)
+    (poU : core.cmp.PartialOrd U U) (poT : core.cmp.PartialOrd T T) (a b : W × V × U × T) : Result Bool := do
+  let first ← poW.partial_cmp a.1 b.1
+  match first with
+  | some .eq =>
+    let second ← poV.partial_cmp a.2.1 b.2.1
+    match second with
+    | some .eq =>
+      let third ← poU.partial_cmp a.2.2.1 b.2.2.1
+      match third with
+      | some .eq => poT.lt a.2.2.2 b.2.2.2
+      | some .lt => ok true
+      | _ => ok false
+    | some .lt => ok true
+    | _ => ok false
+  | some .lt => ok true
+  | _ => ok false
+
+/-- `le` on 4-tuples: lexicographic through `partial_cmp` on the leading components and `le` on the last. This equals std's `__chaining_le` chain (core/src/tuple.rs:74-86, 194-205) for any component type with the default chaining methods or std's primitive specializations. -/
+@[rust_fun "core::tuple::{core::cmp::PartialOrd<(@W, @V, @U, @T), (@W, @V, @U, @T)>}::le"]
+def TupleWVUT.Insts.CoreCmpPartialOrdTupleWVUT.le
+    {W V U T : Type _} (poW : core.cmp.PartialOrd W W) (poV : core.cmp.PartialOrd V V)
+    (poU : core.cmp.PartialOrd U U) (poT : core.cmp.PartialOrd T T) (a b : W × V × U × T) : Result Bool := do
+  let first ← poW.partial_cmp a.1 b.1
+  match first with
+  | some .eq =>
+    let second ← poV.partial_cmp a.2.1 b.2.1
+    match second with
+    | some .eq =>
+      let third ← poU.partial_cmp a.2.2.1 b.2.2.1
+      match third with
+      | some .eq => poT.le a.2.2.2 b.2.2.2
+      | some .lt => ok true
+      | _ => ok false
+    | some .lt => ok true
+    | _ => ok false
+  | some .lt => ok true
+  | _ => ok false
+
+/-- `gt` on 4-tuples: lexicographic through `partial_cmp` on the leading components and `gt` on the last. This equals std's `__chaining_gt` chain (core/src/tuple.rs:74-86, 194-205) for any component type with the default chaining methods or std's primitive specializations. -/
+@[rust_fun "core::tuple::{core::cmp::PartialOrd<(@W, @V, @U, @T), (@W, @V, @U, @T)>}::gt"]
+def TupleWVUT.Insts.CoreCmpPartialOrdTupleWVUT.gt
+    {W V U T : Type _} (poW : core.cmp.PartialOrd W W) (poV : core.cmp.PartialOrd V V)
+    (poU : core.cmp.PartialOrd U U) (poT : core.cmp.PartialOrd T T) (a b : W × V × U × T) : Result Bool := do
+  let first ← poW.partial_cmp a.1 b.1
+  match first with
+  | some .eq =>
+    let second ← poV.partial_cmp a.2.1 b.2.1
+    match second with
+    | some .eq =>
+      let third ← poU.partial_cmp a.2.2.1 b.2.2.1
+      match third with
+      | some .eq => poT.gt a.2.2.2 b.2.2.2
+      | some .gt => ok true
+      | _ => ok false
+    | some .gt => ok true
+    | _ => ok false
+  | some .gt => ok true
+  | _ => ok false
+
+/-- `ge` on 4-tuples: lexicographic through `partial_cmp` on the leading components and `ge` on the last. This equals std's `__chaining_ge` chain (core/src/tuple.rs:74-86, 194-205) for any component type with the default chaining methods or std's primitive specializations. -/
+@[rust_fun "core::tuple::{core::cmp::PartialOrd<(@W, @V, @U, @T), (@W, @V, @U, @T)>}::ge"]
+def TupleWVUT.Insts.CoreCmpPartialOrdTupleWVUT.ge
+    {W V U T : Type _} (poW : core.cmp.PartialOrd W W) (poV : core.cmp.PartialOrd V V)
+    (poU : core.cmp.PartialOrd U U) (poT : core.cmp.PartialOrd T T) (a b : W × V × U × T) : Result Bool := do
+  let first ← poW.partial_cmp a.1 b.1
+  match first with
+  | some .eq =>
+    let second ← poV.partial_cmp a.2.1 b.2.1
+    match second with
+    | some .eq =>
+      let third ← poU.partial_cmp a.2.2.1 b.2.2.1
+      match third with
+      | some .eq => poT.ge a.2.2.2 b.2.2.2
+      | some .gt => ok true
+      | _ => ok false
+    | some .gt => ok true
+    | _ => ok false
+  | some .gt => ok true
+  | _ => ok false

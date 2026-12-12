@@ -19,6 +19,58 @@ open Aeneas Aeneas.Std Result Kernel Leap.Refinement.Fixpoint Leap.Refinement.Le
 
 namespace Layered.Nbe.Physical
 
+private theorem headTy_const_inv {W Δ g n us c T}
+    (h : Derives W Δ (.headTy g (.const n us c) T)) :
+    Derives W Δ (.constType n us T) ∧
+      ∃ d, W.decl n = some d ∧ d.params.length = us.length ∧
+        (g = .full → (Δ.unsafe_ = false → d.Safe) ∧ ∀ u ∈ us, Δ.Allows u) := by
+  cases h with
+  | headConst hd hlen hfull hct => exact ⟨hct, _, hd, hlen, hfull⟩
+
+private theorem vtype_sort_inv {W Δ g u τ}
+    (h : Derives W Δ (.vtype g (.sort u) τ)) : τ = .sort u.succ := by
+  generalize hJ : Form.vtype g (.sort u) τ = J at h
+  induction h generalizing g u τ with
+  | vSortIO => cases hJ; rfl
+  | vSortFull => cases hJ; rfl
+  | vPiIO hpi _ => cases hJ; cases hpi
+  | vtypeVariant hv _ ih =>
+    cases hJ
+    cases hv
+    exact ih rfl
+  | vtypeIOOfFull _ ih =>
+    cases hJ
+    exact ih rfl
+  | _ => cases hJ
+
+private theorem vtype_sort_full {W Δ u τ}
+    (h : Derives W Δ (.vtype .io (.sort u) τ)) (hall : Δ.Allows u) :
+    Derives W Δ (.vtype .full (.sort u) τ) := by
+  rw [vtype_sort_inv h]
+  exact .vSortFull hall
+
+private theorem vtype_nat_inv {W Δ g k τ}
+    (h : Derives W Δ (.vtype g (.nat k) τ)) :
+    ∃ n, W.ReservedSafe W.known.nat n ∧ W.Named n [] τ := by
+  generalize hJ : Form.vtype g (.nat k) τ = J at h
+  induction h generalizing g k τ with
+  | vNat hrs hnm => cases hJ; exact ⟨_, hrs, hnm⟩
+  | vPiIO hpi _ => cases hJ; cases hpi
+  | vtypeVariant hv _ ih =>
+    cases hJ
+    cases hv
+    exact ih rfl
+  | vtypeIOOfFull _ ih =>
+    cases hJ
+    exact ih rfl
+  | _ => cases hJ
+
+private theorem vtype_nat_full {W Δ k τ}
+    (h : Derives W Δ (.vtype .io (.nat k) τ)) :
+    Derives W Δ (.vtype .full (.nat k) τ) := by
+  obtain ⟨n, hrs, hnm⟩ := vtype_nat_inv h
+  exact .vNat hrs hnm
+
 /-- Batch D step theorem for `nbe.Engine.checked_head_type` on `Proof.Core`. -/
 theorem checked_head_type_step {W : World} {fs : Proof.Core.Functions}
     (hc : CoreContract W fs) :
@@ -38,7 +90,7 @@ theorem checked_head_type_step {W : World} {fs : Proof.Core.Functions}
       cases r0 with
       | Err e0 =>
         obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall)
-        exact ⟨G1, hp1, trivial⟩
+        exact ⟨G1, hp1, (by receipt)⟩
       | Ok val =>
         obtain ⟨st, hstR, hscSt, huSt, hevSt⟩ := hctOut
         have hsOrig1 : G1.handles.val s = G.handles.val s := hp1.ghost.valOrigin hsR
@@ -49,7 +101,7 @@ theorem checked_head_type_step {W : World} {fs : Proof.Core.Functions}
         have hp12 := hp1.trans hp2
         refine ⟨G2, hp12, ?_⟩
         cases r with
-        | Err _ => trivial
+        | Err _ => receipt
         | Ok t =>
           obtain ⟨τ, htR, hscτ, huτ, hevτ⟩ := hptOut
           simp only [↓reduceIte] at hevτ
@@ -73,22 +125,23 @@ theorem checked_head_type_step {W : World} {fs : Proof.Core.Functions}
     | const hl =>
       rename_i us
       obtain ⟨⟨r0, self1⟩, hchk, hcall⟩ := bind_eq_ok hcall
-      obtain ⟨rfl, hchkOk⟩ := Inv.of_check_constant hinv hl hchk
+      obtain ⟨hpC, hself1, hchkOk⟩ := Inv.of_check_constant hinv hl hchk
       cases r0 with
       | Err e0 =>
         obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall)
-        exact ⟨G, EnginePost.refl hinv, trivial⟩
+        exact ⟨G, hpC, (by receipt)⟩
       | Ok u0 =>
+        cases hself1 rfl
         obtain ⟨d, hd, hlen, hsafe, hallows, _⟩ := hchkOk rfl
         obtain ⟨G1, hp1, hhtOut⟩ := hc.head_type hinv (.const hl) hbel hallow hcall
         refine ⟨G1, hp1, ?_⟩
         cases r with
-        | Err _ => trivial
+        | Err _ => receipt
         | Ok t =>
           obtain ⟨T, htR, hscT, huT, hevT⟩ := hhtOut
           refine ⟨T, htR, hscT, huT, ⟨Δ.params, Δ.unsafe_, Δ.partial_⟩, hp1.inv.frame.scopeEntry,
             fun Δ' hcur hp' _ hu' _ hΔ' => ?_⟩
-          have hct := (Derives.headTy_const_inv (hevT Δ' hcur hΔ')).1
+          have hct := (headTy_const_inv (hevT Δ' hcur hΔ')).1
           exact .headConst hd hlen (fun _ => ⟨fun huF => hsafe (by simpa [hu'] using huF),
             fun u huMem => by simpa [Ctx.Allows, hp'] using hallows u huMem⟩) hct
   | Var lv ty =>
@@ -97,7 +150,7 @@ theorem checked_head_type_step {W : World} {fs : Proof.Core.Functions}
       obtain ⟨G1, hp1, hhtOut⟩ := hc.head_type hinv (.rigid htyR) hbel hallow hcall
       refine ⟨G1, hp1, ?_⟩
       cases r with
-      | Err _ => trivial
+      | Err _ => receipt
       | Ok t =>
         obtain ⟨T, htR, hscT, huT, hevT⟩ := hhtOut
         refine ⟨T, htR, hscT, huT, ⟨Δ.params, Δ.unsafe_, Δ.partial_⟩, hp1.inv.frame.scopeEntry,
@@ -110,7 +163,7 @@ theorem checked_head_type_step {W : World} {fs : Proof.Core.Functions}
       obtain ⟨G1, hp1, hhtOut⟩ := hc.head_type hinv (.loc hinfo htyR) hbel hallow hcall
       refine ⟨G1, hp1, ?_⟩
       cases r with
-      | Err _ => trivial
+      | Err _ => receipt
       | Ok t =>
         obtain ⟨T, htR, hscT, huT, hevT⟩ := hhtOut
         refine ⟨T, htR, hscT, huT, ⟨Δ.params, Δ.unsafe_, Δ.partial_⟩, hp1.inv.frame.scopeEntry,
@@ -122,11 +175,11 @@ theorem checked_head_type_step {W : World} {fs : Proof.Core.Functions}
 theorem checked_type_cc0_step {W : World} {fs : Proof.Core.Functions}
     (hc : CoreContract W fs) :
     UnderInferFullClosureSpec W
-      (Proof.Core.checked_type.closure.closure.Insts.CoreOpsFunctionFnOncePairMut4EngineVResultVFailure.call_once
+      (Proof.Core.checked_type.closure.closure.Insts.CoreOpsFunctionFnOncePairMut4EngineVResultVFail.call_once
         (Proof.Core.body fs)) := by
-  rw [Proof.Core.checked_type.closure.closure.Insts.CoreOpsFunctionFnOncePairMut4EngineVResultVFailure.call_once.eq_body]
+  rw [Proof.Core.checked_type.closure.closure.Insts.CoreOpsFunctionFnOncePairMut4EngineVResultVFail.call_once.eq_body]
   intro G Δ en en' env1 body x σ vx o r hinv hrep hxR hσBel hxBel hoA hEnvUs hxUs hFreeB hcall
-  core_opaque dsimp only [Proof.Core.checked_type.closure.closure.Insts.CoreOpsFunctionFnOncePairMut4EngineVResultVFailure.call_once.body] at hcall
+  core_opaque dsimp only [Proof.Core.checked_type.closure.closure.Insts.CoreOpsFunctionFnOncePairMut4EngineVResultVFail.call_once.body] at hcall
   obtain ⟨⟨inner, en1⟩, hext, hcall⟩ := bind_eq_ok hcall
   obtain ⟨G1, hp1, hinnerR, huInner⟩ := hinv.of_extend hrep hxR (hEnvUs Δ hoA) (hxUs Δ hoA) hext
   have hjoinRef : ((G.handles.env env1).join (G.handles.val x)).Refines o := by
@@ -138,7 +191,7 @@ theorem checked_type_cc0_step {W : World} {fs : Proof.Core.Functions}
     (hp1.sameD ▸ CEnv.Below.push hσBel hxBel) hallowInner hcall
   refine ⟨G2, hp1.trans hp2, ?_⟩
   cases r with
-  | Err _ => trivial
+  | Err _ => receipt
   | Ok t =>
     obtain ⟨τ, htR, hscτ, huτ, hevτ⟩ := hinfOut
     simp only [↓reduceIte] at hevτ
@@ -163,11 +216,11 @@ theorem checked_type_cc0_step {W : World} {fs : Proof.Core.Functions}
 theorem checked_type_cc1_step {W : World} {fs : Proof.Core.Functions}
     (hc : CoreContract W fs) :
     CheckedTypeClosure1Spec W
-      (Proof.Core.checked_type.closure.closure_1.Insts.CoreOpsFunctionFnOncePairMut4EngineVResultU32Failure.call_once
+      (Proof.Core.checked_type.closure.closure_1.Insts.CoreOpsFunctionFnOncePairMut4EngineVResultU32Fail.call_once
         (Proof.Core.body fs)) := by
-  rw [Proof.Core.checked_type.closure.closure_1.Insts.CoreOpsFunctionFnOncePairMut4EngineVResultU32Failure.call_once.eq_body]
+  rw [Proof.Core.checked_type.closure.closure_1.Insts.CoreOpsFunctionFnOncePairMut4EngineVResultU32Fail.call_once.eq_body]
   intro G Δ en en' env1 body x σ vx o r hinv hrep hxR hσBel hxBel hoA hEnvUs hxUs hFreeB hcall
-  core_opaque dsimp only [Proof.Core.checked_type.closure.closure_1.Insts.CoreOpsFunctionFnOncePairMut4EngineVResultU32Failure.call_once.body] at hcall
+  core_opaque dsimp only [Proof.Core.checked_type.closure.closure_1.Insts.CoreOpsFunctionFnOncePairMut4EngineVResultU32Fail.call_once.body] at hcall
   obtain ⟨⟨inner, en1⟩, hext, hcall⟩ := bind_eq_ok hcall
   obtain ⟨G1, hp1, hinnerR, huInner⟩ := hinv.of_extend hrep hxR (hEnvUs Δ hoA) (hxUs Δ hoA) hext
   have hjoinRef : ((G.handles.env env1).join (G.handles.val x)).Refines o := by
@@ -182,7 +235,7 @@ theorem checked_type_cc1_step {W : World} {fs : Proof.Core.Functions}
   cases r1 with
   | Err e1 =>
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall)
-    exact ⟨G2, hp12, trivial⟩
+    exact ⟨G2, hp12, (by receipt)⟩
   | Ok val =>
     obtain ⟨bt, hbtR, hscBt, huBt, hevBt⟩ := hinfOut
     simp only [↓reduceIte] at hevBt
@@ -198,10 +251,12 @@ theorem checked_type_cc1_step {W : World} {fs : Proof.Core.Functions}
       · exact huInnerO Δ' hΔ'
     have huValO : UsableBy o (G2.handles.val val) := huBt.trans hevOrigRef
     obtain ⟨G3, hp3, hsslOut⟩ := hc.source_sort_level hp2.inv hbtR
-      (hp12.sameD ▸ hscBt en.d.val (CEnv.Below.push hσBel hxBel)) (huValO Δ hoA) hcall
+      (hp12.sameD ▸ hscBt en.d.val (CEnv.Below.push hσBel hxBel)) (huValO Δ hoA)
+      (EnvAt.post hp2 ⟨_, hinnerR, hp1.sameD ▸ CEnv.Below.push hσBel hxBel, hallowInner⟩)
+      (infer_out_node (check := true) (hevOrigRef Δ hoA) hevBt) hcall
     refine ⟨G3, hp12.trans hp3, ?_⟩
     cases r with
-    | Err _ => trivial
+    | Err _ => receipt
     | Ok l =>
       obtain ⟨u, hl, hwh⟩ := hsslOut
       obtain ⟨info, hinfo, hderBt⟩ := hevBt.mono hp3.ghost.locals hp3.ghost.scopes
@@ -214,17 +269,17 @@ theorem checked_type_cc1_step {W : World} {fs : Proof.Core.Functions}
 theorem checked_type_cc2_step {W : World} {fs : Proof.Core.Functions}
     (hc : CoreContract W fs) :
     CheckedTypeClosure2Spec W
-      (Proof.Core.checked_type.closure.closure_2.Insts.CoreOpsFunctionFnOncePairMut3EngineVResultU32Failure.call_once
+      (Proof.Core.checked_type.closure.closure_2.Insts.CoreOpsFunctionFnOncePairMut3EngineVResultU32Fail.call_once
         (Proof.Core.body fs)) := by
-  rw [Proof.Core.checked_type.closure.closure_2.Insts.CoreOpsFunctionFnOncePairMut3EngineVResultU32Failure.call_once.eq_body]
+  rw [Proof.Core.checked_type.closure.closure_2.Insts.CoreOpsFunctionFnOncePairMut3EngineVResultU32Fail.call_once.eq_body]
   intro G Δ en en' p x vp vx r hinv hpR hpi hxR hpBel hxBel hallowP hallowX hcall
-  core_opaque dsimp only [Proof.Core.checked_type.closure.closure_2.Insts.CoreOpsFunctionFnOncePairMut3EngineVResultU32Failure.call_once.body] at hcall
+  core_opaque dsimp only [Proof.Core.checked_type.closure.closure_2.Insts.CoreOpsFunctionFnOncePairMut3EngineVResultU32Fail.call_once.body] at hcall
   obtain ⟨⟨r0, en1⟩, hinst, hcall⟩ := bind_eq_ok hcall
   obtain ⟨G1, hp1, hinstOut⟩ := hc.instantiate hinv hpR hpi hxR hpBel hxBel hallowP hallowX hinst
   cases r0 with
   | Err e0 =>
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall)
-    exact ⟨G1, hp1, trivial⟩
+    exact ⟨G1, hp1, (by receipt)⟩
   | Ok valB =>
     obtain ⟨B, hBR, hscB, huB, hevB⟩ := hinstOut
     have hjoinA : ((G.handles.val p).join (G.handles.val x)).Allows Δ :=
@@ -236,16 +291,17 @@ theorem checked_type_cc2_step {W : World} {fs : Proof.Core.Functions}
     cases r1 with
     | Err e1 =>
       obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall)
-      exact ⟨G2, hp12, trivial⟩
+      exact ⟨G2, hp12, (by receipt)⟩
     | Ok valBt =>
       obtain ⟨bt, hbtR, hscBt, huBt, hevBt⟩ := hctOut
       have huBtJoin : UsableBy ((G.handles.val p).join (G.handles.val x)) (G2.handles.val valBt) :=
         huBt.trans huB
       obtain ⟨G3, hp3, hvslOut⟩ := hc.value_sort_level hp2.inv hbtR
-        (hp12.sameD ▸ hscBt en.d.val (hscB en.d.val ⟨hpBel, hxBel⟩)) (huBtJoin Δ hjoinA) hcall
+        (hp12.sameD ▸ hscBt en.d.val (hscB en.d.val ⟨hpBel, hxBel⟩)) (huBtJoin Δ hjoinA)
+        (ValAt.post hp2 ⟨B, hBR, hp1.sameD ▸ hscB en.d.val ⟨hpBel, hxBel⟩, huB Δ hjoinA⟩) hcall
       refine ⟨G3, hp12.trans hp3, ?_⟩
       cases r with
-      | Err _ => trivial
+      | Err _ => receipt
       | Ok l =>
         obtain ⟨u, hl, hwh⟩ := hvslOut
         obtain ⟨info, hinfo, hderBt⟩ := hevBt.mono hp3.ghost.locals hp3.ghost.scopes
@@ -259,11 +315,11 @@ theorem checked_type_cc2_step {W : World} {fs : Proof.Core.Functions}
 theorem checked_type_closure_step {W : World} {fs : Proof.Core.Functions}
     (hc : CoreContract W fs) :
     CheckedTypeClosureSpec W
-      (Proof.Core.checked_type.closure.Insts.CoreOpsFunctionFnOnceTupleMut3EngineResultVFailure.call_once
+      (Proof.Core.checked_type.closure.Insts.CoreOpsFunctionFnOnceTupleMut3EngineResultVFail.call_once
         (Proof.Core.body fs)) := by
-  rw [Proof.Core.checked_type.closure.Insts.CoreOpsFunctionFnOnceTupleMut3EngineResultVFailure.call_once.eq_body]
+  rw [Proof.Core.checked_type.closure.Insts.CoreOpsFunctionFnOnceTupleMut3EngineResultVFail.call_once.eq_body]
   intro G Δ en en' v a r hinv hread hbel hallow hcall
-  core_opaque dsimp only [Proof.Core.checked_type.closure.Insts.CoreOpsFunctionFnOnceTupleMut3EngineResultVFailure.call_once.body] at hcall
+  core_opaque dsimp only [Proof.Core.checked_type.closure.Insts.CoreOpsFunctionFnOnceTupleMut3EngineResultVFail.call_once.body] at hcall
   obtain ⟨vw, hvw, hcall⟩ := bind_eq_ok hcall
   obtain ⟨v1, hv1, hcall⟩ := bind_eq_ok hcall
   obtain ⟨_, _, _, hsv⟩ := view_val_spec hvw hv1
@@ -282,7 +338,7 @@ theorem checked_type_closure_step {W : World} {fs : Proof.Core.Functions}
         hsp hbvs hbel hallow hheadUs hargUs hcall
       refine ⟨G1, hp1, ?_⟩
       cases r with
-      | Err _ => trivial
+      | Err _ => receipt
       | Ok t =>
         obtain ⟨τ, htR, hscτ, huτ, hevτ⟩ := hspOut
         simp only [↓reduceIte] at hevτ
@@ -312,19 +368,21 @@ theorem checked_type_closure_step {W : World} {fs : Proof.Core.Functions}
       cases r0 with
       | Err e0 =>
         obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall)
-        exact ⟨G1, hp1, trivial⟩
+        exact ⟨G1, hp1, (by receipt)⟩
       | Ok valDt =>
         obtain ⟨dt, hdtR, hscDt, huDt, hevDt⟩ := hinfDOut
         simp only [↓reduceIte] at hevDt
         have huDtV : UsableBy (G.handles.val v) (G1.handles.val valDt) := huDt.trans hdomOrigRef
         obtain ⟨⟨r1, en2⟩, hssl, hcall⟩ := bind_eq_ok hcall
         obtain ⟨G2, hp2, hsslOut⟩ := hc.source_sort_level hp1.inv hdtR
-          (hp1.sameD ▸ hscDt en.d.val hσBel) (huDtV Δ hallow) hssl
+          (hp1.sameD ▸ hscDt en.d.val hσBel) (huDtV Δ hallow)
+          (EnvAt.post hp1 ⟨σ, hrep, hσBel, hEnvUs Δ hallow⟩)
+          (infer_out_node (check := true) (hdomOrigRef Δ hallow) hevDt) hssl
         have hp12 := hp1.trans hp2
         cases r1 with
         | Err e1 =>
           obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall)
-          exact ⟨G2, hp12, trivial⟩
+          exact ⟨G2, hp12, (by receipt)⟩
         | Ok l1 =>
           obtain ⟨u1, _, hwhDt⟩ := hsslOut
           obtain ⟨⟨r2, en3⟩, hldom, hcall⟩ := bind_eq_ok hcall
@@ -335,11 +393,12 @@ theorem checked_type_closure_step {W : World} {fs : Proof.Core.Functions}
           cases r2 with
           | Err e2 =>
             obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall)
-            exact ⟨G3, hp13, trivial⟩
+            exact ⟨G3, hp13, (by receipt)⟩
           | Ok valD =>
             obtain ⟨D, hDR, hscD, huD, hevD⟩ := hldomOut
             have huDV : UsableBy (G.handles.val v) (G3.handles.val valD) := hvOrig2 ▸ huD
             have hDBel3 : D.Below en3.d.val := hp13.sameD ▸ hscD en.d.val hbel
+            have hdomV : ValAt G3 Δ (EngineRd en3) en3.d valD := ⟨D, hDR, hDBel3, huDV Δ hallow⟩
             obtain ⟨⟨r3, en4⟩, hund, hcall⟩ := bind_eq_ok hcall
             obtain ⟨G4, en3', x, d1, r3', en4', hp4, hxR, hGx, hd1Val, hinvD1, hcc, hfin⟩ :=
               under_spec hp3.inv hDR hund
@@ -357,9 +416,14 @@ theorem checked_type_closure_step {W : World} {fs : Proof.Core.Functions}
             have hp15 := hp13.trans hpUnd
             cases r3' with
             | Err e3 =>
-              obtain ⟨e3', rfl⟩ := hr3Spec
+              obtain ⟨e3', rfl, hbf⟩ := hr3Spec
               obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall)
-              exact ⟨G5, hp15, trivial⟩
+              have hdom5 : ValAt G5 Δ (EngineRd en4') en3.d valD := by
+                have h4 := ValAt.post hp4 hdomV
+                rw [hp4.sameD] at h4
+                exact ValAt.mono hp5.ext hp5.ghost h4
+              exact ⟨G5, hp15, binder_failure_failureIn (en := { en4' with d := en3.d }) (u0 := ())
+                (FailureIn.of_rd_failure (en := en4') (u := ()) (u' := ()) rfl rfl hccOut) hdom5 hbf⟩
             | Ok valBt =>
               subst hr3Spec
               obtain ⟨bt, _, _, _, hevBt⟩ := hccOut
@@ -418,19 +482,21 @@ theorem checked_type_closure_step {W : World} {fs : Proof.Core.Functions}
       cases r0 with
       | Err e0 =>
         obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall)
-        exact ⟨G1, hp1, trivial⟩
+        exact ⟨G1, hp1, (by receipt)⟩
       | Ok valDt =>
         obtain ⟨dt, hdtR, hscDt, huDt, hevDt⟩ := hinfDOut
         simp only [↓reduceIte] at hevDt
         have huDtV : UsableBy (G.handles.val v) (G1.handles.val valDt) := huDt.trans hdomOrigRef
         obtain ⟨⟨r1, en2⟩, hssl, hcall⟩ := bind_eq_ok hcall
         obtain ⟨G2, hp2, hsslOut⟩ := hc.source_sort_level hp1.inv hdtR
-          (hp1.sameD ▸ hscDt en.d.val hσBel) (huDtV Δ hallow) hssl
+          (hp1.sameD ▸ hscDt en.d.val hσBel) (huDtV Δ hallow)
+          (EnvAt.post hp1 ⟨σ, hrep, hσBel, hEnvUs Δ hallow⟩)
+          (infer_out_node (check := true) (hdomOrigRef Δ hallow) hevDt) hssl
         have hp12 := hp1.trans hp2
         cases r1 with
         | Err e1 =>
           obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall)
-          exact ⟨G2, hp12, trivial⟩
+          exact ⟨G2, hp12, (by receipt)⟩
         | Ok l1 =>
           obtain ⟨u1, hl1, hwhDt⟩ := hsslOut
           obtain ⟨⟨r2, en3⟩, hldom, hcall⟩ := bind_eq_ok hcall
@@ -441,11 +507,12 @@ theorem checked_type_closure_step {W : World} {fs : Proof.Core.Functions}
           cases r2 with
           | Err e2 =>
             obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall)
-            exact ⟨G3, hp13, trivial⟩
+            exact ⟨G3, hp13, (by receipt)⟩
           | Ok valD =>
             obtain ⟨D, hDR, hscD, huD, hevD⟩ := hldomOut
             have huDV : UsableBy (G.handles.val v) (G3.handles.val valD) := hvOrig2 ▸ huD
             have hDBel3 : D.Below en3.d.val := hp13.sameD ▸ hscD en.d.val hbel
+            have hdomV : ValAt G3 Δ (EngineRd en3) en3.d valD := ⟨D, hDR, hDBel3, huDV Δ hallow⟩
             obtain ⟨⟨r3, en4⟩, hund, hcall⟩ := bind_eq_ok hcall
             obtain ⟨G4, en3', x, d1, r3', en4', hp4, hxR, hGx, hd1Val, hinvD1, hcc, hfin⟩ :=
               under_spec hp3.inv hDR hund
@@ -463,9 +530,14 @@ theorem checked_type_closure_step {W : World} {fs : Proof.Core.Functions}
             have hp15 := hp13.trans hpUnd
             cases r3' with
             | Err e3 =>
-              obtain ⟨e3', rfl⟩ := hr3Spec
+              obtain ⟨e3', rfl, hbf⟩ := hr3Spec
               obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall)
-              exact ⟨G5, hp15, trivial⟩
+              have hdom5 : ValAt G5 Δ (EngineRd en4') en3.d valD := by
+                have h4 := ValAt.post hp4 hdomV
+                rw [hp4.sameD] at h4
+                exact ValAt.mono hp5.ext hp5.ghost h4
+              exact ⟨G5, hp15, binder_failure_failureIn (en := { en4' with d := en3.d }) (u0 := ())
+                (FailureIn.of_rd_failure (en := en4') (u := ()) (u' := ()) rfl rfl hccOut) hdom5 hbf⟩
             | Ok l2 =>
               subst hr3Spec
               obtain ⟨u2, bt, hl2, hevBt, hwhBt⟩ := hccOut
@@ -513,23 +585,26 @@ theorem checked_type_closure_step {W : World} {fs : Proof.Core.Functions}
       cases r0 with
       | Err e0 =>
         obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall)
-        exact ⟨G1, hp1, trivial⟩
+        exact ⟨G1, hp1, (by receipt)⟩
       | Ok valDt =>
         obtain ⟨dt, hdtR, hscDt, huDt, hevDt⟩ := hctDOut
         have huDtV : UsableBy (G.handles.val v) (G1.handles.val valDt) := huDt.trans hDomUs
         obtain ⟨⟨r1, en2⟩, hvsl, hcall⟩ := bind_eq_ok hcall
         obtain ⟨G2, hp2, hvslOut⟩ := hc.value_sort_level hp1.inv hdtR
-          (hp1.sameD ▸ hscDt en.d.val hDBel) (huDtV Δ hallow) hvsl
+          (hp1.sameD ▸ hscDt en.d.val hDBel) (huDtV Δ hallow)
+          (ValAt.post hp1 ⟨D, hDR, hDBel, hDomUs Δ hallow⟩) hvsl
         have hp12 := hp1.trans hp2
         cases r1 with
         | Err e1 =>
           obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall)
-          exact ⟨G2, hp12, trivial⟩
+          exact ⟨G2, hp12, (by receipt)⟩
         | Ok l1 =>
           obtain ⟨u1, hl1, hwhDt⟩ := hvslOut
           have hDomUs2 : UsableBy (G.handles.val v) (G2.handles.val dom) := by
             rw [hp12.ghost.valOrigin hDR]; exact hDomUs
           have hvOrig2 : G2.handles.val v = G.handles.val v := hp12.ghost.valOrigin (.lamType hsv hDR hrep)
+          have hdomV : ValAt G2 Δ (EngineRd en2) en2.d dom :=
+            ⟨D, hDR.mono hp12.ext, hp12.sameD ▸ hDBel, hDomUs2 Δ hallow⟩
           obtain ⟨⟨r2, en3⟩, hund, hcall⟩ := bind_eq_ok hcall
           obtain ⟨G3, en2', x, d1, r2', en3', hp3, hxR, hGx, hd1Val, hinvD1, hcc, hfin⟩ :=
             under_spec hp2.inv (hDR.mono hp12.ext) hund
@@ -548,9 +623,14 @@ theorem checked_type_closure_step {W : World} {fs : Proof.Core.Functions}
           have hp14 := hp12.trans hpUnd
           cases r2' with
           | Err e2 =>
-            obtain ⟨e2', rfl⟩ := hr2Spec
+            obtain ⟨e2', rfl, hbf⟩ := hr2Spec
             obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall)
-            exact ⟨G4, hp14, trivial⟩
+            have hdom4 : ValAt G4 Δ (EngineRd en3') en2.d dom := by
+              have h3 := ValAt.post hp3 hdomV
+              rw [hp3.sameD] at h3
+              exact ValAt.mono hp4.ext hp4.ghost h3
+            exact ⟨G4, hp14, binder_failure_failureIn (en := { en3' with d := en2.d }) (u0 := ())
+              (FailureIn.of_rd_failure (en := en3') (u := ()) (u' := ()) rfl rfl hccOut) hdom4 hbf⟩
           | Ok l2 =>
             subst hr2Spec
             obtain ⟨u2, B, bt, hl2, hevInst, hevBt, hwhBt⟩ := hccOut
@@ -596,21 +676,21 @@ theorem checked_type_closure_step {W : World} {fs : Proof.Core.Functions}
       | false =>
         simp only [Bool.false_eq_true, ↓reduceIte] at hcall
         obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
-        obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+        obtain ⟨⟨f1, self1⟩, hdiag, hcall⟩ := bind_eq_ok hcall
         obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall)
-        exact ⟨G, EnginePost.refl hinv, trivial⟩
+        exact ⟨G, EnginePost.of_fail hinv hdiag, (by receipt)⟩
       | true =>
         simp only [↓reduceIte] at hcall
         have hallowU := (Inv.of_level_allowed hinv hl hb).1
         obtain ⟨G1, hp1, hvtOut⟩ := hc.value_type hinv (.sort hsv hl) hbel hallow hcall
         refine ⟨G1, hp1, ?_⟩
         cases r with
-        | Err _ => trivial
+        | Err _ => receipt
         | Ok t =>
           obtain ⟨τ, htR, hscτ, huτ, hevτ⟩ := hvtOut
           refine ⟨τ, htR, hscτ, huτ, ⟨Δ.params, Δ.unsafe_, Δ.partial_⟩, hp1.inv.frame.scopeEntry,
             fun Δ' hcur hp' _ _ _ hΔ' => ?_⟩
-          exact Derives.vtype_sort_full (hevτ Δ' hcur hΔ') (by simpa [Ctx.Allows, hp'] using hallowU)
+          exact vtype_sort_full (hevτ Δ' hcur hΔ') (by simpa [Ctx.Allows, hp'] using hallowU)
     | neutral hsv' _ _ | lam hsv' _ | pi hsv' _ | lamType hsv' _ _ | nat hsv' _ | str hsv' | unused hsv' =>
       rw [hsv] at hsv'; cases hsv'
   | Nat idx =>
@@ -621,35 +701,34 @@ theorem checked_type_closure_step {W : World} {fs : Proof.Core.Functions}
       obtain ⟨G1, hp1, hvtOut⟩ := hc.value_type hinv (.nat hsv hnat) hbel hallow hcall
       refine ⟨G1, hp1, ?_⟩
       cases r with
-      | Err _ => trivial
+      | Err _ => receipt
       | Ok t =>
         obtain ⟨τ, htR, hscτ, huτ, hevτ⟩ := hvtOut
         refine ⟨τ, htR, hscτ, huτ, ⟨Δ.params, Δ.unsafe_, Δ.partial_⟩, hp1.inv.frame.scopeEntry,
           fun Δ' hcur _ _ _ _ hΔ' => ?_⟩
-        exact Derives.vtype_nat_full (hevτ Δ' hcur hΔ')
+        exact vtype_nat_full (hevτ Δ' hcur hΔ')
     | neutral hsv' _ _ | lam hsv' _ | pi hsv' _ | lamType hsv' _ _ | sort hsv' _ | str hsv' | unused hsv' =>
       rw [hsv] at hsv'; cases hsv'
   | Str e =>
     cases hread with
     | str hsv' =>
       rw [hsv] at hsv'; cases hsv'
-      obtain ⟨G1, hp1, hstOut⟩ := hc.string_type hinv (.str hsv) hcall
+      obtain ⟨G1, hp1, hstOut⟩ := string_type_step hinv hcall
       refine ⟨G1, hp1, ?_⟩
       cases r with
-      | Err _ => trivial
+      | Err _ => receipt
       | Ok t =>
-        obtain ⟨τ, htR, hclτ, hGt, hevSt⟩ := hstOut
-        simp only [↓reduceIte] at hevSt
-        obtain ⟨info, hinfo, hderSt⟩ := hevSt
-        exact ⟨τ, htR, hclτ.scopedBy, by rw [hGt]; exact LocalOrigin.Refines.independent _,
-          info, hinfo, fun Δ' hcur hp' hsc' hu' hpa' _ =>
-            .vStr (hderSt Δ' hcur hp' hsc' hu' hpa' trivial)⟩
+        obtain ⟨n, τ, known, named, read, closed, origin, schema⟩ := hstOut
+        obtain ⟨text, cell⟩ := hinv.extra.valsStr _ _ hsv
+        exact ⟨τ, read, closed.scopedBy, by rw [origin]; exact LocalOrigin.Refines.independent _,
+          ⟨Δ.params, Δ.unsafe_, Δ.partial_⟩, hp1.inv.frame.scopeEntry,
+          fun _ _ _ _ _ _ _ => .vStr (.stringFullSchema known named (schema _ text cell))⟩
     | neutral hsv' _ _ | lam hsv' _ | pi hsv' _ | lamType hsv' _ _ | sort hsv' _ | nat hsv' _ | unused hsv' =>
       rw [hsv] at hsv'; cases hsv'
   | Unused =>
-    obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨⟨f1, self1⟩, hdiag, hcall⟩ := bind_eq_ok hcall
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall)
-    exact ⟨G, EnginePost.refl hinv, trivial⟩
+    exact ⟨G, EnginePost.of_fail_str hinv hdiag, (by receipt)⟩
 
 /-- Batch D step theorem for `nbe.Engine.checked_type` on `Proof.Core`. -/
 theorem checked_type_step {W : World} {fs : Proof.Core.Functions}
@@ -686,27 +765,27 @@ theorem checked_type_step {W : World} {fs : Proof.Core.Functions}
     obtain ⟨⟨r0, self1⟩, hguard, hcall⟩ := bind_eq_ok hcall
     have hres : ∃ G1, EnginePost W G Δ en self1 G1 ∧
         match r0 with
-        | .Err _ => True
+        | .Err f => FailureIn W G1 Δ self1 f
         | .Ok val =>
           ∃ τ, ReadsVal (EngineRd self1) val τ ∧ ScopedBy a.Below τ ∧
             UsableBy (G.handles.val v) (G1.handles.val val) ∧
             ScopedEvidence W G1 (G.handles.val v) Δ.scope (.vtype .full a τ) := by
-      rcases guarded_spec hinv hguard with ⟨e0, rfl, hp⟩ | ⟨d1, d2, en2, hcc, rfl, hinv1⟩
-      · exact ⟨G, hp, trivial⟩
+      rcases guarded_spec hinv hguard with ⟨rfl, hp, hfG⟩ | ⟨d1, d2, en2, hcc, rfl, hinv1⟩
+      · exact ⟨G, hp, hfG⟩
       · have hpA : EnginePost W G Δ en { en with depth := d1 } G :=
-          hinv.of_control rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl hinv.trialEvals
+          hinv.of_control rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl hinv.trialEvals
         obtain ⟨G2, hpB, hccOut⟩ := hc.checked_type_c hinv1 hread hbel hallow hcc
         have hpC : EnginePost W G2 Δ en2 { en2 with depth := d2 } G2 :=
-          hpB.inv.of_control rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl hpB.inv.trialEvals
+          hpB.inv.of_control rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl hpB.inv.trialEvals
         refine ⟨G2, (hpA.trans hpB).trans hpC, ?_⟩
         cases r0 with
-        | Err _ => trivial
+        | Err _ => receipt
         | Ok val => exact hccOut
     obtain ⟨G1, hp1, hok1⟩ := hres
     cases r0 with
     | Err e0 =>
       obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall)
-      exact ⟨G1, hp1, trivial⟩
+      exact ⟨G1, hp1, (by receipt)⟩
     | Ok val =>
       obtain ⟨key1, hpack1, hcall⟩ := bind_eq_ok hcall
       obtain ⟨t', ht', hcall⟩ := bind_eq_ok hcall

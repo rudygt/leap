@@ -53,7 +53,7 @@ theorem EnvRows.kept {ev ev' : env.Environment} {rows : U32 → Option env.Decl}
 
 private theorem name_map_mut_kept {ev : env.Environment} {m : storage.Map (alloc.sync.Arc Str) U32}
     {back : storage.Map (alloc.sync.Arc Str) U32 → env.Environment}
-    (h : env.Environment.name_map_mut ev = ok (m, back)) (m' : storage.Map (alloc.sync.Arc Str) U32) :
+    (h : env.Environment.name_map_mut ev = Result.ok (m, back)) (m' : storage.Map (alloc.sync.Arc Str) U32) :
     (back m').decls = ev.decls ∧ (back m').checking_cache = none := by
   unfold env.Environment.name_map_mut at h
   obtain ⟨⟨i, i1⟩, _, h⟩ := bind_eq_ok h
@@ -61,92 +61,81 @@ private theorem name_map_mut_kept {ev : env.Environment} {m : storage.Map (alloc
   obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
   exact ⟨rfl, rfl⟩
 
-theorem intern_name_kept {ev ev' : env.Environment} {key : env.NameKey} {n : U32}
-    (h : env.Environment.intern_name ev key = ok (n, ev')) : DeclsKept ev ev' := by
-  unfold env.Environment.intern_name at h
-  obtain ⟨_, _, h⟩ := bind_eq_ok h
-  obtain ⟨_, _, h⟩ := bind_eq_ok h
-  obtain ⟨_, _, h⟩ := bind_eq_ok h
-  obtain ⟨⟨e, back⟩, _, h⟩ := bind_eq_ok h
-  cases e with
-  | Occupied found =>
-    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-    exact ⟨rfl, .inl rfl⟩
-  | Vacant entry =>
-    obtain ⟨⟨⟨key1, entry1⟩, wkb⟩, _, h⟩ := bind_eq_ok h
-    obtain ⟨s, hs, h⟩ := bind_eq_ok h
-    cases s with
-    | inr p =>
-      cases Result.ok_injective h
-      cases key1 with
-      | Root =>
-        obtain ⟨rfl⟩ := Result.ok_injective hs
-        exact ⟨rfl, .inl rfl⟩
-      | Str pre part =>
-        obtain ⟨_, _, hs⟩ := bind_eq_ok hs
-        obtain ⟨_, _, hs⟩ := bind_eq_ok hs
-        obtain ⟨_, _, hs⟩ := bind_eq_ok hs
-        cases Result.ok_injective hs
-      | Num pre i1 =>
-        obtain ⟨_, _, hs⟩ := bind_eq_ok hs
-        obtain ⟨_, _, hs⟩ := bind_eq_ok hs
-        obtain ⟨_, _, hs⟩ := bind_eq_ok hs
-        cases Result.ok_injective hs
-    | inl t =>
-      obtain ⟨key2, pre, part⟩ := t
-      change (if pre = 0#u32 then _ else _) = ok (n, ev') at h
-      split at h
-      · iterate 4 obtain ⟨_, _, h⟩ := bind_eq_ok h
-        obtain ⟨⟨m1, nmb⟩, hnm, h⟩ := bind_eq_ok h
-        obtain ⟨m2, _, h⟩ := bind_eq_ok h
-        obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-        exact ⟨(name_map_mut_kept hnm m2).1, .inr (name_map_mut_kept hnm m2).2⟩
-      · iterate 19 obtain ⟨_, _, h⟩ := bind_eq_ok h
-        obtain ⟨⟨m1, nmb⟩, hnm, h⟩ := bind_eq_ok h
-        obtain ⟨m2, _, h⟩ := bind_eq_ok h
-        obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
-        exact ⟨(name_map_mut_kept hnm m2).1, .inr (name_map_mut_kept hnm m2).2⟩
+private theorem record_name_decls_kept {ev ev' : env.Environment} {n n' : U32}
+    {key : env.NameKey} {display : alloc.sync.Arc Str} {track : Bool}
+    (call : env.Environment.record_new_name ev n key display track = .ok (n', ev')) :
+    DeclsKept ev ev' := by
+  unfold env.Environment.record_new_name at call
+  simp only [lift, bind_ok] at call
+  unwind call
+  all_goals (cases Result.ok_injective call; first
+    | exact ⟨rfl, .inr rfl⟩
+    | (obtain ⟨decls, cache⟩ := name_map_mut_kept (by assumption) (by assumption)
+       exact ⟨decls, .inr cache⟩))
+
+theorem intern_name_kept {ev ev' : env.Environment} {key : env.NameKey} {n : U32} {buf buf' : String}
+    {track : Bool} (h : env.Environment.intern_name_in ev key buf track = Result.ok (n, ev', buf')) :
+    DeclsKept ev ev' := by
+  unfold env.Environment.intern_name_in at h
+  simp only [lift, bind_ok] at h
+  unfold env.Environment.record_new_name at h
+  simp only [lift, bind_ok] at h
+  unwind h
+  all_goals (cases Result.ok_injective h; first
+    | exact ⟨rfl, .inr rfl⟩
+    | exact ⟨rfl, .inl rfl⟩
+    | (obtain ⟨hd, hc⟩ := name_map_mut_kept (by assumption) (by assumption); exact ⟨hd, .inr hc⟩))
+
+private theorem str_name_in_loop_decls_kept (part : Str)
+    (as_mut_back : Option env.CompactNameIntern → Option env.CompactNameIntern) :
+    ∀ a a1 a2 a3 m o ml ml1 i i1 o1 pre buf (track : Bool) cni h mask i2 tail res,
+      track = true →
+      env.Environment.str_name_in_loop part as_mut_back a a1 a2 a3 m o ml ml1 i i1 o1 pre buf
+        track cni h mask i2 tail = Result.ok res →
+      res.2.1.decls = a ∧ (res.2.1.checking_cache = o ∨ res.2.1.checking_cache = none) := by
+  partial_induct env.Environment.str_name_in_loop
+  intro loop ih a a1 a2 a3 m o ml ml1 i i1 o1 pre buf track cni h mask i2 tail res htrack call
+  subst track
+  unwind call
+  all_goals first
+    | exact ih _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ rfl call
+    | (cases Result.ok_injective call
+       exact ⟨rfl, .inl rfl⟩)
+    | (cases Result.ok_injective call
+       exact record_name_decls_kept (by assumption))
+
+private theorem str_name_kept {before after : env.Environment} {pre key : U32} {text : Str}
+    (call : env.Environment.str_name before pre text = Result.ok (key, after)) :
+    DeclsKept before after := by
+  unfold env.Environment.str_name at call
+  obtain ⟨buf, _, call⟩ := bind_eq_ok call
+  obtain ⟨⟨_, _, _⟩, hin, call⟩ := bind_eq_ok call
+  cases Result.ok_injective call
+  unfold env.Environment.str_name_in at hin
+  obtain ⟨⟨o, back⟩, hasMut, hin⟩ := bind_eq_ok hin
+  cases o with
+  | none =>
+    obtain ⟨_, _, hin⟩ := bind_eq_ok hin
+    simpa only [DeclsKept] using intern_name_kept hin
+  | some compact =>
+    obtain ⟨_, _, hin⟩ := bind_eq_ok hin
+    simp only [lift, bind_ok] at hin
+    obtain ⟨_, _, hin⟩ := bind_eq_ok hin
+    exact str_name_in_loop_decls_kept _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ rfl hin
 
 theorem name_loop_kept (s : Str) (bytes : Slice U8) :
     ∀ (ev : env.Environment) (n : U32) (start i : Usize) (res : U32 × env.Environment),
-      env.Environment.name_loop s ev bytes n start i = ok res → DeclsKept ev res.2 := by
+      env.Environment.name_loop s ev bytes n start i = Result.ok res → DeclsKept ev res.2 := by
   partial_induct env.Environment.name_loop
   intro loop ih ev n start i res h
-  dsimp only at h
-  split at h
-  · obtain ⟨s1, hs1, h⟩ := bind_eq_ok h
-    obtain ⟨⟨ev1, n1, start1⟩, hb, h⟩ := bind_eq_ok h
-    obtain ⟨i3, _, h⟩ := bind_eq_ok h
-    have hk1 : DeclsKept ev ev1 := by
-      cases s1 with
-      | inr t =>
-        cases Result.ok_injective hb
-        split at hs1
-        · cases Result.ok_injective hs1
-        · obtain ⟨_, _, hs1⟩ := bind_eq_ok hs1
-          split at hs1
-          · cases Result.ok_injective hs1
-          · cases Result.ok_injective hs1
-            exact DeclsKept.refl _
-      | inl _ =>
-        obtain ⟨⟨ev2, n2⟩, hb2, hb⟩ := bind_eq_ok hb
-        obtain ⟨start2, _, hb⟩ := bind_eq_ok hb
-        cases Result.ok_injective hb
-        split at hb2
-        · obtain ⟨s2, _, hb2⟩ := bind_eq_ok hb2
-          obtain ⟨⟨n3, ev3⟩, hsn, hb2⟩ := bind_eq_ok hb2
-          cases Result.ok_injective hb2
-          unfold env.Environment.str_name at hsn
-          obtain ⟨_, _, hsn⟩ := bind_eq_ok hsn
-          exact intern_name_kept hsn
-        · cases Result.ok_injective hb2
-          exact DeclsKept.refl _
-    exact hk1.trans (ih ev1 n1 start1 i3 res h)
-  · cases Result.ok_injective h
-    exact DeclsKept.refl _
+  unwind h
+  all_goals first
+    | (cases Result.ok_injective h; exact DeclsKept.refl _)
+    | exact ih _ _ _ _ _ h
+    | exact (str_name_kept (by assumption)).trans (ih _ _ _ _ _ h)
 
 theorem name_kept {ev ev' : env.Environment} {s : Str} {n : U32}
-    (h : env.Environment.name ev s = ok (n, ev')) : DeclsKept ev ev' := by
+    (h : env.Environment.name ev s = Result.ok (n, ev')) : DeclsKept ev ev' := by
   unfold env.Environment.name at h
   obtain ⟨_, _, h⟩ := bind_eq_ok h
   obtain ⟨o, _, h⟩ := bind_eq_ok h

@@ -13,6 +13,7 @@ Proves step preservation on `Proof.Core` for all 3 `projection_type` components:
 set_option autoImplicit false
 
 open Aeneas Aeneas.Std Result Kernel Leap.Refinement.Fixpoint Leap.Refinement.Levels
+open Leap.Refinement.Models
 
 namespace Layered.Nbe.Physical
 
@@ -146,308 +147,303 @@ theorem projection_type_loop0_loop0_step {W : World} {fs : Proof.Core.Functions}
   rw [Proof.Core.projection_type_loop0_loop0.eq_body]
   intro G Δ iter en s st n i check1 st1 sn ls sp i1 v i2 params indices ctors b b1
     i3 v1 result i4 b2 b3 opt params1 indices1 result1 prop ty start
-    s1 s2 e c s3 s4 e1 c1 s5 s6 e2 c2 s7 s8 e3 c3 s9 s10 e4 c4
+    s1 s2 dm1 e c s3 s4 dm2 e1 c1 s5 s6 dm3 e2 c2 s7 s8 dm4 e3 c3 s9 s10 dm5 e4 c4
     a A tc o out hinv hsR hle hend htyR haBel hABel htcBel hoA hsUs htyUs htyA hcall
   core_opaque dsimp only [Proof.Core.projection_type_loop0_loop0.body] at hcall
+  have hsV : ValAt G Δ (EngineRd en) en.d s := ⟨a, hsR, haBel, hsUs Δ hoA⟩
   obtain ⟨⟨o1, iter1⟩, hnext, hcall⟩ := bind_eq_ok hcall
   obtain ⟨hnextSome, hnextNone⟩ := range_next_u32_spec hnext
   by_cases hlt : iter.start.val < iter.end.val
   · obtain ⟨hoptSome, hiter1Start, hiter1End⟩ := hnextSome hlt
     subst hoptSome
     obtain ⟨⟨r0, self1⟩, htypi, hcall⟩ := bind_eq_ok hcall
-    obtain ⟨s11, hs11, hcall⟩ := bind_eq_ok hcall
     obtain ⟨G1, hp1, htypiOut⟩ := hc.ty_pi hinv htyR (htcBel en.d.val haBel hABel) htyA htypi
+    have hsR1 : ReadsVal (EngineRd self1) s a := hsR.mono hp1.ext
+    have hsA1 : (G1.handles.val s).Allows Δ := by rw [hp1.ghost.valOrigin hsR]; exact hsUs Δ hoA
     cases r0 with
-    | Err _ =>
-      obtain ⟨⟨f1, self2⟩, hperr, hs11'⟩ := bind_eq_ok hs11
-      rw [projection_error_spec hperr] at hs11'
-      cases Result.ok_injective hs11'
+    | Err e5 =>
       cases Result.ok_injective hcall
-      exact ⟨fun r en' heq => by cases heq; exact ⟨G1, hp1, f1, rfl⟩,
+      exact ⟨fun r en' heq => by cases heq; exact ⟨G1, hp1, e5, rfl, by receipt⟩,
              fun _ _ heq => (nomatch heq)⟩
-    | Ok pi =>
-      obtain ⟨T0, P, hpiR, hscP, htyEv0, hwh0⟩ := htypiOut
-      have hpiR_o : PiRep W G1 (EngineRd self1) pi P o := piRep_lift_origin (Δ := Δ) hpiR htyUs
-      have htyEv0_o : TyEvalEv W G1.locals o tc T0 := htyEv0.mono_origin htyUs
-      have hwh0_o : Evidence W G1.locals o (.whnf T0 P) := fun Δ' hcur hΔ' =>
-        hwh0 Δ' hcur (htyUs Δ' hΔ')
-      obtain ⟨⟨b4, self2⟩, hpub, hs11⟩ := bind_eq_ok hs11
-      have ⟨hself2, hpubFalse⟩ := pi_uses_binder_avoids hp1.inv hpiR_o hpub
-      subst self2
-      obtain ⟨s12, hs12, hs11⟩ := bind_eq_ok hs11
-      obtain ⟨s13, hs13, hs11⟩ := bind_eq_ok hs11
-      have hs12Spec :
-          (∃ G2 self2' field fieldVal, s12 = .inl (self2', iter1, field) ∧
-            EnginePost W G1 Δ self1 self2' G2 ∧
-            ReadsVal (EngineRd self2') field fieldVal ∧
-            ScopedBy (fun k => a.Below k ∧ A.Below k) fieldVal ∧
-            UsableBy o (G2.handles.val field) ∧
-            ((∃ D, (prop = true → Evidence W G2.locals o (.dom P D) ∧
-                Evidence W G2.locals o (.propGuard prop D)) ∧
-              Evidence W G2.locals o (.project a n iter.start.val fieldVal)) ∨
-             (fieldVal = .unused ∧ PiAvoids W P))) ∨
-          (∃ G2 rErr self2', s12 = .inr (rErr, self2') ∧ EnginePost W G1 Δ self1 self2' G2 ∧
-            ∃ err, rErr = .Err err) := by
-        cases b4 with
-        | false =>
-          simp only [Bool.false_eq_true, ↓reduceIte] at hs12
-          cases Result.ok_injective hs12
-          exact .inl ⟨G1, self1, nbe.UNUSED, .unused, rfl, EnginePost.refl hp1.inv,
-            .unused hp1.inv.extra.unused0.1, fun _ _ => .unused,
-            by rw [hp1.inv.extra.unused0.2]; exact LocalOrigin.Refines.independent _,
-            .inr ⟨rfl, hpubFalse rfl⟩⟩
-        | true =>
-          simp only [↓reduceIte] at hs12
-          obtain ⟨s13a, hs13a, hs12⟩ := bind_eq_ok hs12
-          obtain ⟨s14a, hs14a, hs12⟩ := bind_eq_ok hs12
-          have hs13aSpec :
-              (∃ G2 self2', s13a = .inl (self2', iter1) ∧ EnginePost W G1 Δ self1 self2' G2 ∧
-                (prop = true → ∃ D, Evidence W G2.locals o (.dom P D) ∧
-                  Evidence W G2.locals o (.propGuard prop D))) ∨
-              (∃ G2 rErr self2', s13a = .inr (rErr, self2') ∧ EnginePost W G1 Δ self1 self2' G2 ∧
-                ∃ err, rErr = .Err err) := by
-            cases prop with
-            | false =>
-              simp only [Bool.false_eq_true, ↓reduceIte] at hs13a
-              cases Result.ok_injective hs13a
-              exact .inl ⟨G1, self1, rfl, EnginePost.refl hp1.inv, fun hc0 => nomatch hc0⟩
-            | true =>
-              simp only [↓reduceIte] at hs13a
-              obtain ⟨⟨r1, self3⟩, hdom, hs13a⟩ := bind_eq_ok hs13a
-              obtain ⟨s14b, hs14b, hs13a⟩ := bind_eq_ok hs13a
-              obtain ⟨G2, hp2, hdomOut⟩ := hc.pi_domain hp1.inv hpiR_o
-                (hp1.sameD ▸ hscP en.d.val (htcBel en.d.val haBel hABel)) hoA hdom
-              cases r1 with
-              | Err e1 =>
-                cases Result.ok_injective hs14b
-                cases Result.ok_injective hs13a
-                exact .inr ⟨G2, .Err e1, self3, rfl, hp2, e1, rfl⟩
-              | Ok valD =>
-                obtain ⟨D, hDR, hscD, huD, hevD⟩ := hdomOut
-                obtain ⟨⟨r2, self4⟩, hisp, hs14b⟩ := bind_eq_ok hs14b
-                obtain ⟨s15b, hs15b, hs14b⟩ := bind_eq_ok hs14b
-                obtain ⟨G3, hp3, hispOut⟩ := hc.is_prop_type hp2.inv hDR
-                  (hp2.sameD ▸ hp1.sameD ▸ hscD en.d.val (hscP en.d.val (htcBel en.d.val haBel hABel)))
-                  (huD Δ hoA) hisp
-                have hp23 := hp2.trans hp3
-                cases r2 with
-                | Err e2 =>
-                  cases Result.ok_injective hs15b
-                  cases Result.ok_injective hs14b
-                  cases Result.ok_injective hs13a
-                  exact .inr ⟨G3, .Err e2, self4, rfl, hp23, e2, rfl⟩
-                | Ok isP =>
-                  cases isP with
-                  | true =>
-                    simp only [↓reduceIte] at hs15b
-                    cases Result.ok_injective hs15b
-                    cases Result.ok_injective hs14b
-                    cases Result.ok_injective hs13a
-                    exact .inl ⟨G3, self4, rfl, hp23, fun _ => ⟨D,
-                      Evidence.mono_locals hp3.ghost.locals hevD,
-                      fun Δ' hcur hΔ' => .propGuardCheck (hispOut Δ' hcur (huD Δ' hΔ'))⟩⟩
-                  | false =>
-                    simp only [Bool.false_eq_true, ↓reduceIte] at hs15b
-                    obtain ⟨⟨f1, self5⟩, hperr, hs15b'⟩ := bind_eq_ok hs15b
-                    rw [projection_error_spec hperr] at hs15b'
-                    cases Result.ok_injective hs15b'
-                    cases Result.ok_injective hs14b
-                    cases Result.ok_injective hs13a
-                    exact .inr ⟨G3, .Err f1, self4, rfl, hp23, f1, rfl⟩
-          rcases hs13aSpec with ⟨G2, self2', rfl, hp2, hpropEv⟩ | ⟨G2, rErr, self2', rfl, hp2, err, rfl⟩
-          · obtain ⟨⟨r2, self4⟩, hproj, hs14a⟩ := bind_eq_ok hs14a
-            have hsUs2 : UsableBy o (G2.handles.val s) := by
-              rw [(hp1.trans hp2).ghost.valOrigin hsR]; exact hsUs
-            obtain ⟨G3, hp3, hprojOut⟩ := hc.project hp2.inv (hsR.mono (hp1.ext.trans hp2.ext))
-              (hp2.sameD ▸ hp1.sameD ▸ haBel) (hsUs2 Δ hoA) hproj
-            have hp23 := hp2.trans hp3
-            cases r2 with
-            | Err e2 =>
-              cases Result.ok_injective hs14a
-              cases Result.ok_injective hs12
-              exact .inr ⟨G3, .Err e2, self4, rfl, hp23, e2, rfl⟩
-            | Ok fvH =>
-              cases Result.ok_injective hs14a
-              cases Result.ok_injective hs12
-              obtain ⟨fv, hfvR, hscFv, huFv, hevFv⟩ := hprojOut
-              refine .inl ⟨G3, self4, fvH, fv, rfl, hp23, hfvR, fun k hk => hscFv k hk.1,
-                huFv.trans hsUs2, .inl ?_⟩
+    | Ok opi =>
+      cases opi with
+      | none =>
+        obtain ⟨⟨f1, self2⟩, hperr, hcall⟩ := bind_eq_ok hcall
+        obtain ⟨hpE, hfail⟩ := projection_error_spec hp1.inv hperr
+        have hf1 := hfail a hsR1 (hp1.sameD ▸ haBel) hsA1
+        cases Result.ok_injective hcall
+        exact ⟨fun r en' heq => by cases heq; exact ⟨G1, hp1.trans hpE, f1, rfl, by receipt⟩,
+               fun _ _ heq => (nomatch heq)⟩
+      | some pi =>
+        obtain ⟨T0, P, hpiR, hscP, htyEv0, hwh0⟩ := htypiOut
+        have hpiR_o : PiRep W G1 (EngineRd self1) pi P o := piRep_lift_origin (Δ := Δ) hpiR htyUs
+        have htyEv0_o : TyEvalEv W G1.locals o tc T0 := htyEv0.mono_origin htyUs
+        have hwh0_o : Evidence W G1.locals o (.whnf T0 P) := fun Δ' hcur hΔ' =>
+          hwh0 Δ' hcur (htyUs Δ' hΔ')
+        obtain ⟨⟨b4, self2⟩, hpub, hcall⟩ := bind_eq_ok hcall
+        have ⟨hself2, hpubFalse⟩ := pi_uses_binder_avoids hp1.inv hpiR_o hpub
+        subst self2
+        obtain ⟨s12, hs12, hcall⟩ := bind_eq_ok hcall
+        obtain ⟨s13, hs13, hcall⟩ := bind_eq_ok hcall
+        have hs12Spec :
+            (∃ G2 self2' field fieldVal, s12 = .inl (self2', iter1, field) ∧
+              EnginePost W G1 Δ self1 self2' G2 ∧
+              ReadsVal (EngineRd self2') field fieldVal ∧
+              ScopedBy (fun k => a.Below k ∧ A.Below k) fieldVal ∧
+              UsableBy o (G2.handles.val field) ∧
+              ((∃ D, (prop = true → Evidence W G2.locals o (.dom P D) ∧
+                  Evidence W G2.locals o (.propGuard prop D)) ∧
+                Evidence W G2.locals o (.project a n iter.start.val fieldVal)) ∨
+               (fieldVal = .unused ∧ PiAvoids W P))) ∨
+            (∃ G2 rErr self2', s12 = .inr (rErr, self2') ∧ EnginePost W G1 Δ self1 self2' G2 ∧
+              ∃ err, rErr = .Err err ∧ FailureIn W G2 Δ self2' err) := by
+          cases b4 with
+          | false =>
+            simp only [Bool.false_eq_true, ↓reduceIte] at hs12
+            cases Result.ok_injective hs12
+            exact .inl ⟨G1, self1, nbe.UNUSED, .unused, rfl, EnginePost.refl hp1.inv,
+              .unused hp1.inv.extra.unused0.1, fun _ _ => .unused,
+              by rw [hp1.inv.extra.unused0.2]; exact LocalOrigin.Refines.independent _,
+              .inr ⟨rfl, hpubFalse rfl⟩⟩
+          | true =>
+            simp only [↓reduceIte] at hs12
+            obtain ⟨s13a, hs13a, hs12⟩ := bind_eq_ok hs12
+            obtain ⟨s14a, hs14a, hs12⟩ := bind_eq_ok hs12
+            have hs13aSpec :
+                (∃ G2 self2', s13a = .inl (self2', iter1) ∧ EnginePost W G1 Δ self1 self2' G2 ∧
+                  (prop = true → ∃ D, Evidence W G2.locals o (.dom P D) ∧
+                    Evidence W G2.locals o (.propGuard prop D))) ∨
+                (∃ G2 rErr self2', s13a = .inr (rErr, self2') ∧ EnginePost W G1 Δ self1 self2' G2 ∧
+                  ∃ err, rErr = .Err err ∧ FailureIn W G2 Δ self2' err) := by
               cases prop with
               | false =>
-                exact ⟨.unused, fun hc0 => (nomatch hc0),
-                  fun Δ' hcur hΔ' => hevFv Δ' hcur (hsUs2 Δ' hΔ')⟩
+                simp only [Bool.false_eq_true, ↓reduceIte] at hs13a
+                cases Result.ok_injective hs13a
+                exact .inl ⟨G1, self1, rfl, EnginePost.refl hp1.inv, fun hc0 => nomatch hc0⟩
               | true =>
-                obtain ⟨D, hdomD, hpgD⟩ := hpropEv rfl
-                exact ⟨D, fun _ => ⟨Evidence.mono_locals hp3.ghost.locals hdomD,
-                  Evidence.mono_locals hp3.ghost.locals hpgD⟩,
-                  fun Δ' hcur hΔ' => hevFv Δ' hcur (hsUs2 Δ' hΔ')⟩
-          · cases Result.ok_injective hs14a
-            cases Result.ok_injective hs12
-            exact .inr ⟨G2, .Err err, self2', rfl, hp2, err, rfl⟩
-      rcases hs12Spec with ⟨G2, self2', field, fieldVal, rfl, hp2, hfvR, hscFv, huFv, hfieldKind⟩ |
-          ⟨G2, rErr, self2', rfl, hp2, err, rfl⟩
-      · have hp12 := hp1.trans hp2
-        obtain ⟨⟨r1, self4⟩, hpia, hs13⟩ := bind_eq_ok hs13
-        have hpiR2 := piRep_mono_post hp2 hpiR_o
-        obtain ⟨G3, hp3, hpiaOut⟩ := hc.pi_apply hp2.inv hpiR2 hfvR
-          (hp12.sameD ▸ hscP en.d.val (htcBel en.d.val haBel hABel))
-          (hp12.sameD ▸ hscFv en.d.val ⟨haBel, hABel⟩) hoA (huFv Δ hoA) hpia
-        have hp13 := hp12.trans hp3
-        cases r1 with
-        | Err e5 =>
-          cases Result.ok_injective hs13
-          cases Result.ok_injective hs11
+                simp only [↓reduceIte] at hs13a
+                obtain ⟨⟨r1, self3⟩, hdom, hs13a⟩ := bind_eq_ok hs13a
+                obtain ⟨G2, hp2, hdomOut⟩ := hc.pi_domain hp1.inv hpiR_o
+                  (hp1.sameD ▸ hscP en.d.val (htcBel en.d.val haBel hABel)) hoA hdom
+                cases r1 with
+                | Err e1 =>
+                  cases Result.ok_injective hs13a
+                  exact .inr ⟨G2, .Err e1, self3, rfl, hp2, e1, rfl, by receipt⟩
+                | Ok valD =>
+                  obtain ⟨D, hDR, hscD, huD, hevD⟩ := hdomOut
+                  obtain ⟨⟨r2, self4⟩, hisp, hs13a⟩ := bind_eq_ok hs13a
+                  obtain ⟨G3, hp3, hispOut⟩ := hc.is_prop_type hp2.inv hDR
+                    (hp2.sameD ▸ hp1.sameD ▸ hscD en.d.val (hscP en.d.val (htcBel en.d.val haBel hABel)))
+                    (huD Δ hoA) hisp
+                  have hp23 := hp2.trans hp3
+                  cases r2 with
+                  | Err e2 =>
+                    cases Result.ok_injective hs13a
+                    exact .inr ⟨G3, .Err e2, self4, rfl, hp23, e2, rfl, by receipt⟩
+                  | Ok isP =>
+                    cases isP with
+                    | true =>
+                      cases Result.ok_injective hs13a
+                      exact .inl ⟨G3, self4, rfl, hp23, fun _ => ⟨D,
+                        Evidence.mono_locals hp3.ghost.locals hevD,
+                        fun Δ' hcur hΔ' => .propGuardCheck (hispOut Δ' hcur (huD Δ' hΔ'))⟩⟩
+                    | false =>
+                      obtain ⟨⟨f1, self5⟩, hperr, hs13a⟩ := bind_eq_ok hs13a
+                      obtain ⟨hpE, hfail⟩ := projection_error_spec hp23.inv hperr
+                      have hf1 := hfail a (hsR1.mono hp23.ext) (hp23.sameD ▸ hp1.sameD ▸ haBel)
+                        (by rw [hp23.ghost.valOrigin hsR1]; exact hsA1)
+                      cases Result.ok_injective hs13a
+                      exact .inr ⟨G3, .Err f1, self5, rfl, hp23.trans hpE, f1, rfl, by receipt⟩
+            rcases hs13aSpec with ⟨G2, self2', rfl, hp2, hpropEv⟩ | ⟨G2, rErr, self2', rfl, hp2, err, rfl, hf_hp2⟩
+            · obtain ⟨⟨r2, self4⟩, hproj, hs14a⟩ := bind_eq_ok hs14a
+              have hsUs2 : UsableBy o (G2.handles.val s) := by
+                rw [(hp1.trans hp2).ghost.valOrigin hsR]; exact hsUs
+              obtain ⟨G3, hp3, hprojOut⟩ := hc.project hp2.inv (hsR.mono (hp1.ext.trans hp2.ext))
+                (hp2.sameD ▸ hp1.sameD ▸ haBel) (hsUs2 Δ hoA) hproj
+              have hp23 := hp2.trans hp3
+              cases r2 with
+              | Err e2 =>
+                cases Result.ok_injective hs14a
+                cases Result.ok_injective hs12
+                exact .inr ⟨G3, .Err e2, self4, rfl, hp23, e2, rfl, by receipt⟩
+              | Ok fvH =>
+                cases Result.ok_injective hs14a
+                cases Result.ok_injective hs12
+                obtain ⟨fv, hfvR, hscFv, huFv, hevFv⟩ := hprojOut
+                refine .inl ⟨G3, self4, fvH, fv, rfl, hp23, hfvR, fun k hk => hscFv k hk.1,
+                  huFv.trans hsUs2, .inl ?_⟩
+                cases prop with
+                | false =>
+                  exact ⟨.unused, fun hc0 => (nomatch hc0),
+                    fun Δ' hcur hΔ' => hevFv Δ' hcur (hsUs2 Δ' hΔ')⟩
+                | true =>
+                  obtain ⟨D, hdomD, hpgD⟩ := hpropEv rfl
+                  exact ⟨D, fun _ => ⟨Evidence.mono_locals hp3.ghost.locals hdomD,
+                    Evidence.mono_locals hp3.ghost.locals hpgD⟩,
+                    fun Δ' hcur hΔ' => hevFv Δ' hcur (hsUs2 Δ' hΔ')⟩
+            · cases Result.ok_injective hs14a
+              cases Result.ok_injective hs12
+              exact .inr ⟨G2, .Err err, self2', rfl, hp2, err, rfl, by receipt⟩
+        rcases hs12Spec with ⟨G2, self2', field, fieldVal, rfl, hp2, hfvR, hscFv, huFv, hfieldKind⟩ |
+            ⟨G2, rErr, self2', rfl, hp2, err, rfl, hf_hp2⟩
+        · have hp12 := hp1.trans hp2
+          obtain ⟨⟨r1, self4⟩, hpia, hs13⟩ := bind_eq_ok hs13
+          have hpiR2 := piRep_mono_post hp2 hpiR_o
+          obtain ⟨G3, hp3, hpiaOut⟩ := hc.pi_apply hp2.inv hpiR2 hfvR
+            (hp12.sameD ▸ hscP en.d.val (htcBel en.d.val haBel hABel))
+            (hp12.sameD ▸ hscFv en.d.val ⟨haBel, hABel⟩) hoA (huFv Δ hoA) hpia
+          have hp13 := hp12.trans hp3
+          cases r1 with
+          | Err e5 =>
+            cases Result.ok_injective hs13
+            cases Result.ok_injective hcall
+            exact ⟨fun r en' heq => by cases heq; exact ⟨G3, hp13, e5, rfl, by receipt⟩,
+                   fun _ _ heq => nomatch heq⟩
+          | Ok tyNext =>
+            cases Result.ok_injective hs13
+            obtain ⟨tcNext, htcNextR, htcNextBel, htyNextUs, htyNextA, hinstBridge⟩ := hpiaOut
+            have hjoinRef : (o.join (G2.handles.val field)).Refines o := by
+              intro Δ' hΔ'
+              exact (LocalOrigin.join_allows_refines hΔ' (huFv Δ' hΔ')).1
+            have hsUs3 : UsableBy o (G3.handles.val s) := by
+              rw [hp13.ghost.valOrigin hsR]; exact hsUs
+            have htcNextBelFull : ∀ k, a.Below k → A.Below k → tcNext.Below k := fun k haK hAK =>
+              htcNextBel k (hscP k (htcBel k haK hAK)) (hscFv k ⟨haK, hAK⟩)
+            have hrec := hc.projection_type_loop0_0 hp3.inv (hsR.mono hp13.ext)
+              (by rw [hiter1Start]; rw [hend] at hlt; omega) (hiter1End.trans hend) htcNextR
+              (hp13.sameD ▸ haBel) (hp13.sameD ▸ hABel) htcNextBelFull hoA hsUs3
+              (htyNextUs.trans hjoinRef) htyNextA hcall
+            refine ⟨fun r en' heq => ?_, fun valOut enOut heq => ?_⟩
+            · obtain ⟨G4, hp4, err, herr⟩ := hrec.1 r en' heq
+              exact ⟨G4, hp13.trans hp4, err, herr⟩
+            · obtain ⟨G4, τ, T', T2, P2, hp4, hvalR, hscτ, huτ, htyEv', hpfEv, hwh2, hpi2, hdom2, hpg2⟩ :=
+                hrec.2 valOut enOut heq
+              have hp14 := hp13.trans hp4
+              have htyEv'_join : TyEvalEv W G4.locals (o.join (G2.handles.val field)) tcNext T' :=
+                htyEv'.mono_origin (fun Δ' hΔ' => LocalOrigin.join_allows_left hΔ')
+              have hinstEv : Evidence W G4.locals o (.inst P fieldVal T') := fun Δ' hcur hΔ' =>
+                hinstBridge G4.locals T' hp4.ghost.locals htyEv'_join Δ' hcur (hjoinRef Δ' hΔ')
+              have hg14 : LocalTable.Grows G1.locals G4.locals :=
+                ((hp2.ghost.trans hp3.ghost hp2.ext).trans hp4.ghost (hp2.ext.trans hp3.ext)).locals
+              have hg24 : LocalTable.Grows G2.locals G4.locals :=
+                (hp3.ghost.trans hp4.ghost hp3.ext).locals
+              have htyEv0_4 : TyEvalEv W G4.locals o tc T0 := htyEv0_o.mono_locals hg14
+              have hwh0_4 : Evidence W G4.locals o (.whnf T0 P) := Evidence.mono_locals hg14 hwh0_o
+              refine ⟨G4, τ, T0, T2, P2, hp14, hvalR, hscτ, huτ, htyEv0_4, ?_, hwh2, hpi2, hdom2, hpg2⟩
+              intro Δ' hcur hΔ'
+              have hpfNext : Derives W Δ' (.projFields a n prop (iter.start.val + 1) i.val T' T2) :=
+                hiter1Start ▸ hpfEv Δ' hcur hΔ'
+              rcases hfieldKind with ⟨D, hpropD, hprojEv⟩ | ⟨rfl, havoids⟩
+              · exact .projFieldsUses (hend ▸ hlt) (hwh0_4 Δ' hcur hΔ') hpiR_o.isPi
+                  (fun hp => Evidence.mono_locals hg24 (hpropD hp).1 Δ' hcur hΔ')
+                  (fun hp => Evidence.mono_locals hg24 (hpropD hp).2 Δ' hcur hΔ')
+                  (Evidence.mono_locals hg24 hprojEv Δ' hcur hΔ')
+                  (hinstEv Δ' hcur hΔ') hpfNext
+              · exact .projFieldsAvoids (hend ▸ hlt) (hwh0_4 Δ' hcur hΔ') hpiR_o.isPi
+                  havoids (hinstEv Δ' hcur hΔ') hpfNext
+        · cases Result.ok_injective hs13
           cases Result.ok_injective hcall
-          exact ⟨fun r en' heq => by cases heq; exact ⟨G3, hp13, e5, rfl⟩,
+          exact ⟨fun r en' heq => by cases heq; exact ⟨G2, hp1.trans hp2, err, rfl, by receipt⟩,
                  fun _ _ heq => nomatch heq⟩
-        | Ok tyNext =>
-          cases Result.ok_injective hs13
-          cases Result.ok_injective hs11
-          obtain ⟨tcNext, htcNextR, htcNextBel, htyNextUs, htyNextA, hinstBridge⟩ := hpiaOut
-          have hjoinRef : (o.join (G2.handles.val field)).Refines o := by
-            intro Δ' hΔ'
-            exact (LocalOrigin.join_allows_refines hΔ' (huFv Δ' hΔ')).1
-          have hsUs3 : UsableBy o (G3.handles.val s) := by
-            rw [hp13.ghost.valOrigin hsR]; exact hsUs
-          have htcNextBelFull : ∀ k, a.Below k → A.Below k → tcNext.Below k := fun k haK hAK =>
-            htcNextBel k (hscP k (htcBel k haK hAK)) (hscFv k ⟨haK, hAK⟩)
-          have hrec := hc.projection_type_loop0_0 hp3.inv (hsR.mono hp13.ext)
-            (by rw [hiter1Start]; rw [hend] at hlt; omega) (hiter1End.trans hend) htcNextR
-            (hp13.sameD ▸ haBel) (hp13.sameD ▸ hABel) htcNextBelFull hoA hsUs3
-            (htyNextUs.trans hjoinRef) htyNextA hcall
-          refine ⟨fun r en' heq => ?_, fun valOut enOut heq => ?_⟩
-          · obtain ⟨G4, hp4, err, herr⟩ := hrec.1 r en' heq
-            exact ⟨G4, hp13.trans hp4, err, herr⟩
-          · obtain ⟨G4, τ, T', T2, P2, hp4, hvalR, hscτ, huτ, htyEv', hpfEv, hwh2, hpi2, hdom2, hpg2⟩ :=
-              hrec.2 valOut enOut heq
-            have hp14 := hp13.trans hp4
-            have htyEv'_join : TyEvalEv W G4.locals (o.join (G2.handles.val field)) tcNext T' :=
-              htyEv'.mono_origin (fun Δ' hΔ' => LocalOrigin.join_allows_left hΔ')
-            have hinstEv : Evidence W G4.locals o (.inst P fieldVal T') := fun Δ' hcur hΔ' =>
-              hinstBridge G4.locals T' hp4.ghost.locals htyEv'_join Δ' hcur (hjoinRef Δ' hΔ')
-            have hg14 : LocalTable.Grows G1.locals G4.locals :=
-              ((hp2.ghost.trans hp3.ghost hp2.ext).trans hp4.ghost (hp2.ext.trans hp3.ext)).locals
-            have hg24 : LocalTable.Grows G2.locals G4.locals :=
-              (hp3.ghost.trans hp4.ghost hp3.ext).locals
-            have htyEv0_4 : TyEvalEv W G4.locals o tc T0 := htyEv0_o.mono_locals hg14
-            have hwh0_4 : Evidence W G4.locals o (.whnf T0 P) := Evidence.mono_locals hg14 hwh0_o
-            refine ⟨G4, τ, T0, T2, P2, hp14, hvalR, hscτ, huτ, htyEv0_4, ?_, hwh2, hpi2, hdom2, hpg2⟩
-            intro Δ' hcur hΔ'
-            have hpfNext : Derives W Δ' (.projFields a n prop (iter.start.val + 1) i.val T' T2) :=
-              hiter1Start ▸ hpfEv Δ' hcur hΔ'
-            rcases hfieldKind with ⟨D, hpropD, hprojEv⟩ | ⟨rfl, havoids⟩
-            · exact .projFieldsUses (hend ▸ hlt) (hwh0_4 Δ' hcur hΔ') hpiR_o.isPi
-                (fun hp => Evidence.mono_locals hg24 (hpropD hp).1 Δ' hcur hΔ')
-                (fun hp => Evidence.mono_locals hg24 (hpropD hp).2 Δ' hcur hΔ')
-                (Evidence.mono_locals hg24 hprojEv Δ' hcur hΔ')
-                (hinstEv Δ' hcur hΔ') hpfNext
-            · exact .projFieldsAvoids (hend ▸ hlt) (hwh0_4 Δ' hcur hΔ') hpiR_o.isPi
-                havoids (hinstEv Δ' hcur hΔ') hpfNext
-      · cases Result.ok_injective hs13
-        cases Result.ok_injective hs11
-        cases Result.ok_injective hcall
-        exact ⟨fun r en' heq => by cases heq; exact ⟨G2, hp1.trans hp2, err, rfl⟩,
-               fun _ _ heq => nomatch heq⟩
   · have hge : iter.end.val ≤ iter.start.val := Nat.le_of_not_lt hlt
     have hnone := (hnextNone hge).1
     subst hnone
     have hstartEq : iter.start.val = i.val := by rw [hend] at hge; omega
     obtain ⟨⟨r0, self1⟩, htypi, hcall⟩ := bind_eq_ok hcall
-    obtain ⟨s11, hs11, hcall⟩ := bind_eq_ok hcall
     obtain ⟨G1, hp1, htypiOut⟩ := hc.ty_pi hinv htyR (htcBel en.d.val haBel hABel) htyA htypi
+    have hsR1 : ReadsVal (EngineRd self1) s a := hsR.mono hp1.ext
+    have hsA1 : (G1.handles.val s).Allows Δ := by rw [hp1.ghost.valOrigin hsR]; exact hsUs Δ hoA
     cases r0 with
-    | Err _ =>
-      obtain ⟨⟨f1, self2⟩, hperr, hs11'⟩ := bind_eq_ok hs11
-      rw [projection_error_spec hperr] at hs11'
-      cases Result.ok_injective hs11'
+    | Err e5 =>
       cases Result.ok_injective hcall
-      exact ⟨fun r en' heq => by cases heq; exact ⟨G1, hp1, f1, rfl⟩,
+      exact ⟨fun r en' heq => by cases heq; exact ⟨G1, hp1, e5, rfl, by receipt⟩,
              fun _ _ heq => (nomatch heq)⟩
-    | Ok pi =>
-      obtain ⟨T0, P, hpiR, hscP, htyEv0, hwh0⟩ := htypiOut
-      have hpiR_o : PiRep W G1 (EngineRd self1) pi P o := piRep_lift_origin (Δ := Δ) hpiR htyUs
-      have htyEv0_o : TyEvalEv W G1.locals o tc T0 := htyEv0.mono_origin htyUs
-      have hwh0_o : Evidence W G1.locals o (.whnf T0 P) := fun Δ' hcur hΔ' =>
-        hwh0 Δ' hcur (htyUs Δ' hΔ')
-      obtain ⟨⟨r1, self2⟩, hdom, hs11⟩ := bind_eq_ok hs11
-      obtain ⟨s12, hs12, hs11⟩ := bind_eq_ok hs11
-      obtain ⟨G2, hp2, hdomOut⟩ := hc.pi_domain hp1.inv hpiR_o
-        (hp1.sameD ▸ hscP en.d.val (htcBel en.d.val haBel hABel)) hoA hdom
-      have hp12 := hp1.trans hp2
-      cases r1 with
-      | Err e1 =>
-        cases Result.ok_injective hs12
-        cases Result.ok_injective hs11
+    | Ok opi =>
+      cases opi with
+      | none =>
+        obtain ⟨⟨f1, self2⟩, hperr, hcall⟩ := bind_eq_ok hcall
+        obtain ⟨hpE, hfail⟩ := projection_error_spec hp1.inv hperr
+        have hf1 := hfail a hsR1 (hp1.sameD ▸ haBel) hsA1
         cases Result.ok_injective hcall
-        exact ⟨fun r en' heq => by cases heq; exact ⟨G2, hp12, e1, rfl⟩,
-               fun _ _ heq => nomatch heq⟩
-      | Ok valT =>
-        obtain ⟨τ, hτR, hscτ, huτ, hevDom⟩ := hdomOut
-        obtain ⟨s13, hs13, hs12⟩ := bind_eq_ok hs12
-        cases prop with
-        | false =>
-          simp only [Bool.false_eq_true, ↓reduceIte] at hs13
-          cases Result.ok_injective hs13
+        exact ⟨fun r en' heq => by cases heq; exact ⟨G1, hp1.trans hpE, f1, rfl, by receipt⟩,
+               fun _ _ heq => (nomatch heq)⟩
+      | some pi =>
+        obtain ⟨T0, P, hpiR, hscP, htyEv0, hwh0⟩ := htypiOut
+        have hpiR_o : PiRep W G1 (EngineRd self1) pi P o := piRep_lift_origin (Δ := Δ) hpiR htyUs
+        have htyEv0_o : TyEvalEv W G1.locals o tc T0 := htyEv0.mono_origin htyUs
+        have hwh0_o : Evidence W G1.locals o (.whnf T0 P) := fun Δ' hcur hΔ' =>
+          hwh0 Δ' hcur (htyUs Δ' hΔ')
+        obtain ⟨⟨r1, self2⟩, hdom, hcall⟩ := bind_eq_ok hcall
+        obtain ⟨s12, hs12, hcall⟩ := bind_eq_ok hcall
+        obtain ⟨G2, hp2, hdomOut⟩ := hc.pi_domain hp1.inv hpiR_o
+          (hp1.sameD ▸ hscP en.d.val (htcBel en.d.val haBel hABel)) hoA hdom
+        have hp12 := hp1.trans hp2
+        cases r1 with
+        | Err e1 =>
           cases Result.ok_injective hs12
-          cases Result.ok_injective hs11
           cases Result.ok_injective hcall
-          refine ⟨fun _ _ heq => (nomatch heq), fun valOut enOut heq => ?_⟩
-          cases heq
-          refine ⟨G2, τ, T0, T0, P, hp12, hτR,
-            fun k hk => hscτ k (hscP k (htcBel k hk.1 hk.2)), huτ,
-            htyEv0_o.mono_locals hp2.ghost.locals,
-            fun _ _ _ => hstartEq ▸ .projFieldsDone,
-            Evidence.mono_locals hp2.ghost.locals hwh0_o, hpiR_o.isPi, hevDom,
-            fun _ _ _ => .propGuardSkip⟩
-        | true =>
-          simp only [↓reduceIte] at hs13
-          obtain ⟨⟨r2, self3⟩, hisp, hs13⟩ := bind_eq_ok hs13
-          obtain ⟨s14, hs14, hs13⟩ := bind_eq_ok hs13
-          obtain ⟨G3, hp3, hispOut⟩ := hc.is_prop_type hp2.inv hτR
-            (hp12.sameD ▸ hscτ en.d.val (hscP en.d.val (htcBel en.d.val haBel hABel)))
-            (huτ Δ hoA) hisp
-          have hp13 := hp12.trans hp3
-          cases r2 with
-          | Err e5 =>
-            cases Result.ok_injective hs14
+          exact ⟨fun r en' heq => by cases heq; exact ⟨G2, hp12, e1, rfl, by receipt⟩,
+                 fun _ _ heq => nomatch heq⟩
+        | Ok valT =>
+          obtain ⟨τ, hτR, hscτ, huτ, hevDom⟩ := hdomOut
+          obtain ⟨s13, hs13, hs12⟩ := bind_eq_ok hs12
+          cases prop with
+          | false =>
+            simp only [Bool.false_eq_true, ↓reduceIte] at hs13
             cases Result.ok_injective hs13
             cases Result.ok_injective hs12
-            cases Result.ok_injective hs11
             cases Result.ok_injective hcall
-            exact ⟨fun r en' heq => by cases heq; exact ⟨G3, hp13, e5, rfl⟩,
-                   fun _ _ heq => nomatch heq⟩
-          | Ok isP =>
-            cases isP with
-            | true =>
-              simp only [↓reduceIte] at hs14
-              cases Result.ok_injective hs14
+            refine ⟨fun _ _ heq => (nomatch heq), fun valOut enOut heq => ?_⟩
+            cases heq
+            refine ⟨G2, τ, T0, T0, P, hp12, hτR,
+              fun k hk => hscτ k (hscP k (htcBel k hk.1 hk.2)), huτ,
+              htyEv0_o.mono_locals hp2.ghost.locals,
+              fun _ _ _ => hstartEq ▸ .projFieldsDone,
+              Evidence.mono_locals hp2.ghost.locals hwh0_o, hpiR_o.isPi, hevDom,
+              fun _ _ _ => .propGuardSkip⟩
+          | true =>
+            simp only [↓reduceIte] at hs13
+            obtain ⟨⟨r2, self3⟩, hisp, hs13⟩ := bind_eq_ok hs13
+            obtain ⟨G3, hp3, hispOut⟩ := hc.is_prop_type hp2.inv hτR
+              (hp12.sameD ▸ hscτ en.d.val (hscP en.d.val (htcBel en.d.val haBel hABel)))
+              (huτ Δ hoA) hisp
+            have hp13 := hp12.trans hp3
+            cases r2 with
+            | Err e5 =>
               cases Result.ok_injective hs13
               cases Result.ok_injective hs12
-              cases Result.ok_injective hs11
               cases Result.ok_injective hcall
-              refine ⟨fun _ _ heq => (nomatch heq), fun valOut enOut heq => ?_⟩
-              cases heq
-              have hg13 : LocalTable.Grows G1.locals G3.locals :=
-                (hp2.ghost.trans hp3.ghost hp2.ext).locals
-              refine ⟨G3, τ, T0, T0, P, hp13, hτR.mono hp3.ext,
-                fun k hk => hscτ k (hscP k (htcBel k hk.1 hk.2)),
-                by rw [hp3.ghost.valOrigin hτR]; exact huτ,
-                htyEv0_o.mono_locals hg13,
-                fun _ _ _ => hstartEq ▸ .projFieldsDone,
-                Evidence.mono_locals hg13 hwh0_o, hpiR_o.isPi,
-                Evidence.mono_locals hp3.ghost.locals hevDom,
-                fun Δ' hcur hΔ' => .propGuardCheck (hispOut Δ' hcur (huτ Δ' hΔ'))⟩
-            | false =>
-              simp only [Bool.false_eq_true, ↓reduceIte] at hs14
-              obtain ⟨⟨f1, self4⟩, hperr, hs14'⟩ := bind_eq_ok hs14
-              rw [projection_error_spec hperr] at hs14'
-              cases Result.ok_injective hs14'
-              cases Result.ok_injective hs13
-              cases Result.ok_injective hs12
-              cases Result.ok_injective hs11
-              cases Result.ok_injective hcall
-              exact ⟨fun r en' heq => by cases heq; exact ⟨G3, hp13, f1, rfl⟩,
-                     fun _ _ heq => (nomatch heq)⟩
+              exact ⟨fun r en' heq => by cases heq; exact ⟨G3, hp13, e5, rfl, by receipt⟩,
+                     fun _ _ heq => nomatch heq⟩
+            | Ok isP =>
+              cases isP with
+              | true =>
+                cases Result.ok_injective hs13
+                cases Result.ok_injective hs12
+                cases Result.ok_injective hcall
+                refine ⟨fun _ _ heq => (nomatch heq), fun valOut enOut heq => ?_⟩
+                cases heq
+                have hg13 : LocalTable.Grows G1.locals G3.locals :=
+                  (hp2.ghost.trans hp3.ghost hp2.ext).locals
+                refine ⟨G3, τ, T0, T0, P, hp13, hτR.mono hp3.ext,
+                  fun k hk => hscτ k (hscP k (htcBel k hk.1 hk.2)),
+                  by rw [hp3.ghost.valOrigin hτR]; exact huτ,
+                  htyEv0_o.mono_locals hg13,
+                  fun _ _ _ => hstartEq ▸ .projFieldsDone,
+                  Evidence.mono_locals hg13 hwh0_o, hpiR_o.isPi,
+                  Evidence.mono_locals hp3.ghost.locals hevDom,
+                  fun Δ' hcur hΔ' => .propGuardCheck (hispOut Δ' hcur (huτ Δ' hΔ'))⟩
+              | false =>
+                obtain ⟨⟨f1, self4⟩, hperr, hs13⟩ := bind_eq_ok hs13
+                obtain ⟨hpE, hfail⟩ := projection_error_spec hp13.inv hperr
+                have hf1 := hfail a (hsR.mono hp13.ext) (hp13.sameD ▸ haBel)
+                  (by rw [hp13.ghost.valOrigin hsR]; exact hsUs Δ hoA)
+                cases Result.ok_injective hs13
+                cases Result.ok_injective hs13
+                cases Result.ok_injective hs12
+                cases Result.ok_injective hcall
+                exact ⟨fun r en' heq => by cases heq; exact ⟨G3, hp13.trans hpE, f1, rfl, by receipt⟩,
+                       fun _ _ heq => (nomatch heq)⟩
 
 /-- Batch D step theorem for `nbe.Engine.projection_type_loop0` on `Proof.Core`. -/
 theorem projection_type_loop0_step {W : World} {fs : Proof.Core.Functions}
@@ -456,10 +452,11 @@ theorem projection_type_loop0_step {W : World} {fs : Proof.Core.Functions}
   rw [Proof.Core.projection_type_loop0.eq_body]
   intro G Δ iter en s st n i check1 st1 sn ls sp i1 v i2 params indices ctors b b1
     i3 v1 result i4 b2 b3 opt params1 indices1 result1 prop ty start
-    s1 s2 e c s3 s4 e1 c1 s5 s6 e2 c2 s7 s8 e3 c3
+    s1 s2 dm6 e c s3 s4 dm7 e1 c1 s5 s6 dm8 e2 c2 s7 s8 dm9 e3 c3
     a A sargs vs tc o out hinv hsR hsp hbvs hspNd hle hend htyR haBel hABel hsargsBel htcBel
     hoA hsUs hargUs htyUs htyA hcall
   core_opaque dsimp only [Proof.Core.projection_type_loop0.body] at hcall
+  have hsV : ValAt G Δ (EngineRd en) en.d s := ⟨a, hsR, haBel, hsUs Δ hoA⟩
   obtain ⟨⟨o1, iter1⟩, hnext, hcall⟩ := bind_eq_ok hcall
   obtain ⟨hnextSome, hnextNone⟩ := range_next_usize_spec hnext
   obtain ⟨nd, hnd, hstart, hparamsLen⟩ := hspNd
@@ -475,14 +472,14 @@ theorem projection_type_loop0_step {W : World} {fs : Proof.Core.Functions}
     obtain ⟨i5, hi5, hcall⟩ := bind_eq_ok hcall
     obtain ⟨ap, hap, hcall⟩ := bind_eq_ok hcall
     obtain ⟨⟨r0, self1⟩, htypi, hcall⟩ := bind_eq_ok hcall
-    obtain ⟨s9, hs9, hcall⟩ := bind_eq_ok hcall
-    have hi5Val : i5.val = start.val + iter.start.val := by
-      have hadd : UScalar.add start iter.start = ok i5 := hi5
-      unfold UScalar.add UScalar.tryMk UScalar.tryMkOpt at hadd
-      split at hadd
-      · cases Result.ok_injective hadd; rfl
-      · simp at hadd
     have hposVs : iter.start.val < vs.length := by rw [hvsLen, ← hparamsLen, ← hend]; exact hlt
+    have hi5Val : i5.val = start.val + iter.start.val := by
+      rw [← Result.ok_injective hi5]
+      apply usize_wrapping_add_val
+      have hentry := (List.getElem?_eq_some_iff.mp (hargsAt iter.start.val hposVs)).1
+      change nd.start.val + iter.start.val < en.s.spine_args.val.length at hentry
+      rw [hstart]
+      exact (Nat.le_of_lt hentry).trans en.s.spine_args.slice.property
     have hposArgs : iter.start.val < sargs.length := by rw [hsargsLen, ← hend]; exact hlt
     have hapEq : ap = vs[iter.start.val]'hposVs := by
       have hget := vec_index_usize_eq hap
@@ -495,77 +492,83 @@ theorem projection_type_loop0_step {W : World} {fs : Proof.Core.Functions}
     have hapBel : ScopedBy A.Below (sargs[iter.start.val]'hposArgs) :=
       hsargsBel _ (List.getElem_mem hposArgs)
     obtain ⟨G1, hp1, htypiOut⟩ := hc.ty_pi hinv htyR (htcBel en.d.val haBel hABel) htyA htypi
+    have hsR1 : ReadsVal (EngineRd self1) s a := hsR.mono hp1.ext
+    have hsA1 : (G1.handles.val s).Allows Δ := by rw [hp1.ghost.valOrigin hsR]; exact hsUs Δ hoA
     cases r0 with
-    | Err _ =>
-      obtain ⟨⟨f1, self2⟩, hperr, hs9'⟩ := bind_eq_ok hs9
-      rw [projection_error_spec hperr] at hs9'
-      cases Result.ok_injective hs9'
+    | Err e5 =>
       cases Result.ok_injective hcall
-      exact ⟨fun r en' heq => by cases heq; exact ⟨G1, hp1, f1, rfl⟩,
+      exact ⟨fun r en' heq => by cases heq; exact ⟨G1, hp1, e5, rfl, by receipt⟩,
              fun _ _ heq => (nomatch heq)⟩
-    | Ok pi =>
-      obtain ⟨T0, P, hpiR, hscP, htyEv0, hwh0⟩ := htypiOut
-      have hpiR_o : PiRep W G1 (EngineRd self1) pi P o := piRep_lift_origin (Δ := Δ) hpiR htyUs
-      have htyEv0_o : TyEvalEv W G1.locals o tc T0 := htyEv0.mono_origin htyUs
-      have hwh0_o : Evidence W G1.locals o (.whnf T0 P) := fun Δ' hcur hΔ' =>
-        hwh0 Δ' hcur (htyUs Δ' hΔ')
-      obtain ⟨⟨r1, self2⟩, hpia, hs9⟩ := bind_eq_ok hs9
-      have hapUs1 : UsableBy o (G1.handles.val ap) := by
-        rw [hp1.ghost.valOrigin hapR]; exact hargUs ap hapMem
-      obtain ⟨G2, hp2, hpiaOut⟩ := hc.pi_apply hp1.inv hpiR_o (hapR.mono hp1.ext)
-        (hp1.sameD ▸ hscP en.d.val (htcBel en.d.val haBel hABel))
-        (hp1.sameD ▸ hapBel en.d.val hABel) hoA (hapUs1 Δ hoA) hpia
-      have hp12 := hp1.trans hp2
-      cases r1 with
-      | Err e4 =>
-        cases Result.ok_injective hs9
+    | Ok opi =>
+      cases opi with
+      | none =>
+        obtain ⟨⟨f1, self2⟩, hperr, hcall⟩ := bind_eq_ok hcall
+        obtain ⟨hpE, hfail⟩ := projection_error_spec hp1.inv hperr
+        have hf1 := hfail a hsR1 (hp1.sameD ▸ haBel) hsA1
         cases Result.ok_injective hcall
-        exact ⟨fun r en' heq => by cases heq; exact ⟨G2, hp12, e4, rfl⟩,
-               fun _ _ heq => nomatch heq⟩
-      | Ok tyNext =>
-        cases Result.ok_injective hs9
-        obtain ⟨tcNext, htcNextR, htcNextBel, htyNextUs, htyNextA, hinstBridge⟩ := hpiaOut
-        have hjoinRef : (o.join (G1.handles.val ap)).Refines o := by
-          intro Δ' hΔ'
-          exact (LocalOrigin.join_allows_refines hΔ' (hapUs1 Δ' hΔ')).1
-        have hsUs2 : UsableBy o (G2.handles.val s) := by
-          rw [hp12.ghost.valOrigin hsR]; exact hsUs
-        have hargUs2 : ∀ u ∈ vs, UsableBy o (G2.handles.val u) := by
-          intro u hu
-          obtain ⟨k, hk, rfl⟩ := List.getElem_of_mem hu
-          have hkA : k < sargs.length := hforAll.length_eq ▸ hk
-          rw [hp12.ghost.valOrigin (forall₂_getElem_pt hforAll k hk hkA)]
-          exact hargUs _ hu
-        have htcNextBelFull : ∀ k, a.Below k → A.Below k → tcNext.Below k := fun k haK hAK =>
-          htcNextBel k (hscP k (htcBel k haK hAK)) (hapBel k hAK)
-        have hrec := hc.projection_type_loop0 hp2.inv (hsR.mono hp12.ext)
-          (hsp.mono hp12.ext) (spineHandles_mono_pt hp12.ext hbvs)
-          ⟨nd, hp12.ext.spines _ _ hnd, hstart, hparamsLen⟩
-          (by rw [hiter1Start]; rw [hend] at hlt; omega) (hiter1End.trans hend)
-          htcNextR (hp12.sameD ▸ haBel) (hp12.sameD ▸ hABel) hsargsBel htcNextBelFull
-          hoA hsUs2 hargUs2 (htyNextUs.trans hjoinRef) htyNextA hcall
-        refine ⟨fun r en' heq => ?_, fun valOut enOut heq => ?_⟩
-        · obtain ⟨G3, hp3, err, herr⟩ := hrec.1 r en' heq
-          exact ⟨G3, hp12.trans hp3, err, herr⟩
-        · obtain ⟨G3, τ, T', T1, T2, P2, hp3, hvalR, hscτ, huτ, htyEv', himEv, hpfEv, hwh2, hpi2, hdom2, hpg2⟩ :=
-            hrec.2 valOut enOut heq
-          have hp13 := hp12.trans hp3
-          have htyEv'_join : TyEvalEv W G3.locals (o.join (G1.handles.val ap)) tcNext T' :=
-            htyEv'.mono_origin (fun Δ' hΔ' => LocalOrigin.join_allows_left hΔ')
-          have hinstEv : Evidence W G3.locals o (.inst P (sargs[iter.start.val]'hposArgs) T') :=
-            fun Δ' hcur hΔ' =>
-              hinstBridge G3.locals T' hp3.ghost.locals htyEv'_join Δ' hcur (hjoinRef Δ' hΔ')
-          have hg13 : LocalTable.Grows G1.locals G3.locals :=
-            (hp2.ghost.trans hp3.ghost hp2.ext).locals
-          have htyEv0_3 : TyEvalEv W G3.locals o tc T0 := htyEv0_o.mono_locals hg13
-          have hwh0_3 : Evidence W G3.locals o (.whnf T0 P) := Evidence.mono_locals hg13 hwh0_o
-          have hdropEq : sargs.drop iter.start.val =
-              (sargs[iter.start.val]'hposArgs) :: sargs.drop iter1.start.val := by
-            rw [hiter1Start]; exact List.drop_eq_getElem_cons hposArgs
-          refine ⟨G3, τ, T0, T1, T2, P2, hp13, hvalR, hscτ, huτ, htyEv0_3, ?_, hpfEv, hwh2, hpi2, hdom2, hpg2⟩
-          rw [hdropEq]
-          intro Δ' hcur hΔ'
-          exact .instManyCons (hwh0_3 Δ' hcur hΔ') hpiR_o.isPi (hinstEv Δ' hcur hΔ') (himEv Δ' hcur hΔ')
+        exact ⟨fun r en' heq => by cases heq; exact ⟨G1, hp1.trans hpE, f1, rfl, by receipt⟩,
+               fun _ _ heq => (nomatch heq)⟩
+      | some pi =>
+        obtain ⟨T0, P, hpiR, hscP, htyEv0, hwh0⟩ := htypiOut
+        have hpiR_o : PiRep W G1 (EngineRd self1) pi P o := piRep_lift_origin (Δ := Δ) hpiR htyUs
+        have htyEv0_o : TyEvalEv W G1.locals o tc T0 := htyEv0.mono_origin htyUs
+        have hwh0_o : Evidence W G1.locals o (.whnf T0 P) := fun Δ' hcur hΔ' =>
+          hwh0 Δ' hcur (htyUs Δ' hΔ')
+        obtain ⟨⟨r1, self2⟩, hpia, hcall⟩ := bind_eq_ok hcall
+        have hapUs1 : UsableBy o (G1.handles.val ap) := by
+          rw [hp1.ghost.valOrigin hapR]; exact hargUs ap hapMem
+        obtain ⟨G2, hp2, hpiaOut⟩ := hc.pi_apply hp1.inv hpiR_o (hapR.mono hp1.ext)
+          (hp1.sameD ▸ hscP en.d.val (htcBel en.d.val haBel hABel))
+          (hp1.sameD ▸ hapBel en.d.val hABel) hoA (hapUs1 Δ hoA) hpia
+        have hp12 := hp1.trans hp2
+        cases r1 with
+        | Err e4 =>
+          cases Result.ok_injective hcall
+          exact ⟨fun r en' heq => by cases heq; exact ⟨G2, hp12, e4, rfl, by receipt⟩,
+                 fun _ _ heq => nomatch heq⟩
+        | Ok tyNext =>
+          obtain ⟨tcNext, htcNextR, htcNextBel, htyNextUs, htyNextA, hinstBridge⟩ := hpiaOut
+          have hjoinRef : (o.join (G1.handles.val ap)).Refines o := by
+            intro Δ' hΔ'
+            exact (LocalOrigin.join_allows_refines hΔ' (hapUs1 Δ' hΔ')).1
+          have hsUs2 : UsableBy o (G2.handles.val s) := by
+            rw [hp12.ghost.valOrigin hsR]; exact hsUs
+          have hargUs2 : ∀ u ∈ vs, UsableBy o (G2.handles.val u) := by
+            intro u hu
+            obtain ⟨k, hk, rfl⟩ := List.getElem_of_mem hu
+            have hkA : k < sargs.length := hforAll.length_eq ▸ hk
+            rw [hp12.ghost.valOrigin (forall₂_getElem_pt hforAll k hk hkA)]
+            exact hargUs _ hu
+          have htcNextBelFull : ∀ k, a.Below k → A.Below k → tcNext.Below k := fun k haK hAK =>
+            htcNextBel k (hscP k (htcBel k haK hAK)) (hapBel k hAK)
+          have hrec := hc.projection_type_loop0 hp2.inv (hsR.mono hp12.ext)
+            (hsp.mono hp12.ext) (spineHandles_mono_pt hp12.ext hbvs)
+            ⟨nd, hp12.ext.spines _ _ hnd, hstart, hparamsLen⟩
+            (by rw [hiter1Start]; rw [hend] at hlt; omega) (hiter1End.trans hend)
+            htcNextR (hp12.sameD ▸ haBel) (hp12.sameD ▸ hABel) hsargsBel htcNextBelFull
+            hoA hsUs2 hargUs2 (htyNextUs.trans hjoinRef) htyNextA hcall
+          refine ⟨fun r en' heq => ?_, fun valOut enOut heq => ?_⟩
+          · obtain ⟨G3, hp3, err, herr⟩ := hrec.1 r en' heq
+            exact ⟨G3, hp12.trans hp3, err, herr⟩
+          · obtain ⟨G3, τ, T', T1, T2, P2, hp3, hvalR, hscτ, huτ, htyEv', himEv, hpfEv, hwh2, hpi2, hdom2, hpg2⟩ :=
+              hrec.2 valOut enOut heq
+            have hp13 := hp12.trans hp3
+            have htyEv'_join : TyEvalEv W G3.locals (o.join (G1.handles.val ap)) tcNext T' :=
+              htyEv'.mono_origin (fun Δ' hΔ' => LocalOrigin.join_allows_left hΔ')
+            have hinstEv : Evidence W G3.locals o (.inst P (sargs[iter.start.val]'hposArgs) T') :=
+              fun Δ' hcur hΔ' =>
+                hinstBridge G3.locals T' hp3.ghost.locals htyEv'_join Δ' hcur (hjoinRef Δ' hΔ')
+            have hg13 : LocalTable.Grows G1.locals G3.locals :=
+              (hp2.ghost.trans hp3.ghost hp2.ext).locals
+            have htyEv0_3 : TyEvalEv W G3.locals o tc T0 := htyEv0_o.mono_locals hg13
+            have hwh0_3 : Evidence W G3.locals o (.whnf T0 P) := Evidence.mono_locals hg13 hwh0_o
+            have hdropEq : sargs.drop iter.start.val =
+                (sargs[iter.start.val]'hposArgs) :: sargs.drop iter1.start.val := by
+              rw [hiter1Start]; exact List.drop_eq_getElem_cons hposArgs
+            refine ⟨G3, τ, T0, T1, T2, P2, hp13, hvalR, hscτ, huτ, htyEv0_3, ?_, hpfEv, hwh2, hpi2, hdom2, hpg2⟩
+            rw [hdropEq]
+            intro Δ' hcur hΔ'
+            exact .instManyCons (hwh0_3 Δ' hcur hΔ') hpiR_o.isPi (hinstEv Δ' hcur hΔ') (himEv Δ' hcur hΔ')
   · have hge : iter.end.val ≤ iter.start.val := Nat.le_of_not_lt hlt
     have hnone := (hnextNone hge).1
     subst hnone
@@ -593,12 +596,13 @@ theorem projection_type_step {W : World} {fs : Proof.Core.Functions}
   rw [Proof.Core.projection_type.eq_body]
   intro G Δ en en' s st n i check1 a A r hinv hsR hstR haBel hABel hsA hstA hcall
   core_opaque dsimp only [Proof.Core.projection_type.body] at hcall
+  have hsV : ValAt G Δ (EngineRd en) en.d s := ⟨a, hsR, haBel, hsA⟩
   obtain ⟨⟨r0, self1⟩, hwh, hcall⟩ := bind_eq_ok hcall
   obtain ⟨G1, hp1, hwhOut⟩ := hc.whnf hinv hstR hABel hstA hwh
   cases r0 with
   | Err e0 =>
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall)
-    exact ⟨G1, hp1, trivial⟩
+    exact ⟨G1, hp1, (by receipt)⟩
   | Ok stVal =>
     obtain ⟨B, hBR, hscB, huB, hevWh⟩ := hwhOut
     obtain ⟨vw, hvw, hcall⟩ := bind_eq_ok hcall
@@ -619,18 +623,20 @@ theorem projection_type_step {W : World} {fs : Proof.Core.Functions}
             · subst hsn
               have hneF : (sn != sn) = false := by simp
               simp only [hneF, Bool.false_eq_true, ↓reduceIte] at hcall
-              obtain ⟨r1, hdecl, hcall⟩ := bind_eq_ok hcall
+              obtain ⟨⟨r1, self2⟩, hdecl, hcall⟩ := bind_eq_ok hcall
               cases r1 with
               | Err e1 =>
                 obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall)
-                exact ⟨G1, hp1, trivial⟩
+                exact ⟨G1, hp1.trans (Inv.of_decl hp1.inv hdecl).1, (by receipt)⟩
               | Ok val1 =>
-                dsimp only at hcall
+                obtain ⟨hself2, di, hwd, _, _, hdiKind, hdiUn, hdiPa⟩ := hp1.inv.of_decl_ok hdecl
+                subst self2
                 obtain ⟨s1Guard, hs1Guard, hcall⟩ := bind_eq_ok hcall
                 have hs1GuardSpec :
-                    (s1Guard = .inl val1 ∧
+                    (s1Guard = .inl (self1, val1) ∧
                       (check1 = true → self1.unsafe_ = false → val1.unsafe_ = false ∧ val1.partial = false)) ∨
-                    (∃ err, s1Guard = .inr (.Err err, self1)) := by
+                    (∃ err self', s1Guard = .inr (.Err err, self') ∧ EnginePost W G1 Δ self1 self' G1 ∧
+                      FailureIn W G1 Δ self' err) := by
                   cases check1 with
                   | false =>
                     simp only [Bool.false_eq_true, ↓reduceIte] at hs1Guard
@@ -639,8 +645,9 @@ theorem projection_type_step {W : World} {fs : Proof.Core.Functions}
                     simp only [↓reduceIte] at hs1Guard
                     obtain ⟨s2Guard, hs2Guard, hs1Guard⟩ := bind_eq_ok hs1Guard
                     have hs2Spec :
-                        (s2Guard = .inl () ∧ (self1.unsafe_ = false → val1.unsafe_ = false)) ∨
-                        ∃ err, s2Guard = .inr (.Err err, self1) := by
+                        (s2Guard = .inl self1 ∧ (self1.unsafe_ = false → val1.unsafe_ = false)) ∨
+                        ∃ err self', s2Guard = .inr (.Err err, self') ∧ EnginePost W G1 Δ self1 self' G1 ∧
+                          FailureIn W G1 Δ self' err := by
                       cases hUn : val1.unsafe_ with
                       | false =>
                         rw [hUn] at hs2Guard; simp only [Bool.false_eq_true, ↓reduceIte] at hs2Guard
@@ -658,9 +665,11 @@ theorem projection_type_step {W : World} {fs : Proof.Core.Functions}
                           obtain ⟨_, _, hs2Guard⟩ := bind_eq_ok hs2Guard
                           obtain ⟨_, _, hs2Guard⟩ := bind_eq_ok hs2Guard
                           obtain ⟨_, _, hs2Guard⟩ := bind_eq_ok hs2Guard
-                          obtain ⟨f, _, hs2Guard⟩ := bind_eq_ok hs2Guard
-                          exact .inr ⟨f, (Result.ok_injective hs2Guard).symm⟩
-                    rcases hs2Spec with ⟨hs2Inl, hValUn⟩ | ⟨err, hs2Inr⟩
+                          obtain ⟨_, _, hs2Guard⟩ := bind_eq_ok hs2Guard
+                          obtain ⟨⟨f, self'⟩, hfl, hs2Guard⟩ := bind_eq_ok hs2Guard
+                          exact .inr ⟨f, self', (Result.ok_injective hs2Guard).symm, EnginePost.of_fail hp1.inv hfl,
+                            FailureIn.of_plain (fail_from_string_plain hfl)⟩
+                    rcases hs2Spec with ⟨hs2Inl, hValUn⟩ | ⟨err, self', hs2Inr, hpG, hfG⟩
                     · rw [hs2Inl] at hs1Guard; dsimp only at hs1Guard
                       cases hPa : val1.partial with
                       | false =>
@@ -679,16 +688,17 @@ theorem projection_type_step {W : World} {fs : Proof.Core.Functions}
                           obtain ⟨_, _, hs1Guard⟩ := bind_eq_ok hs1Guard
                           obtain ⟨_, _, hs1Guard⟩ := bind_eq_ok hs1Guard
                           obtain ⟨_, _, hs1Guard⟩ := bind_eq_ok hs1Guard
-                          obtain ⟨f, _, hs1Guard⟩ := bind_eq_ok hs1Guard
-                          exact .inr ⟨f, (Result.ok_injective hs1Guard).symm⟩
+                          obtain ⟨_, _, hs1Guard⟩ := bind_eq_ok hs1Guard
+                          obtain ⟨⟨f, self'⟩, hfl, hs1Guard⟩ := bind_eq_ok hs1Guard
+                          exact .inr ⟨f, self', (Result.ok_injective hs1Guard).symm, EnginePost.of_fail hp1.inv hfl,
+                            FailureIn.of_plain (fail_from_string_plain hfl)⟩
                     · rw [hs2Inr] at hs1Guard; dsimp only at hs1Guard
-                      exact .inr ⟨err, (Result.ok_injective hs1Guard).symm⟩
-                rcases hs1GuardSpec with ⟨rfl, hValSafe⟩ | ⟨err, rfl⟩
+                      exact .inr ⟨err, self', (Result.ok_injective hs1Guard).symm, hpG, hfG⟩
+                rcases hs1GuardSpec with ⟨rfl, hValSafe⟩ | ⟨err, self', rfl, hpG, hfG⟩
                 swap
                 · obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall)
-                  exact ⟨G1, hp1, trivial⟩
-                dsimp only at hcall
-                obtain ⟨di, hwd, _, _, hdiKind, hdiUn, hdiPa⟩ := hp1.inv.world.decl vw sn val1 hvw hdecl
+                  exact ⟨G1, hp1.trans hpG, hfG⟩
+                simp only [Aeneas.Std.uncurry_apply_pair] at hcall
                 cases hkind : val1.kind with
                 | Inductive params indices ctors rec refl nst all result idx =>
                   rw [hkind] at hcall
@@ -702,6 +712,7 @@ theorem projection_type_step {W : World} {fs : Proof.Core.Functions}
                       obtain ⟨vs, hbvs⟩ : ∃ vs, SpineHandles (EngineRd self1) sp vs := by
                         cases hsp with
                         | spine hnd hvs _ hall _ => exact ⟨_, _, hnd, hvs, hall⟩
+                      simp only [hvw, bind_ok] at hcall
                       obtain ⟨i4, hsplen, hcall⟩ := bind_eq_ok hcall
                       simp only [lift, bind_ok] at hcall
                       have hi4Val : i4.val = vs.length := view_spine_len_spec hvw hbvs hsplen
@@ -729,7 +740,7 @@ theorem projection_type_step {W : World} {fs : Proof.Core.Functions}
                               Evidence W G2.locals ((G.handles.val s).join (G.handles.val st))
                                 (.projProp (if check1 then .full else .io) (.neutral (.const sn us cls) sargs) prop)) ∨
                             (∃ G2 rErr self2, s1 = .inr (rErr, self2) ∧
-                              EnginePost W G1 Δ self1 self2 G2 ∧ ∃ err, rErr = .Err err) := by
+                              EnginePost W G1 Δ self1 self2 G2 ∧ ∃ err, rErr = .Err err ∧ FailureIn W G2 Δ self2 err) := by
                           cases check1 with
                           | false =>
                             simp only [Bool.false_eq_true, ↓reduceIte] at hs1 ⊢
@@ -756,13 +767,13 @@ theorem projection_type_step {W : World} {fs : Proof.Core.Functions}
                               | Err e2 =>
                                 cases Result.ok_injective hs2
                                 cases Result.ok_injective hs1
-                                exact .inr ⟨G2, .Err e2, self2, rfl, hp2, e2, rfl⟩
+                                exact .inr ⟨G2, .Err e2, self2, rfl, hp2, e2, rfl, by receipt⟩
                               | Ok val2 =>
                                 cases Result.ok_injective hs2
                                 cases Result.ok_injective hs1
                                 exact .inl ⟨G2, self2, val2, rfl, hp2, fun Δ' hcur hΔ' =>
                                   .projPropCheck hpos (hispOut Δ' hcur (huBJoin Δ' hΔ'))⟩
-                        rcases hs1Spec with ⟨G2, self2, prop, rfl, hp2, hppEv⟩ | ⟨G2, rErr, self2, rfl, hp2, err, rfl⟩
+                        rcases hs1Spec with ⟨G2, self2, prop, rfl, hp2, hppEv⟩ | ⟨G2, rErr, self2, rfl, hp2, err, rfl, hf_hp2⟩
                         · have hp12 := hp1.trans hp2
                           obtain ⟨ctor, hctorIdx, hcall⟩ := bind_eq_ok hcall
                           obtain ⟨⟨r2, self3⟩, hct, hcall⟩ := bind_eq_ok hcall
@@ -785,7 +796,7 @@ theorem projection_type_step {W : World} {fs : Proof.Core.Functions}
                           cases r2 with
                           | Err e2 =>
                             obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall)
-                            exact ⟨G3, hp13, trivial⟩
+                            exact ⟨G3, hp13, (by receipt)⟩
                           | Ok val2 =>
                             obtain ⟨T0, hT0R, hclT0, hGval2, hevCT⟩ := hctOut
                             obtain ⟨nd, hnd, hcall⟩ := bind_eq_ok hcall
@@ -822,8 +833,8 @@ theorem projection_type_step {W : World} {fs : Proof.Core.Functions}
                             cases s3 with
                             | inl p1 =>
                               cases Result.ok_injective hcall
-                              obtain ⟨G4, hp4, err, rfl⟩ := hrec.1 r en' rfl
-                              exact ⟨G4, hp13.trans hp4, trivial⟩
+                              obtain ⟨G4, hp4, err, rfl, hf4⟩ := hrec.1 r en' rfl
+                              exact ⟨G4, hp13.trans hp4, hf4⟩
                             | inr p1 =>
                               rcases p1 with ⟨v3, e1⟩
                               obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall)
@@ -868,48 +879,55 @@ theorem projection_type_step {W : World} {fs : Proof.Core.Functions}
                                   (hpfEv Δ' hcur hΔ') (hwh2 Δ' hcur hΔ') hpi2 (hdom2 Δ' hcur hΔ')
                                   (hpg2 Δ' hcur hΔ')
                         · obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall)
-                          exact ⟨G2, hp1.trans hp2, trivial⟩
+                          exact ⟨G2, hp1.trans hp2, (by receipt)⟩
                       · have hspNe : (UScalar.cast .Usize i4 != params) = true := by simp [hspEq]
                         simp only [hspNe, ↓reduceIte] at hcall
                         obtain ⟨⟨f0, self2⟩, hperr, hcall'⟩ := bind_eq_ok hcall
-                        rw [projection_error_spec hperr] at hcall'
+                        obtain ⟨hpE, hfail⟩ := projection_error_spec hp1.inv hperr
                         obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall')
-                        exact ⟨G1, hp1, trivial⟩
+                        exact ⟨G1, hp1.trans hpE, hfail a (hsR.mono hp1.ext) (hp1.sameD ▸ haBel)
+                          (by rw [hp1.ghost.valOrigin hsR]; exact hsA)⟩
                     · have hctNe : (alloc.vec.Vec.len ctors != 1#usize) = true := by simp [hct1]
                       simp only [hctNe, ↓reduceIte] at hcall
                       obtain ⟨⟨f0, self2⟩, hperr, hcall'⟩ := bind_eq_ok hcall
-                      rw [projection_error_spec hperr] at hcall'
+                      obtain ⟨hpE, hfail⟩ := projection_error_spec hp1.inv hperr
                       obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall')
-                      exact ⟨G1, hp1, trivial⟩
+                      exact ⟨G1, hp1.trans hpE, hfail a (hsR.mono hp1.ext) (hp1.sameD ▸ haBel)
+                        (by rw [hp1.ghost.valOrigin hsR]; exact hsA)⟩
                   · have hindNe : (indices != 0#usize) = true := by simp [hind0]
                     simp only [hindNe, ↓reduceIte] at hcall
                     obtain ⟨⟨f0, self2⟩, hperr, hcall'⟩ := bind_eq_ok hcall
-                    rw [projection_error_spec hperr] at hcall'
+                    obtain ⟨hpE, hfail⟩ := projection_error_spec hp1.inv hperr
                     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall')
-                    exact ⟨G1, hp1, trivial⟩
+                    exact ⟨G1, hp1.trans hpE, hfail a (hsR.mono hp1.ext) (hp1.sameD ▸ haBel)
+                      (by rw [hp1.ghost.valOrigin hsR]; exact hsA)⟩
                 | _ =>
                   rw [hkind] at hcall
                   obtain ⟨⟨f0, self2⟩, hperr, hcall'⟩ := bind_eq_ok hcall
-                  rw [projection_error_spec hperr] at hcall'
+                  obtain ⟨hpE, hfail⟩ := projection_error_spec hp1.inv hperr
                   obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall')
-                  exact ⟨G1, hp1, trivial⟩
+                  exact ⟨G1, hp1.trans hpE, hfail a (hsR.mono hp1.ext) (hp1.sameD ▸ haBel)
+                    (by rw [hp1.ghost.valOrigin hsR]; exact hsA)⟩
             · have hneT : (sn != n) = true := by simp [hsn]
               simp only [hneT, ↓reduceIte] at hcall
               obtain ⟨⟨f0, self2⟩, hperr, hcall'⟩ := bind_eq_ok hcall
-              rw [projection_error_spec hperr] at hcall'
+              obtain ⟨hpE, hfail⟩ := projection_error_spec hp1.inv hperr
               obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall')
-              exact ⟨G1, hp1, trivial⟩
+              exact ⟨G1, hp1.trans hpE, hfail a (hsR.mono hp1.ext) (hp1.sameD ▸ haBel)
+                (by rw [hp1.ghost.valOrigin hsR]; exact hsA)⟩
         | lam hsv' _ | pi hsv' _ | lamType hsv' _ _ | sort hsv' _ | nat hsv' _ | str hsv' | unused hsv' =>
           rw [hsv] at hsv'; cases hsv'
       | _ =>
         obtain ⟨⟨f0, self2⟩, hperr, hcall'⟩ := bind_eq_ok hcall
-        rw [projection_error_spec hperr] at hcall'
+        obtain ⟨hpE, hfail⟩ := projection_error_spec hp1.inv hperr
         obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall')
-        exact ⟨G1, hp1, trivial⟩
+        exact ⟨G1, hp1.trans hpE, hfail a (hsR.mono hp1.ext) (hp1.sameD ▸ haBel)
+          (by rw [hp1.ghost.valOrigin hsR]; exact hsA)⟩
     | _ =>
       obtain ⟨⟨f0, self2⟩, hperr, hcall'⟩ := bind_eq_ok hcall
-      rw [projection_error_spec hperr] at hcall'
+      obtain ⟨hpE, hfail⟩ := projection_error_spec hp1.inv hperr
       obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall')
-      exact ⟨G1, hp1, trivial⟩
+      exact ⟨G1, hp1.trans hpE, hfail a (hsR.mono hp1.ext) (hp1.sameD ▸ haBel)
+        (by rw [hp1.ghost.valOrigin hsR]; exact hsA)⟩
 
 end Layered.Nbe.Physical

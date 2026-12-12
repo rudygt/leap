@@ -28,10 +28,10 @@ def chainRows (c : core.iter.adapters.chain.Chain IndRows CtorRows) : List env.D
     (sliceRest c.second.iter).map inductive.Ctor.d
 
 theorem map_next_rows {T F : Type} {inst : core.ops.function.FnMut F T env.Decl} {g : T → env.Decl}
-    (hg : ∀ (c : F) x, ∃ c', inst.call_mut c x = ok (g x, c'))
+    (hg : ∀ (c : F) x, ∃ c', inst.call_mut c x = Result.ok (g x, c'))
     {m m' : core.iter.adapters.map.Map (core.slice.iter.Iter T) F} {o : Option env.Decl}
     (h : core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator.next
-      (core.iter.traits.iterator.IteratorSliceIter T) inst m = ok (o, m')) :
+      (core.iter.traits.iterator.IteratorSliceIter T) inst m = Result.ok (o, m')) :
     o = ((sliceRest m.iter).map g).head? ∧ (sliceRest m'.iter).map g = ((sliceRest m.iter).map g).tail := by
   unfold core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator.next at h
   simp only [StdModel.mapIterator, StdModel.mapNext] at h
@@ -56,14 +56,14 @@ theorem chain_next_rows {c c' : core.iter.adapters.chain.Chain IndRows CtorRows}
       (core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator
         (core.iter.traits.iterator.IteratorSliceIter inductive.Ctor)
         inductive.check_block_closed.closure_1.Insts.CoreOpsFunctionFnMutTupleShared0CtorShared1Decl) c =
-      ok (o, c')) :
+      Result.ok (o, c')) :
     o = (chainRows c).head? ∧ chainRows c' = (chainRows c).tail := by
   have hi : ∀ (cl : inductive.check_block_closed.closure) (x : inductive.Ind), ∃ c',
       inductive.check_block_closed.closure.Insts.CoreOpsFunctionFnMutTupleShared0IndShared1Decl.call_mut cl x =
-        ok (x.d, c') := fun _ _ => ⟨(), rfl⟩
+        Result.ok (x.d, c') := fun _ _ => ⟨(), rfl⟩
   have hc : ∀ (cl : inductive.check_block_closed.closure_1) (x : inductive.Ctor), ∃ c',
       inductive.check_block_closed.closure_1.Insts.CoreOpsFunctionFnMutTupleShared0CtorShared1Decl.call_mut cl x =
-        ok (x.d, c') := fun _ _ => ⟨(), rfl⟩
+        Result.ok (x.d, c') := fun _ _ => ⟨(), rfl⟩
   unfold core.iter.adapters.chain.Chain.Insts.CoreIterTraitsIteratorIterator.next at h
   simp only [StdModel.chainIterator, StdModel.chainNext] at h
   unfold chainRows
@@ -105,8 +105,8 @@ theorem chain_next_rows {c c' : core.iter.adapters.chain.Chain IndRows CtorRows}
 theorem check_block_closed_loop0_ok (input : parse.Input) :
     ∀ (c : core.iter.adapters.chain.Chain IndRows CtorRows) (r : _root_.Sum Unit
       (core.result.Result Unit (error_ast.Error error.Diagnostic))),
-      inductive.check_block_closed_loop0 c input = ok r → r = .inl () →
-      ∀ d ∈ chainRows c, parse.Input.check_closed input d.name d.ty = ok (.Ok ()) := by
+      inductive.check_block_closed_loop0 c input = Result.ok r → r = .inl () →
+      ∀ d ∈ chainRows c, parse.Input.check_closed input d.name d.ty = Result.ok (.Ok ()) := by
   partial_induct inductive.check_block_closed_loop0
   intro loop ih c r h hr d hd
   obtain ⟨⟨o, c1⟩, hnext, h⟩ := bind_eq_ok h
@@ -134,8 +134,8 @@ theorem check_block_closed_rules_ok (input : parse.Input) (recs : alloc.vec.Vec 
     ∀ (it : core.slice.iter.Iter env.Rule) (r : _root_.Sum Unit
       (core.result.Result Unit (error_ast.Error error.Diagnostic))),
       inductive.check_block_closed_loop1_loop0 it input recs i v i1 i2 i3 i4 i5 rules b i6 b1 b2 o v1 iter1 =
-        ok r → r = .inl () →
-      ∀ rule ∈ sliceRest it, parse.Input.check_closed input i rule.rhs = ok (.Ok ()) := by
+        Result.ok r → r = .inl () →
+      ∀ rule ∈ sliceRest it, parse.Input.check_closed input i rule.rhs = Result.ok (.Ok ()) := by
   partial_induct inductive.check_block_closed_loop1_loop0
   intro loop ih it r h hr rule hrule
   obtain ⟨⟨o1, it2⟩, hnext, h⟩ := bind_eq_ok h
@@ -159,10 +159,10 @@ theorem check_block_closed_rules_ok (input : parse.Input) (recs : alloc.vec.Vec 
 theorem check_block_closed_recs_ok (input : parse.Input) (recs : alloc.vec.Vec inductive.Rec) :
     ∀ (it : core.slice.iter.Iter inductive.Rec) (r : _root_.Sum Unit
       (core.result.Result Unit (error_ast.Error error.Diagnostic))),
-      inductive.check_block_closed_loop1 it input recs = ok r → r = .inl () →
-      ∀ rc ∈ sliceRest it, parse.Input.check_closed input rc.d.name rc.d.ty = ok (.Ok ()) ∧
+      inductive.check_block_closed_loop1 it input recs = Result.ok r → r = .inl () →
+      ∀ rc ∈ sliceRest it, parse.Input.check_closed input rc.d.name rc.d.ty = Result.ok (.Ok ()) ∧
         ∀ np ni nm nmin rules k ind, rc.d.kind = .Recursor np ni nm nmin rules k ind →
-          ∀ rule ∈ rules.val, parse.Input.check_closed input rc.d.name rule.rhs = ok (.Ok ()) := by
+          ∀ rule ∈ rules.val, parse.Input.check_closed input rc.d.name rule.rhs = Result.ok (.Ok ()) := by
   partial_induct inductive.check_block_closed_loop1
   intro loop ih it r h hr rc hrc
   obtain ⟨⟨o1, it2⟩, hnext, h⟩ := bind_eq_ok h
@@ -182,7 +182,7 @@ theorem check_block_closed_recs_ok (input : parse.Input) (recs : alloc.vec.Vec i
       cases Result.ok_injective h; cases hr
     | Ok _ =>
       have hx : ∀ np ni nm nmin rules k ind, x.d.kind = .Recursor np ni nm nmin rules k ind →
-          ∀ rule ∈ rules.val, parse.Input.check_closed input x.d.name rule.rhs = ok (.Ok ()) ∧
+          ∀ rule ∈ rules.val, parse.Input.check_closed input x.d.name rule.rhs = Result.ok (.Ok ()) ∧
             sv = .inr (input, recs, it2) := by
         intro np ni nm nmin rules k ind hk rule hrule
         simp only [hk] at hsv
@@ -220,7 +220,7 @@ theorem check_block_closed_recs_ok (input : parse.Input) (recs : alloc.vec.Vec i
 theorem check_block_closed_loop0_err (input : parse.Input) :
     ∀ (c : core.iter.adapters.chain.Chain IndRows CtorRows) (r : _root_.Sum Unit
       (core.result.Result Unit (error_ast.Error error.Diagnostic))),
-      inductive.check_block_closed_loop0 c input = ok r → r ≠ .inr (.Ok ()) := by
+      inductive.check_block_closed_loop0 c input = Result.ok r → r ≠ .inr (.Ok ()) := by
   partial_induct inductive.check_block_closed_loop0
   intro loop ih c r h hr
   subst hr
@@ -240,7 +240,7 @@ theorem check_block_closed_rules_err (input : parse.Input) (recs : alloc.vec.Vec
     ∀ (it : core.slice.iter.Iter env.Rule) (r : _root_.Sum Unit
       (core.result.Result Unit (error_ast.Error error.Diagnostic))),
       inductive.check_block_closed_loop1_loop0 it input recs i v i1 i2 i3 i4 i5 rules b i6 b1 b2 o v1 iter1 =
-        ok r → r ≠ .inr (.Ok ()) := by
+        Result.ok r → r ≠ .inr (.Ok ()) := by
   partial_induct inductive.check_block_closed_loop1_loop0
   intro loop ih it r h hr
   subst hr
@@ -256,7 +256,7 @@ theorem check_block_closed_rules_err (input : parse.Input) (recs : alloc.vec.Vec
 theorem check_block_closed_recs_err (input : parse.Input) (recs : alloc.vec.Vec inductive.Rec) :
     ∀ (it : core.slice.iter.Iter inductive.Rec) (r : _root_.Sum Unit
       (core.result.Result Unit (error_ast.Error error.Diagnostic))),
-      inductive.check_block_closed_loop1 it input recs = ok r → r ≠ .inr (.Ok ()) := by
+      inductive.check_block_closed_loop1 it input recs = Result.ok r → r ≠ .inr (.Ok ()) := by
   partial_induct inductive.check_block_closed_loop1
   intro loop ih it r h hr
   subst hr
@@ -287,7 +287,7 @@ constructors, and of exported recursors with their rule right-hand sides, are cl
 theorem check_block_closed_ok {input : parse.Input} {inds : Slice inductive.Ind}
     {ctors : Slice inductive.Ctor} {recs : inductive.BlockRecords}
     (hok : StoreOK input.t.u.levels input.t.scope)
-    (h : inductive.check_block_closed input inds ctors recs = ok (.Ok ())) :
+    (h : inductive.check_block_closed input inds ctors recs = Result.ok (.Ok ())) :
     (∀ ind ∈ inds.val, TermClosed input.t ind.d.ty) ∧ (∀ c ∈ ctors.val, TermClosed input.t c.d.ty) ∧
       ∀ rs, recs = .Export rs → ∀ rc ∈ rs.val, TermClosed input.t rc.d.ty ∧
         ∀ np ni nm nmin rules k ind, rc.d.kind = .Recursor np ni nm nmin rules k ind →

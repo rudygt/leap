@@ -1,3 +1,7 @@
+import Layered.Nbe.FieldExchange
+import Layered.Nbe.SupportSubst
+import Layered.Nbe.RawSupport
+import Layered.Nbe.NodeBridge
 import Layered.Nbe.Sound.ProjectionAndEtaRules
 
 /-!
@@ -1566,27 +1570,34 @@ private theorem fieldTele_castEnd_entry {ζ : Sigs} {E : Env ζ} {ℓ : Nat} {ι
       rintro _ _ rfl _ _ _ _ h; exact h
     exact htransport hqEq _ (by omega) (by omega) _ h3
 
-/-- Pure syntax (`Perm.TeleMatch`): if canonical field `splitFields (perm.toMeta j)` mentions
-ordinary field `m`, then `j_m := (perm.toLean m).val < j.val` AND `SrcFieldUsed dec sSort c j_m`. -/
-private theorem perm_teleMatch_earlier_used {ζ : Sigs} {E : Env ζ} {ι : IndSig}
+/-- If canonical field `splitFields (perm.toMeta j)` mentions ordinary field `m`, then `j_m := (perm.toLean m).val < j.val`
+AND `SrcFieldUsed dec sSort c j_m`: the support conversion of written field `j` places every mentioned positional field
+in its support, and a support field is used. -/
+private theorem perm_support_earlier_used {ζ : Sigs} {E : Env ζ} {ι : IndSig}
     {η : Head ζ (.inductive ι)} {sSort : Fin ι.nsorts} {c : Fin (ι.nctors sSort)}
-    {dec : IndBlockDecor E η}
-    (hTM : (dec.ctorPerm (.inl sSort) c).TeleMatch
-      ((((E.get η).block.ctors sSort c).fieldTele (E.get η).block η Level.param .var).castEnd (Nat.add_assoc ..))
-      (dec.srcFields (.inl sSort) c))
-    (j : Fin (ι.allCtorArity (.inl sSort) c)) :
+    {dec : IndBlockDecor E η} {nodes : Nat → Option (Leap.SessionTheory.NodeView Std.U32)} {t : Std.U32}
+    (hRU : ∀ (f : Nat) (_ : f < ι.allCtorArity (.inl sSort) c),
+      Leap.SessionTheory.RawUses Layered.Session.index nodes t ι.nparams f ↔
+        Leap.EndStatement.SrcFieldMentioned (dec.srcFields (.inl sSort) c) f)
+    (j : Fin (ι.allCtorArity (.inl sSort) c))
+    (hSC : Leap.SessionTheory.SupportConv Layered.Session.index E nodes t
+      ((E.get η).block.params ++ dec.srcFields (.inl sSort) c)
+      ((E.get η).block.params ++ Leap.SessionTheory.posFields E η (.inl sSort) c)
+      (dec.ctorPerm (.inl sSort) c) (ι.allCtorNfields (.inl sSort) c) j) :
     let perm := dec.ctorPerm (.inl sSort) c
     match splitFields (perm.toMeta j) with
     | .inl f =>
       ∀ (m : Fin (ι.ctors sSort c).nfields) (_ : m.val < f.val),
         (((E.get η).block.ctors sSort c).ordinary f).type.mentions ⟨ι.nparams + m.val, by omega⟩ = true →
         let jm := perm.toLean ⟨m.val, by have := m.isLt; dsimp only [IndSig.allCtorArity, IndSig.allCtorNfields, IndSig.allCtorNrecFields]; omega⟩
-        jm.val < j.val ∧ SrcFieldUsed dec sSort c jm.val
+        jm.val < j.val ∧ SrcFieldUsed dec sSort c jm.val ∧
+          (∀ hm' : m.val < (perm.toMeta j).val, (((E.get η).block.params ++ Leap.SessionTheory.posFields E η (.inl sSort) c).entry (p := ι.nparams + (perm.toMeta j).val) (Nat.zero_le _) (by have := (perm.toMeta j).isLt; omega)).mentions ⟨ι.nparams + m.val, by omega⟩ = true)
     | .inr r =>
       ∀ (m : Fin (ι.ctors sSort c).nfields),
         (Metalean.Checker.Value.recFieldBaseType E η sSort c r).mentions ⟨ι.nparams + m.val, by omega⟩ = true →
         let jm := perm.toLean ⟨m.val, by have := m.isLt; dsimp only [IndSig.allCtorArity, IndSig.allCtorNfields, IndSig.allCtorNrecFields]; omega⟩
-        jm.val < j.val ∧ SrcFieldUsed dec sSort c jm.val := by
+        jm.val < j.val ∧ SrcFieldUsed dec sSort c jm.val ∧
+          (∀ hm' : m.val < (perm.toMeta j).val, (((E.get η).block.params ++ Leap.SessionTheory.posFields E η (.inl sSort) c).entry (p := ι.nparams + (perm.toMeta j).val) (Nat.zero_le _) (by have := (perm.toMeta j).isLt; omega)).mentions ⟨ι.nparams + m.val, by omega⟩ = true) := by
   intro perm
   have hArity : ι.allCtorArity (.inl sSort) c = (ι.ctors sSort c).nfields + (ι.ctors sSort c).nrecFields := rfl
   have hHelper : ∀ (m : Fin (ι.ctors sSort c).nfields) (hm : m.val < (perm.toMeta j).val),
@@ -1594,42 +1605,21 @@ private theorem perm_teleMatch_earlier_used {ζ : Sigs} {E : Env ζ} {ι : IndSi
         ((((E.get η).block.ctors sSort c).fieldTele (E.get η).block η Level.param .var).castEnd (Nat.add_assoc ..))
         (by omega) (Nat.add_lt_add_left (perm.toMeta j).isLt ι.nparams)).mentions ⟨ι.nparams + m.val, by omega⟩ = true →
       let jm := perm.toLean ⟨m.val, by have := m.isLt; omega⟩
-      jm.val < j.val ∧ SrcFieldUsed dec sSort c jm.val := by
+      jm.val < j.val ∧ SrcFieldUsed dec sSort c jm.val ∧ (∀ hm' : m.val < (perm.toMeta j).val, (((E.get η).block.params ++ Leap.SessionTheory.posFields E η (.inl sSort) c).entry (p := ι.nparams + (perm.toMeta j).val) (Nat.zero_le _) (by have := (perm.toMeta j).isLt; omega)).mentions ⟨ι.nparams + m.val, by omega⟩ = true) := by
     intro m hm hment jm
-    have htm := hTM j
-    set incl₁ : Ren (ι.nparams + j.val) (ι.nparams + ι.allCtorArity (.inl sSort) c) :=
-      fun v => ⟨v.val, by have := v.isLt; have := j.isLt; omega⟩
-    set incl₂ : Ren (ι.nparams + (perm.toMeta j).val) (ι.nparams + ι.allCtorArity (.inl sSort) c) :=
-      fun v => ⟨v.val, by have := v.isLt; have := (perm.toMeta j).isLt; omega⟩
-    have hinj₁ : Function.Injective incl₁ := fun a b h => Fin.ext (by simpa [incl₁] using congrArg Fin.val h)
-    have hinj₂ : Function.Injective incl₂ := fun a b h => Fin.ext (by simpa [incl₂] using congrArg Fin.val h)
-    have hrenEq : perm.toRen (a := ι.nparams) (incl₂ ⟨ι.nparams + m.val, by omega⟩) =
-        ⟨ι.nparams + jm.val, by have := jm.isLt; omega⟩ := by
-      simp only [incl₂, Metalean.Checker.Value.Perm.toRen, Nat.not_lt.mpr (Nat.le_add_right _ _),
-        ↓reduceDIte, Nat.add_sub_cancel_left, jm]
-    have hmentR :
-        (((Metalean.Ctx.entry (p := ι.nparams + (perm.toMeta j).val)
+    obtain ⟨_, _, _, _, _, _, _, _, _, _, _, hτm, _⟩ := hSC
+    have hpos : ((E.get η).block.params ++ Leap.SessionTheory.posFields E η (.inl sSort) c).entry
+        (p := ι.nparams + (perm.toMeta j).val) (Nat.zero_le _) (by have := (perm.toMeta j).isLt; omega) =
+        Metalean.Ctx.entry (p := ι.nparams + (perm.toMeta j).val)
           ((((E.get η).block.ctors sSort c).fieldTele (E.get η).block η Level.param .var).castEnd (Nat.add_assoc ..))
-          (by omega) (Nat.add_lt_add_left (perm.toMeta j).isLt ι.nparams)).rename incl₂).rename perm.toRen).mentions
-          ⟨ι.nparams + jm.val, by have := jm.isLt; omega⟩ = true := by
-      rw [← hrenEq, (mentions_rename_inj _ perm.toRen (perm_toRen_injective perm)).1,
-        (mentions_rename_inj _ incl₂ hinj₂).1]
-      exact hment
-    rw [← htm] at hmentR
-    have hjmLt : jm.val < j.val := by
-      by_contra hge
-      have hnot : ∀ v : Var (ι.nparams + j.val), incl₁ v ≠ ⟨ι.nparams + jm.val, by have := jm.isLt; omega⟩ := by
-        intro v hv
-        have := congrArg Fin.val hv; dsimp only [incl₁] at this; have := v.isLt; omega
-      rw [(mentions_rename_inj _ incl₁ hinj₁).2 _ hnot] at hmentR
-      cases hmentR
-    have hmentL : (Metalean.Ctx.entry (p := ι.nparams + j.val) (dec.srcFields (.inl sSort) c)
-        (by omega) (by omega)).mentions ⟨ι.nparams + jm.val, by omega⟩ = true := by
-      have h1 : (⟨ι.nparams + jm.val, by have := jm.isLt; omega⟩ : Var (ι.nparams + ι.allCtorArity (.inl sSort) c)) =
-          incl₁ ⟨ι.nparams + jm.val, by omega⟩ := rfl
-      rw [h1, (mentions_rename_inj _ incl₁ hinj₁).1] at hmentR
-      exact hmentR
-    exact ⟨hjmLt, j.val, j.isLt, hjmLt, hmentL⟩
+          (by omega) (Nat.add_lt_add_left (perm.toMeta j).isLt ι.nparams) := by
+      rw [Ctx.entry_append_right _ _ (by omega) (by omega) (by omega)]
+      rfl
+    have hmentP : (((E.get η).block.params ++ Leap.SessionTheory.posFields E η (.inl sSort) c).entry
+        (p := ι.nparams + (perm.toMeta j).val) (Nat.zero_le _) (by have := (perm.toMeta j).isLt; omega)).mentions
+        ⟨ι.nparams + m.val, by omega⟩ = true := by rw [hpos]; exact hment
+    obtain ⟨hlt, -, huse, -⟩ := hτm m.val hm m.isLt hmentP
+    exact ⟨hlt, (hRU _ (by have := jm.isLt; omega)).mp huse, fun _ => hmentP⟩
   have hfe := fieldTele_castEnd_entry (E := E) η sSort c Level.param (perm.toMeta j)
   dsimp only [splitFields]
   by_cases hlt : (perm.toMeta j).val < (ι.ctors sSort c).nfields
@@ -1924,6 +1914,42 @@ private theorem typeEq_defeq_at_pt {ζ : Sigs} {E : Env ζ} {ℓ n : Nat}
     exact h1.trans (ih2 h1.right)
 
 /-- Branch 2 (`Prop`-level structure) of `sound_projType`. -/
+private theorem wkClosed_mentions_false_pt {ζ : Sigs} {ℓ : Nat} (e : Expr ζ ℓ 0) :
+    ∀ {n : Nat} (v : Var n), (e.wkClosed (n := n)).mentions v = false
+  | 0, v => v.elim0
+  | n + 1, v => by
+    have hinj : Function.Injective (Ren.wkFrom (n := n) n) := fun a b h => by
+      have := congrArg Fin.val h
+      simp [Ren.wkFrom, a.isLt, b.isLt] at this
+      exact Fin.ext this
+    change ((e.wkClosed (n := n)).rename (Ren.wkFrom n)).mentions v = false
+    by_cases hv : v.val < n
+    · have hw : Ren.wkFrom n ⟨v.val, hv⟩ = v := by
+        apply Fin.ext; simp [Ren.wkFrom, hv]
+      rw [← hw, (mentions_rename_inj _ _ hinj).1]
+      exact wkClosed_mentions_false_pt e _
+    · exact (mentions_rename_inj _ _ hinj).2 v (fun u h => by
+        have := congrArg Fin.val h
+        simp [Ren.wkFrom, u.isLt] at this
+        omega)
+
+private theorem apps_mentions_false_pt {ζ : Sigs} {ℓ n : Nat} (v : Var n) :
+    ∀ {k : Nat} (e : Expr ζ ℓ n) (args : Fin k → Expr ζ ℓ n),
+      e.mentions v = false → (∀ i, (args i).mentions v = false) → (e.apps args).mentions v = false
+  | 0, e, args, he, _ => by simpa using he
+  | k + 1, e, args, he, ha => by
+    rw [Expr.apps_last]
+    simp only [Expr.mentions, apps_mentions_false_pt v e _ he (fun i => ha _), ha, Bool.or_self]
+
+private theorem apps_wk_pt {ζ : Sigs} {ℓ n : Nat} :
+    ∀ {k : Nat} (e : Expr ζ ℓ n) (args : Fin k → Expr ζ ℓ n),
+      (e.apps args).wk = e.wk.apps (fun i => (args i).wk)
+  | 0, e, args => by simp
+  | k + 1, e, args => by
+    rw [Expr.apps_last, Expr.apps_last]
+    change Expr.app ((e.apps fun i => args i.castSucc).wk) (args (Fin.last k)).wk = _
+    rw [apps_wk_pt]
+
 private theorem sound_projType_prop {W : World} {g : GenContextC} {Δ : Ctx}
     {gr : Grade} {s st : CVal} {n : Std.U32} {i : Nat} {τ : CVal}
     {ls : List Lvl} {cs : nbe.Class} {sargs : List CVal}
@@ -1978,13 +2004,6 @@ private theorem sound_projType_prop {W : World} {g : GenContextC} {Δ : Ctx}
     (htyDen : ExprDenotes L.E .all L.B L.nodes L.srcLevels cd.params hndC .nil (fun _ => none) cd.ty ty₀)
     (htyPT : ExprProjTeleOK L.E L.B L.nodes cd.ty ty₀)
     (hlvLenC : lvList.length = cd.params.length)
-    (hTeleMatch0 : ∀ c' : Fin (ι.nctors sSort),
-      (dec.ctorPerm (.inl sSort) c').TeleMatch
-        ((((L.E.get η).block.ctors sSort c').fieldTele (L.E.get η).block η Level.param .var).castEnd (Nat.add_assoc ..))
-        (dec.srcFields (.inl sSort) c'))
-    (hTeleMatch : (dec.ctorPerm (.inl sSort) c).TeleMatch
-      ((((L.E.get η).block.ctors sSort c).fieldTele (L.E.get η).block η lsFun .var).castEnd (Nat.add_assoc ..))
-      ((dec.srcFields (.inl sSort) c){lsFun}))
     (hctorInfo : ∀ ind np nf, cd.kind = .Constructor ind np nf →
       ∃ (ι₂ : IndSig) (η₂ : Head L.ζ (.inductive ι₂)) (sSort₂ : Fin ι₂.nsorts)
         (c₂ : Fin (ι₂.nctors sSort₂)) (occI₂ : Occurrence),
@@ -1996,13 +2015,8 @@ private theorem sound_projType_prop {W : World} {g : GenContextC} {Δ : Ctx}
           ∀ (hi₂ : IsEmpty (Fin (ι₂.nindices sSort₂))) (dec₂ : IndBlockDecor L.E η₂),
           L.B.indDecor η₂ = some dec₂ →
           ∃ (hEq : ι₂.nlevels = cd.params.length),
-            let ret : Expr L.ζ ι₂.nlevels (ι₂.nparams + ι₂.allCtorArity (.inl sSort₂) c₂) :=
-              .ind η₂ sSort₂ Level.param (fun p => .var ⟨p.val, by omega⟩) hi₂.elim
-            ty₀ = hEq ▸ ((L.E.get η₂).block.params ++ dec₂.srcFields (.inl sSort₂) c₂).pi ret ∧
-            ∀ (f : Nat) (_ : f < ι₂.allCtorArity (.inl sSort₂) c₂) (b : Std.U32),
-              PiBodyAt L.nodes cd.ty (ι₂.nparams + f) b →
-              SrcFieldUsed dec₂ sSort₂ c₂ f →
-              ¬ NodesAvoids L.nodes b 0))
+            Leap.SessionTheory.WrittenCtorTele Layered.Session.index L.E η₂ (Layered.Session.tableT L.B)
+              (Layered.Session.nodesV L.nodes) cd.ty sSort₂ c₂ hi₂ dec₂ (hEq ▸ ty₀)))
     (hT1Rep : RepC W L Γ ρ T1 T1')
     (hT1_eq : L.E[Γ] ⊢ T1' ≡
       (((dec.srcFields (.inl sSort) c){lsFun}).pi
@@ -2081,11 +2095,12 @@ private theorem sound_projType_prop {W : World} {g : GenContextC} {Δ : Ctx}
   obtain ⟨ι₂, η₂, sSort₂, c₂, occI₂, hrcC2, _, _, _, _, hPropInfo⟩ :=
     hctorInfo cind cnp cnf hcdKind
   cases hrcC2
-  obtain ⟨hLvEq, hty₀Eq, hUsedNoAvoid⟩ := hPropInfo hlv0 hc_uniq hi dec hdec
-  let ret₀ : Expr L.ζ ι.nlevels (ι.nparams + arity) :=
-    .ind η sSort Level.param (fun p => .var ⟨p.val, by omega⟩) hi.elim
-  let Θ₀ : Metalean.Ctx L.ζ ι.nlevels 0 (ι.nparams + arity) :=
-    (L.E.get η).block.params ++ dec.srcFields (.inl sSort) c
+  obtain ⟨hLvEq, hwct⟩ := hPropInfo hlv0 hc_uniq hi dec hdec
+  obtain ⟨Pw, ret₀, hty₀Eq, -, -, -, -, ⟨hdI, hhdI, hret₀⟩, hRawUses, hSupp⟩ := hwct
+  have hRawUsesF : ∀ (f : Nat) (_ : f < arity),
+      Leap.SessionTheory.RawUses Layered.Session.index (Layered.Session.nodesV L.nodes) cd.ty ι.nparams f ↔
+        SrcFieldUsed dec sSort c f := hRawUses
+  let Θ₀ : Metalean.Ctx L.ζ ι.nlevels 0 (ι.nparams + arity) := Pw ++ dec.srcFields (.inl sSort) c
   -- Subcase `arity = 0`: `T1' ≡ .ind ...`, contradicts `IsPi P`!
   by_cases harity0 : arity = 0
   · let Post0 : Expr L.ζ L.ps.length m → Prop := fun A =>
@@ -2139,7 +2154,10 @@ private theorem sound_projType_prop {W : World} {g : GenContextC} {Δ : Ctx}
     -- Transport `htyDen`, `htyPT`, `Θ₀`, `ret₀` across `hLvEq : ι.nlevels = cd.params.length`
     let Θc : Metalean.Ctx L.ζ cd.params.length 0 (ι.nparams + arity) := hLvEq ▸ Θ₀
     let retc : Expr L.ζ cd.params.length (ι.nparams + arity) := hLvEq ▸ ret₀
-    have htyEqC : ty₀ = Θc.pi retc := hty₀Eq.trans (cast_ctx_pi_pt hLvEq Θ₀ ret₀)
+    have hback : ∀ (n : Nat) (h' : ι.nlevels = n) (e : Expr L.ζ n 0) (x : Expr L.ζ ι.nlevels 0),
+        (h' ▸ e : Expr L.ζ ι.nlevels 0) = x → e = (h' ▸ x : Expr L.ζ n 0) := by
+      rintro _ rfl e x he; exact he
+    have htyEqC : ty₀ = Θc.pi retc := (hback _ hLvEq ty₀ _ hty₀Eq).trans (cast_ctx_pi_pt hLvEq Θ₀ ret₀)
     have hdenC' : ExprDenotes L.E .all L.B L.nodes L.srcLevels cd.params hndC .nil (fun _ => none) cd.ty (Θc.pi retc) :=
       htyEqC ▸ htyDen
     have hptC' : ExprProjTeleOK L.E L.B L.nodes cd.ty (Θc.pi retc) :=
@@ -2163,8 +2181,8 @@ private theorem sound_projType_prop {W : World} {g : GenContextC} {Δ : Ctx}
         rw [hΘEq, hretEq, hps_raw_eq]
       rwa [h1] at hT1RepRaw
     -- Helper: `ΘL = params{lsFun} ++ srcF`
-    have hΘL_eq : ΘL = (L.E.get η).block.params{lsFun} ++ srcF := by
-      change Ctx.instL lsFun ((L.E.get η).block.params ++ dec.srcFields (.inl sSort) c) = _
+    have hΘL_eq : ΘL = Pw{lsFun} ++ srcF := by
+      change Ctx.instL lsFun (Pw ++ dec.srcFields (.inl sSort) c) = _
       exact Ctx.instL_append lsFun _ _
     -- Partial substitution invariant `State f sub`:
     let State : (f : Nat) → f ≤ arity → Subst L.ζ L.ps.length (ι.nparams + f) m → Prop :=
@@ -2210,8 +2228,51 @@ private theorem sound_projType_prop {W : World} {g : GenContextC} {Δ : Ctx}
           (L.E[Γ] ⊢ (ΘL.entry (p := ι.nparams + f) (by omega) (by omega)).subst sub ≡
             (Metalean.Checker.Value.canonicalProjMotive L.E η (Head.here.map L.pre.sigs) sSort c hi lsFun
               ps_raw fIdx).inst s' : .sort u_f) := by
-      intro f hf sub hSt fIdx
-      have hEar := perm_teleMatch_earlier_used (hTeleMatch0 c) ⟨f, hf⟩
+      intro f
+      induction f using Nat.strong_induction_on with
+      | _ f ihf =>
+      intro hf sub hSt fIdx
+      have hEar := perm_support_earlier_used hRawUsesF ⟨f, hf⟩ (hSupp ⟨f, hf⟩)
+      -- The written domain of `f` read through `sub` is its positional domain read through the support.
+      obtain ⟨ρ, hρp, hρm, hConv⟩ := Layered.Nbe.supportConv_subst (hSupp ⟨f, hf⟩) lsFun sub (fun v hv => by
+        rw [Layered.Nbe.support_prefix_get, Expr.instL_rename, Expr.rename_subst]
+        have hvlt := v.isLt
+        by_cases hvp : v.val < ι.nparams
+        · have hv := hvp
+          have hsv : sub v = ps_raw ⟨v.val, hv⟩ := hSt.1 ⟨v.val, hv⟩
+          have hpv := hps_wf ⟨v.val, hv⟩
+          rw [Ctx.get_eq_entry_rename _ _ v.val hv rfl, ← Ctx.entry_instL, Expr.rename_subst] at hpv
+          rw [Ctx.entry_append_left _ _ (Nat.zero_le _) hv, hsv]
+          convert hpv using 2
+          funext w
+          exact hSt.1 ⟨w.val, by omega⟩
+        · have hv := hv.resolve_left hvp
+          have hjf : v.val - ι.nparams < f := Layered.Nbe.rawSupport_lt hv
+          have hvj : v.val = ι.nparams + (v.val - ι.nparams) := by omega
+          have hused : SrcFieldUsed dec sSort c (v.val - ι.nparams) :=
+            (hRawUsesF _ (by omega)).mp (Layered.Nbe.rawUses_of_rawSupport hv)
+          obtain ⟨v_j, _, hsubJ⟩ := hSt.2 (v.val - ι.nparams) hjf (by omega) hused
+          let sub_j : Subst L.ζ L.ps.length (ι.nparams + (v.val - ι.nparams)) m :=
+            fun w => sub ⟨w.val, by omega⟩
+          have hSt_j : State (v.val - ι.nparams) (by omega) sub_j :=
+            ⟨fun q => hSt.1 q, fun j' hj' hja hu => hSt.2 j' (by omega) hja hu⟩
+          obtain ⟨_, _, _, _, hDj⟩ := ihf (v.val - ι.nparams) hjf (by omega) hSt_j
+          have hty := Defeq.defeqDF hDj.symm hsubJ.left
+          have hvEq : v = ⟨ι.nparams + (v.val - ι.nparams), by omega⟩ := Fin.ext hvj
+          have hEntJ : ΘL.entry (p := ι.nparams + (v.val - ι.nparams)) (by omega) (by omega) =
+              ((((L.E.get η).block.params ++ dec.srcFields (.inl sSort) c).entry (p := v.val) (Nat.zero_le _)
+                (by omega)){lsFun}).rename (fun w : Var v.val => ⟨w.val, by omega⟩) := by
+            rw [hΘL_eq, Ctx.entry_append_right _ _ (by omega) (by omega) (by omega),
+              Ctx.entry_append_right _ _ (by omega) (by omega) (by omega), Ctx.entry_instL]
+            have hcast : ∀ {p₁ p₂ : Nat} (heq : p₁ = p₂) (h1 : ι.nparams ≤ p₁) (h2 : p₁ < ι.nparams + arity),
+                (srcF.entry (p := p₁) h1 h2) =
+                  (srcF.entry (p := p₂) (heq ▸ h1) (heq ▸ h2)).rename (fun w : Var p₂ => ⟨w.val, by omega⟩) := by
+              rintro _ _ rfl _ _; exact (Expr.rename_id _).symm
+            exact hcast hvj.symm (by omega) (by omega)
+          rw [hEntJ, Expr.rename_subst] at hty
+          convert hty using 2
+          funext w
+          rfl)
       have hArity : arity = (ι.ctors sSort c).nfields + (ι.ctors sSort c).nrecFields := rfl
       -- Build `hearlier` for `propProjMotiveOK` and `GenericProjOK.mk_of_earlier`!
       have hordGP : ∀ (j : Fin (ι.ctors sSort c).nfields)
@@ -2234,8 +2295,14 @@ private theorem sound_projType_prop {W : World} {g : GenContextC} {Δ : Ctx}
         rw [hsf_j] at hGP_j hsub_j
         have hvEq : v_j = (((L.E.get η).block.ctors sSort c).ordinary j).level{lsFun} := by
           cases hGP_j with
-          | inl _ _ _ hmotive_j _ hearl_j =>
-            have hm2 := hL.propProjMotiveOK η sSort c hi lsFun (.inl j) hlv0 hc_uniq hearl_j
+          | inl _ _ _ hmotive_j _ _ =>
+            let sub_m : Subst L.ζ L.ps.length (ι.nparams + jm.val) m := fun w => sub ⟨w.val, by omega⟩
+            have hSt_m : State jm.val (by omega) sub_m :=
+              ⟨fun q => hSt.1 q, fun j' hj' hja hu => hSt.2 j' (by omega) hja hu⟩
+            obtain ⟨u_m, hmot_m, hu_m, -⟩ := ihf jm.val hjmLt jm.isLt hSt_m
+            have hjmM : (⟨jm.val, jm.isLt⟩ : Fin arity) = jm := rfl
+            simp only [hjmM, hsf_j] at hmot_m hu_m
+            have hm2 := hu_m ▸ hmot_m
             have hΓ₀ := generic_ctx_wf_pt (η := η) L.hE lsFun
             have hind₀ : L.E[(L.E.get η).block.params{lsFun}] ⊢ .ind η sSort lsFun Subst.id hi.elim :
                 .sort (L.E.get η).block.level{lsFun} :=
@@ -2245,21 +2312,73 @@ private theorem sound_projType_prop {W : World} {g : GenContextC} {Δ : Ctx}
         subst hvEq
         exact ⟨hGP_j, hsub_j⟩
       -- First get `u_f`, `hmotive`, `hearlier` from `hL.propProjMotiveOK`!
-      have hPM := hL.propProjMotiveOK η sSort c hi lsFun fIdx hlv0 hc_uniq
-      -- Prove `(ΘL.entry (a + f)).subst sub ≡ (canonicalProjMotive ...).inst s'` using `Perm.TeleMatch`!
-      have hEntrySrc : ΘL.entry (p := ι.nparams + f) (by omega) (by omega) =
-          srcF.entry (p := ι.nparams + f) (by omega) (by omega) := by
-        rw [hΘL_eq]
-        exact Ctx.entry_append_right _ _ (by omega) (by omega) (by omega)
-      -- Extend `sub` to `subFull : Subst L.ζ L.ps.length (ι.nparams + arity) m`
-      let subFull : Subst L.ζ L.ps.length (ι.nparams + arity) m := fun v =>
-        if hv : v.val < ι.nparams + f then sub ⟨v.val, hv⟩ else .sort .zero
-      have hsubAgree : (srcF.entry (p := ι.nparams + f) (by omega) (by omega)).subst sub =
-          ((srcF.entry (p := ι.nparams + f) (by omega) (by omega)).rename
-            (fun v : Fin (ι.nparams + f) => (⟨v.val, by have := v.isLt; omega⟩ : Fin (ι.nparams + arity)))).subst subFull := by
-        rw [Expr.rename_subst]
-        congr 1; funext v; simp [Subst.precomp, subFull, v.isLt]
-      rw [hEntrySrc, hsubAgree, hTeleMatch ⟨f, hf⟩, Expr.rename_subst, Expr.rename_subst]
+      have hPM := hL.propProjMotiveOK η dec hdec sSort c hi lsFun ⟨f, hf⟩ hlv0 hc_uniq
+      dsimp only at hPM
+      simp only [show dec.ctorPerm (.inl sSort) c = perm from rfl,
+        show splitFields (perm.toMeta ⟨f, hf⟩) = fIdx from rfl] at hPM
+      -- The earlier written fields a later one mentions have their projection certificates.
+      have hearlD : ∀ (j : Nat) (hjg : j < f) (f' : Fin (ι.ctors sSort c).nfields),
+          splitFields (perm.toMeta ⟨j, by omega⟩) = .inl f' →
+          Leap.EndStatement.SrcFieldMentioned (dec.srcFields (.inl sSort) c) j →
+          Metalean.Checker.Value.GenericProjOK L.E η (Head.here.map L.pre.sigs) sSort c hi lsFun
+            ((((L.E.get η).block.ctors sSort c).ordinary f').level{lsFun}) (.inl f') := by
+        intro j hjg f' hsplit hment
+        have hmeta : perm.toMeta ⟨j, by omega⟩ = ⟨f'.val, by have := f'.isLt; omega⟩ := by
+          dsimp only [splitFields] at hsplit
+          split at hsplit
+          · rename_i hlt
+            simp only [Sum.inl.injEq] at hsplit
+            exact Fin.ext (by rw [← hsplit])
+          · cases hsplit
+        have hlean : perm.toLean ⟨f'.val, by have := f'.isLt; omega⟩ = ⟨j, by omega⟩ := by
+          rw [← hmeta]; exact perm.left_inv _
+        exact (hordGP f' ⟨by rw [hlean]; exact hjg, by rw [hlean]; exact hment⟩).1
+      -- Identify the two sides of the support conversion with the written telescope and the canonical fields.
+      have hPWEnt : (((L.E.get η).block.params ++ dec.srcFields (.inl sSort) c).entry (p := ι.nparams + f)
+          (Nat.zero_le _) (by omega)){lsFun} = ΘL.entry (p := ι.nparams + f) (by omega) (by omega) := by
+        rw [hΘL_eq, Ctx.entry_append_right _ _ (by omega) (by omega) (by omega),
+          Ctx.entry_append_right _ _ (by omega) (by omega) (by omega), Ctx.entry_instL]
+      have hPosEnt : (((L.E.get η).block.params ++ Leap.SessionTheory.posFields L.E η (.inl sSort) c).entry
+          (p := ι.nparams + (perm.toMeta ⟨f, hf⟩).val) (Nat.zero_le _)
+          (by have := (perm.toMeta ⟨f, hf⟩).isLt; omega)){lsFun} =
+          Metalean.Ctx.entry (p := ι.nparams + (perm.toMeta ⟨f, hf⟩).val)
+            ((((L.E.get η).block.ctors sSort c).fieldTele (L.E.get η).block η lsFun .var).castEnd (Nat.add_assoc ..))
+            (by omega) (Nat.add_lt_add_left (perm.toMeta ⟨f, hf⟩).isLt ι.nparams) := by
+        rw [Ctx.entry_append_right _ _ (by omega) (by omega) (by omega), Ctx.entry_instL,
+          Layered.Nbe.posFields_instL]
+      rw [hPWEnt, hPosEnt] at hConv
+      have hToConv : ∀ (u_f : Level L.ps.length) {T : Expr L.ζ L.ps.length m},
+          (L.E[Γ] ⊢ (Metalean.Ctx.entry (p := ι.nparams + (perm.toMeta ⟨f, hf⟩).val)
+            ((((L.E.get η).block.ctors sSort c).fieldTele (L.E.get η).block η lsFun .var).castEnd (Nat.add_assoc ..))
+            (by omega) (Nat.add_lt_add_left (perm.toMeta ⟨f, hf⟩).isLt ι.nparams)).subst ρ ≡ T : .sort u_f) →
+          L.E[Γ] ⊢ (ΘL.entry (p := ι.nparams + f) (by omega) (by omega)).subst sub ≡ T : .sort u_f :=
+        fun u_f T h => (typeEq_defeq_at_pt L.hE hΓ hConv.symm h.left).symm.trans h
+      have hρP' : ∀ (p : Fin ι.nparams) (w : Var (ι.nparams + (perm.toMeta ⟨f, hf⟩).val)), w.val = p.val →
+          ∃ Tv, L.E[Γ] ⊢ ps_raw p ≡ ρ w : Tv := by
+        intro p w hw
+        have h1 : ρ w = ps_raw p := (hρp w (by omega)).trans (by
+          have := hSt.1 p
+          convert this using 2
+          exact Fin.ext hw)
+        rw [h1]
+        exact ⟨_, hps_raw p⟩
+      have hρF' : ∀ (j : Nat) (hj : j < (perm.toMeta ⟨f, hf⟩).val) (hjn : j < (ι.ctors sSort c).nfields),
+          ((((L.E.get η).block.params ++ Leap.SessionTheory.posFields L.E η (.inl sSort) c).entry
+            (p := ι.nparams + (perm.toMeta ⟨f, hf⟩).val) (Nat.zero_le _)
+            (by have := (perm.toMeta ⟨f, hf⟩).isLt; omega)).mentions ⟨ι.nparams + j, by omega⟩ = true) →
+          ∀ (e T : Expr L.ζ L.ps.length m),
+            (∀ (hlt : (perm.toLean ⟨j, by have := (perm.toMeta ⟨f, hf⟩).isLt; omega⟩).val < f),
+              L.E[Γ] ⊢ sub ⟨ι.nparams + (perm.toLean ⟨j, by have := (perm.toMeta ⟨f, hf⟩).isLt; omega⟩).val, by omega⟩ ≡
+                e : T) →
+          ∀ (w : Var (ι.nparams + (perm.toMeta ⟨f, hf⟩).val)), w.val = ι.nparams + j →
+            ∃ Tv, L.E[Γ] ⊢ e ≡ ρ w : Tv := by
+        intro j hj hjn hm e T hsubJ w hw
+        obtain ⟨hlt, -, hρ⟩ := hρm j hj hjn hm
+        have h1 : ρ w = sub ⟨ι.nparams + (perm.toLean ⟨j, by have := (perm.toMeta ⟨f, hf⟩).isLt; omega⟩).val,
+            Nat.add_lt_add_left hlt _⟩ :=
+          (congrArg ρ (Fin.ext hw)).trans hρ
+        rw [h1]
+        exact ⟨_, (hsubJ hlt).symm⟩
       -- Now rewrite `fieldTele.castEnd.entry (a + perm.toMeta f)` via `fieldTele_castEnd_entry`!
       have hfe := fieldTele_castEnd_entry (E := L.E) η sSort c lsFun (perm.toMeta ⟨f, hf⟩)
       -- General helper: substitute `(ps_raw, s')` into `hmotive`!
@@ -2295,18 +2414,19 @@ private theorem sound_projType_prop {W : World} {g : GenContextC} {Δ : Ctx}
         subst hfdVal
         dsimp only at hEar
         rw [show splitFields (perm.toMeta ⟨f, hf⟩) = fIdx from rfl, hfIdx] at hEar
-        rw [hfIdx] at hPM
+        have hPMf := hPM
+        rw [hfIdx] at hPMf
         have hearl : ∀ (j : Fin (ι.ctors sSort c).nfields) (hjf : j.val < (perm.toMeta ⟨f, hf⟩).val),
             ((((L.E.get η).block.ctors sSort c).ordinary ⟨(perm.toMeta ⟨f, hf⟩).val, hltM⟩).type.mentions
               ⟨ι.nparams + j.val, Nat.add_lt_add_left hjf ι.nparams⟩ = true) →
             Metalean.Checker.Value.GenericProjOK L.E η (Head.here.map L.pre.sigs) sSort c hi lsFun
               (((L.E.get η).block.ctors sSort c).ordinary j).level{lsFun} (.inl j) := by
           intro j hltj hment
-          exact (hordGP j (hEar j hltj hment)).1
-        have hmotive := hPM hearl
+          exact (hordGP j ⟨(hEar j hltj hment).1, (hEar j hltj hment).2.1⟩).1
+        have hmotive := hPMf hearlD
         have hMotiveInst := hsubstMotive _ (by simpa [hfIdx] using hmotive)
         rw [hfIdx] at hMotiveInst
-        refine ⟨_, hmotive, rfl, hearl, ?_⟩
+        refine ⟨_, hmotive, rfl, hearl, hToConv _ ?_⟩
         -- Equate `(canonicalOrdProjMotive ...).inst s'` with `((ordinary fd).type{lsFun}).subst _` via `subst_congr_of_mentions`!
         have hfe' : Metalean.Ctx.entry (p := ι.nparams + (perm.toMeta ⟨f, hf⟩).val)
             ((((L.E.get η).block.ctors sSort c).fieldTele (L.E.get η).block η lsFun .var).castEnd (Nat.add_assoc ..))
@@ -2345,22 +2465,14 @@ private theorem sound_projType_prop {W : World} {g : GenContextC} {Δ : Ctx}
         cases v using Fin.addCases with
         | left p =>
           simp only [Fin.append_left]
-          simp only [Subst.precomp, Metalean.Checker.Value.Perm.toRen, Fin.val_castAdd, p.isLt,
-            ↓reduceDIte, subFull, show p.val < ι.nparams + f by omega, hSt.1 p]
-          exact ⟨_, hps_raw p⟩
+          exact hρP' p _ (by simp)
         | right j =>
           have hment : (((L.E.get η).block.ctors sSort c).ordinary ⟨(perm.toMeta ⟨f, hf⟩).val, hltM⟩).type.mentions
               ⟨ι.nparams + j.val, Nat.add_lt_add_left j.isLt ι.nparams⟩ = true := by simpa [Fin.natAdd] using hv
-          have hE' : (let jm := perm.toLean ⟨j.val, by have := j.isLt; omega⟩; jm.val < f ∧ SrcFieldUsed dec sSort c jm.val) :=
-            hEar (j.castLE hltM.le) j.isLt hment
-          have hsubJ := (hordGP (j.castLE hltM.le) hE').2
-          have hltSub : ι.nparams + ((dec.ctorPerm (.inl sSort) c).toLean ⟨j.val, by have := j.isLt; omega⟩).val < ι.nparams + f :=
-            Nat.add_lt_add_left hE'.1 ι.nparams
+          have hE' := hEar (j.castLE hltM.le) j.isLt hment
+          have hsubJ := (hordGP (j.castLE hltM.le) ⟨hE'.1, hE'.2.1⟩).2
           simp only [Fin.append_right, hment, ↓reduceIte]
-          simp only [Subst.precomp, Metalean.Checker.Value.Perm.toRen, Fin.val_natAdd,
-            Nat.not_lt.mpr (Nat.le_add_right ι.nparams j.val), ↓reduceDIte,
-            Nat.add_sub_cancel_left, subFull, hltSub]
-          exact ⟨_, hsubJ.symm⟩
+          exact hρF' j.val j.isLt (by omega) (hE'.2.2 j.isLt) _ _ (fun _ => hsubJ) _ (by simp)
       | inr r =>
         have hgeM : ¬ ((perm.toMeta ⟨f, hf⟩).val < (ι.ctors sSort c).nfields) := by
           dsimp only [fIdx, splitFields] at hfIdx
@@ -2382,11 +2494,11 @@ private theorem sound_projType_prop {W : World} {g : GenContextC} {Δ : Ctx}
             Metalean.Checker.Value.GenericProjOK L.E η (Head.here.map L.pre.sigs) sSort c hi lsFun
               (((L.E.get η).block.ctors sSort c).ordinary j).level{lsFun} (.inl j) := by
           intro j hment
-          exact (hordGP j (hEar j hment)).1
-        obtain ⟨u_r, hmotive⟩ := hPM hearl
+          exact (hordGP j ⟨(hEar j hment).1, (hEar j hment).2.1⟩).1
+        obtain ⟨u_r, hmotive⟩ := hPM hearlD
         have hMotiveInst := hsubstMotive u_r (by simpa [hfIdx] using hmotive)
         rw [hfIdx] at hMotiveInst
-        refine ⟨u_r, hmotive, trivial, hearl, ?_⟩
+        refine ⟨u_r, hmotive, trivial, hearl, hToConv u_r ?_⟩
         have hfe' : Metalean.Ctx.entry (p := ι.nparams + (perm.toMeta ⟨f, hf⟩).val)
             ((((L.E.get η).block.ctors sSort c).fieldTele (L.E.get η).block η lsFun .var).castEnd (Nat.add_assoc ..))
             (Nat.le_add_right _ _) (Nat.add_lt_add_left (perm.toMeta ⟨f, hf⟩).isLt ι.nparams) =
@@ -2427,34 +2539,56 @@ private theorem sound_projType_prop {W : World} {g : GenContextC} {Δ : Ctx}
         rw [Expr.mentions_instL] at hv
         cases v using Fin.addCases with
         | left p =>
-          simp only [Fin.append_left]
-          simp only [Subst.precomp, Ren.wkN, Metalean.Checker.Value.Perm.toRen,
-            Fin.val_castAdd, p.isLt, ↓reduceDIte,
-            subFull, show p.val < ι.nparams + f by omega, hSt.1 p]
-          exact ⟨_, hps_raw p⟩
+          simp only [Fin.append_left, Subst.precomp]
+          exact hρP' p _ (by simp [Ren.wkN])
         | right j =>
           have hment : (Metalean.Checker.Value.recFieldBaseType L.E η sSort c r₀).mentions
               ⟨ι.nparams + j.val, by omega⟩ = true := by simpa [Fin.natAdd] using hv
-          have hE' : (let jm := perm.toLean ⟨j.val, by have := j.isLt; omega⟩; jm.val < f ∧ SrcFieldUsed dec sSort c jm.val) :=
-            hEar j hment
-          have hsubJ := (hordGP j hE').2
-          have hltSub : ι.nparams + ((dec.ctorPerm (.inl sSort) c).toLean ⟨j.val, by have := j.isLt; omega⟩).val < ι.nparams + f :=
-            Nat.add_lt_add_left hE'.1 ι.nparams
-          simp only [Fin.append_right, hment, ↓reduceIte]
-          simp only [Subst.precomp, Ren.wkN, Metalean.Checker.Value.Perm.toRen,
-            Fin.val_castAdd, Fin.val_natAdd,
-            Nat.not_lt.mpr (Nat.le_add_right ι.nparams j.val), ↓reduceDIte,
-            Nat.add_sub_cancel_left, subFull, hltSub]
-          exact ⟨_, hsubJ.symm⟩
-    -- Helper: `retL.subst sub = .ind η sSort lsFun ps_raw hi.elim` for any `State arity sub`!
-    have hretL_sub : ∀ (sub : Subst L.ζ L.ps.length (ι.nparams + arity) m),
-        (∀ p : Fin ι.nparams, sub ⟨p.val, by have := p.isLt; omega⟩ = ps_raw p) →
-        retL.subst sub = .ind η sSort lsFun ps_raw hi.elim := by
-      intro sub hpsS
-      simp only [retL, ret₀, InstLevel.inst, Expr.instL, Expr.subst]
+          have hE' := hEar j hment
+          have hsubJ := (hordGP j ⟨hE'.1, hE'.2.1⟩).2
+          simp only [Fin.append_right, hment, ↓reduceIte, Subst.precomp]
+          have hjM : j.val < (perm.toMeta ⟨f, hf⟩).val := Nat.lt_of_lt_of_le j.isLt (Nat.le_of_not_lt hgeM)
+          exact hρF' j.val hjM j.isLt (hE'.2.2 hjM) _ _ (fun _ => hsubJ) _ (by simp [Ren.wkN])
+    -- The written terminal is the former's head term applied to the parameter variables.
+    have hdI_eq : hdI = (Metalean.Checker.Value.indHeadSpec L.E η sSort Level.param).term := by
+      simp only [Leap.SessionTheory.denoteCoord, Option.map_eq_some_iff] at hhdI
+      obtain ⟨ls0, hls0, rfl⟩ := hhdI
+      have hls : ls0 = Level.param := by
+        unfold Leap.EndStatement.listToFinFun at hls0
+        simp only [List.length_map, List.length_finRange, ↓reduceDIte, Option.some.injEq] at hls0
+        subst hls0
+        funext j
+        simp
+      rw [hls]
+    have hHI_inst : hdI{lsFun} = HI.term := by
+      rw [hdI_eq]
+      simp [Metalean.Checker.Value.indHeadSpec, Metalean.Checker.Value.HeadSpec.term, HI]
+    have hretL_gen : ∀ {m' : Nat} (σ : Subst L.ζ L.ps.length (ι.nparams + arity) m')
+        (ps' : Fin ι.nparams → Expr L.ζ L.ps.length m'),
+        (∀ p : Fin ι.nparams, σ ⟨p.val, by have := p.isLt; omega⟩ = ps' p) →
+        retL.subst σ = HI.term.wkClosed.apps ps' := by
+      intro m' σ ps' hσ
+      simp only [retL, hret₀, Expr.instL_apps, Expr.instL_wkClosed, hHI_inst, Expr.subst_apps,
+        Expr.wkClosed_subst]
       congr 1
-      · funext p; exact hpsS p
-      · funext x; exact hi.elim x
+      funext q
+      simp only [InstLevel.inst_apply, Expr.inst_var, Expr.subst]
+      exact hσ q
+    have hretL_eq : retL = HI.term.wkClosed.apps
+        (fun q : Fin ι.nparams => (.var ⟨q.val, by have := q.isLt; omega⟩ : Expr L.ζ L.ps.length (ι.nparams + arity))) := by
+      have h := hretL_gen Subst.id (fun q => .var ⟨q.val, by have := q.isLt; omega⟩) (fun _ => rfl)
+      rwa [Expr.subst_id] at h
+    have hindZero₀ : L.E[Γ] ⊢ Expr.ind η sSort lsFun ps_raw hi.elim : .sort .zero := by
+      have h := Defeq.indDF (E := L.E) (Γ := Γ) (η := η) (s := sSort) (ls := lsFun)
+        (is₁ := hi.elim) (is₂ := hi.elim) hps_raw hi.elim
+      simpa [hlv0] using h
+    have hIndApp0 : L.E[Γ] ⊢ HI.term.wkClosed.apps ps_raw ≡ .ind η sSort lsFun ps_raw hi.elim : .sort .zero := by
+      have hlenS : sargs'.length = ι.nparams := by omega
+      have happ : applyArgs HI.term.wkClosed sargs' = HI.term.wkClosed.apps ps_raw := by
+        rw [applyArgs_eq_apps_pt HI.term.wkClosed sargs' hlenS, hps_raw_eq]
+      have hu0 : uSt = .zero := TypeEq.sort_inj L.hE hΓ (Defeq.uniqTy L.hE hΓ hneuBeta.right hindZero₀)
+      rw [← happ, ← hu0]
+      exact hneuBeta
     -- Helper: `¬ SrcFieldUsed dec sSort c f` implies `NodesAvoids L.nodes b 0` for `PiBodyAt L.nodes cd.ty (a + f) b`
     -- AND `(tailPi ΘL retL (a + f + 1)).mentions (Fin.last (a + f)) = false`!
     have hUnusedAvoid : ∀ {f} (hf : f < arity), ¬ SrcFieldUsed dec sSort c f →
@@ -2486,12 +2620,10 @@ private theorem sound_projType_prop {W : World} {g : GenContextC} {Δ : Ctx}
                   ⟨ι.nparams + f, heq ▸ h3⟩ := by rintro _ _ rfl _ _ _; rfl
             rw [hcastM (show ι.nparams + (k - ι.nparams) = k by omega) (by omega) (by omega) (by omega)]
             exact hm
-        · simp only [retL, ret₀, InstLevel.inst, Expr.instL, Expr.mentions, Bool.or_eq_false_iff,
-            List.any_eq_false, List.mem_finRange, true_implies]
-          refine ⟨fun p => ?_, fun x => hi.elim x⟩
-          intro hp
-          simp only [beq_iff_eq, Fin.ext_iff, Fin.val_last] at hp
-          have := p.isLt; omega
+        · rw [hretL_eq]
+          refine apps_mentions_false_pt _ _ _ (wkClosed_mentions_false_pt _ _) fun q => ?_
+          simp only [Expr.mentions, beq_eq_false_iff_ne, ne_eq, Fin.ext_iff, Fin.val_last]
+          have := q.isLt; omega
       refine ⟨hTailM, fun b hpb => ?_⟩
       -- Peel `hdenC'` down to `b` at position `ι.nparams + f + 1`!
       have hpeel : ∀ (q : Nat) (hq : q ≤ ι.nparams + f) (e₀ : Std.U32)
@@ -2560,6 +2692,7 @@ private theorem sound_projType_prop {W : World} {g : GenContextC} {Δ : Ctx}
         rw [hv]; exact hTailMc)
     -- Unified `ProjFieldsPermAux` builder for any `Post` that holds at the terminal step!
     have hBuildPerm : ∀ (Post : Expr L.ζ L.ps.length m → Prop)
+        (hPC : ∀ A B u, (L.E[Γ] ⊢ A ≡ B : .sort u) → Post A → Post B)
         (hTermLt : ∀ (hf : i < arity) (sub : Subst L.ζ L.ps.length (ι.nparams + i) m),
           State i (Nat.le_of_lt hf) sub →
           Post ((tailPi ΘL retL (ι.nparams + i) (by omega) (by omega)).subst sub))
@@ -2569,7 +2702,7 @@ private theorem sound_projType_prop {W : World} {g : GenContextC} {Δ : Ctx}
           (sub : Subst L.ζ L.ps.length (ι.nparams + f) m) (hSt : State f hfa sub),
           ProjFieldsPermAux W L Γ ρ s n prop Post (some (cd.ty, ι.nparams, arity - f)) rem f
             ((tailPi ΘL retL (ι.nparams + f) (by omega) (by omega)).subst sub) := by
-      intro Post hTermLt hTermGe rem
+      intro Post hPC hTermLt hTermGe rem
       induction rem with
       | zero =>
         intro f hrem hfi hfa sub hSt
@@ -2577,8 +2710,8 @@ private theorem sound_projType_prop {W : World} {g : GenContextC} {Δ : Ctx}
         by_cases hlt : f < arity
         · exact hTermLt hlt sub hSt
         · rcases (show f = arity by omega) with rfl
-          rw [tailPi_end, hretL_sub sub hSt.1]
-          exact hTermGe (Nat.le_refl arity)
+          rw [tailPi_end, hretL_gen sub ps_raw hSt.1]
+          exact hPC _ _ _ hIndApp0.symm (hTermGe (Nat.le_refl arity))
       | succ rem' ihR =>
         intro f hrem hfi hfa sub hSt
         by_cases hlt : f < arity
@@ -2606,17 +2739,15 @@ private theorem sound_projType_prop {W : World} {g : GenContextC} {Δ : Ctx}
             · intro hm0
               have hfLast : ι.nparams + f + 1 = ι.nparams + arity := by omega
               have hEq : (tailPi ΘL retL (ι.nparams + f + 1) (by omega) (by omega)).subst (sub.extend (.sort .zero)) =
-                  Expr.ind η sSort lsFun ps_raw hi.elim := by
+                  HI.term.wkClosed.apps ps_raw := by
                 rw [tailPi_eq_end_pt ΘL retL (by omega) (by omega) hfLast]
                 rw [hcastSubEq hfLast.symm retL (sub.extend (.sort .zero))]
-                exact hretL_sub _ (fun p => by
+                exact hretL_gen _ ps_raw (fun p => by
                   have hcs : (⟨p.val, by have := p.isLt; omega⟩ : Var (ι.nparams + f + 1)) =
                       Fin.castSucc ⟨p.val, by have := p.isLt; omega⟩ := Fin.ext rfl
                   rw [hcs, Subst.extend_castSucc]; exact hSt.1 p)
               rw [hEq]
-              have h := Defeq.indDF (E := L.E) (Γ := Γ) (η := η) (s := sSort) (ls := lsFun)
-                (is₁ := hi.elim) (is₂ := hi.elim) hps_raw hi.elim
-              exact ⟨.zero, by simpa [hlv0] using h⟩
+              exact ⟨.zero, hIndApp0.left⟩
             · have hSt' : State (f + 1) (by omega) (sub.extend (.sort .zero)) := by
                 refine ⟨fun p => ?_, fun j hjf hja hju => ?_⟩
                 · have hcs : (⟨p.val, by have := p.isLt; omega⟩ : Var (ι.nparams + f + 1)) =
@@ -2640,24 +2771,18 @@ private theorem sound_projType_prop {W : World} {g : GenContextC} {Δ : Ctx}
           refine ⟨?_, ?_, ?_, ?_⟩
           · intro hm0
             have hfLast : ι.nparams + f + 1 = ι.nparams + arity := by omega
-            have hBf_ind : B_f = (Expr.ind η sSort lsFun ps_raw hi.elim).wk := by
+            have hBf_ind : B_f = (HI.term.wkClosed.apps ps_raw).wk := by
               dsimp only [B_f]
               rw [tailPi_eq_end_pt ΘL retL (by omega) (by omega) hfLast]
               rw [hcastSubEq hfLast.symm retL sub.lift]
-              simp only [retL, ret₀, InstLevel.inst, Expr.instL, Expr.subst,
-                Expr.wk, Expr.wkFrom, Expr.rename]
-              congr 1
-              · funext p
+              rw [hretL_gen _ (fun p => (ps_raw p).wk) (fun p => by
                 have hcs : (⟨p.val, by have := p.isLt; omega⟩ : Var (ι.nparams + f + 1)) =
                     Fin.castSucc ⟨p.val, by have := p.isLt; omega⟩ := Fin.ext rfl
-                rw [hcs, Subst.lift_castSucc, hSt.1 p]; rfl
-              · funext x; exact hi.elim x
-            have hindZero : L.E[Γ] ⊢ Expr.ind η sSort lsFun ps_raw hi.elim : .sort .zero := by
-              have h := Defeq.indDF (E := L.E) (Γ := Γ) (η := η) (s := sSort) (ls := lsFun)
-                (is₁ := hi.elim) (is₂ := hi.elim) hps_raw hi.elim
-              simpa [hlv0] using h
+                rw [hcs, Subst.lift_castSucc, hSt.1 p])]
+              rw [apps_wk_pt]
+              rfl
             have hBf_sort : L.E[Γ.snoc D_f] ⊢ B_f : .sort .zero := by
-              rw [hBf_ind]; exact hindZero.wk D_f
+              rw [hBf_ind]; exact hIndApp0.left.wk D_f
             have hDf_left : L.E[Γ] ⊢ D_f : .sort u_f := hDf_eq.left
             rw [tailPi_step ΘL retL (by omega) (by omega)]
             exact ⟨_, Defeq.forallEDF hDf_left hBf_sort hBf_sort⟩
@@ -2731,14 +2856,17 @@ private theorem sound_projType_prop {W : World} {g : GenContextC} {Δ : Ctx}
               exact ⟨hAllAv, hUnusedStep hused hTailM⟩
           -- (4) Avoided witness `∃ b, PiBodyAt ... b ∧ NodesAvoids b 0`
           · rintro ⟨b, hpb, hav⟩
-            have hnotUsed : ¬ SrcFieldUsed dec sSort c f := fun hu => hUsedNoAvoid f hlt b hpb hu hav
+            have hnotUsed : ¬ SrcFieldUsed dec sSort c f := fun hu => by
+              obtain ⟨b', hpb', hnav⟩ := Layered.Session.rawUses_nodesV_iff.mp ((hRawUsesF f hlt).mpr hu)
+              rw [piBodyAt_unique hpb' hpb] at hnav
+              exact hnav hav
             obtain ⟨hTailM, _⟩ := hUnusedAvoid hlt hnotUsed
             exact hUnusedStep hnotUsed hTailM
         · -- `f = arity`, `arity - f = 0`, `rem = rem' + 1`: `T_f = .ind ...` cannot equal `.forallE`!
           rcases (show f = arity by omega) with rfl
-          rw [Nat.sub_self, tailPi_end, hretL_sub sub hSt.1]
+          rw [Nat.sub_self, tailPi_end, hretL_gen sub ps_raw hSt.1]
           intro D B u hPi
-          exact TypeEq_ind_ne_forallE L.hE hΓ (.ofDefEq hPi)
+          exact TypeEq_ind_ne_forallE L.hE hΓ ((TypeEq.ofDefEq hIndApp0).symm.trans (.ofDefEq hPi))
     have hSt0 : State 0 (Nat.zero_le arity) ps_raw :=
       ⟨fun p => rfl, fun _ hj _ _ => by omega⟩
     -- Now split on `i < arity` vs `arity ≤ i`!
@@ -2757,7 +2885,7 @@ private theorem sound_projType_prop {W : World} {g : GenContextC} {Δ : Ctx}
       have hPerm : ProjFieldsPerm W L Γ ρ s n prop PostLt (some (cd.ty, ι.nparams, arity)) 0 i
           ((tailPi ΘL retL ι.nparams (Nat.zero_le _) (by omega)).subst ps_raw) := by
         refine ⟨Nat.zero_le i, ?_⟩
-        have h1 := hBuildPerm PostLt (fun hf sub hSt => by
+        have h1 := hBuildPerm PostLt hPostCongr (fun hf sub hSt => by
           rw [tailPi_step ΘL retL (by omega) (by omega)]
           simp only [Expr.subst]
           obtain ⟨u_i, hmotive_i, _, hearl_i, hDi_eq⟩ := hState_dom hf hSt
@@ -2833,7 +2961,7 @@ private theorem sound_projType_prop {W : World} {g : GenContextC} {Δ : Ctx}
       have hPerm : ProjFieldsPerm W L Γ ρ s n prop PostGe (some (cd.ty, ι.nparams, arity)) 0 i
           ((tailPi ΘL retL ι.nparams (Nat.zero_le _) (by omega)).subst ps_raw) := by
         refine ⟨Nat.zero_le i, ?_⟩
-        have h1 := hBuildPerm PostGe (fun hf => by omega) (fun _ => by
+        have h1 := hBuildPerm PostGe hPostCongr (fun hf => by omega) (fun _ => by
           have h := Defeq.indDF (E := L.E) (Γ := Γ) (η := η) (s := sSort) (ls := lsFun)
             (is₁ := hi.elim) (is₂ := hi.elim) hps_raw hi.elim
           exact ⟨⟨.zero, by simpa [hlv0] using h⟩, fun D B u hPi => TypeEq_ind_ne_forallE L.hE hΓ (.ofDefEq hPi)⟩)
@@ -2884,9 +3012,7 @@ private theorem sound_projType_nonprop {W : World} {g : GenContextC} {Δ : Ctx}
     (hcoI : L.B.coord occI = some (.ind η sSort))
     (hdec : L.B.indDecor η = some dec)
     (hc_uniq : ∀ c' : Fin (ι.nctors sSort), c' = c)
-    (hTeleMatch : (dec.ctorPerm (.inl sSort) c).TeleMatch
-      ((((L.E.get η).block.ctors sSort c).fieldTele (L.E.get η).block η lsFun .var).castEnd (Nat.add_assoc ..))
-      ((dec.srcFields (.inl sSort) c){lsFun}))
+    (hEx : Leap.SessionTheory.RowFieldExchange L.E η dec (.inl sSort) c)
     (_hHC_wf :
       let HC := Metalean.Checker.Value.ctorHeadSpec L.E η sSort c lsFun
         (dec.ctorPerm (.inl sSort) c) ((dec.srcFields (.inl sSort) c){lsFun})
@@ -3167,19 +3293,7 @@ private theorem sound_projType_nonprop {W : World} {g : GenContextC} {Δ : Ctx}
         (tele_castEnd_append_aux (Nat.add_assoc ..) _ _).symm
       rw [hteleCast]
       exact hcastWf (Nat.add_assoc ..) _ σ_canon hraw
-    have hcanonCtxOk : L.E[((L.E.get η).block.params{lsFun} ++
-        ((((L.E.get η).block.ctors sSort c).fieldTele (L.E.get η).block η lsFun .var).castEnd (Nat.add_assoc ..)))] ⊢ ok := by
-      have h1 := hfieldTeleWF.appendCtxWF hΓpOk
-      have hteleCast : ((L.E.get η).block.params{lsFun} ++
-          ((((L.E.get η).block.ctors sSort c).fieldTele (L.E.get η).block η lsFun .var).castEnd (Nat.add_assoc ..))) =
-          (((L.E.get η).block.params{lsFun} ++
-            (((L.E.get η).block.ctors sSort c).fieldTele (L.E.get η).block η lsFun .var))).castEnd (Nat.add_assoc ..) :=
-        (tele_castEnd_append_aux (Nat.add_assoc ..) _ _).symm
-      rw [hteleCast]
-      have hcastOk : ∀ {a b : Nat} (heq : a = b) (Δ : Metalean.Ctx L.ζ L.ps.length 0 a),
-          (L.E[Δ] ⊢ ok) → L.E[Δ.castEnd heq] ⊢ ok := by rintro _ _ rfl _ h; exact h
-      exact hcastOk (Nat.add_assoc ..) _ h1
-    have hinvWf := perm.invSubst_wf hcanonCtxOk hTeleMatch
+    have hinvWf := Layered.Nbe.exchange_invSubst hEx lsFun
     have hcomp := hinvWf.comp hcanon_wf
     have hcompEq : Subst.comp perm.invSubst σ_canon = Fin.append ps_raw projs_all := by
       funext v
@@ -3466,7 +3580,7 @@ theorem sound_projType {W : World} {g : GenContextC} {Δ : Ctx}
       obtain ⟨rcI', _, _, _, hcoI', _, _, _, _, _, hindInfo, _, _, _⟩ :=
         hL.declSound n d occI hdecl hresI
       rw [hcoI] at hcoI'; cases hcoI'
-      obtain ⟨ι, η, sSort, dec, rfl, hdec, hnpEq, hniEq, _, ⟨hctLen, hctRes⟩, _, hTeleMatch0, hLevelLe, _⟩ :=
+      obtain ⟨ι, η, sSort, dec, rfl, hdec, hnpEq, hniEq, _, ⟨hctLen, hctRes⟩, _, hExch0, hLevelLe, _⟩ :=
         hindInfo params indices ctors rec refl nst all res idx hkind
       simp only [denoteCoord, Option.map_eq_some_iff] at hdenI
       obtain ⟨lsFun, hlsFun, rfl⟩ := hdenI
@@ -3515,28 +3629,9 @@ theorem sound_projType {W : World} {g : GenContextC} {Δ : Ctx}
       have hlvLenC : lvList.length = cd.params.length := by
         obtain ⟨tRep, hdenRep, _⟩ := hdenCAll (List.replicate cd.params.length (Level.zero : Level L.ps.length)) (by simp)
         simpa using denoteCoord_length_unique hdenC hdenRep
-      obtain ⟨tC', hdenC', htC'Ty⟩ := hdenCAll lvList hlvLenC
+      obtain ⟨tC', hdenC', -⟩ := hdenCAll lvList hlvLenC
       rw [hdenC] at hdenC'; cases hdenC'
-      have hTeleMatch : perm.TeleMatch
-          ((((L.E.get η).block.ctors sSort c).fieldTele (L.E.get η).block η lsFun .var).castEnd (Nat.add_assoc ..))
-          srcF := by
-        have htm := perm_teleMatch_instL_pt lsFun (hTeleMatch0 c)
-        rw [ctx_instL_castEnd_pt, Ctor.fieldTele_instL] at htm
-        simpa [InstLevel.inst_tuple, Level.inst_param, Expr.inst_var] using htm
-      have hlamOk : ∀ {m0 : Nat} {Δ₀ : Metalean.Ctx L.ζ L.ps.length 0 m0}
-          {body₀ : Expr L.ζ L.ps.length m0} {T₀ : Expr L.ζ L.ps.length 0},
-          (L.E[.nil] ⊢ Δ₀.lam body₀ : T₀) → L.E[Δ₀] ⊢ ok ∧ ∃ U', L.E[Δ₀] ⊢ body₀ : U' := by
-        intro m0 Δ₀
-        induction Δ₀ with
-        | nil => intro body₀ T₀ h; exact ⟨.nil, T₀, h⟩
-        | snoc Δ₁ t₁ ihΔ =>
-          intro body₀ T₀ h
-          obtain ⟨hOk1, U', hU'⟩ := ihΔ (body₀ := .lam t₁ body₀) h
-          obtain ⟨B', hb', hTy⟩ := Defeq.lam_inv hU' hOk1
-          have ⟨_, hPi⟩ := hTy.right
-          have ⟨⟨uD, ht₁⟩, _⟩ := Defeq.forallE_inv hPi
-          exact ⟨hOk1.snoc ⟨uD, ht₁⟩, B', hb'⟩
-      have hHC_wf := Metalean.Checker.Value.ctorHeadSpec_wf L.hE (hlamOk htC'Ty).1 hTeleMatch
+      have hHC_wf := Layered.Nbe.ctorHeadSpec_wf_of_exchange L.hE (hExch0 c) lsFun
       have hHC_ty : L.E[Γ] ⊢ HC.term.wkClosed : HC.type.wkClosed := HC.term_hasType hHC_wf.1 hHC_wf.2
       have hsargsRepF : List.Forall₂ (RepC W L Γ ρ) sargs sargs' := by
         rw [List.forall₂_iff_get]
@@ -3628,10 +3723,10 @@ theorem sound_projType {W : World} {g : GenContextC} {Δ : Ctx}
       · exact sound_projType_prop hL hLpp hLpf hLw2 hLdom hLguard hΓ hρ hloc hsB hneuB hT1B
           hsRep hs_ind hst_neu'.right hneuBeta hps_raw hps_wf hresI hcoI hdec hlsI hlsFun
           hlenSargs hsargsRep hnpEq hidxLen.2 htakeEq hsargsRepTake rfl hsargsTyF hc_uniq
-          hresC hcoC' hdeclC htyDen htyPT hlvLenC hTeleMatch0 hTeleMatch hctorInfo
+          hresC hcoC' hdeclC htyDen htyPT hlvLenC hctorInfo
           hT1Rep hT1_eq hlv0 ihPP hdCT hdIM hdPF ihPF hdWhnf2 ihWhnf2 hIsPi ihDom ihGuard hIO_proj
       · exact sound_projType_nonprop hLpf hLw2 hLdom hΓ hρ hloc hsB hT1B hsRep hs_ind
-          hps_raw hΓpOk hresI hcoI hdec hc_uniq hTeleMatch hHC_wf hLevelLe
+          hps_raw hΓpOk hresI hcoI hdec hc_uniq (hExch0 c) hHC_wf hLevelLe
           hT1Rep hT1_eq hlv0 ihPF ihWhnf2 hIsPi ihDom
 
 end Layered.Nbe.Sound

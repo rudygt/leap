@@ -2870,8 +2870,7 @@ fn forwarded_command<C: Core>(rt: &mut Rt<H<C>>, syntax: Ref<'_, lean::Syntax>, 
                     outer_namespaces.append(&mut el.new_namespaces);
                     el.new_namespaces = outer_namespaces;
                     el.command_exporting = outer;
-                    // The elaborator's own flag before the forwarded command (in a public scope its view comes back
-                    // with it), not a mirror of a Lean environment's.
+                    // The elaborator's own flag before the forwarded command (in a public scope its view with it).
                     el.set_exporting(exporting);
                     if let Err(ex) = r? {
                         if ex.is_error() && let Some(report) = el.m.take_kernel_report() {
