@@ -379,9 +379,22 @@ struct Queue {
 
 thread_local! {
     static QUEUE: std::cell::RefCell<Queue> = std::cell::RefCell::new(Queue::default());
+    /// Fast-path flag: true only when a compiler worker is attached or worker poison-read checks are active.
+    /// Avoids TLS `RefCell` borrows on extension reads and heartbeat checks for modules that never spawn a worker.
+    static QUEUE_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Worker-side cumulative `(command, extra_beats, extra_rem)` for consecutive compile batches of one command
     /// that were dispatched without flushing between them.
     static WORKER_SAME_CMD_HB: std::cell::Cell<(usize, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+#[inline(always)]
+fn queue_active() -> bool {
+    QUEUE_ACTIVE.with(std::cell::Cell::get)
+}
+
+#[inline(always)]
+fn set_queue_active(active: bool) {
+    QUEUE_ACTIVE.with(|a| a.set(active));
 }
 
 /// Deterministic thresholds (in raw `IO.getNumHeartbeats` units; ~532 instr/beat) for spawning a lazy compiler
@@ -392,15 +405,17 @@ const LAZY_MIN_ELAB_HB: u64 = 2_000_000;
 
 /// Give the module's compiles to `worker` (`None`: no worker).
 pub(crate) fn set_worker(worker: Option<Worker>) {
+    set_queue_active(worker.is_some());
     QUEUE.with(|q| *q.borrow_mut() = Queue { worker, ..Queue::default() });
     super::clear_record_shifts();
 }
 
 /// Initialize per-module compile-worker tracking once the module's imports are loaded.
 pub(crate) fn begin_module(e: &mut Elab<NativeMeta>, lazy_eligible: bool) {
+    set_queue_active(false);
     let module_start_hb = e.m.heartbeats();
     let initial_ext_count = Meta::enter(e)
-        .and_then(|mut meta| env::extension_names(&mut meta.rt).ok().map(|m| m.len()))
+        .and_then(|mut meta| env::registered_extensions(&mut meta.rt).ok())
         .unwrap_or(0);
     QUEUE.with(|q| {
         *q.borrow_mut() = Queue {
@@ -416,6 +431,7 @@ pub(crate) fn begin_module(e: &mut Elab<NativeMeta>, lazy_eligible: bool) {
 
 /// Attach a newly spawned worker (either at module start or lazily mid-module) without clearing current command metadata.
 pub(crate) fn attach_worker(worker: Worker, known_fns: u32) {
+    set_queue_active(true);
     QUEUE.with(|q| {
         let mut q = q.borrow_mut();
         q.worker = Some(worker);
@@ -455,7 +471,7 @@ pub(super) fn note_inline_compile<C: Core>(e: &mut Elab<C>, job_compile_hb: u64,
     let can_spawn = {
         let mark = e.m.import_work_begin();
         let ok = Meta::enter(e).is_some_and(|mut meta| {
-            let ext_ok = env::extension_names(&mut meta.rt).ok().is_some_and(|m| m.len() == initial_ext_count);
+            let ext_ok = env::registered_extensions(&mut meta.rt).ok() == Some(initial_ext_count);
             let no_custom = env::has_custom_compiler_passes(&mut meta.rt).ok() == Some(false);
             ext_ok && no_custom
         });
@@ -472,6 +488,7 @@ pub(super) fn note_inline_compile<C: Core>(e: &mut Elab<C>, job_compile_hb: u64,
 /// Allow the private insert-if-absent `has_extra_mod_use` check to inspect `Lean.extraModUses` without waiting for
 /// pending worker jobs (any duplicate `Record::ExtraModUse` is deduplicated when worker records splice in).
 pub(in crate::elab::lean_meta) fn with_speculative_extra_mod_use_check<T>(f: impl FnOnce() -> T) -> T {
+    if !queue_active() { return f(); }
     struct Guard;
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -504,6 +521,7 @@ pub(crate) fn note_command_meta(command: usize, line: usize, kind: Option<&str>)
 
 /// Record whether the current sub-command in `todo` is a deriving handler's generated command.
 pub(crate) fn note_handler(in_handler: bool) {
+    if !queue_active() { return; }
     QUEUE.with(|q| q.borrow_mut().in_handler = in_handler);
 }
 
@@ -511,6 +529,7 @@ pub(crate) fn note_handler(in_handler: bool) {
 /// `e.module_messages` where any pending or taken compile jobs from `command` must splice their messages, and stamp
 /// whether the finalizing command was a deriving handler's command (matching serial's `last_handler` classification).
 pub(crate) fn after_command_messages<C: Core>(e: &Elab<C>, command: usize, in_handler: bool) {
+    if !queue_active() { return; }
     let slot = e.module_messages.len();
     QUEUE.with(|q| {
         let mut q = q.borrow_mut();
@@ -543,18 +562,21 @@ fn check_deferred_error() -> R<()> {
 
 /// Current monotonic compile-commit epoch, recorded by `EnvironmentCheckpoint`.
 pub(super) fn commit_epoch() -> u64 {
+    if !queue_active() { return 0; }
     QUEUE.with(|q| q.borrow().commit_epoch)
 }
 
 /// Whether record `id` was spliced in by a committed compiler worker job (and therefore belongs to an earlier
 /// command, surviving a later command's speculative `restore_environment`).
 pub(super) fn is_worker_record_id(id: u64) -> bool {
+    if !queue_active() { return false; }
     QUEUE.with(|q| q.borrow().worker_record_ids.contains(&id))
 }
 
 /// Re-apply any prior-command compile states committed after `since_epoch` following a backtracking
 /// `restore_environment` (never while inside a discarded environment branch).
 pub(super) fn reinstall_committed_since<C: Core>(rt: &mut Rt<MetaHost<C>>, since_epoch: u64) {
+    if !queue_active() { return; }
     QUEUE.with(|q| {
         let q = q.borrow();
         if q.discarded_depth > 0 || q.commit_epoch == since_epoch {
@@ -588,6 +610,7 @@ impl Drop for DiscardedGuard {
 /// captures all prior commands' committed states, then mark the branch discarded so its compiles run inline and
 /// leave the worker untouched.
 pub(in crate::elab) fn enter_discarded_environment<C: Core>(e: &mut Elab<C>) -> R<DiscardedGuard> {
+    if !queue_active() { return Ok(DiscardedGuard { active: false }); }
     let active = QUEUE.with(|q| {
         let q = q.borrow();
         q.worker.is_some() && !q.stopped
@@ -612,6 +635,7 @@ fn meta_err(Trap(t): Trap) -> crate::meta::Ex {
 /// Compile `groups` on the module's worker when the module's compiles go there. Whether they went.
 pub(super) fn on_worker<C: Core>(e: &mut Elab<C>, groups: &[CompileGroup], inlines: &[(Name, u8, bool)], impls: &[(Name, Name)],
     recovering: bool) -> R<bool> {
+    if !queue_active() { return Ok(false); }
     check_deferred_error()?;
     let (has_worker, started, stopped, discarded, same_cmd_pending) = QUEUE.with(|q| {
         let q = q.borrow();
@@ -918,6 +942,7 @@ pub(super) fn on_worker<C: Core>(e: &mut Elab<C>, groups: &[CompileGroup], inlin
 /// Whether reading extension `index`'s state waits for the jobs out: custom passes are active, it is a compiler
 /// extension, or some job changed it. A read that does not is noted for their commits' check.
 pub(in crate::elab::lean_meta) fn reading(index: usize) -> bool {
+    if !queue_active() { return false; }
     QUEUE.with(|q| {
         let mut q = q.borrow_mut();
         if q.pending.is_empty() || q.committing {
@@ -943,6 +968,7 @@ pub(in crate::elab::lean_meta) fn reading(index: usize) -> bool {
 /// Commit pending compile jobs before an explicit reader of `Lean.extraModUses` (export, `wf` scope snapshot, or
 /// `trace.extraModUses`) so it observes every worker-recorded dependency.
 pub(in crate::elab::lean_meta) fn flush_for_extra_mod_uses<C: Core>(rt: &mut Rt<MetaHost<C>>) -> lean_rt::interp::R<()> {
+    if !queue_active() { return Ok(()); }
     if env::in_swapped_env(rt) {
         return Ok(());
     }
@@ -960,6 +986,7 @@ pub(in crate::elab::lean_meta) fn flush_for_extra_mod_uses<C: Core>(rt: &mut Rt<
 /// Before the command thread reads or sets extension `index`'s state: commit the jobs out if the read waits for them
 /// ([`reading`]).
 pub(in crate::elab::lean_meta) fn on_read<C: Core>(rt: &mut Rt<MetaHost<C>>, index: usize) -> lean_rt::interp::R<()> {
+    if !queue_active() { return Ok(()); }
     if env::in_swapped_env(rt) {
         return Ok(());
     }
@@ -987,6 +1014,7 @@ pub(in crate::elab::lean_meta) fn on_read<C: Core>(rt: &mut Rt<MetaHost<C>>, ind
 /// Only needed when profiling or when a custom compiler pass is active; standard compiles enforce cumulative
 /// same-command `maxHeartbeats` on the worker itself and fold deterministically at command boundaries.
 pub(in crate::elab::lean_meta) fn should_flush_heartbeat_check() -> bool {
+    if !queue_active() { return false; }
     QUEUE.with(|q| {
         let q = q.borrow();
         !q.committing
@@ -1011,6 +1039,7 @@ fn drain_deferred_prior_hb(m: &mut NativeMeta) {
 /// `maxHeartbeats` on the worker and fold deterministically at top-level command boundaries (`at_command` / `flush`
 /// / `on_heartbeat_set`), avoiding timing races and eliminating same-command pipeline stalls.
 pub(in crate::elab::lean_meta) fn on_heartbeat_read<C: Core>(rt: &mut Rt<MetaHost<C>>) {
+    if !queue_active() { return; }
     if env::in_swapped_env(rt) || rt.host.in_frontend_linters > 0 || !rt.host.tasks.is_empty() {
         return;
     }
@@ -1039,6 +1068,7 @@ pub(in crate::elab::lean_meta) fn on_heartbeat_read<C: Core>(rt: &mut Rt<MetaHos
 /// Before Lean code explicitly resets the counter via `IO.setNumHeartbeats`: commit all pending worker jobs and
 /// drain any deferred prior-command charges so they do not apply after the explicit reset.
 pub(in crate::elab::lean_meta) fn on_heartbeat_set<C: Core>(rt: &mut Rt<MetaHost<C>>) {
+    if !queue_active() { return; }
     if env::in_swapped_env(rt) || rt.host.in_frontend_linters > 0 || !rt.host.tasks.is_empty() {
         return;
     }
@@ -1419,6 +1449,10 @@ fn commit_staged<C: Core>(
 /// At command `k`'s start: commit the jobs done and take their records and messages.
 /// Always drains any already-accepted jobs before surfacing a commit or deferred error.
 pub(crate) fn at_command(e: &mut Elab<NativeMeta>, k: usize) -> R<()> {
+    if !queue_active() {
+        QUEUE.with(|q| q.borrow_mut().command = k);
+        return Ok(());
+    }
     let deferred = check_deferred_error();
     let pending = QUEUE.with(|q| {
         let mut q = q.borrow_mut();
@@ -1442,6 +1476,7 @@ pub(crate) fn at_command(e: &mut Elab<NativeMeta>, k: usize) -> R<()> {
 /// Commit every job out, waiting for each, and take their records and messages.
 /// Always drains any already-accepted jobs before surfacing a commit or deferred error.
 pub(crate) fn flush(e: &mut Elab<NativeMeta>) -> R<()> {
+    if !queue_active() { return Ok(()); }
     let deferred = check_deferred_error();
     let commit_res = if deferred.is_ok() && QUEUE.with(|q| !q.borrow().pending.is_empty()) {
         let mut meta = Meta::enter(e).ok_or_else(|| crate::meta::Ex::error("a compile without the meta layer"))?;
@@ -1459,6 +1494,7 @@ pub(crate) fn flush(e: &mut Elab<NativeMeta>) -> R<()> {
 /// Like [`flush`], delivering any messages belonging to the currently active command directly into `e.messages`
 /// (used inside Lean-hosted commands like `#guard_msgs`).
 pub(crate) fn flush_into_command_messages(e: &mut Elab<NativeMeta>) -> R<()> {
+    if !queue_active() { return Ok(()); }
     let deferred = check_deferred_error();
     let commit_res = if deferred.is_ok() && QUEUE.with(|q| !q.borrow().pending.is_empty()) {
         let mut meta = Meta::enter(e).ok_or_else(|| crate::meta::Ex::error("a compile without the meta layer"))?;
@@ -1690,9 +1726,13 @@ impl Elab<NativeMeta> {
         let prev_cmd_pos = std::mem::replace(&mut self.command_pos, job.command_pos);
         let prev_ref = std::mem::replace(&mut self.reference, job_ref);
         let prev_suppress = std::mem::replace(&mut self.suppress_elab_errors, job.suppress_elab_errors);
+        let has_poison = !job.poisoned_exts.is_empty();
         QUEUE.with(|q| {
             q.borrow_mut().poisoned_reads = job.poisoned_exts.into_iter().collect();
         });
+        if has_poison {
+            set_queue_active(true);
+        }
         let (extra_beats, extra_rem) = WORKER_SAME_CMD_HB.with(|c| {
             let (last_cmd, eb, er) = c.get();
             if !job.reset_same_cmd_hb && last_cmd == job.command {
@@ -1731,6 +1771,7 @@ impl Elab<NativeMeta> {
             }
         });
         QUEUE.with(|q| q.borrow_mut().poisoned_reads.clear());
+        set_queue_active(false);
         self.scope.options = prev_options;
         self.command_pos = prev_cmd_pos;
         self.reference = prev_ref;
@@ -2247,6 +2288,7 @@ mod tests {
         assert_eq!(old_ceil, 8);
         assert!(shift >= 8);
         if slot2 >= old_ceil { slot2 += shift; }
+        set_queue_active(true);
         QUEUE.with(|q| {
             let mut q = q.borrow_mut();
             for e in &ins1 { q.worker_record_ids.insert(e.id); }
@@ -2361,6 +2403,7 @@ mod tests {
                     seconds: 0.0,
                 })).unwrap();
                 tx2.send(Err("worker fatal failure on job 2".into())).unwrap();
+                set_queue_active(true);
                 QUEUE.with(|q| {
                     let mut q = q.borrow_mut();
                     q.rows.push(Row::default());
@@ -2525,6 +2568,7 @@ mod tests {
                 let (ins, shifted) = super::super::splice_records_after_with_stride(mod_name.clone(), slot, &wrk_batch, stride);
                 assert_eq!(shifted, prev_shifted);
                 let logged_ids: Vec<u64> = ins.iter().map(|e| e.id).collect();
+                set_queue_active(true);
                 QUEUE.with(|q| q.borrow_mut().worker_record_ids.extend(&logged_ids));
                 {
                     let mut meta = Meta::enter(&mut el).expect("meta image");
@@ -2667,6 +2711,7 @@ mod tests {
             let shifts_before = super::super::record_shift_len();
             let mod_recs_before = el.module_records.len();
 
+            set_queue_active(true);
             QUEUE.with(|q| {
                 let mut q = q.borrow_mut();
                 q.command = 2;
@@ -2873,6 +2918,7 @@ mod tests {
                 let (ins, shifted) = super::super::splice_records_after_with_stride(mod_name.clone(), slot, &wrk_batch, stride);
                 assert_eq!(shifted, prev_shifted);
                 let logged_ids: Vec<u64> = ins.iter().map(|e| e.id).collect();
+                set_queue_active(true);
                 QUEUE.with(|q| q.borrow_mut().worker_record_ids.extend(&logged_ids));
                 {
                     let mut meta = Meta::enter(&mut el).expect("meta image");

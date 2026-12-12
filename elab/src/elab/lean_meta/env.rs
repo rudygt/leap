@@ -1555,7 +1555,7 @@ impl Exts {
     /// previously synced records onto extension `i` (either directly via `version_undo` or transitively via
     /// `derived_bases`).
     fn inherit_derived_base_one(&mut self, child: usize, parent: usize, i: usize) {
-        if parent == 0 || (parent & (1 << 63)) != 0 {
+        if parent == 0 || (parent & (1 << 63)) != 0 || (self.derived_bases.is_empty() && self.version_undo.is_empty()) {
             return;
         }
         if let Some(base) = self.derived_bases.get(&parent).and_then(|m| m.get(&i)).cloned() {
@@ -1574,7 +1574,7 @@ impl Exts {
     }
 
     fn inherit_derived_bases(&mut self, child: usize, parent: usize, exclude: Option<usize>) {
-        if parent == 0 || (parent & (1 << 63)) != 0 {
+        if parent == 0 || (parent & (1 << 63)) != 0 || (self.derived_bases.is_empty() && self.version_undo.is_empty()) {
             return;
         }
         let has_parent_bases = self.derived_bases.contains_key(&parent);
@@ -12030,7 +12030,7 @@ pub(in crate::elab::lean_meta) fn extension_names<C: Core>(rt: &mut Rt<H<C>>) ->
 }
 
 /// How many persistent extensions are registered (`persistentEnvExtensionsRef`).
-fn registered_extensions<C: Core>(rt: &mut Rt<H<C>>) -> R<usize> {
+pub(in crate::elab::lean_meta) fn registered_extensions<C: Core>(rt: &mut Rt<H<C>>) -> R<usize> {
     let r = lean_rt::calls::pexts_ref(rt)?;
     Ok(r.borrow().get_owned().erase().borrow().array_size())
 }
