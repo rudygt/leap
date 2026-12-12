@@ -504,6 +504,7 @@ impl<H: Host> Rt<H> {
     /// Load the native code of the library at `lib` for the functions of modules whose IR image `image` gives as the
     /// one compiled. Call after the IR is added and the host's replacements are registered.
     pub fn load_native(&mut self, lib: &std::path::Path, source: &mut dyn FnMut(Ref<'_, crate::views::Name>) -> Option<ModuleSource>) -> Result<Loaded, String> {
+        assert!(!leap_sys::allocator::zygote_routing(), "load_native called in publisher zygote_routing mode for {}", lib.display());
         if self.native.is_none() {
             let mut st = State::new::<H>();
             st.by_decl.reserve(self.fns.len());

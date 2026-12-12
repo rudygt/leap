@@ -6660,7 +6660,8 @@ pub fn warm_restored_module_caches<C: Core>(rt: &mut Rt<H<C>>, module: &str) {
     lean_rt::obj::freeze_ref(cached, &mut visited);
     rt.host.hs.images.update(&rt.host.im);
     rt.host.exts.realizations.objects_mut().certify_frozen_graph(cached, &mut rt.host.hs.images);
-    if rt.elab().m.module_is_module(native).is_some()
+    if !super::precompiled::is_precompiled(module)
+        && rt.elab().m.module_is_module(native).is_some()
         && let Ok(v) = build_module_data(rt, native, true)
     {
         lean_rt::obj::freeze_root(&v, &mut visited);

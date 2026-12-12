@@ -112,7 +112,11 @@ pub(super) fn stock_precompiled(olean: &std::path::Path, module: &str) -> bool {
 
 /// Build library `lib` with `build` unless a process has: under an exclusive lock on its lock file, so that the lanes
 /// that import a module at once build its library once, the others waiting for it, not each its own copy.
+static PRECOMPILED_BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn build_once(lib: &std::path::Path, build: impl FnOnce()) {
+    if lean_native::used(lib) { return; }
+    let _in_proc = PRECOMPILED_BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if lean_native::used(lib) { return; }
     std::fs::create_dir_all(lib.parent().expect("the precompiled libraries' directory")).unwrap_or_else(|e| panic!("{}: {e}", lib.display()));
     let path = lib.with_extension("lock");

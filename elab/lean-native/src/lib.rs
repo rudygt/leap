@@ -146,7 +146,7 @@ pub fn export_code(decls: &[Ref<'_, IrDecl>], exports: &[(Ref<'_, lean_rt::views
 pub fn build_exports(code: &ExportCode, dir: &Path, lib: &Path) -> Result<(), String> {
     let bin = tools();
     let obj = object(&bin, &code.ll, &code.key, dir)?;
-    let tmp = lib.with_extension(format!("so.tmp{}", std::process::id()));
+    let tmp = lib.with_extension(format!("so.tmp{}-{}", std::process::id(), next_tmp_id()));
     run(Command::new(bin.join("rust-lld")).args(["-flavor", "gnu", "-shared", "--strip-all", "-o"]).arg(&tmp).arg(&obj))?;
     std::fs::rename(&tmp, lib).map_err(|e| e.to_string())
 }
@@ -159,7 +159,7 @@ fn object(bin: &Path, ll: &str, key: &str, dir: &Path) -> Result<PathBuf, String
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
     let obj = objects_dir.join(format!("{key}.o"));
     if !used(&obj) {
-        let file = work.join(format!("{key}-{}.ll", std::process::id()));
+        let file = work.join(format!("{key}-{}-{}.ll", std::process::id(), next_tmp_id()));
         std::fs::write(&file, ll).map_err(|e| e.to_string())?;
         compile(bin, &file, &obj, false)?;
     }
@@ -234,9 +234,15 @@ const OPT: &[&str] = &["-O3", "-mtriple=x86_64-unknown-linux-gnu", "-mcpu=x86-64
 const LLC: &[&str] = &["-O3", "-mtriple=x86_64-unknown-linux-gnu", "-mcpu=x86-64-v3", "-relocation-model=pic", "-filetype=obj"];
 
 /// Where the toolchain's LLVM tools are, found once per process.
+fn next_tmp_id() -> usize {
+    static TMP_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    TMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn tools() -> PathBuf {
     static TOOLS: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     TOOLS.get_or_init(|| {
+        let _host = leap_sys::allocator::enter_process_heap();
         let out = Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
         let sysroot = String::from_utf8(out.stdout).unwrap();
         PathBuf::from(sysroot.trim()).join("lib/rustlib/x86_64-unknown-linux-gnu/bin")
@@ -255,7 +261,7 @@ pub fn run(cmd: &mut Command) -> Result<(), String> {
 /// `frame_pointers` (a profiling library's, for perf's call graphs through native code).
 pub fn compile(bin: &Path, ll: &Path, obj: &Path, frame_pointers: bool) -> Result<(), String> {
     let bc = ll.with_extension("bc");
-    let tmp = obj.with_extension(format!("o.tmp{}", std::process::id()));
+    let tmp = obj.with_extension(format!("o.tmp{}-{}", std::process::id(), next_tmp_id()));
     run(Command::new(bin.join("opt")).args(OPT).arg(ll).arg("-o").arg(&bc))?;
     run(Command::new(bin.join("llc")).args(LLC).args(frame_pointers.then_some("-frame-pointer=all")).arg(&bc).arg("-o").arg(&tmp))?;
     std::fs::rename(&tmp, obj).map_err(|e| e.to_string())?;
