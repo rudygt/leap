@@ -726,7 +726,7 @@ impl<H: Host> Rt<H> {
             for k in 0..ns {
                 let base = SLOT_WORDS * k;
                 if table[base + 3] == 1 {
-                    let w = (table[base + 1] & !PRIM_BIT) as usize;
+                    let w = (table[base + 1] & 0xffff_ffff) as usize;
                     if w > 0 {
                         let id = w - 1;
                         let is_obj = id < self.fns.len()
@@ -764,7 +764,7 @@ impl<H: Host> Rt<H> {
                 for k in 0..ns {
                     let base = SLOT_WORDS * k;
                     if table[base + 3] == 1 {
-                        let w = (table[base + 1] & !PRIM_BIT) as usize;
+                        let w = (table[base + 1] & 0xffff_ffff) as usize;
                         if w > 0 {
                             let id = w - 1;
                             let is_obj = id < self.fns.len()
@@ -1266,7 +1266,7 @@ impl<H: Host> Rt<H> {
                 let SlotBuf::Open(table) = slot_buf else { continue };
                 let d = inherited.expect("lane_tables require inherited state").module(m_idx).desc;
                 for k in 0..d.nslots() {
-                    let w = table[SLOT_WORDS * k + 1] & !PRIM_BIT;
+                    let w = table[SLOT_WORDS * k + 1] & 0xffff_ffff;
                     if w == 0 { continue; }
                     table[SLOT_WORDS * k] = self.fns.get_native(w as usize - 1).map_or(d.slot_stub(k), NativeFn::direct);
                 }
@@ -1274,7 +1274,7 @@ impl<H: Host> Rt<H> {
             for m in modules {
                 let (d, table) = (m.desc, &mut m.table);
                 for k in 0..d.nslots() {
-                    let w = table[SLOT_WORDS * k + 1] & !PRIM_BIT;
+                    let w = table[SLOT_WORDS * k + 1] & 0xffff_ffff;
                     if w == 0 { continue; }
                     table[SLOT_WORDS * k] = self.fns.get_native(w as usize - 1).map_or(d.slot_stub(k), NativeFn::direct);
                 }
