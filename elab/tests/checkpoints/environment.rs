@@ -676,6 +676,53 @@ fn frontend_lakefiles_check_in_separate_environments() {
     }
 }
 
+/// A workspace whose `lakefile.lean` declares a `script update` (colliding with a root-level helper name if
+/// `LakeOptions.lean` were un-namespaced) resolves options both on the cold run that writes `lakefile.olean`
+/// and on the warm run that reads the cached `lakefile.olean` back.
+#[test]
+fn lake_options_reads_cached_script_named_update() {
+    let fixture = Project::temporary("lake_script_update");
+    let root = &fixture.0;
+    let (_leap, leap_home, elan) = leap_install(root);
+    let workspace = root.join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    for (path, source) in [
+        ("lean-toolchain", concat!(env!("LEAN_TOOLCHAIN"), "\n")),
+        ("lakefile.lean", "import Lake\nopen Lake DSL\n\npackage testpkg\n\nscript update do\n  return 0\n\n@[default_target]\nlean_lib TestLib\n"),
+        ("TestLib.lean", "def x : Nat := 1\n"),
+    ] {
+        std::fs::write(workspace.join(path), source).unwrap();
+    }
+    let run_once = |label: &str| {
+        let _ = std::fs::remove_dir_all(leap_home.join(".cache/leap/options"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_leap-elab"));
+        command.current_dir(&workspace)
+            .args(["lake-options", workspace.to_str().unwrap(), "TestLib"])
+            .env("HOME", &leap_home)
+            .env("ELAN_HOME", &elan)
+            .env("LEAP_BUILD_CACHE", run_cache())
+            .env("LAKE_NO_CACHE", "1")
+            .env_remove("LEAN_PATH")
+            .env_remove("LEAP_LEAN_PATH");
+        let output = run_fixture_command(&mut command);
+        assert!(
+            output.status.success(),
+            "{label}:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|e| panic!("{label}: parse stdout JSON ({e}): {}", String::from_utf8_lossy(&output.stdout)));
+        assert!(parsed.get("TestLib").is_some(), "{label}: missing TestLib in {parsed}");
+    };
+    run_once("cold (writes lakefile.olean)");
+    let has_olean = std::fs::read_dir(workspace.join(".lake/config"))
+        .into_iter().flatten().flatten()
+        .any(|e| e.path().join("lakefile.olean").is_file());
+    assert!(has_olean, "expected cold lake-options run to write a cached lakefile.olean");
+    run_once("warm (reads cached lakefile.olean)");
+}
+
 #[test]
 fn empty_environment_is_the_engines() {
     check_project(&[("AeneasMeta", include_str!("../fixtures/empty_environment.lean"))]);
