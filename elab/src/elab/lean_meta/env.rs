@@ -9281,6 +9281,24 @@ pub fn finish_terminal_lane_write<C: Core>(rt: &mut Rt<H<C>>, module: &str) {
     forget_record_entries(rt);
 }
 
+/// Drop temporary publisher environments, headers, and realization contexts allocated during `absorb_learned`.
+pub fn after_absorb_learned<C: Core>(rt: &mut Rt<H<C>>) {
+    if !leap_sys::allocator::zygote_routing() {
+        return;
+    }
+    {
+        let _priv = leap_sys::allocator::enter_zygote_private();
+        let old = (
+            std::mem::take(&mut rt.host.exts.envs),
+            std::mem::take(&mut rt.host.exts.headers),
+        );
+        drop(old);
+    }
+    rt.host.exts.realizations.forget_imported();
+    rt.host.exts.realizations.end_module();
+    rt.host.exts.realizations.collect();
+}
+
 pub fn on_zygote_restore<C: Core>(rt: &mut Rt<H<C>>, module: &str, warmed_parser: bool) {
     rt.host.exts.advance_import_plan(module);
     if !warmed_parser {
@@ -9332,6 +9350,7 @@ pub fn on_zygote_restore<C: Core>(rt: &mut Rt<H<C>>, module: &str, warmed_parser
         if super::file_build() {
             rt.host.exts.realizations.forget_imported();
             rt.host.exts.realizations.end_module();
+            rt.host.exts.realizations.collect();
         }
         forget_states(rt);
         rt.host.exts.forget_project_imports();

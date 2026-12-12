@@ -3574,7 +3574,9 @@ pub type Learned = (Vec<lean_rt::learned::Learned>, Vec<(usize, u32)>);
 pub fn absorb_learned<C: Core>(e: &mut Elab<C>, learned: &[lean_rt::learned::Learned], slots: &[(usize, u32)]) -> (usize, usize, usize) {
     let Some(mut meta) = Meta::enter(e) else { return (0, 0, 0) };
     let (added, prepared) = meta.rt.absorb(learned);
-    (added, prepared, meta.rt.absorb_slots(slots))
+    let resolved = meta.rt.absorb_slots(slots);
+    env::after_absorb_learned(&mut meta.rt);
+    (added, prepared, resolved)
 }
 
 /// Count the images and mapped build regions a lane's process inherited from its zygote, for [`save_learned`]: its first

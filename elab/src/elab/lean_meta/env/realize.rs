@@ -454,10 +454,10 @@ impl Scopes {
         // TODO(m2a-view): a lane inherits `base_contexts` and takes `contexts` as `zygote_contexts`, `Weak`s whose
         // counts are the publisher's. Here they are dead `Weak`s at the same slots, so slot numbers stay the
         // publisher's but no context of the publisher's is reachable through them.
-        let dead = |slots: &Vec<Weak<Context>>| slots.iter().map(|_| Weak::new()).collect();
+        let dead = |len: usize| (0..len).map(|_| Weak::new()).collect();
         Self {
-            base_contexts: dead(&sealed.base_contexts),
-            zygote_contexts: dead(&sealed.contexts),
+            base_contexts: dead(sealed.base_contexts.len()),
+            zygote_contexts: dead(sealed.contexts.len()),
             kept: crate::shared::LaneMap::view(&sealed.kept),
             contexts: Vec::new(),
             free_contexts: Vec::new(),
@@ -494,33 +494,17 @@ impl Scopes {
     }
     pub(super) fn end_module(&mut self) {
         self.objects.end_module();
-        if leap_sys::allocator::zygote_routing() {
-            let _priv = leap_sys::allocator::enter_zygote_private();
-            std::mem::forget(std::mem::take(&mut self.declared));
-            return;
-        }
+        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
         self.declared.clear();
     }
     pub(super) fn forget_imported(&mut self) {
         self.objects.end_declaration();
-        if leap_sys::allocator::zygote_routing() {
-            let _priv = leap_sys::allocator::enter_zygote_private();
-            let old = (std::mem::take(&mut self.imported), std::mem::take(&mut self.declared));
-            std::mem::forget(old);
-            return;
-        }
+        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
         self.imported.clear();
         self.declared.clear();
     }
     pub(super) fn collect(&mut self) -> bool {
-        if leap_sys::allocator::zygote_routing() {
-            let _priv = leap_sys::allocator::enter_zygote_private();
-            let expired = std::mem::take(&mut *self.expired.borrow_mut());
-            let retired = std::mem::take(&mut *self.retired.borrow_mut());
-            let any = !expired.is_empty() || !retired.is_empty();
-            std::mem::forget((expired, retired));
-            return any;
-        }
+        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
         let mut collected = false;
         loop {
             let expired = std::mem::take(&mut *self.expired.borrow_mut());
@@ -698,22 +682,21 @@ fn freeze_kernel<C: Core>(rt: &mut Rt<H<C>>, kenv: Ref<'_>, template: State) -> 
 /// A context of the current branch for environment `env` (an `Environment` or a `Kernel.Environment`, borrowed), at
 /// the constants epoch of `env`: the registry holds it weakly, so the caller keeps it until an environment does.
 fn freeze_context<C: Core>(rt: &mut Rt<H<C>>, env: super::Env<'_>, imported: bool, template: State) -> R<CtxRef> {
-    let keep_in_pub = crate::shared::in_zygote_mode() && leap_sys::allocator::zygote_routing();
+    // Temporary publisher contexts (created during `warm_module_parser_decodes` and `absorb_learned`)
+    // are discarded by `on_zygote_restore` / `after_absorb_learned`; keeping them counted in `priv_arena`
+    // avoids leaking both the `Context` into immortal `pub_dense` and `template`'s `build_imported` arrays
+    // into `priv_arena`. Only permanent `import_root_environment` contexts are kept in `scopes.kept`.
+    let in_zygote_priv = crate::shared::in_zygote_mode() && leap_sys::allocator::zygote_routing();
+    let _priv = in_zygote_priv.then(leap_sys::allocator::enter_zygote_private);
     // A lane reuses its view's import layers for the contexts it freezes. The zygote freezes contexts of every module
     // it installs, whose views its lanes rarely enter: their layers are made when an extension state is first read.
     if !crate::shared::in_zygote_mode() {
         ensure_import_layers(rt);
     }
     let module = rt.elab().module;
-    let native = {
-        let _shared = keep_in_pub.then(leap_sys::allocator::enter_zygote_shared);
-        rt.elab().m.realization_environment(imported)
-    };
+    let native = rt.elab().m.realization_environment(imported);
     let module_file = rt.elab().module_file;
-    let mut view = {
-        let _shared = keep_in_pub.then(leap_sys::allocator::enter_zygote_shared);
-        View::capture(&mut rt.host.exts)
-    };
+    let mut view = View::capture(&mut rt.host.exts);
     view.forwarded_prefix = None;
     view.forwarded_exts = None;
     // A realization's records are the realized declarations', whatever layer it runs in.
@@ -747,7 +730,6 @@ fn freeze_context<C: Core>(rt: &mut Rt<H<C>>, env: super::Env<'_>, imported: boo
         }
     }
     let (records, realizations_enabled, realization_barriers) = {
-        let _shared = keep_in_pub.then(leap_sys::allocator::enter_zygote_shared);
         let mut records = super::super::RECORDS.with(|r| r.borrow().clone());
         if imported {
             let current = rt.elab().m.st_ref().names.display(module);
@@ -783,8 +765,10 @@ fn freeze_context<C: Core>(rt: &mut Rt<H<C>>, env: super::Env<'_>, imported: boo
                         view.order.retain(|(m, _)| *m != cid);
                         changed_order = true;
                     }
-                    rt.host.exts.retire_imported_order();
-                    rt.host.exts.imported_order = Some((cid, src_order, view.order.clone()));
+                    if !in_zygote_priv {
+                        rt.host.exts.retire_imported_order();
+                        rt.host.exts.imported_order = Some((cid, src_order, view.order.clone()));
+                    }
                 }
             }
             records.remove(&current);
@@ -814,16 +798,16 @@ fn freeze_context<C: Core>(rt: &mut Rt<H<C>>, env: super::Env<'_>, imported: boo
     let needs_bulk_pin = !native.is_deferred_imported();
     let epoch = env.epoch();
     let body = std::cell::RefCell::new(Some(ContextBody { native, records, realizations_enabled, realization_barriers, view, epoch }));
-    Ok(register_context(rt, needs_bulk_pin, |_slot| Context { module, module_file, body,
+    Ok(register_context(rt, needs_bulk_pin, false, |_slot| Context { module, module_file, body,
         template, extensions_loaded: true, built: Default::default(), query_view: Default::default(), const2modidx: Default::default(), cached_layers: std::cell::Cell::new(None), _slot }))
 }
 
 /// A new context in a free slot of the registry, which holds it weakly.
-fn register_context<C: Core>(rt: &mut Rt<H<C>>, needs_bulk_pin: bool, context: impl FnOnce(ContextSlot) -> Context) -> CtxRef {
+fn register_context<C: Core>(rt: &mut Rt<H<C>>, needs_bulk_pin: bool, keep_in_pub: bool, context: impl FnOnce(ContextSlot) -> Context) -> CtxRef {
     let scopes = &mut rt.host.exts.realizations;
     let base = scopes.frozen_len();
-    // The zygote, its base frozen, keeps what it makes for its lanes: a kept context is never counted again.
-    if crate::shared::in_zygote_mode() && leap_sys::allocator::zygote_routing() {
+    // Permanent zygote import roots (`import_root_environment`) are kept in `scopes.kept` for lanes.
+    if keep_in_pub && crate::shared::in_zygote_mode() && leap_sys::allocator::zygote_routing() {
         debug_assert!(scopes.contexts.is_empty(), "a zygote context counted after the base froze");
         // Only non-deferred kept contexts hold direct `Info` references into `pub_simp`/`pub_inst`/`pub_views`.
         // Deferred imported contexts omit those fields and reconstruct them lazily in `fork_realization`,
@@ -840,6 +824,7 @@ fn register_context<C: Core>(rt: &mut Rt<H<C>>, needs_bulk_pin: bool, context: i
         rt.host.exts.mark_view_tables_captured();
         return CtxRef::Kept(kept);
     }
+    let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
     let id = scopes.free_contexts.pop().unwrap_or(base + scopes.contexts.len() + 1);
     let context = Rc::new(context(ContextSlot { id, expired: Some(scopes.expired.clone()) }));
     debug_assert!(id > base, "lane reusing a zygote context slot");
@@ -907,7 +892,7 @@ pub(super) fn import_root_environment<C: Core>(rt: &mut Rt<H<C>>, root: Name, na
     let module_file = rt.elab().module_file;
     let needs_bulk_pin = !native.is_deferred_imported();
     let body = std::cell::RefCell::new(Some(ContextBody { native, records, realizations_enabled: FxHashMap::default(), realization_barriers: Vec::new(), view: root_view, epoch }));
-    let context = register_context(rt, needs_bulk_pin, |_slot| Context { module: root, module_file, body,
+    let context = register_context(rt, needs_bulk_pin, true, |_slot| Context { module: root, module_file, body,
         template, extensions_loaded: load_exts, built: Default::default(), query_view: Default::default(), const2modidx: Default::default(), cached_layers: std::cell::Cell::new(None), _slot });
     let env = root_environment(rt, &context, opts)?;
     rt.host.exts.realizations.import_roots.insert(key.clone(), context.clone());
@@ -1235,7 +1220,7 @@ pub(super) fn run_in_command_scope<C: Core>(
     }
     let suspended = suspend_live_scope(rt);
     let src_ctx = rt.host.exts.realizations.context(src_id);
-    let run_ctx = register_context(rt, true, |_slot| Context {
+    let run_ctx = register_context(rt, true, false, |_slot| Context {
         module: src_ctx.module,
         module_file: src_ctx.module_file,
         body: std::cell::RefCell::new(None),
