@@ -309,7 +309,7 @@ const PUB_L1_BITS: usize = 5;
 const PUB_L1_LEN: usize = 1 << PUB_L1_BITS; // 32 L2 blocks per L1 block (= 1,024 chunks)
 const PUB_L1_MASK: usize = PUB_L1_LEN - 1;
 
-type PubChunkEntry<T> = (Box<[std::mem::MaybeUninit<T>]>, u32);
+type PubChunkEntry<T> = (Box<[std::mem::MaybeUninit<T>]>, u32, u64);
 type PubL2<T> = Vec<PubChunkEntry<T>>;
 type PubL1<T> = Vec<PubL2<T>>;
 
@@ -327,9 +327,6 @@ struct PubChunks<T: Copy> {
     chunk_len: usize,
     epoch: u64,
     active: bool,
-    /// True when the active tail chunk (`chunk_count - 1`) lives in `pub_ded`/`pub_eph` so
-    /// copy-on-epoch replacements reclaim it; promoted to `pub_dense` (2 MiB THP) once completed.
-    tail_in_ded: bool,
 }
 
 impl<T: Copy> Default for PubChunks<T> {
@@ -342,7 +339,6 @@ impl<T: Copy> Default for PubChunks<T> {
             chunk_len: 0,
             epoch: 0,
             active: false,
-            tail_in_ded: false,
         }
     }
 }
@@ -397,14 +393,14 @@ impl<T: Copy> PubChunks<T> {
         let l0 = ci >> (PUB_L1_BITS + PUB_L2_BITS);
         let l1 = (ci >> PUB_L2_BITS) & PUB_L1_MASK;
         let l2 = ci & PUB_L2_MASK;
-        self.root.get(l0)?.get(l1)?.get(l2).map(|(b, u)| (&**b, *u as usize))
+        self.root.get(l0)?.get(l1)?.get(l2).map(|(b, u, _)| (&**b, *u as usize))
     }
 
     fn flatten_ptrs(&self) -> Box<[*const T]> {
         let mut out = Vec::with_capacity(self.chunk_count);
         for l1 in &self.root {
             for l2 in l1 {
-                for (b, _) in l2 {
+                for (b, _, _) in l2 {
                     out.push(b.as_ptr().cast::<T>());
                 }
             }
@@ -412,11 +408,55 @@ impl<T: Copy> PubChunks<T> {
         out.into_boxed_slice()
     }
 
+    fn flatten_ptrs_and_lens(&self) -> (Box<[*const T]>, Box<[u32]>) {
+        let mut ptrs = Vec::with_capacity(self.chunk_count);
+        let mut lens = Vec::with_capacity(self.chunk_count);
+        for l1 in &self.root {
+            for l2 in l1 {
+                for (b, u, _) in l2 {
+                    ptrs.push(b.as_ptr().cast::<T>());
+                    lens.push(*u);
+                }
+            }
+        }
+        (ptrs.into_boxed_slice(), lens.into_boxed_slice())
+    }
+
     fn flatten_oversized(&self) -> Box<[(usize, *const T, usize)]> {
         if self.oversized.is_empty() {
             return Box::default();
         }
         self.oversized.iter().map(|(os, buf)| (*os, buf.as_ptr(), buf.len())).collect()
+    }
+
+    /// Promote a completed (or skipped-past) partial chunk from `pub_eph` into immortal `pub_dense`
+    /// once, retiring or freeing its ephemeral working copy so `pub_eph` never retains full chunks.
+    fn finalize_chunk(&mut self, ci: usize) {
+        let l0 = ci >> (PUB_L1_BITS + PUB_L2_BITS);
+        let l1 = (ci >> PUB_L2_BITS) & PUB_L1_MASK;
+        let l2 = ci & PUB_L2_MASK;
+        let entry = &mut self.root[l0][l1][l2];
+        let old_eph_epoch = entry.2;
+        if old_eph_epoch == 0 {
+            return;
+        }
+        let keep = (entry.1 as usize).min(self.chunk_len);
+        let mut dense: Box<[std::mem::MaybeUninit<T>]> = {
+            let _dense = crate::allocator::enter_zygote_dense();
+            vec![std::mem::MaybeUninit::uninit(); self.chunk_len].into_boxed_slice()
+        };
+        dense[..keep].copy_from_slice(&entry.0[..keep]);
+        let old_ch = std::mem::replace(&mut entry.0, dense);
+        entry.2 = 0;
+        if self.epoch > 0 && old_eph_epoch == self.epoch {
+            // Allocated in the current epoch (never forked): `free()` retires unsealed `pub_eph` immediately.
+            drop(old_ch);
+        } else {
+            let old_ptr = old_ch.as_ptr() as usize;
+            let old_bytes = old_ch.len() * std::mem::size_of::<T>();
+            std::mem::forget(old_ch);
+            crate::allocator::retire_published_generation(old_ptr, old_bytes, true);
+        }
     }
 
     fn advance_epoch(&mut self, cur: u64, target_ci: usize, copy_tail_rem: usize) {
@@ -459,13 +499,11 @@ impl<T: Copy> PubChunks<T> {
                 };
                 copy[..keep].copy_from_slice(&entry.0[..keep]);
                 let old_ch = std::mem::replace(&mut entry.0, copy);
+                let old_eph_epoch = std::mem::replace(&mut entry.2, cur.max(1));
                 let old_ptr = old_ch.as_ptr() as usize;
                 let old_bytes = old_ch.len() * std::mem::size_of::<T>();
                 std::mem::forget(old_ch);
-                if target_ci + 1 == self.chunk_count {
-                    self.tail_in_ded = routing;
-                }
-                crate::allocator::retire_published_generation(old_ptr, old_bytes, true);
+                crate::allocator::retire_published_generation(old_ptr, old_bytes, old_eph_epoch != 0);
             }
         }
         self.epoch = cur;
@@ -473,26 +511,8 @@ impl<T: Copy> PubChunks<T> {
 
     fn push_chunk(&mut self) {
         let routing = crate::allocator::zygote_routing();
-        // Promote the just-completed tail chunk from reclaimable `pub_ded`/`pub_eph` into
-        // immortal 2 MiB THP `pub_dense` so completed chunks stay THP-backed with zero waste.
-        if self.tail_in_ded && self.chunk_count > 0 && routing {
-            let prev_ci = self.chunk_count - 1;
-            let p0 = prev_ci >> (PUB_L1_BITS + PUB_L2_BITS);
-            let p1 = (prev_ci >> PUB_L2_BITS) & PUB_L1_MASK;
-            let p2 = prev_ci & PUB_L2_MASK;
-            let entry = &mut self.root[p0][p1][p2];
-            let keep = (entry.1 as usize).min(self.chunk_len);
-            let mut dense: Box<[std::mem::MaybeUninit<T>]> = {
-                let _dense = crate::allocator::enter_zygote_dense();
-                vec![std::mem::MaybeUninit::uninit(); self.chunk_len].into_boxed_slice()
-            };
-            dense[..keep].copy_from_slice(&entry.0[..keep]);
-            let old_ch = std::mem::replace(&mut entry.0, dense);
-            let old_ptr = old_ch.as_ptr() as usize;
-            let old_bytes = old_ch.len() * std::mem::size_of::<T>();
-            std::mem::forget(old_ch);
-            crate::allocator::retire_published_generation(old_ptr, old_bytes, true);
-            self.tail_in_ded = false;
+        if self.chunk_count > 0 && routing {
+            self.finalize_chunk(self.chunk_count - 1);
         }
         let need_l0 = match self.root.last() {
             None => true,
@@ -503,8 +523,11 @@ impl<T: Copy> PubChunks<T> {
                 let next_cap = (self.root.len() * 2).max(4);
                 clone_vec_retiring_old(&mut self.root, next_cap);
             }
-            let _eph = routing.then(crate::allocator::enter_zygote_ephemeral);
-            self.root.push(Vec::with_capacity(4));
+            let new_l1 = {
+                let _eph = routing.then(crate::allocator::enter_zygote_ephemeral);
+                Vec::with_capacity(4)
+            };
+            self.root.push(new_l1);
         }
         let l1 = self.root.last_mut().unwrap();
         let need_l1 = l1.last().is_none_or(|l2| l2.len() == PUB_L2_LEN);
@@ -513,21 +536,23 @@ impl<T: Copy> PubChunks<T> {
                 let next_cap = (l1.len() * 2).max(4).min(PUB_L1_LEN);
                 clone_vec_retiring_old(l1, next_cap);
             }
-            let _eph = routing.then(crate::allocator::enter_zygote_ephemeral);
-            l1.push(Vec::with_capacity(4));
+            let new_l2 = {
+                let _eph = routing.then(crate::allocator::enter_zygote_ephemeral);
+                Vec::with_capacity(4)
+            };
+            l1.push(new_l2);
         }
         let l2 = l1.last_mut().unwrap();
         if l2.len() == l2.capacity() {
             let next_cap = (l2.len() * 2).max(4).min(PUB_L2_LEN);
             clone_vec_retiring_old(l2, next_cap);
         }
-        let chunk = {
+        let buf = {
             let _ded = routing.then(crate::allocator::enter_zygote_dedicated_pages);
             vec![std::mem::MaybeUninit::uninit(); self.chunk_len].into_boxed_slice()
         };
-        l2.push((chunk, 0));
+        l2.push((buf, 0, if routing { self.epoch.max(1) } else { 0 }));
         self.chunk_count += 1;
-        self.tail_in_ded = routing;
     }
 
     #[inline]
@@ -541,6 +566,9 @@ impl<T: Copy> PubChunks<T> {
         let entry = &mut self.root[l0][l1][l2];
         entry.0[co].write(x);
         entry.1 = entry.1.max((co + 1) as u32);
+        if entry.1 as usize == self.chunk_len && entry.2 != 0 {
+            self.finalize_chunk(ci);
+        }
     }
 }
 
@@ -653,6 +681,7 @@ impl<T: Copy + 'static, const CAP: usize> MapVec<T, CAP> {
             }
             self.pub_chunks_active = false;
             self.zygote_len = frozen_len;
+            self.pub_chunks_active = false;
             std::mem::forget(old);
         } else {
             self.zygote_ptr = old.ptr;
@@ -1029,6 +1058,8 @@ const SLAB_PUB_CHUNK_MASK: usize = SLAB_PUB_CHUNK_LEN - 1;
 pub struct Slab<T: Copy + 'static, const LOCAL_CAP: usize> {
     base_mapping: Option<Arc<MapAllocation<T>>>,
     base_ptr: *const T,
+    /// Pre-offset `base_ptr.wrapping_add(LOCAL_CAP)` for single-instruction persisted reads.
+    base_pptr: *const T,
     base_plen: usize,
     zygote_mapping: Option<Arc<MapAllocation<T>>>,
     zygote_ptr: *const T,
@@ -1036,6 +1067,10 @@ pub struct Slab<T: Copy + 'static, const LOCAL_CAP: usize> {
     zygote_plen: usize,
     mapping: Arc<MapAllocation<T>>,
     ptr: *mut T,
+    /// Active local-segment base pointer (`priv_local.as_ptr()` in zygote, `ptr` in lanes/single-process).
+    local_ptr: *const T,
+    /// Pre-offset `ptr.wrapping_add(LOCAL_CAP)` for single-instruction lane persisted reads.
+    own_pptr: *const T,
     len: usize,
     plen: Cell<usize>,
     persistent_capacity: usize,
@@ -1046,13 +1081,14 @@ pub struct Slab<T: Copy + 'static, const LOCAL_CAP: usize> {
     /// Zygote-private local segment (`MADV_DONTFORK`) so transient local expressions in the zygote
     /// never dirty shared mmap pages inherited by live lanes.
     priv_local: Option<Vec<T>>,
-    /// Post-base persisted entries in the zygote (`pub_arena` chunks of 1024, zero writes to sealed pages).
+    /// Post-base persisted entries in the zygote (`pub_arena` chunks of 128, zero writes to sealed pages).
     pub_persisted: std::cell::RefCell<PubChunks<T>>,
     /// In a view, the publisher's persisted chunks as sealed, read in place of `pub_persisted`.
     sealed_pub: Option<&'static PubChunks<T>>,
     pub_persisted_active: bool,
-    /// Flat read-only `(chunk_ptr, init_end)` built once in `layer_for_lane` inside a forked lane.
-    lane_pub_chunks: Box<[*const T]>,
+    /// Flat read-only chunk pointers (8 B/entry) and initialized lengths built once in `layer_for_lane` or `view`.
+    lane_pub_ptrs: Box<[*const T]>,
+    lane_pub_lens: Box<[u32]>,
 }
 
 /// A read-only prefix of the entries persisted at the time it was taken.
@@ -1098,15 +1134,17 @@ impl<T: Copy + 'static, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         };
         let ptr = mapping.ptr;
         Self {
-            base_mapping: None, base_ptr: std::ptr::null(), base_plen: 0,
+            base_mapping: None, base_ptr: std::ptr::null(), base_pptr: std::ptr::null(), base_plen: 0,
             zygote_mapping: None, zygote_ptr: std::ptr::null(), zygote_plen: 0,
-            mapping, ptr, len: 0, plen: Cell::new(0), persistent_capacity, truncated: 0,
+            mapping, ptr, local_ptr: ptr as *const T, own_pptr: (ptr as *const T).wrapping_add(LOCAL_CAP),
+            len: 0, plen: Cell::new(0), persistent_capacity, truncated: 0,
             base_local_len: 0,
             priv_local: None,
             pub_persisted: Default::default(),
             sealed_pub: None,
             pub_persisted_active: false,
-            lane_pub_chunks: Box::default(),
+            lane_pub_ptrs: Box::default(),
+            lane_pub_lens: Box::default(),
         }
     }
 
@@ -1160,6 +1198,7 @@ impl<T: Copy + 'static, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
                 self.pub_persisted_active = true;
             }
             self.base_ptr = old.ptr;
+            self.base_pptr = (old.ptr as *const T).wrapping_add(LOCAL_CAP);
             self.base_mapping = Some(old);
             self.base_plen = frozen_plen;
             self.base_local_len = self.len;
@@ -1167,9 +1206,11 @@ impl<T: Copy + 'static, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         } else {
             assert!(self.zygote_mapping.is_none(), "a lane forked from a lane");
             if self.pub_persisted_active {
-                self.lane_pub_chunks = self.pub_persisted.borrow().flatten_ptrs();
-                self.pub_persisted_active = false;
+                let (ptrs, lens) = self.pub_persisted.borrow().flatten_ptrs_and_lens();
+                self.lane_pub_ptrs = ptrs;
+                self.lane_pub_lens = lens;
                 self.zygote_plen = frozen_plen;
+                self.pub_persisted_active = false;
                 std::mem::forget(old);
             } else {
                 self.zygote_ptr = old.ptr;
@@ -1178,6 +1219,8 @@ impl<T: Copy + 'static, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
             }
         }
         self.ptr = fresh_ptr;
+        self.local_ptr = self.priv_local.as_ref().map_or(fresh_ptr as *const T, Vec::as_ptr);
+        self.own_pptr = (fresh_ptr as *const T).wrapping_add(LOCAL_CAP);
         self.truncated = 0;
     }
 
@@ -1203,21 +1246,25 @@ impl<T: Copy + 'static, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
             mapping.write_slice(0, local);
         }
         // The `Arc` clones below write the mappings' counts: atomic, to become `&'static` borrows with the read-only base.
-        let (base_mapping, base_ptr, base_plen, zygote_mapping, zygote_ptr, sealed_pub, lane_pub_chunks) = if sealed.pub_persisted_active {
+        let (base_mapping, base_ptr, base_plen, zygote_mapping, zygote_ptr, sealed_pub, lane_pub_ptrs, lane_pub_lens) = if sealed.pub_persisted_active {
             let chunks = crate::generation::sealed_ref(&sealed.pub_persisted);
-            (sealed.base_mapping.clone(), sealed.base_ptr, sealed.base_plen, None, std::ptr::null(), Some(chunks), chunks.flatten_ptrs())
+            let (ptrs, lens) = chunks.flatten_ptrs_and_lens();
+            (sealed.base_mapping.clone(), sealed.base_ptr, sealed.base_plen, None, std::ptr::null(), Some(chunks), ptrs, lens)
         } else {
             match &sealed.base_mapping {
-                None => (Some(sealed.mapping.clone()), sealed.mapping.ptr as *const T, plen, None, std::ptr::null(), None, Box::default()),
-                Some(b) => (Some(b.clone()), sealed.base_ptr, sealed.base_plen, Some(sealed.mapping.clone()), sealed.ptr as *const T, None, Box::default()),
+                None => (Some(sealed.mapping.clone()), sealed.mapping.ptr as *const T, plen, None, std::ptr::null(), None, Box::default(), Box::default()),
+                Some(b) => (Some(b.clone()), sealed.base_ptr, sealed.base_plen, Some(sealed.mapping.clone()), sealed.ptr as *const T, None, Box::default(), Box::default()),
             }
         };
+        let base_pptr = base_ptr.wrapping_add(LOCAL_CAP);
+        let local_ptr = ptr as *const T;
+        let own_pptr = (ptr as *const T).wrapping_add(LOCAL_CAP);
         Self {
-            base_mapping, base_ptr, base_plen, zygote_mapping, zygote_ptr, zygote_plen: plen,
-            mapping, ptr, len: sealed.len, plen: Cell::new(plen), persistent_capacity: sealed.persistent_capacity,
+            base_mapping, base_ptr, base_pptr, base_plen, zygote_mapping, zygote_ptr, zygote_plen: plen,
+            mapping, ptr, local_ptr, own_pptr, len: sealed.len, plen: Cell::new(plen), persistent_capacity: sealed.persistent_capacity,
             truncated: 0, base_local_len: sealed.base_local_len, priv_local: None,
             pub_persisted: Default::default(), sealed_pub, pub_persisted_active: false,
-            lane_pub_chunks,
+            lane_pub_ptrs, lane_pub_lens,
         }
     }
 
@@ -1248,42 +1295,33 @@ impl<T: Copy + 'static, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         &self.persisted_from(from)[0]
     }
 
-    #[cold]
-    #[inline(never)]
-    fn priv_local_at(&self, i: usize) -> &T {
-        &self.priv_local.as_ref().expect("priv_local")[i]
-    }
-
     #[inline(always)]
     pub fn persisted_at(&self, from: usize) -> &T {
         debug_assert!(from < self.plen.get());
-        let (ptr, off) = if from < self.base_plen {
-            (self.base_ptr, LOCAL_CAP + from)
-        } else if from < self.zygote_plen {
-            if !self.lane_pub_chunks.is_empty() {
+        if from < self.base_plen {
+            return &self.raw_slice(self.base_pptr, from, 1)[0];
+        }
+        if from < self.zygote_plen {
+            if !self.lane_pub_ptrs.is_empty() {
                 let idx = from - self.base_plen;
-                (self.lane_pub_chunks[idx >> SLAB_PUB_CHUNK_SHIFT], idx & SLAB_PUB_CHUNK_MASK)
-            } else if !self.pub_persisted_active {
-                (self.zygote_ptr, LOCAL_CAP + (from - self.base_plen))
-            } else {
-                return self.persisted_at_slow(from);
+                return &self.raw_slice(self.lane_pub_ptrs[idx >> SLAB_PUB_CHUNK_SHIFT], idx & SLAB_PUB_CHUNK_MASK, 1)[0];
             }
-        } else if !self.pub_persisted_active {
-            (self.ptr as *const T, LOCAL_CAP + (from - self.zygote_plen))
-        } else {
+            if !self.pub_persisted_active {
+                return &self.raw_slice(self.zygote_ptr, LOCAL_CAP + (from - self.base_plen), 1)[0];
+            }
             return self.persisted_at_slow(from);
-        };
-        &self.raw_slice(ptr, off, 1)[0]
+        }
+        if !self.pub_persisted_active {
+            return &self.raw_slice(self.own_pptr, from - self.zygote_plen, 1)[0];
+        }
+        self.persisted_at_slow(from)
     }
 
     #[inline(always)]
     pub fn at(&self, i: usize) -> &T {
         debug_assert!(i < self.len || (i >= LOCAL_CAP && i < LOCAL_CAP + self.plen.get()));
         if i < LOCAL_CAP {
-            if self.priv_local.is_none() {
-                return &self.raw_slice(self.ptr as *const T, i, 1)[0];
-            }
-            return self.priv_local_at(i);
+            return &self.raw_slice(self.local_ptr, i, 1)[0];
         }
         self.persisted_at(i - LOCAL_CAP)
     }
@@ -1312,6 +1350,7 @@ impl<T: Copy + 'static, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         if let Some(pl) = &mut self.priv_local {
             let _priv = crate::allocator::enter_zygote_private();
             pl.push(x);
+            self.local_ptr = pl.as_ptr();
             self.len += 1;
             return;
         }
@@ -1370,7 +1409,21 @@ impl<T: Copy + 'static, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         let (ptr, off, len) = if from < self.base_plen {
             (self.base_ptr, LOCAL_CAP + from, self.base_plen - from)
         } else if from < self.zygote_plen {
-            if !self.lane_pub_chunks.is_empty() || self.pub_persisted_active {
+            if !self.lane_pub_ptrs.is_empty() {
+                let idx = from - self.base_plen;
+                let ci = idx >> SLAB_PUB_CHUNK_SHIFT;
+                let co = idx & SLAB_PUB_CHUNK_MASK;
+                let Some(&ch_ptr) = self.lane_pub_ptrs.get(ci) else {
+                    return &[];
+                };
+                let init_end = self.lane_pub_lens[ci];
+                let chunk_end = (ci << SLAB_PUB_CHUNK_SHIFT) + init_end as usize;
+                let end = (self.zygote_plen - self.base_plen).min(chunk_end);
+                if idx >= end {
+                    return &[];
+                }
+                (ch_ptr, co, end - idx)
+            } else if self.pub_persisted_active {
                 let pp = pub_read(&self.pub_persisted, self.sealed_pub);
                 let idx = from - self.base_plen;
                 let ci = idx >> SLAB_PUB_CHUNK_SHIFT;
@@ -1987,7 +2040,7 @@ mod tests {
         // Also exercise lane-flattened pub_persisted lookup.
         slab.base_mapping = Some(slab.mapping.clone());
         slab.layer_for_lane();
-        assert!(!slab.lane_pub_chunks.is_empty());
+        assert!(!slab.lane_pub_ptrs.is_empty());
         assert_eq!(slab.persisted_from(0), &[100, 101, 102]);
         assert_eq!(slab.persisted_from(1), &[101, 102]);
         assert_eq!(slab.persisted_from(3), &[]);

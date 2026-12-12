@@ -1864,7 +1864,7 @@ pub struct Info {
     pub(crate) inst_view: InstanceView,
     /// Which of the first `inst_private.0` instances have a private name.
     #[serde(skip)]
-    inst_private: (usize, crate::shared::Shared<Vec<u64>>),
+    inst_private: (usize, crate::shared::AppendVec<u64>),
     /// Visible registrations in each namespace, in the order the import view added them.
     pub(crate) scoped_instances: SharedMap<Name, crate::shared::AppendVec<u32>>,
     /// Lean's `defaultInstanceExtension`: each class's default instances with their priorities and modules, in load
@@ -2457,22 +2457,56 @@ impl Info {
         self.namespace_indexed = self.added.len();
     }
 
+    fn update_inst_private(&mut self, names: &Names) {
+        let n = self.instances.len();
+        let (known, private) = &mut self.inst_private;
+        if *known < n {
+            let words = n.div_ceil(64);
+            while private.len() < words {
+                private.push(0);
+            }
+            for (i, e) in self.instances.iter().enumerate().skip(*known) {
+                if names.is_private(e.name) {
+                    private[i / 64] |= 1 << (i % 64);
+                }
+            }
+            *known = n;
+        }
+    }
+
+    /// Permanently disable tier reclamation on global declaration-metadata maps before taking a
+    /// non-deferred zygote clone so kept clones can never dangle.
+    pub(crate) fn disable_reclaim(&mut self) {
+        self.classes.disable_reclaim();
+        self.structures.disable_reclaim();
+        self.aux_parent_projections.disable_reclaim();
+        self.projections.disable_reclaim();
+        self.matchers.disable_reclaim();
+        self.sparse_cases_on.disable_reclaim();
+        self.congr_kinds.disable_reclaim();
+        self.aux_recursors.disable_reclaim();
+        self.no_confusion.disable_reclaim();
+        self.elab_as_elim.disable_reclaim();
+        self.elab_without_expected_type.disable_reclaim();
+        self.coe_decls.disable_reclaim();
+        self.protected.disable_reclaim();
+        self.structural_rec.disable_reclaim();
+        self.extra_mod_uses.disable_reclaim();
+        self.indirect_mod_uses.disable_reclaim();
+        self.no_index_keys.disable_reclaim();
+        self.defeq.disable_reclaim();
+        self.backward_defeq.disable_reclaim();
+        self.wf_rec.disable_reclaim();
+        self.partial_fixpoint.disable_reclaim();
+    }
+
     /// Prepare zygote metadata before forking a lane: finish incremental indices so lanes inherit them read-only.
     pub fn prepare_for_fork(&mut self, names: &Names) {
         self.index_namespaces();
         let mut views = std::mem::take(&mut self.views);
         views.index(self);
         self.views = views;
-        let n = self.instances.len();
-        let (known, private) = &mut self.inst_private;
-        if *known < n {
-            let bits = private.make_mut();
-            bits.resize(n.div_ceil(64), 0);
-            for (i, e) in self.instances.iter().enumerate().skip(*known) {
-                if names.is_private(e.name) { bits[i / 64] |= 1 << (i % 64); }
-            }
-            *known = n;
-        }
+        self.update_inst_private(names);
     }
 
     /// Mark this `Info` as belonging to a forked single-module lane: freeze layered base maps and keep inherited
@@ -2500,27 +2534,48 @@ impl Info {
         self.red.freeze();
         self.namespace_heads.freeze_for_fork();
         self.classes.freeze_for_fork();
+        self.classes.enable_reclaim();
         self.structures.freeze_for_fork();
+        self.structures.enable_reclaim();
         self.aux_parent_projections.freeze_for_fork();
+        self.aux_parent_projections.enable_reclaim();
         self.projections.freeze_for_fork();
+        self.projections.enable_reclaim();
         self.matchers.freeze_for_fork();
+        self.matchers.enable_reclaim();
         self.inst_keys.freeze_for_fork();
         self.sparse_cases_on.freeze_for_fork();
+        self.sparse_cases_on.enable_reclaim();
         self.congr_kinds.freeze_for_fork();
+        self.congr_kinds.enable_reclaim();
         self.structural_rec.freeze_for_fork();
+        self.structural_rec.enable_reclaim();
         self.no_index_keys.freeze_for_fork();
+        self.no_index_keys.enable_reclaim();
         self.extra_mod_uses.freeze_for_fork();
+        self.extra_mod_uses.enable_reclaim();
         self.indirect_mod_uses.freeze_for_fork();
+        self.indirect_mod_uses.enable_reclaim();
         self.aux_recursors.freeze_for_fork();
+        self.aux_recursors.enable_reclaim();
         self.no_confusion.freeze_for_fork();
+        self.no_confusion.enable_reclaim();
         self.elab_as_elim.freeze_for_fork();
+        self.elab_as_elim.enable_reclaim();
         self.elab_without_expected_type.freeze_for_fork();
+        self.elab_without_expected_type.enable_reclaim();
         self.coe_decls.freeze_for_fork();
+        self.coe_decls.enable_reclaim();
         self.protected.freeze_for_fork();
+        self.protected.enable_reclaim();
         self.defeq.freeze_for_fork();
+        self.defeq.enable_reclaim();
         self.backward_defeq.freeze_for_fork();
+        self.backward_defeq.enable_reclaim();
         self.wf_rec.freeze_for_fork();
+        self.wf_rec.enable_reclaim();
         self.partial_fixpoint.freeze_for_fork();
+        self.partial_fixpoint.enable_reclaim();
         self.namespaces.freeze();
         self.recursive.freeze();
         for i in 0..self.instances.len() {
@@ -2529,7 +2584,7 @@ impl Info {
         self.instances.freeze();
         self.inst_trie.freeze();
         self.inst_view.bits.freeze();
-        self.inst_private.1.freeze();
+        self.inst_private.1.layer_for_lane();
         self.scoped_instances.freeze_values(|v| v.freeze());
         self.default_instances.freeze();
         self.coes.freeze();
@@ -2583,7 +2638,7 @@ impl Info {
             self.inst_trie.freeze_incremental();
         }
         self.inst_view.bits.freeze();
-        self.inst_private.1.freeze();
+        self.inst_private.1.layer_for_lane();
         self.scoped_instances.layer_for_publish_values(|v| v.layer_for_lane());
         self.default_instances.layer_for_lane();
         self.coes.layer_for_lane();
@@ -2674,7 +2729,7 @@ impl Info {
             source_order: AppendVec::view(&sealed.source_order),
             inst_trie: crate::meta::discr::InstTrie::view(&sealed.inst_trie),
             inst_view: InstanceView::view(&sealed.inst_view),
-            inst_private: (sealed.inst_private.0, Shared::view(&sealed.inst_private.1)),
+            inst_private: (sealed.inst_private.0, AppendVec::view(&sealed.inst_private.1)),
             scoped_instances: SharedMap::view(&sealed.scoped_instances),
             default_instances: SharedMap::view(&sealed.default_instances),
             classes: NameBitMap::view(&sealed.classes),
@@ -2737,7 +2792,7 @@ impl Info {
         self.instances.layer_for_lane();
         self.inst_trie.layer_for_lane();
         self.inst_view.bits.freeze_in_lane();
-        self.inst_private.1.freeze_in_lane();
+        self.inst_private.1.layer_for_lane();
         self.scoped_instances.layer_for_lane();
         self.default_instances.layer_for_lane();
         self.coes.layer_for_lane();
@@ -3246,15 +3301,7 @@ impl Info {
     /// 64 instance visibility bits per word instead of scanning every `InstanceEntry` individually.
     fn set_instance_view_from_sources(&mut self, names: &Names, modules: &crate::modules::Modules, visible: &crate::modules::ModuleSet) {
         let n = self.instances.len();
-        let (known, private) = &mut self.inst_private;
-        if *known < n {
-            let bits = private.make_mut();
-            bits.resize(n.div_ceil(64), 0);
-            for (i, e) in self.instances.iter().enumerate().skip(*known) {
-                if names.is_private(e.name) { bits[i / 64] |= 1 << (i % 64); }
-            }
-            *known = n;
-        }
+        self.update_inst_private(names);
         let private = &self.inst_private.1;
         let mut bits = vec![0u64; n.div_ceil(64)];
         let indexed = self.views.instances;
@@ -3489,15 +3536,7 @@ impl Info {
     /// name.
     pub(crate) fn set_instance_view(&mut self, names: &Names, mut sees: impl FnMut(u32, bool) -> bool) {
         let n = self.instances.len();
-        let (known, private) = &mut self.inst_private;
-        if *known < n {
-            let bits = private.make_mut();
-            bits.resize(n.div_ceil(64), 0);
-            for (i, e) in self.instances.iter().enumerate().skip(*known) {
-                if names.is_private(e.name) { bits[i / 64] |= 1 << (i % 64); }
-            }
-            *known = n;
-        }
+        self.update_inst_private(names);
         let private = &self.inst_private.1;
         // Per module, for a public and a private name: bit 2 and 4 when the view sees it, 8 and 16 when it does not.
         let mut modules: Vec<u8> = Vec::new();

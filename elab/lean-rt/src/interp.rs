@@ -1546,16 +1546,18 @@ struct EntryTable<H: Host> {
     frozen_pub_own: usize,
     zygote_own: &'static [Entry<H>],
     zygote_static: ChunkedOverlay<StaticEntry>,
+    /// Per-id bitset of non-`Slow` entries overridden in the zygote (flattened in lanes to `lane_non_slow_bits`).
+    zygote_non_slow_bits: ChunkedOverlay<u64>,
+    lane_non_slow_bits: Box<[u64]>,
+    own_non_slow_bits: Vec<u64>,
     /// Three inline published override tiers (`[0]=big`, `[1]=mid`, `[2]=small`), newest tier checked first.
     pub_overrides: [Option<&'static FxHashMap<u32, Entry<H>>>; 3],
     has_pub_overrides: bool,
     zygote_overrides: &'static FxHashMap<u32, Entry<H>>,
-    zygote_overridden_non_slow: bool,
     own: Vec<Entry<H>>,
     own_epoch: u64,
     overrides: FxHashMap<u32, Entry<H>>,
     overrides_epoch: u64,
-    overridden_non_slow: bool,
 }
 
 impl<H: Host> EntryTable<H> {
@@ -1567,15 +1569,39 @@ impl<H: Host> EntryTable<H> {
             frozen_pub_own: 0,
             zygote_own: &[],
             zygote_static: ChunkedOverlay::empty(),
-            pub_overrides: [None; 3],
+            zygote_non_slow_bits: ChunkedOverlay::empty(),
+            lane_non_slow_bits: Box::default(),
+            own_non_slow_bits: Vec::new(),
+            pub_overrides: [const { None }; 3],
             has_pub_overrides: false,
             zygote_overrides: Box::leak(Box::default()),
-            zygote_overridden_non_slow: false,
             own: Vec::new(),
             own_epoch: 0,
             overrides: FxHashMap::default(),
             overrides_epoch: 0,
-            overridden_non_slow: false,
+        }
+    }
+    #[inline(always)]
+    fn is_non_slow_overridden(&self, id: usize) -> bool {
+        let word = id >> 6;
+        let mask = 1u64 << (id & 63);
+        (!self.own_non_slow_bits.is_empty() && self.own_non_slow_bits.get(word).is_some_and(|&w| (w & mask) != 0))
+            || (!self.lane_non_slow_bits.is_empty() && self.lane_non_slow_bits.get(word).is_some_and(|&w| (w & mask) != 0))
+            || (self.zygote_non_slow_bits.non_empty && (self.zygote_non_slow_bits.get(word).unwrap_or(0) & mask) != 0)
+    }
+    fn mark_non_slow_override(&mut self, id: usize, routing: bool) {
+        let word = id >> 6;
+        let bit = 1u64 << (id & 63);
+        if routing {
+            let cur = self.zygote_non_slow_bits.get(word).unwrap_or(0);
+            if cur & bit == 0 {
+                self.zygote_non_slow_bits.set(word, Some(cur | bit));
+            }
+        } else {
+            if word >= self.own_non_slow_bits.len() {
+                self.own_non_slow_bits.resize(word + 1, 0);
+            }
+            self.own_non_slow_bits[word] |= bit;
         }
     }
     fn is_empty(&self) -> bool { self.base.is_empty() && self.pub_own_len == 0 && self.zygote_own.is_empty() && self.own.is_empty() }
@@ -1741,20 +1767,39 @@ impl<H: Host> EntryTable<H> {
         self.own_epoch = cur;
         self.overrides = FxHashMap::default();
         self.overrides_epoch = cur;
-        self.overridden_non_slow = false;
+        self.own_non_slow_bits.clear();
     }
     fn layer_for_lane(&mut self) {
         self.zygote_static.forget_private_in_lane();
+        self.zygote_non_slow_bits.forget_private_in_lane();
         if self.base.is_empty() {
             self.base = Vec::leak(std::mem::take(&mut self.own));
             self.overrides = FxHashMap::default();
-            self.overridden_non_slow = false;
+            std::mem::forget(std::mem::take(&mut self.own_non_slow_bits));
         } else {
             assert!(self.zygote_own.is_empty() && self.zygote_overrides.is_empty(), "a lane forked from a lane");
             self.zygote_own = Vec::leak(std::mem::take(&mut self.own));
             self.zygote_overrides = Box::leak(Box::new(std::mem::take(&mut self.overrides)));
-            self.zygote_overridden_non_slow = self.overridden_non_slow;
-            self.overridden_non_slow = false;
+            if self.zygote_non_slow_bits.non_empty || !self.own_non_slow_bits.is_empty() {
+                let words = (self.base.len() + self.pub_own_len + self.zygote_own.len())
+                    .div_ceil(64)
+                    .max(self.own_non_slow_bits.len());
+                let mut flat = vec![0u64; words].into_boxed_slice();
+                for (i, &w) in self.own_non_slow_bits.iter().enumerate() {
+                    if i < flat.len() {
+                        flat[i] |= w;
+                    }
+                }
+                self.zygote_non_slow_bits.for_each(|w, val| {
+                    if w < flat.len() {
+                        flat[w] |= val;
+                    }
+                });
+                let old_z = std::mem::replace(&mut self.zygote_non_slow_bits, ChunkedOverlay::empty());
+                let old_l = std::mem::replace(&mut self.lane_non_slow_bits, flat);
+                std::mem::forget((old_z, old_l));
+            }
+            std::mem::forget(std::mem::take(&mut self.own_non_slow_bits));
         }
     }
     #[inline(always)]
@@ -1803,7 +1848,7 @@ impl<H: Host> EntryTable<H> {
         let id32 = id as u32;
         if id < b {
             let e = self.base[id];
-            if matches!(e, Entry::Slow) || self.overridden_non_slow || self.zygote_overridden_non_slow {
+            if matches!(e, Entry::Slow) || self.is_non_slow_overridden(id) {
                 return self.resolve_override_copy(id, id32, e);
             }
             e
@@ -1812,7 +1857,7 @@ impl<H: Host> EntryTable<H> {
             let po = self.pub_own_len;
             if off < po {
                 let e = self.pub_own[off >> 6][off & 63];
-                if matches!(e, Entry::Slow) || self.overridden_non_slow || self.zygote_overridden_non_slow {
+                if matches!(e, Entry::Slow) || self.is_non_slow_overridden(id) {
                     return self.resolve_override_copy(id, id32, e);
                 }
                 e
@@ -1821,7 +1866,7 @@ impl<H: Host> EntryTable<H> {
                 let z = self.zygote_own.len();
                 if off2 < z {
                     let e = self.zygote_own[off2];
-                    if matches!(e, Entry::Slow) || self.overridden_non_slow || self.zygote_overridden_non_slow {
+                    if matches!(e, Entry::Slow) || self.is_non_slow_overridden(id) {
                         return self.resolve_override_copy(id, id32, e);
                     }
                     e
@@ -1837,7 +1882,7 @@ impl<H: Host> EntryTable<H> {
         let b = self.base.len();
         if id < b {
             if !matches!(self.base[id], Entry::Slow) {
-                self.overridden_non_slow = true;
+                self.mark_non_slow_override(id, routing);
             }
             if routing && let Some(se) = StaticEntry::from_entry(val) {
                 self.zygote_static.set(id, Some(se));
@@ -1851,7 +1896,7 @@ impl<H: Host> EntryTable<H> {
             let po = self.pub_own_len;
             if off < po {
                 if !matches!(self.pub_own[off >> 6][off & 63], Entry::Slow) {
-                    self.overridden_non_slow = true;
+                    self.mark_non_slow_override(id, routing);
                 }
                 if routing && let Some(se) = StaticEntry::from_entry(val) {
                     self.zygote_static.set(id, Some(se));
@@ -1865,7 +1910,7 @@ impl<H: Host> EntryTable<H> {
                 let z = self.zygote_own.len();
                 if off2 < z {
                     if !matches!(self.zygote_own[off2], Entry::Slow) {
-                        self.overridden_non_slow = true;
+                        self.mark_non_slow_override(id, routing);
                     }
                     if routing && let Some(se) = StaticEntry::from_entry(val) {
                         self.zygote_static.set(id, Some(se));
@@ -1891,7 +1936,7 @@ impl<H: Host> std::ops::Index<usize> for EntryTable<H> {
         let id32 = id as u32;
         if id < b {
             let e = &self.base[id];
-            if matches!(e, Entry::Slow) || self.overridden_non_slow || self.zygote_overridden_non_slow {
+            if matches!(e, Entry::Slow) || self.is_non_slow_overridden(id) {
                 if let Some(ov) = self.get_override(id32) {
                     return ov;
                 }
@@ -1902,7 +1947,7 @@ impl<H: Host> std::ops::Index<usize> for EntryTable<H> {
             let po = self.pub_own_len;
             if off < po {
                 let e = &self.pub_own[off >> 6][off & 63];
-                if matches!(e, Entry::Slow) || self.overridden_non_slow || self.zygote_overridden_non_slow {
+                if matches!(e, Entry::Slow) || self.is_non_slow_overridden(id) {
                     if let Some(ov) = self.get_override(id32) {
                         return ov;
                     }
@@ -1913,7 +1958,7 @@ impl<H: Host> std::ops::Index<usize> for EntryTable<H> {
                 let z = self.zygote_own.len();
                 if off2 < z {
                     let e = &self.zygote_own[off2];
-                    if matches!(e, Entry::Slow) || self.overridden_non_slow || self.zygote_overridden_non_slow {
+                    if matches!(e, Entry::Slow) || self.is_non_slow_overridden(id) {
                         if let Some(ov) = self.get_override(id32) {
                             return ov;
                         }
@@ -2807,6 +2852,8 @@ impl<H: Host> Rt<H> {
             self.entry.set(id, Entry::Const(v));
         }
         self.entry.zygote_static.seal_open();
+        self.entry.zygote_non_slow_bits.seal_open();
+        let _ = self.entry.zygote_non_slow_bits.drain_dirty();
         self.fns.zygote_changed_bits.seal_open();
         self.fns.zygote_code.seal_open();
         self.fns.zygote_const_failed.seal_open();

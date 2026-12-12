@@ -267,6 +267,9 @@ fn restore_artifact_with_trust(
     }
     let prev_partial_axioms = cx.artifacts.partial_axioms().len();
     cx.artifacts.record_partial_axioms_json(k, &mut meta.st.names, &output.partial_axioms);
+    if let Some(modules) = meta.modules.as_mut() {
+        modules.reserve_module_consts(index, const_entries.len());
+    }
     for (const_idx, name, lparams) in const_entries {
         let form = forms.get(&name).copied().unwrap_or(Exported::AsIs);
         if meta.loaded_copy(name).is_some() {

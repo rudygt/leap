@@ -53,15 +53,20 @@ impl<H: Host> EntryTable<H> {
             frozen_pub_own: sealed.frozen_pub_own,
             zygote_own: &sealed.own,
             zygote_static: sealed.zygote_static.view(),
+            zygote_non_slow_bits: sealed.zygote_non_slow_bits.view(),
+            lane_non_slow_bits: if !sealed.own_non_slow_bits.is_empty() {
+                sealed.own_non_slow_bits.as_slice().to_vec().into_boxed_slice()
+            } else {
+                Box::default()
+            },
+            own_non_slow_bits: Vec::new(),
             pub_overrides: sealed.pub_overrides,
             has_pub_overrides: sealed.has_pub_overrides,
             zygote_overrides: &sealed.overrides,
-            zygote_overridden_non_slow: sealed.overridden_non_slow,
             own: Vec::new(),
             own_epoch: 0,
             overrides: FxHashMap::default(),
             overrides_epoch: 0,
-            overridden_non_slow: false,
         }
     }
 }
