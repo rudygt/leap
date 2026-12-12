@@ -5391,7 +5391,8 @@ impl<'a> Ref<'a> {
         } else if self.is_persistent()
             && !take
             && leap_sys::allocator::zygote_routing()
-            && !PROCESS_MULTITHREADED.load(Ordering::Acquire)
+            && (!PROCESS_MULTITHREADED.load(Ordering::Acquire)
+                || (leap_sys::allocator::threads_mode() && !leap_sys::allocator::in_module_thread()))
         {
             let value = payload.load(Ordering::Acquire);
             assert!(!value.is_null(), "an empty reference");
