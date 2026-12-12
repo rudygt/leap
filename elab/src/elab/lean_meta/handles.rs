@@ -368,9 +368,13 @@ impl Handles {
         self.frozen_entries = self.entries.len();
         self.zygote_epoch = leap_sys::allocator::publish_epoch();
         self.lasting.freeze();
+        self.lasting.enable_reclaim();
         self.lasting_lv.freeze();
+        self.lasting_lv.enable_reclaim();
         self.lists.freeze();
+        self.lists.enable_reclaim();
         self.lits.freeze();
+        self.lits.enable_reclaim();
         self.slots.freeze();
         self.images.layer_for_lane();
         self.durable.freeze_base();

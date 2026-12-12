@@ -1071,17 +1071,23 @@ impl<'a> Zygote<'a> {
             self.info_dirty = false;
         }
         if installed && leap_sys::allocator::threads_mode() {
-            if self.installed_count / 250 > installed_before / 250 {
+            if self.installed_count / 128 > installed_before / 128 {
                 crate::elab::lean_meta::release_image_pages(&mut self.cx.e);
+                let _ = crate::env::release_zygote_const_pack_pages();
                 self.cx.e.m.st.ex.release_file_pages();
                 self.cx.e.m.env.release_mapped_pages();
                 leap_sys::mmap::release_shared_file_slice_pages();
                 lean_rt::region::release_shared_region_pages();
                 leap_sys::mmap::drain_retired_restage_mmaps();
-            } else if self.installed_count / 50 > installed_before / 50 {
+                lean_rt::obj::release_unused_priv_small_objects();
+                if !restaged_heap {
+                    crate::elab::return_freed_memory();
+                }
+            } else if self.installed_count / 16 > installed_before / 16 {
                 crate::elab::lean_meta::release_region_pack_pages();
                 let _ = crate::env::release_zygote_const_pack_pages();
                 self.cx.e.m.st.ex.release_file_pages();
+                leap_sys::mmap::release_shared_file_slice_pages();
                 leap_sys::mmap::drain_retired_restage_mmaps();
             }
         } else if installed && self.installed_count / 200 > installed_before / 200 {

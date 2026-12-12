@@ -2543,6 +2543,7 @@ impl Info {
         self.source_order.freeze();
         self.red.freeze();
         self.namespace_heads.freeze_for_fork();
+        self.namespace_heads.enable_reclaim();
         self.classes.freeze_for_fork();
         self.classes.enable_reclaim();
         self.structures.freeze_for_fork();
@@ -2554,6 +2555,7 @@ impl Info {
         self.matchers.freeze_for_fork();
         self.matchers.enable_reclaim();
         self.inst_keys.freeze_for_fork();
+        self.inst_keys.enable_reclaim();
         self.sparse_cases_on.freeze_for_fork();
         self.sparse_cases_on.enable_reclaim();
         self.congr_kinds.freeze_for_fork();

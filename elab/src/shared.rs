@@ -1883,6 +1883,20 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> LayeredMap<K
         self.reclaimable = false;
     }
 
+    /// Clone into an independent non-reclaimable map (safe even when `self.reclaimable` in zygote mode,
+    /// because it copies entries instead of sharing reclaimable `pub_tiers` pointers).
+    pub fn clone_detached(&self) -> Self {
+        if self.reclaimable && in_zygote_mode() {
+            let mut map = rustc_hash::FxHashMap::with_capacity_and_hasher(self.len(), Default::default());
+            for (k, v) in self.iter() {
+                map.insert(k.clone(), v.clone());
+            }
+            Self::from(map)
+        } else {
+            self.clone()
+        }
+    }
+
     /// The structure census's entries: the base's (a lane's inherited) and the changes' (a lane's own); and the bytes
     /// of an entry of each.
     pub fn census_layers(&self) -> ([usize; 2], [usize; 2]) {
