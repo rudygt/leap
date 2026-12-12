@@ -1781,7 +1781,6 @@ impl StrTable {
         }
     }
 
-    #[inline(always)]
     #[cold]
     #[inline(never)]
     fn get_zygote(&self, i: usize) -> &str {

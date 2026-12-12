@@ -717,6 +717,7 @@ pub(in crate::elab::lean_meta) fn needs_warm_module_decodes<C: Core>(
     let Some(descrs) = rt.host.exts.scoped_descrs.as_ref() else {
         return true;
     };
+    let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
     let Some(keyed_fn) = rt.host.exts.keyed_decls_decode_fn else {
         return false;
     };

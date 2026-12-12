@@ -55,14 +55,28 @@ pub(super) fn lean_name_ref<C: Core>(h: &mut MetaHost<C>, n: Name) -> Ref<'stati
     }
     let names = &h.elab_held().m.st_ref().names;
     let (pre, part) = (names.prefix(n), names.part(n));
-    let part = match part {
-        Part::Str(s) => Ok(names.sym_str(s).to_string()),
-        Part::Num(k) => Err(k),
+    let mut stack_buf = [0u8; 256];
+    let (stack_len, heap_str, num_val) = match part {
+        Part::Str(s) => {
+            let st = names.sym_str(s);
+            if st.len() <= stack_buf.len() {
+                stack_buf[..st.len()].copy_from_slice(st.as_bytes());
+                (Some(st.len()), None, 0)
+            } else {
+                let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                (None, Some(st.to_string()), 0)
+            }
+        }
+        Part::Num(k) => (None, None, k),
     };
     let p = lean_name_ref(h, pre);
-    let o = match part {
-        Ok(s) => cached_name_str(p, &s),
-        Err(k) => cached_name_num(p, k as usize),
+    let o = if let Some(len) = stack_len {
+        let s = std::str::from_utf8(&stack_buf[..len]).expect("utf8 name component");
+        cached_name_str(p, s)
+    } else if let Some(s) = heap_str {
+        cached_name_str(p, &s)
+    } else {
+        cached_name_num(p, num_val as usize)
     };
     h.names.insert(n.0, o);
     h.lean_name_memo[slot] = (n.0, Some(o));

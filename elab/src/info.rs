@@ -2367,6 +2367,13 @@ impl Views {
         count == len || count.is_power_of_two() || self.checkpoints.contains(&key)
     }
 
+    #[inline]
+    fn needs_index(&self, info: &Info) -> bool {
+        self.source_positions_len < info.source_order.len()
+            || self.added < info.added.len()
+            || self.instances < info.instance_records
+    }
+
     fn index(&mut self, info: &Info) {
         for (i, &module) in info.source_order.iter().enumerate().skip(self.source_positions_len) {
             if module == ALWAYS {
@@ -2503,9 +2510,12 @@ impl Info {
     /// Prepare zygote metadata before forking a lane: finish incremental indices so lanes inherit them read-only.
     pub fn prepare_for_fork(&mut self, names: &Names) {
         self.index_namespaces();
-        let mut views = std::mem::take(&mut self.views);
-        views.index(self);
-        self.views = views;
+        if self.views.needs_index(self) {
+            let mut views = self.views.take_placeholder();
+            views.thaw_ephemeral();
+            views.index(self);
+            self.views = views;
+        }
         self.update_inst_private(names);
     }
 
@@ -2680,8 +2690,9 @@ impl Info {
 
     pub fn freeze_incremental(&mut self) {
         self.index_namespaces();
-        if self.views.added < self.added.len() || self.views.instances < self.instance_records {
-            let mut views = std::mem::take(&mut self.views);
+        if self.views.needs_index(self) {
+            let mut views = self.views.take_placeholder();
+            views.thaw_ephemeral();
             views.index(self);
             self.views = views;
         }
@@ -3103,7 +3114,8 @@ impl Info {
     /// large dependency disk checkpoints into the publish arena.
     pub fn prepare_for_restore(&mut self, module: u32) {
         self.view = None;
-        let mut views = std::mem::take(&mut self.views);
+        let mut views = self.views.take_placeholder();
+        views.thaw_ephemeral();
         views.index(self);
         if !self.in_lane {
             views.advance(module);
@@ -3145,7 +3157,8 @@ impl Info {
             self.module_view_in_lane(names, modules, visible, build_instance_view);
             return;
         }
-        let mut views = std::mem::take(&mut self.views);
+        let mut views = self.views.take_placeholder();
+        views.thaw_ephemeral();
         views.index(self);
         if !self.in_lane && let Some(module) = modules.current {
             views.advance(module);
@@ -3232,7 +3245,7 @@ impl Info {
     /// retiring cached layers, avoiding CoW across zygote view pages.
     fn module_view_in_lane(&mut self, names: &Names, modules: &crate::modules::Modules, visible: &crate::modules::ModuleSet, build_instance_view: bool) {
         use std::hash::{Hash, Hasher};
-        let views = std::mem::take(&mut self.views);
+        let views = self.views.take_placeholder();
         let sources = self.source_order.clone();
         let split = views.base_sources.min(sources.len());
         let mut hash = rustc_hash::FxHasher::default();
@@ -3353,7 +3366,7 @@ impl Info {
     /// branch points can update one view without retaining their intermediate persistent-map roots.
     pub fn plan_views(&mut self, modules: &crate::modules::Modules, targets: impl IntoIterator<Item = u32>) {
         use std::hash::{Hash, Hasher};
-        let mut views = std::mem::take(&mut self.views);
+        let mut views = self.views.take_placeholder();
         views.index(self);
         let mut children = FxHashMap::default();
         views.planned = true;

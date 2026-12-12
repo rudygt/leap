@@ -652,7 +652,11 @@ impl Meta {
         }
         self.xcache.red_version = self.info.red.version();
         self.environment_generation += 1;
-        self.visible_constants = Some(visible.clone());
+        let visible_copy = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            visible.clone()
+        };
+        self.visible_constants = Some(visible_copy);
         self.visible = Some(visible);
         self.restore_view_only = true;
     }

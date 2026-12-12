@@ -1290,14 +1290,19 @@ impl ConstantPrefix {
                 }
             }
             let block = if leap_sys::allocator::zygote_routing() || crate::shared::in_zygote_mode() {
+                let _dense = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dense);
                 let leaked: &'static [OnceLock<ConstChunk>] = Box::leak(cells.into_boxed_slice());
                 ConstBlock::Frozen(leaked)
             } else {
                 ConstBlock::Live(cells.into())
             };
-            self.blocks.push(block);
+            {
+                let _ded = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dedicated_pages);
+                self.blocks.push(block);
+            }
             self.frozen_tail = 0;
         }
+        let _ded = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dedicated_pages);
         Arc::make_mut(&mut self.tail).push(OnceLock::new());
     }
     fn iter_chunk_cells(&self) -> impl Iterator<Item = &OnceLock<ConstChunk>> {
@@ -1326,6 +1331,25 @@ impl ConstantPrefix {
         }
     }
     fn layer_for_lane(&mut self) {
+        if leap_sys::allocator::zygote_routing() {
+            let fresh = {
+                let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+                self.lane_copy()
+            };
+            let old = std::mem::replace(self, fresh);
+            let old_blocks_ptr = old.blocks.as_ptr() as usize;
+            let old_blocks_bytes = old.blocks.capacity() * std::mem::size_of::<ConstBlock>();
+            let old_tail_ptr = old.tail.as_ptr() as usize;
+            let old_tail_bytes = old.tail.capacity() * std::mem::size_of::<OnceLock<ConstChunk>>();
+            std::mem::forget(old);
+            if old_blocks_bytes > 0 {
+                leap_sys::allocator::retire_published_generation(old_blocks_ptr, old_blocks_bytes, true);
+            }
+            if old_tail_bytes > 0 {
+                leap_sys::allocator::retire_published_generation(old_tail_ptr, old_tail_bytes, true);
+            }
+            return;
+        }
         let fresh = self.lane_copy();
         std::mem::forget(std::mem::replace(self, fresh));
     }

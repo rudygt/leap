@@ -501,7 +501,7 @@ impl BaseNodes {
         }
     }
 
-    pub(crate) fn release_pages(&mut self) {
+    pub(crate) fn release_pages(&self) {
         self.nodes.release_file_pages().expect("release dependency node pages");
     }
 }
@@ -2341,10 +2341,9 @@ impl Exprs {
     }
 
     pub(crate) fn release_file_pages(&mut self) {
-        if let SharedBaseNodes::Live(arc) = &mut self.base_nodes
-            && let Some(base) = std::sync::Arc::get_mut(arc)
-        {
-            base.release_pages();
+        match &self.base_nodes {
+            SharedBaseNodes::Live(arc) => arc.release_pages(),
+            SharedBaseNodes::Frozen(base) => base.release_pages(),
         }
     }
 

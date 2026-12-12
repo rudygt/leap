@@ -540,6 +540,7 @@ fn compact_entries(ext_names: &mut ExtNames, raw: Ref<'static>) -> ModuleEntryPa
     if n == 0 {
         return Box::new([]);
     }
+    let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
     let mut entries: Vec<(u16, Ref<'static>)> = Vec::with_capacity(n);
     for j in 0..n {
         let pair = raw.array_get(j);
