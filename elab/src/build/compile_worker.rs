@@ -7,6 +7,7 @@ use super::artifacts::Artifacts;
 use super::driver::Cx;
 use crate::elab::lean_meta::ProofRuntime;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 thread_local! {
@@ -27,8 +28,9 @@ impl Drop for PlannedGuard {
 /// A job, with where its result goes.
 type Request = (crate::elab::lean_meta::CompileJob, std::sync::mpsc::Sender<Result<crate::elab::lean_meta::CompileDone, String>>);
 
-/// What a lane knows of its module when it starts the module's worker.
-pub(crate) struct Seed {
+/// Build-wide immutable data shared across every module's compiler-worker seed via `Arc` (constructed once before
+/// forking lanes so per-module planning performs zero deep clones of module names or import lists).
+pub(super) struct SharedSeed {
     pub(super) snap: PathBuf,
     pub(super) set_artifacts: PathBuf,
     pub(super) store: PathBuf,
@@ -36,6 +38,11 @@ pub(crate) struct Seed {
     pub(super) imports: Vec<Vec<(usize, String)>>,
     pub(super) module_flags: Vec<bool>,
     pub(super) deps: usize,
+}
+
+/// What a lane knows of its module when it starts the module's worker.
+pub(crate) struct Seed {
+    pub(super) shared: Arc<SharedSeed>,
     pub(super) artifacts: Artifacts,
     pub(super) k: usize,
     pub(super) file: PathBuf,
@@ -174,27 +181,27 @@ impl Seed {
             phases.push((name, (now.0 - at.0).as_secs_f64(), now.1 - at.1));
             at = now;
         };
-        let mut m = crate::load_for_compile_worker(self.snap.to_str().ok_or("a snapshot path in UTF-8")?, &self.set_artifacts);
+        let mut m = crate::load_for_compile_worker(self.shared.snap.to_str().ok_or("a snapshot path in UTF-8")?, &self.shared.set_artifacts);
         phase("native environment", &mut phases);
         // The set's renames, interned before the module views as the build interns them: the views' cache names the
         // names that follow them.
         let set_data: Vec<super::deps::SetModuleData> = crate::json::from_slice_deep(
-            &std::fs::read(self.snap.join(super::driver::SET_DATA)).map_err(|e| format!("the set's module data: {e}"))?)
+            &std::fs::read(self.shared.snap.join(super::driver::SET_DATA)).map_err(|e| format!("the set's module data: {e}"))?)
             .map_err(|e| format!("the set's module data: {e}"))?;
         let set_renames: rustc_hash::FxHashMap<u32, Vec<(crate::name::Name, crate::name::Name)>> =
             super::deps::renames(&set_data, &mut m.st.names).into_iter().enumerate()
                 .filter(|(_, pairs)| !pairs.is_empty()).map(|(k, pairs)| (k as u32, pairs)).collect();
         let set_renamed = super::driver::visible_renames(&set_renames, |_| true);
         let set_renamed_stock = super::driver::renamed_stock(&set_renames);
-        let mut modules = crate::modules::Modules::load_cached(&self.snap, &mut m.st.names, &m.env);
-        for k in self.deps..self.names.len() {
-            let name = crate::meta::discr::parse_name(&mut m.st.names, &self.names[k]);
-            let imports: Vec<(u32, bool, bool, bool)> = self.imports[k].iter()
+        let mut modules = crate::modules::Modules::load_cached(&self.shared.snap, &mut m.st.names, &m.env);
+        for k in self.shared.deps..self.shared.names.len() {
+            let name = crate::meta::discr::parse_name(&mut m.st.names, &self.shared.names[k]);
+            let imports: Vec<(u32, bool, bool, bool)> = self.shared.imports[k].iter()
                 .map(|(j, f)| (*j as u32, f.contains('p'), f.contains('a'), f.contains('m'))).collect();
-            modules.add_module(name, &imports, self.module_flags[k]);
+            modules.add_module(name, &imports, self.shared.module_flags[k]);
         }
         m.modules = Some(modules);
-        m.info.cache_views(&self.snap);
+        m.info.cache_views(&self.shared.snap);
         m.info.plan_views(m.modules.as_ref().expect("the build's modules"), std::iter::once(self.k as u32));
         m.modules.as_mut().expect("the build's modules").clear_closures();
         phase("module views", &mut phases);
@@ -203,15 +210,15 @@ impl Seed {
         drop(set_data);
         phase("set recursion", &mut phases);
         let mut cx = Cx::compiler(e, self.artifacts, set_renamed, set_renamed_stock);
-        let closure = Self::closure(&self.imports, self.deps, self.k);
+        let closure = Self::closure(&self.shared.imports, self.shared.deps, self.k);
         for &j in &closure {
             let hash = cx.artifacts.hash(j);
-            super::checkpoint::restore_artifact_from(&mut cx, &self.store, j, &self.names[j], &hash, false, true)
-                .ok_or_else(|| format!("{}: its artifact is not this build's", self.names[j]))?;
+            super::checkpoint::restore_artifact_from(&mut cx, &self.shared.store, j, &self.shared.names[j], &hash, false, true)
+                .ok_or_else(|| format!("{}: its artifact is not this build's", self.shared.names[j]))?;
         }
         phase("imports", &mut phases);
-        let name = super::driver::enter_module(&mut cx, &self.names[self.k]);
-        cx.e.new_file(name, self.module_flags[self.k]);
+        let name = super::driver::enter_module(&mut cx, &self.shared.names[self.k]);
+        cx.e.new_file(name, self.shared.module_flags[self.k]);
         cx.e.file_text = std::rc::Rc::from(text.as_str());
         cx.e.file_lines = crate::parse::engine::line_starts(&text);
         let file = self.file.to_string_lossy().into_owned();

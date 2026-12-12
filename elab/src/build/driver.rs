@@ -600,6 +600,15 @@ fn build_with(
         held.present[k] = true;
         cx.e.reset();
     }
+    let shared_compile_seed = std::sync::Arc::new(super::compile_worker::SharedSeed {
+        snap: snap.clone(),
+        set_artifacts: set_artifacts.clone(),
+        store: cx.artifacts.dir.clone(),
+        names: layout.names.clone(),
+        imports: layout.imports.clone(),
+        module_flags: layout.module.clone(),
+        deps: layout.deps,
+    });
     let top_out = out;
     let lane_out;
     let mut save_lane_learning = false;
@@ -930,16 +939,18 @@ fn build_with(
                     Some(ms) => {
                         let eager = ms.split(',').any(|w| w == "*" || w == m);
                         eager.then(|| super::compile_worker::Seed {
-                            snap: snap.clone(), set_artifacts: set_artifacts.clone(), store: cx.artifacts.dir.clone(),
-                            names: layout.names.clone(), imports: layout.imports.clone(), module_flags: layout.module.clone(),
-                            deps: layout.deps, artifacts: cx.artifacts.clone(), k, file: layout.files[k].clone(),
+                            shared: std::sync::Arc::clone(&shared_compile_seed),
+                            artifacts: cx.artifacts.clone_for_worker(),
+                            k,
+                            file: layout.files[k].clone(),
                             settings: settings.as_deref().map(|raw| raw.get().to_owned()),
                         }.plan(true))
                     }
                     None => Some(super::compile_worker::Seed {
-                        snap: snap.clone(), set_artifacts: set_artifacts.clone(), store: cx.artifacts.dir.clone(),
-                        names: layout.names.clone(), imports: layout.imports.clone(), module_flags: layout.module.clone(),
-                        deps: layout.deps, artifacts: cx.artifacts.clone(), k, file: layout.files[k].clone(),
+                        shared: std::sync::Arc::clone(&shared_compile_seed),
+                        artifacts: cx.artifacts.clone_for_worker(),
+                        k,
+                        file: layout.files[k].clone(),
                         settings: settings.as_deref().map(|raw| raw.get().to_owned()),
                     }.plan(false)),
                 };

@@ -5,6 +5,18 @@ use super::layout::Layout;
 use crate::artifact::{DirectImport, Hash, Header, Import, Manifest, Origin};
 use crate::kernel::worker::{BootstrapSections, NativeModule, SectionAt, WireName, wire_name};
 use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Default)]
+struct ArtifactGraph {
+    names: Vec<String>,
+    /// The artifact of each dependency, and whether it is a stand-in.
+    dep_artifacts: Vec<(Hash, bool)>,
+    /// Each module's direct imports in source order, repeats included.
+    direct: Vec<Vec<(usize, DirectImport)>>,
+    /// Each module's place in the canonical order of all modules.
+    rank: Vec<usize>,
+}
 
 #[derive(Clone)]
 pub(super) struct Artifacts {
@@ -12,17 +24,12 @@ pub(super) struct Artifacts {
     pub(super) dir: PathBuf,
     /// The identity of the toolchain's set the build lies over (`DependencySet::toolchain_key`).
     base: Hash,
-    names: Vec<String>,
     /// The number of dependencies, which come first in the build's order.
     deps: usize,
     /// The number of the toolchain's modules among them, which come first.
     toolchain: usize,
-    /// The artifact of each dependency, and whether it is a stand-in.
-    dep_artifacts: Vec<(Hash, bool)>,
-    /// Each module's direct imports in source order, repeats included.
-    direct: Vec<Vec<(usize, DirectImport)>>,
-    /// Each module's place in the canonical order of all modules.
-    rank: Vec<usize>,
+    /// Immutable per-build module graph tables shared across workers without per-module deep cloning.
+    graph: Arc<ArtifactGraph>,
     /// The artifact of each module of the build in the environment, and whether it is a stand-in.
     present: Vec<Option<(Hash, bool)>>,
     /// The hash of each installed module's kernel section.
@@ -43,18 +50,30 @@ impl Artifacts {
         for (i, k) in order.into_iter().enumerate() { rank[k] = i; }
         let n = layout.names.len();
         let dep_artifacts = set.modules[..layout.deps].iter().map(|m| (m.hash, m.header.origin == Origin::StandIn)).collect();
-        Artifacts { dir, base: set.toolchain_key(), names: layout.names.clone(), deps: layout.deps, toolchain: set.toolchain_len(),
-            dep_artifacts, direct, rank, present: vec![None; n], kernel: vec![None; n], partial_axioms }
+        let graph = Arc::new(ArtifactGraph { names: layout.names.clone(), dep_artifacts, direct, rank });
+        Artifacts { dir, base: set.toolchain_key(), deps: layout.deps, toolchain: set.toolchain_len(),
+            graph, present: vec![None; n], kernel: vec![None; n], partial_axioms }
     }
 
     /// Drop the per-module graph tables (`names`, `direct`, `rank`, `dep_artifacts`) in a template before forking:
     /// every forked worker rebuilds them from its extended layout in [`Artifacts::extended`], so keeping them in the
     /// template only holds dead memory and causes workers to free inherited pages on replace.
     pub(super) fn trim_for_template(&mut self) {
-        self.names = Vec::new();
-        self.direct = Vec::new();
-        self.rank = Vec::new();
-        self.dep_artifacts = Vec::new();
+        self.graph = Arc::new(ArtifactGraph::default());
+    }
+
+    /// Cheap snapshot for a compiler worker seed: shares the immutable graph via `Arc` and skips kernel partial axioms.
+    pub(super) fn clone_for_worker(&self) -> Self {
+        Artifacts {
+            dir: self.dir.clone(),
+            base: self.base,
+            deps: self.deps,
+            toolchain: self.toolchain,
+            graph: Arc::clone(&self.graph),
+            present: self.present.clone(),
+            kernel: vec![None; self.kernel.len()],
+            partial_axioms: Vec::new(),
+        }
     }
 
     /// The artifacts over `layout`, which extends the layout these are over by modules after the same dependencies,
@@ -120,7 +139,7 @@ impl Artifacts {
     }
 
     pub(super) fn name(&self, k: usize) -> &str {
-        &self.names[k]
+        &self.graph.names[k]
     }
 
     /// The artifact hash of module `k`, when it is in the environment.
@@ -130,44 +149,44 @@ impl Artifacts {
 
     /// The artifact hash of module `k`.
     pub(super) fn hash(&self, k: usize) -> Hash {
-        self.present[k].unwrap_or_else(|| panic!("{} has no artifact", self.names[k])).0
+        self.present[k].unwrap_or_else(|| panic!("{} has no artifact", self.graph.names[k])).0
     }
 
     /// Module `k`'s import closure, in canonical order.
     pub(super) fn closure(&self, k: usize) -> Vec<usize> {
         let mut closure = Vec::new();
-        let mut seen = vec![false; self.names.len()];
-        let mut todo: Vec<usize> = self.direct[k].iter().map(|&(j, _)| j).collect();
+        let mut seen = vec![false; self.graph.names.len()];
+        let mut todo: Vec<usize> = self.graph.direct[k].iter().map(|&(j, _)| j).collect();
         while let Some(j) = todo.pop() {
             if std::mem::replace(&mut seen[j], true) { continue; }
             closure.push(j);
-            todo.extend(self.direct[j].iter().map(|&(i, _)| i));
+            todo.extend(self.graph.direct[j].iter().map(|&(i, _)| i));
         }
         // Restricting a topological order with lexical tie-breaking to an import closure preserves its order.
-        closure.sort_unstable_by_key(|&j| self.rank[j]);
+        closure.sort_unstable_by_key(|&j| self.graph.rank[j]);
         closure
     }
 
     /// The header of the artifact of module `k` of origin `origin`.
     pub(super) fn header(&self, k: usize, origin: Origin) -> Header {
-        Header { module: self.names[k].clone(), origin, base: self.base, direct: self.direct[k].iter().map(|(_, d)| d.clone()).collect() }
+        Header { module: self.graph.names[k].clone(), origin, base: self.base, direct: self.graph.direct[k].iter().map(|(_, d)| d.clone()).collect() }
     }
 
     /// The manifest of module `k`'s artifact: its import closure outside the toolchain's set, the dependencies' and the
     /// build's, in canonical order, so that a module's artifact is the same however a build splits the modules over the
     /// toolchain between its dependencies and itself. Every module of the closure is in the environment.
     pub(super) fn manifest(&self, k: usize) -> Manifest {
-        self.manifest_of(k, |j| self.present[j]).unwrap_or_else(|j| panic!("{} imports {}, which is not in the environment", self.names[k], self.names[j]))
+        self.manifest_of(k, |j| self.present[j]).unwrap_or_else(|j| panic!("{} imports {}, which is not in the environment", self.graph.names[k], self.graph.names[j]))
     }
 
     pub(super) fn manifest_refs(&self, k: usize) -> Vec<crate::artifact::ImportRef<'_>> {
         self.closure(k).into_iter().filter(|&j| j >= self.toolchain).map(|j| {
             let (hash, stand_in) = if j < self.deps {
-                self.dep_artifacts[j]
+                self.graph.dep_artifacts[j]
             } else {
-                self.present[j].unwrap_or_else(|| panic!("{} imports {}, which is not in the environment", self.names[k], self.names[j]))
+                self.present[j].unwrap_or_else(|| panic!("{} imports {}, which is not in the environment", self.graph.names[k], self.graph.names[j]))
             };
-            crate::artifact::ImportRef { module: &self.names[j], hash, stand_in }
+            crate::artifact::ImportRef { module: &self.graph.names[j], hash, stand_in }
         }).collect()
     }
 
@@ -175,8 +194,8 @@ impl Artifacts {
     /// hash, and whether it is a stand-in's): the first module of the closure without one when there is one.
     pub(super) fn manifest_of(&self, k: usize, artifact: impl Fn(usize) -> Option<(Hash, bool)>) -> Result<Manifest, usize> {
         self.closure(k).into_iter().filter(|&j| j >= self.toolchain).map(|j| {
-            let (hash, stand_in) = if j < self.deps { self.dep_artifacts[j] } else { artifact(j).ok_or(j)? };
-            Ok(Import { module: self.names[j].clone(), hash, stand_in })
+            let (hash, stand_in) = if j < self.deps { self.graph.dep_artifacts[j] } else { artifact(j).ok_or(j)? };
+            Ok(Import { module: self.graph.names[j].clone(), hash, stand_in })
         }).collect()
     }
 
@@ -196,10 +215,10 @@ impl Artifacts {
     }
 
     fn native_with<A>(&self, k: usize, partial_axioms: Vec<A>) -> NativeModule<A> {
-        let imports = self.direct[k].iter().map(|&(j, _)| {
-            (j as u32, self.kernel[j].unwrap_or_else(|| panic!("{} imports {}, which the kernel does not have", self.names[k], self.names[j])))
+        let imports = self.graph.direct[k].iter().map(|&(j, _)| {
+            (j as u32, self.kernel[j].unwrap_or_else(|| panic!("{} imports {}, which the kernel does not have", self.graph.names[k], self.graph.names[j])))
         }).collect();
-        NativeModule { index: k as u32, name: self.names[k].clone(), imports, partial_axioms }
+        NativeModule { index: k as u32, name: self.graph.names[k].clone(), imports, partial_axioms }
     }
 }
 
