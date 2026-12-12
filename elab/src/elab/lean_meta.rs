@@ -3213,11 +3213,21 @@ pub fn freeze_for_fork<C: Core>(e: &mut Elab<C>) {
     let _ = STARTUP_PACK.get();
     lcnf::touch_tls();
     if let Some(mut meta) = Meta::<C>::enter(e) {
-        let mut visited = rustc_hash::FxHashSet::default();
+        let (mut visited, mut frozen_roots) = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            (rustc_hash::FxHashSet::default(), Vec::<lean_rt::obj::Root>::new())
+        };
         options::freeze_tls_for_fork(&mut visited);
-        meta.rt.freeze_for_fork(&mut visited);
-        meta.rt.host.hs.freeze_for_fork(&mut visited);
-        meta.rt.host.exts.freeze_for_fork(&mut visited);
+        meta.rt.freeze_for_fork(&mut visited, &mut frozen_roots);
+        {
+            let host = &mut meta.rt.host;
+            host.hs.freeze_for_fork(&mut visited, &mut frozen_roots);
+            host.hs.images.update(&host.im);
+            host.exts.freeze_for_fork(&mut visited, &mut host.hs.images);
+            for r in &frozen_roots {
+                host.exts.certify_frozen_graph(r.ref_handle(), &mut host.hs.images);
+            }
+        }
         lean_rt::obj::freeze_ref(meta.rt.host.source.borrow(), &mut visited);
         if let Some(o) = &meta.rt.host.info_empty_mctx { lean_rt::obj::freeze_ref(o.borrow(), &mut visited); }
         if let Some(o) = &meta.rt.host.info_body_name { lean_rt::obj::freeze_ref(o.borrow(), &mut visited); }
@@ -3236,6 +3246,15 @@ pub fn freeze_for_fork<C: Core>(e: &mut Elab<C>) {
         }
         for o in meta.rt.host.keyed_configs.values() { lean_rt::obj::freeze_ref(o.borrow(), &mut visited); }
         if let Some((_, o)) = &meta.rt.host.outer_scopes { lean_rt::obj::freeze_ref(o.borrow(), &mut visited); }
+        {
+            let host = &mut meta.rt.host;
+            let images = &mut host.hs.images;
+            if let Some(r) = &host.macro_state { host.exts.certify_frozen_graph(r.ref_handle(), images); }
+            for o in host.lean_parsers.iter() { host.exts.certify_frozen_graph(o.borrow(), images); }
+            for o in host.options_memo.values() { host.exts.certify_frozen_graph(o.borrow().erase(), images); }
+            for o in host.keyed_configs.values() { host.exts.certify_frozen_graph(o.borrow().erase(), images); }
+            if let Some((_, o)) = &host.outer_scopes { host.exts.certify_frozen_graph(o.borrow().erase(), images); }
+        }
     }
 }
 
@@ -3245,10 +3264,20 @@ pub fn freeze_incremental<C: Core>(e: &mut Elab<C>) {
     e.m.st().ex.freeze_for_fork();
     RECORDS.with(|r| r.borrow_mut().freeze());
     if let Some(mut meta) = Meta::<C>::enter(e) {
-        let mut visited = rustc_hash::FxHashSet::default();
-        meta.rt.freeze_incremental(&mut visited);
-        meta.rt.host.hs.freeze_incremental(&mut visited);
-        meta.rt.host.exts.freeze_incremental(&mut visited);
+        let (mut visited, mut frozen_roots) = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            (rustc_hash::FxHashSet::default(), Vec::<lean_rt::obj::Root>::new())
+        };
+        meta.rt.freeze_incremental(&mut visited, &mut frozen_roots);
+        {
+            let host = &mut meta.rt.host;
+            host.hs.freeze_incremental(&mut visited, &mut frozen_roots);
+            host.hs.images.update(&host.im);
+            host.exts.freeze_incremental(&mut visited, &mut host.hs.images);
+            for r in &frozen_roots {
+                host.exts.certify_frozen_graph(r.ref_handle(), &mut host.hs.images);
+            }
+        }
     }
 }
 

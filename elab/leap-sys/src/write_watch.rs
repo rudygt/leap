@@ -247,10 +247,11 @@ fn collect_excluded_intervals() -> Vec<(usize, usize)> {
         }
     }
     // Exclude only the unsealed tails of all publish sub-regions (`dense`, `ded`, `eph`, `simp`,
-    // `inst`, `views`). All sealed prefixes and base mimalloc arenas stay watched (`PROT_READ`),
-    // because forked lanes allocate exclusively from their own post-fork `lane_arena`.
-    let mut tail_lo = [0usize; 8];
-    let mut tail_hi = [0usize; 8];
+    // `inst`, `views`) and contiguous page-sealed `MapVec`/`Slab` zygote append regions. All sealed
+    // prefixes and base mimalloc arenas stay watched (`PROT_READ`), because forked lanes allocate
+    // exclusively from their own post-fork `lane_arena`.
+    let mut tail_lo = [0usize; 160];
+    let mut tail_hi = [0usize; 160];
     let tail_n = allocator::leap_allocator_pub_unsealed_tails(tail_lo.as_mut_ptr(), tail_hi.as_mut_ptr(), tail_lo.len());
     for i in 0..tail_n {
         if tail_hi[i] > tail_lo[i] {
@@ -275,6 +276,7 @@ fn scan_rw_vmas(exe_str: Option<&str>) -> (Vec<WwRange>, usize, usize) {
     let overlaps_arena = |s: usize, e: usize| -> bool {
         (pub_hi > pub_lo && s < pub_hi && e > pub_lo)
             || (priv_hi > priv_lo && s < priv_hi && e > priv_lo)
+            || allocator::leap_allocator_overlaps_append_region(s, e)
     };
     let mut raw = Vec::with_capacity(256);
     let mut excluded_vmas = 0usize;
@@ -805,14 +807,28 @@ mod tests {
                     ("views", views_p),
                 ];
 
-                // Seal all 6 regions and arm write_watch.
+                // Also exercise a contiguous page-sealed `MapVec` zygote append region:
+                // flush 1 full 4 KiB page (1024 u32s), seal before fork, verify sealed page faults
+                // on write in both zygote and lane while flushing a second page incurs 0 faults.
+                let mut mv = crate::mmap::MapVec::<u32, { 1 << 16 }>::default();
+                mv.push(7);
+                mv.layer_for_lane();
+                for v in 0..1024u32 {
+                    mv.push_shared(1000 + v);
+                }
+                let mv_sealed_addr = mv.get(1).unwrap() as *const u32 as usize;
+
+                // Seal all 6 regions + append region and arm write_watch.
                 allocator::seal_publish_for_fork();
                 before_fork();
                 arm_zygote();
                 assert_eq!(allocator::leap_ww_total_faults(), 0, "pre-seal writes must not fault");
 
-                // Unsealed tails in all 6 regions must remain writable with 0 faults after arming.
+                // Unsealed tails in all 6 regions + append region must remain writable with 0 faults after arming.
                 let f0 = allocator::leap_ww_total_faults();
+                for v in 0..1024u32 {
+                    mv.push_shared(2000 + v);
+                }
                 {
                     let _g = allocator::enter_zygote_dense();
                     let p = allocator::leap_allocator_pub_alloc(64, 8) as usize;
@@ -844,15 +860,21 @@ mod tests {
                 }
                 assert_eq!(allocator::leap_ww_total_faults(), f0, "appendable tails in all 6 regions must not fault");
 
-                // Positive publisher check: writing to the sealed page in each of the 6 regions must fault.
+                // Positive publisher check: writing to the sealed page in each of the 6 regions + append region must fault.
                 for (name, addr) in six {
                     let before = allocator::leap_ww_total_faults();
                     allocator::leap_allocator_test_write_u64(addr, 0xDEAD);
                     let after = allocator::leap_ww_total_faults();
                     assert_eq!(after, before + 1, "publisher sealed write in {name} must fault");
                 }
+                {
+                    let before = allocator::leap_ww_total_faults();
+                    allocator::leap_allocator_test_write_u64(mv_sealed_addr, 0xDEAD);
+                    let after = allocator::leap_ww_total_faults();
+                    assert_eq!(after, before + 1, "publisher sealed write in MapVec append region must fault");
+                }
 
-                // Re-arm and verify lane positive watch coverage across all 6 sealed pages.
+                // Re-arm and verify lane positive watch coverage across all 6 sealed pages + append region.
                 allocator::seal_publish_for_fork();
                 before_fork();
                 let lane_pid = match crate::process::fork_child_pidfd("ww-lane-pos").expect("fork lane") {
@@ -867,6 +889,12 @@ mod tests {
                             allocator::leap_allocator_test_write_u64(addr, 0xBEEF);
                             let after = allocator::leap_ww_total_faults();
                             assert_eq!(after, before + 1, "lane sealed write in {name} must fault");
+                        }
+                        {
+                            let before = allocator::leap_ww_total_faults();
+                            allocator::leap_allocator_test_write_u64(mv_sealed_addr, 0xBEEF);
+                            let after = allocator::leap_ww_total_faults();
+                            assert_eq!(after, before + 1, "lane sealed write in MapVec append region must fault");
                         }
                         crate::process::exit_now(0);
                     }

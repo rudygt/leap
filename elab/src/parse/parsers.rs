@@ -413,7 +413,10 @@ impl Parsers {
     fn eval<T>(&mut self, src: &mut Src, f: impl FnOnce(&mut Eval) -> T) -> T {
         let mut e = Eval::new(src, &mut self.g, &self.k, &mut self.memo);
         let r = f(&mut e);
-        self.failures.append(&mut e.failures);
+        if !e.failures.is_empty() {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            self.failures.append(&mut e.failures);
+        }
         r
     }
 
@@ -421,7 +424,10 @@ impl Parsers {
         let mut memo = Memo::default();
         let mut e = Eval::new(src, &mut self.g, &self.k, &mut memo);
         let r = f(&mut e);
-        self.failures.append(&mut e.failures);
+        if !e.failures.is_empty() {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            self.failures.append(&mut e.failures);
+        }
         r
     }
 
@@ -677,18 +683,34 @@ impl Parsers {
     /// stays unread, as a forked process reads it in its own scope; the failures of reading it are not this
     /// process's to keep. The declarations read.
     pub fn read_reported(&mut self, src: &mut Src, report: &str) -> usize {
-        let (cats, decls) = {
-            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
-            let report: serde_json::Value = serde_json::from_str(report).expect("a parser report");
-            let name = |names: &mut Names, parts: &serde_json::Value| {
-                let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
-                parts.as_array().expect("a name's parts").iter()
-                    .fold(Name::ANON, |n, p| match p.as_u64() { Some(k) => names.num(n, k), None => names.str(n, p.as_str().expect("a name part")) })
-            };
-            let cats: FxHashSet<Name> = report["cats"].as_array().expect("a report's categories").iter().map(|c| name(src.names_mut(), c)).collect();
-            let decls: Vec<Name> = report["decls"].as_array().expect("a report's declarations").iter().map(|d| name(src.names_mut(), d)).collect();
-            (cats, decls)
+        let routing = leap_sys::allocator::zygote_routing();
+        let report: serde_json::Value = {
+            let _priv = routing.then(leap_sys::allocator::enter_zygote_private);
+            serde_json::from_str(report).expect("a parser report")
         };
+        let name = |names: &mut Names, parts: &serde_json::Value| parts.as_array().expect("a name's parts").iter()
+            .fold(Name::ANON, |n, p| match p.as_u64() { Some(k) => names.num(n, k), None => names.str(n, p.as_str().expect("a name part")) });
+        let cats_arr = report["cats"].as_array().expect("a report's categories");
+        let decls_arr = report["decls"].as_array().expect("a report's declarations");
+        let mut cats: FxHashSet<Name> = {
+            let _priv = routing.then(leap_sys::allocator::enter_zygote_private);
+            FxHashSet::with_capacity_and_hasher(cats_arr.len(), Default::default())
+        };
+        for c in cats_arr {
+            let n = name(src.names_mut(), c);
+            let _priv = routing.then(leap_sys::allocator::enter_zygote_private);
+            cats.insert(n);
+        }
+        let mut decls: Vec<Name> = {
+            let _priv = routing.then(leap_sys::allocator::enter_zygote_private);
+            Vec::with_capacity(decls_arr.len())
+        };
+        for d in decls_arr {
+            let n = name(src.names_mut(), d);
+            let _priv = routing.then(leap_sys::allocator::enter_zygote_private);
+            decls.push(n);
+        }
+        drop(report);
         let failures = self.failures.len();
         let mut added = 0usize;
         for decl in decls {
@@ -1330,17 +1352,19 @@ impl Parsers {
             }
             set
         };
+        let routing = leap_sys::allocator::zygote_routing();
         let failures = self.failures.len();
         let mut out = {
-            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            let _priv = routing.then(leap_sys::allocator::enter_zygote_private);
             Vec::with_capacity(em.entries.len())
         };
         let complete = em.entries.iter().all(|(ns, e)| match self.read(src, &cats, e) {
             Ok(x) => {
                 if let Scoped::Category(c, _) = &x {
-                    let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                    let _priv = routing.then(leap_sys::allocator::enter_zygote_private);
                     cats.insert(*c);
                 }
+                let _priv = routing.then(leap_sys::allocator::enter_zygote_private);
                 out.push((*ns, x));
                 true
             }
@@ -1348,9 +1372,10 @@ impl Parsers {
         });
         self.failures.truncate(failures);
         if complete {
-            let mut entries = if self.in_zygote && leap_sys::allocator::zygote_routing() {
+            let mut entries = if routing {
+                let _dense = leap_sys::allocator::enter_zygote_dense();
                 let mut pub_out = Vec::with_capacity(out.len());
-                pub_out.extend(out.drain(..));
+                pub_out.extend(out);
                 Shared::from(pub_out)
             } else {
                 Shared::from(out)

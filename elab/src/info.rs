@@ -1847,12 +1847,12 @@ pub struct Info {
     /// The modules that declared each namespace (their namespace entries among `added`), indexed up to
     /// `namespace_indexed` on use: each namespace's latest link in `namespace_links`.
     #[serde(skip)]
-    namespace_heads: crate::shared::LayeredMap<Name, u32>,
+    pub(crate) namespace_heads: crate::shared::LayeredMap<Name, u32>,
     /// Links of a module that declared a namespace and the namespace's earlier link ([`NO_LINK`] for none).
     #[serde(skip)]
-    namespace_links: crate::shared::AppendVec<(u32, u32)>,
+    pub(crate) namespace_links: crate::shared::AppendVec<(u32, u32)>,
     #[serde(skip)]
-    namespace_indexed: usize,
+    pub(crate) namespace_indexed: usize,
     /// Sources in record load order, including replacement modules.
     source_order: crate::shared::AppendVec<u32>,
     /// The discrimination tree of every unscoped instance loaded, each inserted once; a view sees those
@@ -2484,6 +2484,7 @@ impl Info {
     /// Permanently disable tier reclamation on global declaration-metadata maps before taking a
     /// non-deferred zygote clone so kept clones can never dangle.
     pub(crate) fn disable_reclaim(&mut self) {
+        self.namespace_heads.disable_reclaim();
         self.classes.disable_reclaim();
         self.structures.disable_reclaim();
         self.aux_parent_projections.disable_reclaim();

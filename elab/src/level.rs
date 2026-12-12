@@ -256,13 +256,11 @@ impl LevelStore {
     pub fn flags(&self, l: Level) -> u8 {
         if l.0 < PERSIST_BASE { self.flags[l.0 as usize] } else { self.pflags_of(l) }
     }
-    #[cold]
-    #[inline(never)]
+    #[inline]
     fn pget(&self, l: Level) -> LNode {
         self.pnodes[(l.0 - PERSIST_BASE) as usize]
     }
-    #[cold]
-    #[inline(never)]
+    #[inline]
     fn pflags_of(&self, l: Level) -> u8 {
         self.pflags[(l.0 - PERSIST_BASE) as usize]
     }

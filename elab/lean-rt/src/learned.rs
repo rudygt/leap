@@ -112,7 +112,7 @@ impl<H: Host> Rt<H> {
     /// A function whose code [`Rt::absorb`] prepares: one run from its IR declaration.
     fn preparable(&self, f: u32) -> bool {
         let fun = &self.fns[f as usize];
-        matches!(fun.kind, Kind::Ir) && !fun.host && fun.native.is_none() && fun.head.is_some()
+        matches!(fun.kind, Kind::Ir) && !fun.host && self.fns.get_native(f as usize).is_none() && fun.head.is_some()
     }
 
     /// Take what forked processes learned: add each declaration at the address a process kept (in an image or build

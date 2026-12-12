@@ -246,7 +246,7 @@ pub struct State {
     /// Module indices with an `Open` `SlotBuf` in the current publish epoch (allocated in `zygote_private`).
     open_tables: Vec<usize>,
     /// Zygote-private (`priv_arena`) buffer of learned call-slot resolutions per module, flushed
-    /// into a fresh `pub_arena` copy of that module's table only once a meaningful batch collects.
+    /// into a fresh `pub_arena` copy of that module's table once a small batch collects or periodically.
     pending_slots: rustc_hash::FxHashMap<usize, Vec<(usize, u32)>>,
 }
 
@@ -479,7 +479,7 @@ fn make_table<H: Host>(rt: &Rt<H>, d: LoadedDesc, begin: usize, resolved: Option
         table[SLOT_WORDS * k] = stub;
         // Resolved as on its first use, which still marks a primitive's slot (`n_first`) when it reaches the stub.
         if let Some(&w) = resolved.and_then(|r| r.get(k)) && w != 0 {
-            table[SLOT_WORDS * k] = rt.fns[w as usize - 1].native.map_or(stub, NativeFn::direct);
+            table[SLOT_WORDS * k] = rt.fns.get_native(w as usize - 1).map_or(stub, NativeFn::direct);
             table[SLOT_WORDS * k + 1] = w as u64;
         }
     }
@@ -508,7 +508,7 @@ impl<H: Host> Rt<H> {
             let mut st = State::new::<H>();
             st.by_decl.reserve(self.fns.len());
             st.by_decl.extend(self.fns.iter().enumerate()
-                .filter(|(f, fun)| fun.native.is_none() && !self.fallback_native.contains_key(&(*f as u32))
+                .filter(|(f, fun)| self.fns.get_native(*f).is_none() && !self.fallback_native.contains_key(&(*f as u32))
                     && (matches!(fun.kind, Kind::Ir) || fun.host || matches!(fun.kind, Kind::Expand(_))))
                 .filter_map(|(f, fun)| Some((fun.head.as_ref()?.source_addr(), f as u32))));
             self.native = Some(st);
@@ -720,9 +720,9 @@ impl<H: Host> Rt<H> {
     /// Freeze inherited native state in a forked lane so slot/constant writes and `NativeCtx` updates
     /// never dirty inherited zygote pages.
     /// Freeze every cached native constant Lean object in mutable module tables before `fork()`.
-    pub(crate) fn freeze_native_for_fork(&self, visited: &mut rustc_hash::FxHashSet<usize>) {
+    pub(crate) fn freeze_native_for_fork(&self, visited: &mut rustc_hash::FxHashSet<usize>, roots: &mut Vec<crate::obj::Root>) {
         let Some(st) = self.native.as_ref() else { return };
-        let freeze_table = |table: &[u64], ns: usize, visited: &mut rustc_hash::FxHashSet<usize>| {
+        let mut freeze_table = |table: &[u64], ns: usize| {
             for k in 0..ns {
                 let base = SLOT_WORDS * k;
                 if table[base + 3] == 1 {
@@ -734,7 +734,7 @@ impl<H: Host> Rt<H> {
                         if is_obj {
                             let v = table[base + 2];
                             if v != 0 && v & 1 == 0 {
-                                crate::obj::freeze_persistent(std::ptr::with_exposed_provenance_mut(v as usize), visited);
+                                crate::obj::freeze_persistent_collect(std::ptr::with_exposed_provenance_mut(v as usize), visited, roots);
                             }
                         }
                     }
@@ -742,14 +742,14 @@ impl<H: Host> Rt<H> {
             }
         };
         for m in &st.modules {
-            freeze_table(&m.table, m.desc.nslots(), visited);
+            freeze_table(&m.table, m.desc.nslots());
         }
         for (&m_idx, table) in &st.lane_tables {
-            freeze_table(table.as_slice(), st.module(m_idx).desc.nslots(), visited);
+            freeze_table(table.as_slice(), st.module(m_idx).desc.nslots());
         }
     }
 
-    pub(crate) fn freeze_native_incremental(&mut self, visited: &mut rustc_hash::FxHashSet<usize>) {
+    pub(crate) fn freeze_native_incremental(&mut self, visited: &mut rustc_hash::FxHashSet<usize>, roots: &mut Vec<crate::obj::Root>) {
         if self.native.as_ref().is_none_or(|st| st.open_tables.is_empty()) { return; }
         self.ensure_native_epoch();
         let Some(st) = self.native.as_mut() else { return };
@@ -772,7 +772,7 @@ impl<H: Host> Rt<H> {
                             if is_obj {
                                 let v = table[base + 2];
                                 if v != 0 && v & 1 == 0 {
-                                    crate::obj::freeze_persistent(std::ptr::with_exposed_provenance_mut(v as usize), visited);
+                                    crate::obj::freeze_persistent_collect(std::ptr::with_exposed_provenance_mut(v as usize), visited, roots);
                                 }
                             }
                         }
@@ -961,7 +961,7 @@ impl<H: Host> Rt<H> {
         if leap_sys::allocator::zygote_routing() {
             return f;
         }
-        let native = self.fns[f as usize].native;
+        let native = self.fns.get_native(f as usize);
         let (table, i, zygote_slot) = self.slot_table_mut(slot, false);
         table[i + 1] = f as u64 + 1;
         if let Some(n) = native {
@@ -1178,14 +1178,29 @@ impl<H: Host> Rt<H> {
                     let list = st.pending_slots.entry(m_idx).or_default();
                     if list.iter().any(|&(a, _)| a == slot_addr) { continue; }
                     list.push((slot_addr, w));
-                    let threshold = 32usize.max(nslots / 8);
-                    if list.len() >= threshold && !touched.iter().any(|&(m, _)| m == m_idx) {
-                        touched.push((m_idx, threshold));
+                    if list.len() >= 4 && !touched.iter().any(|&(m, _)| m == m_idx) {
+                        touched.push((m_idx, 4));
                     }
                 }
-                for (m_idx, _) in touched {
-                    if let Some(batch) = st.pending_slots.remove(&m_idx) {
-                        to_flush.push((m_idx, batch));
+                thread_local! {
+                    static ZYGOTE_ABSORB_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+                }
+                let calls = ZYGOTE_ABSORB_CALLS.with(|c| {
+                    let next = c.get().wrapping_add(1);
+                    c.set(next);
+                    next
+                });
+                if calls & 7 == 0 {
+                    for (m_idx, batch) in st.pending_slots.drain() {
+                        if !batch.is_empty() {
+                            to_flush.push((m_idx, batch));
+                        }
+                    }
+                } else {
+                    for (m_idx, _) in touched {
+                        if let Some(batch) = st.pending_slots.remove(&m_idx) {
+                            to_flush.push((m_idx, batch));
+                        }
                     }
                 }
             }
@@ -1196,7 +1211,7 @@ impl<H: Host> Rt<H> {
             let mut resolved = 0;
             for (_, batch) in to_flush {
                 for (slot_addr, w) in batch {
-                    let native = self.fns[w as usize - 1].native;
+                    let native = self.fns.get_native(w as usize - 1);
                     let (table, i, _) = self.slot_table_mut(slot_addr, true);
                     if table[i + 1] != 0 { continue; }
                     table[i + 1] = w as u64;
@@ -1229,7 +1244,7 @@ impl<H: Host> Rt<H> {
             let k = offset / (8 * SLOT_WORDS);
             if offset % (8 * SLOT_WORDS) != 0 || k >= nslots { continue; }
             if self.native.as_ref().unwrap().current_table(m_idx)[SLOT_WORDS * k + 1] != 0 { continue; }
-            let native = self.fns[w as usize - 1].native;
+            let native = self.fns.get_native(w as usize - 1);
             let (table, i, _) = self.slot_table_mut(slot_addr, true);
             table[i + 1] = w as u64;
             if let Some(n) = native {
@@ -1253,7 +1268,7 @@ impl<H: Host> Rt<H> {
                 for k in 0..d.nslots() {
                     let w = table[SLOT_WORDS * k + 1] & !PRIM_BIT;
                     if w == 0 { continue; }
-                    table[SLOT_WORDS * k] = self.fns[w as usize - 1].native.map_or(d.slot_stub(k), NativeFn::direct);
+                    table[SLOT_WORDS * k] = self.fns.get_native(w as usize - 1).map_or(d.slot_stub(k), NativeFn::direct);
                 }
             }
             for m in modules {
@@ -1261,7 +1276,7 @@ impl<H: Host> Rt<H> {
                 for k in 0..d.nslots() {
                     let w = table[SLOT_WORDS * k + 1] & !PRIM_BIT;
                     if w == 0 { continue; }
-                    table[SLOT_WORDS * k] = self.fns[w as usize - 1].native.map_or(d.slot_stub(k), NativeFn::direct);
+                    table[SLOT_WORDS * k] = self.fns.get_native(w as usize - 1).map_or(d.slot_stub(k), NativeFn::direct);
                 }
             }
             return;
@@ -1271,7 +1286,7 @@ impl<H: Host> Rt<H> {
             for k in 0..d.nslots() {
                 let w = table[SLOT_WORDS * k + 1] & 0xffff_ffff;
                 if w == 0 { continue; }
-                table[SLOT_WORDS * k] = self.fns[w as usize - 1].native.map_or(d.slot_stub(k), NativeFn::direct);
+                table[SLOT_WORDS * k] = self.fns.get_native(w as usize - 1).map_or(d.slot_stub(k), NativeFn::direct);
             }
         }
     }

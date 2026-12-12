@@ -2087,14 +2087,19 @@ impl Modules {
             (seen, touched)
         };
         let max_u = touched.iter().copied().max().unwrap_or(m) as usize;
-        let mut access = vec![0u64; max_u / 32 + 1];
-        let mut public = Vec::new();
-        if exported {
-            let max_pub = touched.iter().copied()
-                .filter(|&u| seen[u as usize] & ((1 << 1) | (1 << 3) | (1 << 5)) != 0)
-                .max().unwrap_or(m) as usize;
-            public.resize(max_pub / 64 + 1, 0);
-        }
+        let routing = leap_sys::allocator::zygote_routing();
+        let (mut access, mut public) = {
+            let _dense = routing.then(leap_sys::allocator::enter_zygote_dense);
+            let access = vec![0u64; max_u / 32 + 1];
+            let mut public = Vec::new();
+            if exported {
+                let max_pub = touched.iter().copied()
+                    .filter(|&u| seen[u as usize] & ((1 << 1) | (1 << 3) | (1 << 5)) != 0)
+                    .max().unwrap_or(m) as usize;
+                public.resize(max_pub / 64 + 1, 0);
+            }
+            (access, public)
+        };
         for u in touched {
             let mask = seen[u as usize];
             let val: u64 = if mask & ((1 << 2) | (1 << 3) | (1 << 4) | (1 << 5)) != 0 { 3 } else { 1 };
@@ -2103,7 +2108,20 @@ impl Modules {
                 set(&mut public, u);
             }
         }
-        ModuleSet { access: access.into(), exported: public.into(), id: next_module_id() }
+        let mut access: crate::shared::Shared<Vec<u64>> = {
+            let _dense = routing.then(leap_sys::allocator::enter_zygote_dense);
+            access.into()
+        };
+        let mut exported: crate::shared::Shared<Vec<u64>> = {
+            let _dense = routing.then(leap_sys::allocator::enter_zygote_dense);
+            public.into()
+        };
+        if routing {
+            let _dense = leap_sys::allocator::enter_zygote_dense();
+            access.freeze();
+            exported.freeze();
+        }
+        ModuleSet { access, exported, id: next_module_id() }
     }
 }
 

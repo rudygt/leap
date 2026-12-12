@@ -21,11 +21,22 @@ impl<H: Host> Functions<H> {
     fn view(sealed: &'static Self) -> Self {
         assert!(sealed.changed.is_empty(), "changed functions left unflushed at the seal");
         assert!(sealed.zygote_changed.is_empty() && sealed.zygote_added.is_empty(), "a module's runtime over another's");
+        let words = sealed.len().div_ceil(64).max(sealed.changed_bits.len());
+        let mut fresh_bits = vec![0u64; words].into_boxed_slice();
+        fresh_bits[..sealed.changed_bits.len()].copy_from_slice(&sealed.changed_bits);
+        if sealed.zygote_changed_bits.non_empty {
+            sealed.zygote_changed_bits.for_each(|w, val| {
+                if w < fresh_bits.len() {
+                    fresh_bits[w] |= val;
+                }
+            });
+        }
         Self {
             imported: sealed.imported.clone(),
-            changed_bits: sealed.changed_bits.clone(),
-            zygote_changed_bits: sealed.zygote_changed_bits.view(),
+            changed_bits: fresh_bits,
+            zygote_changed_bits: ChunkedOverlay::empty(),
             zygote_code: sealed.zygote_code.view(),
+            zygote_native: sealed.zygote_native.view(),
             zygote_const_failed: sealed.zygote_const_failed.view(),
             zygote_changed_ptr: sealed.zygote_changed_ptr.view(),
             zygote_changed: FxHashMap::default(),
@@ -42,31 +53,26 @@ impl<H: Host> Functions<H> {
 }
 
 impl<H: Host> EntryTable<H> {
-    /// The entries as sealed, with the publisher's open entries and overrides at the seal as this runtime's inherited
-    /// ones.
+    /// The entries as sealed: every chunk in a sealed table is frozen (`EntryChunk::Frozen` or `Empty`),
+    /// so copying the chunk directory borrows all sealed chunks without duplicating their contents.
     fn view(sealed: &'static Self) -> Self {
-        assert!(sealed.zygote_own.is_empty() && sealed.zygote_overrides.is_empty(), "a module's runtime over another's");
+        assert!(sealed.open_indices.is_empty(), "an EntryTable with open chunks at the seal");
+        let mut chunks = Vec::with_capacity(sealed.chunks.len());
+        for slot in &sealed.chunks {
+            match slot {
+                EntryChunk::Empty => chunks.push(EntryChunk::Empty),
+                EntryChunk::Frozen(r) => chunks.push(EntryChunk::Frozen(*r)),
+                EntryChunk::Open(b) => chunks.push(EntryChunk::Open(b.clone())),
+            }
+        }
         Self {
-            base: sealed.base,
-            pub_own: sealed.pub_own.clone(),
-            pub_own_len: sealed.pub_own_len,
-            frozen_pub_own: sealed.frozen_pub_own,
-            zygote_own: &sealed.own,
-            zygote_static: sealed.zygote_static.view(),
-            zygote_non_slow_bits: sealed.zygote_non_slow_bits.view(),
-            lane_non_slow_bits: if !sealed.own_non_slow_bits.is_empty() {
-                sealed.own_non_slow_bits.as_slice().to_vec().into_boxed_slice()
-            } else {
-                Box::default()
-            },
-            own_non_slow_bits: Vec::new(),
-            pub_overrides: sealed.pub_overrides,
-            has_pub_overrides: sealed.has_pub_overrides,
-            zygote_overrides: &sealed.overrides,
-            own: Vec::new(),
-            own_epoch: 0,
-            overrides: FxHashMap::default(),
-            overrides_epoch: 0,
+            chunks,
+            len: sealed.len,
+            dir_epoch: 0,
+            dir_writable: true,
+            frozen: true,
+            open_indices: Vec::new(),
+            dirty_consts: Vec::new(),
         }
     }
 }
