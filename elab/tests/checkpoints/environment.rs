@@ -449,6 +449,30 @@ fn lanes_rebuild_a_stale_checkpoint_once() {
     assert_eq!(republished["artifact"], own, "{stderr}");
 }
 
+/// Lanes resuming from a checkpoint store build without what an earlier build's lanes learned there: a learned row
+/// names a declaration at an address of that build's processes, which no process of this build maps.
+#[test]
+fn lanes_resuming_a_store_leave_an_earlier_builds_learned_files() {
+    let project = fixture(&[
+        ("CompPoly.Data.Bytes.Bias", include_str!("../fixtures/lanes_split_a.lean")),
+        ("CompPoly.Data.Classes.LawfulBEq", include_str!("../fixtures/lanes_split_b.lean")),
+        ("CompPoly", include_str!("../fixtures/checkpoint_duplicate_importer.lean")),
+    ]);
+    let checkpoints = project.0.join("checkpoints");
+    let vars = [("LEAP_BUILD_LANES", "2".into()), ("LEAP_BUILD_CHECKPOINTS", checkpoints.clone())];
+    run_build(&project, &project.0.join("first"), "CompPoly.Data.Classes.LawfulBEq", &vars);
+    // A row at an address in the zygote IR pack's range, past what this small build appends to it.
+    let learned = checkpoints.join("learned");
+    std::fs::create_dir_all(&learned).unwrap();
+    let rows: (Vec<(Vec<u8>, usize, bool)>, Vec<(usize, u32)>) = (vec![(b"Nat.add".to_vec(), 0x5800_0008_b2b8, false)], Vec::new());
+    std::fs::write(learned.join("CompPoly.Data.Bytes.Bias.bin"), bincode::serialize(&rows).unwrap()).unwrap();
+    let second = project.0.join("second");
+    let stderr = run_build(&project, &second, "CompPoly", &vars);
+    let mut built = statuses(&second, &stderr);
+    built.sort();
+    assert_eq!(built, ["CompPoly", "CompPoly.Data.Bytes.Bias", "CompPoly.Data.Classes.LawfulBEq"], "{stderr}");
+}
+
 /// A lane that crashes in a module, after building another, replays without it: the module fails, and the build's
 /// trace still has a unit for everything a unit waits on, the crashed lane's earlier module, the crashed module and the
 /// importer it blocks included.
