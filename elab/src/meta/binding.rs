@@ -64,7 +64,7 @@ impl Meta {
                         k -= 1;
                         let name = names[k];
                         match d.val {
-                            Some(v) if !(o.generalize_nondep && d.nondep) => {
+                            Some(_) if !(o.generalize_nondep && d.nondep) => {
                                 if o.used_let_only && !self.st.has_loose_bvar(r, dropped) {
                                     dropped += 1;
                                     continue;
@@ -73,6 +73,7 @@ impl Meta {
                                     r = self.st.lower_loose(r, dropped, dropped);
                                     dropped = 0;
                                 }
+                                let v = self.fvar_val(x).expect("let value");
                                 let t = self.abstract_range(xs, fvars, first_mvar, i, d.ty, &mut cache)?;
                                 let v = self.abstract_range(xs, fvars, first_mvar, i, v, &mut cache)?;
                                 r = self.st.mk(E::Let(name, t, v, r, d.nondep));
@@ -149,7 +150,7 @@ impl Meta {
     ) -> R<Expr> {
         let e = self.elim(fvars, e, cache)?;
         if i <= first_mvar {
-            return Ok(self.st.abstract_fvars(e, &fvars[..i]));
+            return Ok(self.abstract_fvars_newer(e, &fvars[..i]));
         }
         let xs = &xs[..i];
         let n = xs.len() as u32;

@@ -1090,11 +1090,14 @@ impl<'a> Zygote<'a> {
                 leap_sys::mmap::release_shared_file_slice_pages();
                 leap_sys::mmap::drain_retired_restage_mmaps();
             }
-        } else if installed && self.installed_count / 200 > installed_before / 200 {
-            crate::elab::lean_meta::release_image_pages(&mut self.cx.e);
-            self.cx.e.m.st.ex.release_file_pages();
-            self.cx.e.m.env.release_mapped_pages();
-            if !restaged_heap {
+        } else if installed {
+            // Lanes: the zygote's file pages every 64 installs, freed heap memory every 200.
+            if self.installed_count / 64 > installed_before / 64 {
+                crate::elab::lean_meta::release_image_pages(&mut self.cx.e);
+                self.cx.e.m.st.ex.release_file_pages();
+                self.cx.e.m.env.release_mapped_pages();
+            }
+            if self.installed_count / 200 > installed_before / 200 && !restaged_heap {
                 crate::elab::return_freed_memory();
             }
         }

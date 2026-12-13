@@ -22,6 +22,9 @@ mkdir -p "$R/lock" "$R/ssh" "$R/shared" "$R/affinity"
 # says so once, in time to add credits.
 BUDGET_FLOOR=15
 BUDGET_WARN=30
+# The day's compute cap, in dollars: an optional check (the canary) starts a VM only while the fleet's rate leaves
+# room under it (fleet_rate).
+DAILY_CAP=80
 
 say() { echo "remote: $*" >&2; }
 
@@ -53,6 +56,14 @@ budget_check() {
   local left
   left=$(budget_left)
   [ "$left" -ge "$BUDGET_FLOOR" ] || { say "only \$$left of compute credit is left; no VM starts"; return 1; }
+}
+
+# fleet_rate: what every Boat VM that runs or is starting now costs a day at that rate, in dollars (the pool's, the
+# workers', the kernel and proof VMs, CI's): each VM's billing multiplier is the credit-seconds it uses a second.
+fleet_rate() {
+  local list per
+  list=$(bo list --filter rp) && per=$(bo limits | jq -er .creditSecondsPerDollar) || return 1
+  jq -er --argjson per "$per" '[.sandboxes[].billingMultiplier] | add // 0 | . * 86400 / $per' <<< "$list"
 }
 
 vm_state() { bo info "$1" | jq -r .sandbox.state; }
@@ -342,15 +353,45 @@ vm_disk_has_room() {
 # objects used in the last three days before it works (native_objects_get, skipped while the store is as at its last
 # copy there) and gives back those it made (native_objects_put).
 NATIVE_OBJECTS=$HOME/.cache/leap/native/objects
+# native_find FIND-ARGS... / native_tar FIND-ARGS...: what find prints over the host store's objects (FIND-ARGS select and
+# print), or a tar stream of the objects FIND-ARGS select. An object removed from the store meanwhile (host-disk.sh, a
+# leap-elab's cache bound) is left out; any other error fails.
+native_find() {
+  local err status=0
+  err=$(mktemp)
+  (cd "$NATIVE_OBJECTS" && find . -maxdepth 1 -name '*.o' "$@") 2> "$err" || status=$?
+  native_vanished "$err" "$status"
+}
+native_tar() {
+  local err statuses
+  err=$(mktemp)
+  native_find "$@" -printf '%f\n' | (cd "$NATIVE_OBJECTS" && tar --ignore-failed-read -cf - -T -) 2> "$err"
+  statuses=("${PIPESTATUS[@]}")
+  [ "${statuses[0]}" = 0 ] || { rm -f "$err"; return "${statuses[0]}"; }
+  native_vanished "$err" "${statuses[1]}"
+}
+# native_vanished ERR STATUS: STATUS, unless every error in file ERR is find's or tar's of an object that no longer
+# exists; ERR goes.
+native_vanished() {
+  local status=$2
+  if grep -E -v -e "^([^ :]*/)?find: (‘|')\./[0-9a-f]+\.o(’|'): No such file or directory$" \
+      -e '^tar: [0-9a-f]+\.o: Warning: Cannot (stat|open): No such file or directory$' "$1" >&2; then
+    [ "$status" != 0 ] || status=1
+  elif [ -s "$1" ]; then
+    status=0
+  fi
+  rm -f "$1"
+  return "$status"
+}
 native_objects_get() {
   local id=$1 sig list
   mkdir -p "$NATIVE_OBJECTS"
-  sig="$(ls "$NATIVE_OBJECTS" | wc -l) $(find "$NATIVE_OBJECTS" -maxdepth 1 -name '*.o' -printf '%T@\n' | sort -n | tail -1)"
+  sig="$(ls "$NATIVE_OBJECTS" | wc -l) $(native_find -printf '%T@\n' | sort -n | tail -1)"
   [ "$(cat "$R/shared/$id-native" 2>/dev/null)" != "$sig" ] || return 0
   list=$(mktemp)
-  (cd "$NATIVE_OBJECTS" && find . -maxdepth 1 -name '*.o' \( -atime -3 -o -mtime -3 \) -printf '%f\n') > "$list"
+  native_find \( -atime -3 -o -mtime -3 \) -printf '%f\n' > "$list" || { rm -f "$list"; return 1; }
   vm_ssh "$id" "mkdir -p /home/agent/.cache/leap/native/objects" &&
-    vm_rsync "$id" -a --ignore-existing --files-from="$list" "$NATIVE_OBJECTS/" "$id:/home/agent/.cache/leap/native/objects/" &&
+    vm_rsync "$id" -a --ignore-existing --ignore-missing-args --files-from="$list" "$NATIVE_OBJECTS/" "$id:/home/agent/.cache/leap/native/objects/" &&
     echo "$sig" > "$R/shared/$id-native"
   rm -f "$list"
 }
@@ -688,7 +729,7 @@ vm_resume() {
 # as the guards do (validation's parts and the bisection's probes alike, part_lanes): a lane count that followed the VM's
 # free memory would make runs incomparable.
 FULL_LANES=8
-part_lanes() { case $1 in files-* | full-pss-*) echo "$FULL_LANES" ;; *) echo 1 ;; esac; }
+part_lanes() { case $1 in files-* | full-memory-*) echo "$FULL_LANES" ;; *) echo 1 ;; esac; }
 
 # pool ROLE: the VMs of ROLE, one per line.
 pool() { awk -v r="$1" '{for (i = 2; i <= NF; i++) if ($i == r) {print $1; next}}' "$R/pool.tsv"; }
@@ -1019,6 +1060,18 @@ sync_packages() {
   echo "$sig" > "$R/shared/$id-$key"
 }
 
+# vm_push ID REPO SHA REF: commit SHA of REPO pushed to ref REF of the VM's clone. A push whose connection drops (the
+# VM's receive-pack ends mid-stream: "unexpected disconnect while reading sideband packet") is tried again, three
+# times in all: a session's VM, minutes of setup in, would otherwise be lost to one dropped connection.
+vm_push() {
+  local id=$1 repo=$2 sha=$3 ref=$4 i
+  for i in 1 2 3; do
+    GIT_SSH_COMMAND="ssh -F $R/ssh/$id" git -C "$repo" push -q -f "$id:/home/agent/code/leap" "$sha:$ref" && return 0
+    [ "$i" = 3 ] || { say "$id: the push of ${sha:0:12} failed; trying again"; sleep 10; }
+  done
+  return 1
+}
+
 # vm_tree ID REPO SHA TREE TARGET: commit SHA of REPO checked out at TREE on the VM (a worktree of its clone, cleaned),
 # with elab/target a link to TARGET, where the builds' artifacts persist across checkouts. Fails unless TREE ends at
 # SHA (a push that failed would leave the clone's ref at an older revision).
@@ -1026,7 +1079,7 @@ vm_tree() {
   local id=$1 repo=$2 sha=$3 tree=$4 target=$5 ref
   ref=refs/remote-run/$(basename "$tree")
   sha=$(git -C "$repo" rev-parse --verify "$sha^{commit}") || return 1
-  GIT_SSH_COMMAND="ssh -F $R/ssh/$id" git -C "$repo" push -q -f "$id:/home/agent/code/leap" "$sha:$ref" || return 1
+  vm_push "$id" "$repo" "$sha" "$ref" || return 1
   vm_ssh "$id" bash -s -- "$tree" "$ref" "$target" "$sha" <<'SH'
 set -euo pipefail
 tree=$1 ref=$2 target=$3 sha=$4

@@ -78,6 +78,7 @@ pub struct RegionRange {
 }
 
 impl RegionRange {
+    pub fn begin(self) -> usize { self.begin }
     pub fn size(self) -> usize { self.size }
     pub fn contains(self, begin: usize, size: usize) -> bool {
         begin >= self.begin && begin.saturating_add(size) <= self.begin.saturating_add(self.size)
@@ -441,10 +442,10 @@ fn map_region_bytes_opts(
 
 /// Map a pre-relocated packed region file read-only (`PROT_READ | MAP_SHARED`) at fixed address `base`
 /// and register the whole range once as an immutable compacted region.
-pub fn map_pack_readonly(f: &File, base: usize, size: usize) -> Result<usize, Error> {
+pub fn map_pack_readonly(f: &File, base: usize, size: usize) -> Result<RegionRange, Error> {
     let begin = map_file_range(f, 0, size, base, true)?;
     crate::obj::register_immutable_range(begin, size);
-    Ok(begin)
+    Ok(RegionRange { begin, size })
 }
 
 /// Construct a [`Region`] view over an already-mapped packed section at `begin` (pre-relocated to `begin`).
@@ -556,6 +557,17 @@ impl RegionArena {
         (self.cursor > 0).then_some(RegionRange { begin: self.base, size: self.cursor })
     }
 
+    fn write_all_at_chunked(&self, buf: &[u8], mut offset: u64) -> Result<(), Error> {
+        // Cap individual write(2) calls at 64 KiB so filesystems with large folios (e.g. ext4 on Linux 7.0)
+        // do not allocate 1-2 MiB folios that inflate subsequent `MADV_RANDOM` mmap PSS.
+        const CHUNK: usize = 64 << 10;
+        for part in buf.chunks(CHUNK) {
+            self.file.write_all_at(part, offset)?;
+            offset += part.len() as u64;
+        }
+        Ok(())
+    }
+
     pub fn append_section(&mut self, src: &File, offset: usize, len: usize, content: &[u8; 32]) -> Result<Option<Region>, Error> {
         let aligned = len.next_multiple_of(4096);
         if aligned == 0 || self.cursor.saturating_add(aligned) > self.cap {
@@ -575,7 +587,7 @@ impl RegionArena {
             "RegionArena::append_section write at {} overlaps published prefix {}",
             self.cursor, self.published_end
         );
-        self.file.write_all_at(&buf, self.cursor as u64)?;
+        self.write_all_at_chunked(&buf, self.cursor as u64)?;
         self.cursor += aligned;
         self.published_end = self.cursor;
         Ok(packed_region(target_base, len, root_rel, content))
@@ -598,7 +610,7 @@ impl RegionArena {
             "RegionArena::append_bytes write at {} overlaps published prefix {}",
             self.cursor, self.published_end
         );
-        self.file.write_all_at(&buf, self.cursor as u64)?;
+        self.write_all_at_chunked(&buf, self.cursor as u64)?;
         self.cursor += aligned;
         self.published_end = self.cursor;
         // SAFETY: `target_base..target_base+len` lies within our process-lifetime read-only `MAP_SHARED` file mapping
@@ -1771,11 +1783,13 @@ mod tests {
         let pack_file_path = dir.join("single.pack");
         std::fs::write(&pack_file_path, &imm_bytes).unwrap();
         let pack_file = std::fs::File::open(&pack_file_path).unwrap();
-        let mapped_base = map_pack_readonly(&pack_file, target_base, imm_bytes.len()).unwrap();
-        assert_eq!(mapped_base, target_base);
-        let reg = packed_region(mapped_base, imm_bytes.len(), root_rel, &[1u8; 32]).unwrap();
+        let mapped = map_pack_readonly(&pack_file, target_base, imm_bytes.len()).unwrap();
+        assert_eq!(mapped.begin(), target_base);
+        assert_eq!(mapped.size(), imm_bytes.len());
+        let reg = packed_region(mapped.begin(), imm_bytes.len(), root_rel, &[1u8; 32]).unwrap();
         assert_eq!(reg.root().field(0).str(), "hello packed");
         assert_eq!(reg.root().field(1).str(), "world");
+        mapped.release_pages();
 
         // Test RegionArena append_section
         let mut arena = RegionArena::open(&dir, 0x5a5e_0000_0000, 1 << 24).unwrap();
@@ -1793,8 +1807,8 @@ mod tests {
         release_arena_slice(slice);
 
         unsafe {
-            crate::obj::unregister_immutable_range(mapped_base, imm_bytes.len());
-            libc::munmap(mapped_base as *mut libc::c_void, imm_bytes.len());
+            crate::obj::unregister_immutable_range(mapped.begin(), imm_bytes.len());
+            libc::munmap(mapped.begin() as *mut libc::c_void, imm_bytes.len());
             crate::obj::unregister_immutable_range(0x5a5e_0000_0000, 1 << 24);
             libc::munmap(0x5a5e_0000_0000 as *mut libc::c_void, 1 << 24);
             libc::munmap(0x5a5f_0000_0000 as *mut libc::c_void, 1 << 24);

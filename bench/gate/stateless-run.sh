@@ -365,7 +365,7 @@ run_once() {
     if [ "$profile" != snap-rebuild ]; then
       "${ssh_data[@]}" '[ ! -d /home/agent/leap-native ] || cp -al /home/agent/leap-native/. /home/agent/.cache/leap/native/objects/'
       if [ -e "$STATE/base.native" ]; then
-        (cd "$NATIVE_OBJECTS" && find . -maxdepth 1 -name '*.o' -cnewer "$STATE/base.native" -printf '%f\n' | tar -cf - -T - | zstd -T2 -1 -q) |
+        native_tar -cnewer "$STATE/base.native" | zstd -T2 -1 -q |
           "${ssh_data[@]}" 'zstd -d -T4 | tar -xf - -C /home/agent/.cache/leap/native/objects'
       fi
     fi

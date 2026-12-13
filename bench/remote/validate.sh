@@ -51,7 +51,7 @@ up() {
   native_objects_get "$id" >> "$out/vm-$id.log" 2>&1 || return 1
   vm_ssh "$id" "touch /home/agent/validate/.native-marker" || return 1
   # The parts script and its memory sampler are the lane's, so any commit can be validated.
-  vm_rsync "$id" "$repo/bench/validate-part.sh" "$repo/bench/validate-builds.sh" "$repo/bench/project-set.sh" "$repo/bench/leap-toolchain.sh" "$repo/bench/cgroup-anon-peak.py" "$repo/bench/stock-wall.py" "$repo/bench/window.py" "$repo/bench/cpu-id.sh" "$repo/bench/stock-deps.sh" "$id:/home/agent/validate/" || return 1
+  vm_rsync "$id" "$repo/bench/validate-part.sh" "$repo/bench/validate-builds.sh" "$repo/bench/project-set.sh" "$repo/bench/leap-toolchain.sh" "$repo/bench/cgroup-anon-peak.py" "$repo/bench/stock-wall.py" "$repo/bench/window.py" "$repo/bench/startup-lists.py" "$repo/bench/cpu-id.sh" "$repo/bench/stock-deps.sh" "$id:/home/agent/validate/" || return 1
 }
 
 # Stock's wall time for a full build of each project, the baseline of the files parts' wall times, changes only with

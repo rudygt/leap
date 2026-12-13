@@ -706,6 +706,9 @@ pub struct Elab<C: Core> {
     /// and `indirectModUseExt` entries stay there, as `realizeConst` replays it into its caller without them
     /// (`extraModUses`' `replay?` keeps only the entries the caller has, `indirectModUseExt` has none).
     pub(in crate::elab) realizing: Vec<Name>,
+    /// Whether Lean code's reads changed the record layers the frames selected since the last command's end
+    /// (`lean_meta::layers::select_for_read`): the command's end selects the frames' again.
+    pub(in crate::elab) read_selected: bool,
     /// Where the module's published constants stood when the proof of each theorem being elaborated on a branch of its
     /// own (`elabAsync`) began.
     pub(in crate::elab) proof_branch_starts: rustc_hash::FxHashMap<Name, usize>,
@@ -1179,6 +1182,7 @@ impl<C: Core> Elab<C> {
             realized_undo: Vec::new(),
             realized_by: Default::default(),
             realizing: Vec::new(),
+            read_selected: false,
             proof_branch_starts: Default::default(),
             proof_branches: Default::default(),
             realized_consts: Default::default(),

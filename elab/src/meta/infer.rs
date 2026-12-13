@@ -381,26 +381,40 @@ impl Meta {
 
     pub(crate) fn infer_lambda(&mut self, e: Expr) -> R<Expr> {
         let saved = self.lctx;
+        let mvars_before = self.mvars.len();
+        let postponed_before = self.postponed.clone();
+        let xs_start = self.lazy_let_xs.len();
+        let mut xs: Vec<Expr> = Vec::new();
+        let mut ids: Vec<u32> = Vec::new();
+        let mut binders: Vec<(bool, Name, BI, bool, Expr, Expr)> = Vec::new();
         let r = (|| {
-            let mut xs: Vec<Expr> = Vec::new();
-            let mut ids = Vec::new();
             let mut body = e;
             loop {
                 match self.st.get(body) {
-                    E::Lam(x, bi, d, b) => {
+                    E::Lam(x, bi, orig_d, b) => {
                         crate::units::unit(crate::units::Path::Infer);
-                        let d = self.st.instantiate_rev(d, &xs);
+                        let d = self.st.instantiate_rev(orig_d, &xs);
                         let h = self.push_local_raw(x, d, None, bi);
-                        ids.push(self.fvar_id(h));
+                        let id = self.fvar_id(h);
+                        ids.push(id);
                         xs.push(h);
+                        self.lazy_let_xs.push(h);
+                        binders.push((false, x, bi, false, orig_d, Expr(0)));
                         body = b;
                     }
-                    E::Let(x, ty, v, b, nd) => {
-                        let ty = self.st.instantiate_rev(ty, &xs);
-                        let v = self.st.instantiate_rev(v, &xs);
-                        let h = self.push_local(x, ty, Some(v), BI::Default, nd);
-                        ids.push(self.fvar_id(h));
+                    E::Let(x, orig_ty, orig_v, b, nd) => {
+                        let ty = self.st.instantiate_rev(orig_ty, &xs);
+                        let lazy = !xs.is_empty() && self.st.ex.lbr(orig_v) > 0;
+                        let init_v = if lazy { super::LAZY_LET_VAL } else { orig_v };
+                        let h = self.push_local(x, ty, Some(init_v), BI::Default, nd);
+                        let id = self.fvar_id(h);
+                        if lazy {
+                            self.lazy_lets.insert(id, (orig_v, xs_start, xs.len()));
+                        }
+                        ids.push(id);
                         xs.push(h);
+                        self.lazy_let_xs.push(h);
+                        binders.push((true, x, BI::Default, nd, orig_ty, orig_v));
                         body = b;
                     }
                     _ => break,
@@ -408,8 +422,79 @@ impl Meta {
             }
             let t = self.st.instantiate_rev(body, &xs);
             let ty = self.infer(t)?;
-            self.mk_binding_ext(false, &ids, ty, false, true, false)
+            if ids.is_empty() {
+                return Ok(ty);
+            }
+            let mut cache = self.take_map();
+            let res = (|| {
+                let mut r = self.elim(&ids, ty, &mut cache)?;
+                r = self.abstract_fvars_newer(r, &ids);
+                let mut dropped: u32 = 0;
+                for i in (0..ids.len()).rev() {
+                    let (is_let, name, bi, nd, orig_ty, orig_v) = binders[i];
+                    let id = ids[i];
+                    if is_let {
+                        if !self.st.has_loose_bvar(r, dropped) {
+                            dropped += 1;
+                            continue;
+                        }
+                        if dropped != 0 {
+                            r = self.st.lower_loose(r, dropped, dropped);
+                            dropped = 0;
+                        }
+                        let t = if !self.st.ex.has_mvar(orig_ty) && self.st.ex.lbr(orig_ty) <= i as u32 {
+                            orig_ty
+                        } else {
+                            if !cache.is_empty() { cache.clear(); }
+                            let dt = self.fvars[id as usize].ty;
+                            let dt = self.elim(&ids, dt, &mut cache)?;
+                            self.abstract_fvars_newer(dt, &ids[..i])
+                        };
+                        let v = if !self.st.ex.has_mvar(orig_v) && self.st.ex.lbr(orig_v) <= i as u32 {
+                            orig_v
+                        } else {
+                            if !cache.is_empty() { cache.clear(); }
+                            let dv = self.fvar_val(id).expect("let value");
+                            let dv = self.elim(&ids, dv, &mut cache)?;
+                            self.abstract_fvars_newer(dv, &ids[..i])
+                        };
+                        r = self.st.mk(E::Let(name, t, v, r, nd));
+                    } else {
+                        if dropped != 0 {
+                            r = self.st.lower_loose(r, dropped, dropped);
+                            dropped = 0;
+                        }
+                        let t = if !self.st.ex.has_mvar(orig_ty) && self.st.ex.lbr(orig_ty) <= i as u32 {
+                            self.st.head_beta(orig_ty)
+                        } else {
+                            if !cache.is_empty() { cache.clear(); }
+                            let dt = self.st.head_beta(self.fvars[id as usize].ty);
+                            let dt = self.elim(&ids, dt, &mut cache)?;
+                            self.abstract_fvars_newer(dt, &ids[..i])
+                        };
+                        r = self.st.pi(name, bi, t, r);
+                    }
+                }
+                if dropped != 0 {
+                    r = self.st.lower_loose(r, dropped, dropped);
+                }
+                Ok(r)
+            })();
+            self.give_map(cache);
+            res
         })();
+        let escaped = r.is_err() || self.mvars.len() > mvars_before || !self.postponed.ptr_eq(&postponed_before);
+        for &id in &ids {
+            if self.fvars[id as usize].val == Some(super::LAZY_LET_VAL) {
+                if escaped {
+                    self.materialize_fvar_val(id);
+                } else {
+                    self.lazy_lets.remove(&id);
+                    self.fvars[id as usize].val = None;
+                }
+            }
+        }
+        self.lazy_let_xs.truncate(xs_start);
         self.lctx = saved;
         r
     }
@@ -858,5 +943,114 @@ mod tests {
         assert_eq!(m.lctx, ctx);
         let instance = m.push_local(Name::ANON, instance_ty, None, BI::Default, false);
         assert_eq!(m.ctx_insts(m.lctx), vec![m.fvar_id(instance)]);
+    }
+}
+
+
+#[cfg(test)]
+mod lazy_let_tests {
+    use super::*;
+    use crate::env::{Const, Env, Kind, Store};
+    use crate::expr::{BI, E};
+
+    fn meta_with_nat() -> Meta {
+        let mut m = Meta::new(Store::empty(), Env::new(Vec::new()), Default::default());
+        let one = m.st.lv.one();
+        let ty = m.st.sort(one);
+        m.env.push(Const { name: m.k.nat, lparams: vec![], ty, kind: Kind::Axiom, unsafe_: false });
+        let f_name = m.n("f");
+        let nat = m.st.cnst(m.k.nat, &[]);
+        let nat_nat = m.st.pi(Name::ANON, BI::Default, nat, nat);
+        m.env.push(Const { name: f_name, lparams: vec![], ty: nat_nat, kind: Kind::Axiom, unsafe_: false });
+        let p_name = m.n("P");
+        let p_ty = m.st.pi(Name::ANON, BI::Default, nat, ty);
+        m.env.push(Const { name: p_name, lparams: vec![], ty: p_ty, kind: Kind::Axiom, unsafe_: false });
+        let mkp = m.n("mkP");
+        let p_c = m.st.cnst(p_name, &[]);
+        let b0 = m.st.bvar(0);
+        let p_b0 = m.st.app(p_c, b0);
+        let mkp_ty = m.st.pi(Name::ANON, BI::Default, nat, p_b0);
+        m.env.push(Const { name: mkp, lparams: vec![], ty: mkp_ty, kind: Kind::Axiom, unsafe_: false });
+        m
+    }
+
+    #[test]
+    fn infer_lambda_lazy_let_dropped_kept_and_unfolded() {
+        let mut m = meta_with_nat();
+        let nat = m.st.cnst(m.k.nat, &[]);
+        let f_n = m.n("f");
+        let mkp_n = m.n("mkP");
+        let p_n = m.n("P");
+        let f = m.st.cnst(f_n, &[]);
+        let mkp = m.st.cnst(mkp_n, &[]);
+        let p = m.st.cnst(p_n, &[]);
+        let b0 = m.st.bvar(0);
+        let b1 = m.st.bvar(1);
+        let x_n = m.n("x");
+        let y_n = m.n("y");
+        let z_n = m.n("z");
+
+        // 1. Unused let dropped by used_let_only, lazy value never materialized:
+        let f_b0 = m.st.app(f, b0);
+        let let_unused = m.st.mk(E::Let(y_n, nat, f_b0, b1, false));
+        let lam1 = m.st.lam(x_n, BI::Default, nat, let_unused);
+        let ty1 = m.infer(lam1).unwrap();
+        let exp1 = m.st.pi(x_n, BI::Default, nat, nat);
+        assert_eq!(ty1, exp1);
+        assert!(m.lazy_lets.is_empty());
+        assert!(m.lazy_let_xs.is_empty());
+
+        // 2. Used let kept in result type without re-abstracting lazy value:
+        let mkp_b0 = m.st.app(mkp, b0);
+        let let_used = m.st.mk(E::Let(y_n, nat, f_b0, mkp_b0, false));
+        let lam2 = m.st.lam(x_n, BI::Default, nat, let_used);
+        let ty2 = m.infer(lam2).unwrap();
+        let p_b0 = m.st.app(p, b0);
+        let exp2_let = m.st.mk(E::Let(y_n, nat, f_b0, p_b0, false));
+        let exp2 = m.st.pi(x_n, BI::Default, nat, exp2_let);
+        assert_eq!(ty2, exp2);
+        assert!(m.lazy_lets.is_empty());
+
+        // 3. Lazy let unfolded by whnf/defeq during infer (type-level let):
+        let one = m.st.lv.one();
+        let sort1 = m.st.sort(one);
+        let inner_lam = m.st.lam(z_n, BI::Default, b0, b0);
+        let let_ty = m.st.mk(E::Let(y_n, sort1, p_b0, inner_lam, false));
+        let lam3 = m.st.lam(x_n, BI::Default, nat, let_ty);
+        let ty3 = m.infer(lam3).unwrap();
+        let inner_pi = m.st.pi(z_n, BI::Default, b0, b1);
+        let exp3_let = m.st.mk(E::Let(y_n, sort1, p_b0, inner_pi, false));
+        let exp3 = m.st.pi(x_n, BI::Default, nat, exp3_let);
+        assert_eq!(ty3, exp3);
+        assert!(m.lazy_lets.is_empty());
+
+        // 4. Nested infer_lambda inside infer_lambda:
+        let w_n = m.n("w");
+        let f_b1 = m.st.app(f, b1);
+        let inner_let = m.st.mk(E::Let(w_n, nat, f_b1, mkp_b0, false));
+        let inner = m.st.lam(z_n, BI::Default, nat, inner_let);
+        let outer_let = m.st.mk(E::Let(y_n, nat, f_b0, inner, false));
+        let outer = m.st.lam(x_n, BI::Default, nat, outer_let);
+        let ty4 = m.infer(outer).unwrap();
+        let exp4_w = m.st.mk(E::Let(w_n, nat, f_b1, p_b0, false));
+        let exp4_z = m.st.pi(z_n, BI::Default, nat, exp4_w);
+        let exp4_y = m.st.mk(E::Let(y_n, nat, f_b0, exp4_z, false));
+        let exp4 = m.st.pi(x_n, BI::Default, nat, exp4_y);
+        assert_eq!(ty4, exp4);
+        assert!(m.lazy_lets.is_empty());
+        assert!(m.lazy_let_xs.is_empty());
+
+        // 5. Lazy let materialized cleanly when unfolded via whnf inside infer_app:
+        let p_fx = m.st.app(p, f_b1);
+        let id_pfx = m.st.lam(z_n, BI::Default, p_fx, b0);
+        let app_ok = m.st.app(id_pfx, mkp_b0);
+        let lam5_let = m.st.mk(E::Let(y_n, nat, f_b0, app_ok, false));
+        let lam5 = m.st.lam(x_n, BI::Default, nat, lam5_let);
+        let ty5 = m.infer(lam5).unwrap();
+        let p_fb0 = m.st.app(p, f_b0);
+        let exp5 = m.st.pi(x_n, BI::Default, nat, p_fb0);
+        assert_eq!(ty5, exp5);
+        assert!(m.lazy_lets.is_empty());
+        assert!(m.lazy_let_xs.is_empty());
     }
 }

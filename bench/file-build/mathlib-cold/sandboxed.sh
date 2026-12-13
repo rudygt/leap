@@ -19,6 +19,17 @@ for root in "$stock_elan/toolchains" "$stock_elan/bin" \
 done
 cd "$7"
 shift 7
+if [ -n "${WINDOW_OUT:-}" ]; then
+  exec setpriv --reuid "$uid" --regid "$gid" --init-groups --no-new-privs \
+    env -u LEAN_PATH -u LEAP_LEAN_PATH -u LEAN_SRC_PATH -u LEAN_SYSROOT \
+      -u LEAP_TOOLCHAIN -u LEAP_BUILD_CACHE -u LEAP_BUILD_LANES -u LAKE_OVERRIDE_LEAN \
+      ELAN_HOME="$work/elan" ELAN= LAKE_NO_CACHE=1 LAKE_ARTIFACT_CACHE=false LAKE_CACHE_DIR= \
+      LEAP_BUILD_CACHE="$work/build-cache" TMPDIR="$work/tmp" ${LEAP_COLD_LANES:+LEAP_BUILD_LANES=$LEAP_COLD_LANES} \
+      BENCH_CPUS="${BENCH_CPUS:-0-7}" \
+      PATH="/home/agent/.cargo/bin:/usr/local/bin:/usr/bin:/bin" \
+      python3 -B "$WINDOW_PY" --cpus "${BENCH_CPUS:-0-7}" "$WINDOW_OUT" \
+      taskset -c "${BENCH_CPUS:-0-7}" "$work/bin/leap" "$@"
+fi
 exec setpriv --reuid "$uid" --regid "$gid" --init-groups --no-new-privs \
   env -u LEAN_PATH -u LEAP_LEAN_PATH -u LEAN_SRC_PATH -u LEAN_SYSROOT \
     -u LEAP_TOOLCHAIN -u LEAP_BUILD_CACHE -u LEAP_BUILD_LANES -u LAKE_OVERRIDE_LEAN \

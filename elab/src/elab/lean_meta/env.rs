@@ -1637,9 +1637,12 @@ pub struct Exts {
     checked_env: Option<CheckedEnvironment>,
     /// The environment layers of native work Lean code entered that took records Lean code can still drop, each
     /// with the constants epoch of the Lean environment it is in (`bind_record_layer`).
-    record_layers: Shared<Vec<BoundRecordLayer>>,
+    pub(super) record_layers: Shared<RecordLayers>,
     /// The last layer made, and the last one whose records are the module's (`settle_record_layers`).
     last_record_layer: RecordLayer,
+    /// While a logged message's live environment is current (`LiveEnvironment::with`): its reads see the record
+    /// layers selected when it was logged, and select none (`layers::select_for_read`).
+    pub(super) live_reads: bool,
     settled_record_layer: RecordLayer,
     /// For each extension taking the module's records (`applied`), its state before it took up the first record of
     /// a layer not yet settled, with the revision of the latest of the module's records and how many scope changes it
@@ -1817,6 +1820,7 @@ impl Exts {
             version_undo: Default::default(),
             epochs: epochs::EpochTree::view(&sealed.epochs),
             current_epoch: sealed.current_epoch,
+            live_reads: false,
             forwarded_prefix: sealed.forwarded_prefix,
             forwarded_exts: sealed.forwarded_exts.as_ref().map(sealed_state),
             added_at: BoundConstants {
@@ -1961,6 +1965,11 @@ impl Exts {
 
 
 impl Exts {
+    /// Whether no record layer of native work is bound to a Lean environment.
+    pub(super) fn record_layers_empty(&self) -> bool {
+        self.record_layers.bound.is_empty()
+    }
+
     fn intern_module(&mut self, name: &str) -> ModuleId {
         if let Some(&id) = self.module_names.ids.get(name) { return id; }
         let id = ModuleId(u32::try_from(self.module_names.names.len()).expect("module name index"));
@@ -3187,25 +3196,35 @@ fn build_imported<C: Core>(rt: &mut Rt<H<C>>, module: Name) -> R<Imported> {
     };
     let (mut modules, mut module_names, mut all, mut data) = (Vec::with_capacity(cap), Vec::with_capacity(cap), Vec::new(), Vec::with_capacity(cap));
     let mut srcs: Vec<(Src, Option<OLeanLevel>)> = Vec::with_capacity(cap);
-    let mut image_pos = FxHashMap::with_capacity_and_hasher(cap, Default::default());
-    let mut build_pos = FxHashMap::with_capacity_and_hasher(cap.saturating_sub(rt.host.im.modules().len()), Default::default());
+    let resolved_imgs: Vec<Option<usize>> = match &known {
+        Some(h) => h.modules.iter().map(|(name, _)| {
+            match rt.host.exts.image_by_name.get(name) {
+                Some(&i) => i,
+                None => {
+                    let text = rt.elab().m.st_ref().names.display(*name);
+                    let i = rt.host.exts.module_indices.get(&text).copied();
+                    let id = rt.host.exts.intern_module(&text);
+                    rt.host.exts.module_id_by_name.insert(*name, id);
+                    rt.host.exts.image_by_name.insert(*name, i);
+                    i
+                }
+            }
+        }).collect(),
+        None => Vec::new(),
+    };
+    let n_img = if known.is_some() {
+        resolved_imgs.iter().filter(|i| i.is_some()).count()
+    } else {
+        cap
+    };
+    let mut image_pos = FxHashMap::with_capacity_and_hasher(n_img, Default::default());
+    let mut build_pos = FxHashMap::with_capacity_and_hasher(cap - n_img, Default::default());
     let mut by_native_module = FxHashMap::with_capacity_and_hasher(cap, Default::default());
     let mut images_without_data = Vec::new();
     let mut builds_without_data = Vec::new();
     let (is_module, imports) = match &known {
         Some(h) => {
-            for (k, (name, e)) in h.modules.iter().enumerate() {
-                let img = match rt.host.exts.image_by_name.get(name) {
-                    Some(&i) => i,
-                    None => {
-                        let text = rt.elab().m.st_ref().names.display(*name);
-                        let i = rt.host.exts.module_indices.get(&text).copied();
-                        let id = rt.host.exts.intern_module(&text);
-                        rt.host.exts.module_id_by_name.insert(*name, id);
-                        rt.host.exts.image_by_name.insert(*name, i);
-                        i
-                    }
-                };
+            for (k, ((name, e), &img)) in h.modules.iter().zip(resolved_imgs.iter()).enumerate() {
                 let src = match img {
                     Some(i) => Src::Image(u32::try_from(i).expect("image module index")),
                     None => {
@@ -4626,7 +4645,29 @@ pub(super) fn new_record_layer<C: Core>(rt: &mut Rt<H<C>>) -> RecordLayer {
 
 /// The records of `layer` are in the Lean environments at constants epoch `epoch`.
 pub(super) fn bind_record_layer_at<C: Core>(rt: &mut Rt<H<C>>, layer: RecordLayer, epoch: usize) {
-    rt.host.exts.record_layers.push(BoundRecordLayer { layer, epoch, caller: None, visible: true });
+    rt.host.exts.record_layers.bind(BoundRecordLayer { layer, epoch, caller: None, visible: true });
+}
+
+/// The record layers bound to Lean environments, and which of them the selected environment sees.
+#[derive(Clone, Default)]
+pub(super) struct RecordLayers {
+    bound: Vec<BoundRecordLayer>,
+    /// Constants epochs whose environments see exactly the visible layers: the one `layers::select_environment`
+    /// selected all of them for, and those whose reads found nothing to change (`layers::select_for_read`). A read of
+    /// another engine environment's states selects that one's first.
+    pub(super) selected: Vec<usize>,
+    /// While reads of other environments' states have changed the selection (`layers::select_for_read`), the
+    /// selection the frames made, which the module's records take at the end of the command
+    /// (`layers::restore_frame_selection`).
+    pub(super) frame_selection: Option<(Vec<usize>, Vec<(RecordLayer, bool)>)>,
+}
+
+impl RecordLayers {
+    /// A layer visible from now on, which the selected epochs do not see.
+    fn bind(&mut self, layer: BoundRecordLayer) {
+        self.bound.push(layer);
+        self.selected.clear();
+    }
 }
 
 /// A committed record layer and the Core state that can replace its environment while a frame is running.
@@ -4645,27 +4686,45 @@ pub(super) fn bind_record_layer<C: Core, S: EnvState>(rt: &mut Rt<H<C>>, layer: 
     let module = rt.elab().module;
     let epoch = rt.host.exts.enter_constants_epoch(module, parent, &[]);
     set_state_epoch(rt, state, epoch)?;
-    rt.host.exts.record_layers.push(BoundRecordLayer { layer, epoch, caller: Some(State::of(state.erase())), visible: true });
+    rt.host.exts.record_layers.bind(BoundRecordLayer { layer, epoch, caller: Some(State::of(state.erase())), visible: true });
     Ok(())
 }
 
 /// Changes in which record layers the selected environment sees, with the epochs that own them.
 pub(super) fn select_record_layers<C: Core>(rt: &mut Rt<H<C>>, seen: usize, scope: super::layers::Selection) -> Vec<(RecordLayer, usize, bool)> {
-    if rt.host.exts.record_layers.is_empty() { return Vec::new(); }
+    if rt.host.exts.record_layers.bound.is_empty() { return Vec::new(); }
     
     let exts = &mut rt.host.exts;
     let selected = |b: &BoundRecordLayer| match scope {
         super::layers::Selection::After(epoch) => b.epoch > epoch,
         super::layers::Selection::Caller(state) => b.caller.as_ref().is_some_and(|caller| caller.ref_handle().addr() == state),
     };
-    let changed: Vec<_> = exts.record_layers.iter().filter(|b| selected(b))
+    let changed: Vec<_> = exts.record_layers.bound.iter().filter(|b| selected(b))
         .filter_map(|b| {
             let visible = exts.epochs.sees(seen, b.epoch);
             (visible != b.visible).then_some((b.layer, b.epoch, visible))
         }).collect();
     if !changed.is_empty() {
-        for b in exts.record_layers.iter_mut().filter(|b| selected(b)) {
+        for b in exts.record_layers.bound.iter_mut().filter(|b| selected(b)) {
             b.visible = exts.epochs.sees(seen, b.epoch);
+        }
+    }
+    changed
+}
+
+/// Which record layers are visible.
+pub(super) fn record_layer_visibility<C: Core>(rt: &Rt<H<C>>) -> Vec<(RecordLayer, bool)> {
+    rt.host.exts.record_layers.bound.iter().map(|b| (b.layer, b.visible)).collect()
+}
+
+/// Changes that make the record layers in `visibility` visible as it says, with the epochs that own them.
+pub(super) fn reselect_record_layers<C: Core>(rt: &mut Rt<H<C>>, visibility: &[(RecordLayer, bool)]) -> Vec<(RecordLayer, usize, bool)> {
+    let mut changed = Vec::new();
+    for b in rt.host.exts.record_layers.bound.iter_mut() {
+        let Some(&(_, visible)) = visibility.iter().find(|&&(layer, _)| layer == b.layer) else { continue };
+        if visible != b.visible {
+            b.visible = visible;
+            changed.push((b.layer, b.epoch, visible));
         }
     }
     changed
@@ -4708,8 +4767,8 @@ pub(super) fn restore_layered_states<C: Core>(rt: &mut Rt<H<C>>, removed: &[std:
 pub(super) fn settle_record_layers<C: Core>(rt: &mut Rt<H<C>>) -> bool {
     let exts = &mut rt.host.exts;
     exts.settled_record_layer = exts.last_record_layer;
-    let suspended = exts.record_layers.iter().any(|b| !b.visible);
-    if !exts.record_layers.is_empty() { exts.record_layers = Default::default(); }
+    let suspended = exts.record_layers.bound.iter().any(|b| !b.visible);
+    if !exts.record_layers.bound.is_empty() { exts.record_layers = Default::default(); }
     if !exts.layered_bases.is_empty() { exts.layered_bases = Default::default(); }
     exts.version_undo.clear();
     exts.purge_retired();
@@ -4827,6 +4886,7 @@ fn retired_view<C: Core>(rt: &mut Rt<H<C>>, i: usize, s: State, seen: usize) -> 
 /// The state of extension `ext` (borrowed) at extension version `v` of environment `env` (borrowed): one the version
 /// does not hold a state of its own for is the module's, with the retired records the environment's epoch sees.
 fn env_state<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'_>, v: usize, env: Env<'_>) -> R<State> {
+    super::layers::select_for_read(rt, env).map_err(Trap)?;
     let (s, own) = state_of(rt, ext, v)?;
     if own || !env.engine() { return Ok(s); }
     retired_view(rt, ext_idx(ext), s, env.epoch())
@@ -11731,7 +11791,8 @@ fn get_state_unsafe_in<C: Core>(
     let checked = async_mode.is_scalar() && async_mode.unbox() == 0;
     let v = if checked { checked_exts_version(rt, env.borrow())? } else { exts_version(checked_env_.exts())? };
     let retired_epoch = checked_env_.engine().then(|| checked_env_.epoch());
-    if let Some(obj) = with_env_state_fast(rt, ext, v, retired_epoch, |r| r.to_owned()) {
+    // A read that selects other record layers takes the slow path, which selects them.
+    if !super::layers::selects_for_read(rt, checked_env_) && let Some(obj) = with_env_state_fast(rt, ext, v, retired_epoch, |r| r.to_owned()) {
         return Ok(obj);
     }
     let s = env_state(rt, ext, v, checked_env_)?;
@@ -11985,6 +12046,8 @@ fn with_persistent_state_fast<C: Core, T>(
     rt: &mut Rt<H<C>>, ext_base: Ref<'_>, v: usize, env: Env<'_>, simple: bool,
     f: impl FnOnce(Ref<'_>) -> T,
 ) -> Option<T> {
+    // A read that selects other record layers takes the slow path, which selects them.
+    if super::layers::selects_for_read(rt, env) { return None; }
     let retired_epoch = env.engine().then(|| env.epoch());
     with_env_state_fast(rt, ext_base, v, retired_epoch, |s| {
         let r = s.field(1);

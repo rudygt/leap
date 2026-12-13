@@ -303,8 +303,14 @@ pub struct Handles {
     known_only: bool,
     /// The engine's free variables of an ID Lean declared again with another type or value, oldest first.
     fvar_alts: NameMap<Vec<u32>>,
+    /// Append-only log of `(id, x)` pairs added to `fvar_alts` in oldest-first order since the last reset.
+    fvar_alts_log: Vec<(NameKey, u32)>,
     /// Changes with every variable `fvar_alts` gains, unique among all handles' (`next_alts_generation`).
     alts_generation: u64,
+    /// Changes only when `fvar_alts` is cleared, unique among all handles' (`next_alts_generation`).
+    alts_reset_gen: u64,
+    /// Changes whenever `fvar_of` is mutated, unique among all handles' (`next_alts_generation`).
+    fvar_map_gen: u64,
     /// The Lean local declaration each free variable last matched.
     pub fvar_decl: FxHashMap<u32, Obj>,
     pub mvar_name: FxHashMap<u32, NameKey>,
@@ -571,7 +577,10 @@ impl Handles {
             fvar_of: NameMap::default(),
             known_only: sealed.known_only,
             fvar_alts: NameMap::default(),
+            fvar_alts_log: Vec::new(),
             alts_generation: sealed.alts_generation,
+            alts_reset_gen: sealed.alts_reset_gen,
+            fvar_map_gen: sealed.fvar_map_gen,
             fvar_decl: FxHashMap::default(),
             mvar_name: FxHashMap::default(),
             metavariable_names: MetavariableNames::default(),
@@ -650,7 +659,7 @@ impl Handles {
     pub(crate) fn swap_context(&mut self, other: &mut Self) {
         self.swap_metavariable_context(other);
         macro_rules! fields { ($($f:ident),* $(,)?) => { $(std::mem::swap(&mut self.$f, &mut other.$f);)* } }
-        fields!(fvar_name, fvar_of, fvar_alts, alts_generation, fvar_decl);
+        fields!(fvar_name, fvar_of, fvar_alts, fvar_alts_log, alts_generation, alts_reset_gen, fvar_map_gen, fvar_decl);
     }
     /// `swap_context` of the metavariable handles and the term conversions that may hold them, the free variables'
     /// handles kept: terms of the live local context still name their variables.
@@ -816,7 +825,11 @@ impl Handles {
         crate::shared::clear_map(&mut self.fvar_name);
         crate::shared::clear_name_map(&mut self.fvar_of);
         crate::shared::clear_name_map(&mut self.fvar_alts);
-        self.alts_generation = next_alts_generation();
+        crate::shared::clear_vec(&mut self.fvar_alts_log);
+        let g = next_alts_generation();
+        self.alts_generation = g;
+        self.alts_reset_gen = g;
+        self.fvar_map_gen = next_alts_generation();
         crate::shared::clear_map(&mut self.mvar_name);
         crate::shared::clear_name_map(&mut self.metavariable_names.exprs);
         self.rebound_names = false;
@@ -850,8 +863,11 @@ impl Handles {
     /// for the variable it named before, so the conversions are released when that changes.
     pub fn map_fvar(&mut self, id: NameKey, x: u32) -> Option<u32> {
         let old = self.fvar_of.insert(id, x);
-        if old.is_some_and(|o| o != x) {
-            self.release_conversions();
+        if old != Some(x) {
+            self.fvar_map_gen = next_alts_generation();
+            if old.is_some() {
+                self.release_conversions();
+            }
         }
         old
     }
@@ -861,15 +877,38 @@ impl Handles {
         &self.fvar_alts
     }
 
+    /// Append-only log of `(id, x)` entries added to `fvar_alts` since the last reset.
+    pub fn fvar_alts_log(&self) -> &[(NameKey, u32)] {
+        &self.fvar_alts_log
+    }
+
     /// The generation of `fvar_alts`: equal generations have the same variables.
     pub fn alts_generation(&self) -> u64 {
         self.alts_generation
     }
 
+    /// The reset generation of `fvar_alts`: unchanged while `fvar_alts_log` only grows.
+    pub fn alts_reset_gen(&self) -> u64 {
+        self.alts_reset_gen
+    }
+
+    /// The generation of `fvar_of`: unchanged while no free variable mapping changes.
+    pub fn fvar_map_gen(&self) -> u64 {
+        self.fvar_map_gen
+    }
+
     /// `x` is another engine variable of Lean's ID `id`, whose variable was `first` (the ID's first, if it has none
     /// besides).
     pub fn add_fvar_alt(&mut self, id: NameKey, first: u32, x: u32) {
-        self.fvar_alts.entry(id).or_insert_with(|| vec![first]).push(x);
+        let is_new = !self.fvar_alts.contains_key(&id);
+        if is_new {
+            self.fvar_alts_log.push((id.clone(), first));
+            self.fvar_alts_log.push((id.clone(), x));
+            self.fvar_alts.insert(id, vec![first, x]);
+        } else {
+            self.fvar_alts_log.push((id.clone(), x));
+            self.fvar_alts.get_mut(&id).expect("checked").push(x);
+        }
         self.alts_generation = next_alts_generation();
     }
 
@@ -1575,8 +1614,12 @@ pub fn fvar_name<C: Core>(h: &mut MetaHost<C>, i: u32) -> Obj<lean_rt::views::Na
         return name.name().to_owned();
     }
     let root = h.elab_held().m.st_ref().fvar_root(i);
+    let prev_len = h.hs.fvar_of.len();
     let name = var_name(&mut h.hs.fvar_name, &mut h.hs.fvar_of, &mut h.hs.generated_names[0],
         &mut h.hs.generated_prefixes[0], "_leap_fvar", root);
+    if h.hs.fvar_of.len() != prev_len {
+        h.hs.fvar_map_gen = next_alts_generation();
+    }
     if i != root {
         h.hs.fvar_name.insert(i, name.clone());
         h.hs.add_fvar_alt(name.clone(), root, i);
@@ -2878,9 +2921,13 @@ fn to_expr_go<C: Core>(h: &mut MetaHost<C>, o: Ref) -> R<Expr> {
             let l = f(0);
             let v = l.field(0);
             if l.tag() == 0 {
-                let n = lean_rt::prims::num::big(v);
-                let n = n.to_biguint().unwrap();
-                h.elab_held().m.mk_nat_big(n)
+                if v.is_scalar() {
+                    h.elab_held().m.st().nat_lit(v.unbox() as u64)
+                } else {
+                    let n = lean_rt::prims::num::big(v);
+                    let n = n.to_biguint().unwrap();
+                    h.elab_held().m.mk_nat_big(n)
+                }
             } else {
                 let s = v.str();
                 let st = h.elab_held().m.st();

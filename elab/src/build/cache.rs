@@ -125,6 +125,7 @@ impl Lease {
         if staging.try_exists()? { fs::remove_dir_all(&staging)?; }
         fs::create_dir(&staging)?;
         let _slot = maker_slot(self.path.parent().unwrap())?;
+        super::startup_files::cache_written();
         build(&staging);
         SnapshotFiles::seal(&staging, key)?;
         fs::rename(&staging, &self.path)?;

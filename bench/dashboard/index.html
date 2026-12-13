@@ -466,11 +466,17 @@ function render() {
   // The qualified headline (four balanced rounds on one exclusive VM, raw walls): each session's median over its
   // rounds, the suite's only from sessions with all five projects in every round; validation's single builds are
   // indicative.
-  const QH = (DATA.qualified || []).filter(r => r.mode === 'headline');
-  const qPoints = get => QH.map(r => ({ t: Date.parse(r.time), v: get(r) })).filter(p => p.v != null);
-  ratioKpi('Verification suite from cold, qualified median, stock ÷ leap', qPoints(r => r.suite.cold.complete ? r.suite.cold.median : null), '#qualified');
-  ratioKpi('Verification suite warm, qualified median, stock ÷ leap', qPoints(r => r.suite.warm.complete ? r.suite.warm.median : null), '#qualified');
-  ratioKpi('Mathlib as a project\'s dependency, wall time, qualified median, stock ÷ leap', qPoints(r => r.mathlib && r.mathlib.median), '#qualified');
+  const QH8 = (DATA.qualified || []).filter(r => r.mode === 'headline' && (r.width || 8) === 8);
+  const QH16 = (DATA.qualified || []).filter(r => r.mode === 'headline' && r.width === 16);
+  const qPoints = (rows, get) => rows.map(r => ({ t: Date.parse(r.time), v: get(r) })).filter(p => p.v != null);
+  ratioKpi('Verification suite from cold (8c), qualified median, stock ÷ leap', qPoints(QH8, r => r.suite.cold.complete ? r.suite.cold.median : null), '#qualified');
+  ratioKpi('Verification suite warm (8c), qualified median, stock ÷ leap', qPoints(QH8, r => r.suite.warm.complete ? r.suite.warm.median : null), '#qualified');
+  ratioKpi('Mathlib as a project\'s dependency (8c), wall time, qualified median, stock ÷ leap', qPoints(QH8, r => r.mathlib && r.mathlib.median), '#qualified');
+  if (QH16.length) {
+    ratioKpi('Verification suite from cold (16c), qualified median, stock ÷ leap', qPoints(QH16, r => r.suite.cold.complete ? r.suite.cold.median : null), '#qualified');
+    ratioKpi('Verification suite warm (16c), qualified median, stock ÷ leap', qPoints(QH16, r => r.suite.warm.complete ? r.suite.warm.median : null), '#qualified');
+    ratioKpi('Mathlib as a project\'s dependency (16c), wall time, qualified median, stock ÷ leap', qPoints(QH16, r => r.mathlib && r.mathlib.median), '#qualified');
+  }
   ratioKpi('Verification suite from cold, indicative (validation, single build), stock ÷ leap', S.suite, '#speed');
   ratioKpi('Verification suite warm, indicative (validation, single build), stock ÷ leap', S.suiteWarm, '#speed');
   ratioKpi('Projects, peak RAM, leap ÷ stock', S.memory, '#memory');
@@ -494,7 +500,9 @@ function render() {
 
   // The memory milestone.
   const msg = document.getElementById('milestone-grid'); msg.replaceChildren();
-  let c = card(msg, 'Leap ÷ stock, cold build of all of Mathlib', 'The milestone (WORKER-RULES): the build cgroup\'s peak anonymous memory, leap\'s over stock\'s on the same VM type, with the process tree\'s total Pss at that peak and the wall time beside it (against stock\'s on the same chip: VMs of one type run on chips up to 2x apart); below 1 is leaner or faster, on a log scale. Every cold all-Mathlib run of main so far, at the Mathlib pin of the projects, against the median of stock\'s runs of the same shape: solid, Mathlib built as a fresh project\'s dependency, as users build it (the headline); dashed, Mathlib built as the workspace; dotted, the dependency lane\'s daily build of all of Mathlib\'s modules over a dependency set (peak RAM and Pss only), against stock\'s workspace runs. The marker shows how a run was made, the tooltip what set it apart.', true);
+  const history = (DATA.milestone || []).filter(r => r.leap.exit === 0 && inRange(Date.parse(r.time)));
+  const matched = history.filter(r => r.stock).length;
+  let c = card(msg, 'Leap ÷ stock, cold build of all of Mathlib', `Matched ${matched} of ${history.length} runs in this range. Ratios require the same Linux kernel, Lean version, Mathlib revision and build shape. Wall time also requires the same CPU model. Below 1× means less memory or time. Solid lines show Mathlib as a dependency, dashed lines as the workspace. The chart below includes runs without a match.`, true);
   const MS = [{ key: 'uanon', name: 'peak RAM (cgroup anon)', color: '--s1' }, { key: 'upss', name: 'total Pss at the peak', color: '--s2' },
     { key: 'uwall', name: 'wall time', color: '--s3' },
     { key: 'anon', name: 'peak RAM, as the workspace', color: '--s1', dash: '5 4' }, { key: 'pss', name: 'Pss, as the workspace', color: '--s2', dash: '5 4' },
@@ -522,6 +530,19 @@ function render() {
     marker(svg, shape, 6, 6.5, css('--ink-2'));
     item.append(`${name} (${n})`);
   }
+
+  c = card(msg, 'Mathlib memory history in GiB', 'All successful cold builds, including runs where the Linux kernel version was unrecorded. Blue shows peak anonymous memory. Orange shows total process memory with shared pages counted proportionally (PSS) at that peak. Solid lines show Mathlib as a dependency, dashed as the workspace, dotted as the daily dependency build. Versions and machines can differ between runs.', true);
+  lineChart(c, history.map(r => ({
+    ...at(r), method: r.method,
+    detail: [r.note || METHODS[r.method][1], 'Mathlib ' + r.mathlib.slice(0, 9), r.kernel || 'Linux version unrecorded'].join(' · '),
+    values: Object.fromEntries(MS_KEYS[r.shape].slice(0, 2).map((key, i) => {
+      const bytes = i ? r.leap.peakPss : r.leap.peakCgroup;
+      return [key, bytes == null ? null : bytes / 2 ** 30];
+    }))
+  })), MS.filter(s => !s.key.endsWith('wall')), {
+    min: 0, height: 280, value: v => fmt(v, 2) + ' GiB', label: 'Mathlib memory in GiB',
+    marks: Object.fromEntries(Object.entries(METHODS).map(([k, v]) => [k, v[0]]))
+  });
 
   // Heartbeats: the nightly's per-command report against stock (G2 of ideas/heartbeats.md), and its determinism check (G3).
   const hbg = document.getElementById('heartbeats-grid'); hbg.replaceChildren();
@@ -567,14 +588,16 @@ function render() {
   c = card(sp, 'Qualified sessions: stock ÷ leap and milestone A/Bs', 'Four balanced rounds (AB, BA, AB, BA) of the suite (cold and warm) and of Mathlib as a project\'s dependency on one exclusive VM, raw wall seconds (bench/qualified): the median of the four paired ratios and their min–max. The suite\'s ratio is the five projects\' geometric mean inside each round; a round without all five leaves it incomplete. Against the claim\'s threshold (5× for the headline, 1× for a milestone): met when all four rounds meet it, below when all four are under it, inconclusive otherwise. This measures repeatability on the sampled machines.', true);
   c.id = 'qualified';
   const qt = el('table', { class: 'table' }, c), qh = el('tr', {}, el('thead', {}, qt));
-  for (const h of ['session', 'arms', 'suite cold', 'suite warm', 'Mathlib', 'cost']) el('th', {}, qh, h);
+  for (const h of ['session', 'width', 'arms', 'suite cold', 'suite warm', 'Mathlib', 'cost']) el('th', {}, qh, h);
   const qb = el('tbody', {}, qt);
   for (const r of [...(DATA.qualified || [])].reverse()) {
     const tr = el('tr', {}, qb);
     const read = x => x && x.median ? `${times(x.median)} (${fmt(x.min, 2)}–${fmt(x.max, 2)}) ${x.verdict}` : `– ${x ? x.verdict : ''}`;
     el('td', {}, tr, fmtTime(Date.parse(r.time)));
+    const leapLanes = [...new Set(Object.entries(r.lanes || {}).filter(([arm]) => arm !== 'stock').flatMap(([, ls]) => ls))].sort((x, y) => x - y);
+    el('td', {}, tr, `${r.width || 8}c, ${r.legacyForced ? `leap forced to ${r.width || 8} lanes` : `leap ${leapLanes.join('–') || '?'} lanes`}`);
     el('td', {}, tr, r.mode === 'headline' ? `stock ÷ ${r.main.slice(0, 9)}` : `${r.main.slice(0, 9)} ÷ ${r.candidate.slice(0, 9)}`);
-    el('td', {}, tr, read(r.suite.cold)); el('td', {}, tr, read(r.suite.warm)); el('td', {}, tr, read(r.mathlib));
+    el('td', {}, tr, read(r.suite.cold)); el('td', {}, tr, read(r.suite.warm)); el('td', {}, tr, r.suiteOnly ? '– (suite-only)' : read(r.mathlib));
     el('td', {}, tr, r.dollars == null ? '–' : `$${fmt(r.dollars, 2)}`);
   }
   c = card(sp, 'Verification suite, wall time from cold on 8 CPUs, stock ÷ leap: indicative', 'Validation\'s single builds of each main head: each project\'s own modules built over their built dependencies, from a dropped page cache, the build alone timed, against stock\'s cached time on the same CPU and VM type; higher is faster. Indicative only: single builds on a VM can be off by a third (the qualified sessions above are the measure).');
@@ -616,7 +639,7 @@ function render() {
   const mem = document.getElementById('memory-grid'); mem.replaceChildren();
   // All of Mathlib (the milestone's cold 8-lane runs) beside each project's full build (per validation), leap's over
   // stock's on one scale for both measures, by commit time.
-  c = card(mem, 'Peak memory, leap ÷ stock', 'Cold builds on the same machine as stock\'s: all of Mathlib (every cold 8-lane run of main, as in the milestone\'s chart: as a fresh project\'s dependency, dashed as the workspace, dotted the dependency lane\'s daily build) and each project\'s full build in validation. Left the build cgroup\'s peak anonymous memory, right the process tree\'s total Pss at the peak; one scale and one time axis for both, below 1 is leaner.', true);
+  c = card(mem, 'Peak memory, leap ÷ stock', 'Cold builds on the same machine as stock\'s: all of Mathlib (every cold 8-lane run of main, as in the milestone\'s chart: as a fresh project\'s dependency, dashed as the workspace, dotted the dependency lane\'s daily build) and each project\'s full build in validation. Left the build cgroup\'s peak anonymous memory, right the process tree\'s total Pss at the peak (Mathlib\'s runs only: no sampler walks the page tables of a validation build, whose time is measured); one scale and one time axis for both, below 1 is leaner.', true);
   const memoryGrid = el('div', { class: 'grid' }, c);
   const gib = v => v ? `${fmt(v, 2)} GiB` : '–';
   const MEM = [{ key: 'mathlib', name: 'All of Mathlib, as a dependency', color: '--s4' },
@@ -629,14 +652,13 @@ function render() {
       return { ...at({ ...p.r, time: p.r.commitTime || p.r.time }), method: p.method, shape: p.shape, values: { [key]: p[measure] },
         note: { [key]: `${gib(leap / 2 ** 30)} vs ${gib(stock / 2 ** 30)}` } };
     });
-    const [ours, theirs] = measure === 'anon' ? ['peakAnon', 'stockPeakAnon'] : ['peakPss', 'stockPeakPss'];
-    for (const r of DATA.validate) {
+    for (const r of measure === 'anon' ? DATA.validate : []) {
       const values = {}, note = {};
       for (const { key } of PS) {
         const f = r.files[key];
-        if (!f || !f[ours] || !f[theirs]) continue;
-        values[key] = f[ours] / f[theirs];
-        note[key] = `${gib(f[ours])} vs ${gib(f[theirs])}`;
+        if (!f || !f.peakAnon || !f.stockPeakAnon) continue;
+        values[key] = f.peakAnon / f.stockPeakAnon;
+        note[key] = `${gib(f.peakAnon)} vs ${gib(f.stockPeakAnon)}`;
       }
       if (Object.keys(values).length) rows.push({ ...at({ ...r, time: r.commitTime || r.time }), values, note });
     }
@@ -658,9 +680,11 @@ function render() {
   more(sp, 'Kernel: check speed and the Kernel Arena', kbox => {
   const kg = el('div', { class: 'grid' }, kbox);
   let c;
-  c = card(kg, 'Kernel check, stock ÷ leap', 'Instructions of stock\'s kernel replaying each module\'s constants over leap-kernel\'s check of them; higher is faster.');
+  const latestCheck = DATA.validate.filter(r => inRange(Date.parse(r.time)) && PS.some(s => r.kernel?.[s.key]?.ours)).at(-1);
+  c = card(kg, 'Project modules · stock replay ÷ Leap check', 'For each project, stock replays the declarations added by each module with imports already loaded. Leap counts its in-build check stage, including setup and commit. We sum instructions on each side over the same compatible modules, then divide. Higher means fewer Leap instructions. This excludes elaboration and dependency builds.' +
+    (latestCheck ? ' Last measurement ' + fmtTime(Date.parse(latestCheck.time)) + '.' : ''));
   lineChart(c, DATA.validate.map(r => ({ ...at(r), values: Object.fromEntries(PS.map(s => { const k = r.kernel && r.kernel[s.key]; return [s.key, k ? k.stock / k.ours : null]; })),
-    note: Object.fromEntries(PS.map(s => { const k = r.kernel && r.kernel[s.key]; return [s.key, k ? `${k.modules} modules` : '']; })) })), PS, ratio);
+    note: Object.fromEntries(PS.map(s => { const k = r.kernel && r.kernel[s.key]; return [s.key, k ? `${k.modules} modules · stock ${fmt(k.stock / 1e9, 1)} vs Leap ${fmt(k.ours / 1e9, 1)} billion instructions` : '']; })) })), PS, ratio);
 
   // Lean Kernel Arena, Mathlib: leap-kernel's daily run against the arena leaderboard's published figures, each
   // leaderboard figure holding until the leaderboard changes it.
@@ -686,7 +710,7 @@ function render() {
     }
     arenaRows.push(row);
   }
-  c = card(kg, 'Kernel Arena, Mathlib: stock ÷ checker', 'Stock\'s instructions on the arena leaderboard over each checker\'s; higher is faster.');
+  c = card(kg, 'Mathlib export · official checker ÷ standalone checker', 'The Kernel Arena compares whole programs reading and checking one Mathlib export from scratch, including parsing. We divide the official leaderboard instruction count by each checker’s count. Leap runs locally on the Arena input. These ratios measure instructions, not elapsed time or project build speed.');
   lineChart(c, arenaRows, AC, ratio);
   });
 

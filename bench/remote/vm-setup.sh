@@ -76,6 +76,15 @@ for p in lake lean leanc leanchecker leanmake leanpkg; do [ -e $H/.elan/bin/$p ]
 if [ ! -x $H/.cargo/bin/rustup ]; then
   curl -sSf https://sh.rustup.rs | sh -s -- -y -q --default-toolchain 1.100.0 --component llvm-tools --no-modify-path
 fi
+# Boat's own services (the fanotify watchers that feed its incremental snapshots, ariana-fswatch*, and its other
+# ascii-* helpers but the agent that carries commands) keep running, which stop and resume need, on CPUs 8-15 of a
+# 16-CPU VM: the measured builds run on CPUs 0-7, where the watchers took about 3% of the CPU time of a cold Veil build.
+# A runtime property, applied without a restart, so that no watcher loses track of a change; every setup sets it again.
+if [ "$(nproc)" -ge 16 ]; then
+  for u in $(systemctl list-units --all --no-pager --plain --type=service | grep -oE '^(ariana|ascii)[^ ]*\.service' | grep -vx 'ascii-agent\.service'); do
+    sudo systemctl set-property --runtime "$u" AllowedCPUs=8-15 || true
+  done
+fi
 # The clone remote-run, probes and sessions push revisions into: one made shallow (the saved snapshot's) takes a push
 # that moves its shallow boundary.
 [ ! -d $H/code/leap/.git ] || git -C $H/code/leap config receive.shallowUpdate true

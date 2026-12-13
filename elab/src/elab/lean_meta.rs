@@ -26,6 +26,7 @@ mod lcnf_simp;
 mod lcnf_specialize;
 mod lcnf_to_lcnf;
 mod lcnf_types;
+mod lcnf_worklists;
 mod config;
 mod grind;
 mod discr_tree;
@@ -160,6 +161,9 @@ pub struct MetaHost<C: Core> {
     ident_raws: Box<[(u32, Option<Obj<lean_rt::views::SubstringRaw>>)]>,
     /// The current module's text (a persistent Lean string), which source information spans.
     source: Obj<lean_rt::view::Str>,
+    /// A native text found equal to `source` (the parser view's), with the `source` it was compared with: syntax in
+    /// expression metadata over the module's text shares these instead of copying the text at each conversion.
+    source_text: Option<(std::rc::Rc<str>, Obj<lean_rt::view::Str>)>,
     diagnostic_file: Option<Obj<messages::DiagnosticFile>>,
     /// The LeapMeta functions building Lean's info trees, and the number of info tree conversions so far.
     /// The term primitives' Lean functions, resolved at load.
@@ -811,7 +815,9 @@ impl LiveEnvironment {
         let mut view = self.view.clone();
         env::swap_checkpoint_extensions(&mut rt.host.exts, &mut view);
         let records = RECORDS.with(|r| r.replace(self.records.clone()));
+        let live_reads = std::mem::replace(&mut rt.host.exts.live_reads, true);
         let out = f(rt);
+        rt.host.exts.live_reads = live_reads;
         RECORDS.with(|r| r.replace(records));
         env::swap_checkpoint_extensions(&mut rt.host.exts, &mut view);
         out
@@ -1734,8 +1740,7 @@ struct PackedSection {
 
 struct StartupPack {
     key: [u8; 32],
-    base: usize,
-    len: usize,
+    range: lean_rt::region::RegionRange,
     entries: FxHashMap<[u8; 32], PackedSection>,
 }
 
@@ -1744,7 +1749,7 @@ static STARTUP_PACK: std::sync::OnceLock<StartupPack> = std::sync::OnceLock::new
 fn lookup_startup_pack(hash: &[u8; 32]) -> Option<(lean_rt::region::Region, [usize; 4])> {
     let pack = STARTUP_PACK.get()?;
     let entry = pack.entries.get(hash)?;
-    let reg = lean_rt::region::packed_region(pack.base + entry.offset, entry.size, entry.root_rel, hash)?;
+    let reg = lean_rt::region::packed_region(pack.range.begin() + entry.offset, entry.size, entry.root_rel, hash)?;
     Some((reg, entry.parts_rel))
 }
 
@@ -1813,10 +1818,14 @@ fn write_startup_pack_if_missing(raw: Vec<([u8; 32], std::path::PathBuf, usize, 
         planned.push((hash, path, off, len, cursor));
         cursor += len.next_multiple_of(4096);
     }
+    crate::build::startup_files::cache_written();
     let pack_tmp = dir.join(format!("{stem}.pack.tmp.{}", std::process::id()));
     let idx_tmp = dir.join(format!("{stem}.idx.tmp.{}", std::process::id()));
     let out_file = std::fs::File::create(&pack_tmp).ok()?;
-    let mut writer = std::io::BufWriter::with_capacity(4 << 20, out_file);
+    // Cap individual write(2) calls at 64 KiB so filesystems with large folios (e.g. ext4 on Linux 7.0)
+    // do not allocate 1-2 MiB folios in the page cache that inflate subsequent `MADV_RANDOM` mmap PSS.
+    const WRITE_CHUNK: usize = 64 << 10;
+    let mut writer = std::io::BufWriter::with_capacity(WRITE_CHUNK, out_file);
     let mut entries: Vec<([u8; 32], PackedSection)> = Vec::with_capacity(planned.len());
     let mut written = 0usize;
     let zeros = [0u8; 4096];
@@ -1840,7 +1849,10 @@ fn write_startup_pack_if_missing(raw: Vec<([u8; 32], std::path::PathBuf, usize, 
                 }
                 written = pack_off;
             }
-            if writer.write_all(&buf).is_err() { let _ = std::fs::remove_file(&pack_tmp); return None; }
+            // Chunk writes so `BufWriter::write_all` never bypasses the 64 KiB buffer on large sections.
+            for part in buf.chunks(WRITE_CHUNK) {
+                if writer.write_all(part).is_err() { let _ = std::fs::remove_file(&pack_tmp); return None; }
+            }
             written += buf.len();
             let aligned = buf.len().next_multiple_of(4096);
             if aligned > buf.len() {
@@ -1971,9 +1983,9 @@ fn prepare_startup_pack(roots: &[String]) -> bool {
         if stored_key != key || pack_len == 0 { return None; }
         let file = std::fs::File::open(&pack_path).ok()?;
         if file.metadata().ok()?.len() as usize != pack_len { return None; }
-        let base = lean_rt::region::map_pack_readonly(&file, STARTUP_PACK_BASE, pack_len).ok()?;
+        let range = lean_rt::region::map_pack_readonly(&file, STARTUP_PACK_BASE, pack_len).ok()?;
         let _ = file.set_modified(std::time::SystemTime::now());
-        Some(StartupPack { key, base, len: pack_len, entries: entries.into_iter().collect() })
+        Some(StartupPack { key, range, entries: entries.into_iter().collect() })
     };
     if let Some(pack) = try_load() {
         let _ = STARTUP_PACK.set(pack);
@@ -2006,6 +2018,7 @@ fn load_rt<C: Core>(images: Images, shared: Option<lean_rt::interp::SharedImport
         name_memo: vec![(0, crate::name::Name::ANON); 1 << syntax::NAME_MEMO_BITS].into_boxed_slice(),
         ident_raws: vec![(0, None); 1 << syntax::NAME_MEMO_BITS].into_boxed_slice(),
         source: persistent_source(""),
+        source_text: None,
         diagnostic_file: None,
         term_fns: None,
         info_epoch: 0,
@@ -3178,7 +3191,7 @@ pub fn release_ir_pages<C: Core>(e: &mut Elab<C>) {
 /// in at most two `madvise(MADV_DONTNEED)` syscalls.
 pub fn release_region_pack_pages() {
     if let Some(sp) = STARTUP_PACK.get() {
-        lean_rt::region::release_pack_pages(sp.base, sp.len);
+        sp.range.release_pages();
     }
     if let Some(range) = env::zygote_pack_used_range() {
         range.release_pages();
@@ -3461,6 +3474,7 @@ impl<C: Core> MetaHost<C> {
         assert!(sealed.simp_runs.is_empty(), "a native simp run at the seal");
         MetaHost {
             elab: lend::ElabSlot::empty(),
+            source_text: None,
             console_to_process: sealed.console_to_process,
             names: crate::shared::LaneMap::view(&sealed.names),
             native_names: crate::shared::LaneMap::view(&sealed.native_names),
@@ -5457,6 +5471,13 @@ impl<C: Core> Meta<C> {
 }
 
 impl<C: Core> Elab<C> {
+    /// At the end of a command, before its records are the module's: the record layers its frames selected
+    /// (`layers::restore_frame_selection`).
+    pub(super) fn restore_frame_selection(&mut self) {
+        let Some(mut meta) = Meta::enter(self) else { return };
+        layers::restore_frame_selection(&mut meta.rt).expect("the frames' record layers are selected again");
+    }
+
     /// A native realization completed for Lean code adds its constants to the caller's environment together.
     pub(super) fn bind_native_realization(&mut self, made: &[Name]) {
         if made.is_empty() { return; }
@@ -6078,6 +6099,7 @@ impl<C: Core> Elab<C> {
         for r in recs {
             let rec = crate::record::Record::from_json(&mut self.m.st().names, &crate::json::J::parse(&r.record))
                 .map_err(|e| crate::meta::Ex::error(format!("meta layer: a record {}: {e}", r.record)))?;
+            self.take_lean_structural_info(&rec, &r.entries)?;
             match rec {
                 crate::record::Record::Tag(crate::record::Tag::Namespace, n) => self.register_namespace(n)?,
                 rec => {
@@ -6091,6 +6113,37 @@ impl<C: Core> Elab<C> {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// The equation info of a function Lean code defined by structural recursion (`registerEqnsInfo`'s
+    /// `Structural.eqnInfoExt` entry, which record `r` carries in `entries`), registered for the native equation
+    /// generators as the native elaborator registers its own definitions': their equations split the pre-definition
+    /// as Lean's `mkEqns` does.
+    fn take_lean_structural_info(&mut self, r: &crate::record::Record, entries: &Obj<lean_rt::view::Array<Any>>) -> R<()> {
+        use lean_rt::view::Prod;
+        use lean_rt::views as lean;
+        let crate::record::Record::StructuralRec { name, .. } = *r else { return Ok(()) };
+        if self.m.structural_info(name).is_some() {
+            return Ok(());
+        }
+        let bad = |e: String| crate::meta::Ex::error(format!("meta layer: {e}"));
+        let mut meta = Meta::enter(self).ok_or_else(|| bad("equation info without the meta layer".into()))?;
+        let h = &mut meta.rt.host;
+        let mut found = None;
+        for entry in entries.borrow().iter() {
+            if name_string(entry.field(0).downcast::<lean_rt::views::Name>().map_err(bad)?) != "Lean.Elab.Structural.eqnInfoExt" {
+                continue;
+            }
+            let e = entry.field(1).downcast::<Prod<lean::Name, lean::StructuralEqnInfo>>().map_err(bad)?;
+            let (n, info) = stock::structural_eqn_entry(h, e, u32::MAX).map_err(bad)?;
+            if n == name { found = Some(info); }
+        }
+        drop(meta);
+        let Some(info) = found else {
+            return err(format!("meta layer: the record of {} carries no Structural.eqnInfoExt entry", self.m.st_ref().names.display(name)));
+        };
+        self.m.register_structural_eqn(name, info);
         Ok(())
     }
 

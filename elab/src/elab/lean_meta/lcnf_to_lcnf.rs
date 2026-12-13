@@ -296,6 +296,8 @@ struct ToLcnfRunner<'a> {
     names: LcnfTypeNames,
     special: SpecialNames,
     overlay: PureOverlay,
+    orig_c_st: Option<Obj<CompilerMState>>,
+    orig_core_st: Option<Obj<CoreState>>,
     expected_type: Option<Expr>,
     ignore_noncomputable: bool,
     should_cache: bool,
@@ -364,6 +366,10 @@ impl<'a> ToLcnfRunner<'a> {
             Ref<'a, StRef<CoreState>>,
         ) -> ToR<T>,
     ) -> ToR<T> {
+        if self.orig_c_st.is_none() {
+            self.orig_c_st = Some(self.c_st.with_value(rt, |st| st.to_owned()));
+            self.orig_core_st = Some(self.core_st.with_value(rt, |st| st.to_owned()));
+        }
         self.overlay.flush_for_lean(rt, self.c_st, self.core_st)?;
         let lctx = rt.elab().m.lctx();
         let out = f(rt, self.c_ctx, self.c_st, self.core_ctx, self.core_st);
@@ -2587,13 +2593,11 @@ lean_rt::prim! {
         let Some(overlay) = PureOverlay::from_state(rt, c_st, core_st) else {
             return rt.fallback_fn((e, e_type, c_ctx, c_st, core_ctx, core_st, w));
         };
-        let orig_c_st = c_st.with_value(rt, |st| st.to_owned());
-        let orig_core_st = core_st.with_value(rt, |st| st.to_owned());
-
         let native_e = boundary::to_expr_here(rt, e.borrow())?;
         let native_ty = boundary::to_expr_here(rt, e_type.borrow())?;
         // Bail if input expression has free variables or metavariables (ToLCNF.run starts with empty lctx).
         if rt.elab().m.st_ref().has_fvar(native_e) || rt.elab().m.st_ref().has_mvar(native_e) {
+            drop(overlay);
             return rt.fallback_fn((e, e_type, c_ctx, c_st, core_ctx, core_st, w));
         }
         let names = LcnfTypeNames::new(&mut rt.elab().m);
@@ -2616,6 +2620,8 @@ lean_rt::prim! {
             names,
             special,
             overlay,
+            orig_c_st: None,
+            orig_core_st: None,
             expected_type: Some(native_ty),
             ignore_noncomputable: false,
             should_cache: true,
@@ -2643,17 +2649,28 @@ lean_rt::prim! {
 
         match res {
             Ok(code) => {
+                runner.orig_c_st = None;
+                runner.orig_core_st = None;
                 runner.overlay.flush(rt, c_st, core_st)?;
                 Ok(Obj::<EstOut<Any, Any, LcnfCode>>::ok(code))
             }
             Err(ToLcnfErr::Trap(t)) => Err(t),
             Err(ToLcnfErr::LeanErr(err)) => {
+                runner.orig_c_st = None;
+                runner.orig_core_st = None;
                 runner.overlay.flush(rt, c_st, core_st)?;
                 Ok(Obj::<EstOut<Any, Any, LcnfCode>>::error(err))
             }
             Err(ToLcnfErr::BailToLean) => {
-                c_st.modify(rt, |_| (orig_c_st, ()))?;
-                core_st.modify(rt, |_| (orig_core_st, ()))?;
+                let orig_c = runner.orig_c_st.take();
+                let orig_core = runner.orig_core_st.take();
+                drop(runner);
+                if let Some(st) = orig_c {
+                    c_st.modify(rt, |_| (st, ()))?;
+                }
+                if let Some(st) = orig_core {
+                    core_st.modify(rt, |_| (st, ()))?;
+                }
                 rt.fallback_fn((e, e_type, c_ctx, c_st, core_ctx, core_st, w))
             }
         }
@@ -2786,9 +2803,6 @@ lean_rt::prim! {
         let Some(overlay) = PureOverlay::from_state(rt, c_st, core_st) else {
             return rt.fallback_fn((decl_name_arg, c_ctx, c_st, core_ctx, core_st, w));
         };
-        let orig_c_st = c_st.with_value(rt, |st| st.to_owned());
-        let orig_core_st = core_st.with_value(rt, |st| st.to_owned());
-
         let names = LcnfTypeNames::new(&mut rt.elab().m);
         let special = SpecialNames::new(&mut rt.elab().m);
         let old_lctx = rt.elab().m.lctx();
@@ -2814,6 +2828,7 @@ lean_rt::prim! {
             Err(_) => {
                 rt.elab().m.set_lctx(old_lctx);
                 rt.elab().m.leave_view(saved_view);
+                drop(overlay);
                 return rt.fallback_fn((decl_name_arg, c_ctx, c_st, core_ctx, core_st, w));
             }
         };
@@ -2834,6 +2849,8 @@ lean_rt::prim! {
             names,
             special,
             overlay,
+            orig_c_st: None,
+            orig_core_st: None,
             expected_type: Some(lcnf_ty),
             ignore_noncomputable: false,
             should_cache: true,
@@ -2871,7 +2888,10 @@ lean_rt::prim! {
                     }
                     _ => (Obj::array_of(std::iter::empty()), code),
                 };
+                runner.orig_c_st = None;
+                runner.orig_core_st = None;
                 runner.overlay.flush(rt, c_st, core_st)?;
+                drop(runner);
                 let lparams_lean = Obj::list_of(lparams.iter().map(|&n| syntax::lean_name_owned(&mut rt.host, n)));
                 let lean_ty = boundary::lean_expr(&mut rt.host, lcnf_ty);
                 let need_eta = get_arrow_arity(rt, lean_ty.clone())? > params.borrow().len();
@@ -2885,12 +2905,21 @@ lean_rt::prim! {
             }
             Err(ToLcnfErr::Trap(t)) => Err(t),
             Err(ToLcnfErr::LeanErr(err)) => {
+                runner.orig_c_st = None;
+                runner.orig_core_st = None;
                 runner.overlay.flush(rt, c_st, core_st)?;
                 Ok(Obj::<EstOut<Any, Any, LcnfDecl>>::error(err))
             }
             Err(ToLcnfErr::BailToLean) => {
-                c_st.modify(rt, |_| (orig_c_st, ()))?;
-                core_st.modify(rt, |_| (orig_core_st, ()))?;
+                let orig_c = runner.orig_c_st.take();
+                let orig_core = runner.orig_core_st.take();
+                drop(runner);
+                if let Some(st) = orig_c {
+                    c_st.modify(rt, |_| (st, ()))?;
+                }
+                if let Some(st) = orig_core {
+                    core_st.modify(rt, |_| (st, ()))?;
+                }
                 rt.fallback_fn((decl_name_arg, c_ctx, c_st, core_ctx, core_st, w))
             }
         }

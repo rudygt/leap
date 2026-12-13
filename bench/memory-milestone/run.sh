@@ -2,19 +2,25 @@
 # remote-run bench/memory-milestone/run.sh leap|stock root|user|slice OUT: the memory milestone's measurement (WORKER-RULES:
 # peak memory below stock's), on a whole xlarge: a cold build of all of Mathlib at the shared Mathlib pin (ml-check's),
 # from empty caches and a dropped page cache, on 8 cores, by leap (this checkout's measured build, REMOTE_BUILD=measure,
-# in 8 lanes, over the artifact toolchain set its LeapMeta reads, with the helper programs a release bundles) or by stock's `lake build`. Shape root builds Mathlib
+# in as many lanes as it picks itself, or BENCH_LANES=N forced as `-j N` for diagnostics, over the artifact toolchain set its LeapMeta reads, with the helper programs a release bundles) or by stock's `lake build`. Shape root builds Mathlib
 # as the workspace (a fresh checkout of it with its packages); shape user builds it as a user does, as a dependency of a
 # fresh project whose one module imports Mathlib (`lake new NAME math`, Mathlib required at the pin, its manifest as
 # `lake update` writes it); shape slice builds as user does the closure of a few Mathlib modules instead (below). The packages come from the shared pinned checkouts, not the network. Sampled: the build cgroup's anonymous memory (bench/cgroup-anon-peak.py: its peak and that peak's parts),
 # the process tree's total Pss (bench/memory-census/peak.py) and the wall time. OUT/result.json: side, revision (leap's)
 # or Lean version (stock's), Mathlib pin, exit, wallSeconds, peakCgroup, peakCgroupPrivate, peakCgroupShmem,
-# peakCgroupMapped, peakPss (bytes), shape, the machine, the VM's reclaim over the run (vmstat's pgsteal and
+# peakCgroupMapped, peakPss (bytes), shape, the machine (CPU, core count, running kernel release), the VM's reclaim over the run (vmstat's pgsteal and
 # workingset_refault_file, pages: load from outside the build shows there), and its speed: calibrationSeconds (a fixed
 # single-core workload's seconds before the build and after it) and stealPercent (the CPU time the hypervisor gave
 # other guests during the build).
 set -euo pipefail
 side=$1 shape=$2 out=$(realpath -m "$3")
 case $shape in root|user|slice) ;; *) echo "run.sh leap|stock root|user|slice OUT" >&2; exit 2 ;; esac
+width=${BENCH_WIDTH:-8}
+case $width in 8|16) ;; *) echo "run.sh: unsupported BENCH_WIDTH=$width (expected 8 or 16)" >&2; exit 2 ;; esac
+lanes=${BENCH_LANES:-}
+case $lanes in ''|[1-9]|[1-9][0-9]) ;; *) echo "run.sh: unsupported BENCH_LANES=$lanes" >&2; exit 2 ;; esac
+[ "$(nproc)" -ge "$width" ] || { echo "run.sh: requested $width cores, VM has $(nproc)" >&2; exit 1; }
+cpus="0-$((width - 1))"
 repo=$(pwd)
 shared=$HOME/code/leap-scratch
 mathlib=$(git -C "$shared/ml-check" rev-parse HEAD)
@@ -134,7 +140,7 @@ case $side in
     ;;
   stock)
     revision=$(cat "$project/lean-toolchain")
-    build=(env -u LEAN_PATH LEAN_NUM_THREADS=8 LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false LAKE_NO_CACHE=true
+    build=(env -u LEAN_PATH LEAN_NUM_THREADS="$width" LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false LAKE_NO_CACHE=true
       PATH="$HOME/.elan/bin:/usr/local/bin:/usr/bin:/bin" "$HOME/.elan/bin/lake" --old --no-cache build)
     ;;
   *) echo "run.sh leap|stock root|user OUT" >&2; exit 2 ;;
@@ -161,6 +167,8 @@ counters > "$work/before"
 steal > "$work/steal-before"
 sync && echo 3 | sudo -n tee /proc/sys/vm/drop_caches > /dev/null
 status=0
+# Leap's learned startup lists live in the run's own home, so its build is always their first use (startupList).
+python3 -B "$repo/bench/startup-lists.py" snapshot "$work/home/.cache/leap/startup-files" > "$work/lists-before"
 # The build's window (bench/window.py: wall time, counters over the build's processes, CPU time, disk reads).
 XDG_RUNTIME_DIR=/run/user/$(id -u) PEAK=$out/peak PSS=$out/pss.json SAMPLER=$repo/bench/cgroup-anon-peak.py \
   PEAKPY=$repo/bench/memory-census/peak.py CPUPY=$repo/bench/build-cpu.py CPU=$out/cpu.jsonl LOG=$out/build.out DIR=$project \
@@ -214,11 +222,16 @@ fi
 counters > "$work/after"
 steal > "$work/steal-after"
 calibrated="$calibrated $(calibrate)"
+# Leap's lanes: the most lane directories (lanes/N) any of its builds (the dependencies', the project's) made.
+effective_lanes=$width
+if [ "$side" = leap ]; then
+  effective_lanes=$(for d in "$project"/.lake/leap/*/lanes; do find "$d" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' | wc -l; done 2>/dev/null | sort -n | tail -1)
+fi
 python3 - "$out" "$side" "$shape" "$revision" "$mathlib" "$status" "$wall" "$work/before" "$work/after" "$calibrated" \
   "$work/steal-before" "$work/steal-after" "$("$repo/bench/cpu-id.sh")" <<'RESULT'
 import json, re, sys
 from pathlib import Path
-out, side, shape, revision, mathlib, status, wall, before, after, calibrated, steal_before, steal_after, cpu = sys.argv[1:]
+out, side, shape, revision, mathlib, status, wall, before, after, calibrated, steal_before, steal_after, cpu, width, cpus, lanes, effective_lanes, startup_list = sys.argv[1:]
 (s0, t0), (s1, t1) = (map(int, Path(p).read_text().split()) for p in (steal_before, steal_after))
 out = Path(out)
 peak = [int(x) for x in (out / 'peak').read_text().split()]
@@ -268,7 +281,11 @@ if (out / 'write-watch-summary.json').exists():
     'side': side, 'shape': shape, 'revision': revision, 'mathlib': mathlib, 'exit': int(status), 'wallSeconds': float(wall), 'window': json.loads((out / 'window.json').read_text()),
     'peakCgroup': peak[0], 'peakCgroupPrivate': peak[6], 'peakCgroupShmem': peak[7], 'peakCgroupMapped': peak[8],
     'peakPss': json.loads((out / 'pss.json').read_text())['peakPss'],
-    'machine': {'cpu': cpu, 'cores': len([l for l in Path('/proc/cpuinfo').read_text().splitlines() if l.startswith('processor')])},
+    'machine': {
+        'cpu': cpu,
+        'cores': len([l for l in Path('/proc/cpuinfo').read_text().splitlines() if l.startswith('processor')]),
+        'kernel': os.uname().release,
+    },
     'reclaimPages': {k: b[k] - a[k] for k in a},
     'calibrationSeconds': [float(c) for c in calibrated.split()],
     'stealPercent': round(100 * (s1 - s0) / max(1, t1 - t0), 2),

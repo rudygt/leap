@@ -1066,68 +1066,13 @@ otherwise. -/
 def BlockCheckEv (P : Pred) (b : BlockDecl) (rs : List Row) : Type :=
   b.isUnsafe = false → (∀ r ∈ rs, r.name ∉ P.rows.map (·.name)) →
     Σ syn : BlockSyn b, PLift (BlockLayoutPos P.rows b syn rs) × BlockEv P b syn
-
-theorem block_wf (P : Pred) {flagged : List Name} {b : BlockDecl} {syn : BlockSyn b} {rs : List Row}
-    (hfresh : BlockFresh P.rows flagged rs) (hres : ∀ r ∈ rs, ReservedOK P.rows r)
-    (hpos : BlockLayoutPos P.rows b syn rs) (bev : BlockEv P b syn) :
-    let I := blockOf P b syn bev
-    let ρ' := P.ρ.snocInd I (blockDecor P b syn bev) (blockBind P b syn bev)
-      (blockBind_here P b syn bev) (blockBind_inj P b syn bev)
-      (blockBind_fresh P b syn bev)
-    InductiveBlockWF P.E I ∧
-    RowsDenote (P.E.snoc (.inductive I)) ρ' (P.rows ++ rs)
-
-theorem block_supported (P : Pred) {b : BlockDecl} {syn : BlockSyn b} {rs : List Row}
-    (hpos : BlockLayoutPos P.rows b syn rs) (bev : BlockEv P b syn) (hprov : P.Provenance) :
-    Entry.SetSupported P.E (.inductive (blockOf P b syn bev))
-
-/-- Structural `Pred` for a safe inductive block: every field (`ζ`, `E`, `pre`, `ρ`, `rows`)
-holds definitionally by `rfl` with no `Classical.choose`. -/
-noncomputable def blockPred (P : Pred) {flagged : List Name} {b : BlockDecl} {rs : List Row}
-    (hfresh : BlockFresh P.rows flagged rs) (hres : ∀ r ∈ rs, ReservedOK P.rows r)
-    (syn : BlockSyn b) (hpos : BlockLayoutPos P.rows b syn rs) (bev : BlockEv P b syn)
-    (hprov : P.Provenance) : Pred where
-  ζ         := P.ζ.snoc (.inductive (blockSig P b syn bev))
-  E         := P.E.snoc (.inductive (blockOf P b syn bev))
-  pre       := P.pre.step
-  wf        := EnvWF.snoc P.wf (EntryWF.inductive (block_wf P hfresh hres hpos bev).1)
-  rows      := P.rows ++ rs
-  ρ         := P.ρ.snocInd (blockOf P b syn bev) (blockDecor P b syn bev)
-                 (blockBind P b syn bev) (blockBind_here P b syn bev)
-                 (blockBind_inj P b syn bev) (blockBind_fresh P b syn bev)
-  denotes   := (block_wf P hfresh hres hpos bev).2
-  supported := P.supported.step (block_supported P hpos bev hprov)
-
-/-- `Model.Inductive.extendBlock`: takes only
-`BlockFresh` and `ReservedOK` from `hrows` (never needing the two `syn`s to agree), discharges the
-freshness antecedent of `ev` from `hrows.1`, and takes `(syn, hpos, bev)` directly from `ev`. -/
-noncomputable def extendBlock (P : Pred) {flagged : List Name} {b : BlockDecl} {rs : List Row}
-    (hrows : BlockRows P.rows flagged b rs) (ev : BlockCheckEv P b rs) (hprov : P.Provenance) : Pred :=
-  if hs : b.isUnsafe = false then
-    let ⟨syn, ⟨hpos⟩, bev⟩ := ev hs (fun r hr => (hrows.1.2 r hr).2.1)
-    blockPred P hrows.1 hrows.2.1 syn hpos bev hprov
-  else
-    P
-
-theorem extendBlock_unsafe (P : Pred) {flagged : List Name} {b : BlockDecl} {rs : List Row}
-    (hrows : BlockRows P.rows flagged b rs) (ev : BlockCheckEv P b rs) (hprov : P.Provenance)
-    (hu : b.isUnsafe = true) :
-    extendBlock P hrows ev hprov = P
-
-theorem extendBlock_safe (P : Pred) {flagged : List Name} {b : BlockDecl} {rs : List Row}
-    (hrows : BlockRows P.rows flagged b rs) (ev : BlockCheckEv P b rs) (hprov : P.Provenance)
-    (hs : b.isUnsafe = false) :
-    let res := ev hs (fun r hr => (hrows.1.2 r hr).2.1)
-    extendBlock P hrows ev hprov = blockPred P hrows.1 hrows.2.1 res.1 res.2.1.down res.2.2 hprov
-
-theorem extendBlock_rows (P : Pred) {flagged : List Name} {b : BlockDecl} {rs : List Row}
-    (hrows : BlockRows P.rows flagged b rs) (ev : BlockCheckEv P b rs) (hprov : P.Provenance) :
-    (extendBlock P hrows ev hprov).rows = P.rows ++ rs.filter (fun r => !r.unsafeFlag && !r.partialFlag)
 ```
 
-`extendBlock_rows` splits on `b.isUnsafe`: when `true`, `BlockUnsafeLayout` sets `unsafeFlag = true` on every `r ∈ rs` so `rs.filter … = []`; when `false`, `BlockLayoutPos` sets `unsafeFlag = false ∧ partialFlag = false` on every `r ∈ rs` so `rs.filter … = rs`. Together with `extendBlock_unsafe`, `extendBlock_safe`, `Roles.snocInd_extends`, and the `rfl` field equations on `blockPred`, this supplies the exact inductive step shape assumed by milestone 5 ([stateful-layer-end.md](stateful-layer-end.md) §1.1).
+**Building the predecessor.** In `Model/Inductive.lean`, `extendBlock` applies `extendBlock_of_supported` to `block_supported`. On an unsafe block the predecessor stays `P`. On a safe block the proof takes freshness and reserved-name validity from `BlockRows`. Freshness discharges the second premise of `BlockCheckEv`, which supplies `syn`, the positive layout `hpos` and the evidence `bev` together. This keeps the evidence and its layout on the same syntax.
 
-`hprov : P.Provenance` ([provenance.md](stateful-layer-m1c/provenance.md)) is what `block_supported` needs about the containers of a nested block, so `blockPred`, `extendBlock` and its three lemmas take it, and so does `Model.Step.extendPred`, which calls `extendBlock`. `Pred.Provenance` is defined from `Pred`, `BlockEv`, `BlockLayoutPos` and `blockOf` only, so it precedes `block_supported`. The signatures in `Model.Step` are in provenance.md §3.
+Let `bev' := canonBlockEv P b syn hpos hres bev` where `hres` is the reserved-name proof. In `Model/Inductive/BlockPred.lean`, `extendBlock_of_supported` applies the support function to `P`, `hpos`, `bev'` and `hprov : P.Provenance`. It passes the resulting `Entry.SetSupported` proof to `blockPred`. That constructor uses `blockOf P b syn bev'` for the new entry and `blockRoles P b syn bev'` for the roles. The two obligations in `Model/Inductive/Corresp.lean` are distinct. `block_wf` supplies `EnvWF` of the extended environment and `blockOf_rowsDenote` supplies `RowsDenote` at those roles for `P.rows ++ rs`.
+
+**Using the predecessor.** `extendBlock_rows` appends the rows whose unsafe and partial flags are both false. In `Statement/RealizesStep.lean`, `extendBlock_envExtends` and `extendBlock_realizes` split on the safety of all formers and constructors. On the unsafe branch `extendBlock_unsafe` gives equality with `P`. On the safe branch `extendBlock_safe_shape` gives the single new inductive entry, extension of the old roles and the coordinates and metadata of the new names. This is the inductive step in [milestone 1a](stateful-layer-m1a.md) §5 used by [milestone 5](stateful-layer-end.md) §2.3. The next step obtains provenance from `provenance_block` through `extendPred_provenance` ([provenance.md](stateful-layer-m1c/provenance.md) §3).
 
 ### 1.3 Typed evidence (`BlockEv`), generation/restoration (`GenRestoreOK`), and `Roles.snocInd`
 
@@ -2235,7 +2180,7 @@ The route of N5's key in one paragraph. The zero graph compares targets as regis
 
 *In the interface of section 1.* `GroupPartition` gains the fields `occ`, `whole` and `complete`, and `ZeroCheckNestedOK` gains a clause that pins each group's template to the container's rows ([layout.md](stateful-layer-m1c/layout.md)). `Term.UniformOccs` asks, at a literal, that no name its expansion reads is a primary of the block ([layout.md](stateful-layer-m1c/layout.md) §3). All are clauses of `BlockLayoutPos`, so milestone 3 proves them of the kernel's run and `blockLayoutPos_hosts` carries them; the file says what the kernel code does for each. None changes what the kernel accepts.
 
-*In the model's soundness proof.* `Pred.Provenance` is a property beside `Pred`, established at the seed and kept by every step ([provenance.md](stateful-layer-m1c/provenance.md): `provenance_seed`, `provenance_ext`, `provenance_block`). `block_supported` takes it as a hypothesis, so `extendBlock` and `Model.Step.extendPred` take it as an argument, `extendPred_provenance` returns it for the extended predicate, and the fold behind `sound_of_inv` carries it with the predicate. `Sound`, `K_sound`, `Checks` and `Inv` are unchanged. A later milestone that folds `extendPred` from the seed (milestone 5's `trace_sim` and `realizes_step`, milestone 6's `dag_trace_sim`) carries it the same way. It is not a field of `Pred` and no caller supplies it.
+*In the model's soundness proof.* `Pred.Provenance` is a property beside `Pred`, established at the seed and kept by every step ([provenance.md](stateful-layer-m1c/provenance.md): `provenance_seed`, `provenance_ext`, `provenance_block`). `block_supported` takes it as a hypothesis, so `extendBlock` and `Model.extendPred` take it as an argument, `extendPred_provenance` returns it for the extended predicate, and the fold behind `sound_of_inv` carries it with the predicate. `Sound`, `K_sound`, `Checks` and `Inv` are unchanged. A later milestone that folds `extendPred` from the seed (milestone 5's `trace_sim_core` and `realizes_step`, milestone 6's `dag_trace_sim`) carries it the same way. The fold supplies the provenance argument internally.
 
 *Nothing else.* The files add no hypothesis to `kernel_sound`, no clause to `BlockEv`, and no kernel check.
 

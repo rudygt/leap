@@ -5,7 +5,7 @@ leap (`~/code/leap`, zksecurity/leap, push to `main`) is a fast Lean 4.35 stack 
 ## Goals
 
 - **Memory:** the build's peak memory at or below stock's on the same machine: peak cgroup anon first, total Pss at the peak second, for Mathlib as a project's dependency (the user path) and as the workspace (root). Hold it while doing everything else.
-- **Speed:** builds 5× faster than stock in wall time on the same machine. This is the current main target.
+- **Speed:** builds 5× faster than stock in wall time on the same machine. Eight and sixteen cores are equally important targets. Report wall time and peak memory separately for each.
 - **Lean versions:** Lean 4.36, then 4.37, as supported toolchains beside 4.35.
 - **Compatibility:** users observe what stock Lean 4.35 does.
 
@@ -63,7 +63,7 @@ Message another worker with `t3_thread_send` to its thread below. Send with `mod
 
 - orchestrator (Leap main): 5599ed93-b4a1-48b8-8747-8840d73bf56a
 - meta layer, JIT and heartbeats: thread:delegated-task:command%3Amcp%3A503f89a0-0699-4590-adc9-233e16923eff%3Adelegate-task%3A0a6dca50-cf7c-4cee-8f94-abdf1a30f2e1
-- language server, elaborator and M2c: thread:delegated-task:command%3Amcp%3A44e85707-a3ca-4117-86c6-79f3e1061dee%3Adelegate-task%3Aae7e5e8b-0687-4096-8e6c-dd93db141c5f
+- language server and elaborator: thread:delegated-task:command%3Amcp%3A44e85707-a3ca-4117-86c6-79f3e1061dee%3Adelegate-task%3Aae7e5e8b-0687-4096-8e6c-dd93db141c5f
 - Mathlib and M2a: thread:delegated-task:command%3Amcp%3A85b67c49-6848-42be-a3ae-98c7091f793e%3Adelegate-task%3A5d01e2a2-fc10-4c1d-a9e2-cd06ab29135a
 - Lean package (retired 12-11; runs only the 4.36-0.6 release): thread:delegated-task:command%3Amcp%3A606ea925-4daf-46c8-91a3-41a56e5f4392%3Adelegate-task%3A47a2b5de-f347-48d5-b0d1-5ec3aab93d2d
 - module artifacts, memory and M1: thread:delegated-task:command%3Amcp%3Ab9099e6c-f58f-4296-9c82-5e65c6a4affa%3Adelegate-task%3A9fe577a1-5223-47fc-a672-f4c92cd5f98f

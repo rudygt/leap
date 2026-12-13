@@ -228,8 +228,10 @@ pub struct Store {
     /// Roots that currently have at least one alias, mapped to a lower bound on `Expr.0` for any node containing
     /// that root or any of its aliases.
     pub aliased_roots: rustc_hash::FxHashMap<u32, u32>,
-    /// Monotonic version incremented whenever `fvar_alias` changes.
+    /// Monotonic version incremented whenever `aliased_roots` gains a key or lowers an entry's bound.
     pub fvar_alias_ver: u64,
+    /// Append-only log of `(fvar_alias_ver, root)` events (`root == 0` forces full recomputation) for O(1) ancestor cache validation.
+    pub aliased_root_events: Vec<(u64, u32)>,
 }
 
 impl Store {
@@ -259,14 +261,24 @@ impl Store {
         let e_root = self.ex.find_fvar(root).map_or(next, |e| e.0);
         let e_alias = self.ex.find_fvar(alias).map_or(next, |e| e.0);
         let lo = e_root.min(e_alias);
-        self.aliased_roots.entry(root).and_modify(|m| *m = (*m).min(lo)).or_insert(lo);
-        self.fvar_alias_ver = self.fvar_alias_ver.wrapping_add(1);
+        let changed = match self.aliased_roots.entry(root) {
+            std::collections::hash_map::Entry::Vacant(v) => { v.insert(lo); true }
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                if lo < *o.get() { *o.get_mut() = lo; true } else { false }
+            }
+        };
+        if changed {
+            self.fvar_alias_ver = self.fvar_alias_ver.wrapping_add(1);
+            let ev_root = if root <= alias { root } else { 0 };
+            self.aliased_root_events.push((self.fvar_alias_ver, ev_root));
+        }
     }
     /// Clear all free-variable aliases and their root bounds.
     pub fn clear_fvar_aliases(&mut self) {
         if !self.fvar_alias.is_empty() {
             crate::shared::clear_map(&mut self.fvar_alias);
             crate::shared::clear_map(&mut self.aliased_roots);
+            self.aliased_root_events.clear();
             self.fvar_alias_ver = self.fvar_alias_ver.wrapping_add(1);
         }
     }
@@ -303,12 +315,13 @@ impl Store {
             fvar_alias: Default::default(),
             aliased_roots: Default::default(),
             fvar_alias_ver: sealed.fvar_alias_ver,
+            aliased_root_events: Vec::new(),
         }
     }
     /// A store with no names, levels or terms beyond the ones every store has.
     pub fn empty() -> Store {
         let ex = crate::expr::Exprs::new(crate::expr::Base::default(), Vec::new(), Vec::new(), Vec::new());
-        Store { names: crate::name::Names::new(), lv: crate::level::LevelStore::new(), ex, pool: Default::default(), fvar_alias: Default::default(), aliased_roots: Default::default(), fvar_alias_ver: 0 }
+        Store { names: crate::name::Names::new(), lv: crate::level::LevelStore::new(), ex, pool: Default::default(), fvar_alias: Default::default(), aliased_roots: Default::default(), fvar_alias_ver: 0, aliased_root_events: Vec::new() }
     }
 }
 
@@ -3014,7 +3027,7 @@ pub fn load_prefix(dir: &Path, bounds: &[u32; 8]) -> (Store, Vec<Const>) {
     ex.base_limits = [names as u32, levels as u32, lists as u32, nbig as u32, nstr as u32];
     let mut r = R(const_records(dir), 0);
     let consts = (0..nconsts).map(|_| read_const::<true>(&mut r)).collect();
-    (Store { names: Names::map_prefix(dir, names, syms), lv, ex, pool: MapPool::default(), fvar_alias: Default::default(), aliased_roots: Default::default(), fvar_alias_ver: 0 }, consts)
+    (Store { names: Names::map_prefix(dir, names, syms), lv, ex, pool: MapPool::default(), fvar_alias: Default::default(), aliased_roots: Default::default(), fvar_alias_ver: 0, aliased_root_events: Vec::new() }, consts)
 }
 
 /// The term table of the snapshot in `dir` as it was after its first `nodes` terms: its table, from which the later
@@ -3414,7 +3427,7 @@ pub fn load_in(dir: &Path, artifacts_dir: Option<&Path>) -> (Store, Env, u64) {
         structural: read_structural(dir).expect("structural.bin").into(), wf_lazy,
         structural_lazy, lane_decoded: None, consts_fork_len: 0, lane_memos: None, lane_wf: None, lane_structural: None, lane_index_overrides: Default::default(), lane_index_tail_base: usize::MAX, lane_index_tail: Vec::new(), override_filter: Box::new([0u64; 256]), override_filter_epoch: 0, revisions: MapVec::default(),
         revision: 0, last_walk: None, repeated: Default::default(), kernel_only: Default::default() };
-    (Store { names, lv, ex, pool: MapPool::default(), fvar_alias: Default::default(), aliased_roots: Default::default(), fvar_alias_ver: 0 }, env, stamp)
+    (Store { names, lv, ex, pool: MapPool::default(), fvar_alias: Default::default(), aliased_roots: Default::default(), fvar_alias_ver: 0, aliased_root_events: Vec::new() }, env, stamp)
 }
 
 /// Recompute the hashes of a snapshot's nodes and its index (after a change of `hash_node`).
