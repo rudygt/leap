@@ -12,6 +12,9 @@ const DEFAULT_CHAR: u32 = 'A' as u32;
 /// `lean_mk_string_from_bytes`: a string of `s`, each invalid UTF-8 sequence (a byte that starts no valid character,
 /// with the continuation bytes after it) replaced by U+FFFD.
 pub fn string_from_bytes(s: &[u8]) -> Obj<Str> {
+    if let Ok(valid) = std::str::from_utf8(s) {
+        return Obj::string_of(valid);
+    }
     let (mut v, mut i) = (String::with_capacity(s.len()), 0);
     while i < s.len() {
         match char_len(s, i) {
@@ -300,7 +303,17 @@ crate::prim! {
 }
 crate::prim! {
     pub(crate) fn s_of_usize(rt, n: usize) -> Obj<Str> {
-        Ok(Obj::string_of(&n.to_string()))
+        let mut buf = [0u8; 20];
+        let mut pos = buf.len();
+        let mut x = n;
+        loop {
+            pos -= 1;
+            buf[pos] = b'0' + (x % 10) as u8;
+            x /= 10;
+            if x == 0 { break; }
+        }
+        let s = std::str::from_utf8(&buf[pos..]).expect("ASCII digits");
+        Ok(Obj::string_of(s))
     }
 }
 crate::prim! {

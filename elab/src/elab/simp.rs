@@ -354,6 +354,9 @@ pub struct SimpCtx {
     pub disch: Option<Syntax>,
     /// `SplitIf.discharge?` with the hypotheses it uses, and whether it discharges `True` too (`split_ifs`'s).
     pub split_disch: Option<(Vec<u32>, bool)>,
+    /// Whether `split_disch` is simp's discharger (the `backward.split` semantics' `mkDischarge?`), which Lean's
+    /// `simpCore` marks not well behaved, rather than the conditional simprocs' alone.
+    pub split_disch_discharges: bool,
     /// Whether simplifying a goal's target to `True` or a hypothesis to `False` closes the goal (`mayCloseGoal`).
     pub may_close_goal: bool,
     /// Custom `Simp.Methods` (`pre`, `post`, `dpre`, `dpost`) when Lean code calls `Simp.mainCore` with methods other than `mkMethods`.
@@ -451,10 +454,10 @@ impl SimpCtx {
         self.cache.stage1 = stage1;
         r
     }
-    /// `Simp.Methods.wellBehavedDischarge`: false for a tactic discharger (`simpLocation`'s discharger) and as the
-    /// methods of the Lean code that calls `Simp.main` say.
+    /// `Simp.Methods.wellBehavedDischarge`: false for a tactic discharger (`simpLocation`'s discharger), for the
+    /// `backward.split` semantics' `SplitIf` discharger, and as the methods of the Lean code that calls `Simp.main` say.
     fn well_behaved_discharge(&self) -> bool {
-        self.disch.is_none() && self.lean_well_behaved_discharge
+        self.disch.is_none() && !self.split_disch_discharges && self.lean_well_behaved_discharge
     }
 
     pub fn add_lean_simproc(&mut self, sp: super::lean_meta::LeanSimproc) {
@@ -502,6 +505,7 @@ impl SimpCtx {
             simproc_only: None,
             disch: None,
             split_disch: None,
+            split_disch_discharges: false,
             may_close_goal: true,
             lean_pre: super::lean_meta::LeanMethod::Default,
             lean_post: super::lean_meta::LeanMethod::Default,

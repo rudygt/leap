@@ -119,6 +119,10 @@ pub trait Core: 'static {
     fn finds_imported(&self, n: Name) -> bool;
     /// See `Meta::find_revision`.
     fn find_revision(&self) -> (&crate::meta::Found, crate::meta::FindRevision);
+    /// `Store::abstract_fvars_at`, skipping subterms whose free variables are all older than `xs`.
+    fn abstract_fvars_newer_at(&mut self, e: Expr, off: u32, xs: &[u32]) -> Expr {
+        self.st().abstract_fvars_at(e, off, xs)
+    }
     /// Whether a constant named `n` is in the current module's import closure or the module itself.
     fn sees_name(&self, n: Name) -> bool;
     /// The kernel's verdicts on the declarations `names` now: the pending declarations submitted, the checks waited
@@ -930,6 +934,9 @@ impl Core for Meta {
     }
     fn find_revision(&self) -> (&crate::meta::Found, crate::meta::FindRevision) {
         Meta::find_revision(self)
+    }
+    fn abstract_fvars_newer_at(&mut self, e: Expr, off: u32, xs: &[u32]) -> Expr {
+        Meta::abstract_fvars_newer_at(self, e, off, xs)
     }
     fn shared_begin(&mut self) -> bool {
         Meta::shared_begin(self)

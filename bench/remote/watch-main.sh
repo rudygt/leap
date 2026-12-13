@@ -15,7 +15,7 @@
 # compute warning (budget_warn), the progress dashboard (dashboard/collect.py), stock's stale baselines measured again
 # (stock_baselines), the day's Boat spend (spend), job and dependency-set pruning (remote-job gc, deps-prune.py,
 # leap_prune), the stateless base and archives (stateless_refresh), the ephemeral VMs whose creator is gone
-# (stateless_reap) and the job wake-ups (wake_sweep).
+# (stateless_reap), perf for every running leap VM's kernels (vm_perf) and the job wake-ups (wake_sweep).
 # watch-main.sh busy (leap-busy.timer): whether each worker and kernel VM is busy (busy_sample, for the spend table's
 # idle hours), every five minutes.
 # stock_baselines: stock's baselines whose stored measurement is stale (its key differs: the guards, the project's pins,
@@ -239,6 +239,7 @@ duty_ten_minutes() {
   leap_prune || true
   stateless_refresh || true
   stateless_reap || true
+  vm_perf || true
   wake_sweep || true
 }
 

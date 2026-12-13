@@ -165,6 +165,7 @@ fn known_expr<C: Core>(h: &mut MetaHost<C>, e: E) -> R<Option<crate::expr::Expr>
     super::handles::known_expr(h, e.erase())
 }
 #[inline(always)]
+#[inline]
 pub(super) fn has_fvar<C: Core>(rt: &mut Rt<H<C>>, o: E) -> R<bool> {
     Ok((expr_flags(rt, o)? >> 40) & 1 == 1)
 }
@@ -489,7 +490,7 @@ fn abstract_go<C: Core>(
     if let Some(ids) = known_fvars
         && let Some(native) = super::handles::expr_handle(&mut rt.host, er)?
     {
-        let r = rt.elab().m.st().abstract_fvars_at(native, off, ids);
+        let r = rt.elab().m.abstract_fvars_newer_at(native, off, ids);
         return Ok(if r == native { e.to_owned() } else { expr(&mut rt.host, r) });
     }
     let shared = !root && e.is_shared();

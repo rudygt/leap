@@ -213,6 +213,8 @@ fn build_with(
         tail.extend(only.iter().cloned());
         (head, tail)
     }) };
+    // The files the last startup of this build mapped, read at once from a cold page cache (`startup_files`).
+    let started_list = super::startup_files::prefetch(inputs);
     let mut startup = crate::instr::count_with_workers();
     let mut startup_cycles = crate::instr::cycles_with_workers();
     // The lanes' parent starts no thread, kernel worker or memory sampler: each lane starts its own after the fork.
@@ -569,6 +571,8 @@ fn build_with(
     // Held to the end of the build, as the dependency snapshot's lease is.
     let bootstrap_lease = kernel_prep.map(|prep| prep.finish());
     startup_phase("dependencies' kernel image", &mut phase);
+    // A lanes build's startup ends when the zygote has warmed what the lanes share, just before it forks them.
+    if lanes.is_none() { super::startup_files::record(inputs, &started_list); }
     cx.unloaded = match kernel_worker {
         Ok(kernel) => { cx.e.m.kernel = Some(kernel); None }
         Err(reason) => Some(reason),
@@ -664,6 +668,7 @@ fn build_with(
             zygote.build_image_caches();
             crate::elab::return_freed_memory();
         }
+        super::startup_files::record(inputs, &started_list);
         let shared = (crate::instr::count_with_workers() - startup, crate::instr::cycles_with_workers() - startup_cycles);
         if *startup_only {
             drop(zygote);
@@ -3596,7 +3601,7 @@ mod tests {
 
     fn store() -> Store {
         let mut st = Store { names: Names::new(), lv: LevelStore::new(), ex: Exprs::new(Base::default(), Vec::new(), Vec::new(), Vec::new()),
-            pool: MapPool::default(), fvar_alias: Default::default(), aliased_roots: Default::default(), fvar_alias_ver: 0 };
+            pool: MapPool::default(), fvar_alias: Default::default(), aliased_roots: Default::default(), fvar_alias_ver: 0, aliased_root_events: Vec::new() };
         st.set_checkpoint();
         st
     }

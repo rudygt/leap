@@ -2453,9 +2453,17 @@ impl<C: Core> Elab<C> {
         // A nested tactic may have instantiated a binder's declaration under the
         // same Lean FVarId. Replace all versions when making the new telescope.
         let mut fs = rustc_hash::FxHashMap::default();
-        let rebind_term = |el: &mut Self, fs: &_, ms: &_, e| {
+        let mut fs_lo = u32::MAX;
+        let mut fs_ver = 0u32;
+        let mut remap_cache: Option<Box<crate::env::TCache>> = None;
+        let rebind_term = |el: &mut Self, fs: &rustc_hash::FxHashMap<u32, u32>, fs_lo: u32, fs_ver: u32, cache: &mut Option<Box<crate::env::TCache>>, ms: &_, e| {
             let e = el.m.instantiate_mvars(e);
-            let e = el.m.st().remap_fvars(e, fs);
+            let e = if fs.is_empty() || e.0 < fs_lo {
+                e
+            } else {
+                let c = cache.get_or_insert_with(|| el.m.st().pool.take());
+                el.m.st().remap_fvars_in(e, fs, fs_ver, fs_lo, c)
+            };
             el.unpack_mvars(ms, e)
         };
         let mut ms = rustc_hash::FxHashMap::default();
@@ -2468,7 +2476,7 @@ impl<C: Core> Elab<C> {
                         let d = self.m.mdecl(m);
                         (d.ty, d.user_name)
                     };
-                    let ty = rebind_term(self, &fs, &ms, ty);
+                    let ty = rebind_term(self, &fs, fs_lo, fs_ver, &mut remap_cache, &ms, ty);
                     let ty = self.m.st().head_beta(ty);
                     let mv = self.m.st().mvar(m);
                     let n = match inferred.iter().find(|&&(y, _)| y == mv) {
@@ -2482,17 +2490,22 @@ impl<C: Core> Elab<C> {
                 }
                 Binder::FVar(a) => {
                     let d = self.m.fdecl(self.m.fvar_id(a)).clone();
-                    let ty = rebind_term(self, &fs, &ms, d.ty);
-                    let val = d.val.map(|v| rebind_term(self, &fs, &ms, v));
+                    let ty = rebind_term(self, &fs, fs_lo, fs_ver, &mut remap_cache, &ms, d.ty);
+                    let val = d.val.map(|v| rebind_term(self, &fs, fs_lo, fs_ver, &mut remap_cache, &ms, v));
                     let y = self.m.push_local(d.name, ty, val, d.bi, d.nondep);
                     let root = self.m.st_ref().fvar_root(self.m.fvar_id(a));
+                    fs_lo = fs_lo.min(self.m.st_ref().fvar_lower_bound(root));
                     fs.insert(root, self.m.fvar_id(y));
+                    fs_ver = fs_ver.wrapping_add(1);
                     out.push(y);
                 }
             }
         }
         for t in terms {
-            *t = rebind_term(self, &fs, &ms, *t);
+            *t = rebind_term(self, &fs, fs_lo, fs_ver, &mut remap_cache, &ms, *t);
+        }
+        if let Some(c) = remap_cache {
+            self.m.st().pool.give(c);
         }
         Ok(out)
     }

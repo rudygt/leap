@@ -2,7 +2,8 @@
 # host-disk.sh: the host's disk guard (watch-main.sh runs it every ten minutes). Below 300 GB free on /home, removes
 # the pool's rebuildable data on the host, least recently used first, until 350 GB are free: verification and
 # file-build caches, guard outputs, worktrees' Cargo targets, superseded dependency checkpoints, the lanes', CI's and
-# nightlies' temporary worktrees left in /tmp, CI runs' directories two days old, leap-elab caches, and kernel base
+# nightlies' temporary worktrees left in /tmp and anything else of ours there untouched for 7 days, CI runs' directories
+# two days old, leap-elab caches, and kernel base
 # caches; recent, open and locked entries stay. The native objects (write-once, fetched by every VM: an LRU by
 # modification time would take each one six hours after it was made) go only when neither read nor written for 7 days.
 # A pass that ends still below 300 GB tells infra, once a day.
@@ -32,6 +33,8 @@ def newest(p):
 cands = [p for d in (s/'env-cache', home/'.cache/leap/projects') if d.is_dir() for p in d.iterdir() if p.is_dir()]
 cands += [p for p in (s/'guards').glob('*') if p.is_dir()]
 cands += [p for g in ('lane.*', 'bisect.*', 'gate.*', 'batch.*', 'nightly.*', 'nightly-probe.*') for p in Path('/tmp').glob(g)]
+# Anything else of ours in /tmp untouched for 7 days (agents' mktemp work directories: builds, profiles, checkouts).
+cands += [p for p in Path('/tmp').iterdir() if p not in cands and p.lstat().st_uid == os.getuid() and newest(p) < time.time() - 7 * 86400]
 # Worktrees' Cargo targets left on the host (nothing builds on it any more).
 locks = {}
 worktrees = subprocess.check_output(['git', '-C', str(repo), 'worktree', 'list', '--porcelain', '-z'])

@@ -871,21 +871,19 @@ impl<'a, 'e> ToImpureCtx<'a, 'e> {
                 let name = c.decl_name();
                 let args = c.args();
                 let ir_args = self.args_to_impure(args);
-                if let Some(sig_opt) =
-                    env::compiler::lookup_impure_sig_in_env(rt, self.env_obj.borrow(), name)?
+                if let Some(arity_opt) =
+                    env::compiler::lookup_impure_sig_arity_in_env(rt, self.env_obj.borrow(), name)?
                 {
-                    if let Some(sig) = sig_opt.borrow().get() {
-                        let nparams = sig.params().len();
+                    if let Some(nparams) = arity_opt {
                         return self.mk_application(rt, decl, name, nparams, ir_args, k);
                     }
                 } else {
                     return Err(ImpErr::Bail);
                 }
-                if let Some(mono_opt) =
-                    env::compiler::lookup_mono_decl_in_env(rt, self.env_obj.borrow(), name)?
+                if let Some(meta_opt) =
+                    env::compiler::lookup_decl_meta_in_env(rt, self.env_obj.borrow(), name, 1)?
                 {
-                    if let Some(mdecl) = mono_opt.borrow().get() {
-                        let nparams = mdecl.to_signature().params().len();
+                    if let Some((nparams, _, _)) = meta_opt {
                         return self.mk_application(rt, decl, name, nparams, ir_args, k);
                     }
                 } else {
@@ -1307,6 +1305,7 @@ lean_rt::prim! {
         let (result_ty, new_params, new_val) = match res {
             Ok(v) => v,
             Err(ImpErr::Bail) => {
+                drop(ctx);
                 return rt.fallback_fn((decl, compiler_ctx, compiler_st, core_ctx, core_st, w));
             }
             Err(ImpErr::Trap(t)) => return Err(t),
@@ -1579,6 +1578,7 @@ lean_rt::prim! {
         let new_code = match blk.go(&mut overlay, code_obj.borrow()) {
             Ok(c) => c,
             Err(ImpErr::Bail) => {
+                drop(overlay);
                 return rt.fallback_fn((decl, compiler_ctx, compiler_st, core_ctx, core_st, w));
             }
             Err(ImpErr::Trap(t)) => return Err(t),
@@ -1844,7 +1844,6 @@ impl<'a> ExplicitBoxingCtx<'a> {
                 false,
                 Obj::none(),
             );
-            self.overlay.flush(rt, self.compiler_st, self.core_st)?;
             let cache_res = lean_rt::calls::lcnf_cache_aux_decl(
                 rt,
                 1,
@@ -1859,10 +1858,6 @@ impl<'a> ExplicitBoxingCtx<'a> {
                 EstOutView::Ok(ok) => ok.field0().to_owned(),
                 EstOutView::Error(_) => return Err(ImpErr::Bail),
             };
-            let Some(reloaded) = ImpureOverlay::from_state(rt, self.compiler_st, self.core_st) else {
-                return Err(ImpErr::Bail);
-            };
-            self.overlay = reloaded;
             self.env_obj = self.core_st.with_value(rt, |st| st.env().to_owned());
             let cached = res_obj
                 .borrow()
@@ -1990,15 +1985,15 @@ impl<'a> ExplicitBoxingCtx<'a> {
     ) -> ImpR<Obj<Expr>> {
         match val.view() {
             LcnfLetValueView::Fap(f) => {
-                let Some(sig_opt) =
-                    env::compiler::lookup_impure_sig_in_env(rt, self.env_obj.borrow(), f.fn_())?
+                let Some(ty_opt) =
+                    env::compiler::lookup_impure_sig_type_in_env(rt, self.env_obj.borrow(), f.fn_())?
                 else {
                     return Err(ImpErr::Bail);
                 };
-                let Some(sig) = sig_opt.borrow().get() else {
+                let Some(ty) = ty_opt else {
                     return Err(ImpErr::Bail);
                 };
-                Ok(sig.type_().to_owned())
+                Ok(ty)
             }
             LcnfLetValueView::Pap(_) => Ok(self.consts.object(rt)?),
             LcnfLetValueView::Uproj(_) => Ok(self.consts.usize_(rt)?),
@@ -2530,30 +2525,29 @@ lean_rt::prim! {
         if !env::elaborates_natively(rt, checked_env) {
             return rt.fallback_fn((decls, compiler_ctx, compiler_st, core_ctx, core_st, w));
         }
-        let orig_c_st = compiler_st.with_value(rt, |st| st.to_owned());
         let orig_core_st = core_st.with_value(rt, |st| st.to_owned());
+        let Some(mut overlay) = ImpureOverlay::from_state(rt, compiler_st, core_st) else {
+            drop(orig_core_st);
+            return rt.fallback_fn((decls, compiler_ctx, compiler_st, core_ctx, core_st, w));
+        };
         let n = decls.len();
-        let mut new_decls: Vec<Obj<LcnfDecl>> = Vec::with_capacity(n);
+        let mut pending: Vec<(Obj<LcnfDecl>, bool)> = Vec::with_capacity(n);
         let mut cur_env = env_obj;
+        let mut consts = ImpureTypeConsts::new();
         for i in 0..n {
             let decl = decls.get(i).unwrap().to_owned();
             match decl.borrow().value().view() {
                 LcnfDeclValueView::Extern(_) => {
-                    new_decls.push(decl);
+                    pending.push((decl, false));
                 }
                 LcnfDeclValueView::Code(c) => {
                     let code_obj = c.code().to_owned();
-                    let Some(overlay) = ImpureOverlay::from_state(rt, compiler_st, core_st) else {
-                        compiler_st.modify(rt, |_| (orig_c_st, ()))?;
-                        core_st.modify(rt, |_| (orig_core_st, ()))?;
-                        return rt.fallback_fn((decls, compiler_ctx, compiler_st, core_ctx, core_st, w));
-                    };
                     let sig = decl.borrow().to_signature();
                     let rty = sig.type_().to_owned();
                     let rk = classify_impure_type(rt, rty.borrow())?;
                     let mut ctx = ExplicitBoxingCtx {
                         overlay,
-                        consts: ImpureTypeConsts::new(),
+                        consts,
                         env_obj: cur_env.clone(),
                         compiler_ctx,
                         compiler_st,
@@ -2568,15 +2562,18 @@ lean_rt::prim! {
                     let new_code = match ctx.visit_code(rt, code_obj.borrow()) {
                         Ok(nc) => nc,
                         Err(ImpErr::Bail) => {
-                            compiler_st.modify(rt, |_| (orig_c_st, ()))?;
+                            drop(ctx);
                             core_st.modify(rt, |_| (orig_core_st, ()))?;
                             return rt.fallback_fn((decls, compiler_ctx, compiler_st, core_ctx, core_st, w));
                         }
                         Err(ImpErr::Trap(t)) => return Err(t),
                     };
-                    ctx.overlay.flush(rt, compiler_st, core_st)?;
+                    overlay = ctx.overlay;
+                    consts = ctx.consts;
                     cur_env = ctx.env_obj;
-                    new_decls.extend(ctx.aux_decls);
+                    for aux in ctx.aux_decls {
+                        pending.push((aux, false));
+                    }
                     let updated_decl = if new_code.borrow().same(code_obj.borrow()) {
                         decl
                     } else {
@@ -2584,61 +2581,69 @@ lean_rt::prim! {
                         dm.set_value(Obj::<LcnfDeclValue>::code(new_code));
                         dm.into_obj()
                     };
-                    let elim = lean_rt::calls::lcnf_decl_elim_dead_vars(
-                        rt,
-                        1,
-                        updated_decl,
-                        compiler_ctx,
-                        compiler_st,
-                        core_ctx,
-                        core_st,
-                        Erased,
-                    )?;
-                    let final_decl = match elim.borrow().view() {
-                        EstOutView::Ok(ok) => ok.field0().to_owned(),
-                        EstOutView::Error(_) => return Ok(elim.erase().downcast().map_err(Trap)?),
-                    };
-                    new_decls.push(final_decl);
+                    pending.push((updated_decl, true));
                 }
             }
         }
 
-        // addBoxedVersions
+        // addBoxedVersions (still using the single overlay; compiler_st has not been mutated yet)
         let mut boxed_decls: Vec<Obj<LcnfDecl>> = Vec::new();
-        let mut consts = ImpureTypeConsts::new();
-        for d in &new_decls {
+        for (d, _) in &pending {
             let sig = d.borrow().to_signature();
             if requires_boxed_version(rt, &cur_env, sig)? {
-                let Some(mut overlay) = ImpureOverlay::from_state(rt, compiler_st, core_st) else {
-                    compiler_st.modify(rt, |_| (orig_c_st, ()))?;
-                    core_st.modify(rt, |_| (orig_core_st, ()))?;
-                    return rt.fallback_fn((decls, compiler_ctx, compiler_st, core_ctx, core_st, w));
-                };
                 let bdecl = match mk_boxed_version(rt, &mut overlay, &mut consts, sig) {
                     Ok(bd) => bd,
                     Err(ImpErr::Bail) => {
-                        compiler_st.modify(rt, |_| (orig_c_st, ()))?;
+                        drop(overlay);
                         core_st.modify(rt, |_| (orig_core_st, ()))?;
                         return rt.fallback_fn((decls, compiler_ctx, compiler_st, core_ctx, core_st, w));
                     }
                     Err(ImpErr::Trap(t)) => return Err(t),
                 };
-                overlay.flush(rt, compiler_st, core_st)?;
-                let save = lean_rt::calls::lcnf_decl_save_impure(
+                boxed_decls.push(bdecl);
+            }
+        }
+
+        // No bails possible beyond this point: drop orig_core_st and flush overlay ONCE at rc == 1.
+        drop(orig_core_st);
+        overlay.flush(rt, compiler_st, core_st)?;
+        drop(overlay);
+
+        let mut new_decls: Vec<Obj<LcnfDecl>> = Vec::with_capacity(pending.len() + boxed_decls.len());
+        for (d, needs_elim) in pending {
+            if needs_elim {
+                let elim = lean_rt::calls::lcnf_decl_elim_dead_vars(
                     rt,
-                    bdecl.clone(),
+                    1,
+                    d,
+                    compiler_ctx,
+                    compiler_st,
                     core_ctx,
                     core_st,
                     Erased,
                 )?;
-                if matches!(save.borrow().view(), EstOutView::Error(_)) {
-                    return Ok(save.erase().downcast().map_err(Trap)?);
-                }
-                cur_env = core_st.with_value(rt, |st| st.env().to_owned());
-                boxed_decls.push(bdecl);
+                let final_decl = match elim.borrow().view() {
+                    EstOutView::Ok(ok) => ok.field0().to_owned(),
+                    EstOutView::Error(_) => return Ok(elim.erase().downcast().map_err(Trap)?),
+                };
+                new_decls.push(final_decl);
+            } else {
+                new_decls.push(d);
             }
         }
-        new_decls.extend(boxed_decls);
+        for bdecl in boxed_decls {
+            let save = lean_rt::calls::lcnf_decl_save_impure(
+                rt,
+                bdecl.clone(),
+                core_ctx,
+                core_st,
+                Erased,
+            )?;
+            if matches!(save.borrow().view(), EstOutView::Error(_)) {
+                return Ok(save.erase().downcast().map_err(Trap)?);
+            }
+            new_decls.push(bdecl);
+        }
         Ok(Obj::<EstOut<Any, Any, Array<LcnfDecl>>>::ok(Obj::array_of(
             new_decls.into_iter(),
         )))

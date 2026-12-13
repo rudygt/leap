@@ -2056,15 +2056,20 @@ fn run(input: Box<dyn Read>, output: Box<dyn Write>) -> Result<(), String> {
                 return send(&mut output, &endpoint.response(Ok(Vec::new()), None, true));
             }
             Stop::Retire => {
+                BASE_RETIRING.store(true, std::sync::atomic::Ordering::Release);
                 *LATEST_FROZEN.lock().unwrap() = None;
                 *ROOT_IMAGE_CACHE.lock().unwrap() = None;
                 drop(frozen);
                 drop(kernel);
-                if let Some(map) = endpoint.image.take() {
-                    let _ = crate::expr::release_mmap_pages(&map);
+                if let Some(map) = endpoint.image.as_deref() {
+                    let _ = crate::expr::release_mmap_pages(map);
                 }
                 collect_pages();
                 wait_sessions();
+                *BASE_IMAGE.lock().unwrap() = None;
+                if let Some(map) = endpoint.image.take() {
+                    let _ = crate::expr::release_mmap_pages(&map);
+                }
                 return Ok(());
             }
             Stop::Closed => {
@@ -2151,6 +2156,20 @@ static LATEST_FROZEN: std::sync::Mutex<Option<(std::sync::Arc<leap_kernel::snaps
 /// Weakly cached read-only mapping of the dependencies' bootstrap image so concurrent root sessions share one mmap
 /// without pinning the mapping after the last root session closes.
 static ROOT_IMAGE_CACHE: std::sync::Mutex<Option<(std::path::PathBuf, std::sync::Weak<memmap2::Mmap>)>> = std::sync::Mutex::new(None);
+
+/// Weak handle to the base worker's mapped `kernel-*.image` so session threads can trim clean file-backed PTEs
+/// when sessions finish (and immediately as each draining session exits while the worker is retiring).
+static BASE_IMAGE: std::sync::Mutex<Option<std::sync::Weak<memmap2::Mmap>>> = std::sync::Mutex::new(None);
+static BASE_RETIRING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SESSIONS_SINCE_IMAGE_TRIM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const SESSION_TRIM_INTERVAL: u32 = 4;
+
+fn trim_base_image() {
+    let map = BASE_IMAGE.lock().unwrap().as_ref().and_then(std::sync::Weak::upgrade);
+    if let Some(map) = map {
+        let _ = crate::expr::release_mmap_pages(&map);
+    }
+}
 
 const TRUST_TAG_STARTED: u8 = 1;
 const TRUST_TAG_BEGUN: u8 = 2;
@@ -2722,7 +2741,7 @@ fn start_write_image(
                 scope.spawn(move || {
                     let mut finished = done_ref.0.lock().unwrap();
                     while !*finished {
-                        let (guard, _) = done_ref.1.wait_timeout(finished, std::time::Duration::from_millis(150)).unwrap();
+                        let (guard, _) = done_ref.1.wait_timeout(finished, std::time::Duration::from_millis(50)).unwrap();
                         finished = guard;
                         if !*finished {
                             let _ = crate::expr::release_mmap_pages(map);
@@ -2786,6 +2805,11 @@ fn session_thread(host: &mut Host) -> Result<&'static Slot, String> {
                 eprintln!("kernel session {}: {e}", slot.index);
             }
             collect_pages();
+            if BASE_RETIRING.load(std::sync::atomic::Ordering::Acquire)
+                || SESSIONS_SINCE_IMAGE_TRIM.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % SESSION_TRIM_INTERVAL == SESSION_TRIM_INTERVAL - 1
+            {
+                trim_base_image();
+            }
             *slot.session.lock().unwrap() = (0, None);
             let mut host = HOST.lock().unwrap();
             host.idle.push(slot.index);
@@ -2927,7 +2951,7 @@ enum Stop {
 
 /// Imports on the base kernel worker between periodic `MADV_DONTNEED` trims of its mapped `kernel-*.image`,
 /// dropping cold file-backed pages touched by finished sessions while leaving hot pages in the OS page cache.
-const IMAGE_TRIM_IMPORTS: u32 = 32;
+const IMAGE_TRIM_IMPORTS: u32 = 8;
 
 /// Serve requests until `Quit`, `Retire` (answered), clean EOF between requests (`Closed`), or a `Fork`, whose socket
 /// name it answers.
@@ -3087,10 +3111,14 @@ fn requests(
                     endpoint.imports_since_image_trim = 0;
                     endpoint.replayed_count = 0;
                     let _ = crate::expr::release_mmap_pages(&map);
+                    *BASE_IMAGE.lock().unwrap() = Some(std::sync::Arc::downgrade(&map));
                     endpoint.image = Some(map);
                     *kernel = Kernel { input, to: super::ToKernel::new() };
                     if !in_session() && module.0.is_none() {
                         publish_frozen(kernel, frozen, &mut endpoint.changed, 0)?;
+                        if let Some(map) = endpoint.image.as_deref() {
+                            let _ = crate::expr::release_mmap_pages(map);
+                        }
                     }
                     Ok(Vec::new())
                 }),

@@ -362,6 +362,7 @@ impl<C: Core> Elab<C> {
         if use_new_semantics || !self.m.opts().backward_split {
             ctx.unfold_pre = Some(UnfoldPre::Conditionals { use_decide });
         } else {
+            ctx.split_disch_discharges = true;
             for c in ["ite_eq_left", "ite_eq_right", "dite_eq_left", "dite_eq_right"] {
                 let c = self.m.n(c);
                 self.add_local_thm_pub(&mut ctx, c)?;

@@ -768,16 +768,21 @@ impl Store {
 
     #[inline(always)]
     pub(crate) fn remap_fvars_in(&mut self, e: Expr, locals: &FxHashMap<u32, u32>, context: u32, lower_bound: u32, cache: &mut TCache) -> Expr {
+        self.remap_fvars_with(e, &|r| locals.get(&r).copied(), context, lower_bound, cache)
+    }
+
+    #[inline(always)]
+    pub(crate) fn remap_fvars_with<F: Fn(u32) -> Option<u32>>(&mut self, e: Expr, lookup: &F, context: u32, lower_bound: u32, cache: &mut TCache) -> Expr {
         if e.0 < lower_bound || !self.ex.has_fvar(e) {
             return e;
         }
-        self.remap_fvars_open(e, locals, context, lower_bound, cache)
+        self.remap_fvars_open(e, lookup, context, lower_bound, cache)
     }
 
-    fn remap_fvars_open(&mut self, e: Expr, locals: &FxHashMap<u32, u32>, context: u32, lower_bound: u32, cache: &mut TCache) -> Expr {
+    fn remap_fvars_open<F: Fn(u32) -> Option<u32>>(&mut self, e: Expr, lookup: &F, context: u32, lower_bound: u32, cache: &mut TCache) -> Expr {
         let node = self.ex.node(e);
         if node.tag == T_FVAR {
-            let mapped = locals.get(&self.fvar_root(node.a)).copied().unwrap_or(node.a);
+            let mapped = lookup(self.fvar_root(node.a)).unwrap_or(node.a);
             return if mapped == node.a {
                 e
             } else {
@@ -790,7 +795,7 @@ impl Store {
             return result;
         }
         let mut updated = node;
-        let mut visit = |child| self.remap_fvars_in(Expr(child), locals, context, lower_bound, cache).0;
+        let mut visit = |child| self.remap_fvars_with(Expr(child), lookup, context, lower_bound, cache).0;
         match node.tag & 0xff {
             T_APP => {
                 updated.a = visit(node.a);
@@ -1168,7 +1173,7 @@ mod tests {
 
     fn store() -> Store {
         let base = Base::default();
-        let mut st = Store { names: Names::new(), lv: LevelStore::new(), ex: Exprs::new(base, Vec::new(), Vec::new(), Vec::new()), pool: MapPool::default(), fvar_alias: Default::default(), aliased_roots: Default::default(), fvar_alias_ver: 0 };
+        let mut st = Store { names: Names::new(), lv: LevelStore::new(), ex: Exprs::new(base, Vec::new(), Vec::new(), Vec::new()), pool: MapPool::default(), fvar_alias: Default::default(), aliased_roots: Default::default(), fvar_alias_ver: 0, aliased_root_events: Vec::new() };
         st.set_checkpoint();
         st
     }

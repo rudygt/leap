@@ -764,6 +764,12 @@ mod lanes {
                         fs::remove_file(e.path()).expect("remove an earlier lane's claim");
                     }
                 }
+                // What an earlier build's lanes learned names objects at addresses of that build's processes: this
+                // build's zygote takes only what its own lanes learn.
+                match fs::remove_dir_all(dir.join("learned")) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => panic!("remove an earlier build's learned files: {e}"),
+                    _ => {}
+                }
                 if !out.join("artifacts").exists() {
                     std::os::unix::fs::symlink(dir.join("artifacts"), out.join("artifacts")).expect("link the build's artifact store");
                 }

@@ -20,14 +20,16 @@ measurements=
 result_dir() {
   case $1 in
     perf-*) echo "performance/files/${1#perf-}" ;;
-    full-pss-*) echo "files/${1#full-pss-}" ;;
+    full-memory-*) echo "files/${1#full-memory-}" ;;
   esac
 }
 if [ "${1:-}" = --performance-base ]; then
   performance_base=$(git -C "$repo" rev-parse --verify "$2^{commit}")
   measurements=$3
   for part in ${measurements//,/ }; do
-    case $part in perf-comppoly|perf-compstark|perf-aeneas|full-pss-comppoly|full-pss-compstark|full-pss-aeneas) ;; *) exit 2 ;; esac
+    case $part in perf-comppoly|perf-compstark|perf-aeneas|full-memory-aeneas|full-memory-comppoly|full-memory-compstark|full-memory-strata|full-memory-veil) ;;
+      *) echo "probe.sh: no such measurement: $part" >&2; exit 2 ;;
+    esac
   done
   rm -rf "$out/reference" "$out/performance"
   shift 3
@@ -65,7 +67,7 @@ native_objects_get "$id" >> "$out/vm.log" 2>&1
 vm_ssh "$id" "touch /home/agent/validate/.native-marker-probe"
 echo "shared data generation $SHARED_PINNED" >> "$out/vm.log"
 # The part script with the files it runs beside it, as validation's (validate.sh): the memory sampler, the stock wall.
-vm_rsync "$id" "$repo/bench/validate-part.sh" "$repo/bench/validate-builds.sh" "$repo/bench/project-set.sh" "$repo/bench/leap-toolchain.sh" "$repo/bench/cgroup-anon-peak.py" "$repo/bench/stock-wall.py" "$repo/bench/window.py" "$repo/bench/cpu-id.sh" "$repo/bench/stock-deps.sh" "$id:/home/agent/validate/"
+vm_rsync "$id" "$repo/bench/validate-part.sh" "$repo/bench/validate-builds.sh" "$repo/bench/project-set.sh" "$repo/bench/leap-toolchain.sh" "$repo/bench/cgroup-anon-peak.py" "$repo/bench/stock-wall.py" "$repo/bench/window.py" "$repo/bench/startup-lists.py" "$repo/bench/cpu-id.sh" "$repo/bench/stock-deps.sh" "$id:/home/agent/validate/"
 vm_ssh "$id" "rm -rf $vout && mkdir -p $vout"
 # run_on SECONDS ARG...: the script on stdin with ARGs on the VM, given at most SECONDS.
 run_on() {
@@ -136,7 +138,7 @@ rm -f "$out/lost-parts.txt"
 for spec in "$@"; do
   part=${spec%%:*}
   case $part in
-    full-pss-*) rm -rf "$out/files/${part#full-pss-}" ;;
+    full-memory-*) rm -rf "$out/files/${part#full-memory-}" ;;
   esac
   modules=
   [ "$part" = "$spec" ] || modules=${spec#*:}
@@ -154,7 +156,7 @@ export LEAP_BUILD_LANES=$6
 if ! "$partsh" "$tree" "$out" "$part" ${modules//,/ }; then
   case $part in
     perf-*) rm -rf "$out/performance/files/${part#perf-}" ;;
-    full-pss-*) rm -rf "$out/files/${part#full-pss-}" ;;
+    full-memory-*) rm -rf "$out/files/${part#full-memory-}" ;;
   esac
 fi
 ! grep -rqs 'written by an elaborator with other data types' "$out/$part.log" "$out/$part" || exit 125

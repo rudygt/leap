@@ -340,6 +340,73 @@ pub fn phm_diff<'a, 'b, K, V>(old: Option<Ref<'b, PhmNode<K, V>>>, new: Ref<'a, 
     diff_lists(&xa, &xb, eq, out, removed);
 }
 
+/// Like `phm_diff`, but returns `false` immediately on the first removed key without walking the rest of the map.
+pub fn phm_diff_ext<'a, 'b, K, V>(
+    old: Option<Ref<'b, PhmNode<K, V>>>,
+    new: Ref<'a, PhmNode<K, V>>,
+    eq: &impl Fn(Ref<K>, Ref<K>) -> bool,
+    out: &mut Vec<Change<'a, 'b, K, V>>,
+) -> bool {
+    let Some(o) = old else {
+        phm_all_added(new, out);
+        return true;
+    };
+    if o.same(new) {
+        return true;
+    }
+    if let (PhmNodeView::Entries(eo), PhmNodeView::Entries(en)) = (o.view(), new.view())
+        && eo.es().len() == en.es().len()
+    {
+        for (a, b) in eo.es().iter().zip(en.es().iter()) {
+            if a.same(b) {
+                continue;
+            }
+            match (a.view(), b.view()) {
+                (PhmEntryView::Ref(x), PhmEntryView::Ref(y)) => {
+                    if !phm_diff_ext(Some(x.node()), y.node(), eq, out) {
+                        return false;
+                    }
+                }
+                (PhmEntryView::Null, PhmEntryView::Entry(y)) => {
+                    out.push((y.key(), y.val(), None));
+                }
+                (PhmEntryView::Null, PhmEntryView::Ref(y)) => {
+                    phm_all_added(y.node(), out);
+                }
+                (PhmEntryView::Entry(_), PhmEntryView::Null) => {
+                    return false;
+                }
+                (PhmEntryView::Entry(x), PhmEntryView::Entry(y)) => {
+                    if eq(x.key(), y.key()) {
+                        if !x.val().same(y.val()) {
+                            out.push((y.key(), y.val(), Some(x.val())));
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+                _ => {
+                    let (mut xa, mut xb) = (Vec::new(), Vec::new());
+                    entry_all(a, &mut xa);
+                    entry_all(b, &mut xb);
+                    let mut removed = false;
+                    diff_lists(&xa, &xb, eq, out, &mut removed);
+                    if removed {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    let (mut xa, mut xb) = (Vec::new(), Vec::new());
+    phm_all(o, &mut xa);
+    phm_all(new, &mut xb);
+    let mut removed = false;
+    diff_lists(&xa, &xb, eq, out, &mut removed);
+    !removed
+}
+
 /// Whether `new` extends `old` with fewer than `limit` changed entries, accumulated in `changes`: a key of `old` that
 /// `new` lacks counts as a change when `removable` allows its removal. Stop at any other removed key or once the
 /// candidate cannot improve the caller's best match.

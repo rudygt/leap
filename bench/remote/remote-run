@@ -228,7 +228,7 @@ vm_ssh "$id" "mkdir -p $jobs && printf '%s\n' '$top' > $jobs/lease"
 # The checkout: the caller's commit pushed to the VM's clone at /home/agent/code/leap, checked out at the caller's
 # path (a worktree of that clone), then the caller's uncommitted changes and untracked files copied over it.
 ref=refs/remote-run/$key
-GIT_SSH_COMMAND="ssh -F $R/ssh/$id" git -C "$repo_top" push -q -f "$id:/home/agent/code/leap" "$sha:$ref"
+vm_push "$id" "$repo_top" "$sha" "$ref"
 vm_ssh "$id" bash -s -- "$top" "$ref" <<'EOF'
 set -euo pipefail
 top=$1 ref=$2

@@ -25,7 +25,8 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 sys.path.insert(0, str(REPO / 'bench/lean-tests'))
 sys.path.insert(0, str(HERE))
-from verdict import MILESTONE, lean_version, milestone_regressions, previous_milestone
+from verdict import MILESTONE, MILESTONE_LIMITS, lean_version, milestone_regressions, previous_milestone
+MILESTONE_ITEMS = {label for label, _ in MILESTONE_LIMITS.values()}
 SPLIT, REPS, HOURS = 3, 4, 3
 # Each cold-build shard's workspace (nightly.sh's, the Lake projects' from nightly-lake.txt).
 WORKSPACES = {'mathlib-compstark': 'projects/CompStark',
@@ -43,7 +44,7 @@ def rows(path):
 
 def failures(out):
     return {(f['part'], f['item']): f['first'] for f in json.loads((out / 'verdict.json').read_text())['failures']
-            if f['item'] and (f['part'] in WORKSPACES or f['part'] in MILESTONE or f['part'] == 'tests' or
+            if f['item'] and (f['part'] in WORKSPACES or (f['part'] in MILESTONE and f['item'] in MILESTONE_ITEMS) or f['part'] == 'tests' or
                               (f['part'] == 'core' and f['item'] not in ('core', 'lean')))}
 
 
@@ -64,6 +65,8 @@ baseline = {}
 def judge(part, item, d):
     """Whether item fails in probe directory d: True, False, or None (no result: the probe did not get to it)."""
     if part in MILESTONE:
+        if part not in baseline:
+            return None
         result = json.loads((d / 'result.json').read_text()) if (d / 'result.json').is_file() else None
         if not result or result.get('exit') != 0:
             return None

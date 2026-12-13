@@ -1,0 +1,51 @@
+13:34-13:47: error(lean.synthInstanceFailed): failed to synthesize instance of type class
+  HAdd Nat String ?m.10
+
+Hint: Type class instance resolution failures can be inspected with the `set_option trace.Meta.synthInstance true` command.
+20:33-20:45: error: Function expected at
+  Nat
+but this term has type
+  Type
+
+Note: Expected a function because this term is being applied to the argument
+  Nat✝
+27:36-27:51: error(lean.unknownIdentifier): Unknown identifier `missingName✝`
+34:35-34:49: error(lean.unknownIdentifier): Unknown identifier `NoSuchType✝`
+41:33-41:45: error(lean.synthInstanceFailed): failed to synthesize instance of type class
+  HAdd Nat String ?m.6
+
+Hint: Type class instance resolution failures can be inspected with the `set_option trace.Meta.synthInstance true` command.
+63:24-63:35: error: Invalid `⟨...⟩` notation: The expected type of this term could not be determined
+70:29-70:42: error(lean.synthInstanceFailed): failed to synthesize instance of type class
+  OfNat String 1
+numerals are polymorphic in Lean, but the numeral `1` cannot be used in a context where the expected type is
+  String
+due to the absence of the instance above
+
+Hint: Type class instance resolution failures can be inspected with the `set_option trace.Meta.synthInstance true` command.
+77:4-77:14: warning: declaration uses `sorry`
+91:32-91:43: error(lean.synthInstanceFailed): failed to synthesize instance of type class
+  OfNat (Sort ?u.10) 1
+numerals are polymorphic in Lean, but the numeral `1` cannot be used in a context where the expected type is
+  Sort ?u.10
+due to the absence of the instance above
+
+Hint: Type class instance resolution failures can be inspected with the `set_option trace.Meta.synthInstance true` command.
+98:38-98:55: error(lean.synthInstanceFailed): failed to synthesize instance of type class
+  OfNat (Sort ?u.4) 2
+numerals are polymorphic in Lean, but the numeral `2` cannot be used in a context where the expected type is
+  Sort ?u.4
+due to the absence of the instance above
+
+Hint: Type class instance resolution failures can be inspected with the `set_option trace.Meta.synthInstance true` command.
+105:24-105:35: error: Type mismatch
+  Type
+has type
+  Type 1
+of sort `Type 2` but is expected to have type
+  Type
+of sort `Type 1`
+113:40-113:59: error: type expected, got
+  (1 : Nat)
+120:38-120:55: error: type expected, got
+  (2 : Nat)

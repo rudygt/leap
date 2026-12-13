@@ -7,7 +7,7 @@
 #                   has its wall time. With STOCK_WALL=1, also stock's wall time on this machine: files/P.stock-wall.json.
 #   guard-P MODULE... the landing guard's build of those modules of project P and the project modules they import,
 #                   unmeasured (no warm-up): OUT/files/P, files/P.log.
-#   full-pss-P      build all of P after its startup alone, for a paired probe of its peak memory and span.
+#   full-memory-P   build all of P after its startup alone, for a paired probe of its peak memory and span.
 #   perf-P          repeat the given guard closure for project P after a warm-up build of it:
 #                   OUT/performance/files/P and its log. Uses the same release build as the landing guard.
 #   rc-check        the elaborator built with lean-rt's `rc-check` feature (elab/target/rc), file-building for each
@@ -60,10 +60,13 @@ case $part in
     file_build "$bin" "$p" "$out/files/$p" "$@"
     ;;
   files-*) files_part "${part#files-}" "$@" ;;
-  full-pss-*)
-    p=${part#full-pss-}
+  full-memory-*)
+    p=${part#full-memory-}
     mkdir -p "$out/files"
     dest=$out/files/$p
+    # Strata's and Veil's stock builds, which their stock environment reads, are this VM's own (as files_part's).
+    case $p in strata|veil) bash "$(dirname "$0")/stock-deps.sh" "$p" > "$out/files/$p.stock-deps.log" 2>&1 ||
+      { echo "build failed: stock's build of $p failed (files/$p.stock-deps.log)" > "$dest.log"; exit 1; } ;; esac
     warm=$(mktemp -d)
     trap 'rm -rf "$warm"' EXIT
     file_build "$bin" "$p" "$warm/$p" --startup-only

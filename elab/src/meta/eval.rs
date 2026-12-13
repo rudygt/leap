@@ -508,7 +508,7 @@ impl Meta {
                         }
                     }
                     E::FVar(x) => {
-                        match self.fvars[x as usize].val.filter(|_| !self.fvars[x as usize].nondep) {
+                        match self.fvar_let_val(x) {
                             Some(v) if self.unfolds_let(x) => {
                                 let has_m = self.st.has_mvar(v);
                                 self.whnf_let_mvar |= has_m;

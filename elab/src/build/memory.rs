@@ -4,8 +4,9 @@
 //! only where the figures need it ([`walks`]): when the tree's memory may be reaching a new peak, and when a module's process has grown since its last walk; and no process's sooner than [`FILE_PSS_INTERVAL`]
 //! after its last walk, or [`FILE_PSS_COST`] times as long as that walk took. A
 //! forked process is charged in full the anonymous pages it still shares with the process it was forked from, so the
-//! tree's total counts a shared page once per process that has it. The build's memory counting each page once is its
-//! cgroup's (`bench/cgroup-anon-peak.py`, validation's `peakMemory`).
+//! tree's total counts a shared page once per process that has it: `memory.json`'s `peakRss`, the processes' resident
+//! memory summed, is not the tree's PSS (`bench/memory-census/peak.py`, which walks every process at every sample). The
+//! build's memory counting each page once is its cgroup's (`bench/cgroup-anon-peak.py`, validation's `peakCgroup`).
 //!
 //! A module's memory is its process's private dirty memory (`Private_Dirty`): the anonymous pages it wrote, fresh or
 //! copied from the zygote, which neither the pages a lane shares with the zygote and its siblings nor how many of them
@@ -59,15 +60,16 @@ impl Memory {
     pub fn total(&self) -> Option<u64> { Some(self.private? + self.workers_private?) }
 }
 
-/// The tree's PSS: the build's process's and its workers'.
-struct TreePss { pss: Option<u64>, workers_pss: Option<u64> }
+/// The tree's resident memory summed over its processes (see the module's documentation): the build's process's and its
+/// workers'.
+struct TreeRss { rss: Option<u64>, workers_rss: Option<u64> }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Process {
     pid: u32,
     name: String,
-    pss: Option<u64>,
+    rss: Option<u64>,
     private: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     shared_vm_with: Option<u32>,
@@ -91,14 +93,14 @@ fn cheap(pid: u32, parent: Option<u32>) -> io::Result<Result<Cheap, Process>> {
             name = String::from_utf8_lossy(role).into_owned();
         }
     }
-    let mut row = Process { pid, name, pss: None, private: None, shared_vm_with: None };
+    let mut row = Process { pid, name, rss: None, private: None, shared_vm_with: None };
     // A vfork child uses the parent's actual mm until exec. Its smaps_rollup describes the very
     // same mappings, even for PSS. A normal fork has a distinct mm and apportions shared pages.
     const PF_FORKNOEXEC: u64 = 0x40;
     if let Some(parent) = parent && flags & PF_FORKNOEXEC != 0 {
         if leap_sys::process::shares_vm(pid, parent)? {
             row.shared_vm_with = Some(parent);
-            row.pss = Some(0);
+            row.rss = Some(0);
             row.private = Some(0);
             return Ok(Err(row));
         }
@@ -160,22 +162,22 @@ fn process(mut c: Cheap, file_pss: &mut FilePss, walk: bool) -> io::Result<Proce
     };
     match rollup {
         Some(r) => {
-            c.row.pss = Some(c.anon + r.file_pss);
+            c.row.rss = Some(c.anon + r.file_pss);
             // Anonymous memory that became resident since the walk is the process's own.
             c.row.private = Some((r.private + c.anon).saturating_sub(r.anon));
         }
-        None => c.row.pss = Some(c.anon + c.file_rss),
+        None => c.row.rss = Some(c.anon + c.file_rss),
     }
     Ok(c.row)
 }
 
-fn capture(root: u32, file_pss: &mut FilePss, module: bool) -> (Memory, TreePss, Vec<Process>) {
+fn capture(root: u32, file_pss: &mut FilePss, module: bool) -> (Memory, TreeRss, Vec<Process>) {
     let mut seen = BTreeSet::from([root]);
     let mut todo = vec![(root, None)];
     let mut processes = Vec::new();
     let mut read = Vec::new();
     let failed = |pid, e: io::Error| (!matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)))
-        .then(|| Process { pid, name: e.to_string(), pss: None, private: None, shared_vm_with: None });
+        .then(|| Process { pid, name: e.to_string(), rss: None, private: None, shared_vm_with: None });
     while let Some((pid, parent)) = todo.pop() {
         if let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) {
             for task in tasks.flatten() {
@@ -203,16 +205,16 @@ fn capture(root: u32, file_pss: &mut FilePss, module: bool) -> (Memory, TreePss,
     let of_root = |f: fn(&Process) -> Option<u64>| processes.iter().find(|p| p.pid == root).and_then(f);
     let of_workers = |f: fn(&Process) -> Option<u64>| processes.iter().filter(|p| p.pid != root).map(f).sum();
     let memory = Memory { private: of_root(|p| p.private), workers_private: of_workers(|p| p.private) };
-    let tree = TreePss { pss: of_root(|p| p.pss), workers_pss: of_workers(|p| p.pss) };
+    let tree = TreeRss { rss: of_root(|p| p.rss), workers_rss: of_workers(|p| p.rss) };
     (memory, tree, processes)
 }
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Peaks {
-    peak_pss: Option<u64>,
-    parent_peak_pss: u64,
-    workers_peak_pss: u64,
+    peak_rss: Option<u64>,
+    parent_peak_rss: u64,
+    workers_peak_rss: u64,
     peak_module: Option<String>,
     peak_sample: u64,
     peak_pid: u32,
@@ -225,16 +227,16 @@ struct Peaks {
 
 impl Peaks {
     fn observe(&mut self, parent: u64, workers: u64, module: &Option<String>, pid: u32, sample: u64) -> bool {
-        let previous = (self.peak_pss, self.parent_peak_pss, self.workers_peak_pss);
-        self.parent_peak_pss = self.parent_peak_pss.max(parent);
-        self.workers_peak_pss = self.workers_peak_pss.max(workers);
-        if self.peak_pss.is_none_or(|peak| parent + workers > peak) {
-            self.peak_pss = Some(parent + workers);
+        let previous = (self.peak_rss, self.parent_peak_rss, self.workers_peak_rss);
+        self.parent_peak_rss = self.parent_peak_rss.max(parent);
+        self.workers_peak_rss = self.workers_peak_rss.max(workers);
+        if self.peak_rss.is_none_or(|peak| parent + workers > peak) {
+            self.peak_rss = Some(parent + workers);
             self.peak_module.clone_from(module);
             self.peak_pid = pid;
             self.peak_sample = sample;
         }
-        previous != (self.peak_pss, self.parent_peak_pss, self.workers_peak_pss)
+        previous != (self.peak_rss, self.parent_peak_rss, self.workers_peak_rss)
     }
 }
 
@@ -270,16 +272,16 @@ impl Recorder {
         self.peaks.smaps_walk_seconds += (self.file_pss.walk_time - walks.1).as_secs_f64();
         self.sequence += 1;
         let sample = self.sequence;
-        let pss = tree.pss.zip(tree.workers_pss).map(|(p, w)| p + w);
+        let rss = tree.rss.zip(tree.workers_rss).map(|(p, w)| p + w);
         let row = serde_json::json!({"sample":sample,"elapsedMillis":self.start.elapsed().as_millis(),"module":self.module,
-            "rootPid":pid,"pss":pss,"private":memory.total(),"processes":processes});
+            "rootPid":pid,"rss":rss,"private":memory.total(),"processes":processes});
         let mut line = row.to_string();
         line.push('\n');
         self.trace.write_all(line.as_bytes()).expect("write memory sample");
         if let Some(private) = memory.total() {
             self.module_peak = Some(self.module_peak.unwrap_or(0).max(private));
         }
-        if let (Some(parent), Some(workers)) = (tree.pss, tree.workers_pss)
+        if let (Some(parent), Some(workers)) = (tree.rss, tree.workers_rss)
             && self.peaks.observe(parent, workers, &self.module, pid, sample)
         {
             self.save(None);
@@ -405,7 +407,7 @@ mod tests {
     /// one it walked long enough ago; neither sooner than the process's interval.
     #[test]
     fn periodic_samples_walk_a_module_after_growth_and_a_tree_now_and_then() {
-        let c = |anon: u64| Cheap { row: Process { pid: 7, name: String::new(), pss: None, private: None, shared_vm_with: None }, anon, file_rss: 0 };
+        let c = |anon: u64| Cheap { row: Process { pid: 7, name: String::new(), rss: None, private: None, shared_vm_with: None }, anon, file_rss: 0 };
         let (module, tree) = (true, false);
         let mut file_pss = FilePss::default();
         assert!(walks(&file_pss, &c(0), module));
@@ -430,7 +432,7 @@ mod tests {
         assert!(peaks.observe(100, 20, &Some("first".into()), 101, 7));
         assert!(peaks.observe(50, 60, &Some("second".into()), 101, 8));
         assert!(!peaks.observe(50, 60, &None, 102, 1));
-        assert_eq!((peaks.peak_pss, peaks.parent_peak_pss, peaks.workers_peak_pss), (Some(120), 100, 60));
+        assert_eq!((peaks.peak_rss, peaks.parent_peak_rss, peaks.workers_peak_rss), (Some(120), 100, 60));
         assert_eq!((peaks.peak_module.as_deref(), peaks.peak_pid, peaks.peak_sample), (Some("first"), 101, 7));
     }
 
@@ -492,7 +494,7 @@ mod tests {
             wait_child_or_fail(&mut child, CHILD_TIMEOUT);
             let row = row.unwrap();
             assert_eq!(row.shared_vm_with, shared.then_some(parent));
-            assert_eq!(row.pss.unwrap() == 0, shared);
+            assert_eq!(row.rss.unwrap() == 0, shared);
             assert_eq!(row.private.unwrap() == 0, shared);
         }
     }

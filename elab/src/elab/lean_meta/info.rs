@@ -339,9 +339,96 @@ impl Conv {
         if self.live {
             return Ok(boundary::lean_expr(&mut rt.host, e));
         }
+        self.expr_rec(rt, e, 0)
+    }
+
+    fn expr_rec<C: Core>(&mut self, rt: &mut Rt<H<C>>, e: Expr, depth: u32) -> R<Obj<lean::Expr>> {
         if let Some(o) = self.exprs.get(&e.0) {
             return Ok(o.clone());
         }
+        let lasting = rt.elab().m.st_ref().ex.is_lasting(e);
+        if lasting && let Some(o) = rt.host.info_lasting_exprs.get(&e.0) {
+            let o = o.clone();
+            self.exprs.insert(e.0, o.clone());
+            return Ok(o);
+        }
+        if depth >= 512 {
+            return self.expr_iter(rt, e);
+        }
+        use super::terms::constructors::{mk_app, mk_binding, mk_const, mk_fvar, mk_let, mk_mvar, mk_sort};
+        use super::terms::{mk_bvar, mk_mdata, mk_proj};
+        let n = rt.elab().m.st_ref().get(e);
+        let o = match n {
+            E::BVar(j) => mk_bvar(rt, j as usize)?,
+            E::FVar(i) => mk_fvar(self.fvar(rt, i)),
+            E::MVar(m) => mk_mvar(self.mvar(rt, m)),
+            E::Sort(l) => {
+                let l = self.level(rt, l)?;
+                mk_sort(rt, l)?
+            }
+            E::Const(c, us) => {
+                let c = syntax::lean_name_owned(&mut rt.host, c);
+                let us = self.levels(rt, us)?;
+                mk_const(rt, c, us)?
+            }
+            E::Nat(k) => {
+                let l = typed(handles::literal(&mut rt.host, e, n))?;
+                let data = lean_rt::name::mix_hash(3, k) as u32 as u64;
+                Obj::<lean::Expr>::lit_impl(data, l)
+            }
+            E::BigNat(i) => {
+                let k = rt.elab().m.st_ref().ex.bignats[i as usize].iter_u64_digits().next().unwrap_or(0);
+                let l = typed(handles::literal(&mut rt.host, e, n))?;
+                let data = lean_rt::name::mix_hash(3, k) as u32 as u64;
+                Obj::<lean::Expr>::lit_impl(data, l)
+            }
+            E::Str(i) => {
+                let sh = lean_rt::name::string_hash(rt.elab().m.st_ref().ex.strs[i as usize].as_bytes());
+                let l = typed(handles::literal(&mut rt.host, e, n))?;
+                let data = lean_rt::name::mix_hash(3, sh) as u32 as u64;
+                Obj::<lean::Expr>::lit_impl(data, l)
+            }
+            E::App(f, a) => {
+                let f = self.expr_rec(rt, f, depth + 1)?;
+                let a = self.expr_rec(rt, a, depth + 1)?;
+                mk_app(rt, f, a)?
+            }
+            E::Lam(y, bi, t, b) | E::Pi(y, bi, t, b) => {
+                let t = self.expr_rec(rt, t, depth + 1)?;
+                let b = self.expr_rec(rt, b, depth + 1)?;
+                let y = syntax::lean_name_owned(&mut rt.host, y);
+                let bi = handles::bi_byte(bi) as u8;
+                mk_binding(rt, if matches!(n, E::Lam(..)) { 6 } else { 7 }, y, t, b, bi)?
+            }
+            E::Let(y, t, v, b, nondep) => {
+                let t = self.expr_rec(rt, t, depth + 1)?;
+                let v = self.expr_rec(rt, v, depth + 1)?;
+                let b = self.expr_rec(rt, b, depth + 1)?;
+                let y = syntax::lean_name_owned(&mut rt.host, y);
+                mk_let(rt, y, t, v, b, nondep)?
+            }
+            E::MData(kv, y) => {
+                let y = self.expr_rec(rt, y, depth + 1)?;
+                let kv = typed(handles::kvmap(&mut rt.host, kv))?;
+                mk_mdata(rt, kv, y)?
+            }
+            E::Proj(s, j, y) => {
+                let y = self.expr_rec(rt, y, depth + 1)?;
+                let s = syntax::lean_name_owned(&mut rt.host, s);
+                let index = handles::projection_index(&mut rt.host, j);
+                mk_proj(rt, s, typed(index)?, y)?
+            }
+        };
+        if lasting {
+            rt.host.info_lasting_exprs.insert(e.0, o.clone());
+        }
+        self.exprs.insert(e.0, o.clone());
+        Ok(o)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn expr_iter<C: Core>(&mut self, rt: &mut Rt<H<C>>, e: Expr) -> R<Obj<lean::Expr>> {
         use super::terms::constructors::{mk_app, mk_binding, mk_const, mk_fvar, mk_let, mk_mvar, mk_sort};
         use super::terms::{mk_bvar, mk_mdata, mk_proj};
         let mut stack: smallvec::SmallVec<[(Expr, bool); 16]> = smallvec::smallvec![(e, false)];

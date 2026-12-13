@@ -409,6 +409,63 @@ impl<C: Core> Elab<C> {
         cfg
     }
 
+    /// Elaborate the identifier, binders, optional type, and value of a `let_id_decl` in the current local context.
+    fn elab_let_id_decl_tv(&mut self, d: &Syntax, nondep: bool, postpone_value: bool) -> R<(Name, Syntax, Expr, Expr, Vec<Syntax>, Syntax)> {
+        let id_stx = d.arg(0);
+        // `let _ := …` gets a fresh inaccessible identifier. A missing name denotes `this` with the hygiene of the
+        // declaration (`HygieneInfo.mkIdent`).
+        let ident = id_stx.arg(0);
+        let id = match ident.ident_name() {
+            Some(n) => n,
+            None if ident.kind() == self.k.hole => self.macro_scoped("x"),
+            None if ident.kind() == self.k.hygiene_info && let Some(n) = ident.arg(0).ident_name() => {
+                let (_, scopes) = self.split_macro_scopes(n);
+                let this = self.m.n("this");
+                self.review(this, scopes)
+            }
+            None => self.m.n("this"),
+        };
+        let binders: Vec<Syntax> = d.arg(1).args().to_vec();
+        // `expandOptType id optType`.
+        let ty_stx = if d.arg(2).nargs() > 0 { d.arg(2).arg(0).arg(1) } else { self.hole_from(&id_stx) };
+        let val_stx = d.arg(4);
+        let saved = self.m.lctx();
+        let r = self.elab_binders_ex_then(&binders, |me, xs| {
+            // A grouped binder has one syntax per variable after elaboration.
+            let (binder_infos, xs): (Vec<_>, Vec<_>) = if postpone_value {
+                xs.into_iter().unzip()
+            } else {
+                (Vec::new(), xs.into_iter().map(|(_, x)| x).collect())
+            };
+            let ty = me.with_synthesize_as(super::Postpone::Partial, |me| me.elab_type(&ty_stx))?;
+            me.register_level_error(ty, &ty_stx, if nondep { crate::meta::LevelErrorSite::Have } else { crate::meta::LevelErrorSite::Let });
+            me.register_let_type_error(ty, &ty_stx, nondep);
+            if postpone_value {
+                let ty = me.m.mk_forall(&xs, ty)?;
+                let val = me.m.new_mvar(ty, crate::meta::MKind::Natural);
+                return Ok((ty, val, binder_infos));
+            }
+            let original = me.m.lctx();
+            let clean = me.m.cleanup_lctx_types(original, saved);
+            let (body_ty, body_binders) = if clean == original {
+                (ty, std::borrow::Cow::Borrowed(xs.as_slice()))
+            } else {
+                let ty = me.m.fvars_in_context(clean, ty);
+                let binders = xs.iter().map(|&x| me.m.fvars_in_context(clean, x)).collect();
+                (ty, std::borrow::Cow::Owned(binders))
+            };
+            me.m.set_lctx(clean);
+            let val = me.elab_ensuring(&val_stx, Some(body_ty)).and_then(|val| me.m.mk_lambda(&body_binders, val));
+            me.m.set_lctx(original);
+            let val = val?;
+            let ty = me.m.mk_forall(&xs, ty)?;
+            Ok((ty, val, binder_infos))
+        });
+        self.m.set_lctx(saved);
+        let (ty, val, binder_infos) = r?;
+        Ok((id, id_stx, ty, val, binder_infos, val_stx))
+    }
+
     /// Lean's `elabLetDeclCore`: a `let`-like declaration under the configuration `init` of its syntax kind (`have`
     /// is nondependent, `let_delayed` postpones the value, `letI` inlines it, ...) updated by its `letConfig`.
     pub fn elab_let(&mut self, stx: &Syntax, expected: Option<Expr>, init: LetConfig) -> R<Expr> {
@@ -472,66 +529,17 @@ impl<C: Core> Elab<C> {
         if d.kind() != self.k.let_id_decl {
             return err("unsupported let declaration");
         }
-        let id_stx = d.arg(0);
-        // `let _ := …` gets a fresh inaccessible identifier. A missing name denotes `this` with the hygiene of the
-        // declaration (`HygieneInfo.mkIdent`).
-        let ident = id_stx.arg(0);
-        let id = match ident.ident_name() {
-            Some(n) => n,
-            None if ident.kind() == self.k.hole => self.macro_scoped("x"),
-            None if ident.kind() == self.k.hygiene_info && let Some(n) = ident.arg(0).ident_name() => {
-                let (_, scopes) = self.split_macro_scopes(n);
-                let this = self.m.n("this");
-                self.review(this, scopes)
-            }
-            None => self.m.n("this"),
-        };
         if cfg.generalize {
             if postpone_value {
                 return err("`+postponeValue` and `+generalize` are incompatible");
             }
             self.try_postpone_if_none_or_mvar(expected)?;
         }
-        let binders: Vec<Syntax> = d.arg(1).args().to_vec();
-        // `expandOptType id optType`.
-        let ty_stx = if d.arg(2).nargs() > 0 { d.arg(2).arg(0).arg(1) } else { self.hole_from(&id_stx) };
-        let val_stx = d.arg(4);
         let saved = self.m.lctx();
-        let (ty, val, binder_infos) = {
-            let r = self.elab_binders_ex_then(&binders, |me, xs| {
-                // A grouped binder has one syntax per variable after elaboration.
-                let (binder_infos, xs): (Vec<_>, Vec<_>) = if postpone_value {
-                    xs.into_iter().unzip()
-                } else {
-                    (Vec::new(), xs.into_iter().map(|(_, x)| x).collect())
-                };
-                let ty = me.with_synthesize_as(super::Postpone::Partial, |me| me.elab_type(&ty_stx))?;
-                me.register_level_error(ty, &ty_stx, if nondep { crate::meta::LevelErrorSite::Have } else { crate::meta::LevelErrorSite::Let });
-                me.register_let_type_error(ty, &ty_stx, nondep);
-                if postpone_value {
-                    let ty = me.m.mk_forall(&xs, ty)?;
-                    let val = me.m.new_mvar(ty, crate::meta::MKind::Natural);
-                    return Ok((ty, val, binder_infos));
-                }
-                let original = me.m.lctx();
-                let clean = me.m.cleanup_lctx_types(original, saved);
-                let (body_ty, body_binders) = if clean == original {
-                    (ty, std::borrow::Cow::Borrowed(xs.as_slice()))
-                } else {
-                    let ty = me.m.fvars_in_context(clean, ty);
-                    let binders = xs.iter().map(|&x| me.m.fvars_in_context(clean, x)).collect();
-                    (ty, std::borrow::Cow::Owned(binders))
-                };
-                me.m.set_lctx(clean);
-                let val = me.elab_ensuring(&val_stx, Some(body_ty)).and_then(|val| me.m.mk_lambda(&body_binders, val));
-                me.m.set_lctx(original);
-                let val = val?;
-                let ty = me.m.mk_forall(&xs, ty)?;
-                Ok((ty, val, binder_infos))
-            });
-            self.m.set_lctx(saved);
-            r?
-        };
+        let (id, id_stx, ty, val, binder_infos, val_stx) = self.elab_let_id_decl_tv(&d, nondep, postpone_value)?;
+        let saved_scope = self.command_scope;
+        let saved_ref = self.reference.clone();
+        let saved_depth = self.depth;
         let r = (|| {
             let x = self.m.push_binder(id, ty, Some(val), BI::Default, nondep);
             if id_stx.arg(0).is_ident() {
@@ -539,6 +547,105 @@ impl<C: Core> Elab<C> {
             }
             let xid = self.m.fvar_id(x);
             let Some(h) = cfg.eq.clone() else {
+                if !postpone_value && !cfg.generalize && !cfg.zeta && !self.in_pattern && !self.trace {
+                    // Flatten consecutive synthetic plain `let`/`have` chains into a single `mk_let_fvars`
+                    // call and a single `ensure_has_type`/`instantiate_mvars` pass (O(N) instead of O(N^2)).
+                    let mut ids: Vec<u32> = vec![xid];
+                    let mut cur_body = body;
+                    let mut last_checked_et = expected.map(|et| self.m.instantiate_mvars(et));
+                    let mut early_body: Option<Expr> = None;
+                    loop {
+                        let next_init = if cur_body.kind() == self.k.let_ {
+                            LetConfig::default()
+                        } else if cur_body.kind() == self.k.have_ {
+                            LetConfig { nondep: true, ..Default::default() }
+                        } else {
+                            break;
+                        };
+                        if self.info.enabled && cur_body.head_pos_canonical().is_some() {
+                            break;
+                        }
+                        let (next_cfg, next_decl_idx) = if cur_body.arg(1).kind() == self.k.let_config {
+                            (self.mk_let_config(&cur_body.arg(1), next_init), 2)
+                        } else {
+                            (next_init, 1)
+                        };
+                        if next_cfg.postpone_value
+                            || next_cfg.generalize
+                            || next_cfg.zeta
+                            || next_cfg.eq.is_some()
+                            || next_cfg.used_only != cfg.used_only
+                        {
+                            break;
+                        }
+                        let next_d = cur_body.arg(next_decl_idx).arg(0);
+                        if next_d.kind() != self.k.let_id_decl {
+                            break;
+                        }
+                        if self.lean_meta_expand_dependency_macro(&cur_body).is_some() {
+                            break;
+                        }
+                        if let Some(et) = expected
+                            && self.m.st_ref().has_mvar(et)
+                        {
+                            let et_inst = self.m.instantiate_mvars(et);
+                            if Some(et_inst) != last_checked_et {
+                                if self.annotation(self.m.k().no_implicit_lambda, et_inst).is_none() {
+                                    let et_w = self.m.whnf_forall(et_inst)?;
+                                    if matches!(self.m.st_ref().get(et_w), E::Pi(_, BI::Implicit | BI::Inst, _, _)) {
+                                        break;
+                                    }
+                                }
+                                last_checked_et = Some(et_inst);
+                            }
+                        }
+                        let step_scope = self.fresh_macro_scope();
+                        self.command_scope = step_scope;
+                        if cur_body.head_pos().is_some() {
+                            self.replace_ref(cur_body.clone());
+                        }
+                        if self.check_deprecated {
+                            self.check_deprecated_syntax(&cur_body)?;
+                        }
+                        self.record_term_macro(&cur_body)?;
+                        if !self.m.tick() {
+                            return Err(self.m.limit_error("elaborator"));
+                        }
+                        self.depth += 1;
+                        let needs_save = self.may_postpone && (next_d.arg(1).nargs() > 0 || next_d.arg(2).nargs() > 0);
+                        let step_saved = needs_save.then(|| self.save_elab());
+                        match self.elab_let_id_decl_tv(&next_d, next_cfg.nondep, false) {
+                            Ok((nid, nid_stx, nty, nval, _, _)) => {
+                                let nx = self.m.push_binder(nid, nty, Some(nval), BI::Default, next_cfg.nondep);
+                                if nid_stx.arg(0).is_ident() {
+                                    self.add_local_var_info(&nid_stx.arg(0), nx);
+                                }
+                                ids.push(self.m.fvar_id(nx));
+                                cur_body = cur_body.arg(next_decl_idx + 2);
+                            }
+                            Err(ex) if ex.is_postpone() && self.may_postpone => {
+                                if let Some(s) = &step_saved {
+                                    self.restore_elab(s);
+                                }
+                                early_body = Some(self.postpone_elab(&cur_body, expected)?);
+                                break;
+                            }
+                            Err(ex) if (ex.is_error() || ex.is_abort_term()) && self.err_to_sorry => {
+                                early_body = Some(self.exception_to_sorry(ex, expected)?);
+                                break;
+                            }
+                            Err(ex) => return Err(ex),
+                        }
+                    }
+                    let b = match early_body {
+                        Some(b) => self.m.instantiate_mvars(b),
+                        None => {
+                            let b = self.elab_ensuring(&cur_body, expected)?;
+                            self.m.instantiate_mvars(b)
+                        }
+                    };
+                    return self.m.mk_let_fvars(&ids, b, cfg.used_only);
+                }
                 let b = self.elab_let_body(&body, expected, &cfg, x, val)?;
                 if cfg.zeta {
                     let b = self.m.elim_mvar_deps(&[xid], b)?;
@@ -568,6 +675,9 @@ impl<C: Core> Elab<C> {
             self.m.mk_let_fvars(&ids, b, cfg.used_only)
         })();
         self.m.set_lctx(saved);
+        self.command_scope = saved_scope;
+        self.reference = saved_ref;
+        self.depth = saved_depth;
         let r = r?;
         if postpone_value {
             // The value at the binders (`forallBoundedTelescope` with annotations cleaned up), then unified with the

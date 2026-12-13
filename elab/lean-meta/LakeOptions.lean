@@ -6,6 +6,8 @@ import Lake
 
 open Lean Lake
 
+namespace Leap.LakeOptions
+
 /-- The configuration Lake loads the workspace in the current directory with, with the toolchain installed at
 `installPath`. -/
 unsafe def loadConfigHere (installPath : String) : IO LoadConfig := do
@@ -400,7 +402,7 @@ date for stock Lean of GITHASH, with their paths, in the file OUT (`stock`);
 `leap-lake-options script PACKAGE NAME PREFIX ARG…`: package PACKAGE's script NAME run with the ARGs (`script`);
 `leap-lake-options update PREFIX PACKAGE…`: `lake update` of the PACKAGEs, or of all (`update`). PREFIX is the
 toolchain's installation. -/
-unsafe def main : List String → IO Unit
+unsafe def runMain : List String → IO Unit
   | ["options", targetList, installPath] => do options (← loadWorkspaceHere installPath) targetList
   | "meta" :: out :: installPath :: keep :: nativesSysroot :: nativesOut :: specs => do
       workspaceMeta (← loadWorkspaceHere installPath) out keep nativesSysroot nativesOut specs
@@ -414,3 +416,8 @@ unsafe def main : List String → IO Unit
       "expected `options TARGETS PREFIX`, `plan OUT PREFIX KEEP TARGET…`, `natives LIBRARIES OUT PREFIX`, " ++
       "`custom-targets TARGETS PREFIX`, `stock MODULES OUT PREFIX GITHASH`, `driver KIND OUT PREFIX`, " ++
       "`script PACKAGE NAME PREFIX ARG…` or `update PREFIX PACKAGE…`"
+
+end Leap.LakeOptions
+
+unsafe def main (args : List String) : IO Unit :=
+  Leap.LakeOptions.runMain args

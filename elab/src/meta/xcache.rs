@@ -373,10 +373,11 @@ impl Meta {
             if fv {
                 let decl_id = if self.st.fvar_alias.is_empty() { i } else { self.local_fvar(self.lctx, i).unwrap_or(i) };
                 let d = &self.fvars[decl_id as usize];
-                let (ty, val, bi) = (d.ty, d.val, d.bi);
-                if alpha && val.is_some() {
+                let (ty, has_val, bi) = (d.ty, d.val.is_some(), d.bi);
+                if alpha && has_val {
                     return None;
                 }
+                let val = if has_val { self.fvar_val(decl_id) } else { None };
                 let ty = self.instantiate_mvars(ty);
                 if alpha && self.st.ex.has_any_mvar(ty) {
                     return None;

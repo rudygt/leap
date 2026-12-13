@@ -26,6 +26,7 @@ mod lcnf_simp;
 mod lcnf_specialize;
 mod lcnf_to_lcnf;
 mod lcnf_types;
+mod lcnf_worklists;
 mod config;
 mod grind;
 mod discr_tree;
@@ -167,6 +168,9 @@ pub struct MetaHost<C: Core> {
     ident_raws: Box<[(u32, Option<Obj<lean_rt::views::SubstringRaw>>)]>,
     /// The current module's text (a persistent Lean string), which source information spans.
     source: Obj<lean_rt::view::Str>,
+    /// A native text found equal to `source` (the parser view's), with the `source` it was compared with: syntax in
+    /// expression metadata over the module's text shares these instead of copying the text at each conversion.
+    source_text: Option<(std::rc::Rc<str>, Obj<lean_rt::view::Str>)>,
     diagnostic_file: Option<Obj<messages::DiagnosticFile>>,
     /// The LeapMeta functions building Lean's info trees, and the number of info tree conversions so far.
     /// The term primitives' Lean functions, resolved at load.
@@ -839,7 +843,9 @@ impl LiveEnvironment {
         env::swap_checkpoint_extensions(&mut rt.host.exts, &mut view);
         let records = RECORDS.with(|r| r.replace(self.records.clone()));
         rt.host.swapped_env_depth += 1;
+        let live_reads = std::mem::replace(&mut rt.host.exts.live_reads, true);
         let out = f(rt);
+        rt.host.exts.live_reads = live_reads;
         rt.host.swapped_env_depth -= 1;
         RECORDS.with(|r| r.replace(records));
         env::swap_checkpoint_extensions(&mut rt.host.exts, &mut view);
@@ -2070,7 +2076,7 @@ struct PackedSection {
 
 struct StartupPack {
     key: [u8; 32],
-    base: usize,
+    range: lean_rt::region::RegionRange,
     entries: FxHashMap<[u8; 32], PackedSection>,
 }
 
@@ -2083,7 +2089,7 @@ fn lookup_startup_pack(hash: &[u8; 32]) -> Option<(lean_rt::region::Region, [usi
         let guard = cell.borrow();
         let pack = guard.as_ref()?;
         let entry = pack.entries.get(hash)?;
-        let reg = lean_rt::region::packed_region(pack.base + entry.offset, entry.size, entry.root_rel, hash)?;
+        let reg = lean_rt::region::packed_region(pack.range.begin() + entry.offset, entry.size, entry.root_rel, hash)?;
         Some((reg, entry.parts_rel))
     })
 }
@@ -2153,10 +2159,14 @@ fn write_startup_pack_if_missing(raw: Vec<([u8; 32], std::path::PathBuf, usize, 
         planned.push((hash, path, off, len, cursor));
         cursor += len.next_multiple_of(4096);
     }
+    crate::build::startup_files::cache_written();
     let pack_tmp = dir.join(format!("{stem}.pack.tmp.{}", std::process::id()));
     let idx_tmp = dir.join(format!("{stem}.idx.tmp.{}", std::process::id()));
     let out_file = std::fs::File::create(&pack_tmp).ok()?;
-    let mut writer = std::io::BufWriter::with_capacity(4 << 20, out_file);
+    // Cap individual write(2) calls at 64 KiB so filesystems with large folios (e.g. ext4 on Linux 7.0)
+    // do not allocate 1-2 MiB folios in the page cache that inflate subsequent `MADV_RANDOM` mmap PSS.
+    const WRITE_CHUNK: usize = 64 << 10;
+    let mut writer = std::io::BufWriter::with_capacity(WRITE_CHUNK, out_file);
     let mut entries: Vec<([u8; 32], PackedSection)> = Vec::with_capacity(planned.len());
     let mut written = 0usize;
     let zeros = [0u8; 4096];
@@ -2180,7 +2190,10 @@ fn write_startup_pack_if_missing(raw: Vec<([u8; 32], std::path::PathBuf, usize, 
                 }
                 written = pack_off;
             }
-            if writer.write_all(&buf).is_err() { let _ = std::fs::remove_file(&pack_tmp); return None; }
+            // Chunk writes so `BufWriter::write_all` never bypasses the 64 KiB buffer on large sections.
+            for part in buf.chunks(WRITE_CHUNK) {
+                if writer.write_all(part).is_err() { let _ = std::fs::remove_file(&pack_tmp); return None; }
+            }
             written += buf.len();
             let aligned = buf.len().next_multiple_of(4096);
             if aligned > buf.len() {
@@ -2311,9 +2324,9 @@ fn prepare_startup_pack(roots: &[String]) -> bool {
         if stored_key != key || pack_len == 0 { return None; }
         let file = std::fs::File::open(&pack_path).ok()?;
         if file.metadata().ok()?.len() as usize != pack_len { return None; }
-        let base = lean_rt::region::map_pack_readonly(&file, STARTUP_PACK_BASE, pack_len).ok()?;
+        let range = lean_rt::region::map_pack_readonly(&file, STARTUP_PACK_BASE, pack_len).ok()?;
         let _ = file.set_modified(std::time::SystemTime::now());
-        Some(StartupPack { key, base, entries: entries.into_iter().collect() })
+        Some(StartupPack { key, range, entries: entries.into_iter().collect() })
     };
     if let Some(pack) = try_load() {
         STARTUP_PACK.with(|cell| *cell.borrow_mut() = Some(pack));
@@ -2345,6 +2358,7 @@ fn load_rt<C: Core>(images: Images, shared: Option<lean_rt::interp::SharedImport
         name_memo: vec![(0, crate::name::Name::ANON); 1 << syntax::NAME_MEMO_BITS].into_boxed_slice(),
         ident_raws: vec![(0, None); 1 << syntax::NAME_MEMO_BITS].into_boxed_slice(),
         source: persistent_source(""),
+        source_text: None,
         diagnostic_file: None,
         term_fns: None,
         info_epoch: 0,
@@ -3515,6 +3529,11 @@ pub fn release_image_pages<C: Core>(e: &mut Elab<C>) {
     if let Some(range) = env::zygote_pack_used_range() {
         range.release_pages();
     }
+    STARTUP_PACK.with(|cell| {
+        if let Some(pack) = cell.borrow().as_ref() {
+            pack.range.release_pages();
+        }
+    });
 }
 
 /// A process forked from the build's zygote: record what it learns about the runtime's functions (`lean_rt::learned`).
@@ -3560,10 +3579,14 @@ pub type Learned = (Vec<lean_rt::learned::Learned>, Vec<(usize, u32)>);
 /// and resolved slots the processes forked next inherit. Returns the declarations added, the functions prepared and the
 /// slots resolved. An address a process kept is in an image or build region present at its fork
 /// ([`note_inherited_images`]), which is mapped here at the same address: the zygote never unmaps either, as images and
-/// build regions are only released with `MADV_DONTNEED`.
+/// build regions are only released with `MADV_DONTNEED`. A row whose address is in none of this process's images and
+/// build regions is another process tree's (a learned file left from an earlier build): it is taken by its name alone.
 pub fn absorb_learned<C: Core>(e: &mut Elab<C>, learned: &[lean_rt::learned::Learned], slots: &[(usize, u32)]) -> (usize, usize, usize) {
     let Some(mut meta) = Meta::enter(e) else { return (0, 0, 0) };
-    let (added, prepared) = meta.rt.absorb(learned);
+    let regions: Vec<(usize, usize)> = meta.rt.host.exts.mapped_build_regions().iter().map(|r| (r.begin, r.size)).collect();
+    let ranges = inherited_ranges(meta.rt.host.im.modules(), &regions);
+    let learned: Vec<_> = learned.iter().map(|(n, a, c)| (n.clone(), inherited_address(&ranges, *a), *c)).collect();
+    let (added, prepared) = meta.rt.absorb(&learned);
     (added, prepared, meta.rt.absorb_slots(slots))
 }
 
@@ -5381,6 +5404,13 @@ impl<C: Core> Meta<C> {
 }
 
 impl<C: Core> Elab<C> {
+    /// At the end of a command, before its records are the module's: the record layers its frames selected
+    /// (`layers::restore_frame_selection`).
+    pub(super) fn restore_frame_selection(&mut self) {
+        let Some(mut meta) = Meta::enter(self) else { return };
+        layers::restore_frame_selection(&mut meta.rt).expect("the frames' record layers are selected again");
+    }
+
     /// A native realization completed for Lean code adds its constants to the caller's environment together.
     pub(super) fn bind_native_realization(&mut self, made: &[Name]) {
         if made.is_empty() { return; }
@@ -6030,6 +6060,7 @@ impl<C: Core> Elab<C> {
         for r in recs {
             let rec = crate::record::Record::from_json(&mut self.m.st().names, &crate::json::J::parse(&r.record))
                 .map_err(|e| crate::meta::Ex::error(format!("meta layer: a record {}: {e}", r.record)))?;
+            self.take_lean_structural_info(&rec, &r.entries)?;
             match rec {
                 crate::record::Record::Tag(crate::record::Tag::Namespace, n) => self.register_namespace(n)?,
                 rec => {
@@ -6121,6 +6152,37 @@ impl<C: Core> Elab<C> {
             }
         }
         (spliced, removed_dups)
+    }
+
+    /// The equation info of a function Lean code defined by structural recursion (`registerEqnsInfo`'s
+    /// `Structural.eqnInfoExt` entry, which record `r` carries in `entries`), registered for the native equation
+    /// generators as the native elaborator registers its own definitions': their equations split the pre-definition
+    /// as Lean's `mkEqns` does.
+    fn take_lean_structural_info(&mut self, r: &crate::record::Record, entries: &Obj<lean_rt::view::Array<Any>>) -> R<()> {
+        use lean_rt::view::Prod;
+        use lean_rt::views as lean;
+        let crate::record::Record::StructuralRec { name, .. } = *r else { return Ok(()) };
+        if self.m.structural_info(name).is_some() {
+            return Ok(());
+        }
+        let bad = |e: String| crate::meta::Ex::error(format!("meta layer: {e}"));
+        let mut meta = Meta::enter(self).ok_or_else(|| bad("equation info without the meta layer".into()))?;
+        let h = &mut meta.rt.host;
+        let mut found = None;
+        for entry in entries.borrow().iter() {
+            if name_string(entry.field(0).downcast::<lean_rt::views::Name>().map_err(bad)?) != "Lean.Elab.Structural.eqnInfoExt" {
+                continue;
+            }
+            let e = entry.field(1).downcast::<Prod<lean::Name, lean::StructuralEqnInfo>>().map_err(bad)?;
+            let (n, info) = stock::structural_eqn_entry(h, e, u32::MAX).map_err(bad)?;
+            if n == name { found = Some(info); }
+        }
+        drop(meta);
+        let Some(info) = found else {
+            return err(format!("meta layer: the record of {} carries no Structural.eqnInfoExt entry", self.m.st_ref().names.display(name)));
+        };
+        self.m.register_structural_eqn(name, info);
+        Ok(())
     }
 
     /// Take up record `r` of Lean code with its `RecordEntry`s `entries`: in force natively, and logged for the module

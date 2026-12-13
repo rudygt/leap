@@ -1,6 +1,25 @@
 # leap
 
-The idea space for an alternative Lean toolchain stack: better performance and features Lean does not have. This repository maps the possibilities, collects references, and holds the prototypes that test ideas against real workloads.
+Leap is a Lean 4 toolchain written in Rust. Run `leap build` in an existing Lake project without changing its `lean-toolchain` or replacing your Lean installation.
+
+## Install
+
+The preview runs on **Linux x86-64 with AVX2**. You need `curl`, `tar`, `sha256sum`, `git`, `cc`, `nm` and `flock`, but not Lean, elan or Rust.
+
+```sh
+curl -fsSL https://leap.mitscha-baude.at/install.sh | sh
+```
+
+Open a new terminal, or run `export PATH="$HOME/.leap/bin:$PATH"` in your current Bash or Zsh session. From the directory containing your project's lakefile, run:
+
+```sh
+leap toolchain list
+leap build
+```
+
+Leap selects the version in `lean-toolchain` and downloads the matching toolchain if needed. Check [published Lean versions](https://leap.mitscha-baude.at/versions.txt) before building. Already installed? Run `leap update`.
+
+[Installation and troubleshooting](https://leap.mitscha-baude.at/#install) · [Editor setup](https://leap.mitscha-baude.at/#editor) · [Release notes](https://leap.mitscha-baude.at/CHANGELOG.md)
 
 ## Goals
 

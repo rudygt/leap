@@ -87,12 +87,10 @@ def files_board(out):
             'geomean': number(speed.get('geomean of stock over ours', {}).get(p, '')),
             'span': number(speed.get('8-core span (G)', {}).get(p, '')),
             'stockSpan': number(speed.get('stock 8-core span (G)', {}).get(p, '')),
-            # RAM: the build cgroup's peak anonymous memory, the headline, and its process tree's peak PSS, the second
-            # check, leap's and stock's; the peak with the page cache read (and that cache) is a diagnostic.
+            # RAM: the build cgroup's peak anonymous memory, leap's and stock's; the peak with the page cache read (and
+            # that cache) is a diagnostic. The timed build's process tree is not walked, so it has no PSS.
             'peakAnon': number(memory.get('leap peak anonymous memory', {}).get(p, '')),
             'stockPeakAnon': number(memory.get('stock lake build peak anonymous memory', {}).get(p, '')),
-            'peakPss': number(memory.get('leap peak PSS', {}).get(p, '')),
-            'stockPeakPss': number(memory.get('stock lake build peak PSS', {}).get(p, '')),
             'peakMemory': number(memory.get('leap peak memory with page cache (diagnostic)', {}).get(p, '')),
             'stockPeakMemory': number(memory.get('stock lake build peak memory with page cache (diagnostic)', {}).get(p, '')),
             'pageCache': number(memory.get('leap page cache at that peak (diagnostic)', {}).get(p, '')),
@@ -167,14 +165,14 @@ def guards(out, sha):
                 modules[m] = [sum(row['instructions'][k] for k in STAGES), stock[m]]
         r = {'modules': modules}
         memory = json.loads(text(d / 'memory.json') or '{}')
-        for key, name in (('peakCgroup', 'peakAnon'), ('peakPss', 'peakPss'), ('peakMemory', 'peakMemory')):
+        for key, name in (('peakCgroup', 'peakAnon'), ('peakMemory', 'peakMemory')):
             if type(memory.get(key)) is int:
                 r[name] = memory[key]
         if (d / 'trace.jsonl').is_file():
             r['span'] = span.span(span.read(d / 'trace.jsonl'))
         stock_memory = json.loads(text(SCRATCH / 'baseline-run/guard-memory' / f'{p}.json') or '{}')
         if sorted(stock_memory.get('targets', [])) == sorted(targets.get(p, ())):
-            for key, name in (('peakCgroup', 'stockPeakAnon'), ('peakPss', 'stockPeakPss'), ('peakMemory', 'stockPeakMemory')):
+            for key, name in (('peakCgroup', 'stockPeakAnon'), ('peakMemory', 'stockPeakMemory')):
                 if key in stock_memory:
                     r[name] = stock_memory[key]
         result[p] = r
@@ -378,37 +376,70 @@ def agent_hours(seen):
 
 
 MILESTONE = SCRATCH / 'memory-milestone'
+_LEAN_VERSION_CACHE = {}
 
 
-def stock_milestone(result):
-    """Stock's measurement for a leap result's Mathlib pin, toolchain and shape (root: Mathlib as the workspace; user: a
-    fresh project's dependency) (memory-milestone/stock/PIN-LEAN[-user]/*/result.json, bench/memory-milestone/run.sh
-    stock's, made by the nightly's milestone shards): the median of its runs, each measure over the runs that have it. The
-    wall time only over the runs on the result's chip (cpu-id.sh's CPU, which names its family: VMs of one type run on
-    chips up to 2x apart, all named "AMD EPYC")."""
+def _kernel_release(result):
+    k = (result.get('machine') or {}).get('kernel')
+    return k.strip() if isinstance(k, str) and k.strip() else None
+
+
+def _lean_version(revision):
+    if not revision:
+        return ''
+    if revision not in _LEAN_VERSION_CACHE:
+        r = subprocess.run(['git', '-C', str(REPO), 'show', f'{revision}:elab/lean-meta/lean-toolchain'],
+                           capture_output=True, text=True)
+        _LEAN_VERSION_CACHE[revision] = r.stdout.strip().removeprefix('leanprover/lean4:v')
+    return _LEAN_VERSION_CACHE[revision]
+
+
+def _stock_lean_version(result):
+    rev = result.get('revision')
+    return rev.strip().removeprefix('leanprover/lean4:v') if isinstance(rev, str) and rev.strip() else None
+
+
+def stock_milestone(result, lean_of=None):
+    """Stock's measurement for a leap result's exact Mathlib pin, Lean version, shape (root: Mathlib as the workspace;
+    user: a fresh project's dependency) and known running kernel release (memory-milestone/stock/PIN-LEAN[-user]/*/result.json).
+    Returns None (comparison unavailable) when the measurement's kernel or Lean version is unknown or no cached stock
+    run matches the exact pin, Lean version, shape and kernel release; raw legacy readings stay preserved on the run.
+    Wall time compares only on the result's chip (cpu-id.sh's CPU)."""
+    kernel = _kernel_release(result)
+    pin = result.get('mathlib') or ''
+    lean = (lean_of or _lean_version)(result.get('revision') or '')
+    if not (kernel and pin and lean):
+        return None
     shape = result.get('shape', 'root')
-    runs = [json.loads(text(f)) for f in sorted(MILESTONE.glob(f"stock/{result['mathlib'][:12]}-*/*/result.json"))]
-    runs = [r for r in runs if r['exit'] == 0 and r.get('shape', 'root') == shape]
+    suffix = '' if shape == 'root' else f'-{shape}'
+    d = MILESTONE / 'stock' / f'{pin[:12]}-{lean}{suffix}'
+    runs = [json.loads(text(f)) for f in sorted(d.glob('*/result.json'))]
+    runs = [r for r in runs
+            if r.get('exit') == 0
+            and r.get('mathlib') == pin
+            and _stock_lean_version(r) == lean
+            and r.get('shape', 'root') == shape
+            and _kernel_release(r) == kernel]
     if not runs:
         return None
     median = lambda k, rs: statistics.median(v) if (v := [r[k] for r in rs if k in r]) else None
     cpu = result.get('machine', {}).get('cpu') or ''
     chip = [r for r in runs if ' family ' in cpu and r.get('machine', {}).get('cpu') == cpu]
     return {'peakCgroup': median('peakCgroup', runs), 'peakPss': median('peakPss', runs), 'wallSeconds': median('wallSeconds', chip),
-            'runs': len(runs)}
+            'runs': len(runs), 'kernel': kernel}
 
 
 def milestone(d, run):
-    """A memory milestone run RUN (bench/memory-milestone/run.sh leap's result.json in D), with stock's for its Mathlib pin.
-    Its method: the milestone's own (run.sh; the default), or an earlier cold all-Mathlib run of main from a worker's
-    harness (harness), or of main with a diagnostic probe or perf sampling (probe), with a note on what set it apart."""
+    """A memory milestone run RUN (bench/memory-milestone/run.sh leap's result.json in D), with stock's for its exact
+    Mathlib pin, Lean version, shape and known kernel release (stock is None when comparison is unavailable, while the
+    raw leap readings are preserved)."""
     r = json.loads(text(d / 'result.json'))
     leap = {k: r[k] for k in ('exit', 'wallSeconds', 'peakCgroup', 'peakPss', 'peakCgroupPrivate', 'peakCgroupShmem',
                               'peakCgroupMapped') if k in r}
     main = r.get('main', r['revision'])
     return {'source': 'milestone', 'run': run, 'time': r.get('time') or iso(d / 'result.json'), 'revision': r['revision'],
             'main': main, 'commitTime': commit_time(main), 'mathlib': r['mathlib'], 'method': r.get('method', 'milestone'),
-            'shape': r.get('shape', 'root'),
+            'shape': r.get('shape', 'root'), 'kernel': _kernel_release(r),
             'note': r.get('note', ''), 'leap': leap, 'stock': stock_milestone(r)}
 
 
@@ -416,14 +447,16 @@ def deps_milestone(d):
     """The dependency lane's all-of-Mathlib part (validate-deps/RUN's mathlib-all, D the run): its leap-elab build's
     cgroup anon peak, its process tree's Pss and its wall time, measured alone (deps-part.sh's memory.json: peakCgroup,
     peakTreePss, buildSeconds), against stock's runs of
-    Mathlib as the workspace at the pin it built (the lane builds Mathlib's own modules, not a project over them). Its
-    method and shape are `deps`: a different pipeline (dependencies.py over a dependency set), shown apart."""
+    Mathlib as the workspace at the pin, Lean version and kernel it built. Its method and shape are `deps`: a different
+    pipeline (dependencies.py over a dependency set), shown apart."""
     m = json.loads(text(d / 'mathlib-all/memory.json'))
     revision = text(d / 'revision').strip()
+    probe = {'mathlib': m['mathlib'], 'shape': 'root', 'revision': revision, 'machine': m.get('machine') or {}}
     return {'source': 'milestone', 'run': f'{d.name}/mathlib-all', 'time': iso(d / 'mathlib-all.ended'), 'revision': revision,
             'main': revision, 'commitTime': commit_time(revision), 'mathlib': m['mathlib'], 'method': 'deps', 'shape': 'deps',
+            'kernel': _kernel_release(probe),
             'note': '', 'leap': {'exit': 0, 'wallSeconds': m['buildSeconds'], 'peakCgroup': m['peakCgroup'], 'peakPss': m['peakTreePss']},
-            'stock': stock_milestone({'mathlib': m['mathlib'], 'shape': 'root'})}
+            'stock': stock_milestone(probe)}
 
 
 def milestone_runs():
@@ -500,9 +533,20 @@ def qualified():
         if not score or not host:
             continue
         s, h = json.loads(score), json.loads(host)
+        # Forced-width diagnostic sessions (qualified/diagnostics) stay out of the release series. A session from before
+        # plain measurement has no forcedLanes: its leap arms ran LEAP_BUILD_LANES at its width, which at 8 cores is the
+        # lane count plain Leap takes there (no such session ran at 16), so it stays, marked.
+        forced = s.get('forcedLanes', h.get('forcedLanes'))
+        if forced:
+            continue
         usage = json.loads(text(d / 'usage.json') or '{}')
         units = {(u['unit'], u['cache']): {k: u.get(k) for k in ('median', 'min', 'max', 'verdict')} for u in s['units']}
-        yield {'run': d.name, 'time': h['started'], 'mode': h['mode'], 'main': h['main'], 'candidate': h['candidate'],
+        width = int(s.get('width', h.get('width', 8)))
+        cpus = s.get('cpus', h.get('cpus', f'0-{width - 1}'))
+        yield {'run': d.name, 'time': h['started'], 'mode': h['mode'], 'width': width, 'cpus': cpus,
+               'suiteOnly': bool(s.get('suiteOnly', h.get('suiteOnly', False))),
+               'lanes': s.get('lanes'), 'legacyForced': forced is None,
+               'main': h['main'], 'candidate': h['candidate'],
                'rounds': s['rounds'], 'threshold': s['threshold'], 'mathlib': units.get(('mathlib', 'cold')),
                'suite': {c: {k: s['suite'][c].get(k) for k in ('median', 'min', 'max', 'verdict', 'complete')} for c in ('cold', 'warm')},
                'projects': {u: {c: units[(u, c)] for c in ('cold', 'warm')} for u, c in units if u != 'mathlib'},

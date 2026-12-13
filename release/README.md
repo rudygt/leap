@@ -1,22 +1,46 @@
 # leap
 
-leap is a faster Lean 4 toolchain written in Rust: its own parser, elaborator, meta layer and kernel. It builds Lean 4.35 and 4.36 projects from source in place of `lake build`, with results compatible with stock Lean's.
-
-This is an internal preview. Expect rough edges and tell Gregor what breaks.
+Leap is a Lean 4 toolchain written in Rust. Use `leap build` in place of `lake build` in an existing project. This is a preview.
 
 ## Install
+
+**Linux x86-64 with AVX2 (x86-64-v3).** You need `curl`, `tar`, `sha256sum`, `git`, a C compiler (`cc`), `nm` and `flock`. You don't need Lean, elan or Rust. [Check which Lean versions are published](https://leap.mitscha-baude.at/versions.txt).
 
 ```sh
 curl -fsSL https://leap.mitscha-baude.at/install.sh | sh
 ```
 
-This installs the latest release into `~/.leap` and puts `leap` on your PATH (open a new shell afterwards). leap has a toolchain per Lean version it supports, in `~/.leap/toolchains/VERSION`: `leap` runs the one of the project's `lean-toolchain`, and installs it first when it is missing. To install a specific release: `curl -fsSL https://leap.mitscha-baude.at/install.sh | sh -s -- @TAG@`.
+The installer verifies the download against the release checksum and installs it under `~/.leap`. Open a new terminal, or use the PATH command printed by the installer. In Bash or Zsh with the default install location:
 
-Requirements: Linux on x86_64 with AVX2 (x86-64-v3), `git`, a C compiler (`cc`) and `nm`. You don't need Lean, elan or Rust: the release brings everything leap reads, including its own build of Lean core and the LLVM tools it compiles native code with. A release is @COMPRESSED@ compressed and @UNPACKED@ installed; a Mathlib project's first build downloads Mathlib's prebuilt dependencies (@DOWNLOAD@), and `~/.cache/leap` then takes @CACHE@ (measured for @TAG@).
+```sh
+export PATH="$HOME/.leap/bin:$PATH"
+```
+
+### Build your first project
+
+From the directory containing your project's `lakefile.lean` or `lakefile.toml`, run:
+
+```sh
+leap toolchain list
+leap build
+```
+
+The first command lists installed and published toolchains. The second builds the default targets. **Keep your existing `lean-toolchain` file.** For example, a project pinned to `leanprover/lean4:v4.36.0` selects Lean 4.36.0. Leap downloads the matching release on first use if it is published but not installed. No editor changes are needed for command-line builds.
+
+The first build can take longer because Leap downloads or builds dependencies and prepares local caches. For a sense of disk usage, release @TAG@ downloads @COMPRESSED@ and takes @UNPACKED@ installed. Its first build of a project using the matching Mathlib cache downloads another @DOWNLOAD@ and leaves @CACHE@ in `~/.cache/leap`.
+
+### Upgrade and troubleshoot
+
+- **Already installed?** Run `leap update`, then `leap toolchain list`. If your installation predates the `leap toolchain` command, rerun the installer above.
+- **`leap: command not found`?** Open a new terminal or apply the PATH command above. Run `"$HOME/.leap/bin/leap" toolchain list` to check a default installation directly.
+- **No release for your Lean version?** Compare `cat lean-toolchain` with the [published versions](https://leap.mitscha-baude.at/versions.txt). If the version isn't listed, use stock Lean for that project. If it is listed, you can install it explicitly, for example `leap toolchain install 4.36.0` for Lean 4.36.0.
+- **Want to pin a release?** Choose a tag from [the release list](https://leap.mitscha-baude.at/tags.txt) and pass it to the installer, for example `curl -fsSL https://leap.mitscha-baude.at/install.sh | sh -s -- @TAG@`.
+
+See [editor setup](#editor) for VS Code and [releases and upgrades](#releases-and-upgrades) for cleanup and removal.
 
 ## Use
 
-In a project whose `lean-toolchain` is `leanprover/lean4:v4.35.0` or `leanprover/lean4:v4.36.0`:
+In a project using a supported Lean version:
 
 - `leap build [TARGET…]`: builds the targets (the default targets when none is named), as `lake build` does. Targets can be library/executable names, custom Lake targets, module names, or `.lean` file paths. Dependencies, Mathlib included, come from leap's prebuilt cache when it has them; otherwise leap converts the up-to-date `.olean` files that stock Lean built or `lake exe cache get` fetched (see What works), and builds the rest from source. Either way they are kept in `~/.cache/leap`. `leap build --no-olean` takes no stock `.olean` file: leap builds every module itself. Messages print as Lake prints them, and the exit status is 1 when a module fails.
 - `leap exe NAME [ARG…]`: builds the executable NAME and runs it with the arguments.
@@ -51,8 +75,6 @@ leap ships `lean` and `lake` entry points and a Lean 4 language server for each 
    ```sh
    elan override set leap
    ```
-
-   (Alternatively, you can write `leap` in `lean-toolchain`.)
 
 4. **Open the project in VS Code** with the `leanprover.lean4` extension installed. If VS Code was already open on the project, run `Lean 4: Restart Server` from the command palette. Diagnostics, file progress, Infoview goals/widgets, hover, go-to-definition (including Lean core sources), completions, symbols, references, rename and incremental re-elaboration run on leap.
 

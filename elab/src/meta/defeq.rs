@@ -976,9 +976,7 @@ impl Meta {
             E::FVar(x) => {
                 if let Some(local) = self.local_fvar(lctx, x) {
                     self.st.fvar(local)
-                } else if let Some(v) = self.fvars[x as usize].val
-                    && !self.fvars[x as usize].nondep
-                {
+                } else if let Some(v) = self.fvar_let_val(x) {
                     self.ca_check(m, lctx, fvars, hcl, v, cache)?
                 } else if let Some(i) = self.st.fvar_pos(fvars, x) {
                     self.st.fvar(fvars[i])
@@ -1390,8 +1388,9 @@ impl Meta {
         };
         let mut seen = super::mpool::ExprSet::new();
         for x in locals {
-            let decl = &self.fvars[self.fvar_id(x) as usize];
-            let (ty, value) = (decl.ty, decl.val);
+            let id = self.fvar_id(x);
+            let ty = self.fvars[id as usize].ty;
+            let value = self.fvar_val(id);
             self.get_level(ty)?;
             self.check_go(ty, &mut seen)?;
             if let Some(value) = value {
@@ -1434,9 +1433,9 @@ impl Meta {
             loop {
                 match self.st.get(a) {
                     E::MData(_, x) => a = x,
-                    E::FVar(x) => match self.fvars[x as usize].val {
-                        Some(val) if !self.fvars[x as usize].nondep => a = val,
-                        _ => break,
+                    E::FVar(x) => match self.fvar_let_val(x) {
+                        Some(val) => a = val,
+                        None => break,
                     },
                     _ => break,
                 }
@@ -1510,7 +1509,7 @@ impl Meta {
                 let d = self.fvars[y as usize].clone();
                 self.collect_let_decls(d.ty, start, &pos, &mut set);
                 // `LocalDecl.value?`: a `have`'s value is not a dependency.
-                if let Some(val) = d.val.filter(|_| !d.nondep) {
+                if let Some(val) = self.fvar_let_val(y) {
                     self.collect_let_decls(val, start, &pos, &mut set);
                 }
             }

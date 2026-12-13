@@ -17,15 +17,15 @@ def result(directory, rows, samples, cgroup=None):
     data = directory / 'files/comppoly'
     data.mkdir(parents=True, exist_ok=True)
     (data / 'status.jsonl').write_text(''.join(json.dumps(dict(row, module=module)) + '\n' for module, row in rows.items()))
-    peak = max(pss for _, pss in samples)
-    (data / 'memory.json').write_text(json.dumps({'peakPss': peak, 'peakCgroup': cgroup or peak}))
+    peak = max(rss for _, rss in samples)
+    (data / 'memory.json').write_text(json.dumps({'peakRss': peak, 'peakCgroup': cgroup or peak}))
     # A one-lane build's trace of modules that each import the one before: its span in lanes is their total.
     modules = list(rows)
     (data / 'trace.jsonl').write_text(''.join(json.dumps({'unit': f'{m}/elaborate', 'module': m, 'stage': 'elaborate',
                                                           'instructions': row['instructions']['total'],
                                                           'after': [f'{modules[i - 1]}/elaborate'] if i else [],
                                                           'resource': 'main'}) + '\n' for i, (m, row) in enumerate(rows.items())))
-    (data / 'memory-samples.jsonl').write_text(''.join(json.dumps({'module': module, 'pss': pss}) + '\n' for module, pss in samples))
+    (data / 'memory-samples.jsonl').write_text(''.join(json.dumps({'module': module, 'rss': rss}) + '\n' for module, rss in samples))
 
 
 class PerformanceTest(unittest.TestCase):
@@ -138,7 +138,10 @@ class PerformanceTest(unittest.TestCase):
             # Runs of another performance suite do not count.
             for i in range(1, 6):
                 (Path(tmp) / f'1204-0{i}00-abcdef012' / 'cpus.txt').write_text(settings.replace('abc', 'def'))
-            self.assertEqual(memory_baseline(out, 'comppoly'), (4 * gib + int(4.1 * gib)) // 2)
+            # Two runs left of this suite are no baseline (MEMORY_MIN); a third is.
+            self.assertIsNone(memory_baseline(out, 'comppoly'))
+            (Path(tmp) / '1204-0100-abcdef012' / 'cpus.txt').write_text(settings)
+            self.assertEqual(memory_baseline(out, 'comppoly'), 4 * gib)
             self.assertIsNone(memory_baseline(Path(tmp) / '1204-0000-abcdef012', 'comppoly'))
 
     def test_full_peak_cross_cpu_requires_confirmation_and_both_parts_must_complete(self):

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# bench/qualified/nightly.sh: the night's qualified session (run.sh), started by qualified.timer: the oldest milestone
-# request first (a file in ~/code/leap-scratch/qualified/queue/ whose first line is the candidate revision, written by
-# whoever asks for a milestone's confirmation; it goes once its session ran), otherwise the headline. Infra gets an event
-# with the session's score.
+# bench/qualified/nightly.sh: the night's qualified session (run.sh), started by qualified.timer: the oldest request in
+# ~/code/leap-scratch/qualified/queue/ first (first line: `REV [8|16]` for a milestone or `headline [8|16] [--suite-only]`),
+# otherwise a headline alternating 8-core (even days) and 16-core (odd days) at one session per night. Infra gets an
+# event with the session's score.
 # One compound command, read in full before it runs: the shared checkout fast-forwards under a session of hours.
 {
 set -euo pipefail
@@ -13,12 +13,30 @@ mkdir -p "$queue"
 request=$(ls -tr "$queue" | head -1)
 status=0
 if [ -n "$request" ]; then
-  "$REMOTE_DIR/../qualified/run.sh" milestone "$(head -1 "$queue/$request")" || status=$?
+  read -r first second rest < "$queue/$request" || true
+  w=${second:-8}
+  extra=()
+  for tok in $rest; do
+    case $tok in
+      --suite-only|--force-lanes) extra+=("$tok") ;;
+    esac
+  done
+  if [ "$first" = headline ]; then
+    "$REMOTE_DIR/../qualified/run.sh" --width "$w" "${extra[@]}" headline || status=$?
+  else
+    "$REMOTE_DIR/../qualified/run.sh" --width "$w" "${extra[@]}" milestone "$first" || status=$?
+  fi
   rm -f "$queue/$request"
 else
-  "$REMOTE_DIR/../qualified/run.sh" headline || status=$?
+  w=8
+  [ $(( 10#$(date +%j) % 2 )) = 0 ] || w=16
+  "$REMOTE_DIR/../qualified/run.sh" --width "$w" headline || status=$?
 fi
-record=$(ls -td "$HOME"/code/leap-scratch/qualified/*-*/ | head -1)
+# The newest session's record, a headline's or milestone's or a diagnostic one's (qualified/diagnostics, which may not exist).
+shopt -s nullglob
+records=("$HOME"/code/leap-scratch/qualified/*-*/ "$HOME"/code/leap-scratch/qualified/diagnostics/*-*/)
+shopt -u nullglob
+record=$(ls -td "${records[@]}" | head -1)
 thread_event "$(cat "$R/kernel-audit/infra")" "qualified-$(date +%s)" "$(jq -nc --arg record "$record" --argjson status "$status" \
   --arg score "$(cat "$record/score.md" 2> /dev/null)" '{event: "qualified session ended", record: $record, exit: $status, score: $score}')"
 exit "$status"

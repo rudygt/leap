@@ -208,7 +208,7 @@ impl Meta {
     pub fn whnf_core(&mut self, e: Expr) -> R<Expr> {
         match self.st.get(e) {
             E::Pi(..) | E::Lam(..) | E::Sort(_) | E::Nat(_) | E::BigNat(_) | E::Str(_) | E::BVar(_) | E::Const(..) => Ok(e),
-            E::FVar(x) => match self.fvars[x as usize].val.filter(|_| !self.fvars[x as usize].nondep) {
+            E::FVar(x) => match self.fvar_let_val(x) {
                 Some(v) if self.unfolds_let(x) => {
                     let has_m = self.st.has_mvar(v);
                     self.whnf_let_mvar |= has_m;
@@ -1709,7 +1709,7 @@ impl Meta {
     pub fn whnf(&mut self, e: Expr) -> R<Expr> {
         match self.st.get(e) {
             E::Pi(..) | E::Lam(..) | E::Sort(_) | E::Nat(_) | E::BigNat(_) | E::Str(_) | E::BVar(_) => return Ok(e),
-            E::FVar(x) => match self.fvars[x as usize].val.filter(|_| !self.fvars[x as usize].nondep) {
+            E::FVar(x) => match self.fvar_let_val(x) {
                 Some(v) if self.unfolds_let(x) => {
                     self.whnf_let_mvar |= self.st.has_mvar(v);
                     return self.whnf(v);

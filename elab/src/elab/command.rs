@@ -1670,6 +1670,9 @@ impl<C: Core> Elab<C> {
             let mut fields = Syntax::node(self.k.null, block);
             fields.1 = self.get_ref().synth_info();
             let fields = fields.to_stx();
+            // The constructions' entries (their `sizeOf_spec` and `injEq` simp theorems) are in force for the computed
+            // fields' definitions, as `mkSizeOfInstances` adds them before `applyComputedFields`.
+            self.publish_pending_entries();
             self.lean_builtin_command("Leap.computedFieldsCommand", "computed fields", false, &fields)?;
         }
         let mut projections = Vec::with_capacity(structures.len());
@@ -3019,6 +3022,7 @@ impl<C: Core> Elab<C> {
     /// module's, whatever Lean environment layers they were taken in.
     pub fn take_effects(&mut self) -> CommandEffects {
         debug_assert_eq!(self.effects.entries.layer, crate::record::MODULE_LAYER, "a file's command ends in the module's layer");
+        if std::mem::take(&mut self.read_selected) { self.restore_frame_selection(); }
         self.new_entries.discard_hidden();
         self.m.settle_record_layers();
         if super::lean_meta::settle_record_layers::<C>() {
