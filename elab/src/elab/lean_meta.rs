@@ -3599,10 +3599,14 @@ pub type Learned = (Vec<lean_rt::learned::Learned>, Vec<(usize, u32)>);
 /// and resolved slots the processes forked next inherit. Returns the declarations added, the functions prepared and the
 /// slots resolved. An address a process kept is in an image or build region present at its fork
 /// ([`note_inherited_images`]), which is mapped here at the same address: the zygote never unmaps either, as images and
-/// build regions are only released with `MADV_DONTNEED`.
+/// build regions are only released with `MADV_DONTNEED`. A row whose address is in none of this process's images and
+/// build regions is another process tree's (a learned file left from an earlier build): it is taken by its name alone.
 pub fn absorb_learned<C: Core>(e: &mut Elab<C>, learned: &[lean_rt::learned::Learned], slots: &[(usize, u32)]) -> (usize, usize, usize) {
     let Some(mut meta) = Meta::enter(e) else { return (0, 0, 0) };
-    let (added, prepared) = meta.rt.absorb(learned);
+    let regions: Vec<(usize, usize)> = meta.rt.host.exts.mapped_build_regions().iter().map(|r| (r.begin, r.size)).collect();
+    let ranges = inherited_ranges(meta.rt.host.im.modules(), &regions);
+    let learned: Vec<_> = learned.iter().map(|(n, a, c)| (n.clone(), inherited_address(&ranges, *a), *c)).collect();
+    let (added, prepared) = meta.rt.absorb(&learned);
     let resolved = meta.rt.absorb_slots(slots);
     env::after_absorb_learned(&mut meta.rt);
     (added, prepared, resolved)
