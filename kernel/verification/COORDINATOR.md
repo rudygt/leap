@@ -5,6 +5,7 @@ Coordinator-only notes for the leap-kernel correctness proof, kept current-state
 ## Goal and standing directives (Gregor)
 
 - Prove `kernel_sound` for the frozen kernel with no unproved premises and no in-house kernel code taken on trust. The kernel stays safe Rust.
+- Call an open in-house theorem directly so the proof audit shows the dependency. Do not copy its statement into a helper hypothesis, even if every caller supplies the theorem itself.
 - Wall time is the speed goal.
 - The kernel is frozen at `fd7185ea7f` (main `5871502385`). Kernel changes land only as proof-fix trains: both reviewers accept, an A/B runs at the exact landing SHA, then W3 re-extracts.
 - Routing work and reassigning a worker to another stream (same model) is the coordinator's call; don't ask Gregor (Gregor, 12-10). Changing a worker's model is not routine: no model changes, and no additional Sol workers, without Gregor. When a DeepSeek prover can't do a row, the row goes to a Sol worker; the prover's model stays (Gregor, 12-10).
