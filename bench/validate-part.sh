@@ -140,7 +140,7 @@ case $part in
     # A target directory of its own: cargo's release build of leap-elab for the tests would replace the measured one in
     # target/release.
     # lean-rt's own unit tests (its verified .olean reader's among them) run with the suite.
-    if (cd "$tree/elab" && cargo test --release -q --test checkpoints --lib --bins --no-run --target-dir target/fixtures &&
+    if (cd "$tree/elab" && cargo test --release -q --test checkpoints --features fault-injection --lib --bins --no-run --target-dir target/fixtures &&
         cargo test --release -q --manifest-path lean-rt/Cargo.toml --no-run --target-dir target/fixtures &&
         ./native.sh target/fixtures/release/leap-elab) > "$d/build.log" 2>&1; then
       # The suite's temporary files (its fixture projects, and its run cache of a dependency snapshot per fixture module
@@ -148,7 +148,7 @@ case $part in
       # before it starts after a part that was killed outright.
       # The tests this revision has (the fixture suite's and the unit tests'): a test the previous run had and this
       # one lacks was removed, not lost (validate-board.sh).
-      (cd "$tree/elab" && cargo test --release -q --test checkpoints --lib --bins --target-dir target/fixtures -- --list &&
+      (cd "$tree/elab" && cargo test --release -q --test checkpoints --features fault-injection --lib --bins --target-dir target/fixtures -- --list &&
         cargo test --release -q --manifest-path lean-rt/Cargo.toml --target-dir target/fixtures -- --list) 2> /dev/null |
         sed -n 's/: test$//p' | sort -u > "$d/tests.txt"
       tmp=/tmp/leap-fixtures-part
@@ -164,7 +164,7 @@ case $part in
       : > "$out/fixtures.log"
       : > "$requests"
       suite() {
-        (cd "$tree/elab" && LEAP_FIXTURE_STOCK_REQUESTS=$requests TMPDIR=$tmp cargo test --release --no-fail-fast --test checkpoints \
+        (cd "$tree/elab" && LEAP_FIXTURE_STOCK_REQUESTS=$requests TMPDIR=$tmp cargo test --release --no-fail-fast --test checkpoints --features fault-injection \
           --target-dir target/fixtures -- "$@") >> "$out/fixtures.log" 2>&1 || true
       }
       # Every test binary runs whatever another one's tests did (--no-fail-fast): a failing binary stops none after it.

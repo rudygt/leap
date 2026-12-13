@@ -1061,33 +1061,12 @@ pub(super) fn build_modules(l: ModuleLoop<'_>) -> Option<i32> {
                 if lean_rt::prims::io::peek_module_exit_code().is_some() {
                     return None;
                 }
-                if let (Some(target), Some(dir)) = (std::env::var_os("LEAP_TEST_CRASH_MODULE"), std::env::var_os("LEAP_TEST_CRASH_DIR"))
-                    && target == m.as_str()
+                #[cfg(feature = "fault-injection")]
                 {
-                    let dir = std::path::PathBuf::from(dir);
-                    let marker = dir.join("crashed");
-                    if !marker.is_file() {
-                        let _ = std::fs::write(&marker, b"");
-                        super::threads::record_module_fault(format!("LEAP_TEST_CRASH_MODULE: {m}"));
+                    if super::faults::crash(m) {
                         return None;
                     }
-                }
-                if leap_sys::allocator::in_module_thread()
-                    && let Some(dir) = std::env::var_os("LEAP_TEST_KILL_KERNEL_ONCE")
-                {
-                    let dir = std::path::PathBuf::from(dir);
-                    let done = dir.join("kernel_killed");
-                    if dir.join("killed").is_file() && !done.is_file() {
-                        let _ = std::fs::write(&done, b"");
-                        // In a threaded build the module runs in the zygote process itself, so `kernel-worker`
-                        // is a direct child of `std::process::id()` rather than a sibling under `ppid`.
-                        let script = format!(
-                            "for p in $(pgrep -P {}); do grep -qa kernel-worker /proc/$p/cmdline 2>/dev/null && kill -KILL $p; done",
-                            std::process::id()
-                        );
-                        let _ = std::process::Command::new("sh").args(["-c", &script]).status();
-
-                    }
+                    super::faults::kill_kernel(cx.e.m.kernel.as_ref());
                 }
                 let reads = if cache.is_some() { crate::elab::lean_meta::take_file_reads(&mut cx.e) } else { Vec::new() };
                 cx.e.leave_local_simp_scope(0);

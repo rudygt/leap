@@ -6,6 +6,8 @@ pub(crate) mod deps;
 pub(crate) mod dependency_cache;
 pub(crate) mod cache;
 mod census;
+#[cfg(feature = "fault-injection")]
+mod faults;
 mod checkpoint;
 pub(crate) mod compare_artifacts;
 pub(crate) mod const_section;
