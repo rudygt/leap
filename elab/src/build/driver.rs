@@ -1066,7 +1066,7 @@ pub(super) fn build_modules(l: ModuleLoop<'_>) -> Option<i32> {
                     if super::faults::crash(m) {
                         return None;
                     }
-                    super::faults::kill_kernel(cx.e.m.kernel.as_ref());
+                    super::faults::kill_kernel(m, cx.e.m.kernel.as_ref());
                 }
                 let reads = if cache.is_some() { crate::elab::lean_meta::take_file_reads(&mut cx.e) } else { Vec::new() };
                 cx.e.leave_local_simp_scope(0);

@@ -453,6 +453,7 @@ fn lanes_rebuild_a_stale_checkpoint_once() {
 /// trace still has a unit for everything a unit waits on, the crashed lane's earlier module, the crashed module and the
 /// importer it blocks included.
 #[test]
+#[cfg_attr(not(feature = "fault-injection"), ignore = "injects a crash: needs the fault-injection feature")]
 fn lane_trace_keeps_its_units_across_a_crash() {
     let project = fixture(&[
         ("CompPoly.Data.Bytes.Bias", include_str!("../fixtures/lanes_split_a.lean")),
@@ -466,7 +467,7 @@ fn lane_trace_keeps_its_units_across_a_crash() {
     std::fs::create_dir(&crash).unwrap();
     let stderr = run_build(&project, &out, "CompPoly", &[("LEAP_BUILD_LANES", "2".into()), ("LEAP_TEST_LANE_BARRIER", barrier),
         ("LEAP_TEST_CRASH_MODULE", "CompPoly.Data.Option.Lemmas".into()), ("LEAP_TEST_CRASH_DIR", crash.clone())]);
-    assert!(crash.join("crashed").is_file(), "{stderr}");
+    assert_eq!(std::fs::read_to_string(crash.join("crashed")).unwrap(), "CompPoly.Data.Option.Lemmas", "the injected crash: {stderr}");
     let rows = rows(&out);
     let crashed = rows.iter().find(|r| r["module"] == "CompPoly.Data.Option.Lemmas").expect("the crashed module's row");
     assert_eq!(crashed["status"], serde_json::json!("failed"), "{crashed}\n{stderr}");
@@ -870,9 +871,10 @@ fn a_sibling_module_s_initializers_do_not_leak() {
     ]);
 }
 
-/// The build's kernel process killed mid-build (a module's `#eval` kills it once): the zygote starts another from its
-/// sources, the lanes that lost their sessions build their modules again, and every module builds.
+/// The build's kernel process killed mid-build (once, after one module): the zygote starts another from its sources, the
+/// lanes that lost their sessions build their modules again, and every module builds.
 #[test]
+#[cfg_attr(not(feature = "fault-injection"), ignore = "injects a kernel kill: needs the fault-injection feature")]
 fn a_killed_kernel_process_costs_no_module() {
     let project = fixture(&[
         ("CompPoly.Data.Bytes.Bias", include_str!("../fixtures/lanes_split_a.lean")),
@@ -883,8 +885,10 @@ fn a_killed_kernel_process_costs_no_module() {
     let out = project.0.join("out");
     let killed = project.0.join("killed");
     std::fs::create_dir(&killed).unwrap();
-    let stderr = run_build(&project, &out, "CompPoly", &[("LEAP_BUILD_LANES", "2".into()), ("LEAP_TEST_KILL_KERNEL_ONCE", killed.clone())]);
-    assert!(killed.join("killed").is_file(), "{stderr}");
+    let stderr = run_build(&project, &out, "CompPoly", &[("LEAP_BUILD_LANES", "2".into()),
+        ("LEAP_TEST_KILL_KERNEL_MODULE", "CompPoly.Data.Option.Lemmas".into()), ("LEAP_TEST_KILL_KERNEL_DIR", killed.clone())]);
+    let pid = std::fs::read_to_string(killed.join("kernel_killed")).unwrap_or_default();
+    assert!(pid.parse::<u32>().is_ok_and(|p| p > 0), "the injected kernel kill names the process it killed ({pid:?}): {stderr}");
     assert!(stderr.contains("starting one from its sources"), "{stderr}");
     let rows = rows(&out);
     assert_eq!(rows.len(), 4, "{rows:?}\n{stderr}");

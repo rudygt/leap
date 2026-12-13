@@ -10,14 +10,14 @@ rm -rf "$out" "$w"
 mkdir -p "$out" "$w"
 trap 'rm -rf "$w"' EXIT
 
-if ! (cd "$repo/elab" && cargo test --release -q --test checkpoints --features fault-injection --no-run && ./native.sh target/release/leap-elab) > "$out/build.log" 2>&1; then
+if ! (cd "$repo/elab" && cargo test --release -q --test checkpoints --features fault-injection --target-dir target/fixtures --no-run && ./native.sh target/fixtures/release/leap-elab) > "$out/build.log" 2>&1; then
   python3 -c 'import json; print(json.dumps({"completed": False, "exit": 1, "passed": 0, "failed": 0, "detail": "failed to build checkpoints test binary (see checkpoints/build.log)"}))' > "$out/result.json"
   exit 1
 fi
 
 rc=0
 (cd "$repo/elab" && LEAP_FIXTURE_STOCK_REQUESTS="$w/stock-requests.jsonl" TMPDIR="$w" \
-  cargo test --release --test checkpoints --features fault-injection) > "$out/checkpoints.log" 2>&1 || rc=$?
+  cargo test --release --test checkpoints --features fault-injection --target-dir target/fixtures) > "$out/checkpoints.log" 2>&1 || rc=$?
 
 python3 - "$out/checkpoints.log" "$rc" > "$out/result.json" <<'PY'
 import json, re, sys

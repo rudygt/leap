@@ -54,9 +54,6 @@ lto = "fat"
 incremental = false
 
 [features]
-# The faults the checkpoint tests inject into a build (src/build/faults.rs): only their binary has them.
+# The faults the checkpoint tests inject into a build (src/build/faults.rs): only a binary built with it has them;
+# the tests that need them are ignored without it.
 fault-injection = []
-
-[[test]]
-name = "checkpoints"
-required-features = ["fault-injection"]
