@@ -15,7 +15,8 @@ use std::path::PathBuf;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct FunctionIndex {
-    slots: Vec<u32>,
+    /// Borrowed from a sealed runtime's index in a module's runtime over it ([`FunctionIndex::view`]).
+    slots: std::borrow::Cow<'static, [u32]>,
     id_mask: u32,
 }
 
@@ -36,7 +37,12 @@ impl FunctionIndex {
             while slots[i] != 0 { i = (i + 1) & (capacity - 1); }
             slots[i] = (id as u32 + 1) | ((hash >> 32) as u32 & !id_mask);
         }
-        Self { slots, id_mask }
+        Self { slots: slots.into(), id_mask }
+    }
+
+    /// The index of a sealed runtime, for a module's runtime over it: borrowed, as a forked lane shares its zygote's.
+    pub(crate) fn view(sealed: &'static Self) -> Self {
+        Self { slots: std::borrow::Cow::Borrowed(&sealed.slots), id_mask: sealed.id_mask }
     }
 
     pub(crate) fn is_empty(&self) -> bool { self.slots.is_empty() }

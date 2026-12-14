@@ -215,12 +215,24 @@ struct PrivStore {
     recorded: usize,
 }
 
+impl PrivStore {
+    fn fresh(images: usize) -> Box<Self> {
+        Box::new(PrivStore {
+            files: (0..images).map(|_| None).collect(),
+            loaded_order: std::collections::VecDeque::new(),
+            pending: FxHashMap::default(),
+            hits: 0,
+            recorded: 0,
+        })
+    }
+}
+
 pub(crate) struct Store {
     dir: std::path::PathBuf,
     fingerprint: [u8; 32],
-    /// The loaded images, by address.
-    images: Vec<PreparedImage>,
-    by_name: FxHashMap<String, u32>,
+    /// The loaded images, by address; borrowed from a sealed runtime's store in a module's runtime over it.
+    images: std::borrow::Cow<'static, [PreparedImage]>,
+    by_name: std::borrow::Cow<'static, FxHashMap<String, u32>>,
     /// Mutable per-process cache and pending output (`MADV_DONTFORK` in a frozen zygote).
     priv_state: Box<PrivStore>,
 }
@@ -233,16 +245,9 @@ impl Store {
     /// Fresh zygote `Store`: shared read-only metadata (`dir`, `images`, `by_name`) stays on the
     /// shared heap for forked lanes, while `priv_state` lives in `zygote_private` (`MADV_DONTFORK`).
     pub(crate) fn clone_for_zygote(&self) -> Self {
-        let n = self.images.len();
         let priv_state = {
             let _priv = leap_sys::allocator::enter_zygote_private();
-            Box::new(PrivStore {
-                files: (0..n).map(|_| None).collect(),
-                loaded_order: std::collections::VecDeque::new(),
-                pending: FxHashMap::default(),
-                hits: 0,
-                recorded: 0,
-            })
+            PrivStore::fresh(self.images.len())
         };
         Self {
             dir: self.dir.clone(),
@@ -255,19 +260,24 @@ impl Store {
 
     /// Fresh lane-local `Store` sharing no mutable heap buffers with the zygote's `Box<Store>`.
     pub(crate) fn clone_for_lane(&self) -> Self {
-        let n = self.images.len();
         Self {
             dir: self.dir.clone(),
             fingerprint: self.fingerprint,
             images: self.images.clone(),
             by_name: self.by_name.clone(),
-            priv_state: Box::new(PrivStore {
-                files: (0..n).map(|_| None).collect(),
-                loaded_order: std::collections::VecDeque::new(),
-                pending: FxHashMap::default(),
-                hits: 0,
-                recorded: 0,
-            }),
+            priv_state: PrivStore::fresh(self.images.len()),
+        }
+    }
+
+    /// A module's `Store` over a sealed runtime's: the read-only images and names borrowed, as a forked lane shares
+    /// its zygote's, and a cache of its own.
+    pub(crate) fn view(sealed: &'static Self) -> Self {
+        Self {
+            dir: sealed.dir.clone(),
+            fingerprint: sealed.fingerprint,
+            images: std::borrow::Cow::Borrowed(&sealed.images),
+            by_name: std::borrow::Cow::Borrowed(&sealed.by_name),
+            priv_state: PrivStore::fresh(sealed.images.len()),
         }
     }
     fn image_of(&self, a: usize) -> Option<u32> {
@@ -389,15 +399,11 @@ impl<H: Host> Rt<H> {
         // Prepared code inlines only callees without native code (`Rt::inline_body`).
         h.update(&[self.native.is_some() as u8]);
         images.sort_by_key(|m| m.begin);
-        let by_name = images.iter().enumerate().map(|(i, m)| (m.name.clone(), i as u32)).collect();
+        let by_name: FxHashMap<String, u32> = images.iter().enumerate().map(|(i, m)| (m.name.clone(), i as u32)).collect();
         let n = images.len();
         self.prepared = Some(Box::new(Store {
-            dir, fingerprint: *h.finalize().as_bytes(), images, by_name,
-            priv_state: Box::new(PrivStore {
-                files: (0..n).map(|_| None).collect(),
-                loaded_order: std::collections::VecDeque::new(),
-                pending: FxHashMap::default(), hits: 0, recorded: 0,
-            }),
+            dir, fingerprint: *h.finalize().as_bytes(), images: images.into(), by_name: std::borrow::Cow::Owned(by_name),
+            priv_state: PrivStore::fresh(n),
         }));
     }
 
