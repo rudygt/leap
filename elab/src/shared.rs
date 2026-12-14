@@ -4690,3 +4690,83 @@ mod size_and_bits_tests {
         assert!(fs.contains(&0));
     }
 }
+
+/// A publisher table module threads borrow: the publisher's own while it writes it (`Owned`), frozen at each seal for the
+/// modules dispatched from then on (`Frozen`), and a module's borrow of the frozen one (`View`). The publisher's first
+/// write after a seal copies the frozen table and retires it, so that it is freed once no module dispatched before can
+/// read it ([`leap_sys::generation::reclaim_retired`]); its writes go to the process heap, which frees what it retires.
+pub enum SealedTable<T: 'static> {
+    Owned(T),
+    Frozen(leap_sys::generation::Frozen<T>),
+    View(&'static T),
+}
+
+impl<T: Default + 'static> Default for SealedTable<T> {
+    fn default() -> Self {
+        Self::Owned(T::default())
+    }
+}
+
+impl<T: 'static> std::ops::Deref for SealedTable<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        match self {
+            Self::Owned(t) => t,
+            Self::Frozen(f) => f.get(),
+            Self::View(t) => t,
+        }
+    }
+}
+
+impl<T: Clone + 'static> SealedTable<T> {
+    /// At a seal, on the publisher: what it wrote since becomes the frozen table module views borrow.
+    pub fn freeze(&mut self) where T: Default {
+        if let Self::Owned(t) = self {
+            let t = std::mem::take(t);
+            *self = Self::Frozen(leap_sys::generation::freeze(t));
+        }
+    }
+
+    /// A module's view of the table as frozen at the seal.
+    pub fn view(&self) -> Self {
+        match self {
+            Self::Frozen(f) => Self::View(f.get()),
+            Self::Owned(_) | Self::View(_) => panic!("a table a module's view borrows not frozen at the seal"),
+        }
+    }
+
+    /// The publisher's own table to write, in the process heap: a frozen one is copied and retired first.
+    pub fn write<R>(&mut self, f: impl FnOnce(&mut T) -> R) -> R {
+        let _host = leap_sys::allocator::enter_process_heap();
+        f(self.to_mut())
+    }
+
+    /// The publisher's own table: a frozen one is copied and retired first. A module's view does not write it.
+    pub fn to_mut(&mut self) -> &mut T {
+        match self {
+            Self::View(_) => panic!("a module's view writes the publisher's table"),
+            Self::Frozen(f) => {
+                let frozen: &'static T = f.get();
+                let copy = {
+                    let _host = leap_sys::allocator::enter_process_heap();
+                    frozen.clone()
+                };
+                if let Self::Frozen(f) = std::mem::replace(self, Self::Owned(copy)) {
+                    leap_sys::generation::retire(f);
+                }
+            }
+            Self::Owned(_) => {}
+        }
+        match self {
+            Self::Owned(t) => t,
+            Self::Frozen(_) | Self::View(_) => unreachable!(),
+        }
+    }
+
+    /// Replace the table: a frozen one is retired.
+    pub fn set(&mut self, value: T) {
+        if let Self::Frozen(f) = std::mem::replace(self, Self::Owned(value)) {
+            leap_sys::generation::retire(f);
+        }
+    }
+}

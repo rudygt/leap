@@ -1429,7 +1429,7 @@ pub struct Exts {
     /// The axiom forms the public environment has of constants without an exposed value, by constant name.
     public_axioms: FxHashMap<u32, State>,
     /// Frozen at each seal ([`Exts::freeze_for_seal`]) and borrowed by a module's view ([`Exts::view`]).
-    module_indices: std::borrow::Cow<'static, FxHashMap<String, usize>>,
+    module_indices: crate::shared::SealedTable<FxHashMap<String, usize>>,
     pub(super) module_names: ModuleNames,
     imports: ImportLayers,
     import_plan: lifetimes::ImportPlan,
@@ -1484,10 +1484,10 @@ pub struct Exts {
     /// extension, parent key and entry array. The arrays are retained by the image or entry caches.
     /// In lane mode (a forked lane, a module's view) read only; its own keys go to `lane_entry_keys`, `lane_entry_key_ids`
     /// and `lane_entry_sources`. Frozen at each seal ([`Exts::freeze_for_seal`]) and borrowed by a module's view.
-    entry_keys: std::borrow::Cow<'static, FxHashMap<usize, lifetimes::LayerKeys>>,
-    entry_key_ids: std::borrow::Cow<'static, FxHashMap<(usize, usize, usize), usize>>,
+    entry_keys: crate::shared::SealedTable<FxHashMap<usize, lifetimes::LayerKeys>>,
+    entry_key_ids: crate::shared::SealedTable<FxHashMap<(usize, usize, usize), usize>>,
     /// Each entry key's parent, immutable entry array and non-empty source depth.
-    entry_sources: std::borrow::Cow<'static, [(usize, Ref<'static>, usize)]>,
+    entry_sources: crate::shared::SealedTable<Vec<(usize, Ref<'static>, usize)>>,
     /// Entry chains containing build-module entries; dependency chains stay shared across module views.
     project_entry_keys: rustc_hash::FxHashSet<usize>,
     class_extension: Option<Ref<'static>>,
@@ -1755,30 +1755,14 @@ impl Marks {
     }
 }
 
-/// A table frozen at a seal: never written or freed again, so a module's view borrows it while the publisher goes on.
-fn freeze_cow<B: ?Sized + ToOwned + 'static>(table: &mut std::borrow::Cow<'static, B>) where B::Owned: Default + 'static {
-    if let std::borrow::Cow::Owned(owned) = table {
-        let frozen: &'static B::Owned = Box::leak(Box::new(std::mem::take(owned)));
-        *table = std::borrow::Cow::Borrowed(std::borrow::Borrow::borrow(frozen));
-    }
-}
-
-/// The publisher's table as frozen at the seal ([`Exts::freeze_for_seal`]), for a module's view.
-fn frozen_at_seal<B: ?Sized + ToOwned + 'static>(table: &std::borrow::Cow<'static, B>) -> std::borrow::Cow<'static, B> {
-    match table {
-        std::borrow::Cow::Borrowed(frozen) => std::borrow::Cow::Borrowed(*frozen),
-        std::borrow::Cow::Owned(_) => panic!("a table a module's view borrows not frozen at the seal"),
-    }
-}
-
 impl Exts {
     /// At a seal, on the publisher: freeze the tables a module's view borrows ([`Exts::view`]). The publisher's next
-    /// write to one copies it ([`std::borrow::Cow::to_mut`]), so what a module borrows is never written nor freed.
+    /// write to one copies it and retires the frozen one ([`crate::shared::SealedTable`]).
     pub(super) fn freeze_for_seal(&mut self) {
-        freeze_cow(&mut self.module_indices);
-        freeze_cow(&mut self.entry_keys);
-        freeze_cow(&mut self.entry_key_ids);
-        freeze_cow(&mut self.entry_sources);
+        self.module_indices.freeze();
+        self.entry_keys.freeze();
+        self.entry_key_ids.freeze();
+        self.entry_sources.freeze();
     }
 
     /// The extension states of a module over the publisher's as sealed, as a forked lane's are after
@@ -1866,7 +1850,7 @@ impl Exts {
             imported_consts: crate::shared::LaneMap::view(&sealed.imported_consts),
             preliminary_consts: Default::default(),
             public_axioms: Default::default(),
-            module_indices: frozen_at_seal(&sealed.module_indices),
+            module_indices: sealed.module_indices.view(),
             module_names: ModuleNames::view(&sealed.module_names),
             imports: ImportLayers::view(&sealed.imports),
             import_plan: sealed.import_plan.clone(),
@@ -1903,9 +1887,9 @@ impl Exts {
             imported_const2modidx: None,
             async_views: Vec::new(),
             async_cache: Default::default(),
-            entry_keys: frozen_at_seal(&sealed.entry_keys),
-            entry_key_ids: frozen_at_seal(&sealed.entry_key_ids),
-            entry_sources: frozen_at_seal(&sealed.entry_sources),
+            entry_keys: sealed.entry_keys.view(),
+            entry_key_ids: sealed.entry_key_ids.view(),
+            entry_sources: sealed.entry_sources.view(),
             project_entry_keys: sealed.project_entry_keys.clone(),
             class_extension: sealed.class_extension,
             congr_kinds_ext: sealed.congr_kinds_ext,
@@ -2533,7 +2517,7 @@ impl Exts {
         if self.lane_mode {
             self.lane_entry_keys.entry(extension).or_default().insert(layer, key);
         } else {
-            self.entry_keys.to_mut().entry(extension).or_default().insert(layer, key);
+            self.entry_keys.write(|keys| { keys.entry(extension).or_default().insert(layer, key); });
         }
     }
 
@@ -3117,10 +3101,11 @@ pub(super) fn import_obj(module: Obj, all: bool, exported: bool, meta: bool) -> 
 /// The image index of each dependency module, by name (excluding modules being built from source).
 fn module_indices<C: Core>(rt: &mut Rt<H<C>>) -> &FxHashMap<String, usize> {
     if rt.host.exts.module_indices.is_empty() {
-        rt.host.exts.module_indices = std::borrow::Cow::Owned(rt.host.im.modules().iter().enumerate()
+        let indices = rt.host.im.modules().iter().enumerate()
             .map(|(i, m)| (lean_rt::name::to_string(m.name), i))
             .filter(|(n, _)| !super::is_build_module(n))
-            .collect());
+            .collect();
+        rt.host.exts.module_indices.set(indices);
     }
     &rt.host.exts.module_indices
 }
@@ -14901,7 +14886,7 @@ mod import_tests {
         exts.cache_entry_key(10, dep1, 7);
         exts.entry_sources.to_mut().push((0, Ref::scalar(1), 1));
         exts.freeze_for_seal();
-        let (keys, sources) = (frozen_at_seal(&exts.entry_keys), frozen_at_seal(&exts.entry_sources));
+        let (keys, sources) = (exts.entry_keys.view(), exts.entry_sources.view());
         exts.cache_entry_key(10, dep2, 9);
         exts.entry_sources.to_mut().push((1, Ref::scalar(2), 2));
         assert_eq!(exts.cached_entry_key(10, dep2), Some(9));
@@ -14909,7 +14894,15 @@ mod import_tests {
         assert_eq!(keys[&10].get(dep2), None, "the frozen table a module borrows keeps the keys of the seal");
         assert_eq!((sources.len(), exts.entry_sources.len()), (1, 2));
         exts.freeze_for_seal();
-        assert_eq!(frozen_at_seal(&exts.entry_keys)[&10].get(dep2), Some(9));
+        assert_eq!(exts.entry_keys.view()[&10].get(dep2), Some(9));
+        // Repeated writes and seals retain no superseded table once no lease can reach it.
+        let generations = leap_sys::generation::Generations::new();
+        for key in 0..100 {
+            exts.cache_entry_key(11, dep1, key);
+            exts.freeze_for_seal();
+            assert_eq!(leap_sys::generation::reclaim_retired(&generations), 0, "a superseded table outlives its readers");
+        }
+        assert_eq!(exts.entry_keys.view()[&11].get(dep1), Some(99));
     }
 
     #[test]

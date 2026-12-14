@@ -132,6 +132,68 @@ impl<T: ?Sized + 'static> Snapshot<T> {
     }
 }
 
+/// A value the publisher froze for the module threads it dispatches ([`freeze`]): never written again, and freed only
+/// after [`retire`], once no lease remains on a generation that could have handed it out.
+pub struct Frozen<T: 'static> {
+    value: &'static T,
+}
+
+impl<T: 'static> Frozen<T> {
+    /// The frozen value, for the readers holding a lease on a generation dispatched before its retirement.
+    pub fn get(&self) -> &'static T {
+        self.value
+    }
+}
+
+/// Freeze `value` in the process heap for the module threads dispatched from the next seal on.
+pub fn freeze<T: 'static>(value: T) -> Frozen<T> {
+    let _heap = crate::allocator::enter_process_heap();
+    Frozen { value: Box::leak(Box::new(value)) }
+}
+
+/// A retired frozen value: dropped once no lease remains on a generation up to `epoch`.
+struct RetiredValue {
+    epoch: u64,
+    ptr: *mut (),
+    drop: unsafe fn(*mut ()),
+}
+
+// SAFETY: a retired value is unreachable to the publisher, which alone drops it ([`reclaim_retired`]); module threads
+// only read it, under leases that [`reclaim_retired`] waits out.
+unsafe impl Send for RetiredValue {}
+
+static RETIRED: Mutex<Vec<RetiredValue>> = Mutex::new(Vec::new());
+
+/// Retire a frozen value the publisher holds no more (its write after a seal copied it): only module threads dispatched
+/// until now, under leases on generations up to the current publish epoch, can still read it.
+pub fn retire<T: 'static>(frozen: Frozen<T>) {
+    unsafe fn drop_box<T>(ptr: *mut ()) {
+        // SAFETY: `ptr` is the `Box<T>` `freeze` leaked, retired once and dropped once.
+        drop(unsafe { Box::from_raw(ptr as *mut T) });
+    }
+    let _heap = crate::allocator::enter_process_heap();
+    let value = RetiredValue { epoch: crate::allocator::publish_epoch(), ptr: frozen.value as *const T as *mut (), drop: drop_box::<T> };
+    RETIRED.lock().expect("retired values").push(value);
+}
+
+/// Drop every retired value no lease can reach any more, on the publisher (at each dispatch). Returns how many remain.
+pub fn reclaim_retired(generations: &Generations) -> usize {
+    let oldest = generations.oldest_leased().unwrap_or(u64::MAX);
+    let (ready, remaining) = {
+        let _heap = crate::allocator::enter_process_heap();
+        let mut retired = RETIRED.lock().expect("retired values");
+        let (ready, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *retired).into_iter().partition(|r| r.epoch < oldest);
+        *retired = kept;
+        (ready, retired.len())
+    };
+    for value in ready {
+        // SAFETY: no lease remains on a generation up to the epoch the value was retired at, so no module thread that
+        // could borrow it runs, and the publisher retired it once it held it no more.
+        unsafe { (value.drop)(value.ptr) };
+    }
+    remaining
+}
+
 /// The value of a sealed `RefCell`, read without its borrow flag. Nothing borrows a sealed cell mutably after the seal
 /// (the publisher replaces the value on its next epoch, in its own shell), and writing the flag would write sealed
 /// state, from every module thread that reads it.
@@ -240,6 +302,27 @@ mod tests {
         let sealed: &'static [u64] = Box::leak(values.to_vec().into_boxed_slice());
         // SAFETY: `sealed` is a leaked immutable slice never written or freed after creation.
         unsafe { Snapshot::new(generations.lease(epoch), sealed) }
+    }
+
+    #[test]
+    fn a_retired_value_is_dropped_once_no_lease_up_to_its_epoch_remains() {
+        static DROPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        struct Counted;
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let generations = Generations::new();
+        let lease = generations.lease(crate::allocator::publish_epoch());
+        let frozen = freeze(Counted);
+        let _read: &'static Counted = frozen.get();
+        retire(frozen);
+        reclaim_retired(&generations);
+        assert_eq!(DROPS.load(std::sync::atomic::Ordering::Relaxed), 0, "a lease up to the retirement keeps the value");
+        drop(lease);
+        reclaim_retired(&generations);
+        assert_eq!(DROPS.load(std::sync::atomic::Ordering::Relaxed), 1, "dropped once its last reader's lease is gone");
     }
 
     #[test]

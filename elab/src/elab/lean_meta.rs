@@ -8118,6 +8118,7 @@ pub(crate) fn seal_runtime(
     precompiled::seal_config_once();
     let mut meta = Meta::<crate::meta::Meta>::enter(e).expect("the publisher's meta layer");
     meta.rt.host.exts.freeze_for_seal();
+    leap_sys::generation::reclaim_retired(publisher.generations());
     RECORDS.with(|r| {
         for (m, log) in r.borrow().iter() {
             assert!(log.entries.is_empty(), "sealed module {m} still holds uncollected records");

@@ -1073,10 +1073,10 @@ impl Exts {
             return key;
         }
         let next = self.entry_sources.len() + 1;
-        let key = *self.entry_key_ids.to_mut().entry(lookup).or_insert(next);
+        let key = self.entry_key_ids.write(|ids| *ids.entry(lookup).or_insert(next));
         if key == next {
             let depth = if parent == 0 { 1 } else { self.entry_sources[parent - 1].2 + 1 };
-            self.entry_sources.to_mut().push((parent, entries, depth));
+            self.entry_sources.write(|sources| sources.push((parent, entries, depth)));
             if project || self.project_entry_keys.contains(&parent) { self.project_entry_keys.insert(key); }
         }
         key
@@ -1304,7 +1304,7 @@ mod tests {
                 };
                 let (a, b, private_b) = (entry(0), entry(1), entry(2));
                 let empty = Persistent::of(Obj::array(std::iter::empty()).persist()).expect("persistent empty array");
-                rt.host.exts.module_indices = std::borrow::Cow::Owned(FxHashMap::from_iter([("A".into(), 0), ("Gap".into(), 1), ("B".into(), 2)]));
+                rt.host.exts.module_indices.set(FxHashMap::from_iter([("A".into(), 0), ("Gap".into(), 1), ("B".into(), 2)]));
                 rt.host.im.set_entry_directory(FxHashMap::from_iter([(name.as_str().into(), vec![
                     (0, [Some(a), Some(a)]), (1, [Some(empty), Some(empty)]), (2, [Some(b), Some(private_b)]),
                 ])]), Default::default());
