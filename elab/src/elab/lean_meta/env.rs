@@ -589,9 +589,10 @@ fn import_edge_key(parent: usize, source: ImportSource) -> u64 {
 struct ImportLayers {
     /// Each layer's number by its parent and source ([`import_edge_key`]).
     edges: sealed::SealedMap<u64, u32>,
-    /// Layers planned during the dependency base load; read-only after `Zygote::freeze_base`.
-    nodes: Vec<(usize, ImportSource)>,
-    project: Vec<bool>,
+    /// Layers planned during the dependency base load; read-only after `Zygote::freeze_base`, frozen at each seal for
+    /// module views ([`Exts::freeze_for_seal`]).
+    nodes: crate::shared::SealedTable<Vec<(usize, ImportSource)>>,
+    project: crate::shared::SealedTable<Vec<bool>>,
     base_frozen: bool,
     /// Layers added in the zygote after the base; read-only in forked lanes.
     zygote_nodes: crate::shared::AppendVec<(usize, ImportSource)>,
@@ -638,8 +639,8 @@ impl ImportLayers {
             self.lane_project.push(project);
             self.nodes.len() + self.zygote_nodes.len() + self.lane_nodes.len()
         } else if !self.base_frozen {
-            self.nodes.push(edge);
-            self.project.push(project);
+            self.nodes.write(|nodes| nodes.push(edge));
+            self.project.write(|projects| projects.push(project));
             self.nodes.len()
         } else {
             let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
@@ -1719,8 +1720,8 @@ impl ImportLayers {
         assert!(sealed.lane_nodes.is_empty() && sealed.lane_project.is_empty(), "a lane's import layers at the seal");
         Self {
             edges: sealed::SealedMap::view(&sealed.edges),
-            nodes: sealed.nodes.clone(),
-            project: sealed.project.clone(),
+            nodes: sealed.nodes.view(),
+            project: sealed.project.view(),
             base_frozen: sealed.base_frozen,
             zygote_nodes: crate::shared::AppendVec::view(&sealed.zygote_nodes),
             zygote_project: crate::shared::AppendVec::view(&sealed.zygote_project),
@@ -1759,6 +1760,8 @@ impl Exts {
     /// At a seal, on the publisher: freeze the tables a module's view borrows ([`Exts::view`]). The publisher's next
     /// write to one copies it and retires the frozen one ([`crate::shared::SealedTable`]).
     pub(super) fn freeze_for_seal(&mut self) {
+        self.imports.nodes.freeze();
+        self.imports.project.freeze();
         self.module_indices.freeze();
         self.entry_keys.freeze();
         self.entry_key_ids.freeze();
