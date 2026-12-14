@@ -1428,7 +1428,8 @@ pub struct Exts {
     preliminary_consts: FxHashMap<usize, (State, Exported)>,
     /// The axiom forms the public environment has of constants without an exposed value, by constant name.
     public_axioms: FxHashMap<u32, State>,
-    module_indices: FxHashMap<String, usize>,
+    /// Borrowed from the publisher's sealed states in a module's view ([`Exts::view`]), as a forked lane shares its zygote's.
+    module_indices: std::borrow::Cow<'static, FxHashMap<String, usize>>,
     pub(super) module_names: ModuleNames,
     imports: ImportLayers,
     import_plan: lifetimes::ImportPlan,
@@ -1481,10 +1482,12 @@ pub struct Exts {
     async_cache: [Option<async_consts::Cached>; 2],
     /// The entry key of each extension's state after an import layer (`scoped_state`), and the entry keys by
     /// extension, parent key and entry array. The arrays are retained by the image or entry caches.
-    entry_keys: FxHashMap<usize, lifetimes::LayerKeys>,
-    entry_key_ids: FxHashMap<(usize, usize, usize), usize>,
+    /// In lane mode (a forked lane, a module's view) read only; its own keys go to `lane_entry_keys`, `lane_entry_key_ids`
+    /// and `lane_entry_sources`, so a module's view borrows the publisher's sealed tables ([`Exts::view`]).
+    entry_keys: std::borrow::Cow<'static, FxHashMap<usize, lifetimes::LayerKeys>>,
+    entry_key_ids: std::borrow::Cow<'static, FxHashMap<(usize, usize, usize), usize>>,
     /// Each entry key's parent, immutable entry array and non-empty source depth.
-    entry_sources: Vec<(usize, Ref<'static>, usize)>,
+    entry_sources: std::borrow::Cow<'static, [(usize, Ref<'static>, usize)]>,
     /// Entry chains containing build-module entries; dependency chains stay shared across module views.
     project_entry_keys: rustc_hash::FxHashSet<usize>,
     class_extension: Option<Ref<'static>>,
@@ -1838,7 +1841,7 @@ impl Exts {
             imported_consts: crate::shared::LaneMap::view(&sealed.imported_consts),
             preliminary_consts: Default::default(),
             public_axioms: Default::default(),
-            module_indices: sealed.module_indices.clone(),
+            module_indices: std::borrow::Cow::Borrowed(&sealed.module_indices),
             module_names: ModuleNames::view(&sealed.module_names),
             imports: ImportLayers::view(&sealed.imports),
             import_plan: sealed.import_plan.clone(),
@@ -1875,9 +1878,9 @@ impl Exts {
             imported_const2modidx: None,
             async_views: Vec::new(),
             async_cache: Default::default(),
-            entry_keys: sealed.entry_keys.clone(),
-            entry_key_ids: sealed.entry_key_ids.clone(),
-            entry_sources: sealed.entry_sources.clone(),
+            entry_keys: std::borrow::Cow::Borrowed(&sealed.entry_keys),
+            entry_key_ids: std::borrow::Cow::Borrowed(&sealed.entry_key_ids),
+            entry_sources: std::borrow::Cow::Borrowed(&sealed.entry_sources),
             project_entry_keys: sealed.project_entry_keys.clone(),
             class_extension: sealed.class_extension,
             congr_kinds_ext: sealed.congr_kinds_ext,
@@ -2042,7 +2045,7 @@ impl Exts {
         for v in self.imported_consts.values() { freeze_root(v, visited); objects.certify_frozen_graph(v.ref_handle(), images); }
         for v in self.public_axioms.values() { freeze_root(v, visited); objects.certify_frozen_graph(v.ref_handle(), images); }
         for &r in self.module_data_objects.values() { freeze_ref(r, visited); objects.certify_frozen_graph(r, images); }
-        for &(_, r, _) in &self.entry_sources { freeze_ref(r, visited); objects.certify_frozen_graph(r, images); }
+        for &(_, r, _) in self.entry_sources.iter() { freeze_ref(r, visited); objects.certify_frozen_graph(r, images); }
         for &r in self.imported_modules.values() { freeze_ref(r, visited); objects.certify_frozen_graph(r, images); }
         for &r in self.build_ir_cache.values() { freeze_ref(r, visited); objects.certify_frozen_graph(r, images); }
         for parts in self.module_entries.values() {
@@ -2505,7 +2508,7 @@ impl Exts {
         if self.lane_mode {
             self.lane_entry_keys.entry(extension).or_default().insert(layer, key);
         } else {
-            self.entry_keys.entry(extension).or_default().insert(layer, key);
+            self.entry_keys.to_mut().entry(extension).or_default().insert(layer, key);
         }
     }
 
@@ -3089,10 +3092,10 @@ pub(super) fn import_obj(module: Obj, all: bool, exported: bool, meta: bool) -> 
 /// The image index of each dependency module, by name (excluding modules being built from source).
 fn module_indices<C: Core>(rt: &mut Rt<H<C>>) -> &FxHashMap<String, usize> {
     if rt.host.exts.module_indices.is_empty() {
-        rt.host.exts.module_indices = rt.host.im.modules().iter().enumerate()
+        rt.host.exts.module_indices = std::borrow::Cow::Owned(rt.host.im.modules().iter().enumerate()
             .map(|(i, m)| (lean_rt::name::to_string(m.name), i))
             .filter(|(n, _)| !super::is_build_module(n))
-            .collect();
+            .collect());
     }
     &rt.host.exts.module_indices
 }
@@ -14874,7 +14877,7 @@ mod import_tests {
         exts.dependency_state_insert((dep1, 10), State::adopt(bx(100)));
         exts.dependency_state_insert((dep2, 20), State::adopt(bx(200)));
         exts.cache_entry_key(10, dep1, 7);
-        exts.entry_sources.push((0, Ref::scalar(1), 1));
+        exts.entry_sources.to_mut().push((0, Ref::scalar(1), 1));
         assert_eq!(exts.dependency_state_get((dep1, 10)).map(|s| s.addr()), Some(bx(100) as usize));
         assert_eq!(exts.cached_entry_key(10, dep1), Some(7));
 
