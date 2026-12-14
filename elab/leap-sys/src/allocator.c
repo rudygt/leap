@@ -46,6 +46,9 @@ void leap_configure_build_allocator(void) {
 #define SLAB_FREE_TAG      255u
 #define SLAB_MAX_CHUNKS    131072u  // 8 GiB / 64 KiB
 #define SLAB_STATE_BYTES   (48ULL * SLAB_CHUNK_BYTES)  // 3 MiB virtual (zero-filled on demand)
+// Freed chunks a module arena keeps resident before one sweep returns them: a module's threads share the
+// build process's address space, so every `MADV_DONTNEED` costs a TLB shootdown on every CPU running one.
+#define MODULE_ARENA_SWEEP_BYTES (2ULL << 20)
 #define SLAB_OFF_NONE      0xFFFFu
 
 typedef struct {
@@ -555,7 +558,7 @@ static void slab_free(uintptr_t base, uintptr_t end, uintptr_t addr) {
                     st->large_free_idx[0] = idx;
                     if (skip_madv) {
                         st->unadvised_free_bytes += SLAB_CHUNK_BYTES;
-                        if (base == tls_arena_base && st->unadvised_free_bytes >= (8ULL << 20)) {
+                        if (base == tls_arena_base && st->unadvised_free_bytes >= MODULE_ARENA_SWEEP_BYTES) {
                             slab_advise_free_lists_locked(base, st, 6);
                         }
                     }
@@ -591,7 +594,7 @@ static void slab_free(uintptr_t base, uintptr_t end, uintptr_t addr) {
             st->large_free_idx[bucket] = idx;
             if (skip_madv) {
                 st->unadvised_free_bytes += total;
-                if (base == tls_arena_base && st->unadvised_free_bytes >= (8ULL << 20)) {
+                if (base == tls_arena_base && st->unadvised_free_bytes >= MODULE_ARENA_SWEEP_BYTES) {
                     slab_advise_free_lists_locked(base, st, 6);
                 }
             }
