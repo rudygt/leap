@@ -8116,7 +8116,8 @@ pub(crate) fn seal_runtime(
 ) -> (SealedRuntime, usize, usize) {
     SEALED_BUILD_CONFIG.get_or_init(BuildConfig::of_thread);
     precompiled::seal_config_once();
-    let meta = Meta::<crate::meta::Meta>::enter(e).expect("the publisher's meta layer");
+    let mut meta = Meta::<crate::meta::Meta>::enter(e).expect("the publisher's meta layer");
+    meta.rt.host.exts.freeze_for_seal();
     RECORDS.with(|r| {
         for (m, log) in r.borrow().iter() {
             assert!(log.entries.is_empty(), "sealed module {m} still holds uncollected records");
