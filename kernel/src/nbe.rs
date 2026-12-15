@@ -7165,10 +7165,13 @@ mod tests {
     #[test]
     fn regular_conversion_before_duplication() {
         std::thread::Builder::new().stack_size(crate::parse::STACK_BYTES)
-            .spawn(check_regular_conversion).unwrap().join().unwrap();
+            .spawn(|| {
+                check_regular_conversion(false);
+                check_regular_conversion(true);
+            }).unwrap().join().unwrap();
     }
 
-    fn check_regular_conversion() {
+    fn check_regular_conversion(stuck: bool) {
         use crate::declaration::{Declaration, Safety, Signature};
         use crate::env::Hints;
         use crate::limits::Budget;
@@ -7188,7 +7191,8 @@ mod tests {
         let split = input.env.name("split");
         let hold = input.env.name("hold");
         let abbrev = input.env.name("abbrevHold");
-        for (name, ty) in [(fork, binary), (l, arrow), (r, arrow)] {
+        let gate = input.env.name("gate");
+        for (name, ty) in [(fork, binary), (l, arrow), (r, arrow), (gate, nt)] {
             input.declare(Declaration::Axiom {
                 signature: Signature { name, params: vec![], ty },
                 unsafe_: false,
@@ -7197,13 +7201,34 @@ mod tests {
         // split f x := fork (f (left x)) (f (right x))
         let x = input.t.node(Node::Bound(0));
         let f = input.t.node(Node::Bound(1));
-        let mut body = input.t.constant(fork, &[]);
-        for side in [l, r] {
-            let g = input.t.constant(side, &[]);
-            let gx = input.t.app(g, x);
-            let fgx = input.t.app(f, gx);
-            body = input.t.app(body, fgx);
-        }
+        let left = input.t.constant(l, &[]);
+        let lx = input.t.app(left, x);
+        let a = input.t.app(f, lx);
+        let right = input.t.constant(r, &[]);
+        let body = if stuck {
+            // Nat.rec (fun _ => Nat) a (fun _ _ => f (right x)) gate
+            // has a reducible head, but cannot take an iota step.
+            let i = input.t.node(Node::Bound(2));
+            let g = input.t.node(Node::Bound(3));
+            let rx = input.t.app(right, i);
+            let b = input.t.app(g, rx);
+            let ih = input.t.node(Node::Lam(nt, b));
+            let minor = input.t.node(Node::Lam(nt, ih));
+            let motive = input.t.node(Node::Lam(nt, nt));
+            let one = input.t.succ(0);
+            let rec = input.t.constant(input.env.name_map()["Nat.rec"], &[one]);
+            let rec = input.t.app(rec, motive);
+            let rec = input.t.app(rec, a);
+            let rec = input.t.app(rec, minor);
+            let gate = input.t.constant(gate, &[]);
+            input.t.app(rec, gate)
+        } else {
+            let rx = input.t.app(right, x);
+            let b = input.t.app(f, rx);
+            let fork = input.t.constant(fork, &[]);
+            let pair = input.t.app(fork, a);
+            input.t.app(pair, b)
+        };
         let inner = input.t.node(Node::Lam(nt, body));
         let split_value = input.t.node(Node::Lam(arrow, inner));
         let identity = input.t.node(Node::Lam(nt, x));
