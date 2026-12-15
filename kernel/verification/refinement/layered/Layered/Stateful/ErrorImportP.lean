@@ -422,7 +422,7 @@ theorem diagnostic_import_page_frame {self : error_ast.Error error.Diagnostic}
         FlatBaseOK PairUnivU32.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries) := by
   unfold error.ErrorDiagnostic.import at run
   obtain ⟨⟨diag, _⟩, _, run⟩ := bind_eq_ok run
-  obtain ⟨_, _, _, stored, _⟩ := diag
+  obtain ⟨_, _, _, _, stored, _⟩ := diag
   cases stored with
   | none =>
     cases Result.ok_injective run
