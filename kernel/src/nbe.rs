@@ -5787,9 +5787,10 @@ impl<'a> Engine<'a> {
             if deferred.is_none() {
                 visited.push(key);
             }
-            // Keep native operand probes intact during head reduction.
-            // Bound only the guarded step at a pair of irreducible heads.
-            let probe = deferred.is_some() && !self.view().reducible(x) && !self.view().reducible(y);
+            // Definitions need their own native operand probes. Bound
+            // each other guarded step, including an eliminator that can
+            // be stuck and compare its arguments rather than reduce.
+            let probe = deferred.is_some() && !self.view().is_definition(x) && !self.view().is_definition(y);
             if probe {
                 self.probe = Some(PROBE_BUDGET);
             }
