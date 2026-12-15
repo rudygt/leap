@@ -576,24 +576,25 @@ private theorem workerDeclarationLoop_key
     {s store : nbe.Store} {decl : env.Decl} {value : Option U32}
     {isTheorem : Bool} {limits : limits.Limits}
     {verdict : core.result.Result Unit (error_ast.Error error.Diagnostic)}
+    {remaining : Option U64}
     {o : Option InputId} {q rest : Cursor pureSignature}
     (dead : ctx.live = false)
     (inputKey : s.verdict_known = ctx.known)
     (legal : AllReplies (LegalReply pureSessionProgram.closures o) q)
     (run : let b := Twin.Body.Kernel.check.check_declaration_loop t ev ctx s decl value isTheorem limits
-      b.eval b.entry q = .ok ((out, store, verdict), rest)) :
+      b.eval b.entry q = .ok ((out, store, verdict, remaining), rest)) :
     store.verdict_known = s.verdict_known := by
   dsimp only at run
   rw [Twin.Body.Kernel.check.check_declaration_loop.eq_body] at run
   refine Body.mutual_spec
     (spec := fun (_ : Unit) (p : term.Terms × env.Environment × synthetic.Context × nbe.Store ×
       env.Decl × Option U32 × Bool × Kernel.limits.Limits) qc
-      (out : term.Terms × nbe.Store × core.result.Result Unit (error_ast.Error error.Diagnostic)) _ =>
+      (out : term.Terms × nbe.Store × core.result.Result Unit (error_ast.Error error.Diagnostic) × Option U64) _ =>
       p.2.2.1.live = false →
       AllReplies (LegalReply pureSessionProgram.closures o) qc →
       p.2.2.2.1.verdict_known = p.2.2.1.known →
       out.2.1.verdict_known = p.2.2.2.1.verdict_known)
-    _ ?_ () _ q (out, store, verdict) rest run dead legal inputKey
+    _ ?_ () _ q (out, store, verdict, remaining) rest run dead legal inputKey
   intro _ ⟨t, ev, ctx, store, d, value, isThm, limits⟩ calls ih q out rest run dead legal inputKey
   dsimp only at run dead inputKey ⊢
   iterate 2 obtain ⟨_, _, run⟩ := bind_lift_ok run
@@ -616,6 +617,7 @@ private theorem workerDeclarationLoop_key
   have legal := allReplies_suffix (cut ▸ legal)
   obtain ⟨r', _, run⟩ := bind_lift_ok run
   obtain ⟨pending, _, run⟩ := bind_lift_ok run
+  obtain ⟨_, _, run⟩ := bind_lift_ok run
   obtain ⟨parts, partsEq, run⟩ := bind_lift_ok run
   unfold nbe.Engine.into_parts at partsEq
   cases Result.ok_injective partsEq
@@ -667,7 +669,7 @@ theorem check_job_verdict_knownP
   obtain ⟨_, asserted, run⟩ := body_bind_lift_ok run
   have dead : job.context.live = false := by
     simpa using (Layered.Terms.massert_ok (b := (!job.context.live) = true) asserted)
-  obtain ⟨⟨mid, checked, verdict⟩, _, check, run⟩ := body_bind_ok run
+  obtain ⟨⟨mid, checked, verdict, _⟩, _, check, run⟩ := body_bind_ok run
   have key := (workerDeclarationLoop_key dead selectedKey legal check).trans selectedKey
   obtain ⟨_, _, _, run⟩ := body_bind_ok run
   obtain ⟨ret, _⟩ := body_lift_ok run
@@ -1449,7 +1451,7 @@ private theorem workerEngine_seed_poolP {t : term.Terms} {fz : term.Frozen}
 private theorem workerDeclarationLoop_cert_coreP
     {t out : term.Terms} {ev : env.Environment} {ctx : synthetic.Context}
     {s store : nbe.Store} {decl : env.Decl} {value : Option U32}
-    {isTheorem : Bool} {lim : limits.Limits}
+    {isTheorem : Bool} {lim : limits.Limits} {remaining : Option U64}
     {o : Option InputId} {q rest : Cursor pureSignature} {rows : U32 → Option env.Decl} {G : Ghost}
     (dead : ctx.live = false) (phys : TermsPhysOK t) (flat : LevelMapBaseOK t)
     (envOK : EnvOK t ev ctx rows)
@@ -1466,13 +1468,13 @@ private theorem workerDeclarationLoop_cert_coreP
     (dValBound : ∀ v, value = some v → v.val < termLen t.scope)
     (legal : AllReplies (LegalReply pureSessionProgram.closures o) q)
     (run : let body := Twin.Body.Kernel.check.check_declaration_loop t ev ctx s decl value isTheorem lim
-      body.eval body.entry q = .ok ((out, store, .Ok ()), rest)) :
+      body.eval body.entry q = .ok ((out, store, .Ok (), remaining), rest)) :
     Layered.Check.DeclDerivesCert (staticWorld t ev ctx ctx.known) decl value isTheorem := by
   dsimp only at run
   rw [Twin.Body.Kernel.check.check_declaration_loop.eq_body] at run
   refine Body.mutual_spec
     (spec := fun (_ : Unit) (p : WorkerDeclarationArgs) qc
-      (res : term.Terms × nbe.Store × WorkerResult) _ =>
+      (res : term.Terms × nbe.Store × WorkerResult × Option U64) _ =>
       let (t, ev, ctx, s, d, value, isThm, _) := p
       ctx.live = false → TermsPhysOK t → LevelMapBaseOK t →
       EnvOK t ev ctx rows →
@@ -1487,9 +1489,9 @@ private theorem workerDeclarationLoop_cert_coreP
       d.unsafe_ = false → d.ty.val < termLen t.scope →
       (∀ v, value = some v → v.val < termLen t.scope) →
       AllReplies (LegalReply pureSessionProgram.closures o) qc →
-      res.2.2 = .Ok () →
+      res.2.2.1 = .Ok () →
       Layered.Check.DeclDerivesCert (staticWorld t ev ctx ctx.known) d value isThm)
-    _ ?_ () _ q (out, store, .Ok ()) rest run
+    _ ?_ () _ q (out, store, .Ok (), remaining) rest run
     dead phys flat envOK keysBase knownRes safeNat ⟨G, storeVs.choose, storeVs.choose_spec, empty⟩ closed holder
     hsafe dTyBound dValBound legal rfl
   intro _ ⟨t, ev, ctx, store, d, value, isThm, lim⟩ calls ih q res rest run
@@ -1515,6 +1517,7 @@ private theorem workerDeclarationLoop_cert_coreP
   have legalAfterTyped := allReplies_suffix (cut ▸ legal)
   obtain ⟨finished, finishRun, run⟩ := bind_lift_ok run
   obtain ⟨pending, _, run⟩ := bind_lift_ok run
+  obtain ⟨_, _, run⟩ := bind_lift_ok run
   obtain ⟨parts, partsEq, run⟩ := bind_lift_ok run
   unfold nbe.Engine.into_parts at partsEq
   cases Result.ok_injective partsEq
@@ -1646,7 +1649,7 @@ theorem check_declaration_soundP
   obtain ⟨_, asserted, run⟩ := body_bind_lift_ok run
   have dead : job.context.live = false := by
     simpa using (Layered.Terms.massert_ok (b := (!job.context.live) = true) asserted)
-  obtain ⟨⟨mid, checked, r⟩, _, loop, run⟩ := body_bind_ok run
+  obtain ⟨⟨mid, checked, r, _⟩, _, loop, run⟩ := body_bind_ok run
   obtain ⟨final, _, formatted, run⟩ := body_bind_ok run
   obtain ⟨done, _⟩ := body_lift_ok run
   cases Result.ok_injective done
@@ -1655,6 +1658,7 @@ theorem check_declaration_soundP
     | Ok _ => rfl
     | Err _ =>
       obtain ⟨_, _, _, formatted⟩ := body_bind_ok formatted
+      obtain ⟨_, _, formatted⟩ := body_bind_lift_ok formatted
       obtain ⟨_, _, _, formatted⟩ := body_bind_ok formatted
       obtain ⟨done', _⟩ := body_lift_ok formatted
       cases Result.ok_injective done'
@@ -1835,7 +1839,7 @@ native retries. -/
 private theorem workerDeclarationLoop_full_postP
     {t out : term.Terms} {ev : env.Environment} {ctx : synthetic.Context}
     {s store : nbe.Store} {decl : env.Decl} {value : Option U32}
-    {isTheorem : Bool} {lim : limits.Limits} {verdict : WorkerResult}
+    {isTheorem : Bool} {lim : limits.Limits} {verdict : WorkerResult} {remaining : Option U64}
     {o : Option InputId} {q rest : Cursor pureSignature} {rows : U32 → Option env.Decl} {G : Ghost}
     (dead : ctx.live = false) (phys : TermsPhysOK t) (tNames : TermNamesIn t ev.names)
     (flat : LevelMapBaseOK t) (hhint : HintIndexOK t.scope.hints t.scope ev.names)
@@ -1856,7 +1860,7 @@ private theorem workerDeclarationLoop_full_postP
     (dValBound : ∀ v, value = some v → v.val < termLen t.scope)
     (legal : AllReplies (LegalReply pureSessionProgram.closures o) q)
     (run : let body := Twin.Body.Kernel.check.check_declaration_loop t ev ctx s decl value isTheorem lim
-      body.eval body.entry q = .ok ((out, store, verdict), rest)) :
+      body.eval body.entry q = .ok ((out, store, verdict, remaining), rest)) :
     TermsPhysOK out ∧ TermNamesIn out ev.names ∧ TermsPrefix t out ∧
       Layered.Stateful.TermsBackingKept t out ∧ Layered.Session.MapKeep t out ∧
       LevelMapBaseOK out ∧ HintIndexOK out.scope.hints out.scope ev.names ∧
@@ -1869,7 +1873,7 @@ private theorem workerDeclarationLoop_full_postP
   rw [Twin.Body.Kernel.check.check_declaration_loop.eq_body] at run
   refine Body.mutual_spec
     (spec := fun (_ : Unit) (p : WorkerDeclarationArgs) qc
-      (res : term.Terms × nbe.Store × WorkerResult) _ =>
+      (res : term.Terms × nbe.Store × WorkerResult × Option U64) _ =>
       let (t, ev, ctx, s, d, value, _isThm, _) := p
       ctx.live = false → TermsPhysOK t → TermNamesIn t ev.names →
       LevelMapBaseOK t → HintIndexOK t.scope.hints t.scope ev.names →
@@ -1893,10 +1897,10 @@ private theorem workerDeclarationLoop_full_postP
         LevelMapBaseOK res.1 ∧ HintIndexOK res.1.scope.hints res.1.scope ev.names ∧
         StorePhysOK res.2.1 res.1.scope ev.names ∧ CheckedStoreOK res.1 ev ctx res.2.1 ∧
         (TermStringsUtf8 t → TermStringsUtf8 res.1) ∧
-        (∀ err, res.2.2 = .Err err → ErrorPhysOK err ev.names ∧
+        (∀ err, res.2.2.1 = .Err err → ErrorPhysOK err ev.names ∧
           (TermStringsUtf8 t → ∀ storage, errorStorage err = some storage →
             TermStringsUtf8 storage.terms)))
-    _ ?_ () _ q (out, store, verdict) rest run
+    _ ?_ () _ q (out, store, verdict, remaining) rest run
     dead phys tNames flat hhint storePhys envOK envNames keys ctxNames paramNames
     knownRes safeNat ⟨G, storeInv, empty⟩
     key generation closed holder names dTyBound dValBound legal
@@ -1924,6 +1928,7 @@ private theorem workerDeclarationLoop_full_postP
   have legalAfterTyped := allReplies_suffix (cut ▸ legal)
   obtain ⟨finished, finishRun, run⟩ := bind_lift_ok run
   obtain ⟨pending, _, run⟩ := bind_lift_ok run
+  obtain ⟨_, _, run⟩ := bind_lift_ok run
   obtain ⟨parts, partsEq, run⟩ := bind_lift_ok run
   unfold nbe.Engine.into_parts at partsEq
   cases Result.ok_injective partsEq
@@ -2130,7 +2135,7 @@ theorem check_job_phys_frameP
   obtain ⟨_, asserted, run⟩ := body_bind_lift_ok run
   have dead : job.context.live = false := by
     simpa using (Layered.Terms.massert_ok (b := (!job.context.live) = true) asserted)
-  obtain ⟨⟨mid, after, verdict⟩, loopTail, check, run⟩ := body_bind_ok run
+  obtain ⟨⟨mid, after, verdict, _⟩, loopTail, check, run⟩ := body_bind_ok run
   obtain ⟨_, _, formatted, run⟩ := body_bind_ok run
   obtain ⟨ret, _⟩ := body_lift_ok run
   cases Result.ok_injective ret
@@ -2158,13 +2163,14 @@ theorem check_job_phys_frameP
       have formatLegal : AllReplies (LegalReply pureSessionProgram.closures o) loopTail :=
         allReplies_suffix (cut ▸ legal)
       obtain ⟨_, _, shape, formatted⟩ := body_bind_ok formatted
+      obtain ⟨_, setRemaining, formatted⟩ := body_bind_lift_ok formatted
       obtain ⟨_, _, attach, formatted⟩ := body_bind_ok formatted
       obtain ⟨done, _⟩ := body_lift_ok formatted
       cases Result.ok_injective done
       obtain ⟨prior, strings⟩ := loopErr err rfl
       intro _ agrees
       cases agrees
-      exact declaration_error_format_postP outPhys outNames prior strings formatLegal shape attach
+      exact declaration_error_format_postP outPhys outNames prior strings formatLegal shape setRemaining attach
   exact ⟨outPhys, outNames, outPre, outBack, outMap, outFlat, outHints,
     outStorePhys, outChecked, fun err he => (errPost err he).1, outStrings,
     fun utf8 err he => (errPost err he).2 utf8⟩

@@ -1074,12 +1074,12 @@ private theorem declarationError_storageP {t : term.Terms} {d : env.Decl} {value
   · replace run := (body_dite_neg localError).symm.trans run
     exact .inl (Result.ok_injective (body_lift_ok run).1).symm
 
-/-- Shaping and attaching a declaration diagnostic preserves bounded names and the
-error storage's physical frame. Retained storage inherits its UTF-8 implication
-from the loop result. A fresh attachment imports into an initialized term store. -/
+/-- Shape a declaration diagnostic, record the terminal budget, and attach its storage.
+Retained storage inherits its physical frame and UTF-8 implication from the loop result.
+A fresh attachment imports into an initialized term store. -/
 theorem declaration_error_format_postP
     {t out : term.Terms} {ev : env.Environment} {d : env.Decl} {value : Option U32}
-    {err shaped final : error_ast.Error error.Diagnostic}
+    {err shaped counted final : error_ast.Error error.Diagnostic} {remaining : Option U64}
     {o : Option InputId} {q mid rest : Cursor pureSignature}
     (phys : TermsPhysOK out) (names : TermNamesIn out ev.names)
     (prior : ErrorPhysOK err ev.names)
@@ -1088,7 +1088,8 @@ theorem declaration_error_format_postP
     (legal : AllReplies (LegalReply pureSessionProgram.closures o) q)
     (shape : let b := Twin.Body.Kernel.check.declaration_error err out d value
       b.eval b.entry q = .ok (shaped, mid))
-    (attach : let b := Twin.Body.Kernel.error.ErrorDiagnostic.attach shaped out ev
+    (setRemaining : error.ErrorDiagnostic.set_remaining_heartbeats shaped remaining = .ok counted)
+    (attach : let b := Twin.Body.Kernel.error.ErrorDiagnostic.attach counted out ev
       b.eval b.entry mid = .ok (final, rest)) :
     ErrorPhysOK final ev.names ∧
       (TermStringsUtf8 t →
@@ -1108,7 +1109,13 @@ theorem declaration_error_format_postP
       · intro _ _ h
         rw [absent] at h
         cases h
-  exact error_attach_phys_frameP_prop (P := TermStringsUtf8 t) phys names shapedOK.1 shapedOK.2
-    attachLegal attach
+  have sameStorage : errorStorage counted = errorStorage shaped := by
+    cases shaped <;>
+      simp only [error.ErrorDiagnostic.set_remaining_heartbeats, error.ErrorDiagnostic.diagnostic_mut,
+        bind_ok, Aeneas.Std.uncurry_apply_pair] at setRemaining <;>
+      cases Result.ok_injective setRemaining <;> rfl
+  exact error_attach_phys_frameP_prop (P := TermStringsUtf8 t) phys names
+    (fun st stored => shapedOK.1 st (sameStorage.symm.trans stored))
+    (fun utf8 st stored => shapedOK.2 utf8 st (sameStorage.symm.trans stored)) attachLegal attach
 
 end Layered.Stateful
