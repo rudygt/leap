@@ -69,10 +69,11 @@ theorem worker_job_calls {t ev store job out}
   obtain ⟨selected, hs, run⟩ := bind_eq_ok run
   exact ⟨selected, hs, run⟩
 
-/-- One complete pass of the checker, including its budget verdict and requested operation. -/
+/-- One complete pass of the checker, including its budget verdict, remaining heartbeats and requested operation. -/
 def WorkerAttempt (ev : env.Environment) (ctx : synthetic.Context) (d : env.Decl)
     (value : Option U32) (thm : Bool) (lim : limits.Limits) (t : term.Terms) (s : nbe.Store)
-    (nextTerms : term.Terms) (saved : nbe.Store) (r : WorkerVerdict) (wanted : Option U32) : Prop :=
+    (nextTerms : term.Terms) (saved : nbe.Store) (r : WorkerVerdict) (rem : Option U64)
+    (wanted : Option U32) : Prop :=
   ∃ frozen ps en demand depth limited budget inner checked,
     term.Terms.frozen t = Result.ok frozen ∧ alloc.vec.CloneVec.clone core.clone.CloneU32 d.params = Result.ok ps ∧
     nbe.Engine.new t (some frozen) ev ctx s ps d.unsafe_ d.partial = Result.ok en ∧
@@ -80,17 +81,18 @@ def WorkerAttempt (ev : env.Environment) (ctx : synthetic.Context) (d : env.Decl
     nbe.Engine.limit_recursion demand depth = Result.ok limited ∧ limits.Budget.from lim = Result.ok budget ∧
     check.check_typed {limited with budget} d value thm = Result.ok (inner, checked) ∧
     limits.Budget.finish checked.budget inner = Result.ok r ∧ nbe.Engine.impl.wanted checked = Result.ok wanted ∧
+    limits.Budget.remaining checked.budget = Result.ok rem ∧
     nbe.Engine.into_parts checked = Result.ok (nextTerms, saved)
 
 /-- Each retry starts with the terms and the verdict map returned by its authorization. -/
 inductive WorkerAttempts (ev : env.Environment) (ctx : synthetic.Context) (d : env.Decl)
     (value : Option U32) (thm : Bool) (lim : limits.Limits) :
-    term.Terms → nbe.Store → term.Terms × nbe.Store × WorkerVerdict → Prop
-  | done {t s nextTerms saved r} :
-      WorkerAttempt ev ctx d value thm lim t s nextTerms saved r none →
-      WorkerAttempts ev ctx d value thm lim t s (nextTerms, saved, r)
-  | retry {t s nextTerms saved r op vs back b resumed updated out} :
-      WorkerAttempt ev ctx d value thm lim t s nextTerms saved r (some op) →
+    term.Terms → nbe.Store → term.Terms × nbe.Store × WorkerVerdict × Option U64 → Prop
+  | done {t s nextTerms saved r rem} :
+      WorkerAttempt ev ctx d value thm lim t s nextTerms saved r rem none →
+      WorkerAttempts ev ctx d value thm lim t s (nextTerms, saved, r, rem)
+  | retry {t s nextTerms saved r rem op vs back b resumed updated out} :
+      WorkerAttempt ev ctx d value thm lim t s nextTerms saved r rem (some op) →
       nbe.Store.verdicts saved = Result.ok (vs, back) →
       native.authorized nextTerms ev ctx vs op = Result.ok (b, resumed, updated) →
       WorkerAttempts ev ctx d value thm lim resumed (back updated) out →
@@ -111,10 +113,11 @@ theorem worker_attempts_of_loop (ev ctx d value thm lim) :
   obtain ⟨⟨inner, checked⟩, hc, run⟩ := bind_eq_ok run
   obtain ⟨r, hr, run⟩ := bind_eq_ok run
   obtain ⟨wanted, hw, run⟩ := bind_eq_ok run
+  obtain ⟨rem, hm, run⟩ := bind_eq_ok run
   obtain ⟨⟨nextTerms, saved⟩, hs, run⟩ := bind_eq_ok run
-  have attempt : WorkerAttempt ev ctx d value thm lim t s nextTerms saved r wanted :=
+  have attempt : WorkerAttempt ev ctx d value thm lim t s nextTerms saved r rem wanted :=
     ⟨frozen, ps, en, demand, depth, limited, budget, inner, checked,
-     hf, hp, he, hd, hl, hlim, hb, hc, hr, hw, hs⟩
+     hf, hp, he, hd, hl, hlim, hb, hc, hr, hw, hm, hs⟩
   cases wanted with
   | none => cases Result.ok_injective run; exact .done attempt
   | some op =>
@@ -122,30 +125,32 @@ theorem worker_attempts_of_loop (ev ctx d value thm lim) :
     obtain ⟨⟨b, resumed, updated⟩, ha, run⟩ := bind_eq_ok run
     exact .retry attempt hv ha (ih _ _ _ run)
 
-/-- The outer call attaches a diagnostic after the last pass on a refusal. -/
+/-- The outer call records the last pass's remaining heartbeats and attaches a diagnostic on a refusal. -/
 theorem worker_declaration_calls {t ev ctx s d value thm lim nextTerms saved r}
     (run : check.check_declaration t ev ctx s d value thm lim = Result.ok (nextTerms, saved, r)) :
     synthetic.Context.impl.live ctx = Result.ok false ∧
-    ∃ last, WorkerAttempts ev ctx d value thm lim t s (nextTerms, saved, last) ∧
+    ∃ last rem, WorkerAttempts ev ctx d value thm lim t s (nextTerms, saved, last, rem) ∧
       (match last with
         | .Ok () => r = .Ok ()
-        | .Err e => ∃ diag attached, check.declaration_error e nextTerms d value = Result.ok diag ∧
-            error.ErrorDiagnostic.attach diag nextTerms ev = Result.ok attached ∧ r = .Err attached) := by
+        | .Err e => ∃ diag counted attached, check.declaration_error e nextTerms d value = Result.ok diag ∧
+            error.ErrorDiagnostic.set_remaining_heartbeats diag rem = Result.ok counted ∧
+            error.ErrorDiagnostic.attach counted nextTerms ev = Result.ok attached ∧ r = .Err attached) := by
   unfold check.check_declaration at run
   obtain ⟨live, test, run⟩ := bind_eq_ok run
   obtain ⟨_, guard, run⟩ := bind_eq_ok run
   have dead : live = false := by cases live <;> simp_all [massert]
   refine ⟨dead ▸ test, ?_⟩
-  obtain ⟨⟨nextTerms', saved', last⟩, hl, run⟩ := bind_eq_ok run
+  obtain ⟨⟨nextTerms', saved', last, rem⟩, hl, run⟩ := bind_eq_ok run
   obtain ⟨verdict, hv, run⟩ := bind_eq_ok run
   cases Result.ok_injective run
-  refine ⟨last, worker_attempts_of_loop _ _ _ _ _ _ _ _ _ hl, ?_⟩
+  refine ⟨last, rem, worker_attempts_of_loop _ _ _ _ _ _ _ _ _ hl, ?_⟩
   cases last with
   | Ok u => cases u; exact (Result.ok_injective hv).symm
   | Err e =>
     obtain ⟨diag, hd, hv⟩ := bind_eq_ok hv
+    obtain ⟨counted, hc, hv⟩ := bind_eq_ok hv
     obtain ⟨attached, ha, hv⟩ := bind_eq_ok hv
-    exact ⟨diag, attached, hd, ha, (Result.ok_injective hv).symm⟩
+    exact ⟨diag, counted, attached, hd, hc, ha, (Result.ok_injective hv).symm⟩
 
 
 end Layered.Check
