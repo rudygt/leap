@@ -2123,7 +2123,6 @@ theorem check_job_phys_frameP
   obtain ⟨d, dEq, run⟩ := body_bind_lift_ok run
   change Result.ok job.decl = .ok d at dEq
   cases Result.ok_injective dEq
-  have declRun := run
   rw [Twin.Body.Kernel.check.check_declaration.eq_body] at run
   obtain ⟨live, liveEq, run⟩ := body_bind_lift_ok run
   change Result.ok job.context.live = .ok live at liveEq
@@ -2131,8 +2130,8 @@ theorem check_job_phys_frameP
   obtain ⟨_, asserted, run⟩ := body_bind_lift_ok run
   have dead : job.context.live = false := by
     simpa using (Layered.Terms.massert_ok (b := (!job.context.live) = true) asserted)
-  obtain ⟨⟨mid, after, verdict⟩, _, check, run⟩ := body_bind_ok run
-  obtain ⟨_, _, _, run⟩ := body_bind_ok run
+  obtain ⟨⟨mid, after, verdict⟩, loopTail, check, run⟩ := body_bind_ok run
+  obtain ⟨_, _, formatted, run⟩ := body_bind_ok run
   obtain ⟨ret, _⟩ := body_lift_ok run
   cases Result.ok_injective ret
   have safeNat : ∀ (t' : term.Terms), TermsPhysOK t' → TermsPrefix t t' →
@@ -2141,18 +2140,31 @@ theorem check_job_phys_frameP
         NatReservedOK (staticWorld t' ev job.context job.context.known) :=
     fun _ _ _ env' _ auth => auth.2.natReservedOK env' knownRes.knownOK
   obtain ⟨outPhys, outNames, outPre, outBack, outMap, outFlat, outHints,
-    outStorePhys, outChecked, outStrings, _⟩ :=
+    outStorePhys, outChecked, outStrings, loopErr⟩ :=
     workerDeclarationLoop_full_postP dead ht hn flat hhint selectedPhys
       envOK hen hkeys hctx hjobDecl.1.2.1 knownRes safeNat inv empty selectedKey
       generation closed holder bounds hjobDecl.2 hjobVal legal check
-  have errPost := check_declaration_error_postP
-    (fun legalLoop loopRun => by
-      obtain ⟨p1, p2, _, _, _, _, _, _, _, _, pErr⟩ :=
-        workerDeclarationLoop_full_postP dead ht hn flat hhint selectedPhys
-          envOK hen hkeys hctx hjobDecl.1.2.1 knownRes safeNat inv empty selectedKey
-          generation closed holder bounds hjobDecl.2 hjobVal legalLoop loopRun
-      exact ⟨p1, p2, pErr⟩)
-    legal declRun
+  have errPost : ∀ err, r = .Err err → ErrorPhysOK err ev.names ∧
+      (TermStringsUtf8 t →
+        ∀ storage, errorStorage err = some storage → TermStringsUtf8 storage.terms) := by
+    cases verdict with
+    | Ok _ =>
+      obtain ⟨done, _⟩ := body_lift_ok formatted
+      cases Result.ok_injective done
+      intro _ impossible
+      cases impossible
+    | Err err =>
+      obtain ⟨_, cut⟩ := body_prefix _ _ check
+      have formatLegal : AllReplies (LegalReply pureSessionProgram.closures o) loopTail :=
+        allReplies_suffix (cut ▸ legal)
+      obtain ⟨_, _, shape, formatted⟩ := body_bind_ok formatted
+      obtain ⟨_, _, attach, formatted⟩ := body_bind_ok formatted
+      obtain ⟨done, _⟩ := body_lift_ok formatted
+      cases Result.ok_injective done
+      obtain ⟨prior, strings⟩ := loopErr err rfl
+      intro _ agrees
+      cases agrees
+      exact declaration_error_format_postP outPhys outNames prior strings formatLegal shape attach
   exact ⟨outPhys, outNames, outPre, outBack, outMap, outFlat, outHints,
     outStorePhys, outChecked, fun err he => (errPost err he).1, outStrings,
     fun utf8 err he => (errPost err he).2 utf8⟩

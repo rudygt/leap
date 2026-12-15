@@ -248,7 +248,7 @@ def report_borrow_callers(bodies, sites, indexed, records):
 def main():
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=HERE.parent, text=True).strip()
     print("HEAD", head, sep="\t")
-    roots, raw_bodies, aliases, equations = read_inventory(run_lean("TransferInventory.lean"))
+    roots, raw_bodies, aliases, equations, _ = read_inventory(run_lean("TransferInventory.lean"))
     roots, bodies, instance = identify_instances(roots, raw_bodies, aliases)
     indexed, _ = equation_index(equations, instance)
     sites = transitive_sites(bodies)

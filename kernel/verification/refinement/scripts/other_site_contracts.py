@@ -51,7 +51,7 @@ def main():
     print("HEAD", head, sep="\t")
     print("MAPPING_SHA256", hashlib.sha256(mapping_text.encode()).hexdigest(), sep="\t")
     raw = run_lean("TransferInventory.lean")
-    roots, raw_bodies, aliases, _ = read_inventory(raw)
+    roots, raw_bodies, aliases, _, _ = read_inventory(raw)
     _, bodies, instance = identify_instances(roots, raw_bodies, aliases)
     others = {body: sites - TRANSFER_SITES for body, sites in transitive_sites(bodies).items()
               if sites - TRANSFER_SITES}

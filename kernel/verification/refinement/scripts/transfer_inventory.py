@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""On Boat, run lake build TransferProofs Layered.Stateful.EvalPollSimBind before
-python3 scripts/transfer_inventory.py [--check].
+"""On Boat, run lake build TransferProofs Layered.Stateful.EvalPollSimBind
+Layered.Stateful.DagSim +Layered.Theorem before python3 scripts/transfer_inventory.py [--check].
 
 The TSV lists body instantiations and source names. BODY levels are the longest
 call paths above Accessors, counting a recursive component once. A SOURCE
@@ -20,10 +20,11 @@ from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
 import re
-import subprocess
 import sys
+import tempfile
 
 
+from run_contracts import run_lean
 from transfer_borrows import check_borrow_mapping
 
 
@@ -41,6 +42,7 @@ class Body:
     sites: set[str] = field(default_factory=set)
     recursive: bool = False
     auxiliary: bool = False
+    entries: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -55,12 +57,21 @@ class Equation:
 def read_inventory(output: str):
     roots = set()
     raw_bodies = {}
+    export_roots = defaultdict(set)
+    entries = defaultdict(set)
     aliases = {}
     equations = []
     for line in output.splitlines():
         tag, *columns = line.split("\t")
         if tag == "ROOT":
             roots.add(columns[0])
+        elif tag == "EXPORT_ROOT":
+            export, root = columns
+            roots.add(root)
+            export_roots[export].add(root)
+        elif tag == "ENTRY":
+            body, entry = columns
+            entries[body].add(entry)
         elif tag == "BODY":
             name, recursive, auxiliary, sites, calls = columns
             raw_bodies[name] = Body(
@@ -77,7 +88,9 @@ def read_inventory(output: str):
             equations.append(Equation(name, kind, status, tuple(sources.split()), tuple(bodies.split())))
     if not roots or roots - raw_bodies.keys():
         raise ValueError("the Lean inventory did not enumerate all program entry bodies")
-    return roots, raw_bodies, aliases, equations
+    for body, returning in entries.items():
+        raw_bodies[body].entries.update(returning)
+    return roots, raw_bodies, aliases, equations, export_roots
 
 
 def identify_instances(roots, raw_bodies, aliases):
@@ -98,12 +111,13 @@ def identify_instances(roots, raw_bodies, aliases):
         entry = bodies[key]
         entry.calls.update(instance(callee) for callee in body.calls if instance(callee) != key)
         entry.sites.update(body.sites)
+        entry.entries.update(instance(returning) for returning in body.entries)
         entry.recursive |= body.recursive
         entry.auxiliary |= body.auxiliary
 
     # A forwarding alias is only the name of its target. All callable nodes have a definition.
     for body in bodies.values():
-        if unresolved := body.calls - bodies.keys():
+        if unresolved := (body.calls | body.entries) - bodies.keys():
             raise ValueError(f"unresolved Twin body dependencies: {', '.join(sorted(unresolved))}")
     return {instance(root) for root in roots}, dict(bodies), instance
 
@@ -200,7 +214,49 @@ def transfer_candidates(bodies, sites, indexed):
     return scoped, accessors, auxiliaries, transfers, proved
 
 
-def write_report(roots, bodies, indexed, unmatched, canonical):
+def reached_from(roots, bodies):
+    reached = set()
+    pending = list(roots)
+    while pending:
+        name = pending.pop()
+        if name in reached:
+            continue
+        reached.add(name)
+        pending.extend(bodies[name].calls | bodies[name].entries)
+    return reached
+
+
+def report_exports(reached, indexed, in_scope, proved, recorded):
+    groups = {**reached, "shared": set.intersection(*reached.values())}
+    for export, members in groups.items():
+        required = in_scope & members
+        covered = proved & members
+        missing = required - covered
+        equations = defaultdict(set)
+        for name in covered:
+            for equation in indexed[name]:
+                if equation.kind == "transfer" and equation.status == "clean":
+                    equations[equation.name].add(name)
+        shared_coverage = set().union(*(names for names in equations.values() if len(names) > 1))
+        report = {
+            "reached_instantiations": len(members),
+            "required_instantiations": len(required),
+            "covered_instantiations": len(covered),
+            "missing_instantiations": len(missing),
+            "missing_sources": len({source_name(name) for name in missing}),
+            "missing_with_conditional_equation": sum(
+                any(e.kind == "transfer" and e.status == "conditional" for e in indexed[name])
+                for name in missing
+            ),
+            "recorded_borrow_instantiations": len(recorded & members),
+            "covering_equations": len(equations),
+            "covered_by_shared_equation": len(shared_coverage),
+        }
+        for metric, count in report.items():
+            print("SUMMARY", f"export.{export}.{metric}", count, sep="\t")
+
+
+def write_report(roots, bodies, indexed, unmatched, canonical, reached):
     sites = transitive_sites(bodies)
     scoped, accessors, auxiliaries, transfers, proved = transfer_candidates(bodies, sites, indexed)
     levels = call_levels({name: bodies[name].calls & scoped for name in scoped}, accessors)
@@ -279,6 +335,7 @@ def write_report(roots, bodies, indexed, unmatched, canonical):
     print("SUMMARY", "missing_mixed_sources", sum(len(v) == 2 for v in missing_source_shapes.values()), sep="\t")
     for site, instances in sorted(other_by_site.items()):
         print("SUMMARY", f"other_site.{site}", len(instances), sep="\t")
+    report_exports(reached, indexed, in_scope, proved, recorded)
     return missing, unreached_proofs, invalid
 
 
@@ -286,17 +343,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="fail on missing transfers, invalid borrow records, or wholly unreached proofs")
     args = parser.parse_args()
-    build = subprocess.run(
-        ["lake", "env", "lean", "-DmaxHeartbeats=20000", str(HERE / "TransferInventory.lean")],
-        cwd=HERE.parent, text=True, stdout=subprocess.PIPE,
-    )
-    if build.returncode:
-        sys.stderr.write(build.stdout)
-        return build.returncode
-    roots, raw_bodies, aliases, equations = read_inventory(build.stdout)
+    with tempfile.TemporaryDirectory(prefix="leap-transfer-inventory-") as directory:
+        probe = Path(directory) / "ExportInventory.lean"
+        probe.write_text(
+            "import Layered.Stateful.DagSim\nimport Layered.Theorem\n"
+            + (HERE / "TransferInventory.lean").read_text()
+        )
+        output = run_lean(probe, {"LEAP_TRANSFER_EXPORTS": "both"})
+    roots, raw_bodies, aliases, equations, export_roots = read_inventory(output)
+    if len(export_roots) != 2:
+        raise ValueError("the Lean inventory did not enumerate both exports")
+    for line in output.splitlines():
+        if line.startswith("EXPORT\t"):
+            print(line)
     roots, bodies, instance = identify_instances(roots, raw_bodies, aliases)
+    reached = {
+        export: {instance(name) for name in reached_from(entries, raw_bodies)}
+        for export, entries in export_roots.items()
+    }
+    if set.union(*reached.values()) != bodies.keys():
+        raise ValueError("the export roots do not account for every walked body")
     indexed, unmatched = equation_index(equations, instance)
-    missing, unreached_proofs, invalid = write_report(roots, bodies, indexed, unmatched, instance)
+    missing, unreached_proofs, invalid = write_report(roots, bodies, indexed, unmatched, instance, reached)
     return int(args.check and bool(missing or unreached_proofs or invalid))
 
 

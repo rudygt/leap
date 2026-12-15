@@ -32,6 +32,26 @@ private theorem known_lookup_src {ev : env.Environment} {nm : Str}
     (m := ev.name_map) flat legal lookup, bind_ok]
   exact (body_lift_ok run).1
 
+private theorem synthetic_known_resolved_src {ev : env.Environment}
+    {out : nbe.Known} {o : Option InputId} {q rest : Cursor pureSignature}
+    (flat : ∀ fm, (alloc.sync.Arc.deref ev.name_map).flat = some fm →
+      FlatBaseOK PairArcStrU32.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries)
+    (legal : AllReplies (LegalReply pureClosures o) q)
+    (run : (Twin.Body.Kernel.nbe.Known.resolved.i4227437266.LeapRefinement.Host.Twin.Bodies.L003_7 ev).eval
+      (Twin.Body.Kernel.nbe.Known.resolved.i4227437266.LeapRefinement.Host.Twin.Bodies.L003_7 ev).entry q =
+        Result.ok (out, rest)) :
+    nbe.Known.resolved synthetic.known.closure.Insts.CoreOpsFunctionFnTupleShared1StrOptionU32 ev =
+      Result.ok out := by
+  rw [Twin.Body.Kernel.nbe.Known.resolved.i4227437266.LeapRefinement.Host.Twin.Bodies.L003_7.eq_body] at run
+  rw [nbe.Known.resolved.eq_def]
+  dsimp only [synthetic.known.closure.Insts.CoreOpsFunctionFnTupleShared1StrOptionU32]
+  iterate 14
+    obtain ⟨_, _, lookup, run⟩ := body_bind_ok run
+    rw [known_lookup_src flat legal lookup, bind_ok]
+    obtain ⟨_, pre⟩ := body_prefix _ _ lookup
+    replace legal := allReplies_suffix (pre ▸ legal)
+  exact (body_lift_ok run).1
+
 private theorem synthetic_known_src {ev : env.Environment} {ctx : synthetic.Context}
     {out : nbe.Known} {o : Option InputId} {q rest : Cursor pureSignature}
     (flat : ∀ fm, (alloc.sync.Arc.deref ev.name_map).flat = some fm →
@@ -43,16 +63,8 @@ private theorem synthetic_known_src {ev : env.Environment} {ctx : synthetic.Cont
   rw [Twin.Body.Kernel.synthetic.known.eq_body] at run
   rw [synthetic.known.eq_def]
   by_cases live : ctx.live = true
-  · rw [ite_eq_left live, nbe.Known.resolved.eq_def]
-    replace run := (body_dite_pos live).symm.trans run
-    rw [Twin.Body.Kernel.nbe.Known.resolved.i4227437266.LeapRefinement.Host.Twin.Bodies.L003_7.eq_body] at run
-    dsimp only [synthetic.known.closure.Insts.CoreOpsFunctionFnTupleShared1StrOptionU32]
-    iterate 14
-      obtain ⟨_, _, lookup, run⟩ := body_bind_ok run
-      rw [known_lookup_src flat legal lookup, bind_ok]
-      obtain ⟨_, pre⟩ := body_prefix _ _ lookup
-      replace legal := allReplies_suffix (pre ▸ legal)
-    exact (body_lift_ok run).1
+  · rw [ite_eq_left live]
+    exact synthetic_known_resolved_src flat legal ((body_dite_pos live).symm.trans run)
   · rw [ite_eq_right live]
     exact (body_lift_ok ((body_dite_neg live).symm.trans run)).1
 
