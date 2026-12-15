@@ -216,7 +216,10 @@ def emit_lean_signature_check(
                 raise ValueError(f"unrecognized template binders for {name}: {binders}")
             params = f" {binders}" if binders else ""
             rhs = " ".join([f"@{name}", *args])
-            lines.append(f"noncomputable def check_{kind}_{idx}{params} : {ret} := {rhs}")
+            check = f"check_{kind}_{idx}"
+            lines.append(f"noncomputable def {check}{params} : {ret} := {rhs}")
+            # Check the unapplied constants too, since an application may insert coercions.
+            lines.append(f"example : @{check} = @{name} := rfl")
         lines.append("")
     for idx, name in enumerate(fun_monos):
         lines.append(
