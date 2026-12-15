@@ -67,36 +67,6 @@ private theorem mutual_declaration_inner_refusal
   exact mutual_definitions_refused_repM rep
     (fun p mem => (members p mem).1) (fun p mem => (members p mem).2) install
 
-private theorem mutual_declaration_reply_refusal {blake3 : List UInt8 → Model.Digest}
-    {reply : env.Environment → DeclMapReply} {s out : parse.Input}
-    {k : Model.KM} {g : RepGhost} {ctr : Nat}
-    {defs : alloc.vec.Vec declaration.MutualDefinition} {safety : declaration.Safety}
-    {err : error_ast.Error error.Diagnostic}
-    (rep : RepM s k g ctr)
-    (fresh : declaration.identical.Input.identical_redeclaration s (.MutualDefinitions defs safety) =
-      .ok (.Ok false))
-    (call : declareReply reply s (.MutualDefinitions defs safety) = .ok (.Err err, out)) :
-    ∃ k' g', ArenasExtend s out ∧
-      (∃ d, Model.KM.Step blake3 k (.session (.declare d)) .err k') ∧
-      (k'.failed = false → k' = k ∧ RepM out k' g' ctr) ∧
-      (k'.failed = true → k' = { k with failed := true } ∧ RepMFailed out k' g' ctr) := by
-  rcases declareReplyStages call with ⟨_, _, rfl⟩ | ⟨_, _, _, _, verdict, body,
-    published, _, _, _, _, dispatched, registered, finish⟩
-  · exact unchangedDeclareRefusal rep (.inl rfl)
-  obtain ⟨verdictEq, returned⟩ := transaction_result_eq finish
-  rw [← verdictEq] at dispatched registered returned
-  have publishEq : published = body.2.2.1 := by
-    simpa only [declareSucceeded, Bool.false_eq_true, false_and, ↓reduceIte] using registered
-  rw [publishEq] at returned
-  rcases declare_and_then_reply_cases dispatched with ⟨_, _, kept⟩ | inner
-  · exact unchangedDeclareRefusal rep (.inr (by rw [returned, kept]; rfl))
-  simp only [declareInnerReply, fresh, bind_ok, Bool.false_eq_true, ↓reduceIte] at inner
-  obtain ⟨g', _, grows, failed⟩ := mutual_declaration_inner_refusal rep inner
-  rw [returned]
-  exact ⟨{ k with failed := true }, g', grows,
-    ⟨.mutualDefs [] (safetyOfRaw safety), .declareRefused⟩,
-    fun impossible => Bool.noConfusion impossible, fun _ => ⟨rfl, failed⟩⟩
-
 private theorem packed_quotient_row {s : parse.Input} {d : env.Decl} {sig : Model.Signature}
     {tag : String} (arenas : DenotationArenasOK s) (denoted : DenotesSig s d sig)
     (kind : d.kind = .Quot tag)
@@ -117,11 +87,11 @@ private theorem packed_quotient_row {s : parse.Input} {d : env.Decl} {sig : Mode
     exact validTag
 
 private theorem quotient_declaration_inner_stages
-    {reply : env.Environment → DeclMapReply} {s out : parse.Input}
+    {s out : parse.Input}
     {raw : declaration.Signature} {qk : declaration.QuotientKind} {r : DeclareVerdict}
     (arenas : DenotationArenasOK s)
     (fresh : declaration.identical.Input.identical_redeclaration s (.Quotient raw qk) = .ok (.Ok false))
-    (call : declareInnerReply reply s (.Quotient raw qk) = .ok (r, out)) :
+    (call : declaration.Input.declare_inner s (.Quotient raw qk) = .ok (r, out)) :
     (∃ err, r = .Err err ∧ out = s) ∨
     ∃ (d : env.Decl) (sig : Model.Signature) (spelling : Str) (tag : String) (checked : parse.Input),
       DenotesDeclSig s raw sig ∧ DenotesSig s d sig ∧ d.params.val.Nodup ∧
@@ -130,7 +100,7 @@ private theorem quotient_declaration_inner_stages
       core.convert.IntoFrom.into alloc.string.String.Insts.CoreConvertFromShared0Str spelling = .ok tag ∧
       quotient.declare s d spelling = .ok (r, checked) ∧
       (out = match r with | .Ok _ => { checked with count := out.count } | .Err _ => checked) := by
-  simp only [declareInnerReply, fresh, bind_ok, Bool.false_eq_true, ↓reduceIte] at call
+  simp only [declaration.Input.declare_inner, fresh, bind_ok, Bool.false_eq_true, ↓reduceIte] at call
   obtain ⟨spelling, spelled, call⟩ := bind_eq_ok call
   obtain ⟨tag, tagCall, call⟩ := bind_eq_ok call
   obtain ⟨lowered, loweredCall, call⟩ := bind_eq_ok call
@@ -284,134 +254,21 @@ private inductive QuotientNameTrace (s : parse.Input) (key0 : U32) : parse.Input
       quotient.prerequisite before text = .ok (key, after) →
       QuotientNameTrace s key0 after (key :: keys)
 
+open Leap.Statement Leap.Host Leap.Host.PureRun in
+/-- The inputs a refused generated run of `quotient::declare` can return: a quotient name trace, possibly followed by
+the generated primitive check run, whatever its verdict. -/
 private inductive QuotientRefusalTrace (s : parse.Input) (d : env.Decl) (tag : Str) :
     parse.Input → Prop
   | names {out : parse.Input} {keys : List U32} :
       QuotientNameTrace s d.name out keys → QuotientRefusalTrace s d tag out
-  | checked {atNames out : parse.Input} {keys : List U32} {q mk eq : U32} {res : DeclareVerdict} :
+  | checked {atNames out : parse.Input} {keys : List U32} {q mk eq : U32} {res : DeclareVerdict}
+      {owner : Option InputId} {c rest : Cursor pureSignature} :
       QuotientNameTrace s d.name atNames keys →
       q ∈ keys → mk ∈ keys → eq ∈ keys →
-      quotient.check_primitive atNames d tag q mk (.some eq) = .ok (res, out) →
+      AllReplies (LegalReply pureClosures owner) c →
+      (Twin.Body.Kernel.quotient.check_primitive atNames d tag q mk (.some eq)).eval
+        (Twin.Body.Kernel.quotient.check_primitive atNames d tag q mk (.some eq)).entry c = .ok ((res, out), rest) →
       QuotientRefusalTrace s d tag out
-
--- Normalize the generated quotient branches through the insertion call.
-private theorem quotient_declare_refusal_trace {s out : parse.Input}
-    {d : env.Decl} {tag : Str} {kind : String} {err : error_ast.Error error.Diagnostic}
-    (kindEq : d.kind = .Quot kind)
-    (call : quotient.declare s d tag = .ok (.Err err, out)) :
-    QuotientRefusalTrace s d tag out := by
-  unfold quotient.declare at call
-  obtain ⟨closed, _, call⟩ := bind_eq_ok call
-  cases closed with
-  | Err _ =>
-    cases Result.ok_injective call
-    exact .names .start
-  | Ok _ =>
-  obtain ⟨primitive, _, call⟩ := bind_eq_ok call
-  cases primitive with
-  | Err _ =>
-    cases Result.ok_injective call
-    exact .names .start
-  | Ok spelling =>
-  simp only [parse.Input.is_root, bind_ok] at call
-  obtain ⟨⟨first, display⟩, shown, call⟩ := bind_eq_ok call
-  have displayTrace : QuotientNameTrace s d.name first (List.singleton d.name) := by
-    unwind shown
-    · cases Result.ok_injective shown
-      exact .display .start (by assumption)
-    · cases Result.ok_injective shown
-      exact .start
-  simp only [env.Environment.impl.names, bind_ok, lift, alloc.sync.Arc.as_ref] at call
-  obtain ⟨_, _, call⟩ := bind_eq_ok call
-  simp only [core.cmp.impls.PartialEqShared.ne, core.cmp.PartialEq.ne.default,
-    Str.Insts.CoreCmpPartialEqStr.eq, bind_tc_ok, bind_ok] at call
-  split at call
-  · obtain ⟨_, _, call⟩ := bind_eq_ok call
-    cases Result.ok_injective call
-    exact .names displayTrace
-  · obtain ⟨⟨selected, quot⟩, choose, call⟩ := bind_eq_ok call
-    have chosen : ∃ keys, QuotientNameTrace s d.name selected keys ∧ quot ∈ keys := by
-      by_cases ty : tag = toStr "type"
-      · simp [ty] at choose
-        obtain ⟨rfl, rfl⟩ := choose
-        exact ⟨_, displayTrace, List.mem_singleton_self _⟩
-      · simp [ty] at choose
-        obtain ⟨⟨_, _⟩, take, choose⟩ := bind_eq_ok choose
-        cases Result.ok_injective choose
-        exact ⟨_, .prerequisite displayTrace (.inl rfl) take, List.mem_cons_self⟩
-    obtain ⟨keys, namesTrace, family⟩ := chosen
-    obtain ⟨⟨mk, atMk⟩, nameMk, call⟩ := bind_eq_ok call
-    have mkTrace := namesTrace.prerequisite (.inr (.inl rfl)) nameMk
-    obtain ⟨stage, gate, call⟩ := bind_eq_ok call
-    cases stage with
-    | inr rejected =>
-      cases Result.ok_injective call
-      unwind gate
-      all_goals cases Result.ok_injective gate
-      exact .names mkTrace
-    | inl proceed =>
-    have same : proceed = atMk := by
-      unwind gate
-      all_goals cases Result.ok_injective gate
-      all_goals rfl
-    subst proceed
-    obtain ⟨_, _, call⟩ := bind_eq_ok call
-    obtain ⟨stage, gate, call⟩ := bind_eq_ok call
-    cases stage with
-    | inr rejected =>
-      cases Result.ok_injective call
-      unwind gate
-      all_goals cases Result.ok_injective gate
-      exact .names mkTrace
-    | inl _ =>
-    obtain ⟨⟨eq, atEq⟩, nameEq, call⟩ := bind_eq_ok call
-    have named := mkTrace.prerequisite (.inr (.inr rfl)) nameEq
-    obtain ⟨eqVisible, _, call⟩ := bind_eq_ok call
-    cases eqVisible with
-    | Err _ =>
-      cases Result.ok_injective call
-      exact .names named
-    | Ok _ =>
-    obtain ⟨_, _, call⟩ := bind_eq_ok call
-    obtain ⟨stage, gate, call⟩ := bind_eq_ok call
-    cases stage with
-    | inr rejected =>
-      cases Result.ok_injective call
-      unwind gate
-      all_goals cases Result.ok_injective gate
-      exact .names named
-    | inl _ =>
-    obtain ⟨⟨result, checked⟩, primitiveCheck, call⟩ := bind_eq_ok call
-    have checkedTrace : QuotientRefusalTrace s d tag checked :=
-      .checked named (.tail _ (.tail _ family)) (.tail _ List.mem_cons_self) List.mem_cons_self primitiveCheck
-    cases result with
-    | Err _ =>
-      cases Result.ok_injective call
-      exact checkedTrace
-    | Ok _ =>
-    simp only [quotient.member_rule, bind_ok, ↓reduceIte] at call
-    obtain ⟨stage, gate, call⟩ := bind_eq_ok call
-    cases stage with
-    | inr rejected =>
-      cases Result.ok_injective call
-      unwind gate
-      all_goals cases Result.ok_injective gate
-      exact checkedTrace
-    | inl ready =>
-    have same : ready = checked := by
-      unwind gate
-      all_goals cases Result.ok_injective gate
-      all_goals rfl
-    subst ready
-    obtain ⟨⟨valid, terms⟩, validate, call⟩ := bind_eq_ok call
-    rw [builtins_validate_quotient_terms kindEq validate] at call
-    cases valid with
-    | Err _ =>
-      cases Result.ok_injective call
-      exact checkedTrace
-    | Ok _ =>
-      change checked.insert_decl d = .ok (.Err err, out) at call
-      exact (insert_decl_refused call) ▸ checkedTrace
 
 private theorem quotient_prerequisite_repM {s s' : parse.Input}
     {k : Model.KM} {g : RepGhost} {ctr : Nat} {text : Str} {key : U32}
@@ -483,52 +340,430 @@ private theorem lowered_quotient_tag {qk : declaration.QuotientKind} {spelling :
     rfl
 
 
-private theorem quotient_declaration_reply_refusal {blake3 : List UInt8 → Model.Digest}
-    {reply : env.Environment → DeclMapReply} {s out : parse.Input}
-    {k : Model.KM} {g : RepGhost} {ctr : Nat}
-    {raw : declaration.Signature} {qk : declaration.QuotientKind} {err : error_ast.Error error.Diagnostic}
-    (rep : RepM s k g ctr)
-    (fresh : declaration.identical.Input.identical_redeclaration s (.Quotient raw qk) = .ok (.Ok false))
-    (call : declareReply reply s (.Quotient raw qk) = .ok (.Err err, out)) :
-    ∃ k' g', ArenasExtend s out ∧
-      (∃ d, Model.KM.Step blake3 k (.session (.declare d)) .err k') ∧
-      (k'.failed = false → k' = k ∧ RepM out k' g' ctr) ∧
-      (k'.failed = true → k' = { k with failed := true } ∧ RepMFailed out k' g' ctr) := by
-  rcases declareReplyStages call with ⟨_, _, rfl⟩ | ⟨_, _, _, _, verdict, body,
-    published, _, _, _, _, dispatched, registered, finish⟩
-  · exact unchangedDeclareRefusal rep (.inl rfl)
-  obtain ⟨verdictEq, returned⟩ := transaction_result_eq finish
-  rw [← verdictEq] at dispatched registered returned
-  have publishEq : published = body.2.2.1 := by
-    simpa only [declareSucceeded, Bool.false_eq_true, false_and, ↓reduceIte] using registered
-  rw [publishEq] at returned
-  rcases declare_and_then_reply_cases dispatched with ⟨_, _, kept⟩ | inner
-  · exact unchangedDeclareRefusal rep (.inr (by rw [returned, kept]; rfl))
-  let arenas : DenotationArenasOK s :=
-    ⟨rep.packed.keys.keys, rep.packed.terms.phys, rep.packed.termNames⟩
-  rcases quotient_declaration_inner_stages arenas fresh inner with ⟨_, _, kept⟩ |
-    ⟨row, sig, spelling, tag, checked, _, denoted, _, _, kind, _, _, _, spelled, converted, run, shape⟩
-  · exact unchangedDeclareRefusal rep (.inr (by rw [returned, kept]; rfl))
-  have valid : (quotKindOfStr? tag).isSome := by rw [lowered_quotient_tag spelled converted]; rfl
-  have startBound := (packed_quotient_row arenas denoted kind valid).names.1
-  change body.2.2.1 = checked at shape
-  rw [returned, shape]
-  cases quotient_declare_refusal_trace kind run with
+/-- Storage-base backing invariants required to transfer `parse.views.Input.register_installed`
+from the generated Twin body back to the extracted source function. -/
+structure RegisterBacking (s : parse.Input) : Prop where
+  names : FlatBaseOK alloc.sync.ArcStr.Insts.Leap_kernelStoragePageRecord s.env.names.base
+  keys : FlatBaseOK env.NameKey.Insts.Leap_kernelStoragePageRecord s.env.name_keys.base
+  intern : ∀ fm, s.env.name_intern.flat = some fm →
+    FlatBaseOK PairNameKeyU32.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries
+  nameMap : ∀ fm, (alloc.sync.Arc.deref s.env.name_map).flat = some fm →
+    FlatBaseOK PairArcStrU32.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries
+  decls : ∀ fm, (alloc.sync.Arc.deref s.env.decls).flat = some fm →
+    FlatBaseOK PairU32ArcDecl.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries
+  copyOf : s.views.copy_of.flat = none
+  minted : s.views.minted.flat = none
+  localNone : s.views.«local».flat = none
+  closures : FlatBaseOK Leap.Host.Accessors.GetKind.VecU64.kind.record s.views.closures
+  identities : FlatBaseOK core.option.OptionArcStr.Insts.Leap_kernelStoragePageRecord s.views.identities
+
+private theorem root_declaration_in_module {s : parse.Input} {names : Slice U32} {fresh : Bool}
+    (call : declaration.Input.root_declaration s names fresh = .ok (.Ok ())) :
+    s.views.current.isSome = true := by
+  unfold declaration.Input.root_declaration at call
+  obtain ⟨b, hb, call⟩ := bind_eq_ok call
+  unfold parse.views.Input.in_module core.option.Option.is_some at hb
+  cases hcur : s.views.current with
+  | none =>
+    rw [hcur] at hb
+    have hbf : b = false := (Result.ok_injective hb).symm
+    subst hbf
+    simp only [Bool.false_eq_true, ↓reduceIte] at call
+    obtain ⟨_, _, call⟩ := bind_eq_ok call
+    cases Result.ok_injective call
+  | some _ => rfl
+
+private theorem RegisterBacking.of_repM_unchanged {s s₁ : parse.Input}
+    {k : Model.KM} {g : RepGhost} {ctr : Nat} {rows' : U32 → Option env.Decl}
+    (hrep : RepM s k g ctr) (hpacked : RepPacked s₁ rows') (hviews : s₁.views = s.views) :
+    RegisterBacking s₁ where
+  names := hpacked.keys.keys.tables.1.base
+  keys := hpacked.keys.keys.tables.2.1.base
+  intern := fun fm hf => (hpacked.nameInternFlat.flatOK fm hf).1
+  nameMap := fun fm hf => (hpacked.nameMapFlat.flatOK fm hf).1
+  decls := fun fm hf => (hpacked.declsFlat.flatOK fm hf).1
+  copyOf := hviews ▸ hrep.views.copyMapsUnpacked.2
+  minted := hviews ▸ hrep.views.copyMapsUnpacked.1
+  localNone := hviews ▸ hrep.views.localFlatNone
+  closures := hviews ▸ hrep.views.viewsBases.2
+  identities := hviews ▸ hrep.views.identitiesFlatOK
+
+private theorem rows_none_of_lookup {ev : env.Environment} {rows : U32 → Option env.Decl} {key : U32}
+    (envRows : EnvRows ev rows) (vacant : lookupDeclInMap ev.decls key = .ok none) : rows key = none :=
+  Result.ok_injective ((envRows.map key).symm.trans vacant)
+
+section QuotientTwinRun
+
+open Leap.Statement Leap.Host Leap.Host.PureRun QuotientReplay
+open scoped Model.ProofParts
+
+/-- An accepting source bind whose head also yields a fact for its continuation. -/
+private theorem accepting_bind_post {α β : Type} {x : Result α} {f : α → Result β} {a : α} {out : β}
+    {accepted P Q : Prop} (head : x = .ok a ∧ Q) (tail : Q → (accepted → f a = .ok out) ∧ P) :
+    (accepted → Aeneas.Std.bind x f = .ok out) ∧ P :=
+  replay_source_accepting_bind head.1 (tail head.2)
+
+private theorem accepting_ite_pos {β : Type} {c : Prop} [Decidable c] {t e : Result β} {out : β}
+    {accepted P : Prop} (holds : c) (tail : (accepted → t = .ok out) ∧ P) :
+    (accepted → (if c then t else e) = .ok out) ∧ P := by
+  rw [ite_eq_left holds]
+  exact tail
+
+private theorem accepting_ite_neg {β : Type} {c : Prop} [Decidable c] {t e : Result β} {out : β}
+    {accepted P : Prop} (fails : ¬c) (tail : (accepted → e = .ok out) ∧ P) :
+    (accepted → (if c then t else e) = .ok out) ∧ P := by
+  rw [ite_eq_right fails]
+  exact tail
+
+private theorem RepM.quotientNameBases {s : parse.Input} {k : Model.KM} {g : RepGhost} {ctr : Nat}
+    (rep : RepM s k g ctr) : QuotNameBasesOK s.env :=
+  ⟨rep.packed.keys.keys.tables.1.base, rep.packed.keys.keys.tables.2.1.base,
+    fun fm hf => (rep.packed.nameInternFlat.flatOK fm hf).1, fun fm hf => (rep.packed.nameMapFlat.flatOK fm hf).1⟩
+
+/-- A generated prerequisite lookup on a module input, at the root or not, is the source lookup. -/
+private theorem quotient_prerequisite_twin_src {owner : Option InputId} {s : parse.Input} {k : Model.KM}
+    {g : RepGhost} {ctr : Nat} {text : Str} {q rest : Cursor pureSignature} {key : U32} {out : parse.Input}
+    (rep : RepM s k g ctr) (legal : AllReplies (LegalReply pureClosures owner) q)
+    (run : (Twin.Body.Kernel.quotient.prerequisite s text).eval
+      (Twin.Body.Kernel.quotient.prerequisite s text).entry q = .ok ((key, out), rest)) :
+    quotient.prerequisite s text = .ok (key, out) := by
+  rw [Twin.Body.Kernel.quotient.prerequisite.eq_body] at run
+  unfold quotient.prerequisite
+  obtain ⟨⟨named, ev⟩, cursor, nameRun, run⟩ := body_bind_ok run
+  rw [quotient_env_name_src rep.quotientNameBases legal nameRun, bind_ok]
+  have legal := quotientSourceRest legal nameRun
+  obtain ⟨isRoot, rootAt, run⟩ := body_bind_lift_ok run
+  simp only [Aeneas.Std.uncurry_apply_pair]
+  rw [rootAt, bind_ok]
+  by_cases root : isRoot = true
+  · rw [ite_eq_left root]
+    replace run := (body_dite_pos root).symm.trans run
+    obtain ⟨shown, cursor, shownRun, run⟩ := body_bind_ok run
+    rw [Leap.Host.Transfer.parse.views.Input.visible_constant_src
+      (fun _ _ _ _ hf => by cases hf.symm.trans rep.views.localFlatNone) legal shownRun, bind_ok]
+    exact (body_lift_ok run).1
+  · rw [ite_eq_right root]
+    exact (body_lift_ok ((body_dite_neg root).symm.trans run)).1
+
+set_option hygiene false in
+/-- Close a refusal of the generated quotient run: the source agrees on the returned pair, and the trace `t`
+reaches the returned input. -/
+local macro "quotient_refused " t:term : tactic => `(tactic| (
+  have returned := (body_lift_ok run).1
+  refine ⟨fun _ => returned, fun _ _ => ?_⟩
+  first
+    | obtain ⟨-, rfl⟩ := Prod.mk.inj (Result.ok_injective returned)
+    | (obtain ⟨_, _, returned⟩ := bind_eq_ok returned
+       obtain ⟨-, rfl⟩ := Prod.mk.inj (Result.ok_injective returned))
+  exact $t))
+
+/- A generated run of `quotient::declare` on a module input replays the source when it accepts; a refusal follows a
+quotient refusal trace whose primitive check is the generated run. -/
+start_proof quotient_declare_twin_repM {s out : parse.Input} {k : Model.KM} {g : RepGhost} {ctr : Nat}
+    {d : env.Decl} {sig : Model.Signature} {tag : String} {spelling : Str} {r : DeclareVerdict}
+    {owner : Option InputId} {q rest : Cursor pureSignature}
+    (rep : RepM s k g ctr) (denoted : DenotesSig s d sig) (kindEq : d.kind = .Quot tag)
+    (valid : (quotKindOfStr? tag).isSome)
+    (legal : AllReplies (LegalReply pureClosures owner) q)
+    (run : (Twin.Body.Kernel.quotient.declare s d spelling).eval
+      (Twin.Body.Kernel.quotient.declare s d spelling).entry q = .ok ((r, out), rest)) :
+    (r = .Ok () → quotient.declare s d spelling = .ok (r, out)) ∧
+      (∀ err, r = .Err err → QuotientRefusalTrace s d spelling out) := by
+  have startBound : d.name.val < arenaLen s.env.names :=
+    (packed_quotient_row ⟨rep.packed.keys.keys, rep.packed.terms.phys, rep.packed.termNames⟩
+      denoted kindEq valid).names.1
+  rw [Twin.Body.Kernel.quotient.declare.eq_body] at run
+  unfold quotient.declare
+  obtain ⟨closed, cursor, closedRun, run⟩ := body_bind_ok run
+  refine replay_source_accepting_bind (Leap.Host.Transfer.parse.Input.check_closed_src
+    rep.packed.keys.keys.tables.1 rep.packed.terms.phys.store.terms.store.packed legal closedRun) ?_
+  have legal := quotientSourceRest legal closedRun
+  cases closed
+  case Err => quotient_refused .names .start
+  obtain ⟨named, namedAt, run⟩ := body_bind_lift_ok run
+  refine replay_source_accepting_bind namedAt ?_
+  cases named
+  case Err => quotient_refused .names .start
+  obtain ⟨isRoot, rootAt, run⟩ := body_bind_lift_ok run
+  refine replay_source_accepting_bind rootAt ?_
+  obtain ⟨⟨input₁, display⟩, cursor, displayRun, run⟩ := body_bind_ok run
+  have legal₁ := quotientSourceRest legal displayRun
+  refine accepting_bind_post (a := (input₁, display)) (Q := QuotientNameTrace s d.name input₁ (List.singleton d.name)) ?_ ?_
+  · by_cases root : isRoot = true
+    · rw [ite_eq_left root]
+      replace displayRun := (body_dite_pos root).symm.trans displayRun
+      obtain ⟨⟨shown, after⟩, cursor, nameRun, finish⟩ := body_bind_ok displayRun
+      have nameAt := Leap.Host.Transfer.parse.views.Input.display_name_src
+        (fun fm hf => by rw [rep.views.copyMapsUnpacked.2] at hf; cases hf)
+        (fun fm hf => by rw [rep.views.copyMapsUnpacked.1] at hf; cases hf)
+        rep.packed.keys.keys.tables.1.base rep.packed.keys.keys.tables.2.1.base
+        (fun fm hf => (rep.packed.nameInternFlat.flatOK fm hf).1)
+        (fun fm hf => (rep.packed.nameMapFlat.flatOK fm hf).1) legal nameRun
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective (body_lift_ok finish).1).symm
+      rw [nameAt]
+      exact ⟨by simp only [bind_ok]; rfl, .display .start nameAt⟩
+    · rw [ite_eq_right root]
+      obtain ⟨same, -⟩ := body_lift_ok ((body_dite_neg root).symm.trans displayRun)
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective same).symm
+      exact ⟨rfl, .start⟩
+  intro displayTrace
+  have rep₁ := (quotient_name_trace_repM rep startBound displayTrace).1
+  obtain ⟨names, namesAt, run⟩ := body_bind_lift_ok run
+  refine replay_source_accepting_bind namesAt ?_
+  have namesEq : names = input₁.env.names := (Result.ok_injective namesAt).symm
+  subst namesEq
+  obtain ⟨index, indexAt, run⟩ := body_bind_lift_ok run
+  refine replay_source_accepting_bind indexAt ?_
+  obtain ⟨cell, cursor, cellRun, run⟩ := body_bind_ok run
+  refine replay_source_accepting_bind (quotient_name_cell_src rep₁.packed.keys.keys.tables.1.base legal₁ cellRun) ?_
+  have legal₂ := quotientSourceRest legal₁ cellRun
+  obtain ⟨spelled, spelledAt, run⟩ := body_bind_lift_ok run
+  refine replay_source_accepting_bind spelledAt ?_
+  obtain ⟨mismatch, mismatchAt, run⟩ := body_bind_lift_ok run
+  refine replay_source_accepting_bind mismatchAt ?_
+  by_cases wrongName : mismatch = true
+  · replace run := (body_dite_pos wrongName).symm.trans run
+    refine accepting_ite_pos wrongName ?_
+    quotient_refused .names displayTrace
+  replace run := (body_dite_neg wrongName).symm.trans run
+  refine accepting_ite_neg wrongName ?_
+  clear * - rep startBound denoted kindEq valid display displayTrace rep₁ legal₂ run
+
+resume_proof quotient_declare_twin_repM := by
+  obtain ⟨isType, typeAt, run⟩ := body_bind_lift_ok run
+  refine replay_source_accepting_bind typeAt ?_
+  obtain ⟨⟨input₂, quot⟩, cursor, quotRun, run⟩ := body_bind_ok run
+  have legal₃ := quotientSourceRest legal₂ quotRun
+  refine accepting_bind_post (a := (input₂, quot))
+    (Q := ∃ keys, QuotientNameTrace s d.name input₂ keys ∧ quot ∈ keys) ?_ ?_
+  · by_cases ty : isType = true
+    · rw [ite_eq_left ty]
+      obtain ⟨same, -⟩ := body_lift_ok ((body_dite_pos ty).symm.trans quotRun)
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective same).symm
+      exact ⟨rfl, _, displayTrace, List.mem_singleton_self _⟩
+    · rw [ite_eq_right ty]
+      replace quotRun := (body_dite_neg ty).symm.trans quotRun
+      obtain ⟨⟨key, after⟩, cursor, prereqRun, finish⟩ := body_bind_ok quotRun
+      have prereqAt := quotient_prerequisite_twin_src rep₁ legal₂ prereqRun
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective (body_lift_ok finish).1).symm
+      rw [prereqAt]
+      exact ⟨by simp only [bind_ok]; rfl, _, .prerequisite displayTrace (.inl rfl) prereqAt, List.mem_cons_self⟩
+  rintro ⟨keys, quotTrace, quotMem⟩
+  have rep₂ := (quotient_name_trace_repM rep startBound quotTrace).1
+  obtain ⟨⟨mk, input₃⟩, cursor, mkRun, run⟩ := body_bind_ok run
+  have mkAt := quotient_prerequisite_twin_src rep₂ legal₃ mkRun
+  have legal₄ := quotientSourceRest legal₃ mkRun
+  refine replay_source_accepting_bind mkAt ?_
+  have mkTrace := quotTrace.prerequisite (.inr (.inl rfl)) mkAt
+  have rep₃ := (quotient_name_trace_repM rep startBound mkTrace).1
+  have names₃ := rep₃.packed.keys.keys.tables.1
+  have closures₃ : ∀ current, input₃.views.current = some current →
+      FlatBaseOK Leap.Host.Accessors.GetKind.VecU64.kind.record input₃.views.closures :=
+    fun _ _ => rep₃.views.viewsBases.2
+  obtain ⟨notType, notTypeAt, run⟩ := body_bind_lift_ok run
+  refine replay_source_accepting_bind notTypeAt ?_
+  obtain ⟨gate₁, cursor, gate₁Run, run⟩ := body_bind_ok run
+  have legal₅ := quotientSourceRest legal₄ gate₁Run
+  refine accepting_bind_post (a := gate₁)
+    (Q := (∀ x, gate₁ = .inl x → x = input₃) ∧ ∀ p, gate₁ = .inr p → p.2 = input₃) ?_ ?_
+  · by_cases other : notType = true
+    · rw [ite_eq_left other]
+      replace gate₁Run := (body_dite_pos other).symm.trans gate₁Run
+      obtain ⟨visible, cursor, visRun, finish⟩ := body_bind_ok gate₁Run
+      rw [quotient_visibility_src names₃ closures₃ legal₄ visRun, bind_ok]
+      have returned := (body_lift_ok finish).1
+      refine ⟨returned, ?_⟩
+      cases visible <;> cases Result.ok_injective returned
+      · exact ⟨fun _ h => by cases h; rfl, fun _ h => by cases h⟩
+      · exact ⟨(fun _ h => nomatch h), fun _ h => by cases h; rfl⟩
+    · rw [ite_eq_right other]
+      have returned := (body_lift_ok ((body_dite_neg other).symm.trans gate₁Run)).1
+      cases Result.ok_injective returned
+      exact ⟨rfl, fun _ h => by cases h; rfl, fun _ h => by cases h⟩
+  rintro ⟨passed₁, refused₁⟩
+  cases gate₁
+  case inr refusal =>
+    obtain ⟨verdict, after⟩ := refusal
+    cases refused₁ _ rfl
+    quotient_refused .names mkTrace
+  rename_i input₄
+  cases passed₁ input₄ rfl
+  obtain ⟨isLift, liftAt, run⟩ := body_bind_lift_ok run
+  refine replay_source_accepting_bind liftAt ?_
+  obtain ⟨needsMk, needsMkAt, run⟩ := body_bind_lift_ok run
+  refine replay_source_accepting_bind needsMkAt ?_
+  obtain ⟨gate₂, cursor, gate₂Run, run⟩ := body_bind_ok run
+  have legal₆ := quotientSourceRest legal₅ gate₂Run
+  refine accepting_bind_post (a := gate₂) (Q := ∀ p, gate₂ = .inr p → p.2 = input₃) ?_ ?_
+  · by_cases eliminator : needsMk = true
+    · rw [ite_eq_left eliminator]
+      replace gate₂Run := (body_dite_pos eliminator).symm.trans gate₂Run
+      obtain ⟨visible, cursor, visRun, finish⟩ := body_bind_ok gate₂Run
+      rw [quotient_visibility_src names₃ closures₃ legal₅ visRun, bind_ok]
+      have returned := (body_lift_ok finish).1
+      refine ⟨returned, ?_⟩
+      cases visible <;> cases Result.ok_injective returned
+      · exact fun _ h => by cases h
+      · exact fun _ h => by cases h; rfl
+    · rw [ite_eq_right eliminator]
+      have returned := (body_lift_ok ((body_dite_neg eliminator).symm.trans gate₂Run)).1
+      cases Result.ok_injective returned
+      exact ⟨rfl, fun _ h => by cases h⟩
+  intro refused₂
+  cases gate₂
+  case inr refusal =>
+    obtain ⟨verdict, after⟩ := refusal
+    cases refused₂ _ rfl
+    quotient_refused .names mkTrace
+  rename_i passed₂
+  cases passed₂
+  clear * - rep startBound denoted kindEq valid display quotMem mkTrace legal₆ run
+
+resume_proof quotient_declare_twin_repM := by
+  obtain ⟨⟨eq, input₅⟩, cursor, eqRun, run⟩ := body_bind_ok run
+  have rep₃ := (quotient_name_trace_repM rep startBound mkTrace).1
+  have eqAt := quotient_prerequisite_twin_src rep₃ legal₆ eqRun
+  have legal₇ := quotientSourceRest legal₆ eqRun
+  refine replay_source_accepting_bind eqAt ?_
+  have eqTrace := mkTrace.prerequisite (.inr (.inr rfl)) eqAt
+  have rep₅ := (quotient_name_trace_repM rep startBound eqTrace).1
+  have names₅ := rep₅.packed.keys.keys.tables.1
+  have closures₅ : ∀ current, input₅.views.current = some current →
+      FlatBaseOK Leap.Host.Accessors.GetKind.VecU64.kind.record input₅.views.closures :=
+    fun _ _ => rep₅.views.viewsBases.2
+  obtain ⟨eqVisible, cursor, eqVisRun, run⟩ := body_bind_ok run
+  refine replay_source_accepting_bind (quotient_visibility_src names₅ closures₅ legal₇ eqVisRun) ?_
+  have legal₈ := quotientSourceRest legal₇ eqVisRun
+  cases eqVisible
+  case Err => quotient_refused .names eqTrace
+  obtain ⟨ctor, cursor, ctorRun, run⟩ := body_bind_ok run
+  refine replay_source_accepting_bind (quotient_first_constructor_src
+    (fun fm hf => (rep₅.packed.declsFlat.flatOK fm hf).1) names₅ legal₈ ctorRun) ?_
+  have legal₉ := quotientSourceRest legal₈ ctorRun
+  obtain ⟨gate₃, cursor, gate₃Run, run⟩ := body_bind_ok run
+  have legal₁₀ := quotientSourceRest legal₉ gate₃Run
+  refine accepting_bind_post (a := gate₃) (Q := ∀ p, gate₃ = .inr p → p.2 = input₅) ?_ ?_
+  · cases ctor with
+    | none =>
+      have returned := (body_lift_ok gate₃Run).1
+      cases Result.ok_injective returned
+      exact ⟨rfl, fun _ h => by cases h⟩
+    | some first =>
+      obtain ⟨visible, cursor, visRun, finish⟩ := body_bind_ok gate₃Run
+      simp only [quotient_visibility_src names₅ closures₅ legal₉ visRun, bind_ok]
+      have returned := (body_lift_ok finish).1
+      refine ⟨returned, ?_⟩
+      cases visible <;> cases Result.ok_injective returned
+      · exact fun _ h => by cases h
+      · exact fun _ h => by cases h; rfl
+  intro refused₃
+  cases gate₃
+  case inr refusal =>
+    obtain ⟨verdict, after⟩ := refusal
+    cases refused₃ _ rfl
+    quotient_refused .names eqTrace
+  rename_i passed₃
+  cases passed₃
+  obtain ⟨⟨checked, input₆⟩, cursor₆, primRun, run⟩ := body_bind_ok run
+  have legal₁₁ := quotientSourceRest legal₁₀ primRun
+  obtain ⟨-, grow₅, bounds₅⟩ := quotient_name_trace_repM rep startBound eqTrace
+  have rowOK₅ := packed_quotient_row
+    ⟨rep₅.packed.keys.keys, rep₅.packed.terms.phys, rep₅.packed.termNames⟩ (denoted.mono grow₅) kindEq valid
+  have quotBound := bounds₅ quot (.tail _ (.tail _ quotMem))
+  have mkBound := bounds₅ mk (.tail _ List.mem_cons_self)
+  have eqBound := bounds₅ eq List.mem_cons_self
+  obtain ⟨accepted, -, packed₆, -, shape₆⟩ := replayQuotientPrimitiveRunPacked rep₅.packed rowOK₅ quotBound mkBound
+    (by rintro _ ⟨⟩; exact eqBound) legal₁₀ primRun
+  have checkedTrace : QuotientRefusalTrace s d spelling input₆ :=
+    .checked eqTrace (.tail _ (.tail _ quotMem)) (.tail _ List.mem_cons_self) List.mem_cons_self legal₁₀ primRun
+  cases checked
+  case Err =>
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective (body_lift_ok run).1)
+    exact ⟨(fun refused => nomatch refused), fun _ _ => checkedTrace⟩
+  refine replay_source_accepting_bind (accepted rfl) ?_
+  clear * - kindEq display checkedTrace packed₆ shape₆ rep₅ legal₁₁ run
+
+finish_proof quotient_declare_twin_repM := by
+  generalize terms₆ : input₆.t = t₆ at shape₆
+  subst shape₆
+  obtain ⟨notType, notTypeAt, run⟩ := body_bind_lift_ok run
+  refine replay_source_accepting_bind notTypeAt ?_
+  obtain ⟨gate₄, cursor, gate₄Run, run⟩ := body_bind_ok run
+  have legal₁₂ := quotientSourceRest legal₁₁ gate₄Run
+  refine accepting_bind_post (a := gate₄)
+    (Q := (∀ x, gate₄ = .inl x → x = { input₅ with t := t₆ }) ∧
+      ∀ p, gate₄ = .inr p → p.2 = { input₅ with t := t₆ }) ?_ ?_
+  · by_cases member : notType = true
+    · rw [ite_eq_left member]
+      replace gate₄Run := (body_dite_pos member).symm.trans gate₄Run
+      obtain ⟨rule, ruleAt, gate₄Run⟩ := body_bind_lift_ok gate₄Run
+      have ruleOn : rule = true := (Result.ok_injective ruleAt).symm
+      subst ruleOn
+      simp only [ruleAt, bind_ok, ↓reduceIte]
+      replace gate₄Run := (body_dite_pos rfl).symm.trans gate₄Run
+      obtain ⟨verdict, cursor, memberRun, finish⟩ := body_bind_ok gate₄Run
+      rw [ImportAccess.replay_check_member_src packed₆.terms.phys.store.terms.store
+        (fun fm hf => (packed₆.declsFlat.flatOK fm hf).1) _ _ _ legal₁₁ memberRun, bind_ok]
+      have returned := (body_lift_ok finish).1
+      refine ⟨returned, ?_⟩
+      cases verdict <;> cases Result.ok_injective returned
+      · exact ⟨fun _ h => by cases h; rfl, fun _ h => by cases h⟩
+      · exact ⟨(fun _ h => nomatch h), fun _ h => by cases h; rfl⟩
+    · rw [ite_eq_right member]
+      have returned := (body_lift_ok ((body_dite_neg member).symm.trans gate₄Run)).1
+      cases Result.ok_injective returned
+      exact ⟨rfl, fun _ h => by cases h; rfl, fun _ h => by cases h⟩
+  rintro ⟨passed₄, refused₄⟩
+  cases gate₄ with
+  | inr refusal =>
+    obtain ⟨verdict, after⟩ := refusal
+    cases refused₄ _ rfl
+    quotient_refused checkedTrace
+  | inl input₇ =>
+  cases passed₄ input₇ rfl
+  obtain ⟨⟨validated, t₇⟩, cursor, validateRun, run⟩ := body_bind_ok run
+  have validateAt := builtins.validate_quot_src kindEq rep₅.packed.keys.keys.tables.1 legal₁₂ validateRun
+  have legal₁₃ := quotientSourceRest legal₁₂ validateRun
+  refine replay_source_accepting_bind validateAt ?_
+  cases builtins_validate_quotient_terms kindEq validateAt
+  cases validated with
+  | Err _ => quotient_refused checkedTrace
+  | Ok _ =>
+  have insertAt := Leap.Host.Transfer.parse.Input.insert_decl_src (s := { input₅ with t := t₆ })
+    rep₅.packed.keys.keys.tables.1
+    (fun fm hf => (rep₅.packed.nameMapFlat.flatOK fm hf).1)
+    (fun fm hf => (rep₅.packed.declsFlat.flatOK fm hf).1)
+    (fun _ _ _ _ hf => by cases hf.symm.trans rep₅.views.localFlatNone)
+    (fun _ _ => rep₅.views.viewsBases.2) legal₁₃ run
+  refine ⟨fun _ => insertAt, fun _ refused => ?_⟩
+  subst refused
+  exact (insert_decl_refused insertAt) ▸ checkedTrace
+
+end QuotientTwinRun
+
+/-- A refused quotient arm of `declare_inner` on a module input poisons the representation at the input it returns. -/
+private theorem quotient_declaration_inner_refusal {s before : parse.Input} {k : Model.KM} {g : RepGhost}
+    {ctr : Nat} (rep : RepM s k g ctr)
+    (refused : before = s ∨ ∃ (d : env.Decl) (sig : Model.Signature) (tag : String) (spelling : Str),
+      DenotesSig s d sig ∧ d.kind = .Quot tag ∧ (quotKindOfStr? tag).isSome ∧
+      QuotientRefusalTrace s d spelling before) :
+    ArenasExtend s before ∧
+      RepMFailed { before with transaction_failed := true } { k with failed := true } g ctr := by
+  rcases refused with rfl | ⟨d, sig, tag, spelling, denoted, kind, valid, trace⟩
+  · exact ⟨ArenasExtend.refl _, poisonRepM rep _⟩
+  have startBound := (packed_quotient_row ⟨rep.packed.keys.keys, rep.packed.terms.phys, rep.packed.termNames⟩
+    denoted kind valid).names.1
+  cases trace with
   | names trace =>
     obtain ⟨after, grow, _⟩ := quotient_name_trace_repM rep startBound trace
-    obtain ⟨k', g', finalGrow, step, live, failed⟩ :=
-      unchangedDeclareRefusal (blake3 := blake3) after (.inr rfl)
-    exact ⟨k', g', grow.trans finalGrow, step, live, failed⟩
-  | checked trace qMem mkMem eqMem primitive =>
-    obtain ⟨before, grow, bounds⟩ := quotient_name_trace_repM rep startBound trace
+    exact ⟨grow, poisonRepM after before.string_package⟩
+  | checked trace qMem mkMem eqMem legal primitive =>
+    obtain ⟨atNames, grow, bounds⟩ := quotient_name_trace_repM rep startBound trace
     have rowOK := packed_quotient_row
-      ⟨before.packed.keys.keys, before.packed.terms.phys, before.packed.termNames⟩
-      (denoted.mono grow) kind valid
-    obtain ⟨checkGrow, failed⟩ := quotient_primitive_poisoned_repM before rowOK
-      (bounds _ qMem) (bounds _ mkMem) (bounds _ eqMem) primitive
-    exact ⟨{ k with failed := true }, g, grow.trans checkGrow,
-      ⟨.quotient sig (quotKindOfRaw qk), .declareRefused⟩,
-      fun impossible => Bool.noConfusion impossible, fun _ => ⟨rfl, failed⟩⟩
+      ⟨atNames.packed.keys.keys, atNames.packed.terms.phys, atNames.packed.termNames⟩ (denoted.mono grow) kind valid
+    obtain ⟨checkGrow, failed⟩ := quotient_primitive_poisoned_repM atNames rowOK
+      (bounds _ qMem) (bounds _ mkMem) (bounds _ eqMem) legal primitive
+    exact ⟨grow.trans checkGrow, failed⟩
 
 private theorem quotient_prerequisite_exact {s s' : parse.Input}
     {k : Model.KM} {g : RepGhost} {ctr : Nat} {text : String} {nm : Model.Name} {key : U32}
@@ -957,24 +1192,21 @@ private theorem protected_name_grown {s out : parse.Input} {key : U32} {nm : Mod
   unfold synthetic.is_protected env.Environment.impl.names
   simp only [lift, bind_ok, indexed atName, indexed (growth.2.2.2.2.1 _ _ atName)]
 
-private theorem quotient_type_nonroot_reply_success {blake3 : List UInt8 → Model.Digest}
-    {reply : env.Environment → DeclMapReply} {s out : parse.Input}
-    {k : Model.KM} {g : RepGhost} {ctr : Nat} {raw : declaration.Signature}
+private theorem quotient_type_nonroot_inner_success {blake3 : List UInt8 → Model.Digest}
+    {s before out : parse.Input} {k : Model.KM} {g : RepGhost} {ctr : Nat} {raw : declaration.Signature}
+    {names types : alloc.vec.Vec U32} {taken : Bool}
     (rep : RepM s k g ctr) (inv : Model.KM.Inv k) (quot : QuotEqNameM6 k)
     (nonRoot : s.root = false)
+    (named : declaration.Declaration.names (.Quotient raw .«Type») = .ok (names, types))
+    (htaken : taken = false ↔ ∀ key ∈ names.val, g.rows key = none)
     (fresh : declaration.identical.Input.identical_redeclaration s (.Quotient raw .«Type») = .ok (.Ok false))
-    (call : declareReply reply s (.Quotient raw .«Type») = .ok (.Ok (), out)) :
-    ∃ k' g' d, DenotesDeclaration s (.Quotient raw .«Type») d ∧
+    (inner : declaration.Input.declare_inner s (.Quotient raw .«Type») = .ok (.Ok (), before))
+    (hregOk : taken = false → before.views.current.isSome → RegisterBacking before →
+      parse.views.Input.register_installed before (alloc.vec.Vec.deref names) (alloc.vec.Vec.deref types) = .ok out)
+    (hregSkip : (taken = true ∨ before.views.current = none) → out = before) :
+    ∃ k' g' d, g'.marks = g.marks ∧ DenotesDeclaration s (.Quotient raw .«Type») d ∧
       Model.KM.Step blake3 k (.session (.declare d)) .ok k' ∧ ArenasExtend s out ∧
       QuotEqNameM6 k' ∧ EqRoutePreserved s out g.rows ∧ RepM out k' g' ctr := by
-  rcases declareReplyStages call with ⟨_, impossible, _⟩ | ⟨names, types, flag, screen, verdict, body,
-    published, named, vacancy, rootActive, screened, dispatched, registered, finish⟩
-  · cases impossible
-  obtain ⟨verdictEq, returned⟩ := transaction_result_eq finish
-  subst verdict
-  rcases declare_and_then_reply_cases dispatched with ⟨_, impossible, _⟩ | inner
-  · cases impossible
-  let before := body.2.2.1
   let arenas : DenotationArenasOK s :=
     ⟨rep.packed.keys.keys, rep.packed.terms.phys, rep.packed.termNames⟩
   rcases quotient_declaration_inner_stages arenas fresh inner with ⟨_, impossible, _⟩ |
@@ -1066,15 +1298,12 @@ private theorem quotient_type_nonroot_reply_success {blake3 : List UInt8 → Mod
       obtain ⟨rfl, rfl, rfl⟩ := Model.Kind.quotient.inj kind
       have modelNonRoot : k.isRoot = false := rep.views.rootEq.symm.trans nonRoot
       simp only [k', modelNonRoot, Bool.false_eq_true, ↓reduceIte, canonicalName, and_self]
-  change out = published at returned
   cases view : k.view with
   | none =>
     have inactive : k.view = none := view
     have idle := rep.views.viewMatch.1.mpr inactive
     have inactiveHere : before.views.current = none := by rw [viewBefore, viewsEq]; exact idle
-    have final : out = before := by
-      change body.2.2.1.views.current = none at inactiveHere
-      simpa [declareSucceeded, inactiveHere, ← returned] using registered
+    have final : out = before := hregSkip (.inr inactiveHere)
     have views : RepViews before k' g'.rows := by
       apply append_inactive_views checkedRep.views checkedRep.packed.envRows checkedRep.packed.keys.keys inv inactive
         viewBefore (by rw [counted, (insert_decl_frame installed).1])
@@ -1097,29 +1326,27 @@ private theorem quotient_type_nonroot_reply_success {blake3 : List UInt8 → Mod
         · simp [model, Model.Kind.isFormer] at hf
         · simp [model] at hc
     rw [final]
-    exact ⟨k', g', d, ⟨rawSig, rfl⟩, step, grows.trans nextGrow, postQuot,
+    exact ⟨k', g', d, rfl, ⟨rawSig, rfl⟩, step, grows.trans nextGrow, postQuot,
       (fun active => by simp [idle] at active),
       ⟨⟨healthy, rep.notFailed.2⟩, packed, partialShape, live, views, marks, caches, jobs, identityPost,
         by simpa [k', Model.KM.toK] using hprefixSafe⟩⟩
   | some v =>
     obtain ⟨ord, _, active, _⟩ := checkedRep.views.viewMatch.2.2.1 v view
-    have current : body.2.2.1.views.current = some ord := viewBefore.symm ▸ active
+    have current : before.views.current = some ord := viewBefore.symm ▸ active
     have listNames : names.val = List.singleton row.name ∧ types.val = [] := by
       unfold declaration.Declaration.names at named
       obtain ⟨ns, pushed, result⟩ := bind_eq_ok named
       obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective result)
       exact ⟨by rw [Layered.Check.vec_push_val pushed, rawName]; rfl, rfl⟩
-    have flagTrue : flag = true := vacancy.mpr (by
+    have takenFalse : taken = false := htaken.mpr (by
       intro key member
       have same : key = row.name := by
-        change key ∈ names.val at member
         rw [listNames.1] at member
         exact List.mem_singleton.mp member
       subst key
-      rw [← declsEq, checkedRep.packed.envRows.map, vacant])
-    have register : parse.views.Input.register_installed before names.deref types.deref = .ok out := by
-      simpa only [declareSucceeded, flagTrue, Bool.true_eq, true_and, current, Option.isSome_some,
-        ↓reduceIte, ← returned] using registered
+      exact rows_none_of_lookup rep.packed.envRows (by rw [← declsEq, checkedRep.packed.envRows.map, vacant]))
+    have register : parse.views.Input.register_installed before names.deref types.deref = .ok out :=
+      hregOk takenFalse (by rw [current]; rfl) (RegisterBacking.of_repM_unchanged checkedRep packed viewBefore)
     have namesEq : names.deref.val = [row.name] := by
       rw [Layered.Check.vec_deref_val]
       exact listNames.1
@@ -1162,7 +1389,7 @@ private theorem quotient_type_nonroot_reply_success {blake3 : List UInt8 → Mod
       (fun hr => by rw [checkedRep.views.rootEq, ← rep.views.rootEq, nonRoot] at hr; cases hr)
       (fun _ _ _ hr => by rw [checkedRep.views.rootEq, ← rep.views.rootEq, nonRoot] at hr; cases hr)
       namesEq typesEq register hprefixSafe installFactsFull
-    refine ⟨k', g', d, ⟨rawSig, rfl⟩, step, grows.trans afterGrow, postQuot, ?_, post⟩
+    refine ⟨k', g', d, rfl, ⟨rawSig, rfl⟩, step, grows.trans afterGrow, postQuot, ?_, post⟩
     intro activeView kept display dest namedEq resolved present visible
     have viewsKeep : out.views.current = checked.views.current := by rw [viewsEq]; exact kept
     have beforeRoute : parse.views.Input.visible_constant checked display = .ok dest := by
@@ -1737,44 +1964,6 @@ private theorem mutual_declaration_inner_success {blake3 : List UInt8 → Model.
         (fun hr => hroot hr hallFresh) nextCount length register hprefixSafe
         ⟨healthy, packed, closed.partialShape, live, marks, caches, jobs', identities⟩
     exact ⟨k', g', d, rfl, ⟨decoded, rfl⟩, step, growth, postQuot, eqRoute, post⟩
-
-private theorem mutual_declaration_success {blake3 : List UInt8 → Model.Digest}
-    {reply : env.Environment → DeclMapReply} {s out : parse.Input}
-    {k : Model.KM} {g : RepGhost} {ctr : Nat}
-    {raw : alloc.vec.Vec declaration.MutualDefinition} {safety : declaration.Safety}
-    (rep : RepM s k g ctr) (inv : Model.KM.Inv k) (quot : QuotEqNameM6 k)
-    (fresh : declaration.identical.Input.identical_redeclaration s (.MutualDefinitions raw safety) = .ok (.Ok false))
-    (call : declareReply reply s (.MutualDefinitions raw safety) = .ok (.Ok (), out)) :
-    ∃ k' g' d, DenotesDeclaration s (.MutualDefinitions raw safety) d ∧
-      Model.KM.Step blake3 k (.session (.declare d)) .ok k' ∧ ArenasExtend s out ∧
-      QuotEqNameM6 k' ∧ EqRoutePreserved s out g.rows ∧ RepM out k' g' ctr := by
-  rcases declareReplyStages call with ⟨_, impossible, _⟩ | ⟨names, types, flag, screen, verdict, body,
-    published, named, vacancy, rootActive, screened, dispatched, registered, finish⟩
-  · cases impossible
-  obtain ⟨verdictEq, returned⟩ := transaction_result_eq finish
-  subst verdict
-  rcases declare_and_then_reply_cases dispatched with ⟨_, impossible, _⟩ | inner
-  · cases impossible
-  simp only [declareInnerReply, fresh, bind_ok, Bool.false_eq_true, ↓reduceIte] at inner
-  have screenedOK : screen = .Ok () := by
-    cases screen with
-    | Ok u => cases u; rfl
-    | Err e => simp [declareAndThenReply] at dispatched; cases dispatched
-  have hscr : ∀ key ∈ names.val, parse.views.Input.screen_copy_name s key = .ok (.Ok ()) := by
-    intro key mem
-    exact screen_copy_members (screenedOK ▸ screened) key ((vec_deref_val names).symm ▸ mem)
-  have hflagOf : (∀ key ∈ names.val, g.rows key = none) → flag = true := fun hf =>
-    vacancy.mpr (fun key mem => by rw [rep.packed.envRows.map, hf key mem])
-  change out = published at returned
-  obtain ⟨k', g', d, _, hden, hstep, hgrow, hquot', hroute, hrep'⟩ :=
-    mutual_declaration_inner_success (blake3 := blake3) rep inv quot named
-      (fun hr hf => hflagOf hf ▸ (rootActive hr).2) hscr inner
-      (fun hcur hf _ _ _ => by
-        simpa only [declareSucceeded, hflagOf hf, hcur, Bool.true_eq, true_and, ↓reduceIte, ← returned] using registered)
-      (fun hnone => by
-        simpa only [declareSucceeded, hnone, Option.isSome_none, Bool.false_eq_true, and_false, ↓reduceIte, ← returned] using registered)
-  exact ⟨k', g', d, hden, hstep, hgrow, hquot', hroute, hrep'⟩
-
 
 /-! ## Quotient checker readback
 
@@ -2861,24 +3050,21 @@ private theorem quotient_nonroot_member_prepared {blake3 : List UInt8 → Model.
       simp only [k', modelRoot, Bool.false_eq_true, ↓reduceIte, and_self]
   exact ⟨checked, ready, grown, viewsEq, declsEq, rowDen, named, rowOK, rootOK, owner, step, postQuot, installed⟩
 
-private theorem quotient_member_nonroot_reply_success {blake3 : List UInt8 → Model.Digest}
-    {reply : env.Environment → DeclMapReply} {s out : parse.Input}
-    {k : Model.KM} {g : RepGhost} {ctr : Nat} {raw : declaration.Signature} {qk : declaration.QuotientKind}
+private theorem quotient_member_nonroot_inner_success {blake3 : List UInt8 → Model.Digest}
+    {s before out : parse.Input} {k : Model.KM} {g : RepGhost} {ctr : Nat} {raw : declaration.Signature}
+    {qk : declaration.QuotientKind} {names types : alloc.vec.Vec U32} {taken : Bool}
     (rep : RepM s k g ctr) (inv : Model.KM.Inv k) (quot : QuotEqNameM6 k)
     (nonRoot : s.root = false) (isMember : quotKindOfRaw qk ≠ .type)
+    (named : declaration.Declaration.names (.Quotient raw qk) = .ok (names, types))
+    (htaken : taken = false ↔ ∀ key ∈ names.val, g.rows key = none)
     (fresh : declaration.identical.Input.identical_redeclaration s (.Quotient raw qk) = .ok (.Ok false))
-    (call : declareReply reply s (.Quotient raw qk) = .ok (.Ok (), out)) :
-    ∃ k' g' d, DenotesDeclaration s (.Quotient raw qk) d ∧
+    (inner : declaration.Input.declare_inner s (.Quotient raw qk) = .ok (.Ok (), before))
+    (hregOk : taken = false → before.views.current.isSome → RegisterBacking before →
+      parse.views.Input.register_installed before (alloc.vec.Vec.deref names) (alloc.vec.Vec.deref types) = .ok out)
+    (hregSkip : (taken = true ∨ before.views.current = none) → out = before) :
+    ∃ k' g' d, g'.marks = g.marks ∧ DenotesDeclaration s (.Quotient raw qk) d ∧
       Model.KM.Step blake3 k (.session (.declare d)) .ok k' ∧ ArenasExtend s out ∧
       QuotEqNameM6 k' ∧ EqRoutePreserved s out g.rows ∧ RepM out k' g' ctr := by
-  rcases declareReplyStages call with ⟨_, impossible, _⟩ | ⟨names, types, flag, screen, verdict, body,
-    published, named, vacancy, rootActive, screened, dispatched, registered, finish⟩
-  · cases impossible
-  obtain ⟨verdictEq, returned⟩ := transaction_result_eq finish
-  subst verdict
-  rcases declare_and_then_reply_cases dispatched with ⟨_, impossible, _⟩ | inner
-  · cases impossible
-  let before := body.2.2.1
   let arenas : DenotationArenasOK s :=
     ⟨rep.packed.keys.keys, rep.packed.terms.phys, rep.packed.termNames⟩
   rcases quotient_declaration_inner_stages arenas fresh inner with ⟨_, impossible, _⟩ |
@@ -2943,15 +3129,12 @@ private theorem quotient_member_nonroot_reply_success {blake3 : List UInt8 → M
   obtain ⟨nextGrow, healthy, packed, partialShape, live, marks, caches, jobs, identityPost⟩ := installFacts
   have viewBefore : before.views = checked.views := by
     rw [counted, (insert_decl_frame installed).1]
-  change out = published at returned
   cases view : k.view with
   | none =>
     have inactive : k.view = none := view
     have idle := rep.views.viewMatch.1.mpr inactive
     have inactiveHere : before.views.current = none := by rw [viewBefore, viewsEq]; exact idle
-    have final : out = before := by
-      change body.2.2.1.views.current = none at inactiveHere
-      simpa [declareSucceeded, inactiveHere, ← returned] using registered
+    have final : out = before := hregSkip (.inr inactiveHere)
     have views : RepViews before k' g'.rows := by
       apply append_inactive_views checkedRep.views checkedRep.packed.envRows checkedRep.packed.keys.keys inv inactive
         viewBefore (by rw [counted, (insert_decl_frame installed).1])
@@ -2986,29 +3169,27 @@ private theorem quotient_member_nonroot_reply_success {blake3 : List UInt8 → M
         · simp [model, Model.Kind.isFormer] at hf
         · simp [model] at hc
     rw [final]
-    exact ⟨k', g', d, ⟨rawSig, rfl⟩, step, grows.trans nextGrow, postQuot,
+    exact ⟨k', g', d, rfl, ⟨rawSig, rfl⟩, step, grows.trans nextGrow, postQuot,
       (fun active => by simp [idle] at active),
       ⟨⟨healthy, rep.notFailed.2⟩, packed, partialShape, live, views, marks, caches, jobs, identityPost,
         by simpa [k', Model.KM.toK] using hprefixSafe⟩⟩
   | some v =>
     obtain ⟨ord, _, active, _⟩ := checkedRep.views.viewMatch.2.2.1 v view
-    have current : body.2.2.1.views.current = some ord := viewBefore.symm ▸ active
+    have current : before.views.current = some ord := viewBefore.symm ▸ active
     have listNames : names.val = List.singleton row.name ∧ types.val = [] := by
       unfold declaration.Declaration.names at named
       obtain ⟨ns, pushed, result⟩ := bind_eq_ok named
       obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective result)
       exact ⟨by rw [Layered.Check.vec_push_val pushed, rawName]; rfl, rfl⟩
-    have flagTrue : flag = true := vacancy.mpr (by
+    have takenFalse : taken = false := htaken.mpr (by
       intro key member
       have same : key = row.name := by
-        change key ∈ names.val at member
         rw [listNames.1] at member
         exact List.mem_singleton.mp member
       subst key
-      rw [← declsEq, checkedRep.packed.envRows.map, vacant])
-    have register : parse.views.Input.register_installed before names.deref types.deref = .ok out := by
-      simpa only [declareSucceeded, flagTrue, Bool.true_eq, true_and, current, Option.isSome_some,
-        ↓reduceIte, ← returned] using registered
+      exact rows_none_of_lookup rep.packed.envRows (by rw [← declsEq, checkedRep.packed.envRows.map, vacant]))
+    have register : parse.views.Input.register_installed before names.deref types.deref = .ok out :=
+      hregOk takenFalse (by rw [current]; rfl) (RegisterBacking.of_repM_unchanged checkedRep packed viewBefore)
     have namesEq : names.deref.val = [row.name] := by
       rw [Layered.Check.vec_deref_val]
       exact listNames.1
@@ -3062,7 +3243,7 @@ private theorem quotient_member_nonroot_reply_success {blake3 : List UInt8 → M
       (fun hr => by rw [checkedRep.views.rootEq, ← rep.views.rootEq, nonRoot] at hr; cases hr)
       (fun _ _ kind _ => (isMember (Model.Kind.quotient.inj kind).1).elim)
       namesEq typesEq register hprefixSafe installFactsFull
-    refine ⟨k', g', d, ⟨rawSig, rfl⟩, step, grows.trans afterGrow, postQuot, ?_, post⟩
+    refine ⟨k', g', d, rfl, ⟨rawSig, rfl⟩, step, grows.trans afterGrow, postQuot, ?_, post⟩
     intro activeView kept display dest namedEq resolved present visible
     have viewsKeep : out.views.current = checked.views.current := by rw [viewsEq]; exact kept
     have beforeRoute : parse.views.Input.visible_constant checked display = .ok dest := by
@@ -3586,31 +3767,28 @@ private theorem quotient_display_key_stable {s checked first before : parse.Inpu
         cases Result.ok_injective newCopy
       · exact Option.some.inj (Result.ok_injective (newMinted.symm.trans oldMinted))
 
-private theorem quotient_root_gate_unprotected
-    {reply : env.Environment → DeclMapReply} {s out : parse.Input}
-    {raw : declaration.Signature} {q : declaration.QuotientKind}
-    (root : s.root = true)
+private theorem quotient_root_gate_unprotected {s : parse.Input} {rows : U32 → Option env.Decl}
+    {raw : declaration.Signature} {q : declaration.QuotientKind} {names types : alloc.vec.Vec U32} {taken : Bool}
+    (envRows : EnvRows s.env rows) (root : s.root = true)
     (fresh : lookupDeclInMap s.env.decls raw.name = .ok none)
-    (call : declareReply reply s (.Quotient raw q) = .ok (.Ok (), out)) :
+    (named : declaration.Declaration.names (.Quotient raw q) = .ok (names, types))
+    (htaken : taken = false ↔ ∀ key ∈ names.val, rows key = none)
+    (hroot : s.root = true → declaration.Input.root_declaration s (alloc.vec.Vec.deref names) (!taken) = .ok (.Ok ())) :
     synthetic.is_protected s.env raw.name = .ok false := by
-  rcases declareReplyStages call with ⟨_, impossible, _⟩ | ⟨names, _, flag, _, _, _, _,
-    named, vacancy, rootActive, _⟩
-  · cases impossible
-  · have contents : names.val = [raw.name] := by
-      unfold declaration.Declaration.names at named
-      obtain ⟨vec, pushed, named⟩ := bind_eq_ok named
-      cases Result.ok_injective named
-      exact Layered.Check.vec_push_val pushed
-    have freshFlag : flag = true := vacancy.mpr (by
-      intro key mem
-      change key ∈ names.val at mem
-      rw [contents] at mem
-      cases List.mem_singleton.mp mem
-      exact fresh)
-    have allowed := (rootActive root).2
-    rw [freshFlag] at allowed
-    exact root_declaration_unprotected allowed raw.name
-      (by rw [Layered.Check.vec_deref_val, contents]; exact List.mem_singleton_self _)
+  have contents : names.val = [raw.name] := by
+    unfold declaration.Declaration.names at named
+    obtain ⟨vec, pushed, named⟩ := bind_eq_ok named
+    cases Result.ok_injective named
+    exact Layered.Check.vec_push_val pushed
+  have takenFalse : taken = false := htaken.mpr (by
+    intro key mem
+    rw [contents] at mem
+    cases List.mem_singleton.mp mem
+    exact rows_none_of_lookup envRows fresh)
+  have allowed := hroot root
+  rw [takenFalse, Bool.not_false] at allowed
+  exact root_declaration_unprotected allowed raw.name
+    (by rw [Layered.Check.vec_deref_val, contents]; exact List.mem_singleton_self _)
 
 private theorem unprotected_model_name {s : parse.Input} {key : U32} {nm : Model.Name}
     (namesOK : NameTablesOK s.env)
@@ -3684,24 +3862,22 @@ private theorem screen_copy_name_grown {s out : parse.Input} {key : U32} {nm : M
   · rename_i unmarked
     rw [ite_eq_right unmarked]
 
-private theorem quotient_member_root_reply_success {blake3 : List UInt8 → Model.Digest}
-    {reply : env.Environment → DeclMapReply} {s out : parse.Input}
-    {k : Model.KM} {g : RepGhost} {ctr : Nat} {raw : declaration.Signature} {qk : declaration.QuotientKind}
+private theorem quotient_member_root_inner_success {blake3 : List UInt8 → Model.Digest}
+    {s before out : parse.Input} {k : Model.KM} {g : RepGhost} {ctr : Nat} {raw : declaration.Signature}
+    {qk : declaration.QuotientKind} {names types : alloc.vec.Vec U32} {taken : Bool}
     (rep : RepM s k g ctr) (inv : Model.KM.Inv k) (quot : QuotEqNameM6 k)
     (root : s.root = true) (isMember : (quotKindOfRaw qk) ≠ .type)
+    (named : declaration.Declaration.names (.Quotient raw qk) = .ok (names, types))
+    (htaken : taken = false ↔ ∀ key ∈ names.val, g.rows key = none)
+    (hroot : s.root = true → declaration.Input.root_declaration s (alloc.vec.Vec.deref names) (!taken) = .ok (.Ok ()))
+    (hscreen : ∀ key ∈ names.val, parse.views.Input.screen_copy_name s key = .ok (.Ok ()))
     (fresh : declaration.identical.Input.identical_redeclaration s (.Quotient raw qk) = .ok (.Ok false))
-    (call : declareReply reply s (.Quotient raw qk) = .ok (.Ok (), out)) :
-    ∃ k' g' d, DenotesDeclaration s (.Quotient raw qk) d ∧
+    (inner : declaration.Input.declare_inner s (.Quotient raw qk) = .ok (.Ok (), before))
+    (hregOk : taken = false → before.views.current.isSome → RegisterBacking before →
+      parse.views.Input.register_installed before (alloc.vec.Vec.deref names) (alloc.vec.Vec.deref types) = .ok out) :
+    ∃ k' g' d, g'.marks = g.marks ∧ DenotesDeclaration s (.Quotient raw qk) d ∧
       Model.KM.Step blake3 k (.session (.declare d)) .ok k' ∧ ArenasExtend s out ∧
       QuotEqNameM6 k' ∧ EqRoutePreserved s out g.rows ∧ RepM out k' g' ctr := by
-  rcases declareReplyStages call with ⟨_, impossible, _⟩ | ⟨names, types, flag, screen, verdict, body,
-    published, named, vacancy, rootActive, screened, dispatched, registered, finish⟩
-  · cases impossible
-  obtain ⟨verdictEq, returned⟩ := transaction_result_eq finish
-  subst verdict
-  rcases declare_and_then_reply_cases dispatched with ⟨_, impossible, _⟩ | inner
-  · cases impossible
-  let before := body.2.2.1
   let arenas : DenotationArenasOK s :=
     ⟨rep.packed.keys.keys, rep.packed.terms.phys, rep.packed.termNames⟩
   rcases quotient_declaration_inner_stages arenas fresh inner with ⟨_, impossible, _⟩ |
@@ -3719,14 +3895,15 @@ private theorem quotient_member_root_reply_success {blake3 : List UInt8 → Mode
   subst tag
   have rootView : k.isRoot = true → k.view.isSome := by
     intro _
-    have active := (rootActive root).1
+    have active := root_declaration_in_module (hroot root)
     cases view : k.view with
     | none => rw [rep.views.viewMatch.1.mpr view] at active; cases active
     | some => rfl
   have unprotected (absent : lookupDeclInMap s.env.decls row.name = .ok none) :
       Model.isReservedName sig.name = false := by
     rw [rawName] at absent
-    exact unprotected_model_name arenas.keys.tables rawSig.1 (quotient_root_gate_unprotected root absent call)
+    exact unprotected_model_name arenas.keys.tables rawSig.1
+      (quotient_root_gate_unprotected rep.packed.envRows root absent named htaken hroot)
   have buckets (checked : parse.Input) (ready : RepM checked k g ctr) h raw r fam eq
       (atRow : g.rows h = some raw) (denoted : DenotesRow checked raw r)
       (kind : r.kind = .quotient (quotKindOfRaw qk) fam eq) :=
@@ -3785,43 +3962,34 @@ private theorem quotient_member_root_reply_success {blake3 : List UInt8 → Mode
   obtain ⟨nextGrow, healthy, packed, partialShape, live, marks, caches, jobs, identityPost⟩ := installFacts
   have viewBefore : before.views = checked.views := by
     rw [counted, (insert_decl_frame installed).1]
-  change out = published at returned
   cases view : k.view with
   | none =>
-    have active := (rootActive root).1
+    have active := root_declaration_in_module (hroot root)
     rw [rep.views.viewMatch.1.mpr view] at active
     cases active
   | some v =>
     obtain ⟨ord, _, active, _⟩ := checkedRep.views.viewMatch.2.2.1 v view
-    have current : body.2.2.1.views.current = some ord := viewBefore.symm ▸ active
+    have current : before.views.current = some ord := viewBefore.symm ▸ active
     have listNames : names.val = List.singleton row.name ∧ types.val = [] := by
       unfold declaration.Declaration.names at named
       obtain ⟨ns, pushed, result⟩ := bind_eq_ok named
       obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective result)
       exact ⟨by rw [Layered.Check.vec_push_val pushed, rawName]; rfl, rfl⟩
-    have flagTrue : flag = true := vacancy.mpr (by
+    have takenFalse : taken = false := htaken.mpr (by
       intro key member
       have same : key = row.name := by
-        change key ∈ names.val at member
         rw [listNames.1] at member
         exact List.mem_singleton.mp member
       subst key
-      rw [← declsEq, checkedRep.packed.envRows.map, vacant])
-    have register : parse.views.Input.register_installed before names.deref types.deref = .ok out := by
-      simpa only [declareSucceeded, flagTrue, Bool.true_eq, true_and, current, Option.isSome_some,
-        ↓reduceIte, ← returned] using registered
+      exact rows_none_of_lookup rep.packed.envRows (by rw [← declsEq, checkedRep.packed.envRows.map, vacant]))
+    have register : parse.views.Input.register_installed before names.deref types.deref = .ok out :=
+      hregOk takenFalse (by rw [current]; rfl) (RegisterBacking.of_repM_unchanged checkedRep packed viewBefore)
     have namesEq : names.deref.val = [row.name] := by
       rw [Layered.Check.vec_deref_val]
       exact listNames.1
     have typesEq : types.deref.val = [] := by
       simpa only [Layered.Check.vec_deref_val] using listNames.2
-    have screenedOK : screen = .Ok () := by
-      cases screen with
-      | Ok u => cases u; rfl
-      | Err e =>
-        simp [declareAndThenReply] at dispatched
-        cases dispatched
-    have oldScreen := screen_copy_singleton namesEq (screenedOK ▸ screened)
+    have oldScreen := hscreen row.name (by rw [listNames.1]; exact List.mem_singleton_self _)
     have screenAt := screen_copy_name_grown viewsEq sigAt.1 checkedSig.1 oldScreen
     have noRec : ∀ np ni nm nmin rules kf ind, row.kind ≠ .Recursor np ni nm nmin rules kf ind := by
       intro _ _ _ _ _ _ _ shape
@@ -3844,7 +4012,7 @@ private theorem quotient_member_root_reply_success {blake3 : List UInt8 → Mode
       rw [← rawName, ← declsEq, checkedRep.packed.envRows.map, vacant]
     have allowedChecked : synthetic.is_protected checked.env row.name = .ok false := by
       rw [protected_name_grown arenas.keys.tables sigAt.1 grows, rawName]
-      exact quotient_root_gate_unprotected root absent call
+      exact quotient_root_gate_unprotected rep.packed.envRows root absent named htaken hroot
     have hprefixSafe : PrefixSafeRowRefs (k.toK.entries ++ [entry.toEntry]) :=
       checkedRep.prefixSafeRowRefs.append_non_former_ctor fun r hr _ _ hkind => by
         rcases List.mem_singleton.mp hr with rfl
@@ -3855,7 +4023,7 @@ private theorem quotient_member_root_reply_success {blake3 : List UInt8 → Mode
       noRec noMask rfl rfl owned (SPOnly.refl checked) installed (by rw [counted]) screenAt (fun _ => allowedChecked)
       (fun _ _ kind _ => (isMember (Model.Kind.quotient.inj kind).1).elim)
       namesEq typesEq register hprefixSafe installFactsFull
-    refine ⟨k', g', d, ⟨rawSig, rfl⟩, step, grows.trans afterGrow, postQuot, ?_, post⟩
+    refine ⟨k', g', d, rfl, ⟨rawSig, rfl⟩, step, grows.trans afterGrow, postQuot, ?_, post⟩
     intro activeView kept display dest namedEq resolved present visible
     have viewsKeep : out.views.current = checked.views.current := by rw [viewsEq]; exact kept
     have beforeRoute : parse.views.Input.visible_constant checked display = .ok dest := by
@@ -3959,24 +4127,22 @@ private theorem quotient_type_checked_root {s out : parse.Input}
     termClosed_mono tyClosed grown.2.2.1, arity, canonicalEq, modelVisibility, shapeEqTy,
     eqDisplay.mono checkGrow, eqDen.mono checkGrow, by rwa [same], eqInstalled, by rwa [same], final⟩
 
-private theorem quotient_type_root_reply_success {blake3 : List UInt8 → Model.Digest}
-    {reply : env.Environment → DeclMapReply} {s out : parse.Input}
-    {k : Model.KM} {g : RepGhost} {ctr : Nat} {raw : declaration.Signature}
+private theorem quotient_type_root_inner_success {blake3 : List UInt8 → Model.Digest}
+    {s before out : parse.Input} {k : Model.KM} {g : RepGhost} {ctr : Nat} {raw : declaration.Signature}
+    {names types : alloc.vec.Vec U32} {taken : Bool}
     (rep : RepM s k g ctr) (inv : Model.KM.Inv k) (quot : QuotEqNameM6 k)
     (root : s.root = true)
+    (named : declaration.Declaration.names (.Quotient raw .«Type») = .ok (names, types))
+    (htaken : taken = false ↔ ∀ key ∈ names.val, g.rows key = none)
+    (hroot : s.root = true → declaration.Input.root_declaration s (alloc.vec.Vec.deref names) (!taken) = .ok (.Ok ()))
+    (hscreen : ∀ key ∈ names.val, parse.views.Input.screen_copy_name s key = .ok (.Ok ()))
     (fresh : declaration.identical.Input.identical_redeclaration s (.Quotient raw .«Type») = .ok (.Ok false))
-    (call : declareReply reply s (.Quotient raw .«Type») = .ok (.Ok (), out)) :
-    ∃ k' g' d, DenotesDeclaration s (.Quotient raw .«Type») d ∧
+    (inner : declaration.Input.declare_inner s (.Quotient raw .«Type») = .ok (.Ok (), before))
+    (hregOk : taken = false → before.views.current.isSome → RegisterBacking before →
+      parse.views.Input.register_installed before (alloc.vec.Vec.deref names) (alloc.vec.Vec.deref types) = .ok out) :
+    ∃ k' g' d, g'.marks = g.marks ∧ DenotesDeclaration s (.Quotient raw .«Type») d ∧
       Model.KM.Step blake3 k (.session (.declare d)) .ok k' ∧ ArenasExtend s out ∧
       QuotEqNameM6 k' ∧ EqRoutePreserved s out g.rows ∧ RepM out k' g' ctr := by
-  rcases declareReplyStages call with ⟨_, impossible, _⟩ | ⟨names, types, flag, screen, verdict, body,
-    published, named, vacancy, rootActive, screened, dispatched, registered, finish⟩
-  · cases impossible
-  obtain ⟨verdictEq, returned⟩ := transaction_result_eq finish
-  subst verdict
-  rcases declare_and_then_reply_cases dispatched with ⟨_, impossible, _⟩ | inner
-  · cases impossible
-  let before := body.2.2.1
   let arenas : DenotationArenasOK s :=
     ⟨rep.packed.keys.keys, rep.packed.terms.phys, rep.packed.termNames⟩
   rcases quotient_declaration_inner_stages arenas fresh inner with ⟨_, impossible, _⟩ |
@@ -4016,7 +4182,7 @@ private theorem quotient_type_root_reply_success {blake3 : List UInt8 → Model.
     exact (List.rel_nodup bi checkedSig.2.1).mp nodup
   have absent : lookupDeclInMap s.env.decls raw.name = .ok none := by
     rw [← rawName, ← declsEq, checkedRep.packed.envRows.map, vacant]
-  have unprotected := quotient_root_gate_unprotected root absent call
+  have unprotected := quotient_root_gate_unprotected rep.packed.envRows root absent named htaken hroot
   have notReserved := unprotected_model_name arenas.keys.tables rawSig.1 unprotected
   have absentReserved := notReserved
   simp only [Model.isReservedName, Bool.or_eq_false_iff, beq_eq_false_iff_ne] at absentReserved
@@ -4031,7 +4197,7 @@ private theorem quotient_type_root_reply_success {blake3 : List UInt8 → Model.
     · simp [ind, Model.isReservedName] at notReserved
   have rootView : k.isRoot = true → k.view.isSome := by
     intro _
-    have active := (rootActive root).1
+    have active := root_declaration_in_module (hroot root)
     cases view : k.view with
     | none => rw [rep.views.viewMatch.1.mpr view] at active; cases active
     | some => rfl
@@ -4096,43 +4262,34 @@ private theorem quotient_type_root_reply_success {blake3 : List UInt8 → Model.
       obtain ⟨rfl, rfl, rfl⟩ := Model.Kind.quotient.inj kind
       have modelRoot : k.isRoot = true := rep.views.rootEq.symm.trans root
       simpa only [k', modelRoot, ↓reduceIte] using eqNameGood
-  change out = published at returned
   cases view : k.view with
   | none =>
-    have current := (rootActive root).1
+    have current := root_declaration_in_module (hroot root)
     rw [rep.views.viewMatch.1.mpr view] at current
     cases current
   | some v =>
     obtain ⟨ord, _, active, _⟩ := checkedRep.views.viewMatch.2.2.1 v view
-    have current : body.2.2.1.views.current = some ord := viewBefore.symm ▸ active
+    have current : before.views.current = some ord := viewBefore.symm ▸ active
     have listNames : names.val = List.singleton row.name ∧ types.val = [] := by
       unfold declaration.Declaration.names at named
       obtain ⟨ns, pushed, result⟩ := bind_eq_ok named
       obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective result)
       exact ⟨by rw [Layered.Check.vec_push_val pushed, rawName]; rfl, rfl⟩
-    have flagTrue : flag = true := vacancy.mpr (by
+    have takenFalse : taken = false := htaken.mpr (by
       intro key member
       have same : key = row.name := by
-        change key ∈ names.val at member
         rw [listNames.1] at member
         exact List.mem_singleton.mp member
       subst key
-      rw [← declsEq, checkedRep.packed.envRows.map, vacant])
-    have register : parse.views.Input.register_installed before names.deref types.deref = .ok out := by
-      simpa only [declareSucceeded, flagTrue, Bool.true_eq, true_and, current, Option.isSome_some,
-        ↓reduceIte, ← returned] using registered
+      exact rows_none_of_lookup rep.packed.envRows (by rw [← declsEq, checkedRep.packed.envRows.map, vacant]))
+    have register : parse.views.Input.register_installed before names.deref types.deref = .ok out :=
+      hregOk takenFalse (by rw [current]; rfl) (RegisterBacking.of_repM_unchanged checkedRep packed viewBefore)
     have namesEq : names.deref.val = [row.name] := by
       rw [Layered.Check.vec_deref_val]
       exact listNames.1
     have typesEq : types.deref.val = [] := by
       simpa only [Layered.Check.vec_deref_val] using listNames.2
-    have screenedOK : screen = .Ok () := by
-      cases screen with
-      | Ok u => cases u; rfl
-      | Err e =>
-        simp [declareAndThenReply] at dispatched
-        cases dispatched
-    have oldScreen := screen_copy_singleton namesEq (screenedOK ▸ screened)
+    have oldScreen := hscreen row.name (by rw [listNames.1]; exact List.mem_singleton_self _)
     have screenAt := screen_copy_name_grown viewsEq sigAt.1 checkedSig.1 oldScreen
     have noRec : ∀ np ni nm nmin rules kf ind, row.kind ≠ .Recursor np ni nm nmin rules kf ind := by
       intro _ _ _ _ _ _ _ shape
@@ -4176,7 +4333,7 @@ private theorem quotient_type_root_reply_success {blake3 : List UInt8 → Model.
         · simp [model, Model.Kind.isFormer] at hf
         · simp [model] at hc)
       installFactsFull
-    refine ⟨k', g', d, ⟨rawSig, rfl⟩, step, grows.trans afterGrow, postQuot, ?_, post⟩
+    refine ⟨k', g', d, rfl, ⟨rawSig, rfl⟩, step, grows.trans afterGrow, postQuot, ?_, post⟩
     intro activeView kept display dest namedEq resolved present visible
     have viewsKeep : out.views.current = checked.views.current := by rw [viewsEq]; exact kept
     have beforeRoute : parse.views.Input.visible_constant checked display = .ok dest := by
@@ -4185,125 +4342,36 @@ private theorem quotient_type_root_reply_success {blake3 : List UInt8 → Model.
       (viewsEq.symm ▸ visible)
 
 
-/-- Lifted body-level `declareReply` simulation under `RepM`:
-- on `.Ok ()`, steps `KM.Step.declareIdentical`, `declareNow`, or `declareDeferred` (establishing
-  `Model.DeclareViewOK` against `k.view` and recording `owner := k.view.map (·.module)` in
-  `views.owners` and `views.installed_blocks`), preserving `RepM` and `QuotEqNameM6` (which allows
-  copy-named quotients and `IsEqName` equality resolution on an import root, while keeping exact
-  `` `Eq `` on non-root inputs);
-- on `.Err _`, handles both normal `transaction_result` refusal (`KM.Step.declareRefused` →
-  `RepMFailed`) and import-root `root_declaration` early refusal (`KM.Step.sessionRefusedBefore`
-  leaving `s'` unpoisoned and `RepM s' k g ctr` intact). -/
-theorem declare_repM_body_sim {blake3 : List UInt8 → Model.Digest}
-    {reply : env.Environment → DeclMapReply}
-    {s s' : parse.Input} {k : Model.KM} {g : RepGhost} {ctr : Nat}
-    {raw : declaration.Declaration}
-    {r : core.result.Result Unit (error_ast.Error error.Diagnostic)}
-    (hrep : RepM s k g ctr) (hinv : Model.KM.Inv k)
-    (hquot : QuotEqNameM6 k)
-    (hreply : ∀ ev, ArcReplyOK ev.decls (reply ev))
-    (hcall : declareReply reply s raw = .ok (r, s')) :
-    ∃ k' g',
-      ArenasExtend s s' ∧
-      (r = .Ok () →
-        ∃ d, DenotesDeclaration s raw d ∧
-          QuotEqNameM6 k' ∧
-          EqRoutePreserved s s' g.rows ∧
-          Model.KM.Step blake3 k (.session (.declare d)) .ok k' ∧
-          RepM s' k' g' ctr) ∧
-      (∀ err, r = .Err err →
-        (∃ d, Model.KM.Step blake3 k (.session (.declare d)) .err k') ∧
-        (k'.failed = false → k' = k ∧ RepM s' k' g' ctr) ∧
-        (k'.failed = true → k' = { k with failed := true } ∧ RepMFailed s' k' g' ctr)) := by
-  rcases declareReplyDispatch hcall with ⟨_, rfl, refused⟩ | ⟨rfl, identical⟩ | fresh
-  · obtain ⟨k', g', growth, stepped, live, failed⟩ := unchangedDeclareRefusal (blake3 := blake3) hrep refused
-    exact ⟨k', g', growth, (fun impossible => by cases impossible), fun _ _ => ⟨stepped, live, failed⟩⟩
-  · obtain ⟨d, decoded, stepped, growth, route, post⟩ := declare_identical_repM_sim hrep hcall identical
-    exact ⟨k, g, growth, fun _ => ⟨d, decoded, hquot, route, stepped, post⟩, fun _ impossible => by cases impossible⟩
-  · by_cases flagged : FlaggedSingle raw
-    · cases r with
-      | Err err =>
-        obtain ⟨k', g', growth, stepped, live, failed⟩ :=
-          declare_reply_refusal_of_spOnly (blake3 := blake3) hrep
-            (fun _ => flagged_declaration_inner_refusal
-              ⟨hrep.packed.keys.keys, hrep.packed.terms.phys, hrep.packed.termNames⟩ flagged fresh) hcall
-        exact ⟨k', g', growth, (fun impossible => by cases impossible), fun _ _ => ⟨stepped, live, failed⟩⟩
-      | Ok answer =>
-        cases answer
-        obtain ⟨k', g', d, denotes, stepped, growth, quot, routes, post⟩ :=
-          flagged_declaration_reply_success hrep hinv hquot flagged fresh hcall
-        exact ⟨k', g', growth, fun _ => ⟨d, denotes, quot, routes, stepped, post⟩,
-          fun _ impossible => by cases impossible⟩
-    · by_cases mutualDecl : ∃ defs safety, raw = .MutualDefinitions defs safety
-      · obtain ⟨defs, safety, rfl⟩ := mutualDecl
-        cases r with
-        | Err err =>
-          obtain ⟨k', g', growth, stepped, live, failed⟩ :=
-            mutual_declaration_reply_refusal (blake3 := blake3) hrep fresh hcall
-          exact ⟨k', g', growth, (fun impossible => by cases impossible), fun _ _ => ⟨stepped, live, failed⟩⟩
-        | Ok u =>
-          cases u
-          cases safety with
-          | Safe =>
-            obtain ⟨_, impossible, _⟩ := safe_mutual_declaration_reply_refusal fresh hcall
-            cases impossible
-          | Unsafe | Partial =>
-            obtain ⟨k', g', d, denotes, step, growth, quot, routes, post⟩ :=
-              mutual_declaration_success hrep hinv hquot fresh hcall
-            exact ⟨k', g', growth, fun _ => ⟨d, denotes, quot, routes, step, post⟩,
-              fun _ impossible => by cases impossible⟩
-      · by_cases quotDecl : ∃ sig kind, raw = .Quotient sig kind
-        · obtain ⟨sig, kind, rfl⟩ := quotDecl
-          cases r with
-          | Err err =>
-            obtain ⟨k', g', growth, stepped, live, failed⟩ :=
-              quotient_declaration_reply_refusal (blake3 := blake3) hrep fresh hcall
-            exact ⟨k', g', growth, (fun impossible => by cases impossible), fun _ _ => ⟨stepped, live, failed⟩⟩
-          | Ok answer =>
-            cases answer
-            have success : ∃ k' g' d, DenotesDeclaration s (.Quotient sig kind) d ∧
-                Model.KM.Step blake3 k (.session (.declare d)) .ok k' ∧ ArenasExtend s s' ∧
-                QuotEqNameM6 k' ∧ EqRoutePreserved s s' g.rows ∧ RepM s' k' g' ctr := by
-              by_cases isType : kind = .«Type»
-              · subst kind
-                by_cases nonRoot : s.root = false
-                · exact quotient_type_nonroot_reply_success hrep hinv hquot nonRoot fresh hcall
-                · exact quotient_type_root_reply_success hrep hinv hquot
-                    (Bool.eq_true_of_not_eq_false nonRoot) fresh hcall
-              · have isMember : quotKindOfRaw kind ≠ .type := by
-                  cases kind <;> simp_all [quotKindOfRaw]
-                by_cases nonRoot : s.root = false
-                · exact quotient_member_nonroot_reply_success hrep hinv hquot nonRoot isMember fresh hcall
-                · exact quotient_member_root_reply_success hrep hinv hquot
-                    (Bool.eq_true_of_not_eq_false nonRoot) isMember fresh hcall
-            obtain ⟨k', g', d, denotes, step, growth, quot, routes, post⟩ := success
-            exact ⟨k', g', growth, fun _ => ⟨d, denotes, quot, routes, step, post⟩,
-              fun _ impossible => by cases impossible⟩
-        · sorry
-
-
-/-- Source-level corollary of `declare_repM_body_sim` at `deviceReply`. -/
-theorem declare_repM_sim {blake3 : List UInt8 → Model.Digest}
-    {s s' : parse.Input} {k : Model.KM} {g : RepGhost} {ctr : Nat}
-    {raw : declaration.Declaration}
-    {r : core.result.Result Unit (error_ast.Error error.Diagnostic)}
-    (hrep : RepM s k g ctr) (hinv : Model.KM.Inv k)
-    (hquot : QuotEqNameM6 k)
-    (hcall : declaration.Input.declare s raw = .ok (r, s')) :
-    ∃ k' g',
-      ArenasExtend s s' ∧
-      (r = .Ok () →
-        ∃ d, DenotesDeclaration s raw d ∧
-          QuotEqNameM6 k' ∧
-          EqRoutePreserved s s' g.rows ∧
-          Model.KM.Step blake3 k (.session (.declare d)) .ok k' ∧
-          RepM s' k' g' ctr) ∧
-      (∀ err, r = .Err err →
-        (∃ d, Model.KM.Step blake3 k (.session (.declare d)) .err k') ∧
-        (k'.failed = false → k' = k ∧ RepM s' k' g' ctr) ∧
-        (k'.failed = true → k' = { k with failed := true } ∧ RepMFailed s' k' g' ctr)) :=
-  declare_repM_body_sim hrep hinv hquot deviceReply_arcReplyOK
-    (by rw [declare_eq_deviceReply]; exact hcall)
+/-- An accepted quotient arm of `declare_inner` on a module input steps the model and keeps the representation with
+the marks of the ghost unchanged. -/
+private theorem quotient_declaration_inner_success {blake3 : List UInt8 → Model.Digest}
+    {s before out : parse.Input} {k : Model.KM} {g : RepGhost} {ctr : Nat} {raw : declaration.Signature}
+    {qk : declaration.QuotientKind} {names types : alloc.vec.Vec U32} {taken : Bool}
+    (rep : RepM s k g ctr) (inv : Model.KM.Inv k) (quot : QuotEqNameM6 k)
+    (named : declaration.Declaration.names (.Quotient raw qk) = .ok (names, types))
+    (htaken : taken = false ↔ ∀ key ∈ names.val, g.rows key = none)
+    (hroot : s.root = true → declaration.Input.root_declaration s (alloc.vec.Vec.deref names) (!taken) = .ok (.Ok ()))
+    (hscreen : ∀ key ∈ names.val, parse.views.Input.screen_copy_name s key = .ok (.Ok ()))
+    (fresh : declaration.identical.Input.identical_redeclaration s (.Quotient raw qk) = .ok (.Ok false))
+    (inner : declaration.Input.declare_inner s (.Quotient raw qk) = .ok (.Ok (), before))
+    (hregOk : taken = false → before.views.current.isSome → RegisterBacking before →
+      parse.views.Input.register_installed before (alloc.vec.Vec.deref names) (alloc.vec.Vec.deref types) = .ok out)
+    (hregSkip : (taken = true ∨ before.views.current = none) → out = before) :
+    ∃ k' g' d, g'.marks = g.marks ∧ DenotesDeclaration s (.Quotient raw qk) d ∧
+      Model.KM.Step blake3 k (.session (.declare d)) .ok k' ∧ ArenasExtend s out ∧
+      QuotEqNameM6 k' ∧ EqRoutePreserved s out g.rows ∧ RepM out k' g' ctr := by
+  by_cases isType : qk = .«Type»
+  · subst qk
+    cases root : s.root
+    · exact quotient_type_nonroot_inner_success rep inv quot root named htaken fresh inner hregOk hregSkip
+    · exact quotient_type_root_inner_success rep inv quot root named htaken hroot hscreen fresh inner hregOk
+  · have isMember : quotKindOfRaw qk ≠ .type := by
+      cases qk <;> simp_all [quotKindOfRaw]
+    cases root : s.root
+    · exact quotient_member_nonroot_inner_success rep inv quot root isMember named htaken fresh inner
+        hregOk hregSkip
+    · exact quotient_member_root_inner_success rep inv quot root isMember named htaken hroot hscreen fresh
+        inner hregOk
 
 /-! ## Generated-run module caller connecting `ModuleDeclare` to `inductive_checked_block_runP`
 
@@ -8420,39 +8488,6 @@ private theorem inductive_names_fresh {s s₁ : parse.Input} {g : RepGhost}
   have hkeyEq : key = raw.name := DenotesName.inj hkeys₁ (hdnS.mono hgrow) (hrNm.symm ▸ hrawDen.name)
   exact hkeyEq ▸ hfresh raw hrawMem
 
-/-- Storage-base backing invariants required to transfer `parse.views.Input.register_installed`
-from the generated Twin body back to the extracted source function. -/
-structure RegisterBacking (s : parse.Input) : Prop where
-  names : FlatBaseOK alloc.sync.ArcStr.Insts.Leap_kernelStoragePageRecord s.env.names.base
-  keys : FlatBaseOK env.NameKey.Insts.Leap_kernelStoragePageRecord s.env.name_keys.base
-  intern : ∀ fm, s.env.name_intern.flat = some fm →
-    FlatBaseOK PairNameKeyU32.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries
-  nameMap : ∀ fm, (alloc.sync.Arc.deref s.env.name_map).flat = some fm →
-    FlatBaseOK PairArcStrU32.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries
-  decls : ∀ fm, (alloc.sync.Arc.deref s.env.decls).flat = some fm →
-    FlatBaseOK PairU32ArcDecl.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries
-  copyOf : s.views.copy_of.flat = none
-  minted : s.views.minted.flat = none
-  localNone : s.views.«local».flat = none
-  closures : FlatBaseOK Leap.Host.Accessors.GetKind.VecU64.kind.record s.views.closures
-  identities : FlatBaseOK core.option.OptionArcStr.Insts.Leap_kernelStoragePageRecord s.views.identities
-
-private theorem root_declaration_in_module {s : parse.Input} {names : Slice U32} {fresh : Bool}
-    (call : declaration.Input.root_declaration s names fresh = .ok (.Ok ())) :
-    s.views.current.isSome = true := by
-  unfold declaration.Input.root_declaration at call
-  obtain ⟨b, hb, call⟩ := bind_eq_ok call
-  unfold parse.views.Input.in_module core.option.Option.is_some at hb
-  cases hcur : s.views.current with
-  | none =>
-    rw [hcur] at hb
-    have hbf : b = false := (Result.ok_injective hb).symm
-    subst hbf
-    simp only [Bool.false_eq_true, ↓reduceIte] at call
-    obtain ⟨_, _, call⟩ := bind_eq_ok call
-    cases Result.ok_injective call
-  | some _ => rfl
-
 /-- Unified generated-run module caller connecting `ModuleDeclare` to `inductive_checked_block_runP`
 (`CheckedBlock.lean`), handling refusal (`NeutralFailCore` + `BlockPackedFrame` → `RepMFailed`),
 inactive acceptance (`append_inactive_block_views_grow`), and active acceptance
@@ -9503,21 +9538,6 @@ theorem declare_wrapper_repM_P {s s' : parse.Input} {k : Model.KM} {g : RepGhost
                 (fun _ _ _ hb₁ => register_installed_src hb₁ hq4 hregRun),
                 (fun hskip => by rcases hskip with hne | htk | hnone <;> [exact (hne rfl).elim; cases htk; simp [hcur] at hnone]),
                 htr⟩
-
-private theorem RegisterBacking.of_repM_unchanged {s s₁ : parse.Input}
-    {k : Model.KM} {g : RepGhost} {ctr : Nat} {rows' : U32 → Option env.Decl}
-    (hrep : RepM s k g ctr) (hpacked : RepPacked s₁ rows') (hviews : s₁.views = s.views) :
-    RegisterBacking s₁ where
-  names := hpacked.keys.keys.tables.1.base
-  keys := hpacked.keys.keys.tables.2.1.base
-  intern := fun fm hf => (hpacked.nameInternFlat.flatOK fm hf).1
-  nameMap := fun fm hf => (hpacked.nameMapFlat.flatOK fm hf).1
-  decls := fun fm hf => (hpacked.declsFlat.flatOK fm hf).1
-  copyOf := hviews ▸ hrep.views.copyMapsUnpacked.2
-  minted := hviews ▸ hrep.views.copyMapsUnpacked.1
-  localNone := hviews ▸ hrep.views.localFlatNone
-  closures := hviews ▸ hrep.views.viewsBases.2
-  identities := hviews ▸ hrep.views.identitiesFlatOK
 
 private noncomputable def flaggedValuePhase (s : parse.Input) (row : env.Decl) (val : Option U32) :
     Body pureSignature ((parse.Input × env.Kind × Option U32) ⊕
@@ -12131,6 +12151,66 @@ private theorem declare_unflagged_inner_run {blake3 : List UInt8 → Model.Diges
           ⟨val, hrowSig, hnd, hvDen, hkd, hu, hp', hidN, rfl, rfl⟩
           (by simp [Model.Immediate]) (fun h => by cases h) (hrn ▸ hnv) htv (allReplies_suffix (hpreL ▸ hqV)) run
 
+/-- A generated quotient arm of `declare_inner` on a module input is the source run when it accepts; a refusal keeps
+the input or follows a quotient refusal trace. -/
+private theorem quotient_declare_inner_twin {s before : parse.Input} {k : Model.KM} {g : RepGhost} {ctr : Nat}
+    {raw : declaration.Signature} {qk : declaration.QuotientKind} {answer : DeclareVerdict}
+    {o : Option InputId} {q : Cursor pureSignature}
+    (rep : RepM s k g ctr)
+    (fresh : declaration.identical.Input.identical_redeclaration s (.Quotient raw qk) = .ok (.Ok false))
+    (legal : AllReplies (LegalReply pureClosures o) q)
+    (run : bodyAt (Twin.Body.Kernel.declaration.Input.declare_inner s (.Quotient raw qk)) q = .ok (answer, before)) :
+    (answer = .Ok () → declaration.Input.declare_inner s (.Quotient raw qk) = .ok (answer, before)) ∧
+      (∀ err, answer = .Err err → before = s ∨
+        ∃ (d : env.Decl) (sig : Model.Signature) (tag : String) (spelling : Str),
+          DenotesSig s d sig ∧ d.kind = .Quot tag ∧ (quotKindOfStr? tag).isSome ∧
+          QuotientRefusalTrace s d spelling before) := by
+  obtain ⟨rest, run⟩ := of_bodyAt run
+  rw [Twin.Body.Kernel.declaration.Input.declare_inner.eq_body] at run
+  unfold declaration.Input.declare_inner
+  obtain ⟨idAns, mid, duplicate, run⟩ := body_bind_ok run
+  have same : idAns = .Ok false :=
+    Result.ok_injective ((identical_redeclaration_reads_src (IdenticalReads.of_repM rep) legal duplicate).symm.trans fresh)
+  subst same
+  refine replay_source_accepting_bind fresh ?_
+  replace run := (body_dite_neg Bool.false_ne_true).symm.trans run
+  refine accepting_ite_neg Bool.false_ne_true ?_
+  have legalMid := QuotientReplay.quotientSourceRest legal duplicate
+  obtain ⟨spelling, spelled, run⟩ := body_bind_lift_ok run
+  refine replay_source_accepting_bind spelled ?_
+  obtain ⟨tag, converted, run⟩ := body_bind_lift_ok run
+  refine replay_source_accepting_bind converted ?_
+  obtain ⟨lowered, q₁, lower, run⟩ := body_bind_ok run
+  have hp := rep.packed
+  have wf := hp.terms.phys.store.terms.store
+  have sourceLower := declaration.Signature.into_decl_flat_src hp.keys.keys.tables.1 wf.packed.base wf.extra.base
+    wf.wide_masks.base wf.free_bounds.base legalMid lower
+  refine replay_source_accepting_bind sourceLower ?_
+  have legal₁ := QuotientReplay.quotientSourceRest legalMid lower
+  cases lowered with
+  | Err _ =>
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective (body_lift_ok run).1)
+    exact ⟨(fun refused => nomatch refused), fun _ _ => .inl rfl⟩
+  | Ok row =>
+  obtain ⟨sig, -, rowSig, -, kindEq, -, -, -⟩ :=
+    into_decl_denotes_of_arenas ⟨hp.keys.keys, hp.terms.phys, hp.termNames⟩ sourceLower
+  have valid : (quotKindOfStr? tag).isSome := by rw [lowered_quotient_tag spelled converted]; rfl
+  obtain ⟨⟨res, s₁⟩, q₂, declareRun, finishRun⟩ := body_bind_ok run
+  obtain ⟨accepted, refused⟩ := quotient_declare_twin_repM rep rowSig kindEq valid legal₁ declareRun
+  have fin : parse.Input.finish_package s₁ res = .ok (answer, before) := (body_lift_ok finishRun).1
+  have shape := fin
+  unfold parse.Input.finish_package at shape
+  cases res with
+  | Err e =>
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective shape)
+    exact ⟨(fun impossible => nomatch impossible),
+      fun _ _ => .inr ⟨row, sig, tag, spelling, rowSig, kindEq, valid, refused e rfl⟩⟩
+  | Ok u =>
+    cases u
+    simp only [lift, bind_ok] at shape
+    obtain ⟨rfl, -⟩ := Prod.mk.inj (Result.ok_injective shape)
+    exact ⟨fun _ => Layered.Check.bind_ok_of (accepted rfl) fin, fun _ impossible => nomatch impossible⟩
+
 /-- Remaining open leaf for the fresh generated `.Quotient` declaration arm under `RepM`.
 Identical redeclaration, early refusals, failed-input refusal, fresh `.Inductive` blocks, fresh
 `.MutualDefinitions` blocks, and ALL single-constant arms (`Axiom`, `Definition`, `Theorem`,
@@ -12260,7 +12340,28 @@ theorem declare_noninductive_repM_runP {blake3 : List UInt8 → Model.Digest}
         exact declare_unflagged_inner_run (blake3 := blake3) (.inr (.inr (.inr ⟨sig, val, rfl⟩)))
           hrep hinv hquot hnames htaken hroot hscreen hid hq hinner hregOk hregSkip htx
     | Quotient _ _ =>
-      sorry
+      obtain ⟨accepted, refused⟩ := quotient_declare_inner_twin hrep hid hq hinner
+      obtain ⟨hrEq, hs'Eq⟩ := transaction_result_eq htx
+      cases answer with
+      | Err err =>
+        subst hrEq
+        have hs2Eq : s₂ = s₁ := hregSkip (.inl (fun h => by cases h))
+        obtain ⟨hgrow, hfail⟩ := quotient_declaration_inner_refusal hrep (refused err rfl)
+        have hs'Shape : s' = { s₁ with transaction_failed := true } := by rw [hs'Eq, hs2Eq]; rfl
+        rw [hs'Shape]
+        exact ⟨{ k with failed := true }, g, rfl, hgrow, (fun h => by cases h), fun _ _ =>
+          ⟨⟨.axiom ⟨.anonymous, [], .sort .zero⟩ false, .declareRefused⟩,
+           fun hf => Bool.noConfusion hf, fun _ => ⟨rfl, hfail⟩⟩⟩
+      | Ok u =>
+        cases u
+        subst hrEq
+        have hs'Eq2 : s' = s₂ := by simpa only [failOn] using hs'Eq
+        rw [hs'Eq2]
+        obtain ⟨k', g', d, hmarksEq, hden, hstep, hgrow, hquot', hroute, hrep'⟩ :=
+          quotient_declaration_inner_success (blake3 := blake3) hrep hinv hquot hnames htaken hroot hscreen hid
+            (accepted rfl) (hregOk rfl) (fun hskip => hregSkip (.inr hskip))
+        exact ⟨k', g', hmarksEq, hgrow, fun _ => ⟨d, hden, hquot', hroute, hstep, hrep'⟩,
+          fun _ h => by cases h⟩
 
 /-- Generated-run declaration simulation under `RepM` (live DAG caller):
 - proves early refusals, identical redeclaration, and the full fresh `.Inductive` path

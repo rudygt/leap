@@ -949,7 +949,7 @@ private theorem replay_insert_rows_src {owner : Option InputId}
 
 private abbrev QuotientSeen := std.collections.hash.set.HashSet U32 rustc_hash.FxBuildHasher alloc.alloc.Global
 
-private abbrev QuotientDeclBacking (input : parse.Input) :=
+abbrev QuotientDeclBacking (input : parse.Input) :=
   ∀ fm, input.env.decls.deref.flat = some fm →
     FlatBaseOK PairU32ArcDecl.Insts.Leap_kernelStoragePageRecord fm.deref.entries
 
@@ -1146,7 +1146,7 @@ private theorem replay_quotient_member_src {owner : Option InputId} {s : parse.I
     (obtain ⟨_, toSlice, run⟩ := body_bind_lift_ok run
      exact Layered.Check.bind_ok_of toSlice (replay_quotient_members_src terms decls _ _ _ legal run))
 
-private theorem replay_check_member_src {owner : Option InputId} {s : parse.Input}
+theorem replay_check_member_src {owner : Option InputId} {s : parse.Input}
     {family display : U32} {kind : Str}
     (terms : TermStoreWF s.t.scope) (decls : QuotientDeclBacking s) :
     ImportTransfer.ReplayTransfer owner
@@ -9782,7 +9782,7 @@ private theorem quotient_after_eq_frame {owner : Option InputId}
       (u := u) (v := v) (eq := resolved) after row quotBound mkBound resolvedBound legal run
     exact ⟨source, growth.trans tailGrowth, final, backing.trans tailBacking, shape⟩
 
-private theorem replay_source_accepting_bind {α β : Type} {x : Result α} {f : α → Result β}
+theorem replay_source_accepting_bind {α β : Type} {x : Result α} {f : α → Result β}
     {a : α} {out : β} {accepted P : Prop}
     (head : x = .ok a) (tail : (accepted → f a = .ok out) ∧ P) :
     (accepted → Aeneas.Std.bind x f = .ok out) ∧ P :=
@@ -9835,7 +9835,7 @@ private theorem quotient_second_level_frame {owner : Option InputId}
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective (body_lift_ok run).1)
     exact ⟨rfl, firstGrowth, firstPhys, firstBacking⟩
 
-private theorem replayQuotientPrimitiveRunPacked
+theorem replayQuotientPrimitiveRunPacked
     {s out : parse.Input} {rows : U32 → Option env.Decl} {d : env.Decl}
     {kind : Str} {quot mk : U32} {eq : Option U32}
     {owner : Option InputId} {q rest : Cursor pureSignature} {status : BlockVerdict}
@@ -13887,18 +13887,21 @@ private theorem poisonAfterDeclaration {s s' : parse.Input}
   · simpa only [views] using rep.views.copyMapsUnpacked
   · simpa only [views] using rep.views.viewsBases.2
 
-/-- A quotient checker that grew a packed input preserves the representation used on refusal. -/
+open Leap.Host Leap.Host.PureRun Leap.Statement in
+/-- A generated quotient checker run that grew a packed input preserves the representation used on refusal. -/
 theorem quotient_primitive_poisoned_repM {s s' : parse.Input} {k : Model.KM} {g : RepGhost} {ctr : Nat}
     {raw : env.Decl} {kind : Str} {quot mk eq : U32}
     {status : core.result.Result Unit (error_ast.Error error.Diagnostic)}
+    {owner : Option InputId} {q rest : Cursor pureSignature}
     (rep : RepM s k g ctr) (wellFormed : PackedDeclOK s raw)
     (quotBound : quot.val < arenaLen s.env.names) (mkBound : mk.val < arenaLen s.env.names)
     (eqBound : eq.val < arenaLen s.env.names)
-    (call : quotient.check_primitive s raw kind quot mk (some eq) = .ok (status, s')) :
+    (legal : AllReplies (LegalReply pureClosures owner) q)
+    (run : (Twin.Body.Kernel.quotient.check_primitive s raw kind quot mk (some eq)).eval
+      (Twin.Body.Kernel.quotient.check_primitive s raw kind quot mk (some eq)).entry q = .ok ((status, s'), rest)) :
     ArenasExtend s s' ∧ RepMFailed { s' with transaction_failed := true } { k with failed := true } g ctr := by
-  obtain ⟨grow, packed, backing⟩ :=
-    replayQuotientPrimitivePacked rep.packed wellFormed quotBound mkBound (by rintro _ ⟨⟩; exact eqBound) call
-  have shape := quotient_primitive_frame call
+  obtain ⟨-, grow, packed, backing, shape⟩ :=
+    replayQuotientPrimitiveRunPacked rep.packed wellFormed quotBound mkBound (by rintro _ ⟨⟩; exact eqBound) legal run
   have sameEnv : s'.env = s.env := congrArg (·.env) shape
   have views : s'.views = s.views := congrArg (·.views) shape
   have marks := replayMarks_store rep.marks grow

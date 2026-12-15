@@ -325,3 +325,113 @@ derive_transfer_source Leap.Host.Transfer.inductive.find_nested_key_src
 derive_transfer_source Leap.Host.Transfer.inductive.Nested.has_own_prefix_src
   from Leap.Host.Twin.Body.Kernel.inductive.Nested.has_own_prefix
   with "0.0.0.0" "0.0.1.0" "0.0.2.0" "0.0.4.0" "0.0.5.0" "0.1.0.0"
+
+namespace Leap.Host.Transfer
+
+open Aeneas Aeneas.Std Result Kernel
+open Leap.Host Leap.Host.Occurrence Leap.Host.PureRun Leap.Statement Leap.EndStatement
+open Leap.Refinement.Terms Leap.Refinement.Fixpoint
+
+private abbrev ConstructorOriginState :=
+  inductive.Nested × parse.Input × U32 × U32 × U32 × U32 × Usize
+
+/-- A returning constructor-origin loop agrees with the source lookup and retains the fallback at exhaustion. -/
+theorem inductive.Nested.constructor_origin_loop_src
+    {self : inductive.Nested} {input : parse.Input}
+    {key position fallback fallbackPosition : U32} {index : Usize}
+    {own : Option InputId} {q rest : Cursor pureSignature} {out : U32 × U32}
+    (flat : ∀ fm, input.env.decls.deref.flat = some fm →
+      FlatBaseOK PairU32ArcDecl.Insts.Leap_kernelStoragePageRecord fm.deref.entries)
+    (legal : AllReplies (LegalReply pureClosures own) q)
+    (run : (Twin.Body.Kernel.inductive.Nested.constructor_origin_loop
+      self input key position fallback fallbackPosition index).eval
+      (Twin.Body.Kernel.inductive.Nested.constructor_origin_loop
+        self input key position fallback fallbackPosition index).entry q = ok (out, rest)) :
+    inductive.Nested.constructor_origin_loop self input key position fallback fallbackPosition index = ok out := by
+  rw [Twin.Body.Kernel.inductive.Nested.constructor_origin_loop.eq_body] at run
+  refine Body.mutual_spec
+    (spec := fun (_ : Unit) (p : ConstructorOriginState) q (out : U32 × U32) (_ : Cursor pureSignature) =>
+      (∀ fm, p.2.1.env.decls.deref.flat = some fm →
+        FlatBaseOK PairU32ArcDecl.Insts.Leap_kernelStoragePageRecord fm.deref.entries) →
+      AllReplies (LegalReply pureClosures own) q →
+      inductive.Nested.constructor_origin_loop p.1 p.2.1 p.2.2.1 p.2.2.2.1
+        p.2.2.2.2.1 p.2.2.2.2.2.1 p.2.2.2.2.2.2 = ok out)
+    _ ?_ () (self, input, key, position, fallback, fallbackPosition, index) q out rest run flat legal
+  intro _ ⟨self, input, key, position, fallback, fallbackPosition, index⟩ calls ih cursor out tail run flat legal
+  obtain ⟨step, mid, stepRun, run⟩ := MBody.evalWith_bind_ok run
+  rw [inductive.Nested.constructor_origin_loop.eq_def]
+  dsimp only
+  by_cases inRange : index < self.ctor_mapping.len
+  · replace stepRun := (evalWith_dite_pos inRange).symm.trans stepRun
+    rw [ite_eq_left inRange]
+    obtain ⟨⟨auxiliary, original, unused⟩, indexed, stepRun⟩ := bind_lift_ok stepRun
+    rw [indexed, bind_ok]
+    simp only [Aeneas.Std.uncurry_apply_pair]
+    obtain ⟨selected, after, selectRun, advance⟩ := MBody.evalWith_bind_ok stepRun
+    by_cases matching : auxiliary = key
+    · replace selectRun := (evalWith_dite_pos matching).symm.trans selectRun
+      rw [ite_eq_left matching]
+      obtain ⟨map, mapEq, selectRun⟩ := bind_lift_ok selectRun
+      have mapIs : map = input.env.decls.deref := (Result.ok_injective mapEq).symm
+      subst map
+      rw [mapEq, bind_ok]
+      obtain ⟨declaration, getTail, getRun, selectRun⟩ := bind_body_ok selectRun
+      rw [Leap.Host.Accessors.mapGet_U32_Arc_Decl_EqU32_Blanket_PairU32ArcDecl flat legal getRun, bind_ok]
+      obtain ⟨selectEq, cursorEq⟩ := MBody.evalWith_lift_ok selectRun
+      rw [selectEq, bind_ok]
+      obtain ⟨_, getPrefix⟩ := body_prefix _ _ getRun
+      have legalAfter : AllReplies (LegalReply pureClosures own) after :=
+        cursorEq.symm ▸ allReplies_suffix (getPrefix ▸ legal)
+      have sameInput : ∀ next, selected = .inl next → next = input := by
+        intro next isInput
+        subst selected
+        obtain ⟨result, _, packed⟩ := bind_eq_ok selectEq
+        cases result with
+        | inl _ => exact (Sum.inl.inj (Result.ok_injective packed)).symm
+        | inr result =>
+          have impossible : Sum.inr result = Sum.inl next := Result.ok_injective packed
+          cases impossible
+      obtain ⟨advanceEq, rfl⟩ := MBody.evalWith_lift_ok advance
+      rw [advanceEq, bind_ok]
+      cases selected with
+      | inl next =>
+        have same := sameInput next rfl
+        subst next
+        obtain ⟨index1, _, advanced⟩ := bind_eq_ok advanceEq
+        cases Result.ok_injective advanced
+        exact ih () (self, input, key, position, fallback, fallbackPosition, index1) _ _ _
+          (MBody.evalWith_call_ok run) flat legalAfter
+      | inr result =>
+        cases Result.ok_injective advanceEq
+        exact (MBody.evalWith_lift_ok run).1
+    · replace selectRun := (evalWith_dite_neg matching).symm.trans selectRun
+      rw [ite_eq_right matching, bind_ok]
+      obtain ⟨selectEq, rfl⟩ := MBody.evalWith_lift_ok selectRun
+      cases Result.ok_injective selectEq
+      obtain ⟨advanceEq, rfl⟩ := MBody.evalWith_lift_ok advance
+      rw [advanceEq, bind_ok]
+      obtain ⟨index1, _, advanced⟩ := bind_eq_ok advanceEq
+      cases Result.ok_injective advanced
+      exact ih () (self, input, key, position, fallback, fallbackPosition, index1) _ _ _
+        (MBody.evalWith_call_ok run) flat legal
+  · replace stepRun := (evalWith_dite_neg inRange).symm.trans stepRun
+    rw [ite_eq_right inRange, bind_ok]
+    obtain ⟨stepEq, _⟩ := MBody.evalWith_lift_ok stepRun
+    cases Result.ok_injective stepEq
+    exact (MBody.evalWith_lift_ok run).1
+
+/-- The constructor-origin lookup starts at zero with the original pair as its fallback. -/
+theorem inductive.Nested.constructor_origin_src
+    {self : inductive.Nested} {input : parse.Input} {origin : U32 × U32}
+    {own : Option InputId} {q rest : Cursor pureSignature} {out : U32 × U32}
+    (flat : ∀ fm, input.env.decls.deref.flat = some fm →
+      FlatBaseOK PairU32ArcDecl.Insts.Leap_kernelStoragePageRecord fm.deref.entries)
+    (legal : AllReplies (LegalReply pureClosures own) q)
+    (run : (Twin.Body.Kernel.inductive.Nested.constructor_origin self input origin).eval
+      (Twin.Body.Kernel.inductive.Nested.constructor_origin self input origin).entry q = ok (out, rest)) :
+    inductive.Nested.constructor_origin self input origin = ok out := by
+  rcases origin with ⟨key, position⟩
+  rw [Twin.Body.Kernel.inductive.Nested.constructor_origin.eq_body] at run
+  exact inductive.Nested.constructor_origin_loop_src flat legal run
+
+end Leap.Host.Transfer

@@ -1054,4 +1054,38 @@ theorem inductive.check_ctor_params_src {input : parse.Input} {ctors : Slice ind
   rw [hsn, bind_ok, hit, bind_ok]
   exact inductive.check_ctor_params_loop_src packed extra levelArgs hnames hmap hq h
 
+/-- A returning pure run of `fresh_universe`'s `FnMut` closure on a cursor of legal replies gives the source
+equation. The closure is `(env, text)`: it looks the handle up in the names arena and compares the page's text
+against the captured one, returning the boolean and the closure unchanged. -/
+theorem
+    inductive.fresh_universe.closure.Insts.CoreOpsFunctionFnMutTupleShared0U32Bool.call_mut_src
+    {c : inductive.fresh_universe.closure} {args : U32} {own : Option InputId}
+    {q rest : Cursor pureSignature} {r : Bool × inductive.fresh_universe.closure}
+    (hb : FlatBaseOK alloc.sync.ArcStr.Insts.Leap_kernelStoragePageRecord c.1.names.base)
+    (hq : AllReplies (LegalReply pureClosures own) q)
+    (h : (Leap.Host.Twin.Body.Kernel.inductive.fresh_universe.closure.Insts.CoreOpsFunctionFnMutTupleShared0U32Bool.call_mut c args).eval
+      (Leap.Host.Twin.Body.Kernel.inductive.fresh_universe.closure.Insts.CoreOpsFunctionFnMutTupleShared0U32Bool.call_mut c args).entry q =
+      ok (r, rest)) :
+    inductive.fresh_universe.closure.Insts.CoreOpsFunctionFnMutTupleShared0U32Bool.call_mut c args = ok r := by
+  rw [Leap.Host.Twin.Body.Kernel.inductive.fresh_universe.closure.Insts.CoreOpsFunctionFnMutTupleShared0U32Bool.call_mut.eq_body] at h
+  unfold inductive.fresh_universe.closure.Insts.CoreOpsFunctionFnMutTupleShared0U32Bool.call_mut
+  change Std.bind (env.Environment.impl.names c.1) _ = Result.ok r
+  obtain ⟨a, h1, h⟩ := body_bind_lift_ok h
+  have hnames : a = c.1.names := by
+    unfold env.Environment.impl.names at h1
+    exact (Result.ok_injective h1).symm
+  subst hnames
+  rw [h1]
+  rw [bind_ok]
+  obtain ⟨i, h2, h⟩ := body_bind_lift_ok h
+  rw [h2]
+  rw [bind_ok]
+  obtain ⟨a1, mid, hidx, h⟩ := body_bind_ok h
+  have hidx' : verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index
+      alloc.sync.ArcStr.Insts.Leap_kernelStoragePageRecord c.1.names i = ok a1 :=
+    arena_index_transfer .ArcStr hb hq hidx
+  rw [hidx']
+  rw [bind_ok]
+  exact (body_lift_ok h).1
+
 end Leap.Host.Transfer

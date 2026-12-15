@@ -21036,54 +21036,6 @@ theorem in_module_false {s₀ s₁ : parse.Input} {k : Model.K} {g : RepGhost} {
       exact marks.views.current
   simp [parse.views.Input.in_module, idle, core.option.Option.is_some]
 
-/-- m3-inductive §1.2 steps 4–6: after the copy-name screen, either the call is refused with the input
-unchanged (the screen or the dependency-visibility check fails), or the run is `declare_inner`. -/
-theorem declare_and_then_reply_cases {reply : env.Environment → DeclMapReply}
-    {s : parse.Input} {raw : declaration.Declaration} {fresh : Bool} {names : alloc.vec.Vec U32}
-    {r1 result : core.result.Result Unit (error_ast.Error error.Diagnostic)}
-    {c : declaration.Input.declare.closure_1}
-    (hcall : declareAndThenReply reply r1 (fresh, names, s, raw) = .ok (result, c)) :
-    (∃ err, result = .Err err ∧ c.2.2.1 = s) ∨ declareInnerReply reply s raw = .ok (result, c.2.2.1) := by
-  unfold declareAndThenReply at hcall
-  obtain ⟨⟨value, early, state⟩, chosen, hcall⟩ := Leap.Refinement.Fixpoint.bind_eq_ok hcall
-  let output : core.result.Result Unit (error_ast.Error error.Diagnostic) × declaration.Input.declare.closure_1 :=
-    (value, fresh, names, state, raw)
-  have returned : Result.ok output = Result.ok (result, c) := by
-    simp only [uncurry_apply_pair, ite_self] at hcall
-    exact hcall
-  have resultEq := Prod.mk.inj (Result.ok_injective returned)
-  have stateEq : c.2.2.1 = state :=
-    congrArg (fun output : declaration.Input.declare.closure_1 => output.2.2.1) resultEq.2.symm
-  rw [← resultEq.1, stateEq]
-  cases r1 with
-  | Err err =>
-    cases Result.ok_injective chosen
-    exact .inl ⟨err, rfl, rfl⟩
-  | Ok u =>
-    obtain ⟨⟨answer, innerState⟩, run, chosen⟩ := Leap.Refinement.Fixpoint.bind_eq_ok chosen
-    have answerEq : answer = value := congrArg Prod.fst (Result.ok_injective chosen)
-    have inputEq : innerState.2.2.1 = state :=
-      congrArg (fun output : _ × Bool × parse.Input => output.2.2) (Result.ok_injective chosen)
-    rw [← answerEq, ← inputEq]
-    rcases innerState with ⟨returnedFresh, returnedNames, input, returnedDecl⟩
-    unfold declareClosure1Reply at run
-    by_cases hFresh : fresh = true
-    · simp only [hFresh] at run
-      obtain ⟨⟨answer, input⟩, inner, run⟩ := Leap.Refinement.Fixpoint.bind_eq_ok run
-      cases Result.ok_injective run
-      exact .inr inner
-    · simp only [hFresh] at run
-      obtain ⟨vis, tested, run⟩ := Leap.Refinement.Fixpoint.bind_eq_ok run
-      cases vis with
-      | inl refusal =>
-        obtain ⟨err, rfl⟩ := Session.declare_visibility_loop_err names s 0#usize refusal tested
-        cases Result.ok_injective run
-        exact .inl ⟨err, rfl, rfl⟩
-      | inr _ =>
-        obtain ⟨⟨answer, input⟩, inner, run⟩ := Leap.Refinement.Fixpoint.bind_eq_ok run
-        cases Result.ok_injective run
-        exact .inr inner
-
 /-- m3-inductive §1.2 step 4: an input that has not been mutated satisfies the failed core. -/
 theorem IndFailCore.of_rep {s : parse.Input} {k : Model.K} {g : RepGhost} {ctr : Nat}
     (hrep : Rep s k g ctr) : IndFailCore s k g ctr s := by

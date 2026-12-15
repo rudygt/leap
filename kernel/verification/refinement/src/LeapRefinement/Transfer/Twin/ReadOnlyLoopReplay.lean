@@ -759,3 +759,16 @@ derive_transfer_source Leap.Host.Transfer.inductive.verify_rec.closure_1.Insts.C
 derive_transfer_source Leap.Host.Transfer.StdModel.any.i2557791095_src
   from Leap.Host.Twin.Body.StdModel.any.i2557791095.LeapRefinement.Host.Twin.Bodies.L015_0
   with "1.0.0.0.0" "1.0.0.1.0" "1.0.0.2.0" "1.0.1.0.0"
+
+-- The generation-error loops use the guarded flat backing of the input's declaration map.
+derive_transfer_source Leap.Host.Transfer.ReadOnlyLoopReplay.inductive.generation_error_loop1_src
+  from Leap.Host.Twin.Body.Kernel.inductive.generation_error_loop1
+  with "1.1.0"
+
+derive_transfer_source Leap.Host.Transfer.ReadOnlyLoopReplay.inductive.generation_error_loop2_src
+  from Leap.Host.Twin.Body.Kernel.inductive.generation_error_loop2
+  with "1.1.0"
+
+derive_transfer_source Leap.Host.Transfer.ReadOnlyLoopReplay.inductive.generation_error_loop3_src
+  from Leap.Host.Twin.Body.Kernel.inductive.generation_error_loop3
+  with "1.1.0"

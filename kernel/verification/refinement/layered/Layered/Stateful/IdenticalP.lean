@@ -198,19 +198,11 @@ private theorem mutual_count_loop_src {o : Option InputId} {self : MutualFilter}
 
 private abbrev DuplicateIterator := core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter U32)
 
-private noncomputable abbrev duplicateNameRead (names : verified_arena.Arena (alloc.sync.Arc Str)) (i : Usize) :=
-  Twin.Body.Kernel.verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index.i1832015985.LeapRefinement.Host.Twin.Bodies.L000_2 names i
-
-private abbrev DuplicateReadSpec (o : Option InputId) (ev : env.Environment) :=
-  ∀ {i q rest value}, AllReplies (LegalReply pureSessionProgram.closures o) q →
-    (duplicateNameRead ev.names i).eval (duplicateNameRead ev.names i).entry q = .ok (value, rest) →
-    verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index
-      alloc.sync.ArcStr.Insts.Leap_kernelStoragePageRecord ev.names i = .ok value
-
 private theorem duplicate_mutual_loop_src_aux {o : Option InputId}
     {ev : env.Environment} {names : Slice U32} {iter : DuplicateIterator}
     {q rest : Cursor pureSignature} {out : error_ast.Error error.Diagnostic}
-    (read : DuplicateReadSpec o ev) (hq : AllReplies (LegalReply pureSessionProgram.closures o) q)
+    (hb : FlatBaseOK alloc.sync.ArcStr.Insts.Leap_kernelStoragePageRecord ev.names.base)
+    (hq : AllReplies (LegalReply pureSessionProgram.closures o) q)
     (h : (Twin.Body.Kernel.error.duplicate_mutual_loop names iter ev).eval
       (Twin.Body.Kernel.error.duplicate_mutual_loop names iter ev).entry q = .ok (out, rest)) :
     error.duplicate_mutual_loop names iter ev = .ok out := by
@@ -218,10 +210,10 @@ private theorem duplicate_mutual_loop_src_aux {o : Option InputId}
   refine Body.mutual_spec
     (spec := fun (_ : Unit) (p : Slice U32 × DuplicateIterator × env.Environment)
       (q : Cursor pureSignature) (out : error_ast.Error error.Diagnostic) (_ : Cursor pureSignature) =>
-        DuplicateReadSpec o p.2.2 → AllReplies (LegalReply pureSessionProgram.closures o) q →
+        FlatBaseOK alloc.sync.ArcStr.Insts.Leap_kernelStoragePageRecord p.2.2.names.base → AllReplies (LegalReply pureSessionProgram.closures o) q →
           error.duplicate_mutual_loop p.1 p.2.1 p.2.2 = .ok out)
-    _ ?_ () (names, iter, ev) q out rest h read hq
-  intro _ ⟨ns, it, env⟩ cc ih cursor out tail run read legal
+    _ ?_ () (names, iter, ev) q out rest h hb hq
+  intro _ ⟨ns, it, env⟩ cc ih cursor out tail run hb legal
   obtain ⟨⟨next, nextIter⟩, iterRun, run⟩ := bind_lift_ok run
   rw [error.duplicate_mutual_loop, iterRun, bind_ok]
   simp only [Aeneas.Std.uncurry_apply_pair]
@@ -243,16 +235,20 @@ private theorem duplicate_mutual_loop_src_aux {o : Option InputId}
       rw [arenaRun, bind_ok, castRun, bind_ok]
       have arenaEq : arena = env.names := (Result.ok_injective arenaRun).symm
       subst arena
-      rw [read legal textRun, bind_ok]
+      have nameRead : verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index
+          alloc.sync.ArcStr.Insts.Leap_kernelStoragePageRecord env.names i = .ok text :=
+        arena_index_transfer .ArcStr hb legal textRun
+      rw [nameRead, bind_ok]
       exact (MBody.evalWith_lift_ok finish).1
     · replace run := (evalWith_dite_neg duplicate).symm.trans run
       rw [ite_eq_right duplicate]
-      exact ih () (ns, nextIter, env) _ _ _ (MBody.evalWith_call_ok run) read legal
+      exact ih () (ns, nextIter, env) _ _ _ (MBody.evalWith_call_ok run) hb legal
 
 private theorem duplicate_mutual_src_aux {o : Option InputId}
     {ev : env.Environment} {names : Slice U32}
     {q rest : Cursor pureSignature} {out : error_ast.Error error.Diagnostic}
-    (read : DuplicateReadSpec o ev) (hq : AllReplies (LegalReply pureSessionProgram.closures o) q)
+    (hb : FlatBaseOK alloc.sync.ArcStr.Insts.Leap_kernelStoragePageRecord ev.names.base)
+    (hq : AllReplies (LegalReply pureSessionProgram.closures o) q)
     (h : (Twin.Body.Kernel.error.duplicate_mutual ev names).eval
       (Twin.Body.Kernel.error.duplicate_mutual ev names).entry q = .ok (out, rest)) :
     error.duplicate_mutual ev names = .ok out := by
@@ -261,7 +257,7 @@ private theorem duplicate_mutual_src_aux {o : Option InputId}
   obtain ⟨_, iterRun, run⟩ := body_bind_lift_ok h
   obtain ⟨_, enumerateRun, run⟩ := body_bind_lift_ok run
   rw [iterRun, bind_ok, enumerateRun, bind_ok]
-  exact duplicate_mutual_loop_src_aux read hq run
+  exact duplicate_mutual_loop_src_aux hb hq run
 
 /-- Replay the duplicate-name diagnostic for a mutual declaration. -/
 theorem duplicate_mutual_src {o : Option InputId} {ev : env.Environment} {names : Slice U32}
@@ -270,7 +266,7 @@ theorem duplicate_mutual_src {o : Option InputId} {ev : env.Environment} {names 
     (h : (Twin.Body.Kernel.error.duplicate_mutual ev names).eval
       (Twin.Body.Kernel.error.duplicate_mutual ev names).entry q = .ok (out, rest)) :
     error.duplicate_mutual ev names = .ok out :=
-  duplicate_mutual_src_aux (fun legal rd => arena_index_transfer .ArcStr namesOK.base legal rd) hq h
+  duplicate_mutual_src_aux namesOK.base hq h
 
 private abbrev IdenticalIn := Twin.Body.Kernel.declaration.identical.Input.identical_redeclaration.In
 private abbrev IdenticalOut := Twin.Body.Kernel.declaration.identical.Input.identical_redeclaration.Out
@@ -280,7 +276,7 @@ private noncomputable abbrev identicalMutual :=
 
 private theorem identical_mutual_roundP {o : Option InputId} {s : parse.Input}
     {cc : ∀ i, IdenticalIn i → Core pureSignature (IdenticalOut i)}
-    (dupRead : DuplicateReadSpec o s.env)
+    (hnames : FlatBaseOK alloc.sync.ArcStr.Insts.Leap_kernelStoragePageRecord s.env.names.base)
     (pred : MutualPredicateTransfer o s)
     (loop : ∀ (iter : core.slice.iter.Iter declaration.MutualDefinition) (safety : declaration.Safety) q out rest,
       cc Twin.Body.Kernel.declaration.identical.Input.identical_mutual_definitions_loop.index (iter, s, safety) q =
@@ -308,7 +304,7 @@ private theorem identical_mutual_roundP {o : Option InputId} {s : parse.Input}
     obtain ⟨_, _, dupRun, doneRun⟩ := bind_body_ok run
     obtain ⟨done, rfl⟩ := MBody.evalWith_lift_ok doneRun
     refine ⟨body_prefix _ _ dupRun, fun legal => ?_⟩
-    rw [sourceEq, ite_eq_left duplicate, duplicate_mutual_src_aux dupRead legal dupRun, bind_ok]
+    rw [sourceEq, ite_eq_left duplicate, duplicate_mutual_src_aux hnames legal dupRun, bind_ok]
     exact done
   · rw [dite_eq_right duplicate] at run
     obtain ⟨newIter, iter2Run, run⟩ := bind_lift_ok run
@@ -665,8 +661,6 @@ theorem identical_redeclaration_reads_src {s : parse.Input} {raw : declaration.D
             fun legal => (ih Twin.Body.Kernel.declaration.identical.Input.identical_mutual_definitions.index (s', defs, sf) q w rest run).2 legal reads⟩)
           prefixCall run).2 legal
       · rcases p with ⟨s', defs, sf⟩
-        have duplicateRead : DuplicateReadSpec o s'.env :=
-          fun legal rd => arena_index_transfer .ArcStr reads.names.base legal rd
         have pred : MutualPredicateTransfer o s' := by
           intro d q rest out legal run
           dsimp only [mutualPredicateBody] at run
@@ -681,7 +675,7 @@ theorem identical_redeclaration_reads_src {s : parse.Input} {raw : declaration.D
           rw [mapRun, bind_ok, mapContainsKey_U32_Arc_Decl_EqU32_Blanket_PairU32ArcDecl
             declMap legal found, bind_ok]
           exact (body_lift_ok finish).1
-        exact (identical_mutual_roundP duplicateRead pred
+        exact (identical_mutual_roundP reads.names.base pred
           (fun iter sf q w rest run => ⟨(ih Twin.Body.Kernel.declaration.identical.Input.identical_mutual_definitions_loop.index (iter, s', sf) q w rest run).1,
              fun legal => (ih Twin.Body.Kernel.declaration.identical.Input.identical_mutual_definitions_loop.index (iter, s', sf) q w rest run).2 legal reads⟩)
           run).2 legal

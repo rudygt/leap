@@ -2250,7 +2250,7 @@ private theorem quotientPrimitiveAt_sound {owner : Option InputId} {q : Cursor p
   exact quotientPrimitiveRun hrep hinv hsig hdH hquot hmk heq hkind legal run
 
 /-- The flat bases a name lookup or interning reads. -/
-private def QuotNameBasesOK (ev : env.Environment) : Prop :=
+def QuotNameBasesOK (ev : env.Environment) : Prop :=
   FlatBaseOK alloc.sync.ArcStr.Insts.Leap_kernelStoragePageRecord ev.names.base ∧
   FlatBaseOK env.NameKey.Insts.Leap_kernelStoragePageRecord ev.name_keys.base ∧
   (∀ fm, ev.name_intern.flat = some fm →
@@ -2258,7 +2258,7 @@ private def QuotNameBasesOK (ev : env.Environment) : Prop :=
   (∀ fm, ev.name_map.flat = some fm →
     FlatBaseOK PairArcStrU32.Insts.Leap_kernelStoragePageRecord fm.deref.entries)
 
-private theorem QuotNameBasesOK.of_phys {s : parse.Input} {rows : U32 → Option env.Decl}
+theorem QuotNameBasesOK.of_phys {s : parse.Input} {rows : U32 → Option env.Decl}
     (phys : RepPhysFailed s rows) : QuotNameBasesOK s.env := by
   have internNone := phys.unpacked.2.2.2.2.2.2.2.2.2.2.2.2.1
   have mapNone := phys.unpacked.2.2.2.2.2.2.2.2.2.2.2.1
@@ -2351,7 +2351,7 @@ private theorem quotient_name_loop_src {owner : Option InputId}
     exact (MBody.evalWith_lift_ok ((evalWith_dite_neg more).symm.trans run)).1
 
 /-- Transfer a spelling lookup and name interning on unpacked name tables. -/
-private theorem quotient_env_name_src {owner : Option InputId} {ev : env.Environment} {text : Str}
+theorem quotient_env_name_src {owner : Option InputId} {ev : env.Environment} {text : Str}
     {q rest : Cursor pureSignature} {out : U32 × env.Environment}
     (backing : QuotNameBasesOK ev) (legal : AllReplies (LegalReply pureClosures owner) q)
     (run : (Twin.Body.Kernel.env.Environment.name ev text).eval
@@ -2393,10 +2393,18 @@ private theorem quotient_prerequisite_src {owner : Option InputId} {s : parse.In
   subst notRoot
   exact (body_lift_ok ((body_dite_neg Bool.false_ne_true).symm.trans run)).1
 
-/-- Transfer a dependency visibility check outside a module view. -/
-private theorem quotient_visibility_src {owner : Option InputId} {s : parse.Input} {n : U32}
+/-- An input outside a module view has no view closures to read. -/
+private theorem idleClosures {s : parse.Input} (idle : s.views.current = none) :
+    ∀ current, s.views.current = some current →
+      FlatBaseOK Leap.Host.Accessors.GetKind.VecU64.kind.record s.views.closures :=
+  fun _ found => by rw [idle] at found; cases found
+
+/-- Transfer a dependency visibility check. -/
+theorem quotient_visibility_src {owner : Option InputId} {s : parse.Input} {n : U32}
     {q rest : Cursor pureSignature} {out : QuotVerdict}
-    (names : ArenaWF s.env.names) (idle : s.views.current = none)
+    (names : ArenaWF s.env.names)
+    (closures : ∀ current, s.views.current = some current →
+      FlatBaseOK Leap.Host.Accessors.GetKind.VecU64.kind.record s.views.closures)
     (legal : AllReplies (LegalReply pureClosures owner) q)
     (run : (Twin.Body.Kernel.parse.views.Input.check_dependency_visibility s n).eval
       (Twin.Body.Kernel.parse.views.Input.check_dependency_visibility s n).entry q = .ok (out, rest)) :
@@ -2404,8 +2412,7 @@ private theorem quotient_visibility_src {owner : Option InputId} {s : parse.Inpu
   rw [Twin.Body.Kernel.parse.views.Input.check_dependency_visibility.eq_body] at run
   unfold parse.views.Input.check_dependency_visibility
   obtain ⟨visible, cursor, visibleRun, run⟩ := body_bind_ok run
-  rw [parse.views.ModuleViews.visible_src (fun current found => by rw [idle] at found; cases found)
-    legal visibleRun, bind_ok]
+  rw [parse.views.ModuleViews.visible_src closures legal visibleRun, bind_ok]
   have legal := quotientSourceRest legal visibleRun
   by_cases shown : visible = true
   · rw [ite_eq_left shown]
@@ -2416,7 +2423,7 @@ private theorem quotient_visibility_src {owner : Option InputId} {s : parse.Inpu
     rw [env.Environment.unknown_constant_src names legal unknown, bind_ok]
     exact (body_lift_ok run).1
 
-private theorem quotient_first_constructor_src {owner : Option InputId} {s : parse.Input} {n : U32}
+theorem quotient_first_constructor_src {owner : Option InputId} {s : parse.Input} {n : U32}
     {q rest : Cursor pureSignature} {out : Option U32}
     (decls : ∀ fm, (alloc.sync.Arc.deref s.env.decls).flat = some fm →
       FlatBaseOK PairU32ArcDecl.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries)
@@ -2431,7 +2438,7 @@ private theorem quotient_first_constructor_src {owner : Option InputId} {s : par
   exact (body_lift_ok run).1
 
 /-- Transfer builtin validation of a quotient row: no quotient row reaches a computing reserved check. -/
-private theorem builtins.validate_quot_src {ev : env.Environment} {t : term.Terms} {ctx : synthetic.Context}
+theorem builtins.validate_quot_src {ev : env.Environment} {t : term.Terms} {ctx : synthetic.Context}
     {d : env.Decl} {tag : String} {owner : Option InputId} {q rest : Cursor pureSignature}
     {out : QuotVerdict × term.Terms}
     (kindEq : d.kind = .Quot tag) (wf : ArenaWF ev.names)
@@ -2492,7 +2499,7 @@ private theorem builtins.validate_quot_src {ev : env.Environment} {t : term.Term
         unwind impossible
         cases Result.ok_injective impossible
 
-private theorem quotient_name_cell_src {a : verified_arena.Arena (alloc.sync.Arc Str)} {i : Usize}
+theorem quotient_name_cell_src {a : verified_arena.Arena (alloc.sync.Arc Str)} {i : Usize}
     {owner : Option InputId} {q rest : Cursor pureSignature} {v : alloc.sync.Arc Str}
     (base : FlatBaseOK alloc.sync.ArcStr.Insts.Leap_kernelStoragePageRecord a.base)
     (legal : AllReplies (LegalReply pureClosures owner) q)
@@ -2720,7 +2727,8 @@ finish_proof quotientDeclareReplay := by
       replace gate₁Run := (body_dite_pos other).symm.trans gate₁Run
       refine runStep gate₁Run ?_
       intro visible cursor visRun finish
-      simp only [quotient_visibility_src rep₃.2.2.1.core.keys.tables.1 rep₃.2.2.2.2.1.views.current legal₃ visRun,
+      simp only [quotient_visibility_src rep₃.2.2.1.core.keys.tables.1
+        (idleClosures rep₃.2.2.2.2.1.views.current) legal₃ visRun,
         bind_ok]
       have returned := (body_lift_ok finish).1
       refine ⟨returned, ?_⟩
@@ -2756,7 +2764,8 @@ finish_proof quotientDeclareReplay := by
       replace gate₂Run := (body_dite_pos eliminator).symm.trans gate₂Run
       refine runStep gate₂Run ?_
       intro visible cursor visRun finish
-      simp only [quotient_visibility_src rep₃.2.2.1.core.keys.tables.1 rep₃.2.2.2.2.1.views.current legal₄ visRun,
+      simp only [quotient_visibility_src rep₃.2.2.1.core.keys.tables.1
+        (idleClosures rep₃.2.2.2.2.1.views.current) legal₄ visRun,
         bind_ok]
       exact ⟨(body_lift_ok finish).1, trivial⟩
     · simp only [eliminator, Bool.false_eq_true, ↓reduceIte]
@@ -2779,7 +2788,7 @@ finish_proof quotientDeclareReplay := by
   have idle₅ := rep₅.2.2.2.2.1.views.current
   refine runStep run ?_
   intro eqVisible cursor eqVisRun run
-  simp only [quotient_visibility_src names₅ idle₅ legal₆ eqVisRun, bind_ok]
+  simp only [quotient_visibility_src names₅ (idleClosures idle₅) legal₆ eqVisRun, bind_ok]
   have legal₇ := quotientSourceRest legal₆ eqVisRun
   cases eqVisible with
   | Err err => declare_return
@@ -2804,7 +2813,7 @@ finish_proof quotientDeclareReplay := by
     | some first =>
       refine runStep gate₃Run ?_
       intro visible cursor visRun finish
-      simp only [quotient_visibility_src names₅ idle₅ legal₈ visRun, bind_ok]
+      simp only [quotient_visibility_src names₅ (idleClosures idle₅) legal₈ visRun, bind_ok]
       exact ⟨(body_lift_ok finish).1, trivial⟩
   intro _
   cases gate₃ with
