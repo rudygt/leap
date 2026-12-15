@@ -5760,6 +5760,13 @@ impl<'a> Engine<'a> {
     /// native stack does not grow with the length of a reduction sequence.
     /// Every pair visited this way has the same verdict and is cached with it.
     fn conv(&mut self, x: V, y: V) -> Result<bool> {
+        self.conv_loop(x, y, true)
+    }
+
+    /// The reduction probe bypasses argument probes along this chain of
+    /// head reductions. Recursive comparisons still use ordinary conversion
+    /// under the enclosing probe.
+    fn conv_loop(&mut self, x: V, y: V, try_args: bool) -> Result<bool> {
         let (mut x, mut y) = (x, y);
         let mut visited = SmallVec::<[u64; 4]>::new();
         let eager = usize::from(self.eager);
@@ -5780,7 +5787,17 @@ impl<'a> Engine<'a> {
                 break false;
             }
             visited.push(key);
-            match self.guarded(|en| en.conv_step(x, y))? {
+            // Let head reduction use its own native operand probes. Only
+            // bound the recursive work when the reduction chain ends.
+            let probe = !try_args && !self.view().reducible(x) && !self.view().reducible(y);
+            if probe {
+                self.probe = Some(PROBE_BUDGET);
+            }
+            let step = self.guarded(|en| en.conv_step(x, y, try_args));
+            if probe {
+                self.probe = None;
+            }
+            match step? {
                 Step::Done(r) => break r,
                 Step::Next(a, b) => (x, y) = (a, b),
             }
@@ -5823,7 +5840,7 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn conv_step(&mut self, x: V, y: V) -> Result<Step> {
+    fn conv_step(&mut self, x: V, y: V, try_args: bool) -> Result<Step> {
         match (self.view().val(x), self.view().val(y)) {
             (Val::Sort(a), Val::Sort(b)) => return Ok(Step::Done(self.level_eq(a, b))),
             (Val::Nat(a), Val::Nat(b)) => {
@@ -5872,7 +5889,7 @@ impl<'a> Engine<'a> {
             }
         }
         if self.view().reducible(x) || self.view().reducible(y) {
-            return self.conv_delta(x, y);
+            return self.conv_delta(x, y, try_args);
         }
         self.conv_cold(x, y)
     }
@@ -6071,17 +6088,15 @@ impl<'a> Engine<'a> {
         Ok(true)
     }
 
-    /// Compare the spines of two equally headed terms before deciding to
-    /// unfold them, each pair of arguments under its own step budget: true
-    /// only when every pair is decided equal. Inside a probe, the spines are
-    /// compared under the probe's remaining budget.
-    fn probe_spines(&mut self, x: V, y: V) -> Result<bool> {
+    /// Compare the arguments in dependency order. A local timeout is
+    /// inconclusive: no later pair may assume the missing prefix equality.
+    fn probe_spines(&mut self, x: V, y: V) -> Result<Option<bool>> {
         if self.probe.is_some() {
-            return self.conv_spines(x, y);
+            return self.conv_spines(x, y).map(Some);
         }
         let ((_, sx), (_, sy)) = (self.view().spine(x), self.view().spine(y));
         if sx == sy {
-            return Ok(true);
+            return Ok(Some(true));
         }
         let (ax, lenx) = {
             let s = self.s.spines[sx as usize];
@@ -6092,7 +6107,7 @@ impl<'a> Engine<'a> {
             (s.start as usize, s.len as usize)
         };
         if lenx != leny {
-            return Ok(false);
+            return Ok(Some(false));
         }
         let ignorable = match self.view().val(x) {
             Val::Neutral(Head::Const(n, _, _), _) => self.signature(n)?.ignorable(),
@@ -6100,7 +6115,6 @@ impl<'a> Engine<'a> {
         };
         // From the first argument to the last: a pair that differs is
         // usually found among the smaller leading arguments.
-        let mut decided = true;
         for i in 0..lenx {
             if i < 64 && ignorable & (1 << i) != 0 {
                 continue;
@@ -6114,17 +6128,16 @@ impl<'a> Engine<'a> {
             self.probe = None;
             if std::mem::take(&mut self.aborted) {
                 self.failure = None;
-                decided = false;
-                continue;
+                return Ok(None);
             }
             if !r? {
-                return Ok(false);
+                return Ok(Some(false));
             }
         }
-        Ok(decided)
+        Ok(Some(true))
     }
 
-    fn conv_delta(&mut self, x: V, y: V) -> Result<Step> {
+    fn conv_delta(&mut self, x: V, y: V, try_args: bool) -> Result<Step> {
         // Let-bound locals, and projections out of definitions, reduce
         // before any comparison of heads.
         if self.view().reduces_first(x)
@@ -6137,19 +6150,30 @@ impl<'a> Engine<'a> {
         {
             return Ok(Step::Next(x, r));
         }
-        // Equally headed definitions: compare the arguments first, as equal
-        // arguments make equal applications. Arguments of the same structure
-        // are found without reducing them; regular definitions, which may be
-        // costly to unfold, then have their arguments compared in full, both
-        // under a budget.
         let same = self.same_head(x, y);
         let rank = self.view().delta_rank(x).0;
-        let mut budget = PROBE_BUDGET;
-        if same
-            && rank > 0
-            && (self.congruent(x, y, &mut budget)? || self.probe_spines(x, y)?)
-        {
-            return Ok(Step::Done(true));
+        if try_args && same && rank > 0 {
+            let mut budget = PROBE_BUDGET;
+            if self.congruent(x, y, &mut budget)? {
+                return Ok(Step::Done(true));
+            }
+            match self.probe_spines(x, y)? {
+                Some(true) => return Ok(Step::Done(true)),
+                None if rank == 1 => {
+                    // Unfolding can erase the expensive argument outright.
+                    // Give that route a bounded turn before committing to
+                    // comparing arguments that unfolding might duplicate.
+                    let reduced = self.conv_loop(x, y, false);
+                    if !std::mem::take(&mut self.aborted) {
+                        return reduced.map(Step::Done);
+                    }
+                    self.failure = None;
+                    if self.conv_spines(x, y)? {
+                        return Ok(Step::Done(true));
+                    }
+                }
+                _ => {}
+            }
         }
         if let Some(r) = self.proof_irrelevant(x, y)? {
             return Ok(Step::Done(r));
