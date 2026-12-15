@@ -74,6 +74,8 @@ private theorem siteEffect_superNone {p : Nat} {owner : Activation p} {tls : Thr
     exact superNone_of_onceLocks_eq (congrArg CellState.onceLocks heff.1) hs
   | mutexNew m =>
     cases m <;> exact superNone_of_onceLocks_eq (congrArg CellState.onceLocks heff.2.1) hs
+  | checkersPoolNew =>
+    exact superNone_of_onceLocks_eq (congrArg CellState.onceLocks heff.2.1) hs
   | mutexLock _ =>
     obtain ⟨_, _, _, _, -, -, -, ht, -⟩ := heff
     exact superNone_of_onceLocks_eq (congrArg CellState.onceLocks ht) hs

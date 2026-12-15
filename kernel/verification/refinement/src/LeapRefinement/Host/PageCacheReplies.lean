@@ -429,6 +429,7 @@ theorem ReplyPageOK.mono {t₁ t₂ : PageTags} (hle : t₁.Le t₂) :
   | ⟨.mappedAligned, _, _, _⟩, _ => trivial
   | ⟨.arcStrongCount _, _, _, _⟩, _ => trivial
   | ⟨.arcPtrEqImage, _, _, _⟩, _ => trivial
+  | ⟨.checkersPoolNew, _, _, _⟩, _ => trivial
   | ⟨.vecCapacity _, _, _, _⟩, _ => trivial
   | ⟨.hintTailCapacity, _, _, _⟩, _ => trivial
   | ⟨.cacheCapacity, _, _, _⟩, _ => trivial
@@ -1220,6 +1221,7 @@ theorem SavedEntryOK.mono {A : ABI} {p : Nat} {ops : PublicOps A p}
   | .site .mappedAligned _, _ => trivial
   | .site (.arcStrongCount _) _, _ => trivial
   | .site .arcPtrEqImage _, _ => trivial
+  | .site .checkersPoolNew _, _ => trivial
   | .site (.exclusive _) _, _ => trivial
   | .site (.vecCapacity _) _, _ => trivial
   | .site .hintTailCapacity _, _ => trivial
@@ -2440,6 +2442,38 @@ private theorem step_returnSite_sameTags {A : ABI} {p : Nat} {code : CodeTable A
   rcases r with ⟨site, sarg, sval, stk⟩
   dsimp only at hnotRes hnotOl heff getOrigin
   cases site with
+  | checkersPoolNew =>
+    obtain ⟨_, ht, _⟩ := heff
+    refine ⟨?_, trivial⟩
+    have hm : t.cells.stdMutexes = s.cells.stdMutexes.allocPrivateIdle (alloc.vec.Vec.new parse.checkers.Thread) := by
+      rw [ht]
+    have ho : t.cells.onceLocks = s.cells.onceLocks := by rw [ht]
+    have hh : t.cells.heap = s.cells.heap := by rw [ht]
+    exact {
+      resFresh := fun id hid => by
+        rw [hm] at hid; dsimp only [StdMutexState.allocPrivateIdle] at hid
+        exact inv.cells.resFresh id (by omega)
+      superFresh := ho ▸ inv.cells.superFresh
+      pageFresh := ho ▸ inv.cells.pageFresh
+      resEntryFresh := fun k id hid => by
+        rw [hm] at hid ⊢; dsimp only [StdMutexState.allocPrivateIdle] at hid ⊢
+        rw [StdMutexState.set_entries_ne (.inl (by intro h; cases h))]
+        exact inv.cells.resEntryFresh k id (by omega)
+      olEntryFresh := ho ▸ inv.cells.olEntryFresh
+      resAlloc := fun k id c h' => by
+        rw [hm] at h'; dsimp only [StdMutexState.allocPrivateIdle] at h'
+        rw [StdMutexState.set_entries_ne (.inl (by intro h; cases h))] at h'
+        exact inv.cells.resAlloc k id c h'
+      resInv := fun k id c img h' hpois htag => by
+        rw [hm] at h'; dsimp only [StdMutexState.allocPrivateIdle] at h'
+        rw [StdMutexState.set_entries_ne (.inl (by intro h; cases h))] at h'
+        exact inv.cells.resInv k id c img h' hpois htag
+      superAlloc := ho ▸ inv.cells.superAlloc
+      superInv := ho ▸ inv.cells.superInv
+      pageAlloc := ho ▸ inv.cells.pageAlloc
+      pageInv := ho ▸ inv.cells.pageInv
+      heapMsgs := hh ▸ inv.cells.heapMsgs
+    }
   | mutexNew m =>
     cases m with
     | residents k => exact (hnotRes k rfl).elim

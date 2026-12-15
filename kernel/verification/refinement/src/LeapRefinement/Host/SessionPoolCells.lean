@@ -570,6 +570,13 @@ theorem cellEffect_handleMutex_step {A : ABI} {p : Nat} {pos : Nat} {s t : CellS
         unfold StdMutexState.alloc
         exact ⟨fun c cell₀ h => by rw [StdMutexState.set_handle_other _ (by simp)] at h; exact hhold c cell₀ h,
                fun c rx htr cell₀ h => by rw [StdMutexState.set_handle_other _ (by simp)] at h; exact hval c rx htr cell₀ h⟩
+    case checkersPoolNew =>
+      obtain ⟨-, ht, -⟩ := heff
+      have hm : tm = _ := congrArg CellState.stdMutexes ht
+      rw [HandleMutexInv, hm]
+      unfold StdMutexState.allocPrivateIdle
+      exact ⟨fun c cell₀ h => by rw [StdMutexState.set_handle_other _ (by simp)] at h; exact hhold c cell₀ h,
+             fun c rx htr cell₀ h => by rw [StdMutexState.set_handle_other _ (by simp)] at h; exact hval c rx htr cell₀ h⟩
     case mutexLock m =>
       cases m with
       | handle => exact absurd rfl hnl.1
@@ -1140,6 +1147,8 @@ private theorem siteEffect_classify {p : Nat} {owner : Activation p} {tls : Thre
     exact .inr (.inr (.inr (.inr (.inr (by rw [heff.2.2.1])))))
   | mutexNew m =>
     cases m <;> exact .inr (.inr (.inr (.inr (.inr (by rw [heff.2.1])))))
+  | checkersPoolNew =>
+    exact .inr (.inr (.inr (.inr (.inr (by rw [heff.2.1])))))
   | mutexLock _ =>
     obtain ⟨_, _, _, _, -, -, -, ht, -⟩ := heff
     exact .inr (.inr (.inr (.inr (.inr (by rw [ht])))))

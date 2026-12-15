@@ -95,6 +95,9 @@ def arcStrongCount (k : PureFlatMapKind) (a : Leap.Host.Twin.Arg (PureSite.arcSt
 def arcPtrEqImage : ∀ (a : alloc.sync.Arc flat.Image) (b : alloc.sync.Arc flat.Image), BodyImplementation Leap.Host.Twin.sourceCall (alloc.sync.Arc.ptr_eq alloc.alloc.Global a b) :=
   fun a b => BodyImplementation.read (source := Leap.Host.Twin.sourceCall) PureSite.arcPtrEqImage (a, b)
 
+def checkerPoolNew (nm : Leap.Host.Twin.Arg PureSite.checkerPoolNew) : BodyImplementation Leap.Host.Twin.sourceCall (parse.checkers.pool nm) :=
+  BodyImplementation.read (source := Leap.Host.Twin.sourceCall) PureSite.checkerPoolNew nm
+
 def pagesNew (k : PageRecordKind) : ∀ (img : alloc.sync.Arc flat.Image) (len : Usize), BodyImplementation Leap.Host.Twin.sourceCall (storage.page_cache.Pages.new k.record img len) :=
   fun img len => BodyImplementation.read (source := Leap.Host.Twin.sourceCall) (PureSite.pagesNew k) (img, len)
 

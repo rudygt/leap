@@ -2837,7 +2837,7 @@ private theorem regSite_fineOp_readsWithin {k : PureSite} (hk : regSite k = true
   cases k with
   | vecCapacity vk => cases vk <;> reads_within
   | mapCapacity mk => cases mk <;> reads_within
-  | storeSize | claimRange | claimQueueNew | mappedAligned | arcPtrEqImage
+  | storeSize | claimRange | claimQueueNew | mappedAligned | arcPtrEqImage | checkerPoolNew
   | limitsDeclaring | cancelNever | cancelPoll => reads_within
   | arcGetMut ak => cases ak <;> reads_within
   | arcStrongCount ak => cases ak <;> reads_within

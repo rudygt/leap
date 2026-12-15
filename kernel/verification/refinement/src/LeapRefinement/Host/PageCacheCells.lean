@@ -1595,6 +1595,13 @@ theorem ResidentsHolderNormal.of_siteEffect {p : Nat} {owner : Activation p} {tl
   | bufNew | bufWriteAll | bufFlush | bufSeek | bufStreamPosition | bufIntoInner =>
     obtain ⟨_, -, ht, -⟩ := heff
     exact residentsHolderNormal_of_stdMutexes_eq (by rw [ht]) hs
+  | checkersPoolNew =>
+    have hm := congrArg CellState.stdMutexes heff.2.1; dsimp only at hm
+    intro k id cell own onE hent hhold
+    rw [hm] at hent
+    dsimp only [StdMutexState.allocPrivateIdle] at hent
+    rw [StdMutexState.set_entries_ne (.inl (by intro h; cases h))] at hent
+    exact hs k id cell own onE hent hhold
   | mutexNew m =>
     cases m with
     | idle | staging =>

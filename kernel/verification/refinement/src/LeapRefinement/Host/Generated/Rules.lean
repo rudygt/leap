@@ -130,6 +130,9 @@ def arcStrongCount (k : ArcStrongCountKind) (a : Arg (Site.arcStrongCount k)) : 
 def arcPtrEqImage : ∀ a b, BodyImplementation Leap.Host.Generated.sourceCall (alloc.sync.Arc.ptr_eq (T := flat.Image) alloc.alloc.Global a b) :=
   fun a b => BodyImplementation.read (source := Leap.Host.Generated.sourceCall) Site.arcPtrEqImage (a, b)
 
+def checkersPoolNew (nm : Arg Site.checkersPoolNew) : BodyImplementation Leap.Host.Generated.sourceCall (parse.checkers.pool nm) :=
+  BodyImplementation.read (source := Leap.Host.Generated.sourceCall) Site.checkersPoolNew nm
+
 end Leap.Host.Generated.Rule
 
 check_host_rules Generated within @id Leap.Host.Generated.Site

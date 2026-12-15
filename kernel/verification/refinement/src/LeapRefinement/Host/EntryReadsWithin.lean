@@ -224,7 +224,7 @@ def sessionCoarseSite : PureSite → Bool
   | .nextCheckpoint | .checkersRun | .handleWait | .catchWorker _ | .pagesGet _ => true
   | .stagedCreate | .bufWriteAll | .bufStreamPosition | .bufSeek | .bufFlush | .bufIntoInner
   | .fileSyncAll | .fsRename | .fsRemoveFile | .stagingLockNew | .stagingLock | .stagingUnlock
-  | .arcStrongCount _ | .arcPtrEqImage => false
+  | .arcStrongCount _ | .arcPtrEqImage | .checkerPoolNew => false
 
 /-- Exact coarse keys `Twin.Body.Kernel.parse.Work.run` can read: the two worker `catchWorker` arms plus the
 level-interner `arcGetMut` and `Univ`/`PairUnivU32` `pagesGet` used by `worker_entry` outside the catch. -/
@@ -238,7 +238,7 @@ def workRunCoarseSite : PureSite → Bool
   | .nextCheckpoint | .checkersRun | .handleWait
   | .stagedCreate | .bufWriteAll | .bufStreamPosition | .bufSeek | .bufFlush | .bufIntoInner
   | .fileSyncAll | .fsRename | .fsRemoveFile | .stagingLockNew | .stagingLock | .stagingUnlock
-  | .arcStrongCount _ | .arcPtrEqImage => false
+  | .arcStrongCount _ | .arcPtrEqImage | .checkerPoolNew => false
 
 /-- Coarse keys a `pureCatchRun` body can read: the stateless keys (`keepsReplyState = true`) together with `.pagesGet _`. -/
 def catchCoarseSite : PureSite → Bool
@@ -248,7 +248,7 @@ def catchCoarseSite : PureSite → Bool
   | .nextCheckpoint | .checkersRun | .handleWait | .catchWorker _
   | .stagedCreate | .bufWriteAll | .bufStreamPosition | .bufSeek | .bufFlush | .bufIntoInner
   | .fileSyncAll | .fsRename | .fsRemoveFile | .stagingLockNew | .stagingLock | .stagingUnlock
-  | .arcStrongCount _ | .arcPtrEqImage => false
+  | .arcStrongCount _ | .arcPtrEqImage | .checkerPoolNew => false
 
 /-- Every coarse session entry reads only `sessionCoarseSite` keys. -/
 theorem coarseEntry_sessionSites (c : Call) (args : SessionArgs c) :

@@ -5111,6 +5111,7 @@ private theorem replyOK_noPool_handles
   | arcGetMut h1 h2 => exact ⟨.arcGetMut h1 h2, rfl⟩
   | arcStrongCount => exact ⟨.arcStrongCount, rfl⟩
   | arcPtrEqImage => exact ⟨.arcPtrEqImage, rfl⟩
+  | checkerPoolNew => exact ⟨.checkerPoolNew, rfl⟩
   | pagesNew h => exact ⟨.pagesNew h, rfl⟩
   | pagesGet hsub hdec => exact ⟨.pagesGet hsub hdec, rfl⟩
   | pagesTrim h => exact ⟨.pagesTrim h, rfl⟩

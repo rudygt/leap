@@ -152,7 +152,7 @@ and limits. -/
 def keepsReplyState : PureSite → Bool
   | .vecCapacity _ | .mapCapacity _ | .storeSize | .claimRange | .claimQueueNew | .bufNew | .mappedAligned
   | .stagingLockNew | .stagingLock | .stagingUnlock
-  | .arcGetMut _ | .arcStrongCount _ | .arcPtrEqImage
+  | .arcGetMut _ | .arcStrongCount _ | .arcPtrEqImage | .checkerPoolNew
   | .pagesNew _ | .pagesTrim _ | .pagesShare _ | .pagesRenewed _ | .pagesBytes _ | .pagesIsShared _
   | .limitsDeclaring | .cancelNever | .cancelPoll => true
   | .nextCheckpoint | .checkersRun | .handleWait | .catchWorker _ | .stagedCreate | .bufWriteAll
@@ -195,6 +195,7 @@ theorem fineOp_replyOK_stateless (closures : PureClosures) (owner : Option Input
   case mappedAligned => exact .mappedAligned
   case arcStrongCount => exact .arcStrongCount
   case arcPtrEqImage => exact .arcPtrEqImage
+  case checkerPoolNew => exact .checkerPoolNew
   case pagesBytes => exact .pagesBytes
   case pagesIsShared => exact .pagesIsShared
   case limitsDeclaring => exact .limitsDeclaring

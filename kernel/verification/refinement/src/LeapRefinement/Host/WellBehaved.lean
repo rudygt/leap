@@ -56,7 +56,7 @@ def _root_.Leap.Host.Generated.Site.group : Site → LawGroup
   | .onceLockNew _ _ | .onceLockGetOrInit _ _ | .onceLockGetMut _ | .onceLockGetMutBack _ | .onceLockTake _
   | .mutexNew _ | .mutexLock _ | .mutexUnlock _ | .mutexIntoInner
   | .channelNew _ | .send _ | .recv _ | .senderClone _
-  | .atomicUpdate => .sync
+  | .atomicUpdate | .checkersPoolNew => .sync
   | .localKeyGet | .atomicBoolLoad => .limits
   | .processId | .fileOpen | .fileSyncAll | .fsRename | .bufNew | .bufWriteAll | .bufFlush | .bufSeek
   | .bufStreamPosition | .bufIntoInner | .removeFile => .files

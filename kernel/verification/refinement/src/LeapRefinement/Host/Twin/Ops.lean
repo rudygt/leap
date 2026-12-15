@@ -80,6 +80,7 @@ def fineOp : (k : cutSignature.Site) → cutSignature.Arg k → Body Generated.s
   | .arcStrongCount .flatArtifact, a => Leap.Host.Generated.Body.TwinLower.arcStrongCount_flatArtifact a
   | .arcStrongCount .flatCopies, a => Leap.Host.Generated.Body.TwinLower.arcStrongCount_flatCopies a
   | .arcPtrEqImage, (a, b) => Leap.Host.Generated.Body.TwinLower.arcPtrEqImage a b
+  | .checkerPoolNew, nm => Leap.Host.Generated.Body.TwinLower.checkerPoolNew nm
   | .pagesNew .ArrayU322, (img, len) => Leap.Host.Generated.Body.TwinLower.pagesNew_ArrayU322 img len
   | .pagesNew .PairArcStrU32, (img, len) => Leap.Host.Generated.Body.TwinLower.pagesNew_PairArcStrU32 img len
   | .pagesNew .PairNameKeyU32, (img, len) => Leap.Host.Generated.Body.TwinLower.pagesNew_PairNameKeyU32 img len
@@ -291,6 +292,7 @@ theorem fineOp.recovers : (k : cutSignature.Site) → (a : cutSignature.Arg k) �
   | .arcStrongCount .flatArtifact, a => Leap.Host.Generated.Body.TwinLower.arcStrongCount_flatArtifact.recovers a
   | .arcStrongCount .flatCopies, a => Leap.Host.Generated.Body.TwinLower.arcStrongCount_flatCopies.recovers a
   | .arcPtrEqImage, (a, b) => Leap.Host.Generated.Body.TwinLower.arcPtrEqImage.recovers a b
+  | .checkerPoolNew, nm => Leap.Host.Generated.Body.TwinLower.checkerPoolNew.recovers nm
   | .pagesNew .ArrayU322, (img, len) => Leap.Host.Generated.Body.TwinLower.pagesNew_ArrayU322.recovers img len
   | .pagesNew .PairArcStrU32, (img, len) => Leap.Host.Generated.Body.TwinLower.pagesNew_PairArcStrU32.recovers img len
   | .pagesNew .PairNameKeyU32, (img, len) => Leap.Host.Generated.Body.TwinLower.pagesNew_PairNameKeyU32.recovers img len
@@ -668,5 +670,10 @@ theorem pagesIsShared_fine_PackedNode (p : cutSignature.Arg (PureSite.pagesIsSha
     fineOp (PureSite.pagesIsShared .PackedNode) p =
       (Body.read (σ := Generated.signature) (.arcStrongCount (.cache .PackedNode)) p.cache).bind
         (fun (count : Usize) => Body.lift (ok (decide (count > 1#usize)))) := rfl
+
+/-- `Twin.fineOp .checkerPoolNew` lowers directly to a fine `.checkersPoolNew` read
+(never an accidental lift or `.mutexNew .idle`). -/
+theorem fineOp_checkerPoolNew_eq (nm : String) :
+    fineOp .checkerPoolNew nm = Body.read (σ := Generated.signature) .checkersPoolNew nm := rfl
 
 end Leap.Host.Twin
