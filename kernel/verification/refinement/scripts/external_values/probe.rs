@@ -2986,6 +2986,12 @@ fn small_items() {
     }
 }
 
+// Aeneas disambiguates the method when its name matches the adapter module.
+fn builder_name(prefix: &str, member: &str) -> String {
+    let suffix = if prefix.starts_with(&format!("core.iter.adapters.{member}.")) { "'" } else { "" };
+    format!("{prefix}.{member}{suffix}")
+}
+
 /// A source's `map`, `filter`, `take_while` and `chain` builders through consumption: the adapter each builds, pulled
 /// with its own `next` over the source (`$iter`, the source's Lean iterator), with the callback's operands in order and
 /// a callback failing at an operand.
@@ -2999,7 +3005,7 @@ macro_rules! builders {
         for bad in [u32::MAX, 3, 104] {
             let seen = std::cell::RefCell::new(Vec::new());
             let (got, trace, died) = pull_rust($make.map(|x| { if x == bad { panic!() } seen.borrow_mut().push(x); x + 100 }), k, || seen.borrow().clone());
-            let name = format!("{}.map", $prefix);
+            let name = builder_name($prefix, "map");
             let built = format!("do let it ← {}; let it ← {name} {} (tracedShift {bad}#u32) it []", $build, $insts);
             let next = format!("core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator.next {} (tracedShift {bad}#u32)", $iter);
             guard(&name, format!("returns ({built}; pull ({next}) {} it) (fun (xs, it) => xs == {} && it.f == ({} : List U32))", got.len(), opts32(&got), words(&trace)));
@@ -3012,7 +3018,7 @@ macro_rules! builders {
                 } else {
                     pull_rust($make.take_while(pred), k, || seen.borrow().clone())
                 };
-                let name = format!("{}.{member}", $prefix);
+                let name = builder_name($prefix, member);
                 let adapter = if member == "filter" { "core.iter.adapters.filter.Filter" } else { "core.iter.adapters.take_while.TakeWhile" };
                 let built = format!("do let it ← {}; let it ← {name} {} (tracedLess 5#u32 {bad}#u32) it []", $build, $insts);
                 let next = format!("{adapter}.Insts.CoreIterTraitsIteratorIterator.next {} (tracedLess 5#u32 {bad}#u32)", $iter);
@@ -3021,7 +3027,7 @@ macro_rules! builders {
             }
         }
         let (got, _, _) = pull_rust($make.chain(Script(other.iter().copied().collect())), k + other.len(), Vec::new);
-        let name = format!("{}.chain", $prefix);
+        let name = builder_name($prefix, "chain");
         let built = format!("do let it ← {}; let it ← {name} {} scriptInto it {lother}", $build, $insts);
         let next = format!("core.iter.adapters.chain.Chain.Insts.CoreIterTraitsIteratorIterator.next {} scripted", $iter);
         guard(&name, format!("returns ({built}; pull ({next}) {} it) (fun (xs, _) => xs == {})", got.len(), opts32(&got)));
