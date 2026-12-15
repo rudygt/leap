@@ -7136,6 +7136,285 @@ mod tests {
     }
 
     #[test]
+    fn erased_arguments_keep_their_depth_and_heartbeat_limits() {
+        std::thread::Builder::new()
+            .stack_size(crate::parse::STACK_BYTES)
+            .spawn(check_erased_arguments)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn check_erased_arguments() {
+        // D n := Nat.rec n (fun _ _ => 0) (Nat.add (Nat.rec 0 (fun _ i => i + 1) 128) 1)
+        // The major reduces to a successor. Reading its nested additions
+        // recurses if an enclosing probe disables the iterative operand path.
+        use crate::declaration::{Declaration, Safety, Signature};
+        use crate::env::Hints;
+        use crate::limits::Budget;
+        let mut input = crate::parse::Input::new(std::num::NonZeroUsize::MIN);
+        input
+            .read(include_bytes!("../tests/nat-init-4.35.0.ndjson").as_slice(), None)
+            .unwrap();
+        let nat = input.env.name_map()["Nat"];
+        let nt = input.t.constant(nat, &[]);
+        let zero = input.t.constant(input.env.name_map()["Nat.zero"], &[]);
+        let arrow = input.t.node(Node::Pi(nt, nt));
+        let id = input.env.name("idNat");
+        let hold = input.env.name("D");
+        let arg = input.t.node(Node::Bound(0));
+        let identity = input.t.node(Node::Lam(nt, arg));
+        let level = input.t.succ(0);
+        let rec = input.t.constant(input.env.name_map()["Nat.rec"], &[level]);
+        let motive = input.t.node(Node::Lam(nt, nt));
+        let rec = input.t.app(rec, motive);
+        let add = input.env.name_map()["Nat.add"];
+        let plus = input.t.constant(add, &[]);
+        let one = input.t.node(Node::Nat(BigUint::from(1u32).into()));
+        let count = input.t.node(Node::Nat(BigUint::from(128u32).into()));
+        let inc = input.t.app(plus, arg);
+        let inc = input.t.app(inc, one);
+        let inc = input.t.node(Node::Lam(nt, inc));
+        let inc = input.t.node(Node::Lam(nt, inc));
+        let major = input.t.app(rec, zero);
+        let major = input.t.app(major, inc);
+        let major = input.t.app(major, count);
+        let major = input.t.app(plus, major);
+        let major = input.t.app(major, one);
+        let discard = input.t.node(Node::Lam(nt, zero));
+        let discard = input.t.node(Node::Lam(nt, discard));
+        let gate = input.env.name("gate");
+        input
+            .declare(Declaration::Axiom {
+                signature: Signature {
+                    name: gate,
+                    params: vec![],
+                    ty: nt,
+                },
+                unsafe_: false,
+            })
+            .unwrap();
+        let gate = input.t.constant(gate, &[]);
+        let erased = input.env.name("erase");
+        let ignore = input.t.node(Node::Lam(nt, zero));
+        let ignored = input.t.app(ignore, arg);
+        let erase = input.t.node(Node::Lam(nt, ignored));
+        let e = input.t.constant(erased, &[]);
+        let ex = input.t.app(e, arg);
+        // Keep the native increment chain in the major of D, and in
+        // a minor premise of a recursor stuck on an opaque major.
+        let direct = input.t.app(rec, arg);
+        let direct = input.t.app(direct, discard);
+        let direct = input.t.app(direct, major);
+        let direct = input.t.node(Node::Lam(nt, direct));
+        let nested = input.env.name("nested");
+        let delayed = input.env.name("delayed");
+        let ret = input.t.node(Node::Lam(nt, identity));
+        let num = input.t.node(Node::Nat(BigUint::from(900u32).into()));
+        let mut defs = vec![(id, arrow, identity), (erased, arrow, erase), (hold, arrow, direct)];
+        // The identity steps in delayed cost more than a local probe,
+        // but the argument at their end is discarded by beta reduction.
+        for (name, step, count) in [(nested, discard, major), (delayed, ret, num)] {
+            let sub = input.t.app(rec, ex);
+            let sub = input.t.app(sub, step);
+            let sub = input.t.app(sub, count);
+            let body = input.t.app(rec, sub);
+            let body = input.t.app(body, discard);
+            let body = input.t.app(body, gate);
+            defs.push((name, arrow, input.t.node(Node::Lam(nt, body))));
+        }
+        let fork = input.env.name("fork");
+        let binary = input.t.node(Node::Pi(nt, arrow));
+        input
+            .declare(Declaration::Axiom {
+                signature: Signature {
+                    name: fork,
+                    params: vec![],
+                    ty: binary,
+                },
+                unsafe_: false,
+            })
+            .unwrap();
+        let twice = input.env.name("twice");
+        let n = input.t.node(Node::Bound(1));
+        let body = input.t.app(rec, n);
+        let body = input.t.app(body, discard);
+        let body = input.t.app(body, one);
+        let body = input.t.node(Node::Lam(nt, body));
+        let body = input.t.node(Node::Lam(nt, body));
+        // Drop both uses of the same function without inspecting either.
+        let higher = input.env.name("higher");
+        let fn_ty = input.t.node(Node::Pi(arrow, arrow));
+        let pair = input.t.constant(fork, &[]);
+        let left = input.t.app(n, zero);
+        let right = input.t.app(n, one);
+        let pair = input.t.app(pair, left);
+        let pair = input.t.app(pair, right);
+        let erased_pair = input.t.app(ignore, pair);
+        let lam = input.t.node(Node::Lam(nt, erased_pair));
+        let lam = input.t.node(Node::Lam(arrow, lam));
+        defs.extend([(twice, binary, body), (higher, fn_ty, lam)]);
+        // outer u := fork (u gate) 0
+        // use f z x := fork (f x) (erase z)
+        let outer = input.env.name("outer");
+        let pair = input.t.constant(fork, &[]);
+        let call = input.t.app(arg, gate);
+        let res = input.t.apps(pair, &[call, zero]);
+        let out = input.t.node(Node::Lam(arrow, res));
+        let out_ty = input.t.node(Node::Pi(arrow, nt));
+        let use_fn = input.env.name("useFn");
+        let f = input.t.node(Node::Bound(2));
+        let fx = input.t.app(f, arg);
+        let ez = input.t.app(e, n);
+        let px = input.t.apps(pair, &[fx, ez]);
+        let px = input.t.node(Node::Lam(nt, px));
+        let px = input.t.node(Node::Lam(nt, px));
+        let px = input.t.node(Node::Lam(arrow, px));
+        let use_ty = input.t.node(Node::Pi(arrow, binary));
+        let delay = input.env.name("delay");
+        let constant = input.env.name("constant");
+        let medium = input.env.name("medium");
+        defs.extend([(use_fn, use_ty, px), (outer, out_ty, out)]);
+        for (name, steps) in [(medium, 3000u32), (delay, 30000)] {
+            let count = input.t.node(Node::Nat(BigUint::from(steps).into()));
+            let body = input.t.apps(rec, &[arg, ret, count]);
+            let body = input.t.node(Node::Lam(nt, body));
+            defs.push((name, arrow, body));
+        }
+        let op = input.t.constant(delay, &[]);
+        let at_arg = input.env.name("atArg");
+        let applied = input.t.app(op, arg);
+        let forward = input.t.node(Node::Lam(nt, applied));
+        defs.push((at_arg, arrow, forward));
+        let at_gate = input.t.app(op, gate);
+        let constant_fn = input.t.node(Node::Lam(nt, at_gate));
+        defs.push((constant, arrow, constant_fn));
+        for (name, ty, value) in defs {
+            input
+                .declare(Declaration::Definition {
+                    signature: Signature {
+                        name,
+                        params: vec![],
+                        ty,
+                    },
+                    value,
+                    hints: Hints::Regular(1),
+                    safety: Safety::Safe,
+                })
+                .unwrap();
+        }
+        input.flush().unwrap();
+        let count = input.t.node(Node::Nat(BigUint::from(10_000u32).into()));
+        let slow = input.t.app(rec, arg);
+        let slow = input.t.app(slow, ret);
+        let slow = input.t.app(slow, count);
+        let slow = input.t.node(Node::Lam(nt, slow));
+        for (name, depth, beats) in [
+            (hold, 32, 1_000_000),
+            (hold, 64, 1_000_000),
+            (nested, 32, 1_000_000),
+            (nested, 64, 1_000_000),
+            (delayed, 6400, 10_000),
+            (delayed, 6400, 20_000),
+            (twice, 32, 1_000_000),
+            (twice, 64, 1_000_000),
+            (twice, 6400, 10_000),
+            (twice, 6400, 20_000),
+            (higher, 6400, 10_000),
+            (higher, 6400, 20_000),
+            (outer, 6400, 20_000),
+            (use_fn, 6400, 20_000),
+        ] {
+            for reverse in [false, true] {
+                let mut en = Engine::new(
+                    input.t,
+                    None,
+                    &input.env,
+                    &crate::synthetic::Context::LIVE,
+                    Store::default(),
+                    vec![],
+                    false,
+                    false,
+                );
+                assert!(crate::native::authorized(
+                    &mut en.t,
+                    &input.env,
+                    &crate::synthetic::Context::LIVE,
+                    &mut en.s.native,
+                    add,
+                ));
+                let id = en.named(id, &[]);
+
+                let z = en.eval(ROOT, zero).ok().unwrap();
+                let one = en.nat(BigUint::one());
+                let (x, y) = if name == outer || name == use_fn {
+                    let outer = en.named(outer, &[]);
+                    let use_fn_val = en.named(use_fn, &[]);
+                    let (l, r, u, v) = if name == use_fn {
+                        // The first functions agree, but comparing the discarded
+                        // later arguments would exhaust the declaration budget.
+                        let mut long = z;
+                        for _ in 0..30000 {
+                            long = en.neutral_apply(id, long);
+                        }
+                        (en.named(medium, &[]), id, long, one)
+                    } else {
+                        // atArg and constant agree at gate. Comparing them at
+                        // a fresh variable would force the entire delay.
+                        (en.named(at_arg, &[]), en.named(constant, &[]), z, z)
+                    };
+                    let mut side = |h, t| {
+                        let v = en.neutral_apply(use_fn_val, h);
+                        let u = en.neutral_apply(v, t);
+                        en.neutral_apply(outer, u)
+                    };
+                    (side(l, u), side(r, v))
+                } else {
+                    let f = en.named(name, &[]);
+                    let (long, short) = if name == higher {
+                        (en.eval(ROOT, slow).ok().unwrap(), en.eval(ROOT, ignore).ok().unwrap())
+                    } else {
+                        // Both probes on the same pair must stop before reaching
+                        // the native chain, even with cached head reductions.
+                        let arithmetic = name == twice && depth <= 64;
+                        let mut long = if arithmetic {
+                            en.eval(ROOT, major).ok().unwrap()
+                        } else {
+                            z
+                        };
+                        for _ in 0..if arithmetic { 2100 } else { 10_000 } {
+                            long = en.neutral_apply(id, long);
+                        }
+                        (long, if arithmetic { en.nat(BigUint::from(129u32)) } else { one })
+                    };
+                    let pair = en.named(fork, &[]);
+                    let mut side = |a| {
+                        let p = en.neutral_apply(f, a);
+                        if name != twice && name != higher {
+                            return p;
+                        }
+                        let l = en.neutral_apply(p, z);
+                        let r = en.neutral_apply(p, one);
+                        let q = en.neutral_apply(pair, l);
+                        en.neutral_apply(q, r)
+                    };
+                    (side(long), side(short))
+                };
+                let (x, y) = if reverse { (y, x) } else { (x, y) };
+                en.depth_limit = depth;
+                en.budget = Budget::fixed(beats);
+                assert_eq!(
+                    en.conv(x, y).ok(),
+                    Some(true),
+                    "{} depth={depth} beats={beats} reverse={reverse}",
+                    en.view().name(name)
+                );
+                input.t = en.t;
+            }
+        }
+    }
+
+    #[test]
     fn nested_type_comparison_aborts_an_exhausted_argument_probe() {
         let env = Environment::new();
         let mut en = Engine::new(Terms::new(), None, &env, &crate::synthetic::Context::LIVE, Store::default(), vec![], false, false);
