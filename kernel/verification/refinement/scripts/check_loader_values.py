@@ -36,7 +36,8 @@ def compare_cast(src, dst, words, result):
         lines.append("  rfl")
     else:
         codec = "decode, List.range_succ, List.mapM, List.mapM.loop" if src == "U8" else f"encode, core.num.{src}.to_le_bytes, BitVec.toLEBytes"
-        lines.extend([f"  simp [{codec}, bounded, show {len(result)} ≤ Usize.max by scalar_tac]", "  all_goals rfl"])
+        lines.append(f"  simp [{codec}, bounded, show {len(result)} ≤ Usize.max by scalar_tac]")
+        lines.append("  rfl")
     return "\n".join(lines)
 
 

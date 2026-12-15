@@ -605,7 +605,7 @@ fn texts() {
         guard(
             name,
             format!(
-                "returns ({name} {input}) (fun it => it.iter.i == 0 && it.iter.slice.val == {})",
+                "returns ({name} {input}) (fun it => it.source.i == 0 && it.source.slice.val == {})",
                 bytes(&bytes_iter)
             ),
         );
@@ -1035,7 +1035,7 @@ fn adapters() {
         };
         let name = "alloc.vec.Vec.reserve";
         println!(
-            "{name}\texample (abi : core.mem.size_of U32 = ok {size}#usize) (arch : System.Platform.numBits = 64) : {name} Unit vecOne (UScalar.mk (BitVec.ofNat _ {t})) = {reply} := by simp only [{name}, abi, bind_ok, show vecOne.val.length = 1 from rfl, Usize.max, Usize.numBits, UScalarTy.numBits, UScalar.val, BitVec.toNat_ofNat, arch, show ({size}#usize).bv.toNat = {size} from rfl] <;> norm_num"
+            "{name}\texample (abi : core.mem.size_of U32 = ok {size}#usize) (arch : System.Platform.numBits = 64) : {name} Unit vecOne (UScalar.mk (BitVec.ofNat _ {t})) = {reply} := by simp only [{name}, abi, bind_ok, show vecOne.val.length = 1 from rfl, Usize.max, Usize.numBits, UScalarTy.numBits, UScalar.val, BitVec.toNat_ofNat, arch, show ({size}#usize).bv.toNat = {size} from rfl]; norm_num"
         );
         let name = "smallvec.SmallVec.with_capacity";
         let reply = if t == usize::MAX {
@@ -1050,7 +1050,7 @@ fn adapters() {
             "ok ⟨alloc.vec.Vec.new _⟩"
         };
         println!(
-            "{name}\texample (abi : core.mem.size_of U32 = ok {size}#usize) (arch : System.Platform.numBits = 64) : {name} smallArray (UScalar.mk (BitVec.ofNat _ {t})) = {reply} := by simp only [{name}, abi, bind_ok, Usize.max, Usize.numBits, UScalarTy.numBits, UScalar.val, BitVec.toNat_ofNat, arch, show ({size}#usize).bv.toNat = {size} from rfl] <;> norm_num"
+            "{name}\texample (abi : core.mem.size_of U32 = ok {size}#usize) (arch : System.Platform.numBits = 64) : {name} smallArray (UScalar.mk (BitVec.ofNat _ {t})) = {reply} := by simp only [{name}, abi, bind_ok, Usize.max, Usize.numBits, UScalarTy.numBits, UScalar.val, BitVec.toNat_ofNat, arch, show ({size}#usize).bv.toNat = {size} from rfl]; norm_num"
         );
     }
 }
@@ -1621,7 +1621,8 @@ fn same_entries(m: &str, rust: &HashMap<u32, u32, FxBuildHasher>) -> String {
 
 /// An equation over every hash and hasher-builder instance: the models never consult them.
 fn over_hashes(name: &str, k: &str, claim: String, unfold: &str) {
-    println!("{name}\texample (hash : core.hash.Hash {k}) (builder : core.hash.BuildHasher Unit Unit) : {claim} = true := by simp +decide [{name}, {unfold}KernelModel.FiniteMap.search, borrowSelf, eqById, returns, panics, bind_ok, List.lookup, show 4 ≤ Usize.max by scalar_tac, show 3 ≤ Usize.max by scalar_tac, show 2 < Usize.max by scalar_tac, show 3 < Usize.max by scalar_tac]");
+    let predicate = claim.split_once(' ').unwrap().0;
+    println!("{name}\texample (hash : core.hash.Hash {k}) (builder : core.hash.BuildHasher Unit Unit) : {claim} = true := by simp +decide [{name}, {unfold}KernelModel.FiniteMap.search, bind_ok, {predicate}]");
 }
 
 fn hash_maps() {
@@ -1721,7 +1722,7 @@ fn hash_maps() {
     let mut ck: Vec<_> = cloned.iter().copied().collect();
     ck.sort();
     // The set clone runs the map clone model, which is noncomputable: prove the reply from its spec.
-    println!("{name}\texample : returns ({name} core.clone.CloneU32 cloneUnit cloneUnit {ls}) (fun s => s.map.contents.entries.length == {} && {}) = true := by obtain ⟨out, step, eq, _⟩ := Leap.Refinement.Models.hashMap_clone_spec core.clone.CloneU32 {{ clone := fun x => ok x, clone_from := fun _ source => ok source }} cloneUnit cloneUnit (fun _ => rfl) (fun _ => rfl) ({ls}).map; simp [{name}, step, returns, bind_ok]; simp +decide [eq, List.lookup]",
+    println!("{name}\texample : returns ({name} core.clone.CloneU32 cloneUnit cloneUnit {ls}) (fun s => s.map.contents.entries.length == {} && {}) = true := by obtain ⟨out, step, eq, _⟩ := Leap.Refinement.Models.hashMap_clone_spec core.clone.CloneU32 {{ clone := fun x => ok x, clone_from := fun _ source => ok source }} cloneUnit cloneUnit (fun _ => rfl) (fun _ => rfl) ({ls}).map; simp [{name}, step, returns, bind_ok]; simp +decide [eq]",
         ck.len(), ck.iter().map(|k| format!("(s.map.contents.entries.lookup {k}#u32).isSome")).collect::<Vec<_>>().join(" && "));
     for k in [2u32, 7, 9] {
         let name = "std.collections.hash.set.HashSet.contains";
@@ -1874,9 +1875,12 @@ fn basics() {
     let taken = std::mem::take(&mut slot);
     let name = "core.mem.take";
     guard(name, format!("returns ({name} defaultU32 9#u32) (fun (old, now) => old == {taken}#u32 && now == {slot}#u32)"));
-    let name = "core.mem.drop";
-    std::mem::drop(4u32);
-    guard(name, format!("returns ({name} 4#u32) (· == ())"));
+    fn check_drop<T>(value: T, term: &str) {
+        let name = "core.mem.drop";
+        let () = std::mem::drop(value);
+        guard(name, format!("returns ({name} {term}) (· == ())"));
+    }
+    check_drop(4u32, "4#u32");
     // slices
     for xs in [&[][..], &[5u32][..], &[2, 9, 4][..]] {
         let ls = format!("(Slice.from {} (by scalar_tac))", words(xs));
@@ -2092,7 +2096,7 @@ fn tuples_and_numbers() {
                 let eqs = |n: usize| (0..n).map(|_| format!("(eqFailingAt {bad}#u32)")).collect::<Vec<_>>().join(" ");
                 let ords = |n: usize| (0..n).map(|_| format!("(ordFailingAt {bad}#u32)")).collect::<Vec<_>>().join(" ");
                 let tup = |v: [u32; 5], n: usize| format!("({})", v[..n].iter().map(|x| format!("{x}#u32")).collect::<Vec<_>>().join(", "));
-                let mut emit = |name: &str, insts: String, n: usize, r: Option<bool>| {
+                let emit = |name: &str, insts: String, n: usize, r: Option<bool>| {
                     let call = format!("{name} {insts} {} {}", tup(a, n), tup(b, n));
                     match r {
                         Some(v) => guard(name, format!("returns ({call}) (· == {v})")),
@@ -2384,14 +2388,14 @@ fn remaining_items() {
             let name = "Str.Insts.CoreOpsIndexIndex.index";
             let call = format!("{name} core.ops.range.RangeFromUsize.Insts.CoreSliceIndexSliceIndexStrStr {la} {{ start := {start}#usize }}");
             match panicked(|| <str as std::ops::Index<std::ops::RangeFrom<usize>>>::index(a, start..)) {
-                Some(v) => decided(name, format!("returns ({call}) (· == {})", sbytes(v))),
-                None => decided(name, format!("panics ({call})")),
+                Some(v) => decided(name, "RangeFromUsize", "returns", format!("({call}) (· == {})", sbytes(v))),
+                None => decided(name, "RangeFromUsize", "panics", format!("({call})")),
             }
             for end in 0..=a.len() + 1 {
                 let call = format!("{name} core.ops.range.RangeUsize.Insts.CoreSliceIndexSliceIndexStrStr {la} {{ start := {start}#usize, «end» := {end}#usize }}");
                 match panicked(|| <str as std::ops::Index<std::ops::Range<usize>>>::index(a, start..end)) {
-                    Some(v) => decided(name, format!("returns ({call}) (· == {})", sbytes(v))),
-                    None => decided(name, format!("panics ({call})")),
+                    Some(v) => decided(name, "RangeUsize", "returns", format!("({call}) (· == {})", sbytes(v))),
+                    None => decided(name, "RangeUsize", "panics", format!("({call})")),
                 }
             }
         }
@@ -2405,13 +2409,13 @@ fn remaining_items() {
         *std::sync::Arc::make_mut(&mut a) = 9;
         let name = "alloc.sync.Arc.make_mut";
         // The CloneToUninit dictionary is noncomputable and the model never calls it: prove the reply.
-        println!("{name}\texample : returns ({name} (core.clone.CloneToUninit.Blanket core.clone.CloneU32) alloc.alloc'.Global.Insts.CoreAllocAllocatorClone (alloc.sync.Arc.new 5#u32)) (fun (v, back) => v == {seen}#u32 && back 9#u32 == alloc.sync.Arc.new {}#u32) = true := by simp +decide [{name}, alloc.sync.Arc.new, returns]", *a);
+        println!("{name}\texample : returns ({name} (core.clone.CloneToUninit.Blanket core.clone.CloneU32) alloc.alloc'.Global.Insts.CoreAllocAllocatorClone (alloc.sync.Arc.new 5#u32)) (fun (v, back) => v == {seen}#u32 && back 9#u32 == alloc.sync.Arc.new {}#u32) = true := by decide", *a);
     }
 }
 
 /// A check of a model whose dictionary is noncomputable: decided by kernel reduction instead of compiled code.
-fn decided(name: &str, expression: String) {
-    println!("{name}\texample : ({expression}) = true := by simp +decide [Str.Insts.CoreOpsIndexIndex.index, core.ops.range.RangeFromUsize.Insts.CoreSliceIndexSliceIndexStrStr, core.ops.range.RangeUsize.Insts.CoreSliceIndexSliceIndexStrStr, core.ops.range.RangeFromUsize.Insts.CoreSliceIndexSliceIndexStrStr.index, core.ops.range.RangeUsize.Insts.CoreSliceIndexSliceIndexStrStr.index, StdModel.strGet, StdModel.charBoundary, returns, panics]");
+fn decided(name: &str, range: &str, predicate: &str, args: String) {
+    println!("{name}\texample : ({predicate} {args}) = true := by simp +decide [{name}, core.ops.range.{range}.Insts.CoreSliceIndexSliceIndexStrStr.index, StdModel.strGet, {predicate}]");
 }
 
 /// A `str` as its explicit UTF-8 bytes, for checks proved by `simp`, which cannot evaluate a string literal's bytes.
@@ -2491,16 +2495,16 @@ macro_rules! members {
                 "find" => opt32(it.find(|x| { if *x == bad { panic!() } *x < n })),
                 _ => option(it.position(|x| { if x == bad { panic!() } x < n }), |p| format!("{p}#usize")).replace("none", "(none : Option Usize)"),
             });
-            let call = format!("do let it ← {}; let (r, it) ← {name} {} {cb} it []", $build, $insts);
+            let call = format!("do let it ← {}; {name} {} {cb} it []", $build, $insts);
             match r {
                 Some(v) => {
                     let (rest, died) = tail(&mut it);
-                    guard(&name, format!("returns ({call}; let (xs, _) ← pull ({}) {} it; ok (r, xs)) (fun (r, xs) => r == {v} && xs == {})", $next, rest.len(), opts32(&rest)));
+                    guard(&name, format!("returns (do let (r, it) ← ({call}); let (xs, _) ← pull ({}) {} it; ok (r, xs)) (fun (r, xs) => r == {v} && xs == {})", $next, rest.len(), opts32(&rest)));
                     if died {
-                        guard(&name, format!("panics ({call}; pull ({}) {} it)", $next, rest.len() + 1));
+                        guard(&name, format!("panics (do let (_, it) ← ({call}); pull ({}) {} it)", $next, rest.len() + 1));
                     }
                 }
-                None => guard(&name, format!("panics ({call}; ok r)")),
+                None => guard(&name, format!("panics ({call})")),
             }
         }
         let name = format!("{}.count{}", $prefix, if $label == "default" { ".default" } else { "" });
@@ -2609,7 +2613,7 @@ fn iterator_members_b() {
         }
         // counts
         let name = "alloc.vec.into_iter.IntoIter.Insts.CoreIterTraitsIteratorIterator.count";
-        guard(name, format!("returns ({name} (A := Unit) ({} : alloc.vec.into_iter.IntoIter U32)) (· == {}#usize)", vec32(xs), xs.to_vec().into_iter().count()));
+        guard(name, format!("returns (@{name} U32 Unit ({} : alloc.vec.into_iter.IntoIter U32)) (· == {}#usize)", vec32(xs), xs.to_vec().into_iter().count()));
         let name = "core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.count";
         guard(name, format!("returns (do let it ← core.slice.Slice.iter (Slice.from {lw} (by scalar_tac)); {name} it) (· == {}#usize)", xs.iter().count()));
         let name = "core.iter.adapters.enumerate.Enumerate.Insts.CoreIterTraitsIteratorIteratorPairUsizeClause0_Item.count";
@@ -2683,13 +2687,13 @@ fn iterator_members_b() {
                         "find" => match it.find(|(x, y)| { if *x == bad { panic!() } x + y < n }) { Some((x, y)) => format!("(some ({x}#u32, {y}#u32))"), None => "(none : Option (U32 × U32))".into() },
                         _ => option(it.position(|(x, y)| { if x == bad { panic!() } x + y < n }), |p| format!("{p}#usize")).replace("none", "(none : Option Usize)"),
                     });
-                    let call = format!("do let it ← {build}; let (r, it) ← {name} scripted scripted (pairLess {n}#u32 {bad}#u32) it []");
+                    let call = format!("do let it ← {build}; {name} scripted scripted (pairLess {n}#u32 {bad}#u32) it []");
                     match r {
                         Some(v) => {
                             let rest: Vec<Option<(u32, u32)>> = (0..k).map(|_| it.next()).collect();
-                            guard(&name, format!("returns ({call}; let (xs, _) ← pull ({next}) {k} it; ok (r, xs)) (fun (r, xs) => r == {v} && xs == {})", pairs32(&rest)));
+                            guard(&name, format!("returns (do let (r, it) ← ({call}); let (xs, _) ← pull ({next}) {k} it; ok (r, xs)) (fun (r, xs) => r == {v} && xs == {})", pairs32(&rest)));
                         }
-                        None => guard(&name, format!("panics ({call}; ok r)")),
+                        None => guard(&name, format!("panics ({call})")),
                     }
                 }
             }
@@ -2986,6 +2990,12 @@ fn small_items() {
     }
 }
 
+// Aeneas disambiguates the method when its name matches the adapter module.
+fn builder_name(prefix: &str, member: &str) -> String {
+    let suffix = if prefix.starts_with(&format!("core.iter.adapters.{member}.")) { "'" } else { "" };
+    format!("{prefix}.{member}{suffix}")
+}
+
 /// A source's `map`, `filter`, `take_while` and `chain` builders through consumption: the adapter each builds, pulled
 /// with its own `next` over the source (`$iter`, the source's Lean iterator), with the callback's operands in order and
 /// a callback failing at an operand.
@@ -2999,7 +3009,7 @@ macro_rules! builders {
         for bad in [u32::MAX, 3, 104] {
             let seen = std::cell::RefCell::new(Vec::new());
             let (got, trace, died) = pull_rust($make.map(|x| { if x == bad { panic!() } seen.borrow_mut().push(x); x + 100 }), k, || seen.borrow().clone());
-            let name = format!("{}.map", $prefix);
+            let name = builder_name($prefix, "map");
             let built = format!("do let it ← {}; let it ← {name} {} (tracedShift {bad}#u32) it []", $build, $insts);
             let next = format!("core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator.next {} (tracedShift {bad}#u32)", $iter);
             guard(&name, format!("returns ({built}; pull ({next}) {} it) (fun (xs, it) => xs == {} && it.f == ({} : List U32))", got.len(), opts32(&got), words(&trace)));
@@ -3012,7 +3022,7 @@ macro_rules! builders {
                 } else {
                     pull_rust($make.take_while(pred), k, || seen.borrow().clone())
                 };
-                let name = format!("{}.{member}", $prefix);
+                let name = builder_name($prefix, member);
                 let adapter = if member == "filter" { "core.iter.adapters.filter.Filter" } else { "core.iter.adapters.take_while.TakeWhile" };
                 let built = format!("do let it ← {}; let it ← {name} {} (tracedLess 5#u32 {bad}#u32) it []", $build, $insts);
                 let next = format!("{adapter}.Insts.CoreIterTraitsIteratorIterator.next {} (tracedLess 5#u32 {bad}#u32)", $iter);
@@ -3021,7 +3031,7 @@ macro_rules! builders {
             }
         }
         let (got, _, _) = pull_rust($make.chain(Script(other.iter().copied().collect())), k + other.len(), Vec::new);
-        let name = format!("{}.chain", $prefix);
+        let name = builder_name($prefix, "chain");
         let built = format!("do let it ← {}; let it ← {name} {} scriptInto it {lother}", $build, $insts);
         let next = format!("core.iter.adapters.chain.Chain.Insts.CoreIterTraitsIteratorIterator.next {} scripted", $iter);
         guard(&name, format!("returns ({built}; pull ({next}) {} it) (fun (xs, _) => xs == {})", got.len(), opts32(&got)));
