@@ -1638,7 +1638,7 @@ fn instantiate_params(st: &mut Store, mut ty: Expr, params: &[Expr]) -> Expr {
 impl crate::meta::Meta {
     /// What a kernel query of the terms `roots` needs: the local variables of the current context they reach (in
     /// context order), the universe parameters, and the current declaration's auxiliary declarations they reach.
-    fn kernel_inputs(&mut self, roots: &[Expr]) -> crate::meta::R<(Vec<u32>, Vec<Name>, Vec<Const>)> {
+    pub(crate) fn kernel_inputs(&mut self, roots: &[Expr]) -> crate::meta::R<(Vec<u32>, Vec<Name>, Vec<Const>)> {
         use crate::meta::err;
         let mut xs = self.ctx_fvars(self.lctx);
         let mut locals = rustc_hash::FxHashSet::default();
@@ -1723,6 +1723,30 @@ impl crate::meta::Meta {
             }
         }
         aux.reverse();
+        use crate::meta::aux::Check;
+        aux.retain(|c| self.aux.check(c.name) != Check::Omitted);
+        if aux.iter().any(|c| matches!(self.aux.check(c.name), Check::Staged(_))) {
+            // A query before publication sees the same checked forms as a
+            // dependent addDecl. Keep this probe out of the committed layers.
+            self.select_kernel_branch();
+            let kernel = self.kernel.as_mut().ok_or_else(|| crate::meta::Ex::error("no kernel environment"))?;
+            let pending = self.kernel_pending.iter().map(|&n| self.env.get(&self.st, n)
+                .ok_or_else(|| crate::meta::Ex::error("pending declaration is absent"))).collect::<crate::meta::R<Vec<_>>>()?;
+            let staged: Vec<_> = aux.into_iter().map(|c| {
+                let limit = match self.aux.check(c.name) {
+                    Check::Staged(limit) => limit,
+                    _ => worker::CheckLimit::default(),
+                };
+                (c, limit)
+            }).collect();
+            let refused = kernel.probe_declarations(&mut self.st, &self.env, &pending, &staged, &[], false, &worker::Limits::NONE)
+                .map_err(crate::meta::Ex::error)?;
+            let forms: rustc_hash::FxHashMap<_, _> = refused.iter().map(|r| (r.name(&mut self.st), r.fallback)).collect();
+            aux = staged.into_iter().filter_map(|(c, _)| match forms.get(&c.name) {
+                Some(form) if matches!(self.aux.check(c.name), Check::Staged(_)) => form.replacement(&mut self.st, &c),
+                _ => Some(c),
+            }).collect();
+        }
         Ok((xs, params, aux))
     }
 
@@ -1730,13 +1754,20 @@ impl crate::meta::Meta {
     /// the engine's unifier, and its type as the engine infers it, since the kernel's terms keep no binder names or
     /// binder infos for a type to read back with.
     pub fn check_with_kernel(&mut self, e: Expr) -> crate::meta::R<Expr> {
-        self.kernel_query(&[e], Op::Check)?;
-        self.infer(e)
+        let (_, staged) = self.kernel_query_with_aux(&[e], Op::Check)?;
+        let mut axioms = self.kernel.as_mut().expect("completed kernel query").checked_axioms(&mut self.st, &self.env);
+        axioms.extend(staged.into_iter().filter(|c| matches!(c.kind, Kind::Axiom)
+            && matches!(self.aux.check(c.name), crate::meta::aux::Check::Staged(_))));
+        self.infer_checked(e, &axioms)
     }
 
     /// Lean's `Kernel.whnf`, `Kernel.isDefEq` or `Kernel.check` (`op`) in the current local context: the terms closed
     /// over the locals they reach, let values kept, and a reduct opened over them again.
     pub fn kernel_query(&mut self, terms: &[Expr], op: Op) -> crate::meta::R<Answer> {
+        self.kernel_query_with_aux(terms, op).map(|(answer, _)| answer)
+    }
+
+    fn kernel_query_with_aux(&mut self, terms: &[Expr], op: Op) -> crate::meta::R<(Answer, Vec<Const>)> {
         use crate::meta::{Ex, err};
         let terms: Vec<Expr> = terms.iter().map(|&t| self.instantiate_mvars(t)).collect();
         let (xs, params, aux) = self.kernel_inputs(&terms)?;
@@ -1757,7 +1788,8 @@ impl crate::meta::Meta {
         let result = (|| {
             let pending = self.kernel_pending.iter().map(|&n| self.env.get(&self.st, n).ok_or_else(|| Ex::error("kernel check: pending declaration is absent"))).collect::<crate::meta::R<Vec<_>>>()?;
             if !pending.is_empty() || kernel.has_parked() {
-                kernel.check_tentative(&self.st, &self.env, &pending, &[], false, &crate::kernel::worker::Limits::NONE).map_err(Ex::error)?;
+                kernel.submit(&self.st, &self.env, &pending).map_err(Ex::error)?;
+                self.kernel_pending.clear();
             }
             kernel.query(&mut self.st, &self.env, &params, &aux, &closed, xs.len(), op).map_err(Ex::error)
         })();
@@ -1771,9 +1803,9 @@ impl crate::meta::Meta {
                     };
                 }
                 let fvars: Vec<Expr> = xs.iter().map(|&x| self.st.fvar(x)).collect();
-                Ok(Answer::Whnf(self.st.instantiate_rev(e, &fvars)))
+                Ok((Answer::Whnf(self.st.instantiate_rev(e, &fvars)), aux))
             }
-            answer => Ok(answer),
+            answer => Ok((answer, aux)),
         }
     }
 }

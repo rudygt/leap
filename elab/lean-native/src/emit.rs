@@ -53,6 +53,8 @@ const IMPURE: u32 = std::mem::offset_of!(NativeCtx, impure) as u32;
 const EXPR_APP: u32 = std::mem::offset_of!(NativeCtx, expr_app) as u32;
 const LIVE: u32 = std::mem::offset_of!(NativeCtx, live) as u32;
 const POP_CHECK: u32 = std::mem::offset_of!(NativeCtx, pop_check) as u32;
+const FILE_NAME_PTR: u32 = std::mem::offset_of!(NativeCtx, file_name_ptr) as u32;
+const FILE_NAME_OBSERVED: u32 = std::mem::offset_of!(NativeCtx, file_name_observed) as u32;
 
 /// Code for a runtime that checks reference counts (`rc-check`, [`lean_rt::native::CHECKED`]): the same code, inline
 /// forms, counting and allocation included, with an object's liveness checked before native code changes its count,
@@ -743,6 +745,24 @@ impl Fun<'_> {
         self.phi((&vh, &hit), (&vm, &miss_end))
     }
 
+    /// Mark `NativeCtx::file_name_observed` if the string object `s` is the active tracked `fileName`.
+    fn observe_str(&mut self, s: &str) {
+        let p = self.t();
+        self.line(&format!("{p} = getelementptr i8, ptr %ctx, i64 {FILE_NAME_PTR}"));
+        let tracked = self.t();
+        self.line(&format!("{tracked} = load i64, ptr {p}"));
+        let hit = self.t();
+        self.line(&format!("{hit} = icmp eq i64 {s}, {tracked}"));
+        let (mark, cont) = (self.l(), self.l());
+        self.line(&format!("br i1 {hit}, label %{mark}, label %{cont}"));
+        self.begin(&mark);
+        let op = self.t();
+        self.line(&format!("{op} = getelementptr i8, ptr %ctx, i64 {FILE_NAME_OBSERVED}"));
+        self.line(&format!("store i64 1, ptr {op}"));
+        self.line(&format!("br label %{cont}"));
+        self.begin(&cont);
+    }
+
     /// An inline form on argument words `vs`, calling slot `k` where it does not apply.
     fn inline(&mut self, bi: Bi, k: u32, vs: &[String]) -> String {
         let mask = |bits: u8| if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
@@ -1010,6 +1030,7 @@ impl Fun<'_> {
             Form::BytesSize { string } => {
                 // `lean_byte_array_size`, `lean_string_utf8_byte_size`: the size field, a string's without its
                 // terminator.
+                if string { self.observe_str(&vs[0]); }
                 let n = self.load("i64", &vs[0], if string { layout::STRING_SIZE } else { layout::ARRAY_SIZE });
                 let size = if string {
                     let m = self.t();
@@ -1025,6 +1046,7 @@ impl Fun<'_> {
                 // which the caller's proof keeps within the bytes; a boxed index that is not a small number goes to
                 // the runtime.
                 let (b, p) = (&vs[0], &vs[1]);
+                if string { self.observe_str(b); }
                 let data = if string { layout::STRING_DATA } else { layout::ARRAY_DATA };
                 if usize {
                     let base = self.at(b, data);
@@ -1059,6 +1081,7 @@ impl Fun<'_> {
             Form::StrAtEnd => {
                 // `lean_string_utf8_at_end`: a position past the bytes; one that is not a small number is.
                 let (s, p) = (&vs[0], &vs[1]);
+                self.observe_str(s);
                 let small = self.is_scalar(p);
                 let i = self.unbx(p);
                 let n = self.load("i64", s, layout::STRING_SIZE);
@@ -1076,6 +1099,7 @@ impl Fun<'_> {
                 // `lean_string_utf8_next` and `lean_string_utf8_get` at a small position of an ASCII byte; elsewhere
                 // the runtime.
                 let (s, p) = (&vs[0], &vs[1]);
+                self.observe_str(s);
                 let (inside, byte, slow, done) = (self.l(), self.l(), self.l(), self.l());
                 let small = self.is_scalar(p);
                 self.line(&format!("br i1 {small}, label %{inside}, label %{slow}"));
@@ -1115,6 +1139,8 @@ impl Fun<'_> {
             Form::StrEq => {
                 // `lean_string_eq`: the same object, else strings of the same size and bytes.
                 let (a, b) = (&vs[0], &vs[1]);
+                self.observe_str(a);
+                self.observe_str(b);
                 let (sizes, bytes, done) = (self.l(), self.l(), self.l());
                 let entry = self.cur();
                 let same = self.t();
@@ -2016,7 +2042,10 @@ impl Fun<'_> {
         };
         match bi {
             Bi::ExprMkAppData => return self.expr_mk_app_data(&vs[0], &vs[1]),
-            Bi::NameStr => return helper(self, NAME_NODE, &[&vs[0], &vs[1], "1"]),
+            Bi::NameStr => {
+                self.observe_str(&vs[1]);
+                return helper(self, NAME_NODE, &[&vs[0], &vs[1], "1"]);
+            }
             Bi::NameNum => return helper(self, NAME_NODE, &[&vs[0], &vs[1], "2"]),
             Bi::NameCmp => return self.name_cmp(&vs[0], &vs[1]),
             Bi::NameLt => {

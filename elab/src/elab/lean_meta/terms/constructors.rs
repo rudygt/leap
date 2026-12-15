@@ -266,7 +266,10 @@ fn has_macro_scopes(mut n: Ref<lean::Name>) -> bool {
 }
 
 lean_rt::prim! {
-    fn name_str[C: Core](_rt: H<C>) for lean_rt::overrides::NameStrOverride => (p, s) -> Obj<lean::Name> { Ok(Obj::str(p, s)) }
+    fn name_str[C: Core](rt: H<C>) for lean_rt::overrides::NameStrOverride => (p, s) -> Obj<lean::Name> {
+        rt.observe_str(s.borrow().addr());
+        Ok(Obj::str(p, s))
+    }
 }
 lean_rt::prim! {
     fn name_num[C: Core](_rt: H<C>) for lean_rt::overrides::NameNumOverride => (p, n) -> Obj<lean::Name> { Ok(Obj::num(p, n)) }

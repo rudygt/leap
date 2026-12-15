@@ -725,7 +725,7 @@ impl<C: Core> Elab<C> {
         let Kind::Def { value, .. } = c.kind else { unreachable!("a sparse casesOn is a definition") };
         let Some(Kind::Induct { nparams, nindices, .. }) = self.m.const_kind(ind).cloned() else { unreachable!("an inductive type, as the sparse casesOn's") };
         let (nparams, nindices) = (nparams as usize, nindices as usize);
-        let d = super::decl::AuxDecl { name, lparams: c.lparams, ty: c.ty, value, kind: super::decl::AuxKind::Def(crate::env::Hints::Abbrev), exported: self.aux_export(name, super::decl::AuxKind::Def(crate::env::Hints::Abbrev)), unsafe_: c.unsafe_, partial: false, kernel_replacement: None, all: crate::env::Block::Alone };
+        let d = super::decl::AuxDecl { name, lparams: c.lparams, ty: c.ty, value, kind: super::decl::AuxKind::Def(crate::env::Hints::Abbrev), exported: self.aux_export(name, super::decl::AuxKind::Def(crate::env::Hints::Abbrev)), unsafe_: c.unsafe_, partial: false, check_limit: None, kernel_replacement: None, all: crate::env::Block::Alone };
         self.add_aux_decl(d, None, Some(crate::info::Red::Reducible))?;
         // `mkSparseCasesOn` calls `addDecl` without `compileDecls`; in a realization, `addDecl` forks once more.
         self.fork_on_add(super::decl::AuxKind::Def(crate::env::Hints::Abbrev), false);

@@ -281,9 +281,9 @@ fn trie_root_alter_equals_lean_with_collisions_replacement_and_shared_versions()
                 } else {
                     <lean_rt::overrides::DiscrTreeInsertAuxSimpTheorem as lean_rt::typed::Signature>::NAME
                 };
-                let insert = rt.fns.iter().position(|f| f.name.to_string() == insert_name).unwrap() as u32;
+                let insert = rt.fns.iter().position(|f| f.name().to_string() == insert_name).unwrap() as u32;
                 force_ir(rt, insert);
-                let f = rt.fns.iter().position(|f| f.name.to_string() == alter_name).unwrap() as u32;
+                let f = rt.fns.iter().position(|f| f.name().to_string() == alter_name).unwrap() as u32;
                 force_ir(rt, f);
                 let hash = rt.find_str("Lean.Meta.DiscrTree.Key.hash").unwrap();
 

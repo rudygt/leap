@@ -101,6 +101,28 @@ impl<V> FVarMap<V> {
         }
     }
 
+    #[inline]
+    fn erase_overlay(&mut self, k: Ref<'_, FVarId>)
+    where
+        V: OverlayErase,
+    {
+        let h = lean_rt::name::hash(k);
+        match self.table.find_entry(h, |e| {
+            e.0 == h && (e.1.borrow().same(k) || lean_rt::name::eq(e.1.borrow(), k))
+        }) {
+            Ok(mut occ) => {
+                if occ.get().2.is_fresh() {
+                    occ.remove();
+                } else {
+                    occ.get_mut().2 = V::erased();
+                }
+            }
+            Err(_) => {
+                self.table.insert_unique(h, (h, k.to_owned(), V::erased()), |e| e.0);
+            }
+        }
+    }
+
     pub(super) fn drain(&mut self) -> impl Iterator<Item = (Obj<FVarId>, V)> + '_ {
         self.table.drain().map(|(_, k, v)| (k, v))
     }
@@ -147,10 +169,26 @@ impl FVarSet {
 // Write-back overlay for CompilerM.State.lctx, nextIdx, and Core.State.ngen
 // ---------------------------------------------------------------------------
 
+trait OverlayErase: Sized {
+    fn is_fresh(&self) -> bool;
+    fn erased() -> Self;
+}
+
 enum OverlayEntry<T> {
     Fresh(Obj<T>),
     Updated(Obj<T>),
     Erased,
+}
+
+impl<T> OverlayErase for OverlayEntry<T> {
+    #[inline(always)]
+    fn is_fresh(&self) -> bool {
+        matches!(self, OverlayEntry::Fresh(_))
+    }
+    #[inline(always)]
+    fn erased() -> Self {
+        OverlayEntry::Erased
+    }
 }
 
 fn assoc_upsert_fvar<V>(
@@ -257,24 +295,21 @@ fn apply_overlay_to_fvar_map<V>(
         let mask = old_cap - 1;
         let mut m = map.into_mut();
         m.update_buckets(|mut buckets| {
+            let slice = buckets.make_mut();
             for (ih, k) in erases {
-                let mut removed = false;
-                buckets.update(ih & mask, |bkt| {
-                    let (nb, r) = assoc_erase_fvar(bkt, k.borrow());
-                    removed = r;
-                    nb
-                });
+                let slot = &mut slice[ih & mask];
+                let cur = std::mem::replace(slot, Obj::<AssocList<FVarId, V>>::nil());
+                let (nb, removed) = assoc_erase_fvar(cur, k.borrow());
+                *slot = nb;
                 if removed {
                     size -= 1;
                 }
             }
             for (ih, k, v) in upserts {
-                let mut inserted = false;
-                buckets.update(ih & mask, |bkt| {
-                    let (nb, ins) = assoc_upsert_fvar(bkt, k, v);
-                    inserted = ins;
-                    nb
-                });
+                let slot = &mut slice[ih & mask];
+                let cur = std::mem::replace(slot, Obj::<AssocList<FVarId, V>>::nil());
+                let (nb, inserted) = assoc_upsert_fvar(cur, k, v);
+                *slot = nb;
                 if inserted {
                     size += 1;
                 }
@@ -342,6 +377,10 @@ pub(super) struct LocalContextOverlay<const IMPURE: bool> {
     params: FVarMap<OverlayEntry<LcnfParam>>,
     lets: FVarMap<OverlayEntry<LcnfLetDecl>>,
     funs: FVarMap<OverlayEntry<LcnfFunDecl>>,
+    /// 2-bit monotonic Bloom filter over all FVarIds in `base_lctx.fun_decls` and `self.funs`.
+    fun_bloom: u64,
+    /// 2-bit monotonic Bloom filter over zero-arg FVar-alias LetDecls (`let x := y`) in `base_lctx.let_decls` and `self.lets`.
+    let_alias_bloom: u64,
     pub(super) name_x: Obj<Name>,
     pub(super) name_f: Obj<Name>,
     pub(super) name_y: Obj<Name>,
@@ -349,6 +388,52 @@ pub(super) struct LocalContextOverlay<const IMPURE: bool> {
     erased_expr: Option<Obj<Expr>>,
     any_expr: Option<Obj<Expr>>,
     nat_expr: Option<Obj<Expr>>,
+}
+
+#[inline]
+fn fvar_bloom_bit(fv: Ref<'_, FVarId>) -> u64 {
+    let h = lean_rt::name::hash(fv);
+    (1u64 << (h & 63)) | (1u64 << ((h >> 6) & 63))
+}
+
+fn compute_base_blooms<const IMPURE: bool>(lctx: Ref<'_, LcnfLCtx>) -> (u64, u64) {
+    let f_map = if IMPURE { lctx.fun_decls_impure() } else { lctx.fun_decls_pure() };
+    let mut fun_bloom = 0u64;
+    if f_map.size().small() != Some(0) {
+        let buckets = f_map.buckets();
+        if buckets.len() <= 256 {
+            for i in 0..buckets.len() {
+                let mut list = buckets.get(i).unwrap();
+                while let AssocListView::Cons(c) = list.view() {
+                    fun_bloom |= fvar_bloom_bit(c.key());
+                    list = c.tail();
+                }
+            }
+        } else {
+            fun_bloom = u64::MAX;
+        }
+    }
+    let l_map = if IMPURE { lctx.let_decls_impure() } else { lctx.let_decls_pure() };
+    let mut let_alias_bloom = 0u64;
+    if l_map.size().small() != Some(0) {
+        let buckets = l_map.buckets();
+        if buckets.len() <= 128 {
+            for i in 0..buckets.len() {
+                let mut list = buckets.get(i).unwrap();
+                while let AssocListView::Cons(c) = list.view() {
+                    if let LcnfLetValueView::Fvar(f) = c.value().value().view()
+                        && f.args().len() == 0
+                    {
+                        let_alias_bloom |= fvar_bloom_bit(c.key());
+                    }
+                    list = c.tail();
+                }
+            }
+        } else {
+            let_alias_bloom = u64::MAX;
+        }
+    }
+    (fun_bloom, let_alias_bloom)
 }
 
 impl<const IMPURE: bool> LocalContextOverlay<IMPURE> {
@@ -363,6 +448,7 @@ impl<const IMPURE: bool> LocalContextOverlay<IMPURE> {
         let (ngen_prefix, ngen_idx) = core_st.with_value(rt, |st| {
             Some((st.ngen().name_prefix().to_owned(), st.ngen().idx().to_machine::<u64>()?))
         })?;
+        let (fun_bloom, let_alias_bloom) = compute_base_blooms::<IMPURE>(base_lctx.borrow());
         Some(Self {
             base_lctx: Some(base_lctx),
             ngen_prefix,
@@ -373,6 +459,8 @@ impl<const IMPURE: bool> LocalContextOverlay<IMPURE> {
             params: FVarMap::new(),
             lets: FVarMap::new(),
             funs: FVarMap::new(),
+            fun_bloom,
+            let_alias_bloom,
             name_x: Obj::<Name>::of_str("_x"),
             name_f: Obj::<Name>::of_str("_f"),
             name_y: Obj::<Name>::of_str("_y"),
@@ -397,24 +485,28 @@ impl<const IMPURE: bool> LocalContextOverlay<IMPURE> {
         if !self.reload_ngen(rt, core_st) {
             return false;
         }
+        let (fun_bloom, let_alias_bloom) = compute_base_blooms::<IMPURE>(base_lctx.borrow());
         self.base_lctx = Some(base_lctx);
         self.next_idx = next_idx;
         self.next_idx_dirty = false;
         self.params.clear();
         self.lets.clear();
         self.funs.clear();
+        self.fun_bloom = fun_bloom;
+        self.let_alias_bloom = let_alias_bloom;
         true
     }
 
-    pub(super) fn flush<C: Core>(
+    fn flush_inner<C: Core>(
         &mut self,
         rt: &mut Rt<MetaHost<C>>,
         c_st: Ref<'_, StRef<CompilerMState>>,
         core_st: Ref<'_, StRef<CoreState>>,
+        keep_snapshot: bool,
     ) -> R<()> {
         let lctx_dirty = !self.params.is_empty() || !self.lets.is_empty() || !self.funs.is_empty();
+        self.base_lctx = None;
         if lctx_dirty || self.next_idx_dirty {
-            self.base_lctx = None;
             let new_next = self.next_idx;
             let update_next = self.next_idx_dirty;
             let new_lctx = c_st.modify(rt, |st| {
@@ -453,13 +545,24 @@ impl<const IMPURE: bool> LocalContextOverlay<IMPURE> {
                     });
                 }
                 let out = sm.into_obj();
-                let snapshot = out.borrow().lctx().to_owned();
+                let snapshot = keep_snapshot.then(|| out.borrow().lctx().to_owned());
                 (out, snapshot)
             })?;
-            self.base_lctx = Some(new_lctx);
+            self.base_lctx = new_lctx;
             self.next_idx_dirty = false;
+        } else if keep_snapshot {
+            self.base_lctx = Some(c_st.with_value(rt, |st| st.lctx().to_owned()));
         }
         self.flush_ngen(rt, core_st)
+    }
+
+    pub(super) fn flush<C: Core>(
+        &mut self,
+        rt: &mut Rt<MetaHost<C>>,
+        c_st: Ref<'_, StRef<CompilerMState>>,
+        core_st: Ref<'_, StRef<CoreState>>,
+    ) -> R<()> {
+        self.flush_inner(rt, c_st, core_st, false)
     }
 
     /// [`Self::flush`] before Lean code that updates the state's local context, which [`Self::reload`] reads back
@@ -470,9 +573,7 @@ impl<const IMPURE: bool> LocalContextOverlay<IMPURE> {
         c_st: Ref<'_, StRef<CompilerMState>>,
         core_st: Ref<'_, StRef<CoreState>>,
     ) -> R<()> {
-        self.flush(rt, c_st, core_st)?;
-        self.base_lctx = None;
-        Ok(())
+        self.flush_inner(rt, c_st, core_st, false)
     }
 
     fn flush_ngen<C: Core>(
@@ -587,44 +688,107 @@ impl<const IMPURE: bool> LocalContextOverlay<IMPURE> {
 
     #[inline]
     pub(super) fn find_param(&self, fv: Ref<'_, FVarId>) -> Option<Ref<'_, LcnfParam>> {
-        if let Some(e) = self.params.get(fv) {
+        if !self.params.is_empty()
+            && let Some(e) = self.params.get(fv)
+        {
             return match e {
                 OverlayEntry::Fresh(p) | OverlayEntry::Updated(p) => Some(p.borrow()),
                 OverlayEntry::Erased => None,
             };
         }
         let lctx = self.base();
-        fvar_hashmap_find(if IMPURE { lctx.params_impure() } else { lctx.params_pure() }, fv)
+        let map = if IMPURE { lctx.params_impure() } else { lctx.params_pure() };
+        if map.size().small() == Some(0) {
+            return None;
+        }
+        fvar_hashmap_find(map, fv)
     }
 
     #[inline]
     pub(super) fn find_let(&self, fv: Ref<'_, FVarId>) -> Option<Ref<'_, LcnfLetDecl>> {
-        if let Some(e) = self.lets.get(fv) {
+        if !self.lets.is_empty()
+            && let Some(e) = self.lets.get(fv)
+        {
             return match e {
                 OverlayEntry::Fresh(d) | OverlayEntry::Updated(d) => Some(d.borrow()),
                 OverlayEntry::Erased => None,
             };
         }
         let lctx = self.base();
-        fvar_hashmap_find(if IMPURE { lctx.let_decls_impure() } else { lctx.let_decls_pure() }, fv)
+        let map = if IMPURE { lctx.let_decls_impure() } else { lctx.let_decls_pure() };
+        if map.size().small() == Some(0) {
+            return None;
+        }
+        fvar_hashmap_find(map, fv)
+    }
+
+    #[inline]
+    fn find_fun_raw(&self, fv: Ref<'_, FVarId>) -> Option<Ref<'_, LcnfFunDecl>> {
+        if !self.funs.is_empty()
+            && let Some(e) = self.funs.get(fv)
+        {
+            return match e {
+                OverlayEntry::Fresh(d) | OverlayEntry::Updated(d) => Some(d.borrow()),
+                OverlayEntry::Erased => None,
+            };
+        }
+        let lctx = self.base();
+        let map = if IMPURE { lctx.fun_decls_impure() } else { lctx.fun_decls_pure() };
+        if map.size().small() == Some(0) {
+            return None;
+        }
+        fvar_hashmap_find(map, fv)
     }
 
     #[inline]
     pub(super) fn find_fun(&self, fv: Ref<'_, FVarId>) -> Option<Ref<'_, LcnfFunDecl>> {
-        if let Some(e) = self.funs.get(fv) {
-            return match e {
-                OverlayEntry::Fresh(d) | OverlayEntry::Updated(d) => Some(d.borrow()),
-                OverlayEntry::Erased => None,
-            };
+        let b = fvar_bloom_bit(fv);
+        if (self.fun_bloom & b) != b {
+            return None;
         }
-        let lctx = self.base();
-        fvar_hashmap_find(if IMPURE { lctx.fun_decls_impure() } else { lctx.fun_decls_pure() }, fv)
+        self.find_fun_raw(fv)
+    }
+
+    #[inline]
+    fn find_fun_decl_prime_id<'s>(&'s self, mut fv: Ref<'s, FVarId>) -> Option<Ref<'s, FVarId>> {
+        if self.fun_bloom == 0 {
+            return None;
+        }
+        loop {
+            let b = fvar_bloom_bit(fv);
+            if (self.fun_bloom & b) == b
+                && let Some(fd) = self.find_fun_raw(fv)
+            {
+                return Some(fd.fvar_id());
+            }
+            if (self.let_alias_bloom & b) != b {
+                return None;
+            }
+            if let Some(ld) = self.find_let(fv) {
+                if let LcnfLetValueView::Fvar(f) = ld.value().view()
+                    && f.args().len() == 0
+                {
+                    fv = f.fvar_id();
+                    continue;
+                }
+            }
+            return None;
+        }
     }
 
     fn find_fun_decl_prime<'s>(&'s self, mut fv: Ref<'s, FVarId>) -> Option<Obj<LcnfFunDecl>> {
+        if self.fun_bloom == 0 {
+            return None;
+        }
         loop {
-            if let Some(fd) = self.find_fun(fv) {
+            let b = fvar_bloom_bit(fv);
+            if (self.fun_bloom & b) == b
+                && let Some(fd) = self.find_fun_raw(fv)
+            {
                 return Some(fd.to_owned());
+            }
+            if (self.let_alias_bloom & b) != b {
+                return None;
             }
             if let Some(ld) = self.find_let(fv) {
                 if let LcnfLetValueView::Fvar(f) = ld.value().view()
@@ -687,13 +851,31 @@ impl<const IMPURE: bool> LocalContextOverlay<IMPURE> {
 
     #[inline]
     pub(super) fn add_let_fresh(&mut self, d: Obj<LcnfLetDecl>) {
-        let fv = d.borrow().fvar_id().to_owned();
+        let fv = {
+            let dr = d.borrow();
+            let fvr = dr.fvar_id();
+            if let LcnfLetValueView::Fvar(f) = dr.value().view()
+                && f.args().len() == 0
+            {
+                self.let_alias_bloom |= fvar_bloom_bit(fvr);
+            }
+            fvr.to_owned()
+        };
         self.lets.insert(fv, OverlayEntry::Fresh(d));
     }
 
     #[inline]
     pub(super) fn add_let_update(&mut self, d: Obj<LcnfLetDecl>) {
-        let fv = d.borrow().fvar_id().to_owned();
+        let fv = {
+            let dr = d.borrow();
+            let fvr = dr.fvar_id();
+            if let LcnfLetValueView::Fvar(f) = dr.value().view()
+                && f.args().len() == 0
+            {
+                self.let_alias_bloom |= fvar_bloom_bit(fvr);
+            }
+            fvr.to_owned()
+        };
         if let Some(entry) = self.lets.get_mut(fv.borrow()) {
             match entry {
                 OverlayEntry::Fresh(old) => *old = d,
@@ -707,12 +889,14 @@ impl<const IMPURE: bool> LocalContextOverlay<IMPURE> {
     #[inline]
     pub(super) fn add_fun_fresh(&mut self, d: Obj<LcnfFunDecl>) {
         let fv = d.borrow().fvar_id().to_owned();
+        self.fun_bloom |= fvar_bloom_bit(fv.borrow());
         self.funs.insert(fv, OverlayEntry::Fresh(d));
     }
 
     #[inline]
     pub(super) fn add_fun_update(&mut self, d: Obj<LcnfFunDecl>) {
         let fv = d.borrow().fvar_id().to_owned();
+        self.fun_bloom |= fvar_bloom_bit(fv.borrow());
         if let Some(entry) = self.funs.get_mut(fv.borrow()) {
             match entry {
                 OverlayEntry::Fresh(old) => *old = d,
@@ -725,29 +909,17 @@ impl<const IMPURE: bool> LocalContextOverlay<IMPURE> {
 
     #[inline]
     pub(super) fn erase_param_id(&mut self, fv: Ref<'_, FVarId>) {
-        if let Some(OverlayEntry::Fresh(_)) = self.params.get(fv) {
-            self.params.remove(fv);
-            return;
-        }
-        self.params.insert(fv.to_owned(), OverlayEntry::Erased);
+        self.params.erase_overlay(fv);
     }
 
     #[inline]
     pub(super) fn erase_let_id(&mut self, fv: Ref<'_, FVarId>) {
-        if let Some(OverlayEntry::Fresh(_)) = self.lets.get(fv) {
-            self.lets.remove(fv);
-            return;
-        }
-        self.lets.insert(fv.to_owned(), OverlayEntry::Erased);
+        self.lets.erase_overlay(fv);
     }
 
     #[inline]
     fn erase_fun_id(&mut self, fv: Ref<'_, FVarId>) {
-        if let Some(OverlayEntry::Fresh(_)) = self.funs.get(fv) {
-            self.funs.remove(fv);
-            return;
-        }
-        self.funs.insert(fv.to_owned(), OverlayEntry::Erased);
+        self.funs.erase_overlay(fv);
     }
 
     fn erase_params(&mut self, ps: Ref<'_, Array<LcnfParam>>) {
@@ -1552,6 +1724,11 @@ fn unwrap_est<T>(res: Obj<EstOut<Any, Any, T>>) -> SimpR<Obj<T>> {
     }
 }
 
+enum IntrSubst {
+    Fvar(Obj<FVarId>),
+    Arg(Obj<LcnfArg>),
+}
+
 struct SimpRunner<'a> {
     c_ctx: Ref<'a, LcnfCompilerContext>,
     c_st: Ref<'a, StRef<CompilerMState>>,
@@ -1559,6 +1736,7 @@ struct SimpRunner<'a> {
     core_st: Ref<'a, StRef<CoreState>>,
     env: Obj<Any>,
     folders: Obj<SMap<Name, Any>>,
+    builtin_only_folders: bool,
     phase: u8,
     small_threshold: u64,
     max_rec_inline_if_reduce: u64,
@@ -1569,6 +1747,8 @@ struct SimpRunner<'a> {
     inline_defs: bool,
     implemented_by: bool,
     overlay: PureOverlay,
+    orig_c_st: Option<Obj<CompilerMState>>,
+    orig_core_st: Option<Obj<CoreState>>,
     subst: FVarMap<Obj<LcnfArg>>,
     used: FVarSet,
     binder_renaming: FVarMap<Obj<Name>>,
@@ -1576,7 +1756,7 @@ struct SimpRunner<'a> {
     discr_ctor: FVarMap<RustCtorInfo>,
     ctor_discr: Vec<(Obj<Expr>, Obj<FVarId>)>,
     inline_stack_occs: FVarMap<u64>,
-    intr_sub: FVarMap<Obj<LcnfArg>>,
+    intr_sub: FVarMap<IntrSubst>,
     expr_memo: FxHashMap<ObjId, Obj<Expr>>,
     simplified: bool,
 }
@@ -1598,6 +1778,67 @@ impl<'a> SimpRunner<'a> {
         self.simplified = true;
     }
 
+    /// Fast pre-check for `ConstantFold.builtinFolders` that avoids `flush_and_reload`
+    /// (and pinning `orig_c_st`) on the >95% of arithmetic/relation/conversion ops whose
+    /// arguments are distinct non-literal variables.
+    fn can_builtin_folder_fire(&self, name: Ref<'_, Name>, args: Ref<'_, Array<LcnfArg>>) -> bool {
+        fn is_name_1(n: Ref<'_, Name>, a: &str) -> bool {
+            match n.view() {
+                NameView::Str(s) => s.str().bytes() == a.as_bytes() && matches!(s.pre().view(), NameView::Anonymous),
+                _ => false,
+            }
+        }
+        fn is_name_2(n: Ref<'_, Name>, a: &str, b: &str) -> bool {
+            match n.view() {
+                NameView::Str(s) => s.str().bytes() == b.as_bytes() && is_name_1(s.pre(), a),
+                _ => false,
+            }
+        }
+        if is_name_1(name, "getObjTagNat") {
+            return true;
+        }
+        let is_list_to_array = is_name_2(name, "List", "toArray");
+        let is_task_get = is_name_2(name, "Task", "get");
+        let mut fvars: SmallVec<[Ref<'_, FVarId>; 4]> = SmallVec::new();
+        for i in 0..args.len() {
+            if let LcnfArgView::Fvar(f) = args.get(i).unwrap().view() {
+                let fv = f.fvar_id();
+                if !is_list_to_array && !is_task_get {
+                    for &prev in &fvars {
+                        if prev.same(fv) || lean_rt::name::eq(prev, fv) {
+                            return true;
+                        }
+                    }
+                }
+                fvars.push(fv);
+                if let Some(let_decl) = self.overlay.find_let(fv) {
+                    match let_decl.value().view() {
+                        LcnfLetValueView::Lit(_) if !is_list_to_array && !is_task_get => return true,
+                        LcnfLetValueView::Const(c) => {
+                            let cn = c.decl_name();
+                            if is_list_to_array {
+                                if is_name_2(cn, "List", "nil") || is_name_2(cn, "List", "cons") {
+                                    return true;
+                                }
+                            } else if is_task_get {
+                                if is_name_2(cn, "Task", "pure") {
+                                    return true;
+                                }
+                            } else if is_name_2(cn, "Bool", "true")
+                                || is_name_2(cn, "Bool", "false")
+                                || is_name_2(cn, "Char", "ofNat")
+                            {
+                                return true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn flush_and_reload<C: Core, T>(
         &mut self,
         rt: &mut Rt<MetaHost<C>>,
@@ -1609,6 +1850,10 @@ impl<'a> SimpRunner<'a> {
             Ref<'a, StRef<CoreState>>,
         ) -> SimpR<T>,
     ) -> SimpR<T> {
+        if self.orig_c_st.is_none() {
+            self.orig_c_st = Some(self.c_st.with_value(rt, |st| st.to_owned()));
+            self.orig_core_st = Some(self.core_st.with_value(rt, |st| st.to_owned()));
+        }
         self.overlay.flush_for_lean(rt, self.c_st, self.core_st)?;
         let out = f(rt, self.c_ctx, self.c_st, self.core_ctx, self.core_st);
         if !self.overlay.reload(rt, self.c_st, self.core_st) {
@@ -1640,10 +1885,11 @@ impl<'a> SimpRunner<'a> {
         }
     }
 
+    #[inline]
     fn add_arg_occ(&mut self, arg: Ref<'_, LcnfArg>) {
         if let LcnfArgView::Fvar(f) = arg.view() {
-            if let Some(fd) = self.overlay.find_fun_decl_prime(f.fvar_id()) {
-                self.add_fun_ho_occ(fd.borrow().fvar_id());
+            if let Some(fv) = self.overlay.find_fun_decl_prime_id(f.fvar_id()).map(|x| x.to_owned()) {
+                self.add_fun_ho_occ(fv.borrow());
             }
         }
     }
@@ -1661,8 +1907,8 @@ impl<'a> SimpRunner<'a> {
                             }
                         }
                         LcnfLetValueView::Fvar(x) => {
-                            if let Some(fd) = self.overlay.find_fun_decl_prime(x.fvar_id()) {
-                                self.add_fun_occ(fd.borrow().fvar_id());
+                            if let Some(fv) = self.overlay.find_fun_decl_prime_id(x.fvar_id()).map(|y| y.to_owned()) {
+                                self.add_fun_occ(fv.borrow());
                                 for a in x.args().iter() {
                                     self.add_arg_occ(a);
                                 }
@@ -1962,23 +2208,69 @@ impl<'a> SimpRunner<'a> {
         }
     }
 
+    fn norm_arg_if_changed<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, arg: Ref<'_, LcnfArg>) -> R<Option<Obj<LcnfArg>>> {
+        match arg.view() {
+            LcnfArgView::Erased => Ok(None),
+            LcnfArgView::Fvar(f) => {
+                let Some(first) = self.subst.get(f.fvar_id()) else {
+                    return Ok(None);
+                };
+                if first.borrow().same(arg) {
+                    return Ok(None);
+                }
+                let mut cur = first.borrow();
+                loop {
+                    let next = match cur.view() {
+                        LcnfArgView::Fvar(ff) => self.subst.get(ff.fvar_id()),
+                        _ => return Ok(Some(cur.to_owned())),
+                    };
+                    match next {
+                        None => return Ok(Some(cur.to_owned())),
+                        Some(n) => {
+                            let nr = n.borrow();
+                            if nr.same(cur) {
+                                return Ok(Some(cur.to_owned()));
+                            }
+                            cur = nr;
+                        }
+                    }
+                }
+            }
+            LcnfArgView::Type(t) => {
+                let ne = self.norm_expr(rt, t.expr())?;
+                if ne.borrow().same(t.expr()) {
+                    Ok(None)
+                } else {
+                    Ok(Some(Obj::<LcnfArg>::type_(ne)))
+                }
+            }
+        }
+    }
+
     fn norm_args<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, args: Ref<'_, Array<LcnfArg>>) -> R<Obj<Array<LcnfArg>>> {
-        if self.subst.is_empty() || args.len() == 0 {
+        let len = args.len();
+        if self.subst.is_empty() || len == 0 {
             return Ok(args.to_owned());
         }
-        let mut out: SmallVec<[Obj<LcnfArg>; 8]> = SmallVec::with_capacity(args.len());
-        let mut changed = false;
-        for a in args.iter() {
-            let na = self.norm_arg(rt, a)?;
-            if !na.borrow().same(a) {
-                changed = true;
+        let mut out: Option<SmallVec<[Obj<LcnfArg>; 8]>> = None;
+        for i in 0..len {
+            let a = args.get(i).unwrap();
+            if let Some(na) = self.norm_arg_if_changed(rt, a)? {
+                let vec = out.get_or_insert_with(|| {
+                    let mut v = SmallVec::with_capacity(len);
+                    for j in 0..i {
+                        v.push(args.get(j).unwrap().to_owned());
+                    }
+                    v
+                });
+                vec.push(na);
+            } else if let Some(vec) = out.as_mut() {
+                vec.push(a.to_owned());
             }
-            out.push(na);
         }
-        if !changed {
-            Ok(args.to_owned())
-        } else {
-            Ok(Obj::array_of(out.into_iter()))
+        match out {
+            None => Ok(args.to_owned()),
+            Some(vec) => Ok(Obj::array_of(vec.into_iter())),
         }
     }
 
@@ -2263,7 +2555,7 @@ impl<'a> SimpRunner<'a> {
     fn intr_expr_go_app<C: Core>(
         &mut self,
         rt: &mut Rt<MetaHost<C>>,
-        sub: &FVarMap<Obj<LcnfArg>>,
+        sub: &FVarMap<IntrSubst>,
         memo: &mut FxHashMap<ObjId, Obj<Expr>>,
         e: Ref<'_, Expr>,
     ) -> R<Obj<Expr>> {
@@ -2286,7 +2578,7 @@ impl<'a> SimpRunner<'a> {
     fn intr_expr_go_rec<C: Core>(
         &mut self,
         rt: &mut Rt<MetaHost<C>>,
-        sub: &FVarMap<Obj<LcnfArg>>,
+        sub: &FVarMap<IntrSubst>,
         memo: &mut FxHashMap<ObjId, Obj<Expr>>,
         e: Ref<'_, Expr>,
     ) -> R<Obj<Expr>> {
@@ -2301,7 +2593,19 @@ impl<'a> SimpRunner<'a> {
             ExprView::Fvar(x) => {
                 let fv = x.fvar_id(rt)?;
                 return match sub.get(fv) {
-                    Some(arg) => match arg.borrow().view() {
+                    Some(IntrSubst::Fvar(fv2_obj)) => {
+                        let fv2 = fv2_obj.borrow();
+                        if self.overlay.find_param(fv2).is_some() {
+                            if fv2.same(fv) {
+                                Ok(e.to_owned())
+                            } else {
+                                Ok(terms::mk_fvar(fv2.to_owned()))
+                            }
+                        } else {
+                            self.overlay.any_expr(rt)
+                        }
+                    }
+                    Some(IntrSubst::Arg(arg)) => match arg.borrow().view() {
                         LcnfArgView::Fvar(f2) => {
                             let fv2 = f2.fvar_id();
                             if self.overlay.find_param(fv2).is_some() {
@@ -2381,7 +2685,7 @@ impl<'a> SimpRunner<'a> {
     fn intr_expr_go<C: Core>(
         &mut self,
         rt: &mut Rt<MetaHost<C>>,
-        sub: &FVarMap<Obj<LcnfArg>>,
+        sub: &FVarMap<IntrSubst>,
         e: Ref<'_, Expr>,
     ) -> R<Obj<Expr>> {
         if sub.is_empty() || !has_fvar(rt, e)? {
@@ -2395,10 +2699,11 @@ impl<'a> SimpRunner<'a> {
     }
 
     #[inline]
-    fn intr_fvar<'b>(sub: &'b FVarMap<Obj<LcnfArg>>, fv: Ref<'b, FVarId>) -> Option<Ref<'b, FVarId>> {
+    fn intr_fvar<'b>(sub: &'b FVarMap<IntrSubst>, fv: Ref<'b, FVarId>) -> Option<Ref<'b, FVarId>> {
         match sub.get(fv) {
             None => Some(fv),
-            Some(arg) => match arg.borrow().view() {
+            Some(IntrSubst::Fvar(fv2)) => Some(fv2.borrow()),
+            Some(IntrSubst::Arg(arg)) => match arg.borrow().view() {
                 LcnfArgView::Fvar(f2) => Some(f2.fvar_id()),
                 LcnfArgView::Erased | LcnfArgView::Type(_) => None,
             },
@@ -2408,13 +2713,14 @@ impl<'a> SimpRunner<'a> {
     fn intr_arg<C: Core>(
         &mut self,
         rt: &mut Rt<MetaHost<C>>,
-        sub: &FVarMap<Obj<LcnfArg>>,
+        sub: &FVarMap<IntrSubst>,
         memo: &mut FxHashMap<ObjId, Obj<Expr>>,
         arg: Ref<'_, LcnfArg>,
     ) -> R<Obj<LcnfArg>> {
         match arg.view() {
             LcnfArgView::Fvar(f) => match sub.get(f.fvar_id()) {
-                Some(a) => Ok(a.clone()),
+                Some(IntrSubst::Fvar(fv2)) => Ok(Obj::<LcnfArg>::fvar(fv2.clone())),
+                Some(IntrSubst::Arg(a)) => Ok(a.clone()),
                 None => Ok(arg.to_owned()),
             },
             LcnfArgView::Type(t) => {
@@ -2432,7 +2738,7 @@ impl<'a> SimpRunner<'a> {
     fn intr_args<C: Core>(
         &mut self,
         rt: &mut Rt<MetaHost<C>>,
-        sub: &FVarMap<Obj<LcnfArg>>,
+        sub: &FVarMap<IntrSubst>,
         memo: &mut FxHashMap<ObjId, Obj<Expr>>,
         args: Ref<'_, Array<LcnfArg>>,
     ) -> R<Obj<Array<LcnfArg>>> {
@@ -2458,7 +2764,7 @@ impl<'a> SimpRunner<'a> {
     fn intr_let_value<C: Core>(
         &mut self,
         rt: &mut Rt<MetaHost<C>>,
-        sub: &FVarMap<Obj<LcnfArg>>,
+        sub: &FVarMap<IntrSubst>,
         memo: &mut FxHashMap<ObjId, Obj<Expr>>,
         v: Ref<'_, LcnfLetValue>,
     ) -> R<Obj<LcnfLetValue>> {
@@ -2507,14 +2813,14 @@ impl<'a> SimpRunner<'a> {
     fn intr_param<C: Core>(
         &mut self,
         rt: &mut Rt<MetaHost<C>>,
-        sub: &mut FVarMap<Obj<LcnfArg>>,
+        sub: &mut FVarMap<IntrSubst>,
         memo: &mut FxHashMap<ObjId, Obj<Expr>>,
         p: Ref<'_, LcnfParam>,
     ) -> R<Obj<LcnfParam>> {
         let binder_name = self.internalize_binder_name(p.binder_name());
         let ty = self.intr_expr_go_rec(rt, sub, memo, p.type_())?;
         let new_fv = self.overlay.mk_fresh_fvar_id();
-        sub.insert(p.fvar_id().to_owned(), Obj::<LcnfArg>::fvar(new_fv.clone()));
+        sub.insert(p.fvar_id().to_owned(), IntrSubst::Fvar(new_fv.clone()));
         let np = Obj::<LcnfParam>::new(new_fv, binder_name, ty, p.borrow());
         self.overlay.add_param_fresh(np.clone());
         Ok(np)
@@ -2523,7 +2829,7 @@ impl<'a> SimpRunner<'a> {
     fn intr_let_decl<C: Core>(
         &mut self,
         rt: &mut Rt<MetaHost<C>>,
-        sub: &mut FVarMap<Obj<LcnfArg>>,
+        sub: &mut FVarMap<IntrSubst>,
         memo: &mut FxHashMap<ObjId, Obj<Expr>>,
         d: Ref<'_, LcnfLetDecl>,
     ) -> R<Obj<LcnfLetDecl>> {
@@ -2531,7 +2837,7 @@ impl<'a> SimpRunner<'a> {
         let ty = self.intr_expr_go_rec(rt, sub, memo, d.type_())?;
         let val = self.intr_let_value(rt, sub, memo, d.value())?;
         let new_fv = self.overlay.mk_fresh_fvar_id();
-        sub.insert(d.fvar_id().to_owned(), Obj::<LcnfArg>::fvar(new_fv.clone()));
+        sub.insert(d.fvar_id().to_owned(), IntrSubst::Fvar(new_fv.clone()));
         let nd = Obj::<LcnfLetDecl>::new(new_fv, binder_name, ty, val);
         self.overlay.add_let_fresh(nd.clone());
         Ok(nd)
@@ -2540,7 +2846,7 @@ impl<'a> SimpRunner<'a> {
     fn intr_fun_decl<C: Core>(
         &mut self,
         rt: &mut Rt<MetaHost<C>>,
-        sub: &mut FVarMap<Obj<LcnfArg>>,
+        sub: &mut FVarMap<IntrSubst>,
         memo: &mut FxHashMap<ObjId, Obj<Expr>>,
         d: Ref<'_, LcnfFunDecl>,
     ) -> R<Obj<LcnfFunDecl>> {
@@ -2552,7 +2858,7 @@ impl<'a> SimpRunner<'a> {
         }
         let val = self.intr_code_with_memo(rt, sub, memo, d.value())?;
         let new_fv = self.overlay.mk_fresh_fvar_id();
-        sub.insert(d.fvar_id().to_owned(), Obj::<LcnfArg>::fvar(new_fv.clone()));
+        sub.insert(d.fvar_id().to_owned(), IntrSubst::Fvar(new_fv.clone()));
         let nd = Obj::<LcnfFunDecl>::new(
             new_fv,
             binder_name,
@@ -2567,7 +2873,7 @@ impl<'a> SimpRunner<'a> {
     fn intr_code_with_memo<C: Core>(
         &mut self,
         rt: &mut Rt<MetaHost<C>>,
-        sub: &mut FVarMap<Obj<LcnfArg>>,
+        sub: &mut FVarMap<IntrSubst>,
         memo: &mut FxHashMap<ObjId, Obj<Expr>>,
         root: Ref<'_, LcnfCode>,
     ) -> R<Obj<LcnfCode>> {
@@ -2668,7 +2974,7 @@ impl<'a> SimpRunner<'a> {
     fn intr_code<C: Core>(
         &mut self,
         rt: &mut Rt<MetaHost<C>>,
-        sub: &mut FVarMap<Obj<LcnfArg>>,
+        sub: &mut FVarMap<IntrSubst>,
         root: Ref<'_, LcnfCode>,
     ) -> R<Obj<LcnfCode>> {
         let mut memo = std::mem::take(&mut self.expr_memo);
@@ -2689,7 +2995,7 @@ impl<'a> SimpRunner<'a> {
         let mut sub = std::mem::take(&mut self.intr_sub);
         sub.clear();
         for (p, a) in params.iter().zip(args.iter()) {
-            sub.insert(p.fvar_id().to_owned(), a.clone());
+            sub.insert(p.fvar_id().to_owned(), IntrSubst::Arg(a.clone()));
         }
         let res = self.intr_code(rt, &mut sub, code);
         self.intr_sub = sub;
@@ -2936,18 +3242,13 @@ impl<'a> SimpRunner<'a> {
         };
         let decl_name = c.decl_name();
         let args = c.args();
-        let target_opt = if self.phase == 0 {
-            env::compiler::lookup_base_decl_in_env(rt, self.env.borrow(), decl_name)?
-        } else {
-            env::compiler::lookup_mono_decl_in_env(rt, self.env.borrow(), decl_name)?
-        };
-        let Some(target_opt) = target_opt else {
+        let Some(meta_opt) = env::compiler::lookup_decl_meta_in_env(rt, self.env.borrow(), decl_name, self.phase)? else {
             return Err(SimpErr::BailToLean);
         };
-        let Some(target_decl) = target_opt.borrow().get() else {
+        let Some((target_arity, _, _)) = meta_opt else {
             return Ok(None);
         };
-        if target_decl.to_signature().params().len() <= args.len() {
+        if target_arity <= args.len() {
             return Ok(None);
         }
         let Some(const_ty_opt) = env::const_type_in_env(rt, self.env.borrow(), decl_name)? else {
@@ -3038,15 +3339,24 @@ impl<'a> SimpRunner<'a> {
                 let cached = if let Some(entry) = env::simp_decl_cache_get(rt, decl_name) {
                     entry
                 } else {
-                    let decl_opt = if self.phase == 0 {
-                        env::compiler::lookup_base_decl_in_env(rt, self.env.borrow(), decl_name)?
-                    } else {
-                        env::compiler::lookup_mono_decl_in_env(rt, self.env.borrow(), decl_name)?
-                    };
-                    let Some(decl_opt) = decl_opt else {
+                    let Some(decl_opt) = env::compiler::lookup_decl_for_inline_in_env(
+                        rt,
+                        self.env.borrow(),
+                        decl_name,
+                        self.phase,
+                        self.small_threshold,
+                        must_inline,
+                    )? else {
                         return Err(SimpErr::BailToLean);
                     };
-                    let entry = match decl_opt.borrow().get() {
+                    if decl_opt.is_none() {
+                        if !must_inline {
+                            return Ok(None);
+                        }
+                        env::simp_decl_cache_insert(rt, decl_name.to_owned(), env::SimpDeclCacheEntry::None);
+                        return Ok(None);
+                    }
+                    let entry = match decl_opt.as_ref().map(|d| d.borrow()) {
                         Some(decl) => match decl.value().view() {
                             LcnfDeclValueView::Code(code_wrap) => {
                                 let code = code_wrap.code();
@@ -3709,13 +4019,13 @@ impl<'a> SimpRunner<'a> {
         rt: &mut Rt<MetaHost<C>>,
         info: &InlineCandidate,
     ) -> SimpR<Obj<LcnfFunDecl>> {
-        let mut sub: FVarMap<Obj<LcnfArg>> = FVarMap::new();
+        let mut sub: FVarMap<IntrSubst> = FVarMap::new();
         let params = info.params.borrow();
         let args = info.args.borrow();
         for i in 0..args.len() {
             sub.insert(
                 params.get(i).unwrap().fvar_id().to_owned(),
-                args.get(i).unwrap().to_owned(),
+                IntrSubst::Arg(args.get(i).unwrap().to_owned()),
             );
         }
         let mut params_new: SmallVec<[Obj<LcnfParam>; 8]> = SmallVec::with_capacity(params.len() - args.len());
@@ -3723,7 +4033,7 @@ impl<'a> SimpRunner<'a> {
             let p = params.get(i).unwrap();
             let nty = self.intr_expr_go(rt, &sub, p.type_())?;
             let np = self.overlay.mk_aux_param(nty, false);
-            sub.insert(p.fvar_id().to_owned(), Obj::<LcnfArg>::fvar(np.borrow().fvar_id().to_owned()));
+            sub.insert(p.fvar_id().to_owned(), IntrSubst::Fvar(np.borrow().fvar_id().to_owned()));
             params_new.push(np);
         }
         let code = self.intr_code(rt, &mut sub, info.value.borrow())?;
@@ -3746,19 +4056,9 @@ impl<'a> SimpRunner<'a> {
                 let prev = self.inline_stack_occs.get(dn).copied();
                 let num_occs = prev.unwrap_or(0) + 1;
                 if info.recursive {
-                    let decl_opt = if self.phase == 0 {
-                        env::compiler::lookup_base_decl_in_env(rt, self.env.borrow(), dn)?
-                    } else {
-                        env::compiler::lookup_mono_decl_in_env(rt, self.env.borrow(), dn)?
-                    };
-                    let is_if_reduce = decl_opt
-                        .and_then(|o| {
-                            o.borrow().get().and_then(|d| {
-                                d.inline_attr()
-                                    .get()
-                                    .map(|k| matches!(k.view(), LcnfInlineAttributeKindView::InlineIfReduce))
-                            })
-                        })
+                    let is_if_reduce = env::compiler::lookup_decl_meta_in_env(rt, self.env.borrow(), dn, self.phase)?
+                        .flatten()
+                        .map(|(_, _, is_ifr)| is_ifr)
                         .unwrap_or(false);
                     if is_if_reduce && num_occs > self.max_rec_inline_if_reduce {
                         return Err(SimpErr::BailToLean);
@@ -4279,6 +4579,7 @@ impl<'a> SimpRunner<'a> {
                 }
                 if let LcnfLetValueView::Const(cc) = decl.borrow().value().view()
                     && smap_contains_name(self.folders.borrow(), cc.decl_name())
+                    && (!self.builtin_only_folders || self.can_builtin_folder_fire(cc.decl_name(), cc.args()))
                 {
                     let d_owned = decl.clone();
                     let folders = self.folders.clone();
@@ -4716,8 +5017,6 @@ lean_rt::prim! {
             return rt.fallback_fn((decl, config, c_ctx, c_st, core_ctx, core_st, w));
         }
         env::simp_decl_cache_begin(rt, checked_env, c_ctx.phase(), small_threshold)?;
-        let orig_c_st = c_st.with_value(rt, |st| st.to_owned());
-        let orig_core_st = core_st.with_value(rt, |st| st.to_owned());
 
         let mut eta_poly = config.borrow().eta_poly();
         let mut inline_partial = config.borrow().inline_partial();
@@ -4748,6 +5047,18 @@ lean_rt::prim! {
             return rt.fallback_fn((decl, config, c_ctx, c_st, core_ctx, core_st, w));
         };
         let folders = folder_pair.snd().to_owned();
+        let builtin_only_folders = match rt.find_str("Lean.Compiler.LCNF.Simp.ConstantFold.builtinFolders") {
+            Some(f) => {
+                let bf = rt.call_values(f, Vec::new())?;
+                let b = bf.borrow();
+                !b.is_scalar()
+                    && b.tag() == 0
+                    && b.num_objs() >= 2
+                    && folders.borrow().field1().erase().same(b.field(0))
+                    && folders.borrow().field2().erase().same(b.field(1))
+            }
+            _ => false,
+        };
         let Some(overlay) = PureOverlay::from_state(rt, c_st, core_st) else {
             return rt.fallback_fn((decl, config, c_ctx, c_st, core_ctx, core_st, w));
         };
@@ -4758,6 +5069,7 @@ lean_rt::prim! {
             core_st,
             env: env_obj,
             folders,
+            builtin_only_folders,
             phase: c_ctx.phase(),
             small_threshold,
             max_rec_inline_if_reduce,
@@ -4768,6 +5080,8 @@ lean_rt::prim! {
             inline_defs,
             implemented_by,
             overlay,
+            orig_c_st: None,
+            orig_core_st: None,
             subst: FVarMap::new(),
             used: FVarSet::new(),
             binder_renaming: FVarMap::new(),
@@ -4782,17 +5096,28 @@ lean_rt::prim! {
         let res = runner.run(rt, decl.clone());
         match res {
             Ok(out_decl) => {
+                runner.orig_c_st = None;
+                runner.orig_core_st = None;
                 runner.overlay.flush(rt, c_st, core_st)?;
                 Ok(Obj::<EstOut<Any, Any, LcnfDecl>>::ok(out_decl))
             }
             Err(SimpErr::Trap(t)) => Err(t),
             Err(SimpErr::LeanErr(e)) => {
+                runner.orig_c_st = None;
+                runner.orig_core_st = None;
                 runner.overlay.flush(rt, c_st, core_st)?;
                 Ok(Obj::<EstOut<Any, Any, LcnfDecl>>::error(e))
             }
             Err(SimpErr::BailToLean) => {
-                c_st.modify(rt, |_| (orig_c_st, ()))?;
-                core_st.modify(rt, |_| (orig_core_st, ()))?;
+                let orig_c = runner.orig_c_st.take();
+                let orig_core = runner.orig_core_st.take();
+                drop(runner);
+                if let Some(st) = orig_c {
+                    c_st.modify(rt, |_| (st, ()))?;
+                }
+                if let Some(st) = orig_core {
+                    core_st.modify(rt, |_| (st, ()))?;
+                }
                 rt.fallback_fn((decl, config, c_ctx, c_st, core_ctx, core_st, w))
             }
         }
@@ -5484,6 +5809,7 @@ lean_rt::prim! {
             }
             Err(CseErr::Trap(t)) => Err(t),
             Err(CseErr::BailToLean) => {
+                drop(runner);
                 rt.fallback_fn((should_elim_fun_decls, code, c_ctx, c_st, core_ctx, core_st, w))
             }
         }

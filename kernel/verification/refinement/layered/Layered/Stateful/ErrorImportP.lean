@@ -1074,69 +1074,41 @@ private theorem declarationError_storageP {t : term.Terms} {d : env.Decl} {value
   · replace run := (body_dite_neg localError).symm.trans run
     exact .inl (Result.ok_injective (body_lift_ok run).1).symm
 
-/-- A declaration's error postcondition follows from its loop's diagnostic and the subsequent
-generated formatting and attachment. The error-string clause is conditioned on `TermStringsUtf8 t`
-directly (and never needs `TermStringsUtf8 t → TermStringsUtf8 out`): a new attachment's strings
-are valid unconditionally because its fresh target starts from `termsNewStringsUtf8` and the import
-preserves validity regardless of the source `out`, while a retained storage carries whatever premise
-`loopPost` provides. -/
-theorem check_declaration_error_postP
-    {t out : term.Terms} {ev : env.Environment} {ctx : synthetic.Context} {s st : nbe.Store}
-    {d : env.Decl} {value : Option U32} {isThm : Bool} {limits : limits.Limits}
-    {verdict : core.result.Result Unit (error_ast.Error error.Diagnostic)}
-    {o : Option InputId} {q rest : Cursor pureSignature}
-    (loopPost : ∀ {start tail first} {r : core.result.Result Unit (error_ast.Error error.Diagnostic)},
-      AllReplies (LegalReply pureSessionProgram.closures o) start →
-      (Twin.Body.Kernel.check.check_declaration_loop t ev ctx s d value isThm limits).eval
-        (Twin.Body.Kernel.check.check_declaration_loop t ev ctx s d value isThm limits).entry start =
-          .ok ((out, first, r), tail) →
-      TermsPhysOK out ∧ TermNamesIn out ev.names ∧
-        ∀ err, r = .Err err → ErrorPhysOK err ev.names ∧
-          (TermStringsUtf8 t → ∀ storage, errorStorage err = some storage → TermStringsUtf8 storage.terms))
+/-- Shaping and attaching a declaration diagnostic preserves bounded names and the
+error storage's physical frame. Retained storage inherits its UTF-8 implication
+from the loop result. A fresh attachment imports into an initialized term store. -/
+theorem declaration_error_format_postP
+    {t out : term.Terms} {ev : env.Environment} {d : env.Decl} {value : Option U32}
+    {err shaped final : error_ast.Error error.Diagnostic}
+    {o : Option InputId} {q mid rest : Cursor pureSignature}
+    (phys : TermsPhysOK out) (names : TermNamesIn out ev.names)
+    (prior : ErrorPhysOK err ev.names)
+    (strings : TermStringsUtf8 t →
+      ∀ storage, errorStorage err = some storage → TermStringsUtf8 storage.terms)
     (legal : AllReplies (LegalReply pureSessionProgram.closures o) q)
-    (run : let b := Twin.Body.Kernel.check.check_declaration t ev ctx s d value isThm limits
-      b.eval b.entry q = .ok ((out, st, verdict), rest)) :
-    ∀ err, verdict = .Err err → ErrorPhysOK err ev.names ∧
-      (TermStringsUtf8 t → ∀ storage, errorStorage err = some storage → TermStringsUtf8 storage.terms) := by
-  dsimp only at run
-  rw [Twin.Body.Kernel.check.check_declaration.eq_body] at run
-  obtain ⟨_, _, run⟩ := body_bind_lift_ok run
-  obtain ⟨_, _, run⟩ := body_bind_lift_ok run
-  obtain ⟨⟨terms, store, r⟩, _, loop, run⟩ := body_bind_ok run
-  obtain ⟨final, _, formatted, run⟩ := body_bind_ok run
-  obtain ⟨done, _⟩ := body_lift_ok run
-  cases Result.ok_injective done
-  cases r with
-  | Ok _ =>
-    obtain ⟨success, _⟩ := body_lift_ok formatted
-    cases Result.ok_injective success
-    intro err impossible
-    cases impossible
-  | Err err =>
-    obtain ⟨shaped, _, shape, formatted⟩ := body_bind_ok formatted
-    obtain ⟨attached, _, attach, formatted⟩ := body_bind_ok formatted
-    obtain ⟨done, _⟩ := body_lift_ok formatted
-    cases Result.ok_injective done
-    obtain ⟨phys, names, prior⟩ := loopPost legal loop
-    obtain ⟨_, cut⟩ := body_prefix _ _ loop
-    have legal := allReplies_suffix (cut ▸ legal)
-    obtain ⟨_, cut⟩ := body_prefix _ _ shape
-    have legal := allReplies_suffix (cut ▸ legal)
-    have shapedOK : ErrorPhysOK shaped ev.names ∧
-        (TermStringsUtf8 t → ∀ storage, errorStorage shaped = some storage → TermStringsUtf8 storage.terms) := by
-      rcases declarationError_storageP shape with rfl | absent
-      · exact prior _ rfl
-      · unfold ErrorNoStorage at absent
-        constructor
-        · intro _ h
-          rw [absent] at h
-          cases h
-        · intro _ _ h
-          rw [absent] at h
-          cases h
-    intro final agrees
-    cases agrees
-    exact error_attach_phys_frameP_prop (P := TermStringsUtf8 t) phys names shapedOK.1 shapedOK.2
-      legal attach
+    (shape : let b := Twin.Body.Kernel.check.declaration_error err out d value
+      b.eval b.entry q = .ok (shaped, mid))
+    (attach : let b := Twin.Body.Kernel.error.ErrorDiagnostic.attach shaped out ev
+      b.eval b.entry mid = .ok (final, rest)) :
+    ErrorPhysOK final ev.names ∧
+      (TermStringsUtf8 t →
+        ∀ storage, errorStorage final = some storage → TermStringsUtf8 storage.terms) := by
+  obtain ⟨_, cut⟩ := body_prefix _ _ shape
+  have attachLegal := allReplies_suffix (cut ▸ legal)
+  have shapedOK : ErrorPhysOK shaped ev.names ∧
+      (TermStringsUtf8 t →
+        ∀ storage, errorStorage shaped = some storage → TermStringsUtf8 storage.terms) := by
+    rcases declarationError_storageP shape with rfl | absent
+    · exact ⟨prior, strings⟩
+    · unfold ErrorNoStorage at absent
+      constructor
+      · intro _ h
+        rw [absent] at h
+        cases h
+      · intro _ _ h
+        rw [absent] at h
+        cases h
+  exact error_attach_phys_frameP_prop (P := TermStringsUtf8 t) phys names shapedOK.1 shapedOK.2
+    attachLegal attach
 
 end Layered.Stateful

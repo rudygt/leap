@@ -339,6 +339,7 @@ pub fn elab_def<H: Host>(h: &mut H, name: Name, ty: &str, value: &Syntax, attrs:
         }
     }
     out.kernel_replacements.extend(definition.kernel_replacements);
+    out.check_limits.extend(definition.check_limits);
     out.groups.extend(definition.groups);
     Ok(())
 }

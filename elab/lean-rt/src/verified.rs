@@ -67,6 +67,7 @@ impl Part {
 /// A module's parts, verified and relocated: their objects are where the parts are.
 pub struct Image {
     parts: Vec<Part>,
+    hashes: Vec<[u8; 32]>,
 }
 
 impl Image {
@@ -74,6 +75,7 @@ impl Image {
     /// earlier ones), and verify them for `toolchain`.
     pub fn read(files: &[(&Path, u64)], toolchain: &Toolchain) -> Result<Image, Refusal> {
         let mut parts: Vec<Part> = Vec::with_capacity(files.len());
+        let mut hashes: Vec<[u8; 32]> = Vec::with_capacity(files.len());
         for &(path, recorded) in files {
             let bytes = std::fs::read(path).map_err(|e| Refusal(format!("{}: {e}", path.display())))?;
             let at = |what: String| Refusal(format!("{}: {what}", path.display()));
@@ -81,14 +83,21 @@ impl Image {
             if actual != recorded {
                 return Err(at(format!("its hash {actual:016x} is not the {recorded:016x} its build recorded")));
             }
+            let blake = *blake3::hash(&bytes).as_bytes();
             let part = verify(bytes, toolchain, &parts).map_err(at)?;
             parts.push(part);
+            hashes.push(blake);
         }
         for i in 0..parts.len() {
             let (earlier, rest) = parts.split_at_mut(i);
             relocate(&mut rest[0], earlier);
         }
-        Ok(Image { parts })
+        Ok(Image { parts, hashes })
+    }
+
+    /// BLAKE3 hashes of the exact bytes consumed for each part of `files` (in order).
+    pub fn hashes(&self) -> &[[u8; 32]] {
+        &self.hashes
     }
 
     /// The addresses its parts' objects are at.

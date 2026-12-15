@@ -6,7 +6,7 @@ after the previous run's revision up to OUT's, landing merges and the branch com
 endpoints are probed first, on the shared data the probes read: an item is bisected when it fails at OUT's revision
 and passes at the previous one; one that fails at both fails through the data (or another input that changed), not a
 commit. Each round runs probe.sh at SPLIT commits per group of items, chosen so that their ancestries split the group's
-candidates evenly, all at once, each on an ephemeral VM of its own (probe.sh), with only the parts the items need (a project's file build restricted to the item modules, a paired full-project build for peak PSS,
+candidates evenly, all at once, each on an ephemeral VM of its own (probe.sh), with only the parts the items need (a project's file build restricted to the item modules, a paired full-project build for peak memory,
 the rc-check part, the fixture suite's item tests); a failure narrows an item's candidates to the probed commit's ancestry and a pass removes that
 ancestry, as git bisect does, until one commit is left: the first one the item fails at (a merge when only the two
 sides together fail). Writes OUT/culprits.txt (each culprit with the branch it landed from, the landing merge it came
@@ -14,7 +14,10 @@ through and its items, then the items that fail at the previous revision too, an
 in a focused run, neither bisected) and prints one line per culprit. When the time runs out, the landing merge that
 brought in all of an item's remaining candidates stands for them. A performance item (8-core span, peak memory) is
 bisected only when the head's probe shows its change at NOISE_PERCENT or more, the probes' noise being about 2%; the
-others are reported as within probe noise. Probe outputs go to OUT/bisect/."""
+others are reported as within probe noise. A list of performance items alone whose endpoints have the same sources
+the performance probes build and read (same_probed_inputs) runs no probes, and a performance item whose bisection
+ends at a commit with its sole parent's probed sources is reported unresolved, neither that commit nor another blamed.
+Probe outputs go to OUT/bisect/."""
 import json, os, re, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -130,7 +133,7 @@ def item_part(item):
     if kind == 'fixture':
         return 'fixtures'
     if kind in PROJECT_METRIC:
-        return f'full-pss-{rest}'
+        return f'full-memory-{rest}'
     if kind in PERFORMANCE_ITEMS:
         return f'perf-{rest}'
     return f'files-{rest.split(" ", 1)[0]}'
@@ -149,7 +152,7 @@ def spec(group):
             parts.add('selfhost')
         elif kind in PROJECT_METRIC:
             full.add(rest)
-            measurements.add(f'full-pss-{rest}')
+            measurements.add(f'full-memory-{rest}')
         elif kind in PERFORMANCE_ITEMS:
             measurements.add(f'perf-{rest}')
         else:
@@ -328,14 +331,66 @@ def branch(c):
     return 'main'
 
 
+# The paths of a probed commit's tree that a performance probe builds or reads (probe.sh, bench/measure-build.sh,
+# validate-part.sh's perf and full-memory parts): leap-elab's and the kernel's sources, build scripts, Cargo files,
+# toolchain files (elab/rust-toolchain.toml, elab/lean-meta/lean-toolchain) and LeapMeta with its lake configuration; the
+# files the sources embed outside them (elab/src/cli.rs's bench/term-elab/TermElab.lean); the scripts that name the
+# artifact toolchain set the build reads (leapmeta-key.py, with artifact-format.py and cadical.sh); and the helpers
+# validate-part.sh runs from the tree. The harness itself is the bisection's checkout at both endpoints.
+PROBE_INPUTS = ['elab', 'kernel', 'bench/term-elab', 'bench/file-build', 'bench/lean-tests/run.py', 'bench/ignored-tests.sh',
+                'bench/remote/leapmeta-key.py', 'bench/remote/artifact-format.py', 'bench/remote/cadical.sh']
+# Cargo's and rustup's configuration in the directories above elab/, which the build reads when present.
+ABOVE_ELAB = ['.cargo', 'rust-toolchain', 'rust-toolchain.toml']
+EMBED = re.compile(r'include_(?:str|bytes)!\s*\(\s*(?:"([^"\\]*)")?')
+OUTSIDE = re.compile(r'"((?:\.\./)+[^"\\]*)"')
+
+
+def probed_inputs_covered(rev):
+    """Whether every file rev's sources embed (include_str!, include_bytes!) and every path above its crate a build
+    script names is under PROBE_INPUTS; False for an embedding whose path is not a plain literal."""
+    def covered(path):
+        return any(path == q or path.startswith(q + '/') for q in PROBE_INPUTS)
+    for name in git('grep', '-l', '-E', 'include_(str|bytes)!', rev, '--', 'elab/*.rs', 'kernel/*.rs').splitlines():
+        path = name.split(':', 1)[1]
+        for literal in EMBED.findall(git('show', name)):
+            if not literal or not covered(os.path.normpath(os.path.join(os.path.dirname(path), literal))):
+                return False
+    for path in git('ls-tree', '-r', '--name-only', rev, '--', 'elab', 'kernel').splitlines():
+        if os.path.basename(path) == 'build.rs':
+            for literal in OUTSIDE.findall(git('show', f'{rev}:{path}')):
+                if not covered(os.path.normpath(os.path.join(os.path.dirname(path), literal))):
+                    return False
+    return True
+
+
+def same_probed_inputs(a, b):
+    """Whether commits a and b have the same PROBE_INPUTS and ABOVE_ELAB (git's trees), every PROBE_INPUTS path present
+    at both and all their embedded and build-script inputs among them: a performance probe of either builds and reads
+    the same sources (the version and commit elab/build.rs embeds differ). False when git cannot tell."""
+    try:
+        for rev in (a, b):
+            if sorted(git('ls-tree', '--name-only', rev, '--', *PROBE_INPUTS).splitlines()) != sorted(PROBE_INPUTS):
+                return False
+        diff = subprocess.run(['git', '-C', str(repo), 'diff', '--quiet', a, b, '--', *PROBE_INPUTS, *ABOVE_ELAB])
+        return diff.returncode == 0 and probed_inputs_covered(b)
+    except subprocess.CalledProcessError:
+        return False
+
+
 # unresolved, unbuildable: (candidate commits, items) left open; inside: landings that stand for the candidates
 # their unfinished bisection still had.
 culprits, unreproduced, noise, broken, via, own_merge, unresolved, unbuildable, inside = {}, [], [], set(), {}, set(), [], [], set()
 # inconsistent: items whose probes contradict each other, so that no candidate is left.
 inconsistent = []
 data, prev_broken = [], False
+# unprobed: a performance-only list whose endpoints have the same probed inputs, which no probe runs for: a pair of
+# probes would measure the same sources. unattributed: (commit, its parent, items) of performance items whose bisection
+# ended at a commit with its sole parent's probed inputs, which is not blamed for them.
+unprobed, unattributed = [], []
 if (newer := passing_again()):
     stopped = f'{newer} shows the items passing again'
+elif commits and items and all(i.split(' ', 1)[0] in PERFORMANCE_ITEMS for i in items) and same_probed_inputs(prev, head):
+    unprobed = sorted(items)
 elif commits and reps:
     # Both endpoints on the shared data the probes read: the items fail at OUT's revision in a focused run (the others
     # are not bisected) and pass at the previous run's; those that fail there too fail through the data (or another
@@ -360,6 +415,14 @@ elif commits and reps:
         failing -= prev_failing
     if failing:
         culprits = bisect(git('rev-list', '--topo-order', f'{prev}..{head}').split(), failing)
+for c in list(culprits):
+    parents = git('log', '-1', '--format=%P', c).split()
+    performance = sorted({i for i in culprits[c] if i.split(' ', 1)[0] in PERFORMANCE_ITEMS})
+    if c not in inside and len(parents) == 1 and performance and same_probed_inputs(parents[0], c):
+        unattributed.append((c, parents[0], performance))
+        culprits[c] = [i for i in culprits[c] if i not in performance]
+        if not culprits[c]:
+            del culprits[c]
 for c in culprits:
     # A culprit off main's first-parent line came in through the landing merge that first holds it; a culprit that is
     # a merge fails where both its parents pass.
@@ -420,6 +483,18 @@ if inconsistent:
 if stopped:
     lines.append(f'the bisection stopped early: {stopped}')
     print(f'the bisection of {out.name} stopped early: {stopped}')
+for c, parent, g in unattributed:
+    lines.append(f'unresolved: the bisection ended at {c[:12]} ({git("log", "-1", "--format=%s", c)[:100]}), whose sources the '
+                 f'performance probes build and read are its sole parent {parent[:12]}\'s; neither it nor another commit is '
+                 'blamed for:')
+    lines += [f'  {i}' for i in g]
+    print(f'{len(g)} performance items of {out.name} ended at {c[:12]}, which has its parent\'s probed inputs: unresolved')
+if unprobed:
+    lines.append(f'not bisected, no probes run: the sources the performance probes build and read ({", ".join(PROBE_INPUTS)}, '
+                 f'with the files they embed) are the same at the previous run\'s revision {prev[:12]} and at {head[:12]} '
+                 '(their builds differ in the version and commit elab/build.rs embeds); the validation\'s flags stand:')
+    lines += [f'  {i}' for i in unprobed]
+    print(f'{len(unprobed)} performance items of {out.name} not bisected: {prev[:12]}..{head[:12]} changes no probed input')
 if behind:
     lines.append(f'{len(behind)} items on stand-ins, behind the failures above (not bisected)')
 if unreproduced:
@@ -432,7 +507,7 @@ if noise:
 # The probes read the shared data of their generation; a regeneration since the validation can account for a change.
 validated = re.search(r'^shared data generation (\S+)', (out / 'timing.txt').read_text(), re.M)
 probed = os.environ.get('REMOTE_SHARED_GENERATION')
-if validated and probed and validated.group(1) != probed:
+if validated and probed and validated.group(1) != probed and not unprobed:
     lines.append(f'the shared data changed since the validation (generation {validated.group(1)} there, {probed} in the probes): '
                  'a culprit may be the data, not the commit')
 (out / 'culprits.txt').write_text(''.join(f'{l}\n' for l in lines))

@@ -334,6 +334,8 @@ pub struct AuxDecl {
     pub unsafe_: bool,
     /// A definition of Lean's `DefinitionSafety.partial` (a `partial` definition's `_unsafe_rec`).
     pub partial: bool,
+    /// Lean's addDecl options can go out of scope before this auxiliary is published.
+    pub check_limit: Option<crate::kernel::worker::CheckLimit>,
     /// The synchronous kernel's checked axiom when elaboration keeps the refused constant.
     pub kernel_replacement: Option<Box<crate::env::Const>>,
     /// The mutual block (Lean's `all`).
@@ -495,20 +497,21 @@ impl<C: Core> Elab<C> {
         {
             self.m.add_aux((**axiom).clone(), d.exported);
         } else {
-            self.add_preliminary_aux(c, d.exported);
+            let check = d.check_limit.map_or(crate::meta::aux::Check::Ordinary, crate::meta::aux::Check::Staged);
+            self.add_preliminary_aux(c, d.exported, check);
         }
         self.aux_decls.push(d);
     }
 
     /// Keep the native declaration overlay closed so it can survive a realization snapshot. The pending
     /// declaration retains its original terms for `addDecl` and its diagnostic.
-    pub(super) fn add_preliminary_aux(&mut self, mut c: crate::env::Const, exported: crate::modules::Exported) {
+    pub(super) fn add_preliminary_aux(&mut self, mut c: crate::env::Const, exported: crate::modules::Exported, check: crate::meta::aux::Check) {
         let val = self.m.const_value(&c);
         let st = self.m.st_ref();
         if std::iter::once(c.ty).chain(val).any(|e| st.ex.has_any_mvar(e) || st.has_fvar(e)) {
             c = self.provisional_malformed_const(&c).0;
         }
-        self.m.add_aux(c, exported);
+        self.m.add_staged_aux(c, exported, check);
     }
 
     /// `f` with the declaration name generator fresh (index 1, the branch indices `parents`), as a scope that sets it
@@ -700,9 +703,9 @@ impl<C: Core> Elab<C> {
     }
 
     /// Check a synchronous `addDecl` from term elaboration in the kernel's tentative environment.
-    pub(super) fn check_staged_aux(&mut self, cs: &[&crate::env::Const], mutual: bool) -> R<()> {
+    pub(super) fn check_staged_aux(&mut self, cs: &[&crate::env::Const], mutual: bool, limits: &crate::kernel::worker::Limits) -> R<()> {
         if self.aux_decls.is_empty() {
-            return self.m.check_staged_declaration_batch(&[], cs, mutual);
+            return self.m.check_staged_declaration_batch(&[], cs, mutual, limits);
         }
         let by_name: rustc_hash::FxHashMap<_, _> = self.aux_decls.iter().enumerate()
             .filter(|(_, d)| !self.m.branch_hides(d.name))
@@ -738,40 +741,48 @@ impl<C: Core> Elab<C> {
         }
         let mut reached: Vec<_> = reached.into_iter().collect();
         reached.sort_unstable();
+        let native = crate::kernel::worker::Limits::from_options(self.m.opts()).check_limit();
         let prefix: Vec<_> = reached.into_iter().map(|i| {
             let d = &self.aux_decls[i];
+            let limit = d.check_limit.unwrap_or(native);
             if let Some(axiom) = &d.kernel_replacement {
-                return (**axiom).clone();
+                return ((**axiom).clone(), limit);
             }
             let c = d.constant();
             let val = self.m.const_value(&c);
             let st = self.m.st_ref();
-            if std::iter::once(c.ty).chain(val).any(|e| st.ex.has_any_mvar(e) || st.has_fvar(e)) {
+            let c = if std::iter::once(c.ty).chain(val).any(|e| st.ex.has_any_mvar(e) || st.has_fvar(e)) {
                 let (preliminary, _, axiom) = self.provisional_malformed_const(&c);
                 axiom.unwrap_or(preliminary)
             } else {
                 c
-            }
+            };
+            (c, limit)
         }).collect();
-        let prefix: Vec<_> = prefix.iter().collect();
-        self.m.check_staged_declaration_batch(&prefix, cs, mutual)
+        self.m.check_staged_declaration_batch(&prefix, cs, mutual, limits)
     }
 
     /// Lean's `addAsAxiom` after the kernel refused a declaration: for a single definition or theorem a safe axiom at
     /// its type (`at_type`), else `axiom n : sorryAx.{1} Prop true` for the first of its names (`Declaration.getNames`)
     /// the kernel accepts one for. The accepted axiom, checked as a tentative layer.
-    pub(crate) fn add_as_axiom(&mut self, names: &[Name], at_type: Option<crate::env::Const>) -> Option<crate::env::Const> {
-        self.add_as_axiom_with(names, at_type, |me, a| me.m.check_declarations(&[a]).is_ok())
+    pub(crate) fn add_as_axiom(
+        &mut self, names: &[Name], at_type: Option<crate::env::Const>, limits: &crate::kernel::worker::Limits,
+    ) -> Option<crate::env::Const> {
+        self.add_as_axiom_with(names, at_type, |me, a| me.m.check_declaration_batch(&[a], false, limits))
     }
 
     pub(super) fn add_as_axiom_with(
         &mut self,
         names: &[Name],
         at_type: Option<crate::env::Const>,
-        mut check: impl FnMut(&mut Self, &crate::env::Const) -> bool,
+        mut check: impl FnMut(&mut Self, &crate::env::Const) -> R<()>,
     ) -> Option<crate::env::Const> {
         use crate::env::{Const, Kind};
-        if let Some(a) = at_type.filter(|a| check(self, a)) {
+        let mut try_axiom = |me: &mut Self, a: &Const| {
+            if check(me, a).is_ok() { return Some(true) }
+            (!me.m.take_kernel_report().is_some_and(|r| r.exhausted())).then_some(false)
+        };
+        if let Some(a) = at_type && try_axiom(self, &a)? {
             return Some(a);
         }
         let st = self.m.st();
@@ -782,40 +793,58 @@ impl<C: Core> Elab<C> {
         let tt = st.names.of("Bool.true");
         let tt = st.cnst(tt, &[]);
         let ty = st.apps(f, &[prop, tt]);
-        names.iter().map(|&name| Const { name, lparams: Vec::new(), ty, kind: Kind::Axiom, unsafe_: false })
-            .find(|a| check(self, a))
+        for &name in names {
+            let a = Const { name, lparams: Vec::new(), ty, kind: Kind::Axiom, unsafe_: false };
+            if try_axiom(self, &a)? { return Some(a) }
+        }
+        None
     }
 
     /// `addAsAxiom` for a rejected mutual declaration with no preliminary constant.
-    pub(super) fn publish_refused_mutual(&mut self, names: &[Name]) -> R<Option<Name>> {
+    pub(super) fn publish_refused_mutual(&mut self, names: &[Name], limits: &crate::kernel::worker::Limits) -> R<Option<Name>> {
         let names: Vec<_> = names.iter().copied().filter(|&n| !self.m.sees_name_in_view(n)).collect();
-        let Some(axiom) = self.add_as_axiom(&names, None) else { return Ok(None) };
+        let Some(axiom) = self.add_as_axiom(&names, None, limits) else { return Ok(None) };
         let name = axiom.name;
-        self.publish_lean_const(axiom, crate::modules::Exported::AsIs)?;
+        self.publish_lean_const(axiom, crate::modules::Exported::AsIs, limits.check_limit())?;
         Ok(Some(name))
     }
 
     /// Publish `addAsAxiom`'s replacements for a synchronous `addDecl` the kernel refused. A singleton's preliminary
     /// constant stays for elaboration while the kernel holds its axiom.
-    pub(super) fn publish_refused(&mut self, decls: Vec<(crate::env::Const, crate::modules::Exported)>, mutual: bool) -> R<Option<Name>> {
+    pub(super) fn publish_refused(
+        &mut self, decls: Vec<(crate::env::Const, crate::modules::Exported)>, mutual: bool, limits: &crate::kernel::worker::Limits,
+        exhausted: bool,
+    ) -> R<Option<Name>> {
         use crate::env::{Const, Kind};
         let names: Vec<Name> = decls.iter().map(|(c, _)| c.name).collect();
         if mutual && decls.len() != 1 {
-            return self.publish_refused_mutual(&names);
+            if exhausted { return Ok(None) }
+            return self.publish_refused_mutual(&names, limits);
         }
         let at_type = match &decls[..] {
             [(c, _)] if !mutual && matches!(c.kind, Kind::Def { .. } | Kind::Thm { .. }) =>
                 Some(Const { name: c.name, lparams: c.lparams.clone(), ty: c.ty, kind: Kind::Axiom, unsafe_: false }),
             _ => None,
         };
-        let Some(axiom) = self.add_as_axiom(&names, at_type) else { return Ok(None) };
+        let axiom = if exhausted { None } else { self.add_as_axiom(&names, at_type, limits) };
+        let Some(axiom) = axiom else {
+            // addConstAsync commits preliminary information before checking.
+            // Nothing from a failed recovery belongs in the module artifact.
+            let (c, export) = decls.into_iter().next().expect("singleton declaration");
+            let name = c.name;
+            if self.m.sees_name_in_view(name) { return Ok(None) }
+            self.install_const_with_limit(c, export, limits.check_limit())?;
+            self.m.kernel_omit(name);
+            self.register_name_prefixes(name)?;
+            return Ok(Some(name));
+        };
         let name = axiom.name;
         if decls.len() == 1 {
             let (c, export) = decls.into_iter().next().expect("one declaration");
-            self.publish_lean_const(c, export)?;
+            self.publish_lean_const(c, export, limits.check_limit())?;
             self.keep_refused_kernel_form(axiom);
         } else {
-            self.publish_lean_const(axiom, crate::modules::Exported::AsIs)?;
+            self.publish_lean_const(axiom, crate::modules::Exported::AsIs, limits.check_limit())?;
         }
         Ok(Some(name))
     }
@@ -1392,9 +1421,10 @@ impl<C: Core> Elab<C> {
             let kind = a.const_kind(a.value);
             let c = crate::env::Const { name: a.name, lparams: a.lparams, ty: a.ty, kind, unsafe_: a.unsafe_ };
             if let Some(axiom) = a.kernel_replacement {
-                self.publish_decl(c, a.exported, Some(*axiom))?;
+                self.publish_decl(c, a.exported, Some(*axiom), a.check_limit)?;
             } else {
                 self.add_derived(c, a.exported, &[])?;
+                self.apply_aux_limit(a.name, a.check_limit);
             }
         }
         Ok(())
@@ -2458,9 +2488,17 @@ impl<C: Core> Elab<C> {
         // A nested tactic may have instantiated a binder's declaration under the
         // same Lean FVarId. Replace all versions when making the new telescope.
         let mut fs = rustc_hash::FxHashMap::default();
-        let rebind_term = |el: &mut Self, fs: &_, ms: &_, e| {
+        let mut fs_lo = u32::MAX;
+        let mut fs_ver = 0u32;
+        let mut remap_cache: Option<Box<crate::env::TCache>> = None;
+        let rebind_term = |el: &mut Self, fs: &rustc_hash::FxHashMap<u32, u32>, fs_lo: u32, fs_ver: u32, cache: &mut Option<Box<crate::env::TCache>>, ms: &_, e| {
             let e = el.m.instantiate_mvars(e);
-            let e = el.m.st().remap_fvars(e, fs);
+            let e = if fs.is_empty() || e.0 < fs_lo {
+                e
+            } else {
+                let c = cache.get_or_insert_with(|| el.m.st().pool.take());
+                el.m.st().remap_fvars_in(e, fs, fs_ver, fs_lo, c)
+            };
             el.unpack_mvars(ms, e)
         };
         let mut ms = rustc_hash::FxHashMap::default();
@@ -2473,7 +2511,7 @@ impl<C: Core> Elab<C> {
                         let d = self.m.mdecl(m);
                         (d.ty, d.user_name)
                     };
-                    let ty = rebind_term(self, &fs, &ms, ty);
+                    let ty = rebind_term(self, &fs, fs_lo, fs_ver, &mut remap_cache, &ms, ty);
                     let ty = self.m.st().head_beta(ty);
                     let mv = self.m.st().mvar(m);
                     let n = match inferred.iter().find(|&&(y, _)| y == mv) {
@@ -2487,17 +2525,22 @@ impl<C: Core> Elab<C> {
                 }
                 Binder::FVar(a) => {
                     let d = self.m.fdecl(self.m.fvar_id(a)).clone();
-                    let ty = rebind_term(self, &fs, &ms, d.ty);
-                    let val = d.val.map(|v| rebind_term(self, &fs, &ms, v));
+                    let ty = rebind_term(self, &fs, fs_lo, fs_ver, &mut remap_cache, &ms, d.ty);
+                    let val = d.val.map(|v| rebind_term(self, &fs, fs_lo, fs_ver, &mut remap_cache, &ms, v));
                     let y = self.m.push_local(d.name, ty, val, d.bi, d.nondep);
                     let root = self.m.st_ref().fvar_root(self.m.fvar_id(a));
+                    fs_lo = fs_lo.min(self.m.st_ref().fvar_lower_bound(root));
                     fs.insert(root, self.m.fvar_id(y));
+                    fs_ver = fs_ver.wrapping_add(1);
                     out.push(y);
                 }
             }
         }
         for t in terms {
-            *t = rebind_term(self, &fs, &ms, *t);
+            *t = rebind_term(self, &fs, fs_lo, fs_ver, &mut remap_cache, &ms, *t);
+        }
+        if let Some(c) = remap_cache {
+            self.m.st().pool.give(c);
         }
         Ok(out)
     }

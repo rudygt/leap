@@ -1,10 +1,10 @@
 # Milestone 1c, nested support: the zero graph without a quotient of the registry
 
-Part of [section 5 of the milestone 1c plan](../stateful-layer-m1c.md). This is a change to `Metalean`: `Typing/NestedSupported.lean` and `SetSemantics/Consistency/NestedZero.lean`, cited on `origin/model-m1c` at `147c5d8b94` (the files are those of the proof trunk at `ba76bc9a31`). The text has not been compiled.
+Part of [section 5 of the milestone 1c plan](../stateful-layer-m1c.md). This is a change to `Metalean`: `Typing/NestedSupported.lean` and `SetSemantics/Consistency/NestedZero.lean`, cited on `origin/model-m1c` at `147c5d8b94` (the files are those of the proof trunk at `ba76bc9a31`). The declarations and their interpretation are in the two Metalean files above. The example below explains the need for the family-indexed rank.
 
 ## 1. Why
 
-`NestedZeroGraph` asks that the states `S` be pairwise inequivalent (`injective`) and states its rank clause for every state equivalent to a member of a family. So a block's registry would have to be cut down to one entry per `StateEqNoRec` class. Two registry entries of one class can have different exits. In
+In the quotient construction considered here, `NestedZeroGraph` would require pairwise inequivalent states `S` (`injective`) and a rank clause for every state equivalent to a member of a family. So a block's registry would have to be cut down to one entry per `StateEqNoRec` class. Two registry entries of one class can have different exits. In
 
 ```lean
 def f (α : Sort u) : Sort u := PUnit.{u}

@@ -2216,7 +2216,7 @@ impl<C: Core> Elab<C> {
         let exporting = self.replace_exporting(false);
         let unsafe_ = self.mentions_unsafe(c.ty) || self.mentions_unsafe(c.value);
         self.set_exporting(exporting);
-        let d = super::decl::AuxDecl { name, lparams: c.level_params.clone(), ty: c.ty, value: c.value, kind: super::decl::AuxKind::Def(crate::env::Hints::Abbrev), exported: self.aux_export(name, super::decl::AuxKind::Def(crate::env::Hints::Abbrev)), unsafe_, partial: false, kernel_replacement: None, all: crate::env::Block::Alone };
+        let d = super::decl::AuxDecl { name, lparams: c.level_params.clone(), ty: c.ty, value: c.value, kind: super::decl::AuxKind::Def(crate::env::Hints::Abbrev), exported: self.aux_export(name, super::decl::AuxKind::Def(crate::env::Hints::Abbrev)), unsafe_, partial: false, check_limit: None, kernel_replacement: None, all: crate::env::Block::Alone };
         let red = (!private).then_some(crate::info::Red::InstanceReducible);
         self.pending_matcher = Some((d, red));
         // `mkMatcherAuxDefinition`'s (and the splitter's) `setInlineAttribute`.
@@ -2524,10 +2524,22 @@ impl<C: Core> Elab<C> {
     /// instantiated: the context order (Lean's `LocalDecl.index`) where it respects dependencies, as when variables
     /// the header elaboration made from metavariables were added after the variables that use them.
     fn dependency_order(&mut self, xs: Vec<u32>) -> Vec<u32> {
-        let mut out: Vec<u32> = Vec::new();
-        let mut visiting = rustc_hash::FxHashSet::default();
-        fn visit<C: Core>(me: &mut Elab<C>, x: u32, xs: &[u32], out: &mut Vec<u32>, visiting: &mut rustc_hash::FxHashSet<u32>) {
-            if out.contains(&x) || !visiting.insert(x) {
+        let mut pos = FxHashMap::with_capacity_and_hasher(xs.len(), Default::default());
+        for (i, &x) in xs.iter().enumerate() {
+            pos.entry(x).or_insert(i);
+        }
+        let mut out: Vec<u32> = Vec::with_capacity(xs.len());
+        let mut done = rustc_hash::FxHashSet::with_capacity_and_hasher(xs.len(), Default::default());
+        let mut visiting = rustc_hash::FxHashSet::with_capacity_and_hasher(xs.len(), Default::default());
+        fn visit<C: Core>(
+            me: &mut Elab<C>,
+            x: u32,
+            pos: &FxHashMap<u32, usize>,
+            out: &mut Vec<u32>,
+            done: &mut rustc_hash::FxHashSet<u32>,
+            visiting: &mut rustc_hash::FxHashSet<u32>,
+        ) {
+            if done.contains(&x) || !visiting.insert(x) {
                 return;
             }
             let d = me.m.fdecl(x).clone();
@@ -2537,16 +2549,17 @@ impl<C: Core> Elab<C> {
                 let v = me.m.instantiate_mvars(v);
                 deps.extend(me.fvars_of(v));
             }
-            deps.sort_by_key(|y| xs.iter().position(|z| z == y).unwrap_or(usize::MAX));
+            deps.retain(|y| pos.contains_key(y));
+            deps.sort_unstable_by_key(|y| pos[y]);
+            deps.dedup();
             for y in deps {
-                if xs.contains(&y) {
-                    visit(me, y, xs, out, visiting);
-                }
+                visit(me, y, pos, out, done, visiting);
             }
+            done.insert(x);
             out.push(x);
         }
         for &x in &xs {
-            visit(self, x, &xs, &mut out, &mut visiting);
+            visit(self, x, &pos, &mut out, &mut done, &mut visiting);
         }
         out
     }

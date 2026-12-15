@@ -1089,7 +1089,7 @@ impl<C: Core> Elab<C> {
             el.exported
         };
         let private_proof = async_theorem && export == crate::modules::Exported::Absent;
-        let main = (crate::env::Const { name, lparams: el.lparams.clone(), ty, kind, unsafe_: mods.arg(5).nargs() > 0 }, export, None);
+        let main = (crate::env::Const { name, lparams: el.lparams.clone(), ty, kind, unsafe_: mods.arg(5).nargs() > 0 }, export, None, None);
         let mut consts = Vec::new();
         let aux = self.aux_decls.take();
         for (i, a) in aux.iter().enumerate() {
@@ -1105,7 +1105,7 @@ impl<C: Core> Elab<C> {
             } else {
                 a.exported
             };
-            consts.push((crate::env::Const { name: a.name, lparams: a.lparams.clone(), ty, kind, unsafe_: a.unsafe_ }, export, a.kernel_replacement.as_deref().cloned()));
+            consts.push((crate::env::Const { name: a.name, lparams: a.lparams.clone(), ty, kind, unsafe_: a.unsafe_ }, export, a.kernel_replacement.as_deref().cloned(), a.check_limit));
         }
         if el.aux_before >= aux.len() {
             consts.push(main);
@@ -1114,7 +1114,7 @@ impl<C: Core> Elab<C> {
         // the auxiliary declarations made on the branch, with itself.
         if let Some(start) = self.proof_branch_starts.remove(&name) && self.branch_decls.contains(&name) {
             let published = self.effects.consts.get(start..).unwrap_or_default().iter().map(|c| c.name);
-            let made = consts.iter().map(|(c, _, _)| c.name).filter(|&n| n == name || self.branch_decls.contains(&n));
+            let made = consts.iter().map(|(c, _, _, _)| c.name).filter(|&n| n == name || self.branch_decls.contains(&n));
             self.proof_branches.insert(name, published.chain(made).collect());
         }
         self.commit_aux_info();
@@ -1125,13 +1125,13 @@ impl<C: Core> Elab<C> {
             if d.kind() == me.k.instance { d.arg(3).arg(0) } else if d.kind() == me.k.example { d.arg(0) } else { d.arg(1) }
         };
         let main_id = decl_id(self, &commands[0]);
-        for (c, e, replacement) in consts {
+        for (c, e, replacement, limit) in consts {
             // A declaration of the block at its identifier, an auxiliary one where it was made.
             let reference = match names.iter().position(|&n| n == c.name) {
                 Some(i) => decl_id(self, &commands[i]),
                 None => self.decl_refs.get(&c.name).cloned().unwrap_or_else(|| main_id.clone()),
             };
-            self.with_ref(&reference, |me| me.publish_decl(c, e, replacement))?;
+            self.with_ref(&reference, |me| me.publish_decl(c, e, replacement, limit))?;
         }
         // Attributes run on the main branch, without the realizations known only on the proof branch.
         self.branch_realized.retain(|n| !self.async_realized.contains(n));
@@ -1569,7 +1569,9 @@ impl<C: Core> Elab<C> {
             // `addDecl` throws the kernel's exception (`KernelException.toMessageData`), from its report in a file
             // build.
             let report = self.m.take_kernel_report();
-            self.add_block_as_axiom(&block)?;
+            if !report.as_ref().is_some_and(crate::kernel::report::Report::exhausted) {
+                self.add_block_as_axiom(&block)?;
+            }
             return match report {
                 Some(rep) if super::lean_meta::in_file_build() => {
                     super::lean_meta::log_kernel_refusal(self, &view_ref, &rep)?;
@@ -1662,6 +1664,9 @@ impl<C: Core> Elab<C> {
             let mut fields = Syntax::node(self.k.null, block);
             fields.1 = self.get_ref().synth_info();
             let fields = fields.to_stx();
+            // The constructions' entries (their `sizeOf_spec` and `injEq` simp theorems) are in force for the computed
+            // fields' definitions, as `mkSizeOfInstances` adds them before `applyComputedFields`.
+            self.publish_pending_entries();
             self.lean_builtin_command("Leap.computedFieldsCommand", "computed fields", false, &fields)?;
         }
         let mut projections = Vec::with_capacity(structures.len());
@@ -1869,7 +1874,8 @@ impl<C: Core> Elab<C> {
             names.push(self.m.st().names.str(k.name, "rec"));
             names.extend(block.iter().filter(|c| matches!(&c.kind, crate::env::Kind::Ctor { induct, .. } if *induct == k.name)).map(|c| c.name));
         }
-        let Some(axiom) = self.add_as_axiom(&names, None) else { return Ok(()) };
+        let limits = crate::kernel::worker::Limits::from_options(self.m.opts());
+        let Some(axiom) = self.add_as_axiom(&names, None, &limits) else { return Ok(()) };
         let name = axiom.name;
         self.install_const(axiom, crate::modules::Exported::AsIs)?;
         let added = self.m.env_get(name).cloned().expect("a constant add_const added");
@@ -2371,17 +2377,34 @@ impl<C: Core> Elab<C> {
     /// `addDecl` logs its kernel error in its own context, where it was added and whether its command suppresses its
     /// errors: where its kernel refusal is reported, and whether it is.
     pub(super) fn install_const(&mut self, c: crate::env::Const, exported: crate::modules::Exported) -> R<()> {
+        let limit = crate::kernel::worker::Limits::from_options(self.m.opts()).check_limit();
+        self.install_const_with_limit(c, exported, limit)
+    }
+
+    pub(super) fn install_const_with_limit(
+        &mut self, c: crate::env::Const, exported: crate::modules::Exported, limits: crate::kernel::worker::CheckLimit,
+    ) -> R<()> {
         self.note_added(c.name);
         self.supersede_hidden_names(&[c.name])?;
+        // A deferred kernel check belongs to this declaration's scope, even after a
+        // local option has expired or a branch has restored another installation.
+        let name = c.name;
         self.m.add_const(c, exported);
+        self.m.limit_pending_declarations(&[name], limits.heartbeats, limits.max_rec_depth);
         Ok(())
+    }
+
+    pub(super) fn apply_aux_limit(&mut self, name: Name, limit: Option<crate::kernel::worker::CheckLimit>) {
+        if let Some(limit) = limit {
+            self.m.limit_pending_declarations(&[name], limit.heartbeats, limit.max_rec_depth);
+        }
     }
 
     /// Commit a declaration or a pending auxiliary in dependency order. A realization queued with
     /// local auxiliaries has the same import and namespace behavior as one published immediately.
     pub(super) fn publish_decl(
         &mut self, mut c: crate::env::Const, exported: crate::modules::Exported,
-        replacement: Option<crate::env::Const>,
+        replacement: Option<crate::env::Const>, limit: Option<crate::kernel::worker::CheckLimit>,
     ) -> R<()> {
         let name = c.name;
         let branch = self.branch_decls.remove(&name);
@@ -2401,8 +2424,10 @@ impl<C: Core> Elab<C> {
         } else { None };
         if self.branch_realized.contains(&name) {
             self.publish_realized_const(c, exported)?;
+            self.apply_aux_limit(name, limit);
         } else {
-            self.install_const(c, exported)?;
+            let limit = limit.unwrap_or_else(|| crate::kernel::worker::Limits::from_options(self.m.opts()).check_limit());
+            self.install_const_with_limit(c, exported, limit)?;
             let added = self.m.env_get(name).cloned().expect("a constant add_const added");
             self.effects.consts.push(added);
         }
@@ -2450,7 +2475,7 @@ impl<C: Core> Elab<C> {
             let kind = a.const_kind(value);
             let name = a.name;
             let c = crate::env::Const { name, lparams: a.lparams, ty, kind, unsafe_: a.unsafe_ };
-            self.publish_decl(c, a.exported, a.kernel_replacement.map(|axiom| *axiom))?;
+            self.publish_decl(c, a.exported, a.kernel_replacement.map(|axiom| *axiom), a.check_limit)?;
         }
         Ok(())
     }
@@ -3011,6 +3036,7 @@ impl<C: Core> Elab<C> {
     /// module's, whatever Lean environment layers they were taken in.
     pub fn take_effects(&mut self) -> CommandEffects {
         debug_assert_eq!(self.effects.entries.layer, crate::record::MODULE_LAYER, "a file's command ends in the module's layer");
+        if std::mem::take(&mut self.read_selected) { self.restore_frame_selection(); }
         self.new_entries.discard_hidden();
         self.m.settle_record_layers();
         if super::lean_meta::settle_record_layers::<C>() {

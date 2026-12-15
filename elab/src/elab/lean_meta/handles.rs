@@ -231,10 +231,17 @@ pub struct Handles {
     expr_data_cache: crate::meta::memo::IdMemo<u64>,
     level_data_cache: FxHashMap<u32, u64>,
     name_hash_cache: FxHashMap<crate::name::Name, u64>,
-    /// The store terms of the Lean objects converted in this declaration, by address, and those objects (one
-    /// reference held each, so that none is freed, its address reused or its fields updated in place).
-    conv: FxHashMap<usize, Expr>,
+    /// The store terms of the Lean objects converted in this declaration, by address, each with whether its conversion
+    /// reached a metavariable, a universe metavariable, an external handle or a lazy value: those are what the
+    /// bindings of metavariable names decide. The objects are held (one reference each, so that none is freed, its
+    /// address reused or its fields updated in place): those of binding-dependent conversions in `conv_volatile`,
+    /// persistent ones included, so that a restore of the bindings drops exactly their entries; the others in
+    /// `conv_held`, persistent ones excepted.
+    conv: FxHashMap<usize, (Expr, bool)>,
     conv_held: Vec<Obj>,
+    conv_volatile: Vec<Obj>,
+    /// Whether the conversion walked so far reached what the bindings of metavariable names decide.
+    conv_reached_bindings: bool,
     /// Live memo roots after the last sweep; doubling bounds the cost of scanning a live DAG.
     conv_collected: usize,
     conv_reclaimed: usize,
@@ -268,8 +275,14 @@ pub struct Handles {
     known_only: bool,
     /// The engine's free variables of an ID Lean declared again with another type or value, oldest first.
     fvar_alts: NameMap<Vec<u32>>,
+    /// Append-only log of `(id, x)` pairs added to `fvar_alts` in oldest-first order since the last reset.
+    fvar_alts_log: Vec<(NameKey, u32)>,
     /// Changes with every variable `fvar_alts` gains, unique among all handles' (`next_alts_generation`).
     alts_generation: u64,
+    /// Changes only when `fvar_alts` is cleared, unique among all handles' (`next_alts_generation`).
+    alts_reset_gen: u64,
+    /// Changes whenever `fvar_of` is mutated, unique among all handles' (`next_alts_generation`).
+    fvar_map_gen: u64,
     /// The Lean local declaration each free variable last matched.
     pub fvar_decl: FxHashMap<u32, Obj>,
     pub mvar_name: FxHashMap<u32, NameKey>,
@@ -326,7 +339,7 @@ impl Handles {
             "lastingLevels": self.lasting_lv.len(), "localLevels": self.local_lv.len(),
             "lastingSlots": self.slots.len(), "freeLastingSlots": self.free_lasting_slots.len(),
             "localSlots": self.local_slots.len(), "freeSlots": self.free_slots.len(), "retiredHandles": self.retired.len(),
-            "converted": self.conv_held.len(), "reclaimedConversions": self.conv_reclaimed,
+            "converted": self.conv_held.len() + self.conv_volatile.len(), "reclaimedConversions": self.conv_reclaimed,
             "durable": self.durable.len(), "localDurable": self.local_durable.len(),
             "generatedNames": self.generated_names.iter().map(|names| names.len()).sum::<usize>(),
             "fvarNames": self.fvar_name.len(), "mvarNames": self.mvar_name.len(), "levelNames": self.lmvar_name.len(),
@@ -335,7 +348,7 @@ impl Handles {
     pub(crate) fn swap_context(&mut self, other: &mut Self) {
         self.swap_metavariable_context(other);
         macro_rules! fields { ($($f:ident),* $(,)?) => { $(std::mem::swap(&mut self.$f, &mut other.$f);)* } }
-        fields!(fvar_name, fvar_of, fvar_alts, alts_generation, fvar_decl);
+        fields!(fvar_name, fvar_of, fvar_alts, fvar_alts_log, alts_generation, alts_reset_gen, fvar_map_gen, fvar_decl);
     }
     /// `swap_context` of the metavariable handles and the term conversions that may hold them, the free variables'
     /// handles kept: terms of the live local context still name their variables.
@@ -343,7 +356,7 @@ impl Handles {
         self.applications.clear();
         other.applications.clear();
         macro_rules! fields { ($($f:ident),* $(,)?) => { $(std::mem::swap(&mut self.$f, &mut other.$f);)* } }
-        fields!(conv, conv_held, conv_collected, mvar_name, lmvar_name, metavariable_names, named_levels,
+        fields!(conv, conv_held, conv_volatile, conv_collected, mvar_name, lmvar_name, metavariable_names, named_levels,
             rebound_names, level_seen, scoped_aliases);
     }
     pub(super) fn mvar_bindings(&self) -> &NameMap<u32> { &self.metavariable_names.exprs }
@@ -382,21 +395,30 @@ impl Handles {
 
     pub(super) fn exchange_task_bindings(&mut self, task: &mut TaskBindings) {
         let history = self.renames();
-        self.rename_to(&task.history);
+        self.rebind_to(&task.history);
         task.history = history;
         std::mem::swap(&mut self.named_levels, &mut task.levels);
-        // Scoped aliases depend on the task's synchronized context, and converted terms can contain
-        // handles already resolved through them.
+        // Scoped aliases depend on the task's synchronized context and named levels, and converted terms on both.
         self.level_seen = None;
-        if self.scoped_aliases.take().is_some() {
-            self.release_conversions();
+        self.invalidate_aliases();
+        self.release_conversions();
+    }
+
+    /// Restore the bindings of a synchronized metavariable context. A conversion that reached no metavariable,
+    /// universe metavariable, external handle or lazy value names what it named before: the expression store only
+    /// grows within the declaration, and free variables keep their engine variables until `map_fvar` changes one.
+    pub(super) fn rename_to(&mut self, to: &Renames) {
+        if self.rebind_to(to) {
+            self.invalidate_aliases();
+            self.release_volatile_conversions();
         }
     }
 
-    /// Undo bindings outside the shared history, then replay the target's bindings oldest first.
-    pub(super) fn rename_to(&mut self, to: &Renames) {
+    /// Undo bindings outside the shared history, then replay the target's bindings oldest first. Whether the history
+    /// changed.
+    fn rebind_to(&mut self, to: &Renames) -> bool {
         let (mut from, mut target) = (self.renames(), to.clone());
-        if from.same(&target) { return; }
+        if from.same(&target) { return false; }
         let mut rebound = false;
         let mut redo = Vec::new();
         while !from.same(&target) {
@@ -429,8 +451,7 @@ impl Handles {
         }
         self.metavariable_names.history = to.clone();
         self.rebound_names |= rebound;
-        self.invalidate_aliases();
-        self.release_conversions();
+        true
     }
 
     /// The binding of a Lean metavariable name changed. An external handle made under an earlier binding may still
@@ -468,6 +489,7 @@ impl Handles {
         self.release_conversions();
         crate::shared::clear_map(&mut self.conv);
         crate::shared::clear_vec(&mut self.conv_held);
+        crate::shared::clear_vec(&mut self.conv_volatile);
         self.fvar_decl.clear();
         crate::shared::clear_map(&mut self.fvar_decl);
         // A dead handle's fields go once nothing else holds it: native code asks the host, which reports it dead.
@@ -501,7 +523,11 @@ impl Handles {
         crate::shared::clear_map(&mut self.fvar_name);
         crate::shared::clear_name_map(&mut self.fvar_of);
         crate::shared::clear_name_map(&mut self.fvar_alts);
-        self.alts_generation = next_alts_generation();
+        crate::shared::clear_vec(&mut self.fvar_alts_log);
+        let g = next_alts_generation();
+        self.alts_generation = g;
+        self.alts_reset_gen = g;
+        self.fvar_map_gen = next_alts_generation();
         crate::shared::clear_map(&mut self.mvar_name);
         crate::shared::clear_name_map(&mut self.metavariable_names.exprs);
         self.rebound_names = false;
@@ -535,8 +561,11 @@ impl Handles {
     /// for the variable it named before, so the conversions are released when that changes.
     pub fn map_fvar(&mut self, id: NameKey, x: u32) -> Option<u32> {
         let old = self.fvar_of.insert(id, x);
-        if old.is_some_and(|o| o != x) {
-            self.release_conversions();
+        if old != Some(x) {
+            self.fvar_map_gen = next_alts_generation();
+            if old.is_some() {
+                self.release_conversions();
+            }
         }
         old
     }
@@ -546,15 +575,38 @@ impl Handles {
         &self.fvar_alts
     }
 
+    /// Append-only log of `(id, x)` entries added to `fvar_alts` since the last reset.
+    pub fn fvar_alts_log(&self) -> &[(NameKey, u32)] {
+        &self.fvar_alts_log
+    }
+
     /// The generation of `fvar_alts`: equal generations have the same variables.
     pub fn alts_generation(&self) -> u64 {
         self.alts_generation
     }
 
+    /// The reset generation of `fvar_alts`: unchanged while `fvar_alts_log` only grows.
+    pub fn alts_reset_gen(&self) -> u64 {
+        self.alts_reset_gen
+    }
+
+    /// The generation of `fvar_of`: unchanged while no free variable mapping changes.
+    pub fn fvar_map_gen(&self) -> u64 {
+        self.fvar_map_gen
+    }
+
     /// `x` is another engine variable of Lean's ID `id`, whose variable was `first` (the ID's first, if it has none
     /// besides).
     pub fn add_fvar_alt(&mut self, id: NameKey, first: u32, x: u32) {
-        self.fvar_alts.entry(id).or_insert_with(|| vec![first]).push(x);
+        let is_new = !self.fvar_alts.contains_key(&id);
+        if is_new {
+            self.fvar_alts_log.push((id.clone(), first));
+            self.fvar_alts_log.push((id.clone(), x));
+            self.fvar_alts.insert(id, vec![first, x]);
+        } else {
+            self.fvar_alts_log.push((id.clone(), x));
+            self.fvar_alts.get_mut(&id).expect("checked").push(x);
+        }
         self.alts_generation = next_alts_generation();
     }
 
@@ -562,8 +614,20 @@ impl Handles {
     pub fn release_conversions(&mut self) {
         let _meter = super::meters::enter(super::meters::Kind::Terms);
         self.conv_held.clear();
+        self.conv_volatile.clear();
         self.conv.clear();
         self.conv_collected = 0;
+        self.alpha_shared.clear();
+    }
+
+    /// Forget the conversions that depend on the bindings of metavariable names, and the alpha-shared forms of
+    /// handles, releasing them.
+    fn release_volatile_conversions(&mut self) {
+        let _meter = super::meters::enter(super::meters::Kind::Terms);
+        for o in self.conv_volatile.drain(..) {
+            self.conv.remove(&o.borrow().addr());
+        }
+        self.conv_collected = self.conv_collected.min(self.conv_held.len());
         self.alpha_shared.clear();
     }
     /// The alpha-shared form recorded for term handle `handle`.
@@ -577,20 +641,25 @@ impl Handles {
     /// Children enter the memo before their parents. Walk backwards so releasing an unused parent also
     /// exposes children owned only by the memo, without traversing or rebuilding a live expression graph.
     fn collect_conversions(&mut self) {
-        let held = std::mem::take(&mut self.conv_held);
-        let before = held.len();
-        let mut kept = Vec::with_capacity(before);
-        for o in held.into_iter().rev() {
-            if o.borrow().is_sole_reference() {
-                self.conv.remove(&o.borrow().addr());
-            } else {
-                kept.push(o);
+        let conv = &mut self.conv;
+        let mut sweep = |held: Vec<Obj>| {
+            let mut kept = Vec::with_capacity(held.len());
+            for o in held.into_iter().rev() {
+                if o.borrow().is_sole_reference() {
+                    conv.remove(&o.borrow().addr());
+                } else {
+                    kept.push(o);
+                }
             }
-        }
-        kept.reverse();
-        self.conv_reclaimed += before - kept.len();
-        self.conv_collected = kept.len();
-        self.conv_held = kept;
+            kept.reverse();
+            kept
+        };
+        // A term of `conv_volatile` can have children in either list, one of `conv_held` only in `conv_held`.
+        let before = self.conv_held.len() + self.conv_volatile.len();
+        self.conv_volatile = sweep(std::mem::take(&mut self.conv_volatile));
+        self.conv_held = sweep(std::mem::take(&mut self.conv_held));
+        self.conv_collected = self.conv_held.len() + self.conv_volatile.len();
+        self.conv_reclaimed += before - self.conv_collected;
     }
     /// The handle of local slot `i`, while it is still that slot's (`make_lasting` moves handles to lasting slots).
     fn local_handle(&self, i: usize) -> Option<(usize, &ExternalEntry)> {
@@ -1152,8 +1221,12 @@ pub fn fvar_name<C: Core>(h: &mut MetaHost<C>, i: u32) -> Obj<lean_rt::views::Na
         return name.name().to_owned();
     }
     let root = h.elab_held().m.st_ref().fvar_root(i);
+    let prev_len = h.hs.fvar_of.len();
     let name = var_name(&mut h.hs.fvar_name, &mut h.hs.fvar_of, &mut h.hs.generated_names[0],
         &mut h.hs.generated_prefixes[0], "_leap_fvar", root);
+    if h.hs.fvar_of.len() != prev_len {
+        h.hs.fvar_map_gen = next_alts_generation();
+    }
     if i != root {
         h.hs.fvar_name.insert(i, name.clone());
         h.hs.add_fvar_alt(name.clone(), root, i);
@@ -2101,7 +2174,7 @@ pub fn to_expr<C: Core>(h: &mut MetaHost<C>, o: Ref) -> R<Expr> {
         return if kind == K_EXPR { Ok(remap_external_expr(h, Expr(handle_store_id(o)))) }
             else { trap(format!("an external object of kind {kind} as a term")) };
     }
-    if h.hs.conv_held.len() > h.hs.conv_collected.saturating_mul(2).max(1 << 16) {
+    if h.hs.conv_held.len() + h.hs.conv_volatile.len() > h.hs.conv_collected.saturating_mul(2).max(1 << 16) {
         h.hs.collect_conversions();
     }
     to_expr_go(h, o)
@@ -2320,6 +2393,7 @@ fn undeclared_mvar<C: Core>(h: &mut MetaHost<C>, id: Ref<lean_rt::views::Name>) 
 // The memo stays with its owned objects on Handles so rebinding during this walk also discards earlier conversions.
 fn to_expr_go<C: Core>(h: &mut MetaHost<C>, o: Ref) -> R<Expr> {
     if let Some((k_full, _)) = o.external_word() {
+        h.hs.conv_reached_bindings = true;
         let k = k_full & 0xff;
         if k == K_EXPR {
             return Ok(remap_external_expr(h, Expr((k_full >> 32) as u32)));
@@ -2335,9 +2409,11 @@ fn to_expr_go<C: Core>(h: &mut MetaHost<C>, o: Ref) -> R<Expr> {
     // Only shared nodes need a DAG memo. Retaining a unique node would keep a temporary
     // expression alive and prevent Lean's interpreter from updating it in place.
     let shared = o.is_shared();
-    if shared && let Some(&e) = h.hs.conv.get(&o.addr()) {
+    if shared && let Some(&(e, volatile)) = h.hs.conv.get(&o.addr()) {
+        h.hs.conv_reached_bindings |= volatile;
         return Ok(e);
     }
+    let outer = std::mem::replace(&mut h.hs.conv_reached_bindings, false);
     let f = |i| o.field(i);
     let t = o.tag() as usize;
     let e = match t {
@@ -2364,6 +2440,7 @@ fn to_expr_go<C: Core>(h: &mut MetaHost<C>, o: Ref) -> R<Expr> {
             }
         }
         tags::MVAR => {
+            h.hs.conv_reached_bindings = true;
             let id = typed::<lean_rt::views::Name>(f(0))?;
             match h.hs.metavariable_names.exprs.get(&NameRef(id)) {
                 Some(&m) => h.elab_held().m.st().mvar(m),
@@ -2418,9 +2495,13 @@ fn to_expr_go<C: Core>(h: &mut MetaHost<C>, o: Ref) -> R<Expr> {
             let l = f(0);
             let v = l.field(0);
             if l.tag() == 0 {
-                let n = lean_rt::prims::num::big(v);
-                let n = n.to_biguint().unwrap();
-                h.elab_held().m.mk_nat_big(n)
+                if v.is_scalar() {
+                    h.elab_held().m.st().nat_lit(v.unbox() as u64)
+                } else {
+                    let n = lean_rt::prims::num::big(v);
+                    let n = n.to_biguint().unwrap();
+                    h.elab_held().m.mk_nat_big(n)
+                }
             } else {
                 let s = v.str();
                 let st = h.elab_held().m.st();
@@ -2454,11 +2535,15 @@ fn to_expr_go<C: Core>(h: &mut MetaHost<C>, o: Ref) -> R<Expr> {
         }
         _ => return trap(format!("an object with tag {t} as a term")),
     };
+    let volatile = h.hs.conv_reached_bindings;
+    h.hs.conv_reached_bindings = outer | volatile;
     if shared {
-        if !o.is_persistent() {
+        if volatile {
+            h.hs.conv_volatile.push(o.to_owned());
+        } else if !o.is_persistent() {
             h.hs.conv_held.push(o.to_owned());
         }
-        h.hs.conv.insert(o.addr(), e);
+        h.hs.conv.insert(o.addr(), (e, volatile));
     }
     Ok(e)
 }
@@ -2521,6 +2606,7 @@ pub fn to_level<C: Core>(h: &mut MetaHost<C>, o: Ref) -> R<Level> {
         return Ok(crate::level::LevelStore::ZERO);
     }
     if o.is_external() {
+        h.hs.conv_reached_bindings = true;
         let (k, _) = live(o)?;
         return if k == K_LEVEL { Ok(remap_external_level(h, Level(handle_store_id(o)))) } else { trap(format!("an external object of kind {k} as a level")) };
     }
@@ -2542,6 +2628,7 @@ pub fn to_level<C: Core>(h: &mut MetaHost<C>, o: Ref) -> R<Level> {
             h.elab_held().m.st().lv.param(n)
         }
         5 => {
+            h.hs.conv_reached_bindings = true;
             let id = typed::<lean_rt::views::Name>(f(0))?;
             match h.hs.metavariable_names.levels.get(&NameRef(id)).copied() {
                 Some(m) => h.elab_held().m.st().lv.mvar(m),
@@ -2890,7 +2977,7 @@ mod tests {
         let live = Obj::ctor(tags::APP as u8, [leaf.clone(), Obj::scalar(0)], 8);
         let [leaf_at, dead_at, live_at] = [&leaf, &dead, &live].map(|o| o.borrow().addr());
         for (i, o) in [leaf, dead, live.clone()].into_iter().enumerate() {
-            h.conv.insert(o.borrow().addr(), Expr(i as u32));
+            h.conv.insert(o.borrow().addr(), (Expr(i as u32), false));
             h.conv_held.push(o);
         }
         h.collect_conversions();
@@ -2927,17 +3014,122 @@ mod tests {
                 let expected = h.elab_held().m.st().app(expected_branch, arg);
                 assert_eq!(to_expr(h, root.borrow()).unwrap(), expected);
                 assert_eq!(h.hs.conv.len(), 1);
-                assert_eq!(h.hs.conv[&leaf_at], expected_leaf);
+                assert_eq!(h.hs.conv[&leaf_at], (expected_leaf, false));
                 assert_eq!(root.borrow().ref_count(), 1);
                 assert_eq!(root.borrow().field(0).ref_count(), 1);
                 assert_eq!(root.borrow().field(0).field(0).ref_count(), 3);
                 let shared = root.clone();
                 assert_eq!(to_expr(h, root.borrow()).unwrap(), expected);
                 assert_eq!(h.hs.conv.len(), 2);
+                assert_eq!(h.hs.conv[&root.borrow().addr()], (expected, true));
                 assert_eq!(to_expr(h, root.borrow()).unwrap(), expected);
                 drop((root, shared));
                 h.hs.release_conversions();
-                assert!(h.hs.conv.is_empty() && h.hs.conv_held.is_empty());
+                assert!(h.hs.conv.is_empty() && h.hs.conv_held.is_empty() && h.hs.conv_volatile.is_empty());
+                h.hs.end_declaration();
+            });
+        }).unwrap().join().unwrap();
+    }
+
+    /// A restore of the metavariable names' bindings drops the conversions of `conv_volatile`, persistent objects'
+    /// too, and releases them; a restore to the same bindings keeps them. A task switch drops every conversion,
+    /// whether or not the task's bindings differ.
+    #[test]
+    fn restores_drop_volatile_conversions_and_task_switches_drop_all() {
+        let mut h = Handles::default();
+        let first_name = name("restoredMVarId");
+        let first = NameKey::of(first_name.borrow());
+        let saved = h.renames();
+        h.mvar_name.insert(1, first.clone());
+        h.bind_lean_mvar(first.clone(), 1, false);
+        let [stable, volatile, persistent] = [0, 1, 2].map(|i| Obj::ctor(tags::BVAR as u8, [Obj::scalar(i)], 8));
+        persistent.mark_persistent();
+        let at = |o: &Obj| o.borrow().addr();
+        let convert = |h: &mut Handles| {
+            h.conv.insert(at(&stable), (Expr(0), false));
+            h.conv_held.push(stable.clone());
+            for (i, o) in [&volatile, &persistent].into_iter().enumerate() {
+                h.conv.insert(at(o), (Expr(1 + i as u32), true));
+                h.conv_volatile.push(o.clone());
+            }
+        };
+        convert(&mut h);
+        let current = h.renames();
+        h.rename_to(&current);
+        assert_eq!(h.conv.len(), 3);
+        h.rename_to(&saved);
+        assert_eq!(h.retired_mvar(first_name.borrow()), Some(1));
+        assert_eq!(h.conv.keys().copied().collect::<Vec<_>>(), vec![at(&stable)]);
+        assert!(h.conv_volatile.is_empty());
+        assert_eq!(volatile.borrow().ref_count(), 1);
+
+        let mut task = h.fork_task_bindings();
+        h.exchange_task_bindings(&mut task);
+        assert!(h.conv.is_empty() && h.conv_held.is_empty());
+        let second = NameKey::of(name("taskMVarId").borrow());
+        h.mvar_name.insert(2, second.clone());
+        h.bind_lean_mvar(second, 2, false);
+        convert(&mut h);
+        h.exchange_task_bindings(&mut task);
+        assert!(h.conv.is_empty() && h.conv_held.is_empty() && h.conv_volatile.is_empty());
+        assert_eq!(stable.borrow().ref_count(), 1);
+    }
+
+    /// A conversion that reaches a metavariable, a universe metavariable or an external handle, itself, through a
+    /// node the memo does not keep or through a memo hit, is volatile: a restore of the bindings drops it and keeps the
+    /// others, and the held term converts to what its names are bound to then.
+    #[test]
+    #[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
+    fn restores_drop_exactly_the_conversions_that_reach_metavariable_bindings() {
+        std::thread::Builder::new().stack_size(crate::stack::STACK_BYTES).spawn(|| {
+            type Native = crate::meta::Meta;
+            super::super::set_imports(&["Lean".into()]);
+            let mut layer = super::super::Meta::<Native>::load().expect("meta image");
+            let mut elab = crate::elab::Elab::new(Native::new(crate::env::Store::empty(),
+                crate::env::Env::new(Vec::new()), crate::info::Info::default()));
+            layer.rt.with_test_elab(&mut elab, |rt| {
+                let h = &mut rt.host;
+                let app = |f: &Obj, a: &Obj| Obj::ctor(tags::APP as u8, [f.clone(), a.clone()], 8);
+                let at = |o: &Obj| o.borrow().addr();
+                let saved = h.hs.renames();
+                let mvar_name = name("restoredMVar");
+                let leaf = Obj::ctor(tags::BVAR as u8, [Obj::scalar(7)], 8);
+                let stable = app(&leaf, &leaf);
+                let mvar = Obj::ctor(tags::MVAR as u8, [mvar_name.clone().erase()], 8);
+                let level = Obj::ctor(5, [name("restoredLevel").erase()], 8);
+                let sort = Obj::ctor(tags::SORT as u8, [level], 8);
+                let arg = h.elab_held().m.st().bvar(3);
+                let external = app(&leaf, &expr(h, arg));
+                // The metavariable is reached through a node with a single reference, which the memo does not keep.
+                let through_unique = app(&Obj::ctor(tags::APP as u8, [stable.clone(), mvar.clone()], 8), &leaf);
+                let root = app(&app(&through_unique, &sort), &external);
+                to_expr(h, root.borrow()).unwrap();
+                let via_hit = app(&stable, &mvar);
+                let held = via_hit.clone();
+                let before = to_expr(h, via_hit.borrow()).unwrap();
+                let volatile = |conv: &FxHashMap<usize, (Expr, bool)>, o: &Obj| conv[&at(o)].1;
+                assert!(!volatile(&h.hs.conv, &leaf) && !volatile(&h.hs.conv, &stable));
+                for o in [&mvar, &sort, &external, &through_unique, &via_hit] {
+                    assert!(volatile(&h.hs.conv, o));
+                }
+                assert_eq!(h.hs.conv.len(), 7);
+
+                h.hs.rename_to(&saved);
+                assert!(h.hs.retired_mvar(mvar_name.borrow()).is_some());
+                let mut kept: Vec<_> = h.hs.conv.keys().copied().collect();
+                kept.sort();
+                let mut expected = vec![at(&leaf), at(&stable)];
+                expected.sort();
+                assert_eq!(kept, expected);
+                assert!(h.hs.conv_volatile.is_empty());
+                assert_eq!(mvar.borrow().ref_count(), 3);
+
+                let after = to_expr(h, held.borrow()).unwrap();
+                let st = h.elab_held().m.st_ref();
+                let (E::App(f, old), E::App(g, new)) = (st.get(before), st.get(after)) else { panic!("applications") };
+                assert_eq!(f, g);
+                assert!(matches!(st.get(new), E::MVar(_)) && old != new);
+                drop((root, via_hit, held));
                 h.hs.end_declaration();
             });
         }).unwrap().join().unwrap();

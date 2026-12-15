@@ -1,6 +1,6 @@
 # Milestone 1c, nested support: three layout clauses
 
-Part of [section 5 of the milestone 1c plan](../stateful-layer-m1c.md). The text has not been compiled. Lean is cited on `origin/model-m1c` at `147c5d8b94` (`theory/Model/Inductive/Layout.lean`), the kernel at `fd7185ea7f` (the `kernel/` tree of `origin/main` `5871502385`).
+Part of [section 5 of the milestone 1c plan](../stateful-layer-m1c.md). The proof is in `theory/Model/Inductive/Layout.lean`. The excerpts below describe its construction. Lean is cited on `origin/model-m1c` at `147c5d8b94` (`theory/Model/Inductive/Layout.lean`), the kernel at `fd7185ea7f` (the `kernel/` tree of `origin/main` `5871502385`).
 
 All three are part of `BlockLayoutPos`, so each is an obligation of milestone 3 and each is carried by `blockLayoutPos_hosts`. None looks up a row outside the declaration's cone.
 

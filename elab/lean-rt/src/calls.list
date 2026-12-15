@@ -543,3 +543,5 @@ Lean.Compiler.LCNF.InferType.Pure.inferConstType as lcnf_infer_const_type
 _private.Lean.Compiler.LCNF.ToLCNF.0.Lean.Compiler.LCNF.ToLCNF.constantReplacer.inlineMatcher.aux as lcnf_inline_matcher_alts
 Lean.Name.append as append_name
 Lean.Compiler.LCNF.checkWithPtrEqType as lcnf_check_ptr_eq_type
+Lean.Language.Lean.setOption as language_set_option
+String.toName as string_to_name

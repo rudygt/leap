@@ -1,6 +1,6 @@
 # Milestone 1c, nested support: the zero graph and the assembly
 
-Part of [section 5 of the milestone 1c plan](../stateful-layer-m1c.md). Lean is cited on `origin/model-m1c` at `147c5d8b94`, under `kernel/verification/refinement/theory/Model/Inductive/` unless a path says otherwise. The text has not been compiled.
+Part of [section 5 of the milestone 1c plan](../stateful-layer-m1c.md). Lean is cited on `origin/model-m1c` at `147c5d8b94`, under `kernel/verification/refinement/theory/Model/Inductive/` unless a path says otherwise. The proof is in `theory/Model/Inductive/ZeroGraph.lean`. The excerpts below describe its construction.
 
 Throughout: `(P : Pred) (b : BlockDecl) (syn : BlockSyn b) (bev : BlockEv P b syn) {rs : List Row} (hlay : BlockLayoutPos P.rows b syn rs) (hprov : P.Provenance)`, `I := blockOf P b syn bev`, `ι := blockSig P b syn bev`, `p := b.types.length`, `r := syn.registry.length` (so `ι.nnested = r` by `rfl`, `Block.lean:386`), `S := nestedStates P b syn bev`, `hvalid a := nestedStateValid₀ P b syn bev hlay hprov a`, `haux := nestedStates_haux P b syn bev` ([primary-states.md](primary-states.md)), `cert a c := (hvalid a).ctors c` (which is `nestedCtorValid` of [ctor-valid.md](ctor-valid.md)). The target is `NestedZeroGraph S id hvalid haux` in the form of [metalean-rank.md](metalean-rank.md).
 

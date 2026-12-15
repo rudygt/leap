@@ -1206,13 +1206,15 @@ Everything in Milestone 1b depends **only** on `Metalean` (zero dependency on Ae
 
 ### 6.3 Handoff note for Milestone 3 (Rust `native::authorized` → `VerifiedClosed`)
 
-Trunk `4a07cef17c` already holds most of the Rust-to-`ClosedCheck` bridge needed in Milestone 3 (*read*):
-- `Layered/Check/VerifierCalls.lean` (`verify_loop_dependencies`, `verify_calls`),
+The port holds most of the Rust-to-`ClosedCheck` bridge needed in Milestone 3 (*read*):
+- `Layered/Check/VerifierCalls.lean` (`nativeAuthorized_callsP`, `nativeVerify_dependencies_startP`, `nativeVerifyLoop_dependenciesP`, `nativeVerifyLoop_tailP`: the parts of a returning run of the generated `authorized` and of a run of `verify` that returned `true`) and `Layered/Check/VerifierSchemaP.lean` (`nativeHolds_positive_callsP`: the checks inside a positive run of `holds`),
 - `Layered/Check/VerifierHolds.lean` (`holds_calls`),
 - `Layered/Check/VerifierTelescope.lean` (`holds_loop_terms`, `holds_telescope_certificate`),
 - `Layered/Check/VerifierRowInterpretation.lean` (`bitwise_function_reading`, `fix_functional_reading`, `fix_functional_wrapped_reading`),
-- `Layered/Check/VerifierFrameTheorem.lean` (`op_step_frame`, `TermsFrame`).
+- `Layered/Check/NativeVerdicts.lean` (`native_verify_frameP`, the verifier's frame, with `authorized_verdictsP` and `record_frame_verdictsP` from it).
 
-Milestone 3's remaining native-arithmetic obligation is only to:
+Milestone 3 must connect the physical receipt to the consumer's arithmetic proof.
+
 1. **Read `Node::Nat` literals as unary numerals `P.lit k` (`L k`).** In Rust, `Verifier::zero` builds the constant `Nat.zero` (`native.rs:468`), whereas `Verifier::lit k` builds a literal node `Node::Nat(k)` (`:476`) for `1`, `2`, and the base values `0`/`1` of `mul`/`pow`/`gcd`/`bitwise`, on an engine with native arithmetic off. In §§4–5, `L k` is the unary numeral `w (P.lit k) = w (numeral P.zero P.succ k)`. Identifying `Node::Nat(k)` with `P.lit k` is the literal-reading rule of `ExprDenotes` (`litN`, `EndStatement/Syntax.lean:524–530, 613–668`) together with the engine's soundness on literal nodes (`derives_sound`), owed by Milestone 3 when turning a returned `Verifier::holds` into a `ClosedCheck`.
 2. Connect `holds_telescope_certificate` (`SchemaCert`) through `declCertificate_metalean_sound` + `derives_sound` to `ClosedCheck` (V4–V6 of [host-native-refinement.md](host-native-refinement.md)), unfold `Verifier.op` per family (V9), and induct on `NatBinOp.rank` (V10) to produce `VerifiedClosed` and invoke `native_row_sound` (with `ReservedNatBool P` supplied by Milestone 1a's `reserved_nat_typed`).
+3. Supply the consumer agreement for those checks using [V7 and V10](host-native-refinement.md#stateful-receipt-interpretation). Interpret the physical receipt with the worker's declaration mask or the query's false mask. Prove the receipt transports and preserve masked agreement through verifier initialization and extensions before applying the closed-schema lemmas.

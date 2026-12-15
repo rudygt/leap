@@ -22,7 +22,7 @@ pub const CHECKED: bool = cfg!(feature = "rc-check");
 pub const HEAP_CHECK: bool = cfg!(feature = "heap-check");
 
 /// The version of the descriptor layout and of the native calling convention; a library of another is refused.
-pub const VERSION: u64 = 22;
+pub const VERSION: u64 = 23;
 
 /// The symbol of a library's index of module descriptors.
 pub const INDEX_SYMBOL: &str = "leap_native_index";
@@ -40,8 +40,9 @@ pub const EXTERNAL_FIELDS: u8 = 2;
 pub const EXTERNAL_FIELD_COUNT: usize = 4;
 
 /// What native code is passed: the field offsets are part of the calling convention (`lean-native` emits them).
-/// Fields mutated while native code runs (`trapped`, `rt`, `cell_context`) use `Cell` (`#[repr(transparent)]`,
-/// identical layout) so callbacks re-entering `Rt<H>` never invalidate the `NativeCtx` pointer under Stacked Borrows.
+/// Fields mutated while native code runs (`trapped`, `rt`, `cell_context`, `file_name_ptr`, `file_name_observed`)
+/// use `Cell` (`#[repr(transparent)]`, identical layout) so callbacks re-entering `Rt<H>` never invalidate the
+/// `NativeCtx` pointer under Stacked Borrows.
 #[repr(C)]
 pub struct NativeCtx {
     /// Nonzero after a trap, until the interpreter's entry takes it.
@@ -104,6 +105,10 @@ pub struct NativeCtx {
     /// The runtime thread's `impure_epoch` counter (`obj::impure_epoch`), which native code increments when
     /// allocating an `ST.Ref` inline.
     pub impure: *mut u64,
+    /// Address of the active module's tracked `fileName` string object (0 when inactive), and a nonzero flag native
+    /// inline string operations set when they inspect it.
+    pub file_name_ptr: std::cell::Cell<u64>,
+    pub file_name_observed: std::cell::Cell<u64>,
 }
 
 /// A function's native code: the entry native code calls (`tailcc`, the context then the arguments as words) and the

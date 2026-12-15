@@ -51,6 +51,7 @@ pub struct Conv {
     tactic_history: History,
     tactic_contexts: FxHashMap<TacticVersion, usize>,
     pending_contexts: Vec<(TacticVersion, TacticRoots, Shell, Obj<MetavarContext>)>,
+    pending_frozen: Vec<((u32, u32, usize), Rc<Metavariables>, Shell, Obj<MetavarContext>)>,
     last_projection: Option<Projection>,
     /// Children of a tactic use its after context, up to another tactic or command context.
     tactic_roots: Option<TacticRoots>,
@@ -101,7 +102,7 @@ pub struct FrozenContexts {
 enum ContextStorage {
     Frozen,
     /// A native tactic context handed to Lean with live terms and names.
-    Tactic(std::rc::Rc<Metavariables>),
+    Tactic((u32, u32, usize), Rc<Metavariables>),
 }
 
 impl FrozenContexts {
@@ -175,7 +176,10 @@ impl FrozenContexts {
     }
 
     pub(super) fn forget_tactics(&mut self) {
-        self.owned.retain(|_, (_, storage)| matches!(storage, ContextStorage::Frozen));
+        // A large declaration can leave the insertion sweep threshold above the rest
+        // of the module's context count. Keep frozen contexts only for surviving readers.
+        self.owned.retain(|_, (m, storage)| matches!(storage, ContextStorage::Frozen) && !m.is_exclusive());
+        self.live_after_sweep = self.owned.len();
         self.inst_caches.clear();
         self.inst_entries = 0;
     }
@@ -254,7 +258,7 @@ impl Conv {
             fvar_prefix, mvar_prefix, lmvar_prefix, fvar_only_prefix, var_bases, ngen_prefix, env, mctx, mctx_shell, live, keep_var_names,
             exprs: Default::default(), levels: Default::default(), lctxs: Default::default(),
             raw_lctxs: Default::default(), tactic_history: History::default(),
-            tactic_contexts: Default::default(), pending_contexts: Vec::new(), last_projection: None,
+            tactic_contexts: Default::default(), pending_contexts: Vec::new(), pending_frozen: Vec::new(), last_projection: None,
             tactic_roots: None,
             stxs: Default::default(), elaborators: Default::default(), lean_levels: Default::default(), lean_exprs: Default::default(), lean_mctxs: Default::default(), lean_lctxs: Default::default(),
             mvars: Vec::new(), mvars_seen: Default::default(), lmvars: Vec::new(), lmvars_seen: Default::default(),
@@ -339,9 +343,96 @@ impl Conv {
         if self.live {
             return Ok(boundary::lean_expr(&mut rt.host, e));
         }
+        self.expr_rec(rt, e, 0)
+    }
+
+    fn expr_rec<C: Core>(&mut self, rt: &mut Rt<H<C>>, e: Expr, depth: u32) -> R<Obj<lean::Expr>> {
         if let Some(o) = self.exprs.get(&e.0) {
             return Ok(o.clone());
         }
+        let lasting = rt.elab().m.st_ref().ex.is_lasting(e);
+        if lasting && let Some(o) = rt.host.info_lasting_exprs.get(&e.0) {
+            let o = o.clone();
+            self.exprs.insert(e.0, o.clone());
+            return Ok(o);
+        }
+        if depth >= 512 {
+            return self.expr_iter(rt, e);
+        }
+        use super::terms::constructors::{mk_app, mk_binding, mk_const, mk_fvar, mk_let, mk_mvar, mk_sort};
+        use super::terms::{mk_bvar, mk_mdata, mk_proj};
+        let n = rt.elab().m.st_ref().get(e);
+        let o = match n {
+            E::BVar(j) => mk_bvar(rt, j as usize)?,
+            E::FVar(i) => mk_fvar(self.fvar(rt, i)),
+            E::MVar(m) => mk_mvar(self.mvar(rt, m)),
+            E::Sort(l) => {
+                let l = self.level(rt, l)?;
+                mk_sort(rt, l)?
+            }
+            E::Const(c, us) => {
+                let c = syntax::lean_name_owned(&mut rt.host, c);
+                let us = self.levels(rt, us)?;
+                mk_const(rt, c, us)?
+            }
+            E::Nat(k) => {
+                let l = typed(handles::literal(&mut rt.host, e, n))?;
+                let data = lean_rt::name::mix_hash(3, k) as u32 as u64;
+                Obj::<lean::Expr>::lit_impl(data, l)
+            }
+            E::BigNat(i) => {
+                let k = rt.elab().m.st_ref().ex.bignats[i as usize].iter_u64_digits().next().unwrap_or(0);
+                let l = typed(handles::literal(&mut rt.host, e, n))?;
+                let data = lean_rt::name::mix_hash(3, k) as u32 as u64;
+                Obj::<lean::Expr>::lit_impl(data, l)
+            }
+            E::Str(i) => {
+                let sh = lean_rt::name::string_hash(rt.elab().m.st_ref().ex.strs[i as usize].as_bytes());
+                let l = typed(handles::literal(&mut rt.host, e, n))?;
+                let data = lean_rt::name::mix_hash(3, sh) as u32 as u64;
+                Obj::<lean::Expr>::lit_impl(data, l)
+            }
+            E::App(f, a) => {
+                let f = self.expr_rec(rt, f, depth + 1)?;
+                let a = self.expr_rec(rt, a, depth + 1)?;
+                mk_app(rt, f, a)?
+            }
+            E::Lam(y, bi, t, b) | E::Pi(y, bi, t, b) => {
+                let t = self.expr_rec(rt, t, depth + 1)?;
+                let b = self.expr_rec(rt, b, depth + 1)?;
+                let y = syntax::lean_name_owned(&mut rt.host, y);
+                let bi = handles::bi_byte(bi) as u8;
+                mk_binding(rt, if matches!(n, E::Lam(..)) { 6 } else { 7 }, y, t, b, bi)?
+            }
+            E::Let(y, t, v, b, nondep) => {
+                let t = self.expr_rec(rt, t, depth + 1)?;
+                let v = self.expr_rec(rt, v, depth + 1)?;
+                let b = self.expr_rec(rt, b, depth + 1)?;
+                let y = syntax::lean_name_owned(&mut rt.host, y);
+                mk_let(rt, y, t, v, b, nondep)?
+            }
+            E::MData(kv, y) => {
+                let y = self.expr_rec(rt, y, depth + 1)?;
+                let kv = typed(handles::kvmap(&mut rt.host, kv))?;
+                mk_mdata(rt, kv, y)?
+            }
+            E::Proj(s, j, y) => {
+                let y = self.expr_rec(rt, y, depth + 1)?;
+                let s = syntax::lean_name_owned(&mut rt.host, s);
+                let index = handles::projection_index(&mut rt.host, j);
+                mk_proj(rt, s, typed(index)?, y)?
+            }
+        };
+        if lasting {
+            rt.host.info_lasting_exprs.insert(e.0, o.clone());
+        }
+        self.exprs.insert(e.0, o.clone());
+        Ok(o)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn expr_iter<C: Core>(&mut self, rt: &mut Rt<H<C>>, e: Expr) -> R<Obj<lean::Expr>> {
         use super::terms::constructors::{mk_app, mk_binding, mk_const, mk_fvar, mk_let, mk_mvar, mk_sort};
         use super::terms::{mk_bvar, mk_mdata, mk_proj};
         let mut stack: smallvec::SmallVec<[(Expr, bool); 16]> = smallvec::smallvec![(e, false)];
@@ -856,6 +947,15 @@ impl Conv {
     /// Each recorded state shares one projection of everything the converted trees read in
     /// that state. Fill its context before handing the trees to Lean.
     fn finish_tactics<C: Core>(&mut self, rt: &mut Rt<H<C>>) -> R<()> {
+        // An enclosing tactic's after-state precedes its children in the tree. Materialize
+        // their snapshots in capture order so adjacent versions share persistent map paths.
+        let mut frozen = std::mem::take(&mut self.pending_frozen);
+        frozen.sort_by_key(|(order, ..)| *order);
+        for (_, projection, shell, target) in frozen {
+            let built = self.projected_context(rt, projection)?;
+            fill_context(shell, built.borrow());
+            rt.host.frozen_mctxs.insert(target.borrow(), ContextStorage::Frozen);
+        }
         let mut pending = std::mem::take(&mut self.pending_contexts);
         pending.sort_by_key(|(version, _, _, _)| version.order());
         for (version, mut roots, shell, target) in pending {
@@ -866,7 +966,7 @@ impl Conv {
             let projection = Rc::new(rt.elab().m.project_tactic_version(&version, &mut self.tactic_history, roots.terms, &roots.locals));
             let built = self.projected_context(rt, projection.clone())?;
             fill_context(shell, built.borrow());
-            let storage = if self.live { ContextStorage::Tactic(projection) } else { ContextStorage::Frozen };
+            let storage = if self.live { ContextStorage::Tactic(version.order(), projection) } else { ContextStorage::Frozen };
             rt.host.frozen_mctxs.insert(target.borrow(), storage);
         }
         Ok(())
@@ -1590,15 +1690,26 @@ fn frozen_mctx_in<C: Core>(rt: &mut Rt<H<C>>, m: Ref<'_, MetavarContext>) -> R<O
     };
     match rt.host.frozen_mctxs.owned.get(&m.addr()) {
         Some((_, ContextStorage::Frozen)) => Ok(m.to_owned()),
-        Some((_, ContextStorage::Tactic(projection))) => {
+        Some((_, ContextStorage::Tactic(order, projection))) => {
             if let Some((_, frozen)) = c.lean_mctxs.get(&m.addr()) {
                 return Ok(frozen.clone());
             }
+            let order = *order;
             let projection = projection.clone();
+            let defer = c.mctx_shell.is_some();
             with_conv(rt, |cv, rt| {
-                let frozen = cv.projected_context(rt, projection)?;
+                let frozen = if defer {
+                    let empty = empty_mctx_obj(rt)?;
+                    let shell = Shell::of(empty.borrow().erase());
+                    let target = shell.object().downcast::<MetavarContext>().expect("MetavarContext shell");
+                    cv.pending_frozen.push((order, projection, shell, target.clone()));
+                    target
+                } else {
+                    let frozen = cv.projected_context(rt, projection)?;
+                    rt.host.frozen_mctxs.insert(frozen.borrow(), ContextStorage::Frozen);
+                    frozen
+                };
                 cv.lean_mctxs.insert(m.addr(), (m.to_owned(), frozen.clone()));
-                rt.host.frozen_mctxs.insert(frozen.borrow(), ContextStorage::Frozen);
                 Ok(frozen)
             })
         }
@@ -2115,6 +2226,31 @@ mod tests {
             drop(node);
             assert!(child.is_exclusive());
         }).unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn frozen_contexts_follow_their_readers_across_declarations() {
+        use super::super::metam::testing::empty_map;
+        let context = || Obj::<MetavarContext>::new(
+            Obj::small(0), Obj::small(0), Obj::small(0), Obj::small(0),
+            empty_map(), empty_map(), empty_map(), empty_map(), empty_map(), empty_map(), empty_map(), Obj::none(),
+        );
+        let mut contexts = FrozenContexts::default();
+        let saved = context();
+        contexts.insert(saved.borrow(), ContextStorage::Frozen);
+        let mut others = Vec::new();
+        for _ in 0..128 {
+            let m = context();
+            contexts.insert(m.borrow(), ContextStorage::Frozen);
+            others.push(m);
+        }
+        drop(others);
+        contexts.forget_tactics();
+        assert!(contexts.is_frozen(saved.borrow()));
+        assert_eq!(contexts.owned.len(), 1);
+        drop(saved);
+        contexts.forget_tactics();
+        assert!(contexts.owned.is_empty());
     }
 
     fn obj_eq(a: Ref, b: Ref) -> bool {

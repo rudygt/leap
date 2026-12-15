@@ -1319,9 +1319,9 @@ impl Exprs {
         }
         let e = self.intern_slow(lv, Node { tag: T_APP, a: f.0, b: a.0, c: 0, d: 0 }, h);
         let g2 = self.app_table_gen;
-        let prev = self.app_table[base];
-        self.app_table[alt] = prev;
-        self.app_table[base] = [f.0, a.0, e.0, g2];
+        let prev = self.app_table[i];
+        self.app_table[other] = prev;
+        self.app_table[i] = [f.0, a.0, e.0, g2];
         e
     }
 

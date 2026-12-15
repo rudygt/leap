@@ -93,7 +93,10 @@ impl Layout {
             names.push(name.clone());
             imports.push(own);
             stock.push(i);
-            files.push(source(project, name));
+            // Synthetic stock-export checkouts (package graphs and test shards) map module names to real package files
+            // with symlinks, so canonicalize here; Lake plans (`Layout::plan`) keep Lake's lexical `mod.leanFile`.
+            let src = source(project, name);
+            files.push(src.canonicalize().unwrap_or(src));
             let header: VisibilityHeader = serde_json::from_str(visibility[i]).expect("module flag in visibility.jsonl");
             module.push(header.module);
             sourceless.push(!has_source);
@@ -121,8 +124,9 @@ impl Layout {
         // Place non-root dependency modules first in canonical order (matching `Workspace::dependency_set`) when none
         // imports a root module, so the dependency build's kernel image has the exact module indices of the dependency set.
         let remaining: Vec<&super::plan::Module> = plan.modules.iter().filter(|m| !in_set.contains(m.name.as_str())).collect();
-        let dep_mods: Vec<&super::plan::Module> = remaining.iter().copied().filter(|m| m.package != plan.root).collect();
-        let root_mods: Vec<&super::plan::Module> = remaining.iter().copied().filter(|m| m.package == plan.root).collect();
+        let dep_set_names: rustc_hash::FxHashSet<&str> = plan.dependencies().iter().map(|m| m.name.as_str()).collect();
+        let dep_mods: Vec<&super::plan::Module> = remaining.iter().copied().filter(|m| dep_set_names.contains(m.name.as_str())).collect();
+        let root_mods: Vec<&super::plan::Module> = remaining.iter().copied().filter(|m| !dep_set_names.contains(m.name.as_str())).collect();
         let root_names: rustc_hash::FxHashSet<&str> = root_mods.iter().map(|m| m.name.as_str()).collect();
         let canonical_deps = !dep_mods.is_empty()
             && dep_mods.iter().all(|m| m.imports.iter().all(|i| !root_names.contains(i.module.as_str())));

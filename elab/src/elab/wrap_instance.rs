@@ -224,7 +224,7 @@ impl<C: Core> Elab<C> {
         let unsafe_ = self.mentions_unsafe(c.ty) || self.mentions_unsafe(c.value);
         let kind = AuxKind::Def(self.regular_hints(c.value));
         let exported = self.aux_export(name, kind);
-        self.add_aux_decl(AuxDecl { name, lparams: c.level_params.clone(), ty: c.ty, value: c.value, kind, exported, unsafe_, partial: false, kernel_replacement: None, all: crate::env::Block::Alone }, None, None)?;
+        self.add_aux_decl(AuxDecl { name, lparams: c.level_params.clone(), ty: c.ty, value: c.value, kind, exported, unsafe_, partial: false, check_limit: None, kernel_replacement: None, all: crate::env::Block::Alone }, None, None)?;
         self.fork_on_add(kind, false);
         let impl_name = self.mk_aux_decl_name("unsafe_impl");
         if self.marked_meta.contains(&self.decl_name) {
@@ -245,7 +245,7 @@ impl<C: Core> Elab<C> {
         let value = self.m.st().apps(f, &[c.ty, inst]);
         let impl_kind = AuxKind::Opaque;
         let exported = self.aux_export(impl_name, impl_kind);
-        self.add_aux_decl(AuxDecl { name: impl_name, lparams: c.level_params.clone(), ty: c.ty, value, kind: impl_kind, exported, unsafe_: false, partial: false, kernel_replacement: None, all: crate::env::Block::Alone }, None, None)?;
+        self.add_aux_decl(AuxDecl { name: impl_name, lparams: c.level_params.clone(), ty: c.ty, value, kind: impl_kind, exported, unsafe_: false, partial: false, check_limit: None, kernel_replacement: None, all: crate::env::Block::Alone }, None, None)?;
         self.fork_on_add(impl_kind, false);
         self.set_implemented_by(impl_name, name);
         let f = self.m.st().cnst(impl_name, &c.level_args);
@@ -290,7 +290,7 @@ impl<C: Core> Elab<C> {
         let exporting = self.exporting();
         self.set_exporting(self.exporting() && expose);
         let exported = self.aux_export(name, kind);
-        self.add_aux_decl(AuxDecl { name, lparams: c.level_params.clone(), ty: c.ty, value: c.value, kind, exported, unsafe_: false, partial: false, kernel_replacement: None, all: crate::env::Block::Alone }, None, Some(red))?;
+        self.add_aux_decl(AuxDecl { name, lparams: c.level_params.clone(), ty: c.ty, value: c.value, kind, exported, unsafe_: false, partial: false, check_limit: None, kernel_replacement: None, all: crate::env::Block::Alone }, None, Some(red))?;
         self.fork_on_add(kind, true);
         self.queue_compile(vec![name], errors);
         self.set_exporting(exporting);

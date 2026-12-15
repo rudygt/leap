@@ -203,6 +203,15 @@ fn entries_of<'a, T: lean_rt::verified::Shape>(data: Ref<'a, lean::ModuleData>, 
     Ok(out)
 }
 
+/// A `Structural.eqnInfoExt` entry of module `module`: the function and its native equation info.
+pub(super) fn structural_eqn_entry<C: Core>(h: &mut H<C>, e: Ref<'_, Prod<lean::Name, lean::StructuralEqnInfo>>, module: u32) -> Result<(Name, StructuralEqnInfo), String> {
+    let info = e.snd();
+    let (num_fixed, perms, rev_deps) = perms(info.fixed_param_perms())?;
+    Ok((native_name_ref(h, info.decl_name()), StructuralEqnInfo { lparams: names(h, info.level_params()),
+        ty: expr(h, info.type_())?, value: expr(h, info.value())?, rec_arg_pos: count(info.rec_arg_pos(), "recArgPos")?,
+        decl_names: name_array(h, info.decl_names()), num_fixed, perms, rev_deps, module }))
+}
+
 /// `FixedParamPerms`, as the native equation infos hold them: the number of fixed parameters, each function's
 /// permutation of them, and their reverse dependencies.
 fn perms(p: Ref<lean::ElabFixedParamPerms>) -> Result<(u32, Vec<Vec<Option<u32>>>, Vec<Vec<Vec<u32>>>), String> {
@@ -259,11 +268,7 @@ pub(super) fn read<C: Core>(rt: &mut Rt<H<C>>, image: &Image, olean: usize, modu
     }
     let mut structural = Vec::new();
     for e in entries_of::<Prod<lean::Name, lean::StructuralEqnInfo>>(private, "Lean.Elab.Structural.eqnInfoExt")? {
-        let info = e.snd();
-        let (num_fixed, perms, rev_deps) = perms(info.fixed_param_perms())?;
-        structural.push((native_name_ref(h, info.decl_name()), StructuralEqnInfo { lparams: names(h, info.level_params()),
-            ty: expr(h, info.type_())?, value: expr(h, info.value())?, rec_arg_pos: count(info.rec_arg_pos(), "recArgPos")?,
-            decl_names: name_array(h, info.decl_names()), num_fixed, perms, rev_deps, module }));
+        structural.push(structural_eqn_entry(h, e, module)?);
     }
     let mut parser = Vec::new();
     for e in entries_of::<lean::ScopedEntry<lean::ParserOLeanEntry>>(public, "Lean.Parser.parserExtension")? {

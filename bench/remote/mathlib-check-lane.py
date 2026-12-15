@@ -245,10 +245,13 @@ def statuses(path):
 
 def regressions(name, before_path, base, sha, now, out):
     """The report lines of NOW's statuses at SHA against the earlier run NAME's (BEFORE_PATH, at revision BASE): the
-    count, then each culprit commit of what regressed (bisect, its probes under OUT/bisect) with its modules."""
+    count, then each culprit commit of what regressed (bisect, its probes under OUT/bisect, run only when something
+    regressed) with its modules."""
     before = statuses(before_path)
     regressed = sorted(m for m, r in now.items() if not ours(r) and ours(before.get(m)))
     lines = [f'against {name}: {sum(map(ours, now.values()))}/{len(now)} ours, {len(regressed)} regressed']
+    if not regressed:
+        return lines
     REPORT.update(out=out, header=lines[0])
     found, unresolved, broken = bisect(base, sha, regressed, out)
     for k in ('out', 'header', 'rounds', 'found', 'open'):

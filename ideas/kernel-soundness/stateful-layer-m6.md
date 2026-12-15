@@ -2,7 +2,7 @@
 
 This file is the reconciled paper plan of milestone 6 of the [stateful layer plan](stateful-layer-plan.md): extending the tree-level model `Model.K`, the simulation relations `Rep`/`RepFailed`, and the single-process theorem `kernel_sound` ([kernel-end-statement-leap.md](kernel-end-statement-leap.md) §1.4) to module views, copy relocation, partial-axiom masks, module artifacts (`begin_module_artifact`, `commit_module_artifact`, `rollback_module_artifact`, `import_module_artifact`), import roots (`new_root`, `enter_root_view`), bootstrap flat images (`write_bootstrap`, `load_bootstrap_mapped`, `load_bootstrap_mapped_root`), and in-process `freeze`/`thaw`, culminating in the zero-external-root multi-process companion theorem `kernel_sound_dag` ([kernel-end-statement-leap.md](kernel-end-statement-leap.md) §1.6).
 
-Rust references are to `kernel/src` and `elab/src` at the frozen kernel `origin/main` `fd7185ea7f` (all files under `kernel/src/artifact/*`, `kernel/src/snapshot.rs`, `kernel/src/snapshot/*`, `kernel/src/parse/views.rs`, `kernel/src/parse/views/bootstrap.rs`, `kernel/src/flat.rs`, `kernel/src/flat/writer.rs`, `kernel/src/storage/{packed,page_cache}.rs`, `kernel/src/quotient.rs`, `kernel/src/synthetic.rs`, `kernel/src/builtins.rs`, `elab/src/kernel.rs`, `elab/src/kernel/worker.rs` — *read* at the earlier pins `0bb74479c8` and `fb5da47742` and carried to `fd7185ea7f` along the diff: a cited line is unchanged since the pin it was read at, or was read again at `fd7185ea7f`). Lean references and reuse counts are *measured* on `4a07cef17c` / `origin/kernel-module-theorem` (`b886f5659c`, 0 `sorry` across all module/image files). The Lean text in §§2–4 has not been compiled.
+The kernel sources under `kernel/src` correspond to the extraction identified by `kernel/verification/refinement/generated/Kernel/Generated.stamp`. The Lean definitions and proofs live under `kernel/verification/refinement`. The elaborator call sites in §1 describe the consumer under `elab/src`. A kernel source match alone cannot establish which calls a deployed executable makes.
 
 State and Lean location: [stateful-layer-plan.md](stateful-layer-plan.md) §4.
 
@@ -20,12 +20,12 @@ Every semantic guarantee about imported declarations therefore comes from the ea
 
 1. **BLAKE3 collisions — unconditional disjunctive form in §1.6 (Gregor's wording).**
    A section's manifest binds its direct and referenced imports only by module name and 32-byte BLAKE3 hash (`manifest.rs:25-56, 82-123`), never comparing dependency bytes. Without ruling out a hash collision among the family's sections, a 4-run counterexample breaks soundness: `tr₁` commits `A` with `axiom x : Nat` (`B₁`, hash `H`); `tr₂` commits `A` with `axiom x : Bool` (`B₂ ≠ B₁`, same hash `H`); `tr₃` imports `B₁` and commits `B` with `def y : Nat := x` (`B_B`, referencing `(A, H)`); `tr₄` imports `B₂` then `B_B` and accepts ill-typed `y : Nat := x` with `x : Bool`.
-   Because universal collision-freeness is false by pigeonhole, it is never asserted as an axiom or Lean hypothesis. Instead, `kernel_sound_dag` (§4.1) is stated unconditionally in **disjunctive form**: for every wired family `F` of runs, *either* `F` contains an explicit BLAKE3 collision between two distinct sections it wrote (`HasBlake3Collision F`), *or* every run satisfies all four clauses of `kernel_sound` plus `EnvExtends`. The trusted base ([stateful-layer-premises.md](stateful-layer-premises.md) §0) records the cryptographic expectation once ("nobody exhibits a BLAKE3 collision among the sections leap writes"), alongside determinism of `blake3::hash` (`artifact/io.rs:17-19`) and the OS file/mapping stability law for bootstrap snapshots.
+   Because universal collision-freeness is false by pigeonhole, it is never asserted as an axiom or Lean hypothesis. Instead, `kernel_sound_dag` (§4.1) is stated unconditionally in **disjunctive form**: for every wired family `F` of runs, *either* `F` contains an explicit BLAKE3 collision between two distinct sections it wrote (`HasBlake3CollisionM6 F`), *or* every run satisfies all four clauses of `kernel_sound` plus `EnvExtends`. The trusted base ([stateful-layer-premises.md](stateful-layer-premises.md) §0) records the cryptographic expectation once ("nobody exhibits a BLAKE3 collision among the sections leap writes"), alongside determinism of `blake3::hash` (`artifact/io.rs:17-19`) and the OS file/mapping stability law for bootstrap snapshots.
 
-2. **Host-parametric `Checks` with `Renaming` (Route (a), folded into milestone 1a §5).**
-   The writer checked a module's declarations in its own environment; the importer hosts the module's import closure possibly under renamed internal names (copies), in another order, among other modules. Rather than transporting judgments along `EnvMap` (`HeadTransport`/`ReadingTransport` + `entry_setSupported_mapHead`), `Checks` in [stateful-layer-m1a.md](stateful-layer-m1a.md) §5 is stated for every well-formed host `P : Pred` and injective `ν : Renaming` (fixing `fixedNames = builtins::fixed_artifact_name`, `builtins.rs:55-60`) with `Hosts P ν (cone sp before d rs)` and `RecStable ν rs` (each recursor row of `rs` keeps its last component over the image of the type it is named from, `decls.rs:338` — a condition on the declaration's own recursor rows rather than a field of `Renaming` or a condition on every name `T.rec_k`, because a relocation can move a name `T` while leaving an unrelated constant `T.rec`, or `T.rec_5` beyond the block's auxiliaries, unmoved).
-   - Verified by both reviewers against `Layered/Nbe/Motives.lean` (`MotiveEval`, `MotiveConv` universally quantify over `L : LogicalWorld`, which carries no names) and `Layered/Nbe/Sound/DerivesSound.lean:27`: **zero changes to `Layered/Nbe`'s 103,076 lines**.
-   - Unifies milestone 5's per-part clause 4 (`ν = id` at the part's `Pred`) with milestone 6's import transfer (arbitrary `ν`, one-line composition `ν ∘ φ`, Lemma M2), and re-derives `block_supported` directly at the receiver's `Pred` via `extendPred` (eliminating `EnvMap`, `HeadTransport`, and `entry_setSupported_mapHead`).
+2. **Host-parametric checks under renaming.**
+   The writer checks declarations in its own environment. The importer may install their dependencies in a different order and rename internal names to copies. In `theory/Model/Step.lean`, `Checks` requires that if `RowRefsClosed` holds for the declaration’s cone, every `P : Pred` and `ν : Renaming` satisfying `Hosts P ν (cone spelled before d rs)` and `RecStable ν rs` admit evidence for the renamed declaration and rows ([milestone 1a](stateful-layer-m1a.md) §5). The renaming is injective and fixes `fixedNames`. Only the declaration’s own recursor rows must keep their last component over the renamed base. Relocating `T` can leave an unrelated `T.rec` or `T.rec_5` unmoved.
+   - The identity renaming gives the session case. Import composes renamings (Lemma M2) and uses `block_supported` at the receiver’s predicate.
+   - In `Layered/Nbe/Motives.lean`, `MotiveEval` and `MotiveConv` quantify over every `LogicalWorld` satisfying `WorldAgreesC` on the relevant inputs. The map from kernel handles to model names carries the renaming.
 
 3. **Erased theorem proof terms (`decls.rs:211-214`) and explicit `DagWiring`.**
    On the wire, `Declaration::Theorem`'s proof term is erased to a 128-bit `Identity::Theorem { fingerprint }`. In `kernel_sound_dag`, `DagWiring` records explicit causal producer edges (`importSrc`, `snapshotSrc`) — necessary even when two producers emit identical section bytes from different theorem proofs — and `acceptedDag` appends the producer's full `Decl` list renamed by `σ`, retaining theorem proof terms. This both supplies the inhabiting witness for Metalean's `EntryWF.opaque` and ensures clause 4's `DepClosed` sees bad-axiom dependencies (such as `sorryAx`) inside imported theorems.
@@ -33,45 +33,101 @@ Every semantic guarantee about imported declarations therefore comes from the ea
 4. **Family-form quotients (1a §6.4), import-root `DepClosed`, and `Eq`-route immutability.**
    - In an import root (`root = true`), `quotient::declare` (`quotient.rs:44-70, 245-248`) resolves `Quot`, `Quot.mk`, and `Eq` through the view, declaring copies (`Quot._leap_copy.1` over `Eq._leap_copy.1`). Milestone 1a §6.4 is already written in family form (`Kind.quotient (q : QuotKind) (family eqName : Name)`, `HasCanonicalEqAt`, `canonicalEq`, per-family `quotName`/`quotOne`/`quotEq`), so M6 uses 1a's `extend_quot` verbatim without reopening 1a.
    - A copied `.quotient s .type` does not syntactically mention the `Eq` it resolved (`Eq._leap_copy.1 ∉ spelledNames`), and which copy the view resolves is not a function of the transcript: it is `visible_constant` of the name `Eq` (`quotient.rs:245-248`, `parse/views.rs:689-694`), which depends on the copy the import closure makes visible. `DepClosedM6` (§4.1) therefore closes a `.quotient _ .type` over every inductive declaration of a name `Eq` or `Eq._leap_copy.k` (`IsEqName`). The resolved name is one of these: every name registered or minted for the display name `Eq` is `Eq` or a copy minted at `views.rs:745-748` (`views.rs:437-456, 713-757, 837-852, 1040-1045`, `views/bootstrap.rs:62-68`, *read*; the lemma also needs that the anonymous name is never copied), and it is an inductive type (`quotient.rs:192-204`). Outside roots the clause adds nothing new for the resolved name, since `` `Eq `` ∈ `spelledNames`.
-   - **`Eq`-route immutability (verified in `parse/views.rs` at `fd7185ea7f`, zero kernel change):** `extend_quot`'s `.lift` case requires the `Eq` resolved at `Quot.lift` to equal the `Eq` resolved at its `Quot`. Verified across every write to `views.local` (`views.rs:179, 285, 453, 757`): at `quotient::declare` for `Quot`, `eq₀ = visible_constant("Eq")` is already installed and visible; `check_quotient_member` (`views.rs:958`) requires `Quot.lift` in the same `views.current`, where neither `view_declaration_name` (`:717`, `:722`) nor `views.register` (`:452`, since `screen_copy_name` blocks unminted copies and `"Eq"` has no proper prefix) can overwrite `local["Eq"]`. Stated as a named invariant of `RepViews` (§5.1).
+   - **Equality for a live family.** The `.lift` case of `extend_quot` needs the equality head chosen at the declaration of its `Quot`. The owner check in `check_quotient_member` restricts the obligation to the family owned by the current view. At a root, use `rootQuotEqTether` for that family and preserve the installed, visible route through `EqRoutePreserved` while the view stays open (§5.1). On replay, `check_replayed` reads the family from the declaration and the equality head of a lift from its type by `single_inductive` (`quotient.rs:90–115`).
 
-5. **Closing the opaque in-house boundary for `storage::page_cache::Pages`, `flat::Image`, and `HashSlots` ([stateful-layer-premises.md](stateful-layer-premises.md) row F2).**
-   At `4a07cef17c`/`b886f5659c`, `ReleaseAudit/Boundary.lean:46-47, 74-80` leaves these in-house kernel modules opaque. Under Gregor's zero-unproved-premises rule, no in-house code remains opaque:
-   - `flat.rs` and `storage/packed.rs` are already pure Rust over `bytemuck::cast_slice` (`KernelModel/FlatCast.lean`, 106 lines) and `Arc<dyn AsRef<[u8]> + Send + Sync>`; `Image/LoaderAgrees.lean` proves their specs once extracted.
-   - `Cache<T>` (`storage/page_cache.rs:36-42`) stores no decoder: a page is decoded through the `PageRecord` impl of its record type (`storage.rs:28-33`), so the module extracts. `PagesFamilyReturn`, `PagesFamilyHostReads`, and `PagesTrimLaw` are proved over the `OnceLock` and `Mutex` rows of [host-interface.md](host-interface.md) ("Standard library synchronization cells").
+5. **Mapped storage and the host boundary** ([premises](stateful-layer-premises.md) row F2).
+   The extraction defines `storage.page_cache.Pages`, `flat.Image` and `storage.packed.HashSlots` in `generated/Kernel/Types.lean` and their operations in `Funs.lean`. The host supplies observations such as mapping alignment and synchronization effects. In `storage/page_cache.rs`, `Cache<T>` stores the image and the page cells. The `PageRecord` implementation for `T` supplies the decoder.
+   - `Image/PageCache.lean` defines `PagesFamilyReturn` and `PagesFamilyHostReads` over the handles obtained by creation, sharing, renewal and trimming. The source arguments in `Layered/Check/BaseTransport.lean` use these predicates for handles of the same image and length.
+   - In the `.session (.releaseMem _)` case of `dag_step_local_simple`, `release_checking_memory` calls `trim_decoded_pages` after releasing the stores’ values. The session proof uses `InputUnpacked`, which a mapped input need not satisfy. The simple simulation needs preservation of represented reads, lookups and open checkpoints across this trim. The transaction frame alone gives only equality of the transaction field. The concurrent proof supplies the simple reply rule for each returning fine read from the cell tags and replay (§8.1).
 
-6. **`shared_base_image` extending branch, 20-section / 13-decoder image coverage, and `Staged`.**
-   At `fd7185ea7f` (`flat.rs:8-35`, version 10), a flat image has **20 sections** and **13 lazily decoded record types**, each with a `PageRecord` impl (`snapshot/decode.rs:22-36`, `thaw.rs:151-205`): 6 packed term-storage sections (`PACKED_NODES` with `decode_packed_node`'s `MaskTag::{WideMask,WideBound}` and `ConstLevelsTag::Pooled` checks, `EXTRA`, `LEVEL_ARGS`, `WIDE_MASKS`, `NATS`, `STRS`), `LEVELS`, `NAMES`, `DECLS`, `WORDS`, `BYTES`, `HINTS`, `HINT_TABLE`, `LEVEL_TABLE`, `NAME_TABLE`, `DISPLAY_TABLE`, `DECL_INDEX`, `FREE_NAMES`, `FREE_BOUNDS`, and `BOOTSTRAP`. `Image/FreshProof.lean` (415 lines on `b886f5659c`) proves only `DECLS` on the fresh branch (`Image/DirCounts.lean:32` assumes `shared_base_image = ok none`), whereas production (`elab/src/kernel/worker.rs:2525-2596`) takes the extending branch every 224 MiB (`BOOTSTRAP_REPLAY_BYTES`). M6b covers all 20 sections / 13 decoders (sections 1–9 on both fresh and `shared_base_image` prefix-copy paths, `WORDS`/`BYTES` prefix-copy + pool tail, `HINTS`/`HINT_TABLE` fresh vs `write_hints_extending`, sections 14–20 direct writes, plus `bootstrap.rs` `OwnerMap`/`MappedArtifactRows`), states `from_image_sim` as a round-trip (`ImageEncodesInput img s₀` from `snapshot_encode_sim`) matching lazy `Pages::new::<D>` decoding, and re-targets `Image/WriterHost.lean` to `struct Staged` (`snapshot.rs:62-91`).
+6. **Fresh and extending bootstrap images.**
+   The version 10 directory in `flat.rs` has 20 sections. The 13 lazy record decoders are the `PageRecord` implementations in `snapshot/decode.rs` used by `snapshot/thaw.rs`’s `from_image`. The worker’s `write_bootstrap_image_bounded` divides a long replay into batches using `BOOTSTRAP_REPLAY_BYTES` (224 MiB), rounding to module boundaries. It can reload an intermediate image as the base for the next batch.
+   - `writeBootstrapDecodes_proved` in `Layered/Check/WriterExtendingSections.lean` combines the fresh and extending proofs, including the registry. For a represented quiescent writer, `snapshot_encode_sim` gives `ImageEncodesInput` for any image that `Loaded` certifies over the emitted bytes at the accepted directory. For an accepting generated load, `flat_image_load_run` gives `Loaded` and the directory equation. Given `ImageEncodesInput`, `from_image_sim` follows the generated `from_image` run and recovers packed storage, term and name cell agreement and the clean transaction and job state (§§3.3, 5.2).
+   - `snapshot::write_bootstrap` holds `STAGING_LOCK` from `write_staged` through the rename. For each write relied on by a load, the file proof identifies the bytes published at the rename (§§4.1, 8).
 
-7. **Flags for the moving kernel (rework, S1–S5, the stock-bootstrap format):**
-   - `replay` inserts imported declarations via `Input::insert_decl` (`decls.rs:742`), bypassing `Input::install`. Any check added to `install` (S5's synchronous `builtins::validate`, M1c's confined zero check R1–R4) is therefore not re-run on import; soundness holds because the writer ran it and `RowsOf` / `BlockLayout` (including R1–R4) are preserved by `Renaming` (Lemma M3).
-   - `Provenance::StockBootstrap` and `Group::BootstrapInductive` (`decls.rs:18, 37, 52-55, 460, 562-564, 726-729, 736`) have no producer outside tests: the checked path installs an unsafe block as `Kind::Inductive` (`inductive.rs:1453-1468`), never as the axiom rows the group stands for, and leap commits only `Source` and `StandIn` (`elab/src/kernel/worker.rs:117-118`). Until they are deleted, the reader lemma of M6b keeps their case.
-   - The frozen kernel has S1, S2, S3 and S5 and not S4: `ensure_quiescent` reads no cross-call batch, `Input::context` is refreshed eagerly across view, mask and thaw transitions, the input holds the package's verdicts and no package store, a declaration's reserved-name validation runs at `declare`, and `Store::for_context` keeps a pooled store of no generation (`nbe.rs:878-885`).
+7. **Declaration checks and the bootstrap format.**
+   - `BlockReader::read_block` takes two installation paths. It rechecks a `Group::Partial` block when `input.has_partial_axioms()` holds, calling `mutual_definitions`, which runs `builtins::validate` on each member before insertion (`artifact/decls.rs:704–718`, `parse.rs:1834–1859`). Otherwise it inserts the declarations directly through `insert_decl`, bypassing `Input::install` and its synchronous validation (`artifact/decls.rs:720–745`, `parse.rs:2859–2869`). The writer supplies the formation and safety facts required on both paths. Lemma M3 transports `RowsOf` and `BlockLayout`, including M1c’s confined zero check R1–R4, across the import renaming.
+   - The worker maps its provenance to `Source` or `StandIn` in `elab/src/kernel/worker.rs`. The reader must also handle `Provenance::StockBootstrap` and `Group::BootstrapInductive` on arbitrary bytes. An ordinary checked unsafe inductive is installed as `Kind::Inductive` (`inductive.rs:1453–1468`).
+   - `Input::install` captures the spelling context before insertion, validates the signature and records the declaring limits with a queued job (`parse.rs:1818–1827`). `Store::for_context` resets a store tagged with a different generation and filters native verdicts against the known names (`nbe.rs:878–885`).
+
+8. **Source boundary for the DAG statement.** Before the M6 milestone audit, Wave 1 separates the statement of `kernel_sound_dag` from its proof. Put `DagWiring`, `ReliedWrite`, `ExecToConcurrentM6`, `RunsM6`, `KernelSoundDagConclusion` and the statement definitions they use in the DAG modules into files a reader can review without traversing the simulation proofs. Check the same source boundary as for the session theorem, including the reviewed imports, declarations, file hashes and forwarding proof. Account explicitly for declarations without a source range when extending the file check. Keep the session check intact.
 
 ---
 
-## 1. Call alphabet at `origin/main` (`fd7185ea7f`)
+## 1. Call alphabet and release coverage
 
-Audited against every `pub fn` in `kernel/src/` and every call site in `elab/src/kernel.rs` and `elab/src/kernel/worker.rs` (*read*):
+`CallM6` and `CallReturnM6` in `Layered/Stateful/DagTypes.lean` extend the session interface of `Statement/KernelAPI.lean`. The table identifies the Rust operations and their consumers. The transcript uses handles for inputs, checkpoints and frozen values. A successful `writeBootstrap` event records the bytes published by the rename (§4.1), even though the Rust function returns unit.
 
-| Category | Rust entry point (`fd7185ea7f`) | Return | Caller (`elab/`) |
+| Category | Rust entry point | Return or handle | Consumer under `elab/src` |
 |---|---|---|---|
-| **M1–M5 Session (17 calls)** | `Input::new`, builders, `declare`, `flush`, `checkpoint`, `commit_checkpoint`, `rollback`, queries, inspections, memory calls | As in `EndStatement/Calls.lean:100-118` | `kernel.rs`, `worker.rs` |
-| **Root creation** | `Input::new_root(threads)` (`parse.rs:651`) | `InputId` (`root = true`) | `worker.rs:2146` |
-| **Module identity & root view** | `Input::name_native_module(index, name)` (`views.rs:534`) | `Result<()>` | `worker.rs:2095, 2566` |
-| | `Input::enter_root_view(index, name, imports, partial_axioms)` (`views.rs:630`) | `Result<()>` | `worker.rs:2690` |
-| **View naming & inspection** *(session calls: `inspect` and `viewOp`; they answer by the view from M6 on)* | `visible_constant`, `declaration_name`, `declared`, `display_name`, `repeated`, `view_generation` (`views.rs:689-868`) | `Name` / `bool` / `u64` | `kernel.rs:229, 234-235, 382, 640, 1095, 1108, 1123` |
-| **Module artifacts** | `begin_module_artifact(module)` (`artifact/mod.rs:201`) | `Result<ModuleCheckpoint>` | `worker.rs:2496` |
-| | `commit_module_artifact(cp, module, prov)` (`artifact/io.rs:23`) | `Result<Section>` (`bytes`, `hash`) | `worker.rs:2504` |
-| | `rollback_module_artifact(cp)` (`artifact/mod.rs:243`) | `Result<()>` | `worker.rs:2518` |
-| | `import_module_artifact(module, bytes, expected_hash)` (`artifact/io.rs:34`) | `Result<Provenance>` | `worker.rs:2603, 2714` |
-| **Bootstrap snapshots** | `snapshot::write_bootstrap(input, path, sections, toolchain)` (`snapshot.rs:102`) | `io::Result<()>` | `worker.rs:2225, 2557` |
-| | `snapshot::load_bootstrap_mapped(backing, sections, toolchain, threads)` (`snapshot.rs:118`) | `io::Result<InputId>` (`root = false`) | `worker.rs:2660` |
-| | `snapshot::load_bootstrap_mapped_root(backing, sections, toolchain, threads)` (`snapshot.rs:138`) | `io::Result<InputId>` (`root = true`) | `worker.rs:2668` |
-| **In-process freeze/thaw** | `snapshot::freeze(input)` (`snapshot/thaw.rs:39`) | `Result<Arc<Frozen>, (io::Error, Input)>` | `worker.rs:1892` |
-| | `snapshot::thaw(base, threads)` (`snapshot/thaw.rs:130`) | `InputId` (`root = false`) | `worker.rs:1894, 1977` |
+| **M1–M5 session** | `Input::new`, builders, `declare`, `flush`, `checkpoint`, `commit_checkpoint`, `rollback`, queries, inspections, memory calls | `CallReturn` | `kernel.rs`, `kernel/report.rs`, `kernel/worker.rs` |
+| **Root creation** | `Input::new_root(threads)` (`parse.rs:653`) | `InputId` (`root = true`) | `kernel/worker.rs` |
+| **Module identity & root view** | `Input::name_native_module(index, name)` (`views.rs:534`) | `Result<()>` | `kernel/worker.rs` |
+| | `Input::enter_root_view(index, name, imports, partial_axioms)` (`views.rs:630`) | `Result<()>` | `kernel/worker.rs` |
+| **View naming and inspection** (`inspect` and `viewOp`) | `visible_constant`, `declaration_name`, `declared`, `display_name`, `repeated`, `view_generation` (`views.rs:689-868`) | `Name` / `bool` / `u64` | `kernel.rs` |
+| **Module artifacts** | `begin_module_artifact(module)` (`artifact/mod.rs:201`) | `Result<ModuleCheckpoint>` | `kernel/worker.rs` |
+| | `commit_module_artifact(cp, module, prov)` (`artifact/io.rs:23`) | `Result<Section>` (`bytes`, `hash`) | `kernel/worker.rs` |
+| | `rollback_module_artifact(cp)` (`artifact/mod.rs:243`) | `Result<()>` | `kernel/worker.rs` |
+| | `import_module_artifact(module, bytes, expected_hash)` (`artifact/io.rs:34`) | `Result<Provenance>` | `kernel/worker.rs` |
+| **Bootstrap snapshots** | `snapshot::write_bootstrap(input, path, sections, toolchain)` (`snapshot.rs:124`) | `io::Result<()>` | `kernel/worker.rs` |
+| | `snapshot::load_bootstrap_mapped(backing, sections, toolchain, threads)` (`snapshot.rs:146`) | `io::Result<InputId>` (`root = false`) | `kernel/worker.rs` |
+| | `snapshot::load_bootstrap_mapped_root(backing, sections, toolchain, threads)` (`snapshot.rs:166`) | `io::Result<InputId>` (`root = true`) | `kernel/worker.rs` |
+| **In-process freeze/thaw** | `snapshot::freeze(input)` (`snapshot/thaw.rs:39`) | `Result<Arc<Frozen>, (io::Error, Input)>` | `kernel/worker.rs` |
+| | `snapshot::thaw(base, threads)` (`snapshot/thaw.rs:130`) | `InputId` (`root = false`) | `kernel/worker.rs` |
 
-**Outside `Call`:** `enter_module`, `base_modules` and `base_owner` are `#[cfg(test)] pub(crate)` (`views.rs:620, 574, 598`). `snapshot::path` (`snapshot.rs:41`, called at `elab/src/build/driver.rs:1534` and `elab/src/build/checkpoint.rs:838`) is a function of the build alone and takes no input. The kernel's own binary reads an export through `read_and_check` (`main.rs:30`), the checking reader of row T1 of [stateful-layer-premises.md](stateful-layer-premises.md), which leap does not call.
+**Private checking pools are a release obligation.** The session alphabet covers the process pool. In `parse.rs`, `checker_pool` re-exports `checkers::pool`. The extracted `parse.checkers.pool` creates a named `Own` pool with an empty idle list behind a mutex and an `Arc`. The extracted `Checkers` clone shares that allocation. `parse.Input.bind_checkers` replaces only the input’s checker field. These definitions in `Kernel/Funs.lean` still need public entry bodies and consumers. The lowered `Checkers.pool` accessor selects the process or owned pool, and `Pool.new` initializes the process static. Neither operation creates an endpoint’s named pool.
+
+**Slot lifetime.** In `elab/src/kernel/worker.rs`, `run` calls `new_slot` for the base endpoint. A fork request reaches `open_session`, and the control listener can request a session on a frozen base or a root. Both paths reach `open_session_slot`, which takes an idle slot or starts a `session_thread` with a new one. `new_slot` leaks the slot for the process lifetime. `endpoint_thread` installs it in thread-local `SLOT`. Reusing a slot changes the session serial and resets cancellation while keeping the same checker pool. `Endpoint::local` is test-only.
+
+**Binding.** Fresh and thawed inputs start with `Process`. After receiving each request, `requests` clears cancellation and binds a clone of the slot’s handle before any tentative settlement. A successful `publish_frozen` installs a thawed input, while failure restores the returned input. In `WriteBootstrapImage`, `write_bootstrap_image_bounded` can replace the input between batches. Each `replay_bootstrap_sections` binds a clone if the calling thread has a slot, including after reload. The separate `start_write_image` path thaws and writes on `kernel-restage`, which does not inherit the endpoint’s thread-local slot.
+
+**Dispatch and teardown.** Follow both whole-batch and queue-based work through `Input::dispatch`, `Checkers::run` and `start`. The most recently idle thread is tried first. A failed send returns the task for retry. A new thread captures a clone of the selected pool. If startup fails, the closure drops the queued work before the caller retires the lease and joins earlier dispatches. Follow `serve` through `deliver` and `Work::run`. A reusable thread returns to its pool before sending the outcome. Account for dropped captures, disconnects, unwind and thread exit. Rebinding selects the pool for future dispatches and leaves dispatched work with its original pool. A returning session drops its kernel and the endpoint thread recycles the slot. Base retirement drops the frozen handle and kernel and waits for sessions. Base quit and pipe closure explicitly forget the kernel. None of these paths frees the leaked slot.
+
+**M6 proof obligations.** Include construction, caller cloning and binding in both compiler inventories and in the `AbiEntry` to `CallM6` mapping. Keep session `Call` unchanged. Lower the three entries for the fine and simple programs and extend `m6ABI`, both handle tables and the caller’s drop observations. A constructor returns a fresh handle to a fresh pool. Cloning borrows a live handle and returns a distinct handle to the same pool. Binding moves one handle into an exclusively held input. Prevent a concurrent move or drop of a borrowed handle, and prevent any second use of a moved handle, including during unwind. Input exclusivity alone allows two different inputs to try to consume the same handle. Prove that the arguments used at return agree with those at entry.
+
+The fine rule in `Host/ResourceReplay.lean` uses idle cell zero for the process static. Distinguish private allocation at the site and reserve zero even when a private pool is created first. Each private pool needs a distinct idle mutex shared by all its clones. Combining idle lists can change whether dispatch reuses a thread or attempts a spawn that can fail. Prove replay, balance and the `SimpleStateM6` and `DagSim` steps with unchanged logical declarations and preserved physical and host invariants. Review both statement manifests because `BuildIdentity` includes the consumers’ `List AbiEntry`.
+
+**Checking the consumer boundary.** Review the [compiler inventory](../../kernel/verification/consumer-inventory/README.md) separately for `elaborator-worker` and `cli`, even when they share an executable. `check-data.py` compares the release record, capture, executable and native library digests, descriptor data, site references and the partition of compiled operations in each manifest. `summarize.py` sets `coverage` to `unestablished`. A successful data check leaves three obligations.
+
+1. **Match the build.** Bind the two modes and their executable identities to `BuildIdentity.elaborator` and `.cli` in `EndStatement/Calls.lean`. Check the launcher and its handoffs, the build inputs, compiler, target, profile and effective settings. `kernel/verification/audit/check-image.py` compares the proof revision’s kernel sources, manifest, lock and build script with the stamped commit and checks `extractedImage`, the generated files, translation script and linked ABI fingerprint against the pin. The stamp’s `lean` field records the project toolchain read by `extract-refinement.sh` when generating the image. Record the compiler and toolchain used to check the proof separately. The release check must connect that pin to the kernel actually compiled into the executables. The capture’s `build.kernelTree` identifies only `kernel/src`. Compare the other inputs at `sourceCommit` too and check the compiler arguments and build environment. The equality `b.kernel = extractedImage` in `ExtractionAndHostPremises.kernelImage` constrains the supplied identity. It cannot identify the contents of a binary from its digest alone.
+2. **Account for every path.** Start from each mode’s dispatcher roots, including the launcher’s `run-program` handoff. Check the typed sites and monomorphic boundary references behind `operationsWithReferences`. Review `otherCompiledOperations` for paths missed by the local walk. Follow process transfers, callbacks, host registrations, formatting and drops. For indirect calls, check the candidate instances and vtable slots across crates, including the native adapters and any runtime-supplied code in scope. A candidate is a possible target. An empty candidate list gives no exclusion. For each unresolved site establish its targets or show why it cannot call the kernel in that mode.
+3. **Check the interpretation.** Preserve the link from each operation to its sites. Map each kernel entry to its `AbiEntry` in the corresponding `ConsumerBuild.inventory`. For operations outside that type give the argument that accounts for their effects, including surrounding host actions and unwinding. Reject unknown operations, unsupported effects and unresolved paths before projecting to the two lists. A dropped operation leaves no obligation in either list.
+
+**The release check is open.** `ReleaseAudit.inventoryModeled_iff` in `audit/ReleaseAudit/Coverage.lean` characterizes the session predicate `InventoryModeled` for an arbitrary build using representatives of `Call.entry`. Its audit checks the theorem’s axioms. The audit and the two exports leave `InventoryModeledM6` unused. The M6 gate must check this predicate on the two lists of the matched build. For every entry in either list it requires a witness under `CallM6.entry` or the explicit `snapshotPath` exception. Empty lists satisfy it vacuously. A successful check still needs the completeness argument above and the execution’s fit to the host and caller model.
+
+- `AbiEntry.count` has no witness in `Call.entry` or `CallM6.entry`. Reject it if present. `Input::count` counts submitted declaration groups, distinct from `name_count` and `term_counts`. Check both manifests for its use before drawing a conclusion about a release.
+- For `limits::with_limits`, retain the lane’s scope entry and restoration around the enclosed calls, including unwinding. Record cancellation observations at their actual polls.
+- `snapshot::path` appends the build’s ABI suffix to the supplied path and is explicitly exempted by `InventoryModeledM6`. Account for `is_special_name` as a pure spelling test, `term::universe_args` as argument construction, `UniverseArgs::as_slice` as a read of those arguments and `Error::exception` and `Error::provisional_constants` as projections of the returned diagnostic. The report builder’s subsequent calls on the input are session inspections.
+- `enter_module`, `base_modules` and `base_owner` in `parse/views.rs` are test helpers. The standalone kernel binary’s `read_and_check` belongs to the separate export reader ([plan §4](stateful-layer-plan.md#other-proof-modules-and-scope)).
+
+**Compiled calls without a typed site.** For each compiled reference, follow the monomorphic caller and its inlining chain to the enclosing operation. For example, connect `Arena::get` and `Storage::unpack_packed` in the expression readers to the actual inspection, including any page initialization on a mapped read. A cache initializer can allocate cells or decode a page (§8.1). Trace the `Checkers` clones at binding to the same pool handle, and the drop of the `Restore` guard in `with_limits` to the corresponding scope. Account for formatting and the cloning of returned declarations, rules and name keys where they run. A matching method name alone cannot establish that the enclosing operation covers the effects.
+
+**Worker verdict in each mode.** The `cli` and `elaborator-worker` inventories group dispatcher roots. Production `BuildKernel::start` starts `/proc/self/exe kernel-worker` over pipes (`elab/src/kernel/worker.rs`). `BuildKernel::Local` is test-only. For each request, identify the outcome its reply establishes. A successful `Check` response can carry refusals. Distinguish replacement from no installation. A tentative check can be retracted. `StartWriteImage` acknowledges startup. A claim of publication needs the completed write and rename.
+
+1. **Startup and isolation.** Verify the executable, argument dispatch through `main.rs` to `kernel::worker::serve`, inherited environment and descriptors, dynamic dependencies and initialization. Hardening in `serve` begins after loading. Include threads, forks and restarts. Show that clients can affect the worker and its relied-on state only through the accounted interfaces, including the request pipes, fork and cancellation sockets, files and shared mappings.
+2. **Reach.** Keep process handoffs distinct from calls within one address space. Follow each edge across crates with its build target, caller and callee instances, site and signature or vtable slot. For example, follow `call_foreign` into `lean_rt::capi::call_c` and the indirect calls in its defining crate. Whole-target counts, marks grouped by symbol and empty summaries cannot exclude a path from a process. List reachable unsafe code and `extern "C"` entry points and bound their effects. Check the interpreter and the three routes below separately in each process. Excluding them from the worker leaves the client paths to check.
+3. **Caller.** Trace every possible request stream through decoding, kernel calls and replies, including malformed input, concurrent sessions, cancellation and unwinding. For the session show `Borrowing`, `ReturnPairing` and `NoReuseAfterUnwind` for the worker loop. Safe Rust alone does not establish ticket and lane pairing or retirement of a receiver after unwind. For the DAG show `DisjointLivePublicM6`, `PublicWellBracketedM6` and `NoReuseAfterUnwindM6` and match the actual call events to `ExecToConcurrentM6`.
+4. **Artifact provenance.** The worker’s `committed` set records authorization. `AllowPreexisting` accepts supplied pairs before the build starts. Before that point `ImportSection` can mark a supplied pair before replay succeeds. `ImportCachedSection` marks it after successful replay. Check the replay on the actual section bytes, including admission through the user cache or trusted store. Trace the trust log and inherited and forwarded commitments across workers. Check the image paths separately.
+
+`WriteBootstrapImage` can start from a mapped prefix and replay request-supplied sections outside the section admission checks. Include their order, bytes and partial axioms. `LoadBootstrapImage` and `LoadRootImage` use the requested path and ordered sections directly. Connect the bytes actually read, including through reused mappings, to the DAG’s writes and publication conditions for as long as the reads rely on them.
+
+**Effects outside the worker loop.** Keep unresolved indirect sites in the whole executable separate from unmatched instances in a process graph. A re-export can give one type two printed paths. To reconcile a leaf, check the defining crate and item, type arguments, incoming edges and body in both captures. This explains that instance only. A worker graph with a candidate at every site still needs an argument that the candidates cover the actual targets. It cannot settle the client’s adapter calls or boxed callbacks.
+
+For each reachable in-house unsafe Rust function and C call, justify its effects against the existing contracts. Include mapped ranges and their lifetimes, page release during reads, allocator configuration, process exit and any linked profiling hook. Follow calls into uncaptured code. A foreign declaration alone gives no account of its implementation. Check the expanded thread-local accessors and initializers even when their reported source spans point into the standard library. In particular, relate `SLOT` to the endpoint serving the request and `DECLARING` to the limits captured when the declaring thread creates a job. Follow those limits to the checking thread.
+
+In `elab/src/kernel/worker.rs`, follow `listen_for_forks` through opening a root or a session on a frozen base and through trust export and forwarding. For `listen_for_cancels`, match the slot index and session serial to the flag written and the polls that read it. Check resets in `open_session_slot` and the request loop, and show that the flag outlives the jobs that can poll it. The poll contract allows either answer on each read. Track `kernel-starter`, the session threads and their private checking pools through startup, handoff and retirement. For `start_write_image`, account for the thaw and write on `kernel-restage`, any concurrent release of mapped pages, and the rename or failure. Show that these threads and the parallel section readers preserve the caller, host and artifact conditions above. These effects remain open coverage obligations.
+
+**Publishing the worker image.** In `start_write_image` the destination of `write_bootstrap` is `tmp = path.with_extension("tmp")`. The kernel renames its staged file to `tmp` under `STAGING_LOCK`. Once that call returns successfully, the worker renames `tmp` to `path` outside the lock. `RenamedContentM6` (§4.1) identifies the bytes at the first rename. For a load that relies on this write, show that the second rename publishes those same bytes. Account for other writers and cleanup paths that can reuse `tmp`, including distinct destinations with the same temporary name. Trace the published bytes to the mapping actually read by the loader.
+
+**Full deployment.** A worker verdict covers the input the worker saw. Separately establish the client’s choice of input, correspondence of request, reply and consumed artifact across process transfers, and handling of failure, cancellation and restart. Exclude reliance on a missing, stale or unrelated success. Check the other processes in each mode, including any calls outside the worker.
+
+**Indirect calls.** Each route below needs a mechanically checked bound on effects and confinement to the checked interfaces, or an enforced exclusion verified for the deployed configuration. Include unsafe consumer code and effects outside the ABI. A library digest, executable addresses and absence of named kernel exports alone leave these obligations open.
+
+- **Adapter dispatch.** Track each adapter and direct function pair at `call_native` and `n_apply` (`elab/lean-rt/src/native/abi.rs`) through `Rt::load_native`, pending entries, replacements, fallback, links and slots. Check the selection policy and identities of shipped, cached and runtime-generated code, including toolchain rebuilds and precompiled dependencies and project modules. Check the executable digest, profile byte and ordered pairs of module name and image digest used to select the toolchain library. Check the provenance of the `.slots-*` caches keyed by the function directory.
+- **Loading and foreign calls.** `LEAP_NATIVE=off` gates toolchain and precompiled loading. `Lean.Dynlib.load` can still load a library. Account for initialization separately from the trap at `runAsInit`. Loading alone establishes no adapter target. Trace foreign symbol lookup through `RTLD_DEFAULT` to `Kind::Foreign` and `call_foreign` independently.
+- **Callbacks and effects.** Follow function addresses, `NativeCtx`, `lean_apply_*`, `leap_call_export`, host registrations and the meta host’s extern table (`elab/src/elab/lean_meta/externs.rs`) through all re-entry. Account for effects on memory, handles, control flow and files used by the run, including paths that make no direct kernel call.
+
+For the boxed `FnOnce` in `elab/lean-rt/src/tasks/blocking.rs`, `run_completed` dispatches the `publish` field of a queued completion. Check that the queue starts empty and identify every producer. To exclude this call in a particular build, verify from the configured sources and compiled instances that no path can reach the push in `background_task`, including through `CompilerWorker::submit`. Otherwise trace the queued closures and their callbacks. Repeat this check for each capture.
 
 ---
 
@@ -108,10 +164,10 @@ structure MaskedDef where
 (`ModuleCheckpoint.publication` and `.module`, `artifact/mod.rs:222-223`). -/
 inductive MarkKind | session | modOuter | modInner
 
-/-- An open checkpoint: the entry length, and the view and masks to restore
-(`Checkpoint.views`, taken by `views.begin`, `parse/transaction.rs:520`). -/
+/-- The two saved lengths delimit the entry prefix and the artifact suffix. -/
 structure Mark where
   len    : Nat
+  artLen : Nat
   kind   : MarkKind
   view   : Option View
   masked : List MaskedDef
@@ -133,6 +189,10 @@ structure KM where
 /-- Underlying 1a `K` projection (`entries.map (·.toEntry)`). -/
 def KM.toK (k : KM) : K := ⟨k.entries.map (·.toEntry), k.marks.map (·.len), k.failed⟩
 
+/-- The oldest `artLen` artifacts in a list ordered newest first. -/
+def KM.artifactsAt (k : KM) (artLen : Nat) : List (ModIdx × Nat × Installed) :=
+  k.artifacts.drop (k.artifacts.length - artLen)
+
 /-- Owning module of an installed row name, derived directly from `k.entries`. -/
 def KM.ownerOf (k : KM) (n : Name) : Option ModIdx :=
   (k.entries.find? (fun e => e.rows.any (·.name == n))).bind (·.owner)
@@ -151,25 +211,28 @@ def Visible (k : KM) (n : Name) : Prop :=
 def KM.effectiveRows (k : KM) : List Row
 ```
 
-`KM.init root` has empty `entries`, `marks`, `natives`, `artifacts`, `masked`, `failed := false`, `view := none`, `isRoot := root`. Putting `owner` on `MEntry`, tagging each artifact record with the `entries.length` at which it was installed, and keeping the view and masks on each mark means both ordinary `rollback` (even across nested checkpoints containing imports or committed modules, `parse/transaction.rs:520, 606`) and `rollbackModule` restore `ownerOf`, `artifacts`, `view`, and `masked` cleanly by truncation.
+`KM.init root` has empty `entries`, `marks`, `natives`, `artifacts`, `masked`, `failed := false`, `view := none`, `isRoot := root`. Entries grow at the end and artifacts at the front. A mark saves both lengths. The entry prefix determines `ownerOf`, and the oldest `artLen` artifacts determine the saved artifact map. An artifact’s entry stamp identifies the prefix used by `KM.Inv.artifactRows` to recover its rows. Two empty modules can have the same stamp, even if a checkpoint separates their installations.
+
+Rust journals the artifact map independently of declarations. A checkpoint calls `views.begin`, and commit and rollback call the corresponding view operations (`parse/transaction.rs:520, 560, 606`, `parse/views.rs:118–156`). Both the writer and the importer insert the artifact after closing the module checkpoint and before committing the publication checkpoint, even for zero rows (`artifact/mod.rs:276–302, 331–357`). If an enclosing checkpoint remains, the nested commit keeps the undo entries for that enclosing rollback (`storage.rs:646–664, 710–740`). For example, install empty module A, take a checkpoint, then install empty module B. Both stamps equal the saved entry count. Rollback keeps A and removes B. The model can use the saved artifact count because each installation adds a fresh key. Rust keeps the undo information in the map itself.
 
 ### 2.2 Why views, copies, masks, and multi-`Quot` do not complicate `Sound`
 
 1. **Copies and diamond `subsumes`/`canonical_ranks` (`views.rs:289-419, 479-514`) never alter `E`.** Every copy is installed at its own distinct structural `Name`; `select`/`subsumes` only update `views.local` in `RepViews`, so no calculus equivalence between subsuming copies is needed.
 2. **Partial-axiom masking leaves safe rows and `E` invariant (`effectiveRows_safe_eq`):** `select_partial_axioms` (`views.rs:223-258`) swaps `partialFlag = true` (`safe = false`) with `unsafeFlag = true, Kind::Axiom` (`safe = false`). Hence `k.effectiveRows.filter Row.safe = logical k.toK.entries`: `E`, `Roles`, `Pred`, and every safe judgment are unchanged across mask entry/exit, while `k.masked` simulates `getDecl` on masked flagged rows.
-3. **Multiple `Quot` families are already covered by 1a §6.4.** Every `.quotient .type fam eqName` installs its own `Entry.quot ηEq`, and `check_quotient_member` / `check_quotient_members` enforce per-family uniqueness (`QuotUnique`).
+3. **Multiple `Quot` families are already covered by 1a §6.4.** Every `.quotient .type fam eqName` installs its own `Entry.quot ηEq`, and `check_quotient_member` / `check_quotient_members` enforce per-family uniqueness (`QuotUnique`). The proof that the search covers every installed member uses `RepViews.quotientDisplay` (§5.1).
 4. **Spelled names resolved by a declaration's view and Lemma M1 (`cone_in_closure`):**
-   In `parse/views.rs:805-808` (*read*), `Input::spelling` resolves a spelling only when `self.views.visible(n)` holds. Moreover, of the 25 names in `spelledNames` (`synthetic::SPELLINGS`, `synthetic.rs:29-33`), 20 belong to `fixedNames` (`builtins::fixed_artifact_name`, `builtins.rs:55-60`); the remaining 5 (`And`, `outParam`, `semiOutParam`, `optParam`, `autoParam`) are only ever tested by the kernel on constants already present in the submitted/unfolded term (`nbe.rs:4664`, `inductive::Gadgets`) — never introduced without a mention. Thus in M6, every entry's `e.spelled` (1a §2 & §5) is taken as `{n ∈ fixedNames ∩ spelledNames | Visible k n ∧ n declared in k}`, so `e.spelled ⊆ fixedNames ∩ spelledNames` (hence fixed pointwise by every `Renaming`) and every row named in `e.spelled` is visible to `e.owner`.
+   A deferred declaration captures all 25 slots of `synthetic::SPELLINGS`. `Input::spelling` requires the exact declaration to be installed, visible and selected under its own name. An earlier row can be hidden or its display routed to a copy, so presence in the prefix alone cannot fill a slot. Conversely, after a visible `And` is installed, an unrelated safe axiom can capture `And`. Requiring every captured name in `e.spelled` would contradict `KM.Inv.spelledVisible`, since `And` is outside `Model.fixedNames`. For deferred entries use the captured resolutions restricted to `fixedNames`. Of the 25 spellings, 20 are fixed. The kernel tests `And`, `outParam`, `semiOutParam`, `optParam` and `autoParam` against existing heads. Actual references to these names still contribute through mentions and row edges. [Resolution](../../kernel/src/parse/views.rs) · [Spelling registry](../../kernel/src/synthetic.rs) · [Model names](../../kernel/verification/refinement/theory/Model/Host.lean)
 
 **Lemma M1 (`cone_in_closure`).** In a reachable state (`KM.Inv k`), for every entry `e ∈ k.entries` with `e.owner = some o`, every row in `cone e.spelled before e.decl e.rows` is owned by a module in `o`'s import closure (or unowned, which cannot occur in an artifact module since `open_module_artifact` refuses unowned declarations, `artifact/mod.rs:219-221`). *Proof.* By induction along `k.entries`: `RowsOf` inside an open view requires every mentioned constant/projection and literal/quotient prerequisite to satisfy `Visible` (`check_dependencies`, `parse.rs:2430-2476`; `get_dependency`, `views.rs:1006-1015`; `spelling`, `views.rs:805-808`), `KM.Inv` requires `∀ n ∈ e.spelled, VisibleAt e.owner n`, and module closures are transitive (`views.rs:182-208`). ∎
 
 ### 2.3 Steps and `KM.Inv`
 
 `Step` is parameterized by `blake3 : List UInt8 → Digest` (instantiated at `Leap.Statement.blake3` in `kernel_sound_dag`). The 1a steps lift to `KM`:
+- `declareIdentical`: checks `Identical k.effectiveEntries d` (`k.failed = false`), where `k.effectiveEntries` applies `maskRow k.masked` to each entry's rows while retaining `Entry.decl` (`allRows k.effectiveEntries = k.effectiveRows`), leaving `k` unchanged. This matches `identical_redeclaration` reading the effective declaration map when an active partial-axiom mask replaces a partial definition with an unsafe axiom. In `Stateful/DagSim.lean`, `ModelEventSimM6` matches a successful `.session (.declare _ raw)` directly via `(ms runIdx i iid).readDecl raw = some d ∧ KM.Step blake3M6 k (.session (.declare d)) .ok k'` rather than falling through to base `ModelEventSim` on `k.toK`; `acceptedSyncM6_declare_ok` proves the `stepOwn` accepted-declaration fold leaves effective duplicates unchanged (every primary name is already installed because `maskRow` preserves names and `RowsOf` makes recursors non-partial) and appends one pending entry on fresh installs.
 - `declareNow` / `declareDeferred`: require `sp ⊆ fixedNames ∩ spelledNames` with `∀ n ∈ sp, Visible k n`, every mentioned name and literal/quotient prerequisite `Visible k`, `k.isRoot = true → k.view.isSome` (a root declares only in its view: `root_declaration`, `declaration.rs:248-251`), `check_quotient_member`, and on `declareNow` the safe-inductive `RefsInCone sp k.toK.entries d rs` premise of 1a §5 (`declareDeferred` has `¬ Immediate d`, so never `.inductive`), and append `MEntry` with `owner := k.view.map (·.module)` and `imported := false`.
-- `checkpoint`: requires `k.FlushOK`, pushes `⟨k.entries.length, .session, k.view, k.masked⟩` to `marks`.
+- `checkpoint`: requires `k.FlushOK`, pushes `⟨k.entries.length, k.artifacts.length, .session, k.view, k.masked⟩` to `marks`.
 - `commit`: requires `k.FlushOK`, `k.marks = m :: ms` with `m.kind = .session`, and `m.view = none → k.view = none`; sets `marks := ms`. The last premise is the kernel's refusal to commit the checkpoint that entered an import root's view (`commit_checkpoint`, `parse/transaction.rs:546-551`: `closes_module && in_root_view()` returns `Err` before the flush); that refusal is the step that leaves `k`. A session mark with view `none` under an open module view cannot be on top, since the module's two marks are above it.
-- `rollback`: when `k.marks = ⟨m, .session, v, mask⟩ :: ms`, sets `entries := k.entries.take m`, `marks := ms`, `artifacts := k.artifacts.filter (·.2.1 ≤ m)`, `view := v`, `masked := mask`, `failed := false`.
+- On `rollback` with `k.marks = m :: ms` and `m.kind = .session`, restore `entries := k.entries.take m.len` and `artifacts := k.artifactsAt m.artLen`. Set `marks := ms`, `view := m.view`, `masked := m.masked` and `failed := false`.
 - `declare` refused: `declareRefused` sets `failed := true`, as in 1a. An import root's `declare` that `root_declaration` refuses (outside the root's view, or a fresh protected spelling at its exact name; `declaration.rs:228-230, 248-256`) returns before `transaction_result` and leaves the input unfailed: it is the `sessionRefusedBefore` step, whose calls include `declare`, and it leaves `k`.
 
 New steps. The calls not listed with a refused step of their own refuse as 1a's `refusedBefore` does, leaving `k`:
@@ -178,14 +241,17 @@ New steps. The calls not listed with a refused step of their own refuse as 1a's 
 -- Parameterized by `(blake3 : List UInt8 → Digest)`:
 | nameNative : k.failed = false → k.marks = [] → freshNative i s k →
     Step blake3 k (.nameNative i s) .ok { k with natives := (i, s) :: k.natives }
-| beginModule : k.failed = false → k.isRoot = false → k.view = none →
-    NoUnowned k → ImportsInstalled k M → ValidMask k M.partialAxioms → k.toK.FlushOK →
-    let v := some ⟨M.index, closureOf k M, false⟩
-    let mask := maskOf k M.partialAxioms
+| beginModule {k M} :
+    k.failed = false → k.isRoot = false → k.view = none →
+    NoUnowned k → ImportsInstalled k M →
+    ValidMask k.flushed (closureOf' k (M.imports.map Prod.fst)) M.partialAxioms →
+    k.toK.FlushOK →
     Step blake3 k (.beginModule M) .ok
-      { k.flushed with marks := ⟨k.entries.length, .modInner, k.view, k.masked⟩ ::
-                                ⟨k.entries.length, .modOuter, k.view, k.masked⟩ :: k.marks,
-                       view := v, masked := mask }
+      { k.flushed with
+        marks := ⟨k.entries.length, k.artifacts.length, .modInner, k.view, k.masked⟩ ::
+                 ⟨k.entries.length, k.artifacts.length, .modOuter, k.view, k.masked⟩ :: k.marks
+        view := some ⟨M.index, closureOf k M, false⟩
+        masked := maskOf k.flushed M.partialAxioms }
 -- A begin refuses in one of three ways (`open_module_artifact`, `artifact/mod.rs:207-240`): before
 -- its flush, leaving `k`; in its flush, which poisons; or after a clean flush, when the second
 -- checkpoint or `enter_module_view` fails and the call rolls back what it opened.
@@ -193,28 +259,53 @@ New steps. The calls not listed with a refused step of their own refuse as 1a's 
 | beginModuleRefusedInFlush : Step blake3 k (.beginModule M) .err { k with failed := true }
 | beginModuleRefusedAfter : k.failed = false → k.toK.FlushOK →
     Step blake3 k (.beginModule M) .err k.flushed
-| commitModule : k.view = some v → v.module = M.index → k.toK.FlushOK →
-    k.marks = ⟨_, .modInner, _, _⟩ :: ⟨_, .modOuter, v₂, mask₂⟩ :: ms →
-    SectionOf k M σ → Encodes σ bytes → blake3 bytes = h →
+| commitModule {k M prov v mIn mOut ms σ bytes h} :
+    k.failed = false → k.view = some v → v.module = M.index →
+    (∀ o, o ∈ v.closure ↔ o ∈ closureOf k M) →
+    k.toK.FlushOK →
+    k.marks = mIn :: mOut :: ms → mIn.kind = .modInner → mOut.kind = .modOuter →
+    (∀ e ∈ k.entries, e.owner = some M.index →
+      ∀ r ∈ e.rows, ∀ fn ∈ fixedNames, ¬ IsCopyOf fn r.name) →
+    SectionOf k.flushed M σ → Encodes σ bytes → blake3 bytes = h →
     Step blake3 k (.commitModule M prov) (.section bytes h)
-      { k.flushed with marks := ms, view := v₂, masked := mask₂,
-                       artifacts := (M.index, k.entries.length,
-                         ⟨M.name, h, M.toolchain, prov, M.imports, σ.rowNames⟩) :: k.artifacts }
-| importModule : k.failed = false → k.view = none → NoUnowned k → k.toK.FlushOK →
-    blake3 bytes = h → Encodes σ bytes → RefsInstalled k M σ →
-    Realized k M σ ν new → (∀ e ∈ new, e.checked = true ∧ e.owner = some M.index ∧ e.imported = true) →
+      { k.flushed with
+        marks := ms
+        view := mOut.view
+        masked := mOut.masked
+        artifacts := (M.index, k.entries.length,
+          ⟨M.name, h, M.toolchain, prov, M.imports.map Prod.fst,
+            rowNamesOf (k.flushed.entries.filter (·.owner == some M.index))⟩) :: k.artifacts }
+| importModule {k M bytes h σ ν new} :
+    k.failed = false → k.view = none → NoUnowned k → k.toK.FlushOK →
+    blake3 bytes = h → Encodes σ bytes → RefsInstalled k.flushed M σ →
+    Realized k.flushed M σ ν new →
+    (∀ e ∈ new, ∀ r ∈ e.rows, ∀ fn ∈ fixedNames, ¬ IsCopyOf fn r.name) →
     (∀ i (hi : i < new.length),
+      let e := new[i]'hi
       let pre := (k.flushed.entries ++ new.take i).map (·.toEntry)
-      RowsOf pre new[i].decl new[i].rows ∧
-      Checks new[i].spelled pre new[i].decl new[i].rows ∧
-      (∀ np types, new[i].decl = .inductive np types → new[i].decl.safe = true →
-        RefsInCone new[i].spelled pre new[i].decl new[i].rows) ∧
-      new[i].spelled ⊆ fixedNames ∩ spelledNames ∧
-      ∀ n ∈ new[i].spelled, VisibleInClosure k M n) →
+      let kExt := { k.flushed with entries := k.flushed.entries ++ new }
+      RowsOf pre e.decl e.rows ∧
+      Checks e.spelled pre e.decl e.rows ∧
+      (∀ n ∈ e.spelled, n ∈ fixedNames ∧ n ∈ spelledNames ∧
+        n ∈ (allRows pre).map (·.name) ∧ VisibleInClosure kExt M n) ∧
+      (∀ n ∈ e.decl.mentions ++ e.rows.flatMap Row.refs,
+        (n ∈ (allRows pre).map (·.name) ∧ VisibleInClosure kExt M n) ∨ n ∈ e.rows.map (·.name)) ∧
+      (∀ r ∈ e.rows, ∀ qk fam eqName, r.kind = .quotient qk fam eqName → qk ≠ .type →
+        ∃ j < i, ∃ eQ, new[j]? = some eQ ∧
+          ∃ rQ ∈ eQ.rows, rQ.name = fam ∧ rQ.kind = .quotient .type fam eqName) ∧
+      (∀ np types, e.decl = .inductive np types →
+        (types.all fun t => !t.unsafeFlag && t.ctors.all (!·.unsafeFlag)) = true →
+        RefsInCone e.spelled pre e.decl e.rows) ∧
+      ((∃ r ∈ e.rows, r.safe = true ∧ RowHasNatTree r) →
+        ∀ nm ∈ natLitNames, nm ∈ (logical pre).map (·.name) ∧ VisibleInClosure kExt M nm) ∧
+      ((∃ r ∈ e.rows, r.safe = true ∧ RowHasStrTree r) →
+        ∀ nm ∈ strLitNames, nm ∈ (logical pre).map (·.name) ∧ VisibleInClosure kExt M nm)) →
     Step blake3 k (.importModule M bytes h) .ok
-      { k.flushed with entries := k.flushed.entries ++ new,
-                       artifacts := (M.index, k.flushed.entries.length + new.length,
-                         ⟨M.name, h, M.toolchain, σ.provenance, M.imports, rowNamesOf new⟩) :: k.artifacts }
+      { k.flushed with
+        entries := k.flushed.entries ++ new
+        artifacts := (M.index, k.flushed.entries.length + new.length,
+          ⟨M.name, h, M.toolchain, σ.provenance, M.imports.map Prod.fst, rowNamesOf new⟩) ::
+          k.artifacts }
 -- An import refuses like a begin: before its flush (hash, imports, manifest, or the refusals of
 -- `open_module_artifact`), in the flush, or after it, when the replay or one of the two commits
 -- fails and the call rolls back to its outer checkpoint (`artifact/mod.rs:318-357`).
@@ -222,21 +313,31 @@ New steps. The calls not listed with a refused step of their own refuse as 1a's 
 | importModuleRefusedInFlush : Step blake3 k (.importModule M bytes h) .err { k with failed := true }
 | importModuleRefusedAfter : k.failed = false → k.toK.FlushOK →
     Step blake3 k (.importModule M bytes h) .err k.flushed
-| rollbackModule : k.marks = ⟨_, .modInner, _, _⟩ :: ⟨m₂, .modOuter, v₂, mask₂⟩ :: ms →
+| rollbackModule {k mIn mOut ms} :
+    k.marks = mIn :: mOut :: ms → mIn.kind = .modInner → mOut.kind = .modOuter →
     Step blake3 k .rollbackModule .ok
-      { k with entries := k.entries.take m₂, marks := ms,
-               artifacts := k.artifacts.filter (·.2.1 ≤ m₂),
-               failed := false, view := v₂, masked := mask₂ }
+      { k with
+        entries := k.entries.take mOut.len
+        marks := ms
+        artifacts := k.artifactsAt mOut.artLen
+        failed := false
+        view := mOut.view
+        masked := mOut.masked }
 -- A refused commit of the innermost open module is a rollback to the module's begin, and the
 -- input is usable again whatever `failed` was (`commit_hashed_artifact`, `artifact/mod.rs:265-301`;
 -- `rollback` clears the flag, `parse/transaction.rs:611`). A commit refused because the input is a
 -- root's or the checkpoint is not the innermost open one changes nothing (`artifact/io.rs:29`,
 -- `artifact/mod.rs:263`).
-| commitModuleRefused : k.marks = ⟨_, .modInner, _, _⟩ :: ⟨m₂, .modOuter, v₂, mask₂⟩ :: ms →
+| commitModuleRefused {k M prov mIn mOut ms} :
+    k.marks = mIn :: mOut :: ms → mIn.kind = .modInner → mOut.kind = .modOuter →
     Step blake3 k (.commitModule M prov) .err
-      { k with entries := k.entries.take m₂, marks := ms,
-               artifacts := k.artifacts.filter (·.2.1 ≤ m₂),
-               failed := false, view := v₂, masked := mask₂ }
+      { k with
+        entries := k.entries.take mOut.len
+        marks := ms
+        artifacts := k.artifactsAt mOut.artLen
+        failed := false
+        view := mOut.view
+        masked := mOut.masked }
 | commitModuleUnowned : Step blake3 k (.commitModule M prov) .err k
 | enterRootView : k.failed = false → k.isRoot = true → k.marks ≠ [] → k.view = none →
     ImportsEntered k imports → ValidMask k axioms →
@@ -254,7 +355,13 @@ New steps. The calls not listed with a refused step of their own refuse as 1a's 
 
 The model's call does not carry the checkpoint, so both refused commits are steps wherever their premises hold; the simulation takes `commitModuleRefused` exactly when the kernel's `owns_checkpoint` succeeds.
 
-`KM.Inv` extends 1a's `Inv k.toK` with: a `modInner` mark sits directly on a `modOuter` mark of the same length, view and masks, and a `modOuter` mark directly under a `modInner` one; a root has no module marks; `artifacts` timestamps monotone and `≤ k.entries.length`; every installed artifact's `rows` are installed rows owned by its module in order; `ArtifactsClosed` (every import named by an installed artifact is installed); `FixedNamesUnrelocated` (in native modules, every `fixedNames` row keeps its exact name); `QuotUnique` (per-family uniqueness and same-module ownership); `spelledVisible` (`∀ e ∈ k.entries, e.spelled ⊆ fixedNames ∩ spelledNames ∧ ∀ n ∈ e.spelled, VisibleAt e.owner n`); and `masked` contains only installed partial rows. Two clauses tie the views saved on marks to the current view, and without them the invariant is not kept by rollback, which installs the popped mark's view: `marksView : ∀ i mk, k.marks[i]? = some mk → mk.view.isSome → mk.view = k.view ∧ ∀ m' ∈ k.marks.take i, m'.kind = .session ∧ m'.view = mk.view` (a mark with a saved view was pushed by a session checkpoint inside the view that is still open, and every mark above it is such a mark), and `viewNeedsMark : k.view.isSome → ∃ mk ∈ k.marks, mk.view = none` (an open view has below it the mark it was entered on). `checkpoint` pushes the current view; `beginModule` and `enterRootView` require `k.view = none`, so every mark they find has view `none`; every pop removes a prefix of `marks`. Three clauses say where unowned entries can be, and Lemma M1 rests on the third: `rootOwned : k.isRoot = true → NoUnowned k`, `viewOwned : k.view.isSome → NoUnowned k`, and `ownedPrefix : ∀ i e, k.entries[i]? = some e → e.owner.isSome → ∀ j < i, ∀ e', k.entries[j]? = some e' → e'.owner.isSome`. A root's entries are imported, loaded from a writer that had none unowned (`writeBootstrap` requires `NoUnowned`, and the step that loads a bootstrap carries it over), or declared in its view; `beginModule` requires `NoUnowned` and `enterRootView` has it from `rootOwned`; an owned entry is appended only by a declare in a view or by `importModule`, both under `NoUnowned`; truncation keeps a prefix.
+`KM.Inv` extends 1a's `Inv k.toK` with: module marks occur in adjacent pairs, `modInner` above `modOuter`, with the same entry count, no saved view and empty masks; a root has no module marks; `artifacts` timestamps monotone and `≤ k.entries.length`; every installed artifact's `rows` are installed rows owned by its module in order; `ArtifactsClosed` (every import named by an installed artifact is installed earlier with matching `toolchain`, giving transitive toolchain agreement across `closureReach` via `closureReach_toolchain` for `RefsInstalled`); `FixedNamesUnrelocated` (in native modules, every `fixedNames` row keeps its exact name); `QuotUnique` (per-family uniqueness and same-module ownership); `spelledVisible` (`∀ e ∈ k.entries, e.spelled ⊆ fixedNames ∩ spelledNames ∧ ∀ n ∈ e.spelled, VisibleAt e.owner n`); and `masked` contains only installed partial rows. Two clauses tie the views saved on marks to the current view, and without them the invariant is not kept by rollback, which installs the popped mark's view: `marksView : ∀ i mk, k.marks[i]? = some mk → mk.view.isSome → mk.view = k.view ∧ ∀ m' ∈ k.marks.take i, m'.kind = .session ∧ m'.view = mk.view` (a mark with a saved view was pushed by a session checkpoint inside the view that is still open, and every mark above it is such a mark), and `viewNeedsMark : k.view.isSome → ∃ mk ∈ k.marks, mk.view = none` (an open view has below it the mark it was entered on). `checkpoint` pushes the current view; `beginModule` and `enterRootView` require `k.view = none`, so every mark they find has view `none`; every pop removes a prefix of `marks`. Three clauses say where unowned entries can be, and Lemma M1 rests on the third: `rootOwned : k.isRoot = true → NoUnowned k`, `viewOwned : k.view.isSome → NoUnowned k`, and `ownedPrefix : ∀ i e, k.entries[i]? = some e → e.owner.isSome → ∀ j < i, ∀ e', k.entries[j]? = some e' → e'.owner.isSome`. A root's entries are imported, loaded from a writer that had none unowned (`writeBootstrap` requires `NoUnowned`, and the step that loads a bootstrap carries it over), or declared in its view; `beginModule` requires `NoUnowned` and `enterRootView` has it from `rootOwned`; an owned entry is appended only by a declare in a view or by `importModule`, both under `NoUnowned`; truncation keeps a prefix.
+
+For a mark `mk`, `KM.Inv.marksViewOK` checks `ViewOK k mk.len mk.artLen mk.view mk.masked`. The suffix `k.artifactsAt mk.artLen` must contain the saved view’s dependencies and the owners of the saved entry prefix, apart from the module of the view itself. The current view uses both full lengths. `KM.Inv.marksArtLen` bounds each saved artifact count by the current count, orders the counts weakly decreasing from the innermost mark outwards and bounds every retained stamp by `mk.len`. The two marks of `beginModule` save the same artifact count. Rolling back both needs only `mOut.artLen ≤ mIn.artLen`.
+
+Prepending an artifact leaves every saved suffix unchanged (`KM.artifactsAt_cons_of_le`), even for a module with no entries. Restoring an inner suffix and then an enclosing one gives the enclosing suffix directly (`KM.artifactsAt_drop_of_le`). In the simulation, `rollbackModel_twice` combines this equality with the corresponding entry-prefix equality for `restorePackedMarks` and `rollback_module_artifact_sim`.
+
+**Literal support in the prefix.** For a safe row containing a natural or string literal, `DeclareViewOK` requires the three `natLitNames` or ten `strLitNames` in the logical rows before the entry and visible in the declaring view. `KM.Inv.natLitSafe` and `KM.Inv.strLitSafe` retain those facts at the entry's index with visibility relative to its owner. `importModule` uses each imported entry's own prefix and visibility in the imported module's closure. A later deferred job can therefore use a literal in an earlier cone row even when the new declaration contains no literal. [Module steps](../../kernel/verification/refinement/theory/Model/Module/Step.lean)
 
 ### 2.4 Host-parametric `Checks`, Lemmas M2 and M3, and per-judgment store invariant
 
@@ -262,7 +369,7 @@ Using 1a §5's `cone (sp : List Name) (before : List Entry) (d : Decl) (rs : Lis
 
 - **Lemma M2 (`checks_rename`).** If `Checks sp before d rs`, `sp ⊆ fixedNames`, `φ : Renaming`, `RecStable φ rs`, and `cone sp before' (d.rename φ) (rs.map (·.rename φ)) = (cone sp before d rs).map (·.rename φ)` as sets, then `Checks sp before' (d.rename φ) (rs.map (·.rename φ))`. *Proof.* Since `sp ⊆ fixedNames`, `φ.f` fixes every `n ∈ sp`. For any host `(P, ν)` of the renamed cone with `RecStable ν (rs.map (·.rename φ))`, `(P, ν ∘ φ)` hosts `cone sp before d rs` and satisfies `RecStable (ν ∘ φ) rs` (a recursor row `r` of `rs` named `.str base s` has `(r.rename φ).name = .str (φ.f base) s` by `RecStable φ rs`, and it is a recursor row of the renamed rows, so `ν.f (.str (φ.f base) s) = .str ((ν.f ∘ φ.f) base) s`); apply `Checks sp before d rs` at `(P, ν ∘ φ)`. ∎
 - **Lemma M3 (`rowsOf_rename`).** Under the same cone condition, `RecStable φ rs`, freshness of the renamed row names in `before'`, and receiver per-family quotient uniqueness (`check_quotient_member`), `RowsOf before d rs → RowsOf before' (d.rename φ) (rs.map (·.rename φ))`. *Proof.* Per declaration kind: positive conditions (`ReservedOK` prerequisites, stored constructors read by `BlockLayout`, `HasCanonicalEqAt`, quotient family prerequisites) read rows inside the cone; freshness and per-family quotient uniqueness are hypotheses; syntactic relations (`BlockLayout` including uniform occurrences, `group_order`, `has_own_prefix`, confined R1–R4, generated recursor names via `RecStable φ rs`, and `canonicalQuotTypeAt` / the 4-name exact-quotient guard via `φ.fixed`) are equivariant under `Renaming`. ∎
-- **Per-judgment store invariant for milestones 3–4 (no change to `Layered/Nbe`):** Every cached entry in a worker `Store` (WHNF, inferred type, positive conversion, native verdict) is a judgment about terms that holds in every host `(P, ν)` of those terms' cone. Every rule in `Layered/Nbe` (`MotiveEval`/`MotiveConv`) already quantifies over all `L : LogicalWorld` agreeing with the rule's input names (`WorldAgreesC`), and `LogicalWorld` carries no names; the renaming lives solely in the map from kernel ids to model names. One item for the re-pin: the footprint of a judgment contains every spelling the context resolved (`GenContextC.Resolved`, `CFootprint.ofSpelling`, `L/Nbe/Motives.lean:88, 152`; *read* at `4a07cef17c`, where the list is the older kernel's). For the cone of 2.2 item 4 to be the footprint, the unconditional part of the footprint at the reworked kernel is the 20 fixed spellings, and `And` and the four binder gadgets enter it through the constant that mentions them, which is how the kernel uses them (`nbe.rs:4664`, `inductive.rs:559-625`; *read*). That is a change to the definition of `Resolved` and to the lemmas that use the five, not to the `∀ L` form.
+- **Spelling support for cached judgments.** `GenContextC.Resolved` ranges over `fixedSpellings` and `CFootprint.ofSpelling` brings each resolved handle into the physical footprint (`Layered/Nbe/Motives.lean`). The logical cone uses the restriction of the captured resolutions to `Model.fixedNames` (§2.2 item 4). An installed `And` can therefore be resolved without belonging to the cone. The worker proof must justify the cached judgments in the restricted world. It cannot infer an extra logical dependency from a captured handle alone.
 
 ---
 
@@ -299,7 +406,7 @@ def Encodes (σ : ASection) (bytes : List UInt8) : Prop :=
 
 def ASection.inst (σ : ASection) (own : Nat → Name) (deps : Nat → Nat → Name) : List Row
 def SectionOf (k : KM) (M : ModuleArg) (σ : ASection) : Prop
-def Realized (k : KM) (M : ModuleArg) (σ : ASection) (ν : Nat → Name) (new : List Entry) : Prop
+def Realized (k : KM) (M : ModuleArg) (σ : ASection) (ν : Nat → Name) (new : List MEntry) : Prop
 def RefsInstalled (k : KM) (M : ModuleArg) (σ : ASection) : Prop
 ```
 
@@ -325,924 +432,89 @@ Every fact relied on at `import_module_artifact` is closed either by a reader ch
 | Safe declaration typing, unfolding, erased theorem proof `v_W`, `BlockEv`, `BlockLayout` (incl. nested inductives and M1c R1–R4) | **Writer (`Inv`, flushed before encode at `mod.rs:277-282`) + M2, M3** | `mod.rs:277-282` |
 | Quotient family uniqueness & same-module ownership | **Reader (`quotient::check_replayed`, `check_quotient_member`)** | `decls.rs:731-733`, `quotient.rs:90-115` |
 | Partial block validity under receiver's mask | **Reader (re-declares via `input.mutual_definitions`)** | `decls.rs:704-719` |
-| Literal support (`Nat`/`String`) present & visible at exact fixed names | **Reader (`literal_dependencies`) + Writer `FixedNamesUnrelocated`** | `mod.rs:531-535`, `decls.rs:405-410` |
+| Literal support for safe rows | The reader checks exact visible spellings with `literal_dependencies`. The writer's `natLitSafe` and `strLitSafe` supply safety in the earlier prefix through `import_entries_valid` (§4.2). | `mod.rs:531-535`, `decls.rs:405-410` |
 
 ### 3.3 Zero-premise accounting — bootstrap flat images & `freeze`/`thaw`
 
 | Fact needed on `load_bootstrap_mapped{,_root}` / `thaw` | Closed by | Rust site / Lean lemma |
 |---|---|---|
-| Alignment, magic/version/ABI/source `(0,0)`, disjoint in-bounds directory, counts, hash-table capacities, hint bounds | **Reader (`Image::load`, `read_directory`)** | `flat.rs:175-253, 293-309` (`Image/LoaderAgrees.lean`) |
-| All 20 flat-image sections / 13 lazy `Pages::new` (`PageRecord`) record decoders (`PackedNodes`, `Extras`, `LevelArgs`, `WideMasks`, `Nats`, `Strs`, `Levels`, `LevelEntries`, `Displays`, `NameKeys`, `DisplayEntries`, `NameEntries`, `DeclEntries`) + `WORDS`/`BYTES` + `HINTS`/`HINT_TABLE` + `LEVEL_TABLE`/`NAME_TABLE`/`DISPLAY_TABLE`/`DECL_INDEX` + eager `FREE_NAMES`/`FREE_BOUNDS` round-trip identically to writer's `Input` (`ImageEncodesInput img s₀`, fresh AND `shared_base_image` extending branches) | **Writer (`snapshot_encode_fresh`, `snapshot_encode_extending`) + extracted `Pages` + `from_image_sim`** | `flat.rs:8-35`, `snapshot/encode.rs:226-709`, `decode.rs:22-269`, `thaw.rs:151-205`, `storage/page_cache.rs` |
-| `BOOTSTRAP` registry (magic, toolchain, exact `sections`/hashes, `DECLS`/`DECL_INDEX` 1-to-1 match, total duplicate-free `OwnerMap`, `MappedArtifactRows`, `copies`/`copy_of`/`repeated`) | **Writer (`encode_bootstrap_registry_spec`) + Reader (`decode_bootstrap_registry`)** | `artifact/io/bootstrap.rs:13-260`, `views/bootstrap.rs:12-78`, `storage/packed.rs:46-350` |
-| Quotient family uniqueness across loaded image | **Reader (`check_quotient_members`)** | `snapshot.rs:129-131`, `views.rs:968-999` |
+| Alignment, magic/version/ABI/source `(0,0)`, disjoint in-bounds directory, counts, hash-table capacities, hint bounds | **Reader (`Image::load`, `read_directory`)** | `flat.rs:193–272, 311–327` (`Image/LoaderAgrees.lean`) |
+| The 13 lazy `PageRecord` decoders in `snapshot/decode.rs` read the first nine sections, from `PACKED_NODES` through `DECLS`. On both the fresh and extending branches, `ImageEncodesInput img s₀ bootstrap` relates the decoded rows to the writer’s input `s₀`, covers `WORDS`, `BYTES`, the hint and lookup tables and the eager `FREE_NAMES` and `FREE_BOUNDS` arrays, and identifies the exact bytes of the final `BOOTSTRAP` section. | **Writer (`freshWriterDecodes_proved`, `extendingWriterDecodes_proved`, `snapshot_encode_sim`) + extracted `Pages` + `from_image_sim`** | `flat.rs:8-35`, `snapshot/encode.rs:226-709`, `decode.rs:22-269`, `thaw.rs:151-205`, `storage/page_cache.rs` |
+| `BOOTSTRAP` registry (magic, toolchain, exact `sections`/hashes, `DECLS`/`DECL_INDEX` 1-to-1 match, total duplicate-free `OwnerMap`, `MappedArtifactRows`, `copies`/`copy_of`/`repeated`) | **Writer (`writeBootstrapDecodes_proved` for the registry bytes and `encode_bootstrap_registry_sim` for `NoUnowned` and `SectionsMatch`) + reader (`decode_bootstrap_registry_src` recovers the source call of `decode_bootstrap_registry` from its generated run inside `load_bootstrap_mapped_sim`)** | `artifact/io/bootstrap.rs:13-260`, `views/bootstrap.rs:12-78`, `storage/packed.rs:46-350` |
+| Quotient family uniqueness across loaded image | **Certified writer (`KM.Inv.quotUnique`, preserved by `KM.inv_loadBootstrap` in `dag_step_loadBootstrap`; the reader's `check_quotient_members` is not used by the proof)** | `theory/Model/Module/Step.lean` (`KM.inv_loadBootstrap`), `Stateful/DagSim.lean` (`dag_step_loadBootstrap`) |
 | `hints.packed` hash-cons lookup soundness | **Consumer check (`matches_hint` checks full node equality)** | `scope_backend.rs:1966-1971` ([stateful-layer-premises.md](stateful-layer-premises.md) F3) |
-| `freeze`/`thaw`: quiescent preflight, `native::record` `HolderOK` & `native_authorized_phys_frame`, `renew_pages` read invariance, independent `Input` sharing sealed bases/views | **Simulation lemmas F (`freeze_sim`, `thaw_sim`)** | `snapshot/thaw.rs:39-148` |
+| `freeze`/`thaw`: quiescent preflight, `native::record` `HolderOK` from the generated verifier's subruns (`native_record_phys_frameP`), `renew_pages` read invariance, independent `Input` sharing sealed bases/views | **Simulation lemmas F (`freeze_sim`, `thaw_sim`)** | `snapshot/thaw.rs:39-148` |
+
+**The backing at load.** For either mapped entry, `ArgsM6` carries a backing whose `MappedBytes` witness gives the event bytes. `argsM6ToSimple` keeps that backing and applies `mappedBytes_to_backingBytes`. For a successful load, `W.snapshotMatch` identifies a write of those same bytes. Its `CertSnapshot` supplies `WriteBootstrapBytes`, so `Mapped.read` on the handle returned by `Mapped.new` reads the writer’s buffer contents.
+
+**Acceptance and later reads.** The proof of `flat_image_load_run` follows the generated calls to `Mapped.new` and `Mapped.read` and splits on the actual `mappedAligned` reply for the slice `all` just read. A false reply rejects the load. A true reply enters the directory check without establishing an equation for the source alignment predicate.
+
+Given the fingerprint `fp` on a 64-bit platform, `from_mapped_tail_spec` relates the result after a positive alignment check to `loadDirectory (formatOf src fp) (bytesOf all)`. A rejected directory gives an error. On success, `flat_image_load_run` combines `ImageOf` from `from_mapped_tail_spec` with the `Mapped.read` equation to construct `Loaded all d img`. It also gives the directory equation at the requested source `src` and fingerprint `fp`. For bootstrap the source is `BOOTSTRAP_SOURCE`.
+
+`Leap.Image.Loaded all d img` records a successful `Mapped.read` of `all`, a format for which those bytes load as directory `d`, and `ImageOf` on the same mapping. This fixes the count and every section range. The format in `Loaded` is existential, so the bootstrap proof keeps the specific directory equation separately. The section accessors, record decoders and extending writer read through the stored mapping without another alignment test. The [host contract](host-refinement.md) covers alignment at the Rust call and stability through clones.
 
 ---
 
 ## 4. Multi-process DAG companion theorem (`kernel_sound_dag`, §1.6)
 
-**Relation to `kernel_sound` (§1.4):** `kernel_sound` stays on the 17-call session alphabet (single-run, no modules or snapshots). Every module, view, snapshot, and `freeze`/`thaw` call is covered by `kernel_sound_dag` below (including a single-run family `[tr]`).
+The session alphabet embeds in `CallM6`, including the six view operations listed in §1. The twelve additional calls cover module checkpoints, artifacts, frozen inputs and bootstrap images. A family may contain a single run.
 
 ### 4.1 Extended calls, transcript predicates, and statement (unconditional disjunctive form)
 
-`CallM6` is `Call` (`EndStatement/Calls.lean:98-120`) and the 12 calls of §1 that `Call` lacks. The six view calls of §1 are already session calls: `inspect` with `visibleConstant`, `declared`, `repeated`, `viewGeneration`, and `viewOp` with `declarationName`, `displayName` (`Calls.lean:46-57, 84-86, 113-114`). Under the `Staged` OS file-I/O host external (`snapshot.rs:62-91`), the return of `writeBootstrap` records the exact byte sequence written to `BufWriter<File>` (seekable, since `flat/writer.rs:20, 79-82` seeks back to 0 to patch the header) before `Staged::rename` publishes it to `path`. A module checkpoint and a frozen base are named by identifiers the run assigns, as `TokenId` names a checkpoint: `ModuleCheckpoint` has private fields and only `begin_module_artifact` makes one (`artifact/mod.rs:52-56`), and only `freeze` makes a `Frozen`. `freeze` takes its input by value: an `Ok` consumes that input, and a refused one returns it under the same `InputId` (`snapshot/thaw.rs:39-68`; note `freeze_within` calls `native::record(&mut input.t, ...)` at `:62` before the `seal_shared`/`frozen_map`/`freeze_tables` refusals at `:63-68`, so a refused input's term arena may have grown, with no rollback). `InventoryModeledM6 b` asserts that every `leap-kernel` entry point invoked by either consumer of build `b` belongs to `CallM6`, `snapshot::path` excepted (`Input::count` is `#[cfg(test)]`-only in `elab/src/`; `snapshotCreate` and `snapshotLoadMapped` are absent from `AbiEntry`).
+**Calls and handles.** `DagTypes.lean` defines `CallM6` and its dependent return type. `DagHost.lean` pins each entry to its generated body through `m6EntryCode`. This includes the extracted `snapshot.write_bootstrap` and both mapped loaders. A write takes the input, destination path, section digests and toolchain digest. A load takes the bytes of its immutable backing, section digests, toolchain digest and thread count.
 
-**What each new call runs (the rows `RunsM6` adds to `Runs`).** The Rust function of each call is in the table of §1. On `HostStateM6` (live inputs, session checkpoints, module checkpoints, frozen bases, and thread limits; ownership of both session and module checkpoints is read directly from `Input.transaction : Option U64` and `Checkpoint.owner : U64`, `Types.lean:1100, 3413`, dropping the old erased-`Arc` shadow stack `activeOwnerIds`/`tokenOwnerIds`):
-- `newRoot`, `thaw` and an `Ok` `loadBootstrapMapped{,Root}` add an input under a fresh `InputId`; a refused load adds none.
-- `nameNativeModule`, `enterRootView`, `beginModuleArtifact`, `importModuleArtifact` run on their input by `&mut`; `writeBootstrap` by `&`, so it leaves the input as it was (`snapshot.rs:102-114`).
-- `beginModuleArtifact` returning `Ok` gives the caller a module checkpoint under a fresh `ModuleTokenId`. `commitModuleArtifact` and `rollbackModuleArtifact` take it by value (`artifact/io.rs:23-31`, `artifact/mod.rs:243`), so the caller has it no more whatever they return.
-- `freeze` takes its input by value: `Ok` removes the input and gives a frozen base under a fresh `FrozenId`; `Err` hands the input back under the same `InputId` (possibly with terms grown by `native::record`, `snapshot/thaw.rs:39-68`). A frozen base is shared (`Arc`) and never consumed; `thaw` borrows it.
-- The file external: `writeBootstrap` returning `Ok` records the bytes it wrote through `Staged` (`ByteBuf`, with `Write + Seek`) and renamed into place; a load is given the bytes of its immutable `Backing` mapping as an argument. Which write a load's bytes come from is the family's wiring (`DagWiring.snapshotMatch`), not part of a run; file-write fidelity and mapped-file stability within a run sit in the trusted base ([stateful-layer-premises.md](stateful-layer-premises.md) §0).
+| Operation | Public state at return |
+|---|---|
+| `newRoot`, `thaw`, successful mapped load | The caller receives a fresh input. A refused load creates none. A frozen handle may be used for several thaws. |
+| Module entry, naming and import | The retained input receives the returning call’s writeback. A successful begin also allocates a module token containing the outer publication and inner module checkpoints. Commit and rollback consume the token on either verdict. |
+| `freeze` | Success consumes the input and allocates a frozen handle. Refusal returns the input under the same handle. Its terms may have grown during `native::record`. |
+| `writeBootstrap` | The call borrows its input. On success the public result records the bytes of the inode that its rename published at the destination. |
 
-**Committed `whole`-mode extraction status (`origin/kernel-metatheory` `ba76bc9a31`, `refinement/generated/Kernel/`, stamped at `f7b82d7bdb`; *measured*):** 9 of the 12 functions are already extracted `def`s in `Kernel/Funs.lean` (`parse.Input.new_root:109246`, `parse.views.Input.name_native_module:108215`, `parse.views.Input.enter_root_view:108316`, `parse.artifact.Input.begin_module_artifact:97872`, `parse.artifact.io.Input.commit_module_artifact:96196`, `parse.artifact.Input.rollback_module_artifact:96035`, `parse.artifact.io.Input.import_module_artifact:97782`, `snapshot.thaw.freeze:117536`, `snapshot.thaw.thaw:117574`), along with `snapshot.encode.encode:116635` (polymorphic in `{W} (Write W) (Seek W)`), `snapshot.thaw.from_image:117770`, `parse.views.Input.check_quotient_members:108567`, and `parse.Input.into_root:109240`. The 3 snapshot entry points are opaque `axiom`s in `Kernel/FunsExternal.lean` at the `f7b82d7bdb` pin (`snapshot.write_bootstrap:1214`, `snapshot.load_bootstrap_mapped:1220`, `snapshot.load_bootstrap_mapped_root:1227`), because `translate.sh` in `whole` mode leaves out `parse::artifact::io::bootstrap` and `parse::views::bootstrap` and keeps `write_bootstrap`, `load_bootstrap_mapped`, `load_bootstrap_mapped_root`, `section_hash`, `flat::Image::load`, and `storage::{packed,producer,page_cache}` opaque (`kernel/verification/aeneas/translate.sh:54, 89, 97-99, 111-114, 173-174`; `run3` mode leaves out all of `parse::artifact::io` and keeps all of `snapshot` opaque, `:50, 125`, and `aeneas/lean/Kernel/Funs.lean` has none of the 12). Note that `load_bootstrap_mapped{,_root}` (`snapshot.rs:118-145`) perform zero OS file I/O (only reading `Backing::as_ref`), so once the single re-pin extraction un-excludes `io::bootstrap`/`views::bootstrap` and extracts `flat::Image::load` and `storage::{packed,producer,page_cache}`, both loads become transparent `def`s in `Funs.lean`, while `write_bootstrap` runs the extracted `encode_bootstrap_registry` + `snapshot.encode.encode` on `ByteBuf`.
+**Which executions the theorem covers.** `ConcurrentRuntimeM6` starts with `ProcessStart` at the empty public state. It carries the pinned entry, thread and site code, atomic execution, boundary replay, disjoint live public receivers and well-bracketed public calls. `ExecToConcurrentM6` ties the build to the extracted image and projects all ABI returns in log order. Each return has its matching activation’s entry, the arguments and writeback in `RetainedFrameM6`, and a pre-state obtained after the caller’s drops. `RunsM6` projects those events to their calls and results. These definitions are in `Layered/Stateful/{DagHost,DagSim}.lean`.
+
+**Which bytes a load inherits.** For a successful bootstrap write, `RenamedContentM6` selects the writer activation’s successful rename from staging path `src` to `dest` with no subsequent rename by that activation before it leaves. Replay through that rename returns the destination inode and its content at that instant. Another activation can replace the destination before the first writer returns. An `envFile` observation may write at an offset, replace or truncate an inode, create a file at an unbound path, unlink a path, or rebind it to an existing inode. In the simple system, `ReliedWrite W k i` identifies the writes selected by successful wired loads; at those writes `SimpleStepM6` requires the simple sink’s publication to equal the public event’s bytes. A bootstrap write that is not relied on, or that returns an error, has a second step form, `SimpleStepM6.writeBootstrapUnrelied`, with no body run: the input exists, the simple state and the draws are unchanged, and a successful one had `transaction_failed = false` and no pending jobs at entry, which `ensure_quiescent` checks before any file operation (`snapshot.rs:124-131`). Those two facts are what the event simulation asks of a successful write, so it still settles the input in the accepted state although nothing in `SimpleStateM6` changes; `CertSnapshot` is asked only under `ReliedWrite`. On the concurrent-host side, `ExecToConcurrentM6` and `RunsM6` are parameterized by `relied : Nat → Prop` (instantiated at `ReliedWrite W k` in `KernelSoundDagConclusion`, leaving single-process `WellBehavedHost` unchanged). Whenever `relied` holds for a successful bootstrap write, `RenamedContentM6` adds the external-environment execution assumption `StagingUnmodifiedM6` on the same `(before, after, src, ticket, r)`: along one realized `BoundaryReplay` of `σ` reaching `r` at the publishing `fsRename` and continuing to `σ.now`, `before` contains `owner`'s exclusive creating `fileOpen` (`createNewFlag = true`) at `src` binding `(src.bytes, iSrc)`, and every intervening `envFile` observation along that realized segment (`EnvFilePreservesStaging`) preserves `paths src.bytes` and `inodes iSrc`. Same-process noninterference is not assumed here; the M6 (B) proof must separately establish that no other activation of the same process modifies `paths src.bytes` or `inodes iSrc` during that window, prove exclusive use of the writer's own file handle and buffer through pinned bodies (using `FileState.Fresh` for fresh handle/buffer numbers), and fold `FileEffect` across the writer's file operations to derive `published = ev.published`. The kernel serializes the file-producing region within a process: `write_bootstrap` holds `STAGING_LOCK` from `write_staged` through the rename (`snapshot.rs:119, 135-140`). In the fine host an unwinding release of that mutex (`BracketStep.unwindMutex` at `.staging`, `Host/ActivationReplay.lean`) is allowed only when no staged file or buffer remains among the frame's pending drops, and it marks the frame as unwinding, so the guarded normal continuation is abandoned. The noninterference, the exclusive use of the handle and buffer, and the fold of the file effects remain obligations of (B). See `Host/FileRows.lean`, `Layered/Stateful/DagHost.lean`, and `Layered/Host/PureM6.lean`.
+
+**Edges and meanings.** A site is a process and event index. `DagWiring.importMatch` supplies a successful producer commit returning the imported bytes and hash. The two module arguments and provenance values may differ. `snapshotMatch` supplies a successful writer of the loaded bytes for either load variant. The loader checks its own metadata. `rankStep` orders successive sites in one process and `acyclic` puts every selected producer strictly before its consumer. `ReadableDag` establishes per-run readability, restoration at the saved checkpoint, and inheritance of handle meanings from the earlier freeze or the wired writer. The accepted declarations are computed by `acceptedDagState` and `acceptedDag`. The computation tracks pending and settled entries, saves the checkpoint cuts, restores on an owned rollback (including a refused commit that rolls the module back), renames imported declarations and inherits the producer’s settled state at thaw or load.
+
+**Public statement.** In `Layered/Stateful/DagSim.lean` the theorem has this header:
 
 ```lean
-namespace Leap.Statement
-
-/-- A module as leap passes it (`artifact/mod.rs:29-37`). -/
-structure ModuleArg where
-  index : U32
-  name : String
-  toolchain : Digest
-  imports : List (U32 × Digest)
-  partialAxioms : List (U32 × U32)
-
-abbrev ModuleTokenId := Nat
-abbrev FrozenId := Nat
-
-inductive CallM6 where
-  | session (c : Call)
-  | newRoot (threads : NonZeroUsize)
-  | nameNativeModule (iid : InputId) (index : U32) (name : String)
-  | enterRootView (iid : InputId) (index : U32) (name : String)
-      (imports : List U32) (partialAxioms : List (U32 × U32))
-  | beginModuleArtifact (iid : InputId) (M : ModuleArg)
-  | commitModuleArtifact (iid : InputId) (cp : ModuleTokenId) (M : ModuleArg) (prov : Model.Provenance)
-  | rollbackModuleArtifact (iid : InputId) (cp : ModuleTokenId)
-  | importModuleArtifact (iid : InputId) (M : ModuleArg) (bytes : List UInt8) (hash : Digest)
-  | writeBootstrap (iid : InputId) (path : String) (secs : List (U32 × Digest)) (tc : Digest)
-  | loadBootstrapMapped (bytes : List UInt8) (secs : List (U32 × Digest)) (tc : Digest)
-      (threads : NonZeroUsize)
-  | loadBootstrapMappedRoot (bytes : List UInt8) (secs : List (U32 × Digest)) (tc : Digest)
-      (threads : NonZeroUsize)
-  | freeze (iid : InputId)
-  | thaw (fid : FrozenId) (threads : NonZeroUsize)
-
-abbrev CallReturnM6 : CallM6 → Type
-  | .session c => CallReturn c
-  | .newRoot _ => InputId
-  | .nameNativeModule .. => core.result.Result Unit KernelError
-  | .enterRootView .. => core.result.Result Unit KernelError
-  | .beginModuleArtifact .. => core.result.Result ModuleTokenId KernelError
-  | .commitModuleArtifact .. => core.result.Result (List UInt8 × Digest) KernelError
-  | .rollbackModuleArtifact .. => core.result.Result Unit KernelError
-  | .importModuleArtifact .. => core.result.Result Model.Provenance KernelError
-  | .writeBootstrap .. => core.result.Result (List UInt8) IoError
-  | .loadBootstrapMapped .. => core.result.Result InputId IoError
-  | .loadBootstrapMappedRoot .. => core.result.Result InputId IoError
-  | .freeze _ => core.result.Result FrozenId IoError
-  | .thaw .. => InputId
-
-structure EventM6 where
-  call : CallM6
-  ret : CallReturnM6 call
-
-abbrev TranscriptM6 := List EventM6
-
-/-! ### `RunsM6` (host state, file external, 12 step rows, concurrency) and `InventoryModeledM6` -/
-
-abbrev IoError := core.io.error.Error
-abbrev Backing :=
-  alloc.sync.Arc (Dyn (fun _dyn => core.convert.AsRef _dyn (Slice U8)))
-
-def abiByte (b : UInt8) : U8 := UScalar.ofNatCore b.toNat b.toBitVec.isLt
-def abiSlice {α : Type} (xs : List α) (h : xs.length ≤ Usize.max) : Slice α := Slice.from xs h
-def abiBytes (bs : List UInt8) (h : bs.length ≤ Usize.max) : Slice U8 :=
-  abiSlice (bs.map abiByte) (by simpa using h)
-def abiDigest (d : Digest) : Array U8 32#usize :=
-  Array.from (d.toArray.toList.map abiByte) (by simp)
-def digestAtReturn (d : Array U8 32#usize) : Digest :=
-  ⟨(d.val.map fun b => UInt8.ofNat b.val).toArray, by simp⟩
-def bytesAtReturn (v : alloc.vec.Vec U8) : List UInt8 :=
-  v.val.map fun b => UInt8.ofNat b.val
-
-def abiProvenance : Model.Provenance → Kernel.parse.artifact.manifest.Provenance
-  | .source         => .Source
-  | .standIn        => .StandIn
-  | .stockBootstrap => .StockBootstrap
-
-def provenanceAtReturn : Kernel.parse.artifact.manifest.Provenance → Model.Provenance
-  | .Source         => .source
-  | .StandIn        => .standIn
-  | .StockBootstrap => .stockBootstrap
-
-def abiSections (secs : List (U32 × Digest)) (h : secs.length ≤ Usize.max) :
-    Slice (U32 × Array U8 32#usize) :=
-  abiSlice (secs.map fun (i, d) => (i, abiDigest d)) (by simpa using h)
-
-def ModuleArg.AtABI (arg : ModuleArg) (raw : Kernel.parse.artifact.Module) : Prop :=
-  ∃ (hn : arg.name.toUTF8.size ≤ Usize.max)
-    (hi : arg.imports.length ≤ Usize.max)
-    (hm : arg.partialAxioms.length ≤ Usize.max),
-    raw = {
-      index          := arg.index
-      «name»         := stringToStr arg.name hn
-      toolchain      := abiDigest arg.toolchain
-      imports        := abiSlice (arg.imports.map fun (i, d) => ⟨i, abiDigest d⟩) (by simpa using hi)
-      partial_axioms := abiSlice arg.partialAxioms hm
-    }
-
-/-- The extraction's BLAKE3 digest (`FunsExternal.lean:1154`, wrapping `section_hash` at `:1156`).
-    Every emitted section comes from `Vec U8`, whose length is `≤ Usize.max`. -/
-noncomputable def blake3 (bytes : List UInt8) : Digest :=
-  if h : bytes.length ≤ Usize.max then
-    digestAtReturn (Kernel.parse.artifact.io.blake3Digest (abiBytes bytes h))
-  else
-    Vector.replicate 32 0
-
-/-- Host state across normally returning M6 calls: live inputs, session checkpoints, module
-    checkpoints, shared frozen bases, monotone fresh-ID counters, the process `CHECKPOINTS`
-    counter (`nextOwner`, `parse/transaction.rs:8`), and thread limits. Ownership of both session
-    and module checkpoints lives in the extracted `U64` data (`Input.transaction` and
-    `Checkpoint.owner`, `Types.lean:1100, 3413`), with no shadow stack. -/
-structure HostStateM6 where
-  inputs         : InputId → Option Kernel.parse.Input
-  nextInputId    : InputId
-  tokens         : TokenId → Option Kernel.parse.transaction.Checkpoint
-  nextTokenEvent : Nat
-  modTokens      : ModuleTokenId → Option Kernel.parse.artifact.ModuleCheckpoint
-  nextModToken   : ModuleTokenId
-  frozens        : FrozenId → Option (alloc.sync.Arc Kernel.snapshot.thaw.Frozen)
-  nextFrozenId   : FrozenId
-  nextOwner      : U64
-  limits         : ThreadLimits
-
-def HostStateM6.empty : HostStateM6 where
-  inputs         := fun _ => none
-  nextInputId    := 0
-  tokens         := fun _ => none
-  nextTokenEvent := 0
-  modTokens      := fun _ => none
-  nextModToken   := 0
-  frozens        := fun _ => none
-  nextFrozenId   := 0
-  nextOwner      := 0#u64
-  limits         := { maxRecDepth := none, cancel := false }
-
-/-- Caller-owned handle drops and thread-limit changes between calls. -/
-structure HostObsM6 where
-  droppedInputs    : List InputId
-  droppedTokens    : List TokenId
-  droppedModTokens : List ModuleTokenId
-  droppedFrozens   : List FrozenId
-  limitsBefore     : ThreadLimits
-
-def HostObsM6.apply (obs : HostObsM6) (st : HostStateM6) : HostStateM6 where
-  inputs         := fun i => if i ∈ obs.droppedInputs then none else st.inputs i
-  nextInputId    := st.nextInputId
-  tokens         := fun t => if t ∈ obs.droppedTokens then none else st.tokens t
-  nextTokenEvent := st.nextTokenEvent
-  modTokens      := fun m => if m ∈ obs.droppedModTokens then none else st.modTokens m
-  nextModToken   := st.nextModToken
-  frozens        := fun f => if f ∈ obs.droppedFrozens then none else st.frozens f
-  nextFrozenId   := st.nextFrozenId
-  nextOwner      := st.nextOwner
-  limits         := obs.limitsBefore
-
-def setFn {α β : Type} [DecidableEq α] (f : α → β) (k : α) (v : β) : α → β :=
-  fun x => if x = k then v else f x
-
-def HostStateM6.allocInput (st : HostStateM6) (inp : Kernel.parse.Input) : HostStateM6 :=
-  { st with inputs := setFn st.inputs st.nextInputId (some inp), nextInputId := st.nextInputId + 1 }
-
-def HostStateM6.updateInput (st : HostStateM6) (iid : InputId) (inp : Kernel.parse.Input) : HostStateM6 :=
-  { st with inputs := setFn st.inputs iid (some inp) }
-
-def HostStateM6.dropInput (st : HostStateM6) (iid : InputId) : HostStateM6 :=
-  { st with inputs := setFn st.inputs iid none }
-
-def HostStateM6.allocToken (st : HostStateM6) (cp : Kernel.parse.transaction.Checkpoint) : HostStateM6 :=
-  { st with
-    tokens         := setFn st.tokens (st.nextTokenEvent, 0) (some cp)
-    nextTokenEvent := st.nextTokenEvent + 1 }
-
-def HostStateM6.dropToken (st : HostStateM6) (tid : TokenId) : HostStateM6 :=
-  { st with tokens := setFn st.tokens tid none }
-
-def HostStateM6.allocModToken (st : HostStateM6) (cp : Kernel.parse.artifact.ModuleCheckpoint) : HostStateM6 :=
-  { st with modTokens := setFn st.modTokens st.nextModToken (some cp), nextModToken := st.nextModToken + 1 }
-
-def HostStateM6.dropModToken (st : HostStateM6) (cp : ModuleTokenId) : HostStateM6 :=
-  { st with modTokens := setFn st.modTokens cp none }
-
-def HostStateM6.allocFrozen (st : HostStateM6) (fr : alloc.sync.Arc Kernel.snapshot.thaw.Frozen) : HostStateM6 :=
-  { st with frozens := setFn st.frozens st.nextFrozenId (some fr), nextFrozenId := st.nextFrozenId + 1 }
-
-/-- One atomic draw from `CHECKPOINTS` (`parse/transaction.rs:8-14`, `host-interface.md:199`):
-    returns `none` at `U64.max`, otherwise `some (c + 1)` and advances the counter. -/
-def DrawOwner (c : U64) (ans : Option U64) (c' : U64) : Prop :=
-  if c.val = U64.max then ans = none ∧ c' = c
-  else
-    let next : U64 := ⟨BitVec.ofNat 64 (c.val + 1)⟩
-    ans = some next ∧ c' = next
-
-/-- Seekable in-memory byte buffer modeling `BufWriter<File>` on a fresh `Staged` temp file
-    (`snapshot.rs:49-91`, `flat/writer.rs:20, 79-82`) when all write/seek/flush/rename calls succeed. -/
-structure ByteBuf where
-  bytes : List UInt8
-  pos   : Nat
-
-def ByteBuf.empty : ByteBuf := ⟨[], 0⟩
-
-/-- Write `src` at `buf.pos`, zero-extending if `buf.pos > buf.bytes.length`, overwriting any
-    bytes in `[buf.pos, buf.pos + src.length)`, and advancing `pos` by `src.length`. -/
-def ByteBuf.writeBytes (buf : ByteBuf) (src : List UInt8) : ByteBuf :=
-  let padded := buf.bytes ++ List.replicate (buf.pos - buf.bytes.length) 0
-  let out    := padded.take buf.pos ++ src ++ padded.drop (buf.pos + src.length)
-  ⟨out, buf.pos + src.length⟩
-
-/-- `core::io::Write` on `ByteBuf` (`Types.lean:87-92`), parameterized by an `IoError` for
-    position overflow (never hit on the `.Ok` path of `WriteBootstrapBytes`). -/
-def ByteBuf.writeInst (ioErr : IoError) : Kernel.core.io.write.Write ByteBuf where
-  write buf sl :=
-    let src := sl.val.map fun b => UInt8.ofNat b.val
-    if h : buf.pos + src.length ≤ U64.max ∧ src.length ≤ Usize.max then
-      .ok (.Ok ⟨BitVec.ofNat System.Platform.numBits src.length⟩, buf.writeBytes src)
-    else
-      .ok (.Err ioErr, buf)
-  flush buf := .ok (.Ok (), buf)
-  write_all buf sl :=
-    let src := sl.val.map fun b => UInt8.ofNat b.val
-    if buf.pos + src.length ≤ U64.max then
-      .ok (.Ok (), buf.writeBytes src)
-    else
-      .ok (.Err ioErr, buf)
-
-/-- `core::io::Seek` on `ByteBuf` (`Types.lean:66-80`): supports `Start`, `End`, `Current`,
-    and `stream_position`. -/
-def ByteBuf.seekInst (ioErr : IoError) : Kernel.core.io.seek.Seek ByteBuf where
-  seek buf fromPos :=
-    let target : Int := match fromPos with
-      | .Start n   => (n.val : Int)
-      | .Current d => (buf.pos : Int) + d.val
-      | .End d     => (buf.bytes.length : Int) + d.val
-    if 0 ≤ target ∧ target ≤ (U64.max : Int) then
-      let p := target.toNat
-      .ok (.Ok ⟨BitVec.ofNat 64 p⟩, { buf with pos := p })
-    else
-      .ok (.Err ioErr, buf)
-  stream_position buf :=
-    if buf.pos ≤ U64.max then
-      .ok (.Ok ⟨BitVec.ofNat 64 buf.pos⟩, buf)
-    else
-      .ok (.Err ioErr, buf)
-
-/-- `backing` exposes the byte slice `bytes` via its `AsRef<[u8]>` trait object
-    (`Dyn.inst`/`Dyn.value`, `Aeneas/Std/Primitives.lean:494-500`, `Core/Convert.lean:28-29`).
-    No Lean `axiom` is needed; stability of the mapping is simply that `as_ref` is a pure function. -/
-def BackingBytes (backing : Backing) (bytes : List UInt8) : Prop :=
-  let d := alloc.sync.Arc.deref backing
-  ∃ s : Slice U8, d.inst.as_ref d.value = .ok s ∧
-    s.val.map (fun b => UInt8.ofNat b.val) = bytes
-
-/-- What an `Ok bytes` return of `snapshot::write_bootstrap` produces (`snapshot.rs:49-58, 102-114`),
-    with `parse::artifact::io::bootstrap::encode_bootstrap_registry` extracted in the single re-pin. -/
-def WriteBootstrapBytes (inp : Kernel.parse.Input) (secs : List (U32 × Digest))
-    (tc : Digest) (bytes : List UInt8) : Prop :=
-  ∃ (hsecs : secs.length ≤ Usize.max) (reg : alloc.vec.Vec U8) (hreg : reg.val.length ≤ Usize.max)
-    (ioErr : IoError) (buf : ByteBuf),
-    Kernel.parse.Input.ensure_quiescent inp = .ok (.Ok ()) ∧
-    Kernel.parse.artifact.io.bootstrap.encode_bootstrap_registry
-      inp (abiSections secs hsecs) (abiDigest tc) = .ok (.Ok reg) ∧
-    Kernel.snapshot.encode.encode (ByteBuf.writeInst ioErr) (ByteBuf.seekInst ioErr)
-      inp (Slice.from reg.val hreg) (0#u64, 0#u64) ByteBuf.empty = .ok (.Ok buf) ∧
-    bytes = buf.bytes
-
-/-- What `snapshot::load_bootstrap_mapped{,_root}` runs (`snapshot.rs:118-145`): zero OS file I/O;
-    transparent in `Funs.lean` in the single re-pin extraction (with `io::bootstrap`/`views::bootstrap`,
-    `flat::Image::load`, and `storage::{packed,producer,page_cache}` extracted). -/
-def LoadBootstrapStep (isRoot : Bool) (backing : Backing) (secs : List (U32 × Digest))
-    (tc : Digest) (threads : NonZeroUsize)
-    (res : core.result.Result Kernel.parse.Input IoError) : Prop :=
-  ∃ (hsecs : secs.length ≤ Usize.max),
-    (if isRoot then Kernel.snapshot.load_bootstrap_mapped_root
-     else Kernel.snapshot.load_bootstrap_mapped)
-      backing (abiSections secs hsecs) (abiDigest tc) threads = .ok res
-
-structure CallEventM6 where
-  call    : CallM6
-  pre     : HostStateM6
-  ret     : CallReturnM6 call
-  post    : HostStateM6
-  hostObs : HostObsM6
-
-/-- The 17 session calls on `HostStateM6`. The 14 non-checkpoint rows (`StepSessionNonCpM6`) are
-    `EndStatement/Calls.lean:407-448, 511-545` without `MapDeltaMatches`, preserving `modTokens`,
-    `nextModToken`, `frozens`, `nextFrozenId`, and `nextOwner`. The 3 checkpoint rows below drop
-    the old shadow stack and read ownership directly from `Input.transaction` and `Checkpoint.owner`,
-    with `checkpoint` written in draw-explicit form (`Funs.lean:97335-97401`, `host-interface.md`
-    "Recorded calls": `checkpointCore`) rather than calling the opaque `next_checkpoint` axiom. -/
-def StepSessionM6 (c : Call) (pre : HostStateM6) (ret : CallReturn c) (post : HostStateM6) : Prop :=
-  match c, ret with
-  | .checkpoint iid, ret =>
-      ∃ inp inp1 flushRet,
-        pre.inputs iid = some inp ∧
-        Kernel.parse.Input.flush inp = .ok (flushRet, inp1) ∧
-        match flushRet with
-        | .Err e =>
-            ret = .Err e ∧ post = pre.updateInput iid inp1
-        | .Ok () =>
-            ∃ drawAns nextOwner' inp' rawRet,
-              DrawOwner pre.nextOwner drawAns nextOwner' ∧
-              Kernel.parse.transaction.Input.checkpoint_after_flush inp1 drawAns = .ok (rawRet, inp') ∧
-              match rawRet with
-              | .Ok cp =>
-                  ret = .Ok (pre.nextTokenEvent, 0) ∧
-                  post = { (pre.updateInput iid inp').allocToken cp with nextOwner := nextOwner' }
-              | .Err e =>
-                  ret = .Err e ∧
-                  post = { pre.updateInput iid inp' with nextOwner := nextOwner' }
-  | .commitCp iid tid, ret =>
-      -- `commit_checkpoint` borrows `&Checkpoint`: `tid` stays in `tokens`.
-      -- Ownership (`inp.transaction = some cp.owner`) is checked inside `commit_checkpoint` (`Funs.lean:95927`).
-      ∃ inp inp' cp,
-        pre.inputs iid = some inp ∧
-        pre.tokens tid = some cp ∧
-        Kernel.parse.transaction.Input.commit_checkpoint inp cp = .ok (ret, inp') ∧
-        post = pre.updateInput iid inp'
-  | .rollbackCp iid tid, ret =>
-      -- `rollback` takes `Checkpoint` by value: `tid` is removed from `tokens` on both `Ok` and `Err`.
-      -- Ownership (`inp.transaction = some cp.owner`) is checked inside `rollback` (`Funs.lean:94706`).
-      ∃ inp inp' cp,
-        pre.inputs iid = some inp ∧
-        pre.tokens tid = some cp ∧
-        Kernel.parse.transaction.Input.rollback inp cp = .ok (ret, inp') ∧
-        post = (pre.updateInput iid inp').dropToken tid
-  | c, ret => StepSessionNonCpM6 c pre ret post
-
-/-- One normally returning M6 step.
-
-    **Recorded-site reading (important for `CHECKPOINTS` draws):** equations on extracted functions
-    in `StepSessionM6` and `StepGraphM6` are read in [host-interface.md](host-interface.md)'s
-    recorded-reply sense (`CoreGraph`), where every recorded host site (`CHECKPOINTS`/`next_checkpoint`
-    draws, worker-pool deliveries, `Limits::declaring`, `CancelToken::poll`) is answered from the
-    run's resource log rather than from the opaque axioms in `FunsExternal.lean`. In particular,
-    `beginModuleArtifact` and `importModuleArtifact` both reach `open_module_artifact`
-    (`artifact/mod.rs:222-223`, `Funs.lean:97405`), which performs up to two `DrawOwner` transitions
-    on `nextOwner` (first for `publication`, then for `module`), advancing `pre.nextOwner` to
-    `nextOwner'` via those draws; in a concurrent run, draws from overlapping `checkpoint`,
-    `beginModuleArtifact`, and `importModuleArtifact` calls on distinct inputs interleave
-    monotonically on `nextOwner`. -/
-def StepGraphM6 (st : HostStateM6) (ev : CallEventM6) : Prop :=
-  ev.pre = ev.hostObs.apply st ∧
-  match ev with
-  | ⟨.session c, pre, ret, post, _⟩ =>
-      StepSessionM6 c pre ret post
-  | ⟨.newRoot threads, pre, ret, post, _⟩ =>
-      ∃ inp',
-        Kernel.parse.Input.new_root threads = .ok inp' ∧
-        ret = pre.nextInputId ∧
-        post = pre.allocInput inp'
-  | ⟨.nameNativeModule iid idx name, pre, ret, post, _⟩ =>
-      ∃ inp inp' (hn : name.toUTF8.size ≤ Usize.max),
-        pre.inputs iid = some inp ∧
-        Kernel.parse.views.Input.name_native_module inp idx (stringToStr name hn) = .ok (ret, inp') ∧
-        post = pre.updateInput iid inp'
-  | ⟨.enterRootView iid idx name imports mask, pre, ret, post, _⟩ =>
-      ∃ inp inp' (hn : name.toUTF8.size ≤ Usize.max)
-        (hi : imports.length ≤ Usize.max) (hm : mask.length ≤ Usize.max),
-        pre.inputs iid = some inp ∧
-        Kernel.parse.views.Input.enter_root_view inp idx (stringToStr name hn)
-          (abiSlice imports hi) (abiSlice mask hm) = .ok (ret, inp') ∧
-        post = pre.updateInput iid inp'
-  | ⟨.beginModuleArtifact iid arg, pre, ret, post, _⟩ =>
-      -- Runs in recorded-reply sense: the two `checkpoint` calls in `open_module_artifact`
-      -- (`artifact/mod.rs:222-223`) consume 0, 1, or 2 `DrawOwner` steps, advancing `pre.nextOwner`
-      -- to `nextOwner'`.
-      ∃ inp inp' rawArg rawRet nextOwner',
-        pre.inputs iid = some inp ∧
-        arg.AtABI rawArg ∧
-        Kernel.parse.artifact.Input.begin_module_artifact inp rawArg = .ok (rawRet, inp') ∧
-        match rawRet with
-        | .Ok rawCp =>
-            ret = .Ok pre.nextModToken ∧
-            -- the outer checkpoint is drawn first, the inner one second (`artifact/mod.rs:222-223`)
-            pre.nextOwner.val < rawCp.publication.owner.val ∧
-            rawCp.publication.owner.val < rawCp.module.owner.val ∧
-            rawCp.module.owner.val ≤ nextOwner'.val ∧
-            post = { (pre.updateInput iid inp').allocModToken rawCp with nextOwner := nextOwner' }
-        | .Err e =>
-            ret = .Err e ∧
-            pre.nextOwner.val ≤ nextOwner'.val ∧
-            post = { pre.updateInput iid inp' with nextOwner := nextOwner' }
-  | ⟨.commitModuleArtifact iid cp arg prov, pre, ret, post, _⟩ =>
-      ∃ inp inp' rawCp rawArg rawRet,
-        pre.inputs iid = some inp ∧
-        pre.modTokens cp = some rawCp ∧
-        arg.AtABI rawArg ∧
-        Kernel.parse.artifact.io.Input.commit_module_artifact
-          inp rawCp rawArg (abiProvenance prov) = .ok (rawRet, inp') ∧
-        -- `checkpoint` is taken by value: `cp` is gone on both `Ok` and `Err`.
-        post = (pre.updateInput iid inp').dropModToken cp ∧
-        match rawRet with
-        | .Ok sec => ret = .Ok (bytesAtReturn sec.bytes, digestAtReturn sec.hash)
-        | .Err e  => ret = .Err e
-  | ⟨.rollbackModuleArtifact iid cp, pre, ret, post, _⟩ =>
-      ∃ inp inp' rawCp,
-        pre.inputs iid = some inp ∧
-        pre.modTokens cp = some rawCp ∧
-        Kernel.parse.artifact.Input.rollback_module_artifact inp rawCp = .ok (ret, inp') ∧
-        post = (pre.updateInput iid inp').dropModToken cp
-  | ⟨.importModuleArtifact iid arg bytes hash, pre, ret, post, _⟩ =>
-      -- Runs in recorded-reply sense: `open_module_artifact` (`artifact/mod.rs:222-223`) consumes
-      -- 0, 1, or 2 `DrawOwner` steps, advancing `pre.nextOwner` to `nextOwner'`.
-      ∃ inp inp' rawArg (hb : bytes.length ≤ Usize.max) rawRet nextOwner',
-        pre.inputs iid = some inp ∧
-        arg.AtABI rawArg ∧
-        Kernel.parse.artifact.io.Input.import_module_artifact
-          inp rawArg (abiBytes bytes hb) (abiDigest hash) = .ok (rawRet, inp') ∧
-        pre.nextOwner.val ≤ nextOwner'.val ∧
-        post = { pre.updateInput iid inp' with nextOwner := nextOwner' } ∧
-        match rawRet with
-        | .Ok p  => ret = .Ok (provenanceAtReturn p)
-        | .Err e => ret = .Err e
-  | ⟨.writeBootstrap iid _path secs tc, pre, ret, post, _⟩ =>
-      ∃ inp,
-        pre.inputs iid = some inp ∧
-        post = pre ∧
-        match ret with
-        | .Ok bytes => WriteBootstrapBytes inp secs tc bytes
-        | .Err _    => True
-  | ⟨.loadBootstrapMapped bytes secs tc threads, pre, ret, post, _⟩ =>
-      ∃ backing rawRet,
-        BackingBytes backing bytes ∧
-        LoadBootstrapStep false backing secs tc threads rawRet ∧
-        match rawRet with
-        | .Ok inp' => ret = .Ok pre.nextInputId ∧ post = pre.allocInput inp'
-        | .Err e   => ret = .Err e ∧ post = pre
-  | ⟨.loadBootstrapMappedRoot bytes secs tc threads, pre, ret, post, _⟩ =>
-      ∃ backing rawRet,
-        BackingBytes backing bytes ∧
-        LoadBootstrapStep true backing secs tc threads rawRet ∧
-        match rawRet with
-        | .Ok inp' => ret = .Ok pre.nextInputId ∧ post = pre.allocInput inp'
-        | .Err e   => ret = .Err e ∧ post = pre
-  | ⟨.freeze iid, pre, ret, post, _⟩ =>
-      ∃ inp rawRet,
-        pre.inputs iid = some inp ∧
-        Kernel.snapshot.thaw.freeze inp = .ok rawRet ∧
-        match rawRet with
-        | .Ok arcFr =>
-            ret = .Ok pre.nextFrozenId ∧
-            post = (pre.dropInput iid).allocFrozen arcFr
-        | .Err (e, inp') =>
-            ret = .Err e ∧
-            post = pre.updateInput iid inp'
-  | ⟨.thaw fid threads, pre, ret, post, _⟩ =>
-      ∃ arcFr inp',
-        pre.frozens fid = some arcFr ∧
-        Kernel.snapshot.thaw.thaw arcFr threads = .ok inp' ∧
-        ret = pre.nextInputId ∧
-        post = pre.allocInput inp'
-
-def endStateM6 (p : List CallEventM6) : HostStateM6 :=
-  match p.getLast? with
-  | none    => HostStateM6.empty
-  | some ev => ev.post
-
-/-- Serial step-graph prefix pinned to build `b`. -/
-inductive ExecPinnedM6 (b : BuildIdentity) : List CallEventM6 → Prop where
-  | nil  : b.kernel = extractedImage → ExecPinnedM6 b []
-  | snoc : ExecPinnedM6 b p → StepGraphM6 (endStateM6 p) ev → ExecPinnedM6 b (p ++ [ev])
-
-/-- Rust aliasing discipline for concurrent overlapping spans (`host-interface.md:122-145`). -/
-def receiverAccessM6 : CallM6 → ReceiverAccess
-  | .session c => receiverAccess c
-  | .newRoot _ | .loadBootstrapMapped .. | .loadBootstrapMappedRoot .. | .thaw .. => .none
-  | .writeBootstrap iid .. => .shared iid
-  | .nameNativeModule iid .. | .enterRootView iid .. | .beginModuleArtifact iid _
-  | .commitModuleArtifact iid .. | .rollbackModuleArtifact iid _ | .importModuleArtifact iid ..
-  | .freeze iid => .exclusive iid
-
-/-- `tr` is the return-order projection of a concurrent host execution (`ExecToConcurrentM6`,
-    extending [host-interface.md](host-interface.md) over `HostStateM6`, `StepGraphM6`,
-    `receiverAccessM6`, and the `CHECKPOINTS` draw + `Staged`/`Backing` resource transitions) of
-    build `b` pinned to `extractedImage`. Every serial `ExecPinnedM6 b p` embeds via `toConcurrent`. -/
-def RunsM6 (b : BuildIdentity) (tr : TranscriptM6) : Prop :=
-  b.kernel = extractedImage ∧
-  ∃ log, ExecToConcurrentM6 b log ∧
-    tr = log.returnedEvents.map fun ev => ⟨ev.call, ev.ret⟩
-
-/-- The owners of the checkpoints the caller holds: a session token's, and a module token's
-    outer and inner one. A token stays held after a `commitCp` (it is borrowed), so this is a
-    superset of the open checkpoints' owners. -/
-def heldOwners (st : HostStateM6) (o : U64) : Prop :=
-  (∃ tid cp, st.tokens tid = some cp ∧ cp.owner = o) ∨
-  (∃ m mcp, st.modTokens m = some mcp ∧ (mcp.publication.owner = o ∨ mcp.module.owner = o))
-
-/-- Every owner a run hands out is a different draw: in the state after any prefix of a run, two
-    held checkpoints have different owners, a module token's two differ, every held owner is at
-    most `nextOwner`, and so is the innermost open owner of every input. It follows from the rows:
-    `DrawOwner` strictly increases `nextOwner`, a session `checkpoint` takes the draw as its owner,
-    and a begin's two owners lie strictly above the `nextOwner` before it. -/
-theorem held_owners_distinct {b p} (hrun : ExecPinnedM6 b p) :
-    let st := endStateM6 p
-    (∀ t₁ t₂ c₁ c₂, st.tokens t₁ = some c₁ → st.tokens t₂ = some c₂ → c₁.owner = c₂.owner → t₁ = t₂) ∧
-    (∀ m₁ m₂ c₁ c₂, st.modTokens m₁ = some c₁ → st.modTokens m₂ = some c₂ →
-       (c₁.publication.owner = c₂.publication.owner ∨ c₁.module.owner = c₂.module.owner ∨
-        c₁.publication.owner = c₂.module.owner) → m₁ = m₂) ∧
-    (∀ m c, st.modTokens m = some c → c.publication.owner ≠ c.module.owner) ∧
-    (∀ t c m mc, st.tokens t = some c → st.modTokens m = some mc →
-       c.owner ≠ mc.publication.owner ∧ c.owner ≠ mc.module.owner) ∧
-    (∀ o, heldOwners st o → o.val ≤ st.nextOwner.val) ∧
-    (∀ iid inp o, st.inputs iid = some inp → inp.transaction = some o → o.val ≤ st.nextOwner.val)
-
-/-- Corollary of `RunsM6`: `nextFrozenId` starts at `0`, only an `Ok` `freeze` allocates a
-    `FrozenId`, and `thaw` requires `pre.frozens fid = some _`, so every `thaw` cites a unique
-    earlier `Ok` `freeze` in the same run. -/
-theorem thaw_in_run {b tr i fid threads iid'} (hrun : RunsM6 b tr)
-    (hi : tr[i]? = some ⟨.thaw fid threads, iid'⟩) :
-    ∃ j iidF, j < i ∧ tr[j]? = some ⟨.freeze iidF, .Ok fid⟩ ∧
-      ∀ j' iidF', tr[j']? = some ⟨.freeze iidF', .Ok fid⟩ → j' = j ∧ iidF' = iidF
-
-/-- The ABI entry a `CallM6` invokes (extends `Call.entry`, `EndStatement/Calls.lean:796-824`;
-    `snapshotCreate` and `snapshotLoadMapped` are absent from `AbiEntry`). -/
-def CallM6.entry : CallM6 → AbiEntry
-  | .session c                     => c.entry
-  | .newRoot _                     => .inputNewRoot
-  | .nameNativeModule ..           => .nameNativeModule
-  | .enterRootView ..              => .enterRootView
-  | .beginModuleArtifact ..        => .beginModuleArtifact
-  | .commitModuleArtifact ..       => .commitModuleArtifact
-  | .rollbackModuleArtifact ..     => .rollbackModuleArtifact
-  | .importModuleArtifact ..       => .importModuleArtifact
-  | .writeBootstrap ..             => .snapshotWriteBootstrap
-  | .loadBootstrapMapped ..        => .snapshotLoadBootstrapMapped
-  | .loadBootstrapMappedRoot ..    => .snapshotLoadBootstrapMappedRoot
-  | .freeze _                      => .snapshotFreeze
-  | .thaw ..                       => .snapshotThaw
-
-/-- Every `leap-kernel` entry point invoked by either consumer of build `b` (`elaborator` with its
-    worker, or `cli`) is modeled by `CallM6`, except the stateless ABI-fingerprint helper
-    `snapshot::path` (`snapshot.rs:41`, called at `elab/src/build/driver.rs:1534` and `elab/src/build/checkpoint.rs:838`). -/
-def InventoryModeledM6 (b : BuildIdentity) : Prop :=
-  ∀ e, e ∈ b.elaborator.inventory ∨ e ∈ b.cli.inventory →
-    e = .snapshotPath ∨ ∃ c : CallM6, c.entry = e
-
-def CallM6.targetInput : CallM6 → Option InputId
-  | .session c => c.targetInput
-  | .newRoot _ | .loadBootstrapMapped .. | .loadBootstrapMappedRoot .. | .thaw .. => none
-  | .nameNativeModule iid .. | .enterRootView iid .. | .beginModuleArtifact iid _
-  | .commitModuleArtifact iid .. | .rollbackModuleArtifact iid _ | .importModuleArtifact iid ..
-  | .writeBootstrap iid .. | .freeze iid => some iid
-
-/-- The input an event is about: its target, or the input it created. A refused load has none. -/
-def EventM6.input? (ev : EventM6) : Option InputId :=
-  match ev.call, ev.ret with
-  | .session (.newInput _), iid => some iid
-  | .newRoot _, iid => some iid
-  | .thaw _ _, iid => some iid
-  | .loadBootstrapMapped .., .Ok iid => some iid
-  | .loadBootstrapMappedRoot .., .Ok iid => some iid
-  | c, _ => c.targetInput
-
-/-! ### Open checkpoints and rollbacks, from one run's transcript alone -/
-
-inductive OpenCp where
-  | session (tid : TokenId)
-  | modOuter (cp : ModuleTokenId)
-  | modInner (cp : ModuleTokenId)
-  deriving DecidableEq
-
-/-- The effect of one event on the open checkpoints of `iid`, innermost first. It follows the
-kernel's `transaction` field: `checkpoint` pushes; `commit_checkpoint` pops on `Ok` and keeps on
-`Err`; `rollback` pops; a begin pushes two; a commit of the innermost open module pops two
-whether it returns `Ok` or `Err`; an import opens and closes its two inside the call
-(`parse/transaction.rs:508-613`, `artifact/mod.rs:207-303`). -/
-def cpStep (iid : InputId) (ev : EventM6) (s : List OpenCp) : List OpenCp :=
-  if ev.input? ≠ some iid then s else
-  match ev.call, ev.ret with
-  | .session (.checkpoint _), .Ok tid => .session tid :: s
-  | .session (.commitCp _ tid), .Ok () | .session (.rollbackCp _ tid), .Ok () =>
-      match s with
-      | .session t :: rest => if t = tid then rest else s
-      | _ => s
-  | .beginModuleArtifact _ _, .Ok cp => .modInner cp :: .modOuter cp :: s
-  | .commitModuleArtifact _ cp _ _, _ | .rollbackModuleArtifact _ cp, .Ok () =>
-      match s with
-      | .modInner a :: .modOuter b :: rest => if a = cp ∧ b = cp then rest else s
-      | _ => s
-  | .thaw _ _, _ | .loadBootstrapMapped .., .Ok _ | .loadBootstrapMappedRoot .., .Ok _ => []
-  | _, _ => s
-
-/-- The open checkpoints of `iid` after the first `i` events. A thawed or loaded input starts with
-none; so does a created one in a run, where `iid` has no event before the one that creates it. -/
-def cpStackAt (tr : TranscriptM6) (i : Nat) (iid : InputId) : List OpenCp :=
-  (tr.take i).foldl (fun s ev => cpStep iid ev s) []
-
-/-- Before event `i`, `cp` is the innermost open checkpoint of `iid` (`owns_checkpoint` of its
-inner checkpoint, `parse/transaction.rs:535-541`). -/
-def OwnsModule (tr : TranscriptM6) (i : Nat) (iid : InputId) (cp : ModuleTokenId) : Prop :=
-  ∃ rest, cpStackAt tr i iid = .modInner cp :: .modOuter cp :: rest
-
-/-- Event `i` discards declarations and handles of its input: an `Ok` session rollback, an `Ok`
-module rollback, or a refused commit of the innermost open module. -/
-def IsRollbackAtM6 (tr : TranscriptM6) (i : Nat) : Prop :=
-  ∃ ev, tr[i]? = some ev ∧
-    ((∃ iid tid, ev.call = .session (.rollbackCp iid tid) ∧ ev.ret = .Ok ()) ∨
-     (∃ iid cp, ev.call = .rollbackModuleArtifact iid cp ∧ ev.ret = .Ok ()) ∨
-     (∃ iid cp M prov e, ev.call = .commitModuleArtifact iid cp M prov ∧ ev.ret = .Err e ∧
-        OwnsModule tr i iid cp))
-
-/-- Event `i` returns its input to the state before event `j`, which opened the checkpoint. -/
-def RollsBackToM6 (tr : TranscriptM6) (i j : Nat) : Prop :=
-  ∃ ev, tr[i]? = some ev ∧
-    ((∃ iid tid evCp, ev.call = .session (.rollbackCp iid tid) ∧ ev.ret = .Ok () ∧
-        tr[j]? = some evCp ∧ evCp.call = .session (.checkpoint iid) ∧ evCp.ret = .Ok tid) ∨
-     (∃ iid cp M evB,
-        ((ev.call = .rollbackModuleArtifact iid cp ∧ ev.ret = .Ok ()) ∨
-         (∃ M' prov e, ev.call = .commitModuleArtifact iid cp M' prov ∧ ev.ret = .Err e ∧
-            OwnsModule tr i iid cp)) ∧
-        tr[j]? = some evB ∧ evB.call = .beginModuleArtifact iid M ∧ evB.ret = .Ok cp))
-
-def NoRollbackBetweenM6 (tr : TranscriptM6) (iid : InputId) (i₀ i : Nat) : Prop :=
-  ∀ k ev, i₀ ≤ k → k < i → tr[k]? = some ev → ev.input? = some iid → ¬ IsRollbackAtM6 tr k
-
-def SinceLastRollbackM6 (tr : TranscriptM6) (iid : InputId) (j i : Nat) : Prop :=
-  NoRollbackBetweenM6 tr iid (j + 1) i
-
-/-- §1.2's `Readable` over `EventM6`, with the rollbacks above. -/
-structure ReadableM6 (tr : TranscriptM6) (ms : Nat → InputId → Meaning) : Prop where
-  base : ∀ i iid, (ms i iid).name 0 = some .anonymous ∧ (ms i iid).level 0 = some .zero
-  built : ∀ i c r, tr[i]? = some ⟨.session c, r⟩ → BuilderAgrees (ms i) ⟨c, r⟩ (ms (i + 1))
-  inspected : ∀ i c r, tr[i]? = some ⟨.session c, r⟩ → InspectionAgrees (ms (i + 1)) ⟨c, r⟩
-  /-- A naming call returns a name handle that reads. -/
-  named : ∀ i iid op n, tr[i]? = some ⟨.session (.viewOp iid op), n⟩ → ((ms (i + 1) iid).name n).isSome
-  kept : ∀ i ev iid, tr[i]? = some ev → (ev.input? ≠ some iid ∨ ¬ IsRollbackAtM6 tr i) →
-    ms i iid ≤ ms (i + 1) iid
-  otherInput : ∀ i ev iid, tr[i]? = some ev → ev.input? ≠ some iid → ms (i + 1) iid = ms i iid
-  restored : ∀ i j ev iid, tr[i]? = some ev → ev.input? = some iid → RollsBackToM6 tr i j →
-    ms (i + 1) iid = ms j iid
-  declared : ∀ i iid raw, tr[i]? = some ⟨.session (.declare iid raw), .Ok ()⟩ →
-    ((ms i iid).readDecl raw).isSome
-
-/-! ### The family -/
-
-structure Site where
-  run : Nat
-  ev  : Nat
-  deriving DecidableEq
-
-/-- All section byte vectors emitted by `Ok` `commitModuleArtifact` events in `F`. -/
-def emittedSections (F : List TranscriptM6) : List (List UInt8) :=
-  F.flatMap fun tr => tr.filterMap fun ev =>
-    match ev.call, ev.ret with
-    | .commitModuleArtifact _ _ _ _, .Ok (bytes, _) => some bytes
-    | _, _ => none
-
-/-- Causal wiring of a finite acyclic family of transcripts `F`:
-    every `Ok` artifact import points to an earlier `Ok` commit emitting the exact same bytes;
-    every `Ok` bootstrap load points to an earlier `Ok` `writeBootstrap` emitting the exact same image bytes.
-    That a `thaw` borrows a `FrozenId` an earlier `Ok` `freeze` of the same run returned is not part of
-    the wiring: it is the lemma `thaw_in_run` from `RunsM6`. -/
-structure DagWiring (F : List TranscriptM6) where
-  rank          : Site → Nat
-  rankStep      : ∀ r s, rank ⟨r, s⟩ < rank ⟨r, s + 1⟩
-  importSrc     : Site → Option Site
-  snapshotSrc   : Site → Option Site
-  acyclic       : ∀ s t, (importSrc s = some t ∨ snapshotSrc s = some t) →
-                    rank t < rank s
-  importMatch   : ∀ k tr_k i ev iid arg bytes hash prov,
-                    F[k]? = some tr_k → tr_k[i]? = some ev →
-                    ev.call = .importModuleArtifact iid arg bytes hash → ev.ret = .Ok prov →
-                    ∃ t tr_j ev_j iid_j cp_j arg_j prov_j,
-                      importSrc ⟨k, i⟩ = some t ∧ F[t.run]? = some tr_j ∧ tr_j[t.ev]? = some ev_j ∧
-                      ev_j.call = .commitModuleArtifact iid_j cp_j arg_j prov_j ∧
-                      ev_j.ret = .Ok (bytes, hash)
-  snapshotMatch : ∀ k tr_k i ev bytes secs tc threads iid',
-                    F[k]? = some tr_k → tr_k[i]? = some ev →
-                    (ev.call = .loadBootstrapMapped bytes secs tc threads ∨
-                     ev.call = .loadBootstrapMappedRoot bytes secs tc threads) → ev.ret = .Ok iid' →
-                    ∃ t tr_j ev_j iid_j path_j,
-                      snapshotSrc ⟨k, i⟩ = some t ∧ F[t.run]? = some tr_j ∧ tr_j[t.ev]? = some ev_j ∧
-                      ev_j.call = .writeBootstrap iid_j path_j secs tc ∧ ev_j.ret = .Ok bytes
-
-/-- Explicit BLAKE3 collision between two distinct module sections written by runs in `F`. -/
-def HasBlake3Collision (F : List TranscriptM6) : Prop :=
-  ∃ s₁ s₂, s₁ ∈ emittedSections F ∧ s₂ ∈ emittedSections F ∧ s₁ ≠ s₂ ∧ blake3 s₁ = blake3 s₂
-
-/-- Handle meanings across `F`: `ReadableM6` per run, and inheritance across `thaw` and
-    `loadBootstrapMapped{,Root}`. -/
-structure ReadableDag (F : List TranscriptM6) (W : DagWiring F)
-    (ms : Nat → Nat → InputId → Meaning) : Prop where
-  perRun   : ∀ k tr_k, F[k]? = some tr_k → ReadableM6 tr_k (ms k)
-  thawed   : ∀ k tr_k i fid threads iid' j ev_j iid_f,
-    F[k]? = some tr_k → tr_k[i]? = some ⟨.thaw fid threads, iid'⟩ →
-    j < i → tr_k[j]? = some ev_j → ev_j.call = .freeze iid_f → ev_j.ret = .Ok fid →
-    ms k (i + 1) iid' = ms k j iid_f
-  loaded   : ∀ k tr_k i ev bytes secs tc threads iid' t tr_j ev_j iid_w path_j,
-    F[k]? = some tr_k → tr_k[i]? = some ev →
-    (ev.call = .loadBootstrapMapped bytes secs tc threads ∨
-     ev.call = .loadBootstrapMappedRoot bytes secs tc threads) → ev.ret = .Ok iid' →
-    W.snapshotSrc ⟨k, i⟩ = some t → F[t.run]? = some tr_j → tr_j[t.ev]? = some ev_j →
-    ev_j.call = .writeBootstrap iid_w path_j secs tc → ev_j.ret = .Ok bytes →
-    ms k (i + 1) iid' = ms t.run t.ev iid_w
-
-/-- State of the transcript pass for one input, as §1.9's `AcceptedState` with the open
-checkpoints of `cpStep`. -/
-structure AcceptedStateM6 where
-  decls : List (Decl × Bool)
-  saved : List (OpenCp × List (Decl × Bool))
-
-def AcceptedStateM6.settle (st : AcceptedStateM6) : AcceptedStateM6 :=
-  { st with decls := st.decls.map fun (d, _) => (d, true) }
-
-/-- What a thawed or loaded input starts with: the producer's declarations, all settled, and no
-open checkpoint. An `Ok` `writeBootstrap` or `freeze` means nothing was pending and no checkpoint
-was open (`ensure_quiescent`, `parse.rs:694-705`). -/
-def AcceptedStateM6.inherit (st : AcceptedStateM6) : AcceptedStateM6 :=
-  { st.settle with saved := [] }
-
-/-- The effect on `st` of an event of its own input that needs nothing of the family. `m` is the
-input's meaning before the event. An `Err` of a begin or an import leaves the declarations, and
-may have checked pending ones, which the pass leaves pending as §1.9 does at a refused `flush`. -/
-def stepOwn (m : Meaning) (ev : EventM6) (st : AcceptedStateM6) : AcceptedStateM6 :=
-  match ev.call, ev.ret with
-  | .session (.declare _ raw), .Ok () =>
-      match m.readDecl raw with
-      | none => st
-      | some d =>
-          let existing := st.decls.flatMap fun (d', _) => d'.primaryNames
-          if d.primaryNames.all (· ∈ existing) then st
-          else { st with decls := st.decls ++ [(d, false)] }
-  | .session (.flush _), .Ok ()
-  | .session (.whnfUnder _ _ _ _), .Ok _
-  | .session (.inferUnder _ _ _ _), .Ok _
-  | .session (.defEqUnder _ _ _ _ _), .Ok _
-  | .writeBootstrap _ _ _ _, .Ok _ => st.settle
-  | .session (.checkpoint _), .Ok tid =>
-      let s := st.settle
-      { s with saved := (.session tid, s.decls) :: s.saved }
-  | .session (.commitCp _ tid), .Ok () =>
-      match st.saved with
-      | (.session t, _) :: rest => if t = tid then { st.settle with saved := rest } else st
-      | _ => st
-  | .session (.rollbackCp _ tid), .Ok () =>
-      match st.saved with
-      | (.session t, snap) :: rest => if t = tid then ⟨snap, rest⟩ else st
-      | _ => st
-  | .beginModuleArtifact _ _, .Ok cp =>
-      let s := st.settle
-      { s with saved := (.modInner cp, s.decls) :: (.modOuter cp, s.decls) :: s.saved }
-  | .commitModuleArtifact _ cp _ _, .Ok _ =>
-      match st.saved with
-      | (.modInner a, _) :: (.modOuter b, _) :: rest =>
-          if a = cp ∧ b = cp then { st.settle with saved := rest } else st
-      | _ => st
-  | .commitModuleArtifact _ cp _ _, .Err _ | .rollbackModuleArtifact _ cp, .Ok () =>
-      match st.saved with
-      | (.modInner a, _) :: (.modOuter b, snap) :: rest =>
-          if a = cp ∧ b = cp then ⟨snap, rest⟩ else st
-      | _ => st
-  | _, _ => st
-
-/-- The declarations a module commit publishes, from its input's state before the commit event:
-those accepted since the module's begin. Inside a module the list only extends the begin's
-snapshot, since an inner rollback restores an inner snapshot, which extends it. -/
-def moduleDecls (stBefore : AcceptedStateM6) (cp : ModuleTokenId) : List Decl :=
-  match stBefore.saved with
-  | (.modInner a, _) :: (.modOuter b, snap) :: _ =>
-      if a = cp ∧ b = cp then (stBefore.decls.drop snap.length).map (·.1) else []
-  | _ => []
-
-/-- The `freeze` of `tr` before event `i` that returned `fid`: its index and its input. -/
-def freezeSite (tr : TranscriptM6) (i : Nat) (fid : FrozenId) : Option (Nat × InputId) :=
-  (List.range i).findSome? fun j =>
-    match tr[j]? with
-    | some ⟨.freeze iidF, .Ok f⟩ => if f = fid then some (j, iidF) else none
-    | _ => none
-
-/-- State of input `iid` of run `k` after the first `i` events of that run. An import settles
-what was pending (it takes a checkpoint first, `artifact/mod.rs:222`) and appends the producer's
-module declarations under the receiver's renaming, theorem proofs included, all settled; the
-reader refuses a section one of whose relocated names is already declared
-(`artifact/decls.rs:350-352`), so nothing is dropped as a redeclaration. -/
-def acceptedDagState (F : List TranscriptM6) (W : DagWiring F)
-    (ms : Nat → Nat → InputId → Meaning) (importRen : Site → Renaming) :
-    (k i : Nat) → InputId → AcceptedStateM6
-  | _, 0, _ => ⟨[], []⟩
-  | k, i + 1, iid =>
-    let st := acceptedDagState F W ms importRen k i iid
-    match (F[k]?).bind (·[i]?) with
-    | none => st
-    | some ev =>
-      if ev.input? ≠ some iid then st else
-      match ev.call, ev.ret with
-      | .thaw fid _, _ =>
-          match (F[k]?).bind (freezeSite · i fid) with
-          | some (j, iidF) => (acceptedDagState F W ms importRen k j iidF).inherit
-          | none => ⟨[], []⟩
-      | .loadBootstrapMapped .., .Ok _ | .loadBootstrapMappedRoot .., .Ok _ =>
-          match W.snapshotSrc ⟨k, i⟩ with
-          | some t =>
-              match (F[t.run]?).bind (·[t.ev]?) with
-              | some ⟨.writeBootstrap iidW _ _ _, .Ok _⟩ =>
-                  (acceptedDagState F W ms importRen t.run t.ev iidW).inherit
-              | _ => ⟨[], []⟩
-          | none => ⟨[], []⟩
-      | .importModuleArtifact _ _ _ _, .Ok _ =>
-          match W.importSrc ⟨k, i⟩ with
-          | some t =>
-              match (F[t.run]?).bind (·[t.ev]?) with
-              | some ⟨.commitModuleArtifact iidW cp _ _, .Ok _⟩ =>
-                  let src := acceptedDagState F W ms importRen t.run t.ev iidW
-                  let new := (moduleDecls src cp).map fun d => (d.rename (importRen ⟨k, i⟩), true)
-                  { st.settle with decls := st.settle.decls ++ new }
-              | _ => st
-          | none => st
-      | _, _ => stepOwn (ms k i iid) ev st
-termination_by k i => W.rank ⟨k, i⟩
--- Decreasing: `W.rank ⟨k, i⟩ < W.rank ⟨k, i + 1⟩` by `W.rankStep`; so is `W.rank ⟨k, j⟩` for the `j < i` of
--- `freezeSite`, by `W.rankStep` iterated; the two cross-site calls are below by `W.acyclic ⟨k, i⟩ t`.
-
-def acceptedDag F W ms importRen k i iid : List Decl :=
-  ((acceptedDagState F W ms importRen k i iid).decls.filter (·.2)).map (·.1)
-
-/-- Holds of every transcript: a thawed or loaded input starts with no open checkpoint on both
-sides, also where its source is not found. -/
-theorem acceptedDagState_saved (F W ms importRen k i iid) (tr) (h : F[k]? = some tr) :
-    (acceptedDagState F W ms importRen k i iid).saved.map (·.1) = cpStackAt tr i iid
-
-/-- `Eq`, or a copy of it (`parse/views.rs:29, 745-748`). -/
-def IsEqName (n : Name) : Prop :=
-  n = `Eq ∨ ∃ k : Nat, n = .num (.str `Eq "_leap_copy") k
-
-/-- `DepClosed`, and a quotient type brings every inductive declaration of an `Eq` or a copy of
-`Eq`: the one its view resolved is among them (§0.2 item 4). -/
-def DepClosedM6 (ds ds' : List Decl) : Prop :=
-  DepClosed ds ds' ∧
-  ((∃ s, Decl.quotient s .type ∈ ds') →
-    ∀ d₀ ∈ ds, (∃ ps types t, d₀ = .inductive ps types ∧ t ∈ types ∧ IsEqName t.sig.name) →
-      d₀ ∈ ds')
-
-/-- `AnswerHoldsM6`: extends §1.10's `AnswerHolds` to M6 calls.
-    - Queries (`whnfUnder`, `inferUnder`, `defEqUnder`) and `getDecl`: identical to §1.10
-      (note: a masked partial row returns `unsafeFlag = true`, still satisfying `unsafeFlag ∨ partialFlag`).
-    - `commitModuleArtifact` returning `Ok (bytes, hash)`: `hash = blake3 bytes`
-      (wire-level semantic soundness is witnessed whenever any run imports `bytes`).
-    - The six view calls are session calls (`inspect`, `viewOp`) and answer as §1.10 says.
-    - The other new calls (`newRoot`, `nameNativeModule`, `enterRootView`,
-      `begin`/`rollback`/`importModuleArtifact`, `write`/`loadBootstrap`, `freeze`/`thaw`): `True`
-      (handle agreement is in `ReadableDag`, accepted declarations in `Realizes`). -/
-def AnswerHoldsM6 {ζ : Sigs} (E : Env ζ) (ρ : Roles E) (ds : List Decl)
-    (m : Meaning) (ev : EventM6) : Prop :=
-  match ev.call, ev.ret with
-  | .commitModuleArtifact _ _ _ _, .Ok (bytes, hash) => hash = blake3 bytes
-  | .session c, r => AnswerHolds E ρ ds m ⟨c, r⟩     -- the 17 session calls, as in §1.10
-  | _, _ => True
-
-/-- Unconditional companion multi-process soundness theorem (§1.6, zero external-root premises):
-    either `F` exhibits an explicit BLAKE3 collision between two distinct sections it wrote,
-    or every run satisfies all four clauses of `kernel_sound` and `EnvExtends`. -/
 theorem kernel_sound_dag (b : BuildIdentity) (host : ExtractionAndHostPremises b) :
-    NonVacuous b ∧
-    ∀ (F : List TranscriptM6) (W : DagWiring F),
-      (∀ k tr, F[k]? = some tr → RunsM6 b tr) →
-      HasBlake3Collision F ∨
-      ∃ ms (importRen : Site → Renaming), ReadableDag F W ms ∧
-      ∀ k tr, F[k]? = some tr →
-        ∃ (envAt : (i : Nat) → i ≤ tr.length → InputId → Σ ζ : Sigs, Σ E : Env ζ, Roles E),
-          (∀ i (hi : i ≤ tr.length) iid,
-            EnvWF (E i hi iid) ∧
-            Realizes (E i hi iid) (ρ i hi iid) (acceptedDag F W ms importRen k i iid) ∧
-            (∀ j ev, j < i → tr[j]? = some ev → ev.input? = some iid → SinceLastRollbackM6 tr iid j i →
-              AnswerHoldsM6 (E i hi iid) (ρ i hi iid)
-                (acceptedDag F W ms importRen k i iid) (ms k (j + 1) iid) ev) ∧
-            (∀ ds', ds'.Sublist (acceptedDag F W ms importRen k i iid) →
-              DepClosedM6 (acceptedDag F W ms importRen k i iid) ds' →
-              StandardAxioms ds' →
-              ∃ (ζ' : Sigs) (E' : Env ζ') (ρ' : Roles E'),
-                EnvWF E' ∧ Realizes E' ρ' ds' ∧ Consistent E')) ∧
-          (∀ i₀ i (hi₀ : i₀ ≤ tr.length) (hi : i ≤ tr.length) iid,
-            i₀ ≤ i → NoRollbackBetweenM6 tr iid i₀ i →
-            EnvExtends (E i₀ hi₀ iid) (ρ i₀ hi₀ iid) (E i hi iid) (ρ i hi iid))
+    KernelSoundDagConclusion b
 ```
+
+`KernelSoundDagConclusion` gives `NonVacuous (Runs b)`. Its witnesses are the two session transcripts, so the statement exhibits no wired family of `RunsM6` and does not show that an import succeeds on some run. A separate check of the interface would exhibit a writer’s commit and a successful import of the same bytes and hash in another process, linked by `DagWiring.importSrc`. For every wired family of `RunsM6 b (ReliedWrite W k)` transcripts it gives either two distinct emitted sections with equal BLAKE3 hashes (`HasBlake3CollisionM6`), or meanings and import renamings satisfying `ReadableDag` and `SoundDagTranscript` for each run. At every input and prefix the latter supplies a well-formed environment realizing the accepted declarations. Inspection answers persist at later prefixes since the last rollback. Query answers hold in the environment immediately after the query, and a successful module commit returns the hash of its bytes. Environments extend across rollback-free intervals. Every dependency-closed sublist satisfying `StandardAxioms` has a consistent realization. When the sublist includes a quotient type, `DepClosedM6` includes the source list’s inductive declarations for `Eq` and its copies.
+
+The public proof composes layer (B) (`runsM6_to_simpleSystem`, specializing the per-process refinement `runsM6_to_simpleHost : RunsM6 b relied tr → SimpleHost.RunsM6Of pureM6Program relied tr` at `relied := ReliedWrite W k`) with layer (A) (`pure_kernel_sound_multi_process : StdLibraryLaws → SimpleSystem.RunsOf pureM6Program F W → HasBlake3CollisionM6 F ∨ ...`, proved from `dag_trace_sim` and `soundDagTranscript_of_traceSim`) at `kernel_sound_dag`, preserving both statement headers (`kernel_sound_dag` and `KernelSoundDagConclusion`, including `NonVacuous`, the collision alternative, and the common witnesses). Layer (C) projects `host.toStdLibraryLaws` into `pure_kernel_sound_multi_process`; the bootstrap transfers use the 64-bit platform, total size, usize size, and two unstable-sort laws from that bundle ([Layer statements, §1.3](stateful-layer-end.md)). The shared wiring and input-target definitions (`CallM6.targetInput`, `EventM6.input?`, `DagWiring`, `EventM6.IsOkLoad`, `ReliedWrite`, `DagWiring.{lt,wf,runMono}`) live in `DagTypes.lean`, imported by both `PureM6.lean` and `DagSim.lean`. Inside layer (A), `SimpleStateM6` tracks checkpoint draws through `Draws` rather than an owner counter, so `HostTokensM6OK` relates held owners, marks, and counters on `SimpleStateM6` to `Draws` (`heldDrawn`, `markDrawn`, `ctrDrawn`), and `dag_trace_sim` dispatches to the four simple-host step leaves `dag_step_{local,import,loadBootstrap,thaw}_simple` over `SimpleStepM6 pureM6Program (ReliedWrite W k i)`. `DenotesPartialAxiom` falls back to `.anonymous` when a raw handle has neither a `SelectedPartialHandle` nor a live `DenotesName`: on ready inputs (`RepM` with `ownerSupport`), every selected handle has an installed row and hence a live `DenotesName`, whereas on refused calls lacking that evidence `ModelEventSimM6` does not require `DenotesModuleArg` (unless supplied by a stronger lemma). Mapped loads handle both admitted `PureSite.mappedAligned` Boolean replies (`false` returns `.Err` from `flat.Image.from_mapped` at `flat.rs:320-322` leaving `SimpleStateM6` unchanged, while `.Ok` forces `mappedAligned = true`).
 
 ### 4.2 Proof architecture (`dag_trace_sim`, Lemma D, and Lemma D′)
 
-By excluded middle on `HasBlake3Collision F`: if a collision exists, the left disjunct holds immediately; otherwise every pair of sections in `emittedSections F` with equal BLAKE3 hashes is byte-for-byte equal.
+By excluded middle on `HasBlake3CollisionM6 F`: if a collision exists, the left disjunct holds immediately; otherwise every pair of sections in `emittedSectionsM6 F` with equal BLAKE3 hashes is byte-for-byte equal.
 
-Under no collision, proceed by strong induction on `W.rank ⟨k, i⟩` (well-founded via `InvImage (· < ·) W.rank`, increasing along each run by `W.rankStep` and along cross-run edges by `W.acyclic`), carrying a certified product registry `CertReg` over all sites `t` with `W.rank t < W.rank ⟨k, i⟩` (`CertSection` with writer's `k_W`, `KM.Inv k_W`, `SectionOf`, `Encodes`; `CertSnapshot` with quiescent `k_W`, `KM.Inv k_W`, `Rep`; `CertFrozen` with `k_F`, `KM.Inv k_F`, `RepFrozen`) and per-input `Rep`/`RepFailed` + `KM.Inv`:
+Under no collision, proceed by strong induction on `W.rank ⟨k, i⟩` (well-founded via `InvImage (· < ·) W.rank`, increasing along each run by `W.rankStep` and along cross-run edges by `W.acyclic`), carrying a certified product registry `CertReg` over all sites `t` with `W.rank t < W.rank ⟨k, i⟩` (`CertSection` with writer's `k_W`, `KM.Inv k_W`, `SectionOf`, `Encodes`; `CertSnapshot` with quiescent `k_W`, `NoUnowned k_W`, `KM.Inv k_W`, `RepM`; `CertFrozen` with `k_F`, `KM.Inv k_F`, `RepFrozen`) and per-input `RepM`/`RepMFailed` + `KM.Inv`:
 
-- **Commit (`W`):** Flushes, applies `commit_encodes` to get `σ` with `SectionOf k M σ`, `Encodes σ bytes`, `blake3 bytes = h`, records `CertSection ⟨k, i⟩ bytes` in `CertReg`, steps `KM.Inv`.
-- **What the registry certifies of a state (`ArtifactsCertified`).** Lemma D is stated for two states in which every installed artifact has a section, the same for equal hashes, such that: the artifact's name, direct imports and referenced modules are the section's; the rows of the entries its module owns are the section instantiated at the artifact's row names; those entries have the section's block lengths, in order; and the naming keeps the fixed names (`FixedPreserving`). The block lengths are what make an entry of the writer and the entry of the receiver that holds its renamed rows the same block, so that a block's siblings map into the receiver's cone. A committed artifact has all of this from `SectionOf`, an imported one from `RefsInstalled` and `Realized`, and a loaded bootstrap from its writer; the induction of `dag_trace_sim` carries it for every state it applies Lemma D to.
-- **Import (`R` + Lemma D + Lemma D′ + M1–M3):** Look up `t = W.importSrc ⟨k, i⟩` (`W.rank t < W.rank ⟨k, i⟩`) in `CertReg` to get writer `k_W`, `KM.Inv k_W`, and writer-shaped `σ` with `SectionOf k_W M_W σ` and `Encodes σ bytes`. Apply `import_realizes` (`R`) to get `RefsInstalled k M σ` and `Realized k M σ ν new` with injective, fresh `ν` fixing `fixedNames` and keeping each recursor row's last component.
-  - **Lemma D (`deps_correspond`):** For each section `σ` references, the receiver's and writer's installed artifacts have equal BLAKE3 hashes (`RefsInstalled` + `manifest_written`), hence equal bytes (by `¬ HasBlake3Collision F`), hence equal `ASection` (by `Encodes`). By induction on the reference graph depth, their rows correspond under a single injective finite partial map `φ_part` (consistent across overlapping closures because each mapping is determined by the two inputs' namings of the same abstract rows), extended on `M`'s own rows by `ν ∘ ν_W⁻¹`, fixing every name in `dom(φ_part) ∩ fixedNames`, and mapping no non-fixed name into `fixedNames` (since `FixedNamesUnrelocated` holds on both sides and relocated copies carry the `_leap_copy` component, which no name in `fixedNames` has).
+- **Commit (`W`).** On success `commit_encodes` gives `SectionOf k.flushed M σ`, `Encodes σ bytes`, the hash equation and the commit step. Record the certificate for this writer site in `CertReg`. The step preserves `KM.Inv`.
+- **What the registry certifies of a state (`ArtifactsCertified`).** Lemma D is stated for two states in which every installed artifact has a section, the same for equal hashes, such that: the artifact's name, direct imports and referenced modules are the section's; the rows of the entries its module owns are the section instantiated at the artifact's row names; those entries have the section's block lengths, in order; and the naming keeps the fixed names (`FixedPreserving`). The block lengths are what make an entry of the writer and the entry of the receiver that holds its renamed rows the same block, so that a block's siblings map into the receiver's cone. A committed artifact has all of this from `SectionOf`, an imported one from `RefsInstalled` and `Realized`, and a loaded bootstrap from its writer; the induction of `dag_trace_sim` carries it for every state it applies Lemma D to. On rollback, `ArtifactsCertified.of_truncate` takes `mk ∈ k.marks`. For a retained artifact, `KM.Inv.marksArtLen` places its stamp within the saved entry prefix, preserving its rows. `ArtifactsClosed.drop` keeps each direct import in the suffix. Induction on `closureReach` and uniqueness of module indices (`eq_of_mem_of_key_nodup`) identify the same transitive dependencies there. Rolling back a local installation leaves the earlier writer event in `CertReg`.
+- **Import (`R` + Lemma D + Lemma D′ + M1–M3).** At a successful import, `W.importMatch` gives `W.importSrc cur = some t` and the successful commit at `t` with the same bytes and hash. Use the source equation in `W.acyclic` to obtain `W.lt t cur` and apply `CertReg.sections` to that commit. For the writer state `w` at that site, `CertSection.invW` and `flushOK` give `KM.Inv k_W` by `KM.inv_flushed`, where `k_W := w.flushed`. The certificate’s `witness` gives `SectionOf k_W M_W σ` and `Encodes σ bytes`. Apply `import_realizes` to the reader’s successful run to obtain `RefsInstalled k.flushed M σ` and `Realized k.flushed M σ ν new_R` with fresh, injective `ν` preserving fixed names and recursor suffixes.
+  - **Lemma D (`deps_correspond`):** For each section `σ` references, the receiver's and writer's installed artifacts have equal BLAKE3 hashes (`RefsInstalled` + `manifest_written`), hence equal bytes (by `¬ HasBlake3CollisionM6 F`), hence equal `ASection` (by `Encodes`). By induction on the reference graph depth, their rows correspond under a single injective finite partial map `φ_part` (consistent across overlapping closures because each mapping is determined by the two inputs' namings of the same abstract rows), extended on `M`'s own rows by `ν ∘ ν_W⁻¹`, fixing every name in `dom(φ_part) ∩ fixedNames`, and mapping no non-fixed name into `fixedNames` (since `FixedNamesUnrelocated` holds on both sides and relocated copies carry the `_leap_copy` component, which no name in `fixedNames` has).
   - **Lemma D′ (`renaming_of_partial`):** Because `Name \ fixedNames` is countably infinite and `dom(φ_part) \ fixedNames` and `ran(φ_part) \ fixedNames` are finite of equal cardinality, `φ_part` extends to a total injective `φ : Renaming` fixing `fixedNames`, with `RecStable φ e.rows` for every entry `e` of `M`: each recursor row of `M` and the type it is named from are rows of `M`, so both are in `dom(φ_part)`, and the reader keeps the recursor's last component under the relocated type (`decls.rs:338`). No condition is put on names of the shape `T.rec_k` that are not rows.
-  - Set `importRen ⟨k, i⟩ := φ` and set `new` to the writer's entries of `M` renamed by `φ` (preserving theorem proof terms, with `spelled := e.spelled` unchanged since `e.spelled ⊆ fixedNames`, `owner := some M.index`, `checked := true`, `imported := true`). By `SectionOf` and `Realized` at the same `σ`, their rows equal the rows `R` installed. By M1 (`cone_in_closure`), each entry's `cone e.spelled` lies in `M`'s closure, so the cone condition of M2 (`checks_rename`) and M3 (`rowsOf_rename`) holds; `RowsOf` and `Checks` follow from the writer's `KM.Inv k_W`, and `RefsInCone` for safe inductives transports from `k_W`'s `Inv.refsInCone` via `cone_rename_subset` instantiated at `rs := []` (since `cone e.spelled _ _ [] ⊆ cone e.spelled _ _ e.rows` and `e.spelled ⊆ fixedNames`). Step `importModule` preserves `KM.Inv` and `Rep`.
-- **Snapshot write / load (`I`) and `freeze` / `thaw` (`F`):** `writeBootstrap` records `CertSnapshot`; `loadBootstrapMapped{,Root}` looks up `W.snapshotSrc ⟨k, i⟩` and establishes `Rep s' k_W'` directly (carrying `KM.Inv k_W'`); `freeze`/`thaw` do the same in-process via `CertFrozen`.
+  - Set `importRen ⟨k, i⟩ := φ` and set `new` to the entries of `k_W` owned by `M_W.index` renamed by `φ` (preserving theorem proof terms, with `spelled := e.spelled` unchanged since `e.spelled ⊆ fixedNames`, `owner := some M.index`, `checked := true`, `imported := true`). By `SectionOf` and `Realized` at the same `σ`, their rows in wire order equal those of `new_R`. By M1 (`cone_in_closure`), each entry's `cone e.spelled` lies in `M`'s closure, so the cone condition of M2 (`checks_rename`) and M3 (`rowsOf_rename`) holds; `RowsOf` and `Checks` follow from the writer's `KM.Inv k_W`. For the safety condition of `import_realizes`, apply `Model.import_reserved_safe` (`theory/Model/Module/ImportSound.lean`) to the writer's `KM.Inv k_W` and `φ`; it takes nothing else. Every name of `Model.isReservedName` is fixed (`isReservedName_mem_fixedNames`), so if an imported name `φ.f n` is reserved then `φ.f (φ.f n) = φ.f n`, and injectivity gives `φ.f n = n`. `rowsOf_reservedOK` (`theory/Model/Module/Rename.lean`) on the writer entry's `RowsOf` proof gives `ReservedOK` of the writer's row, `ReservedOK.safe_of_isReservedName` gives both flags false, and renaming preserves both flags. Both `import_module_artifact_sim` and `dag_step_import` use this safety result for the installed entries. `RefsInCone` for safe inductives transports from `k_W`'s `Inv.refsInCone` via `cone_rename_subset` instantiated at `rs := []` (since `cone e.spelled _ _ [] ⊆ cone e.spelled _ _ e.rows` and `e.spelled ⊆ fixedNames`). The model step preserves `KM.Inv`. Apply the conditional result of `import_realizes` to these renamed entries to recover `RepM`.
+  - **Literal transport (`import_entries_valid`).** Pull the occurrence in a safe renamed row back to the writer by `RowHasNatTree_rename` or `RowHasStrTree_rename`. For each support name, the writer's invariant supplies a safe earlier row visible to the writer module. If the module owns the support row, its renamed row belongs to `new.take i`. If a strict dependency owns it, `import_strict_closure_visible` supplies the row in the receiver's flushed prefix. In both cases renaming preserves the flags and fixes the support name, giving membership in `logical pre` and visibility in the receiver's closure. [Import proof](../../kernel/verification/refinement/theory/Model/Module/ImportSound.lean)
+  - **Empty string.** Take a deferred job whose cone includes an imported definition containing `""`. Its expansion uses `String.ofList`, `List.nil` and `Char` as `stringLiteralHeads`. Expansion alone cannot establish safety of `Char.ofNat`, `List.cons` or the natural-number package. The reader's `literal_dependencies` checks resolution. The writer checks the full package with `string_literal_support`, and `TermHasStrTree` recognizes every `.strLit`, including `""`. The preceding transport therefore gives all ten safe support rows. At submission the job needs these names in its own captured context and cone. [String schema](../../kernel/src/nbe/string_schema.rs) · [Worker support](stateful-layer-rep.md#4-part-4-pending-jobs)
+- **Snapshot write / load (`I`) and `freeze` / `thaw` (`F`):** `writeBootstrap` records `CertSnapshot`; `loadBootstrapMapped{,Root}` looks up `W.snapshotSrc ⟨k, i⟩` and establishes `RepM` for the loaded input (carrying `KM.Inv k_W'`); `freeze`/`thaw` do the same in-process via `CertFrozen`.
 - **Projection to §1.6:** Identical to milestone 5 ([stateful-layer-end.md](stateful-layer-end.md) §§2.2–2.5), using `extendPred` at every settled entry (live or imported) and instantiating 1a's host-parametric `Checks` at `ν = Renaming.id` for clause 4 (note `e.spelled ⊆ spelledNames`, covered by `DepClosed`).
+
+**Artifact bounds at module checkpoints.** Carry `HostSimM6.modOuterBound` for each input through `DagStepPost`. The obligation `ModOuterBoundsArtifacts k` says that for every `.modOuter` mark `m ∈ k.marks` and **every** `p ∈ k.artifacts`, the stamp `p.2.1 ≤ m.len`. At opening use `KM.Inv.artifactsMono`. While the mark remains open, `modMarksNeedView` excludes the `k.view = none` required by both `KM.Step.importModule` and `beginModule`. Publication removes the pair of module marks in the step that adds the artifact. Rollback keeps a suffix. Prove this bound at the host steps because `ModelEventSimM6` alone does not carry the mark and artifact history. The bound in `KM.Inv.marksArtLen` concerns only the saved suffix. Rollback still selects that suffix by count, even when two stamps coincide (§2.1).
+
+**Recovering the producing event.** The trace induction supplies three internal facts to `dag_step_simple`. Along a simple run, caller operations preserve the allocation counters and `SimpleStepM6` never decreases them. Each allocation strictly advances its counter. `dag_trace_sim` uses `simpleTrace_freeze_unique`, `simpleTrace_rollback_unique` and `simpleTrace_cpStackTokensLt` at the current prefix.
+
+- Pass `huniqF` to `dag_step_thaw_simple`. By `nextFrozenId`, two earlier successful freezes returning the same ID agree on the event index and source input. Thus the producer in `FrozensMatchTranscriptM6` supplies `StepReadableM6.thawInherits` for every matching event.
+- Pass `huniqRoll` to `dag_step_local_simple`. By `nextTokenEvent` and `nextModToken`, any two targets of `RollsBackToM6` for this event agree. Identify the event from `MarksMatchTranscriptM6` with the one in `StepReadableM6.restored`, including a refused commit that owns the open module.
+- Also pass `hlt : CpStackTokensLt pre cpStackPre` to the local step. Induct over `cpStackAt` using `cpStep`. Every session token on every stack has the form `(oid, 0)` with `oid < pre.nextTokenEvent`, and every `.modOuter m` or `.modInner m` has `m < pre.nextModToken`. This includes entries whose handles the caller dropped. The bounds in `HostTokensM6OK` cover only live token maps.
+
+These proofs keep the interfaces of `DagStepPost` and `dag_trace_sim` fixed. No uniqueness or counter premise is required from `DagWiring`, layer (B) or the public theorem.
+
+**Model-level companion (`Model.dag_model_sound`).** `theory/Model/Module/Dag.lean` proves a statement about models alone. It is not part of the proof of `kernel_sound_dag`. Take any digest function, any list of emitted byte strings, a well-founded order on sites that increases along each run, and one `KM` per site. Every run starts at `KM.init`, and each later site is reached by a `DagTransition` from the site before it. A transition is a local step that is not a successful import and whose committed sections are in the emitted list, a certified import of emitted bytes from an earlier site, a bootstrap load from an earlier quiescent state with `NoUnowned`, or a thaw of an earlier quiescent state. Then either the emitted list holds two distinct byte strings with the same digest, or every site satisfies `KM.Inv`, `ArtifactsCertified` and `Sound`. Here `Sound` gives a `Pred` whose rows are the logical rows of the checked prefix. The proof is well-founded induction on the site order with `dag_transition_preserves`. The statement mentions no `RunsM6`, host, mapped bytes or publication. `dag_trace_sim` does not apply it. It builds a model for each input from the wired executions. The two proofs share preservation lemmas including `KM.inv_step`, `KM.inv_loadBootstrap`, `KM.inv_thaw` and those of `ArtifactsCertified`.
 
 ---
 
@@ -1250,32 +522,311 @@ Under no collision, proceed by strong induction on `W.rank ⟨k, i⟩` (well-fou
 
 ### 5.1 Relation extensions
 
-- **`RepViews s k rows`.** Translate module indices, names and owners through their lookup functions, and tie the physical map cardinalities (`mapLen views.artifacts` and `mapLen views.modules`, i.e. `storage.Map.impl.len`) to the modeled artifact count (plus the active view, if any). Each registered artifact satisfies `InstalledArtifactMatches`: it has the modeled digest, toolchain, provenance, ordered imports and row count; for each in-range declaration index representable as a `usize`, the mapped handle denotes the model row name, and conversely every successful declaration lookup has an in-range index and a handle denoting that row name; its `encoded_tables` slice decodes via `decodeArtifactTables` at the current name-arena length (monotone under arena growth via `decodeArtifactTables_mono`) to declaration rows matching the mapped declarations in order, with each row's mapped handle `h` and wire `display` handle `d` satisfying `views.copy_of h = ok od` with `od.getD h = d`, and with every non-polymorphic level entry closed in the level arena (`LevelClosedA`). An active view identifies its concrete ordinal and visible closure. For a named module, its direct imports generate that closure together with the module itself, and its installed block handles match its owned entries in order. With no active view the direct imports and installed blocks are empty. `SelectedPartialHandle` selects the first listed copy owned by the requested module, or the owned display itself when there is no copies entry. `displayRouting` relates actual handles to their display names, including that every entry `c` in `views.copies[disp]` is in-bounds in the name arena and satisfies `c = disp ∨ views.copy_of c = some disp`. `viewsBases` records `FlatBaseOK` for `views.names` and `views.closures`, and `localFlatNone` records `views.local.flat = none`. The declaration-name steps and the successful declaration step carry the installed, visible equality head across the call through `EqRoutePreserved`.
-- **`RepPacked s rows`.** Relate the declaration map to its row lookup function and the local overlays to their backing image. `PackedTermsPhysOK` embeds the flat-aware `TermsPhysOK` (supplying `TermStoreOK`, `CellMetaOK`, `FreeNamesOK`, `TermStoreWF` bounds, `LevelArenaWF`, and `InstOK`) together with UTF-8 string validity (level-map layout is carried by `levelMapFlat : FlatMapOK`; `verified_level_store::intern` validates every candidate hit against the level arena); `hintChains` carries `HintChainsOK` (required on `rep_to_repM` as well), and `hintBasesUnpacked` records `(Arc.deref s.t.scope.hints.heads.base).flat = none ∧ (Arc.deref s.t.scope.hints.previous.base).flat = none` (matching M4's `RepPhysFailed.hintBasesUnpacked`). Flat-backed maps satisfy `FlatMapOK` (parameterized by `unique : Bool` and key-representability guard `keyOK : K → Prop`): positive unshadowed lookups follow first-match semantics on the flat entry base (matching `DISPLAY_TABLE` and `LEVEL_TABLE` `firstIndex` for `name_map` and `level_map`, and unique keys for `name_intern` and `decls`); for each key satisfying `keyOK`, lookup returns and returns `none` when the key is absent from the flat entries, local overlay, and removed set (`NameKeyHashable`, requiring `(BigUint.digits n.val).length ≤ Usize.max` on `.Num _ n` because `NameKey.stable_hash` calls `BigUint.to_u32_digits`, for `name_intern`; `fun _ => True` for the other three maps). `SingleBaseImage` ties every paged flat base (`fl.pages = some pg`) and `hints.packed` to at most one backing `baseImg : Option (Arc flat.Image)` (allowing sealed in-memory bases with `fl.pages = none`), and when `baseImg = some img`, `baseCoherence` carries `ExtendingBaseOK s img` from the earlier certified writer site. `ownerMapOK` and `hintsOK` constrain the owner map and hint index; the artifact-row lookup clauses belong to `RepViews`.
-- **`RepFrozen fr k s₀`.** Tie the frozen storage, seven sealed tables, module views, count and recorded verdicts to the producing input `s₀` and its quiescent model `k`. The frozen declaration map agrees with `s₀.env.decls` on lookups and `mapLen` (`storage.Map.impl.len`), satisfies key identity (`raw.name = h`), and covers `k.effectiveRows` mutually under row denotation at `s₀`. `viewsShared` records idempotence of `ModuleViews.share` on `fr.views`; `undoClear` records empty undo journals on `fr.{name_map, name_intern, decls}` and the six view maps (`modules`, `ordinals_by_name`, `artifacts`, `copies`, `copy_of`, `owners`); `freeNames` ties `fr.storage.free_names` to `termCell s₀.t.scope` `.Free` cells; and `baseCoherence` ties all paged frozen bases/maps and `fr.storage.hints` to a single `baseImg`, carrying `ExtendingBaseWitness s₀ img` and the `DECLS` flat-entry correspondence when `baseImg = some img`.
+- **`RepViews s k rows`.** Translate module indices, names and owners through their lookup functions, and tie the physical map cardinalities (`mapLen views.artifacts` and `mapLen views.modules`, i.e. `storage.Map.impl.len`) to the modeled artifact count (plus the active view, if any). Each registered artifact satisfies `InstalledArtifactMatches`: it has the modeled digest, toolchain, provenance, ordered imports and row count; for each in-range declaration index representable as a `usize`, the mapped handle denotes the model row name, and conversely every successful declaration lookup has an in-range index and a handle denoting that row name; every successful `MappedArtifactRows.level` lookup returns an in-bounds level handle and, when `poly = false`, a closed level (`LevelClosedA`); its `encoded_tables` slice decodes via `decodeArtifactTables` at the current name-arena length (monotone under arena growth via `decodeArtifactTables_mono`) to declaration rows matching the mapped declarations in order, with each row's mapped handle `h` and wire `display` handle `d` satisfying `views.copy_of h = ok od` with `od.getD h = d`, and with every non-polymorphic level entry closed in the level arena (`LevelClosedA`). An active view identifies its concrete ordinal and visible closure. In `RepViews` for a named module, its direct imports generate that closure together with the module itself, and its installed block handles match its owned entries in order. The receiver carries a separate relation between replay and close (§5.2). With no active view the direct imports and installed blocks are empty. `SelectedPartialHandle` selects the first listed copy owned by the requested module, or the owned display itself when there is no copies entry. `displayRouting` relates actual handles to their display names, including that every entry `c` in `views.copies[disp]` is in-bounds in the name arena and satisfies `c = disp ∨ views.copy_of c = some disp`. `viewsBases` records `FlatBaseOK` for `views.names` and `views.closures`, and `localFlatNone` records `views.local.flat = none`. The declaration-name steps and the successful declaration step carry the installed, visible equality head across the call through `EqRoutePreserved`. `RepViews` carries three supporting clauses for fresh declarations (`declare_repM_runP`): `activeIdentity` ties the active view's `views.identities[ord]` entry's presence to `(k.nativeNameOf v.module).isSome` (matching `add_module` pushing `native_modules.get(&module).cloned()` at `views.rs:201` and `register_installed`'s `installed_blocks` guard at `views.rs:1049`); `copyOfInstalled` records that every `views.copy_of` entry is already installed in `rows` (`copy_of` is journaled and written by `views.register` at `views.rs:451` after `insert_decl` — including `artifact/decls.rs:716, 743`; `register_installed` at `views.rs:1018-1048` enumerates the generated recursor names `T.rec` and `first.rec_k`, all of which the typed declaration path has already installed — and by `restore_bootstrap_copy` at `views/bootstrap.rs:63`); and `eqMintedLocal` records that every `views.minted` entry whose display denotes `` `Eq `` occurs under an active view (`views.current.isSome`) with `views.local[disp] = some c` (`minted` is written only by `clear_view` at `views.rs:175-181`, by rollback clearing both and rebuilding only `local` at `views.rs:170-173`, and by `view_declaration_name` at `views.rs:714-757` when `views.current.isSome` and `views.local[n]` is absent). Preserving `eqMintedLocal` across `views.register` at `views.rs:452-456` uses the key and display passed to registration. For example, `artifact/decls.rs:347` computes the imported name from the directory display via `replay_declaration_name`. The fresh quotient arm of `declare_noninductive_repM_runP` still needs its preservation proof. After publication in `commit_encodes`, `RepViewsPrePublish.copyOfInstalled` and `RepViewsPrePublish.mintedEmpty` supply `copyOfInstalled` and `eqMintedLocal` directly. `RepViews` also carries two ownership-count clauses for fresh declarations (`declare_repM_runP`): `declarationCounts` records clean `mapLen s.env.decls = .ok nd` and `OwnerMap.len s.views.owners = .ok no` reads with `nd.val = k.effectiveRows.length` and `no.val ≤ nd.val`, and `ownerSupport` records `∀ h, rows h = none → s.views.owners.lookup_entry h = .ok none`. Both hold across the M6 API because `has_unowned_declarations` compares `env.decls().len() != views.owners.len()` (`views.rs:919-921`), `OwnerMap::insert` increments `len` only on absent keys (`storage/packed.rs:135-148`), every `views.register` call in M6 records only keys installed in `env.decls` (`Input::declare` after `declare_inner` at `declaration.rs:239-243`, where `add_typed` uses `BlockRecords::Generated` at `inductive.rs:760` and installs all generated recursors at `inductive.rs:1311, 3803`; `artifact/decls.rs:714-716, 742-743` after `mutual_definitions` / `insert_decl`), and mapped bootstrap shares the dense declaration index between declarations and owners (`views/bootstrap.rs:73-74`, `storage/packed.rs:89-103`) with equal counts. `RepViews` also carries `copyRoutesDistinct : (∀ c disp, lookupModU32 s.views.copy_of c = .ok (some disp) → c ≠ disp) ∧ (∀ c disp, lookupModU32 s.views.minted c = .ok (some disp) → c ≠ disp)` to rule out reflexive routes that would let an exact fresh copy violate `WriterFixedCopyDisplay`; both hold because `views.register` returns early on `display == n` (`views.rs:432-451`), `restore_bootstrap_copy` inserts into `copy_of` only on `display != name` (`views/bootstrap.rs:46-63`), and `view_declaration_name` inserts into `minted` only in its two mint paths (`views.rs:734-757, 777-800`): accepting an unused candidate returned by `relocate_minted_prefix` (where `n` is marker-free and a proper prefix is replaced by a current-view copy, distinct from `n` by placement, route distinctness, and name-key injectivity) or appending a numbered `_leap_copy` marker (`k ≥ 1`). On import, `import_replay_close_views` establishes the counts, owner support and distinctness of `copy_of` routes in `RepViewsCloseInput` on the replayed table (§5.2). On the writer side, `InnerCommitPostExtra` carries the counts, owner support and distinctness for `copy_of`. At publication `repViews_publish_open` uses these facts and `RepViewsPrePublish.mintedEmpty` to recover all three clauses. Then `repViews_commit_open_transport` carries them to the returned input. Both `RepViews` and `RepViewsPrePublish` carry `copyMapsUnpacked : s.views.minted.flat = none ∧ s.views.copy_of.flat = none` for packed and unpacked inputs. Mapped bootstrap rebuilds `copy_of` by inserting copy-to-display entries into a default map. Sharing defaults `minted` and clones `copy_of`, preserving its producer's backing. These facts establish `copyMapsUnpacked` in the thawed input's `RepViews`. For artifact encoding (`artifact_encode_sim` and `commit_encodes`, both taking `QuotEqNameM6 k`), `QuotEqNameM6` requires `fam = \`Quot ∧ eqName = \`Eq` in its non-root branch (matching `quotient.rs:47-51, 245-248` when `!input.is_root()`); `RepViews` carries `copyOfInstalled`, `copyOfMintedAgree : ∀ c d₁ d₂, lookupModU32 s.views.copy_of c = .ok (some d₁) → lookupModU32 s.views.minted c = .ok (some d₂) → d₁ = d₂`, and `mintedStrRelocated` (every `NameKey::Str(par, suf)` key `h` in `views.minted` maps to a marker-free display `.str dnPar sufStr` whose parent `par` satisfies `RelocatedFrom s par dnPar`, matching `relocate_minted_prefix` at `views.rs:725-757, 777-800` while the numbered-marker fallback mints only `NameKey::Num`); the recursor-suffix property is factored as `RecDisplaySuffixAt s rows handles` (for every `.Recursor` row `h ∈ handles` whose `NameKey::Str(par, suf)` parent `par` is installed, the committed display names via `views.copy_of` satisfy `dnH = .str dnPar sufStr`, matching `display` + `register_installed` at `views.rs:837-852, 1018-1048`): `RepViews.recDisplaySuffix` instantiates it on the live view's `s.views.installed_blocks.val.flatMap (·.val)` (preserved by `register_checked_inductive_block` on active inductive registration), while at commit (`artifact/mod.rs:276-282`, where `mem::take` empties `s'.views.installed_blocks` before inner commit and passes the captured `blocks` to `encode`), `commit_module_inner_for_encode_sim` returns `RecDisplaySuffixAt s' g'.rows (s.views.installed_blocks.val.flatMap (·.val))` for the captured pre-commit blocks and `artifact_encode_sim` consumes `RecDisplaySuffixAt s g.rows (blocks.val.flatMap (·.val))` on its `blocks` argument; and `RepViewsPrePublish` carries `copyOfPlacement` (the `copy_of` placement clause of `RepViews.displayRouting`), `copyOfInstalled`, and `mintedEmpty : ∀ c, lookupModU32 s.views.minted c = .ok none` (cleared by `views.commit` at `views.rs:142-148`).
+- **`RepPacked s rows`.** Relate the declaration map to its row lookup function and the local overlays to their backing image. `PackedTermsPhysOK` embeds the flat-aware `TermsPhysOK` (supplying `StoreOK` with `TermStoreOK`, `CellMetaOK`, `FreeNamesOK`, `Layered.Terms.HintChainsOK`, `TermStoreWF` bounds, `LevelArenaWF`, and `InstOK`) together with UTF-8 string validity (level-map layout is carried by `levelMapFlat : FlatMapOK`; `verified_level_store::intern` validates every candidate hit against the level arena); `hintChains` carries the writer-facing `Layered.Check.HintChainsOK` (`Check/WriterDecodes.lean`), which can be constructed from `Layered.Terms.HintChainsOK`'s seven projections (`headsIn`, `prevDown`, `prevKeysIn`, `prevInj`, `headNotPrev`, `headsInj`, `headsListed`), and `hintBasesUnpacked` records `(Arc.deref s.t.scope.hints.heads.base).flat = none ∧ (Arc.deref s.t.scope.hints.previous.base).flat = none` (matching M4's `RepPhysFailed.hintBasesUnpacked`). Flat-backed maps satisfy `FlatMapOK` (parameterized by `unique : Bool` and key-representability guard `keyOK : K → Prop`): on the flat backing alone (`flatOnlyMap fa`), independent of local entries and tombstones, positive lookups follow first-match semantics on the flat entry base (matching `DISPLAY_TABLE` and `LEVEL_TABLE` `firstIndex` for `name_map` and `level_map`, and unique keys for `name_intern` and `decls`) and absent keys satisfying `keyOK` return `none`, while full-map lookups return for every key satisfying `keyOK` (`NameKeyHashable`, requiring `(BigUint.digits n.val).length ≤ Usize.max` on `.Num _ n` because `NameKey.stable_hash` calls `BigUint.to_u32_digits`, for `name_intern`; `fun _ => True` for the other three maps). `SingleBaseImage` ties every paged flat base (`fl.pages = some pg`) and `hints.packed` to at most one backing `baseImg : Option (Arc flat.Image)` (allowing sealed in-memory bases with `fl.pages = none`), and when `baseImg = some img`, `baseCoherence` carries `ExtendingBaseOK s img` from the earlier certified writer site. `ownerMapOK` and `hintsOK` constrain the owner map and hint index; the artifact-row lookup clauses belong to `RepViews`.
+- **`RepFrozen fr k s₀`.** Tie the frozen storage, seven sealed tables, module views, count and recorded verdicts to the producing input `s₀` and its quiescent model `k`. The frozen declaration map agrees with `s₀.env.decls` on lookups and `mapLen` (`storage.Map.impl.len`), satisfies key identity (`raw.name = h`), and covers `k.effectiveRows` mutually under row denotation at `s₀`. `viewsShared` records idempotence of `ModuleViews.share` on `fr.views`; `repeatedWF` records `BaseLenWF fr.views.repeated` (carried into thawed `RepMarksM` by `thaw_sim`); `undoClear` records empty undo journals on `fr.{name_map, name_intern, decls}` and the six view maps (`modules`, `ordinals_by_name`, `artifacts`, `copies`, `copy_of`, `owners`); `freeNames` ties `fr.storage.free_names` to `termCell s₀.t.scope` `.Free` cells; and `baseCoherence` ties all paged frozen bases/maps and `fr.storage.hints` to a single `baseImg`, carrying `ExtendingBaseWitness s₀ img` and the `DECLS` flat-entry correspondence when `baseImg = some img`.
+
+**Flat-base chunk tiling.** `FlatBaseOK.flatOK` (`LeapRefinement/Terms/ArenaWF.lean`) requires `ChunksTile fl.prefix_len.val fl.chunks.val fl.sealed_len.val`: each chunk in `fl.chunks` starts where the previous chunk ends, tiling `[prefix_len, sealed_len)` in order (allowing empty chunks). `FlatBaseOK.get_chunk` derives the returning `Base::get` lookup for any `i ∈ [prefix_len, sealed_len)` from `ChunksTile`, and the base producers (`FlatBaseOK.of_from_packed` and `FlatBaseOK.thaw_base` in `ArenaWF.lean`, `seal_get` in `Check/BaseTransport.lean`, `arena_freeze_wf` and `arena_base_cut_cells` in `Check/EnvTransaction.lean`, and `renewBase` and `shareFrozenBase` in `Stateful/Module.lean`) maintain it.
+
+**Receiver universe rows.** R3 (`import_read_tables_sim`) establishes `LocalUniversesOK` for the level handles and their flags. The lists have equal length, each paired handle is live and a false polymorphism flag requires a closed level. R4 preserves the lists. Transport the row bound and closedness along level-arena extension using `UniverseRowOK.mono` before applying R5 (`import_read_terms_sim`). R5 uses the unpacked hint-interner bases and the U32 interner entry-lookup specification directly.
+
+**Closed declarations (`DeclsClosed`).** `DeclsClosed s.t s.env` is carried in `RepCaches`, `MarkOK`, and `MarkOKM` (`stateful-layer-rep.md` §§2–3), so freeze obtains closure from `RepM` alongside `RepViews.localFlatNone`. Init, checkpoint/commit/rollback, term growth/rewinds, ordinary/mutual/quotient declarations, `thaw_sim`, and `load_bootstrap_mapped_sim` preserve it. For safe and unsafe inductive installations, the M3 proof must establish the hypotheses of `Layered.Check.block_tail_declsClosed` (`Check/BlockDecls.lean`) at the block tail.
+
+**Checkpoint journals and repeated-view bounds (`RepMarksM`, `RepFrozen`).** `RepMarksM.ownerUndo` (`Layered/Stateful/Module.lean`) is `Layered.Check.ModuleCodec.OwnerJournaled s.views.owners (g.marks.reverse.map fun m => Layered.Check.ModuleCodec.ownerSnapshot m.inpC.views.owners)` (`Check/ModuleOwnerJournal.lean`, carrying ordered, bounded undo checkpoint offsets, insertion preservation via `owner_journal_insert`, and exact lookup restoration on rollback), together with saved owner-base agreement across all marks (`∀ m ∈ g.marks, s.views.owners.base = m.inpC.views.owners.base`) and `g.marks = [] → s.views.owners.undo = none`. `RepMarksM.repeatedWF` and `RepFrozen.repeatedWF` carry `BaseLenWF s.views.repeated` and `BaseLenWF fr.views.repeated` so `Base::push` extends `ViewPrefixes.repeated` without overwriting earlier slots; `thaw_sim` transfers `repeatedWF` from `RepFrozen.repeatedWF`, and `load_bootstrap_mapped_sim` establishes it from `BaseLenWF.default` and `restoreBootstrapCopyRepeated`.
+
+**Hint chains (`StoreOK.hints`).** `Layered.Terms.StoreOK` (`Layered/Terms/Store.lean`) carries `hints : Layered.Terms.HintChainsOK s` (`Layered/Terms/Hints.lean`), and `StoreSame` (`Layered/Stateful/Phys.lean`) carries `hints : Layered.Terms.HintChainsOK s'`, so term-store frames preserve hint-chain well-formedness without a separate frame family. The seven `Layered.Terms.HintChainsOK` projections (`headsIn`, `prevDown`, `prevKeysIn`, `prevInj`, `headNotPrev`, `headsInj`, `headsListed`) construct the distinct writer certificate `Layered.Check.HintChainsOK` (`Check/WriterDecodes.lean`) carried by `RepPacked.hintChains`. The store producers (`storeOK_of_storage_default` in `Check/InputBuilders.lean`, `thawedStore` and the call to `fromImageStore` in `Stateful/Module.lean`) establish `Layered.Terms.HintChainsOK` via `HintChainsOK.of_default`, and the store transports (`free_variable_store_ok` and `storage_node_store_ok` in `Terms/Store.lean`, `intern_bound_hints` and `intern_binary_hints` in `Terms/Intern.lean`, `storage_rewind_hints` in `Terms/Rewind.lean`, `save_abstract_ok` in `Terms/Close.lean`, `save_subst_ok` and `save_block_ok` in `Terms/ScopeContract.lean`, `set_arguments_ok` in `Terms/Substitute.lean`, `Layered.Terms.StoreOK.mono_levels` in `Check/Instantiate.lean`, and `Layered.Terms.StoreOK.of_same`, `terms_freeze_phys_frame`, `terms_fork_leased_phys_frame`, `terms_retire_phys_frame`, and `storeOK_rewind` in `Stateful/Phys.lean`) maintain it.
+
+**Rollback-mark invariants (`RepPacked`, `MarkOKM`, `ViewPrefixes`, `RepMarksM`, `RepFrozen`).** `RepPacked.depsTail` records `MemoTailClear s.dependencies` (matching `RepPhysFailed.depsTail`), so dependency-memo rollback via `rollback_deps_restores_undo` applies from both `RepM` and `RepMFailed`. `MarkOKM` carries the saved checked environment, entry, and literal invariants (`live : EnvOK m.inpC.t m.inpC.env synthetic.Context.LIVE m.rowsC`, `entry : EntryPhys m.inpC`, and `literals : LiteralAdmission m.inpC`) alongside `packed` and `declsClosed` so rollback restores `RepM.live`, dependency-memo closure, and literal admission. `ViewPrefixes` uses structural `Layered.Check.BaseExtends` for all five restorable view arrays (`closures`, `names`, `parents`, `identities`, `repeated`), supplying `base_truncate_restore` with verbatim saved bases and live backing even from `RepMFailed`; this structural relation holds because under an open checkpoint the five arrays change only by `push`, the same call's `pop`, and rollback's `truncate`, while `seal` and `share` run only at `freeze` and `thaw` (which require no open checkpoint). `RepMarksM.parentsIdentitiesWF` and `RepFrozen.parentsIdentitiesWF` record `BaseLenWF` on `views.parents` and `views.identities` (established from defaults, `sealBaseLenWF`, and bootstrap registration pushes, and carried through thaw and replay) so creating the first checkpoint from arbitrary `RepM` has reflexive `BaseExtends` for all five view arrays. `RepMarksM.natives` records equality of the native-module registry maps with every saved mark (`∀ m ∈ g.marks, s.views.native_modules = m.inpC.views.native_modules ∧ s.views.native_indices = m.inpC.views.native_indices`), which holds because `name_native_module` refuses under an open checkpoint and nothing else mutates those two maps (supplying the equalities needed because `ModuleViews.rollback` leaves them unchanged). `RepMarksM.savedBaseLen` records `∀ m ∈ g.marks, s.t.scope.base_len = m.inpC.t.scope.base_len`, supplying the `s.t.scope.base_len.val ≤ termLen m.inpC.t.scope` bound (equivalently the packed length in `m.cp.terms.storage` by `MarkOKM.terms`) that `terms_rewind_store_frame` requires for `FreeBoundsOK` after storage truncation (and surviving the first physical rollback unchanged for the second in paired module rollback); this holds because returned operations preserve the live input's `base_len` across an open mark, while worker forks (`Storage::fork` and `Storage::fork_leased`) initialize their own private copies. `RepMarksM.savedPackedHints` (`∀ m ∈ g.marks, s.t.scope.hints.packed = m.inpC.t.scope.hints.packed`) and `RepMarksM.savedBaseImage` (`∀ m ∈ g.marks, ∀ img, SingleBaseImage m.inpC img → SingleBaseImage s img`) preserve the live input's packed hint index and backing-image coherence across open marks: `Terms::freeze` and `Terms::rewind` leave `hints.packed` and every arena/map flat-base image handle unchanged, so rollback recovers `HintIndexOK` at the saved extents and reconstructs `SingleBaseImage` and `ExtendingBaseOK` from `MarkOKM.packed.baseCoherence`; both hold because returned operations under an open mark neither replace `hints.packed` nor rebind flat-base image handles (`from_image`, `thaw`, and `snapshot::freeze` run only with no open mark, while `Pages::trim` preserves `image` and `len`).
+
+**View-closure support and poisoned local routing (`RepViews`, `RepViewsPrePublish`, `RepMFailed`).** `RepViews.closureSupport` records that every bit `ord₂` set in a registered module's closure bitset (`ModuleViews.includes s.views ord₁ ord₂ = ok true`) maps to a registered module `idx₂` in `Model.closureOfAt k idx₁`; `RepViewsPrePublish.closureSupport` uses the same pending-module branch as `RepViewsPrePublish.registryMatch` (`idx₂ = M.index ∨ idx₂ ∈ Model.closureOf' k (M.imports.map Prod.fst)` for the unpublished `M.index`, and `Model.closureOfAt k idx₁` for already-installed modules). This prevents unconstrained bits at unmapped or out-of-range ordinals from leaking into `registryMatch` or `viewMatch` when `add_module` appends a new module ordinal and unions parent closures, and holds inductively from empty defaults, `add_module` (setting only the new ordinal's bit and unioning already-registered parents' closures), freeze/thaw, and bootstrap reconstruction. `RepMFailed.localFlatNone` records `s.views.local.flat = none` alongside `RepViews.localFlatNone` so `visible_constant` reads the live overlay length rather than a stale cached `flat` length when `view_declaration_name` / `declaration_name` updates `views.local` on a poisoned input; `views.local` is never flat-backed (`ModuleViews.default`, `select_all`, and `rollback` construct it with `flat = none`, `Input::freeze_views` seals then shares via `ModuleViews::share` which requires `current.is_none()` and initializes `local` from `ModuleViews::default`, and `Map::insert` preserves `flat`).
+
+**View names on a poisoned input.** Neither `declaration_name` nor `display_name` checks `transaction_ready`. To replay their lookups, `RepMFailed.copyMapsUnpacked` gives `minted.flat = none` and `copy_of.flat = none`, and `closuresFlatOK` supplies `FlatBaseOK` for the closure bitsets read by `declaration_name`. A lookup in `copy_of` or `minted` can return a display handle directly. `RepMFailed.routingBounds` keeps these targets in the name arena along with the handles in `local` and `copies`. On a healthy input the corresponding facts come from `RepViews.copyMapsUnpacked`, `viewsBases` and `displayRouting`.
+
+**Declaration identities across artifacts (`DeclIdentityOK`, `IdentitiesAgree`).** `RepM` and `RepMPrePublish` carry `identityOK : DeclIdentityOK s k.toK.entries g.rows` (carried across thaw and mapped bootstrap via `DeclIdentityOK.of_arenasExtend`, and across flush via `FlushFrame.moduleReady`; for saved marks, `checkpoint` at `parse/transaction.rs:508-533` does not refuse under a partial-axiom mask, so `RepMarksM.model` uses `RepMarksModelM k g` rather than unmasked `RepMarksModel k.toK g`: `RepMarksM.markViews` carries per-mark effective rows under each mark's saved cut (`entries.take mk.len`, `k.artifactsAt mk.artLen`, `mk.view`, `mk.masked`), while `RepMarksModelM` retains `lenEq`, `markBounds`, `markDesc`, `markArtBounds`, `markArtDesc`, `markChecked`, and `markIdentity : DeclIdentityOK m.inpC (k.toK.entries.take mk.len) m.rowsC` against the original entry declarations, which survives masking because `select_partial_axioms` sets `identity := none` at `parse/views.rs:250-253`; `rollback_repM_sim` and `rollback_module_artifact_sim` recover `RepM.identityOK` from `markIdentity`). This supplies the theorem, opaque, inductive, and constructor identity witnesses for `identical_redeclaration_repM`. The generated declaration proof needs the identity test on the actual module input (§5.2). Because `artifact/decls.rs:561-564` accepts `Group::BootstrapInductive` unsafe `Kind::Axiom` rows carrying `Identity::Inductive` or `Identity::Constructor` under `Provenance::StockBootstrap` on arbitrary uncertified bytes (where literal `DeclIdentityOK` fails), whereas outside the artifact and snapshot decoders an inductive or constructor identity is only set together with an inductive or constructor kind (`inductive.rs:1453, 3835, 3859`) and `write_block` emits `Group::BootstrapInductive` only when its first row already is such an axiom (`artifact/decls.rs:52-56`), no kernel call produces a certified section with such a row. Accordingly, `SRow.refs` includes `SIdentity.refs`, `SectionOf` carries `ASection.IdentitiesAgree`, and `Model.import_identities_agree` transfers `IdentitiesAgree` across the import renaming from `SectionOf`, writer/reader invariants and certification, and `RefsInstalled`; `import_replay_sim_with_tables` keeps `Realized` as the uncertified layout witness while returning `ReplayIdentityMatches` (`ReplayIdentityMatches.declIdentityOK`), and the conditional `RepM` result of `import_realizes` requires `Model.Realized k.flushed M σ ν installed`, `σ.IdentitiesAgree ν (Model.depRowOf k.flushed σ) installed` and safety of every row of those entries whose name satisfies `Model.isReservedName` (§5.2, R). At the renamed writer entries, use `Model.import_identities_agree` for the identity condition and `Model.import_reserved_safe` for safety. On the writer side, `memberWrites_decode_rows` applies `identityAgrees` using `RepMPrePublish.identityOK`. The proof of `artifact_encode_sim_strong` takes the per-block witnesses from `blockWrites_decode_all` and transports the references to `Model.depRowOf k σ`. This proves `σ.IdentitiesAgree` as part of the `Model.SectionOf k M σ` returned by `artifact_encode_sim`.
+
+**Root-view commit guard (`KM.Inv`, `RepViews`, `RepMarksM`, `ModuleFlush`).** `Model.KM.Inv.nonRootViewModMark` (`theory/Model/Module/Step.lean`) records that any non-root input with an active view carries an open `.modInner` mark (proved for every `KM.Step` constructor), so committing a session mark cannot close a non-root module view. `RepViews.rootViewMatch` records forward-only that an active root view (`k.view = some v ∧ v.root = true`) has `s.root_view = some idx`, `s.views.current = some curOrd`, and `s.views.modules.local.get idx = .ok (some curOrd)` (so `Input::in_root_view` at `parse.rs:661`, checked by `commit_checkpoint` at `parse/transaction.rs:549`, returns `true` directly from the local map without reading flat storage; forward-only because `rollback` at `parse/transaction.rs:579-613` leaves `root_view` unchanged), and `RepMarksM.rootView` records `mk.view.isSome → s.root_view = m.inpC.root_view` (vacuous for pre-view marks by `KM.Inv.marksView`, supplying `root_view` equality when rolling back to an in-view mark); `ModuleFlush.lean` proves `out.root_view = s.root_view` for flush and query calls directly from their generated bodies without extending `FlushFrame`.
+
+**Native UTF-8 validity (`RepViews`, `RepViewsPrePublish`).** `RepViews.nativesValid` and `RepViewsPrePublish.nativesValid` record that every stored entry in `views.native_modules` (`native_module_name s idx = .ok (some raw)`) decodes as UTF-8 (`(strToUTF8? raw).isSome`), matching Rust's `Map<u32, Arc<str>>` invariant and supplying `identity.isSome = (k.nativeNameOf v.module).isSome` when `add_module` copies `native_modules.get(&module).cloned()` into `views.identities` at `parse/views.rs:201`.
+
+**Masked-definition restoration (`RepViews`, `MaskedDeclOK`).** `RepViews.maskedNodup` records `(s.views.partial_definitions.val.map (·.name)).Nodup` (enforced because `select_partial_axioms` sets `partial := false` on first selection at `parse/views.rs:246-256`), and `RepViews.maskedDeclOK` records `MaskedDeclOK s.t s.env rows d` (`plainKind d.kind`, closed type and definition value terms, constant-reach and literal-spelling closure, and non-reserved name text) for every saved masked partial definition so `restore_partial_definitions` can re-establish `EnvOK`, `PartialShape`, and `DeclsClosed` on pre-publication commit.
+
+**Exact flush ghost, `clear_dependencies` marks, and `StdLibraryLaws` (`ModuleFlush`, `ModuleOpenImport`, `DagSim`).** `module_flush_post` and `flush_repM_sim` preserve the exact pre-flush ghost `g` (without existentially quantifying `g'`). Where `enter_module_view` or a closing `commit_checkpoint` calls `clear_dependencies`, the theorem interfaces of `commit_module_inner_for_encode_sim`, `import_open_module_artifact_sim`, `import_realizes`, `import_module_artifact_sim`, and `dag_step_import` record `EnterViewProof.clearMarkDeps` on the surviving saved marks; `ModuleRollbackProof.rollbackPackedOwned` is exposed for the failed-replay rollback wrapper, and `dag_step_import_simple` uses the caller’s certificate and the import run without a library-law premise.
+
+**Deferred jobs in a view.** For a fresh unflagged single declaration, `deferred_single_install_repM` applies `module_deferred_jobs_support` to the state just before insertion. `repM_cached_spelled` identifies the fixed names resolved by the captured context and gives their visibility. The dependency walks on the submitted type and optional value supply the facts for mentions, row references and literals. For earlier rows in the cone, the support lemma transports visibility from the owner to the active view by closure transitivity. `deferred_jobs_append` attaches the four support implications of `RepJobsModel.entries` to the new job with that same context. This includes literals in a submitted theorem proof or opaque body even when the installed row exposes only the type.
+
+For the installed row, clauses 5 and 6 of `DeclareViewOK` require safe support in the logical prefix and visibility in the current view. `check_dependencies_repM_frame` applies `check_dependencies_stringPackageOK` with `NatLiteralVisibleOK` and `StringPackageOK`, covering memo hits as well as fresh walks. For a natural literal it obtains a visible declaration at a handle denoting each of the three Nat names. `reservedSafe` gives safety, and `visible_fixedSupport_spelling` recovers the exact spellings for the job. For a string literal, `StringPackageAdmitted` supplies safe declarations for all ten names and `spelling_positive` gives visibility. In both cases the effective rows and `viewMatch` identify the logical rows and their visibility before insertion. `MarkOKM` retains the literal evidence at a checkpoint. View changes that call `clear_dependencies` clear the live flag and memo, while `clearMarkDeps` clears the saved dependency marks and keeps the saved package evidence for rollback.
+
+`RepViews.fixedSupportLocal` covers the ten string support names and `Bool`, `Bool.true`, `Bool.false`, with the anonymous root included for prefix reasoning. A distinct route in `local` or `minted`, or a `copy_of` route visible in the view or present outside a view, requires an active view. In a root view it excludes a visible installed exact declaration. In a non-root view it requires an installed hidden declaration at the display name or its non-anonymous parent. For a visible logical support row whose non-anonymous parent, if any, is also logical and visible, `visible_fixedSupport_spelling` gives the same handle for `Input::spelling` and the captured resolution. In the minting proof, `view_declaration_name_repM_sim` uses `protect = true → s.root = true`. `declaration_name` passes `s.root` and `replay_declaration_name` passes `false` (`parse/views.rs:704-711`). [View routing](../../kernel/src/parse/views.rs) · [Module relation](../../kernel/verification/refinement/layered/Layered/Stateful/Module.lean)
+
+**Ownership of fixed support copies.** Add `RepViews.fixedSupportCopyOwner`. If `lookupModU32 s.views.copy_of actual = .ok (some disp)`, `actual ≠ disp`, `DenotesName s disp nm` and `nm ∈ fixedSupportNames`, require `∃ v cn, k.view = some v ∧ DenotesName s actual cn ∧ k.ownerOf cn = some v.module`. This includes handles hidden in the active view. The visibility guard of `fixedSupportLocal` leaves those handles unconstrained until the view closes. Use `anonNotCopied` separately for the anonymous display.
+
+In an inactive represented input, `fixedSupportLocal` and `viewMatch` already exclude such a hit. Opening a view keeps `copy_of`. At `ModuleViews::register` the new handle is installed under the current owner before the distinct display is recorded (`parse/views.rs:420–458`). Match it to the appended model row with owner `k.view.map (·.module)`. For retained hits use `displayRouting` to take the display denotation back to the old name arena, transport the actual name forward and use row-name uniqueness to preserve its owner. On rollback use the journaled lookup and `RepMarksM.markViews` at the same saved cut.
+
+**Publication.** In `commit_encodes`, identify the active native module with `M.index` and capture `installed_blocks` before the inner commit. For every hit above, `ownerOf` locates an entry owned by that module. Use `MEntry.wireRows_mem_iff`, the two `Forall₂` relations of `viewMatch` and `DenotesName.inj` to locate the exact `actual` handle in the captured blocks. The inner commit closes the view and clears `local` and `minted` before encoding (`parse/views.rs:135–149, 175–181`, `artifact/mod.rs:276–289`). Preserve both empty maps, the reverse lookups and the witnesses for `M.index` across this interval. Prove emptiness explicitly since `localFlatNone` allows local entries. The intermediate state has no active view, so use the captured witnesses privately until encoding succeeds.
+
+For each captured row `write_block` gets `disp` from `committed_display_name` and calls `check_relocation` (`parse/views.rs:925–927`, `artifact/mod.rs:425–432`, `artifact/decls.rs:65–68, 365–374`). Identify the text at `disp` using `fixedSupport_spelling_spec`, `fixed_plain`, `denotes_display` and `bv_inj`. All thirteen texts satisfy `fixed_artifact_name` through literal support or the three reserved Boolean shapes (`term.rs:80–83`, `builtins.rs:55–60, 174–175`). Successful encoding therefore excludes every such distinct hit. This recovers both support clauses at publication. On encoding failure roll back the publication checkpoint. The display check also covers relocation of a parent, as in `Nat._leap_copy.1.succ` for `Nat.succ`, beyond the direct numbered copies excluded by `FixedNamesUnrelocated`.
+
+For import, follow the pair checked by `check_relocation` in the directory to the same declaration and display at registration, including the partial-definition recheck (`artifact/decls.rs:349–355, 704–717, 739–744`). For mapped bootstrap, `restore_bootstrap_copy` can write `copy_of` directly (`parse/views/bootstrap.rs:46–63`). Use the replayed row and display from `BootstrapCopyInv.route`, `bootstrapSourceDisplay` and `bootstrapNontrivialRoute` to recover the hit in the certified inactive writer. Its `fixedSupportLocal` excludes the hit. This argument also applies before switching the loaded input to root mode.
+
+**Coverage of quotient members.** The following are preservation obligations for `RepViews`. For each installed row at `h` denoting a `.quotient qk fam eqName` with `qk ≠ .type`, `quotientDisplay` gives one of two cases. Either `h` denotes `Model.quotName qk` and `∀ cs, lookupCopiesMap s.views.copies h ≠ .ok (some cs)`, or some `disp` denoting that name has a successful lookup of `some cs` with `h ∈ cs.val`. Thus a returning `quotient_member` search covers the row whether it scans the singleton display or the list of copies, filtering by kind and family (`parse/views.rs:933–965`). The direct case only excludes a successful hit. It needs no totality lemma for a packed lookup at a fresh key during `tables_grow`.
+
+**Why an inactive view can have a list of copies.** In a non-root input let M1 own `Quot` with no `Quot.mk`. In M2, which does not import M1, request the declaration names of `Quot` and then `Quot.mk`. With the first copy free, `minted_prefix` makes the second name `Quot._leap_copy.1.mk` even though `Quot.mk` is free. Register an ordinary axiom there. The inner commit clears `current`, `local` and `minted` but retains the list at `Quot.mk` and the reverse entry in `copy_of` (`parse/views.rs:135–149, 175–181, 420–458, 713–800`). This is an intermediate state before publication. The writer takes the block, reads its committed display and rejects relocation of `Quot.mk`, so the outer checkpoint rolls back (`artifact/mod.rs:276–288, 305–311`, `artifact/decls.rs:65–68, 365–374`, `builtins.rs:50–59`). The example does not produce a successful artifact commit.
+
+**Origin of copies.** Prove the two clauses of `quotientCopyOwners` through name selection, registration, commit, rollback, replay and image transport.
+
+1. For every successful `copies[key] = some cs`, `key.val < arenaLen s.env.names` and `key` denotes some `dn`. If `s.root = false` and `dn = Model.quotName qk` for `qk ≠ .type`, then `` (rows key).isSome ∨ k.ownerOf `Quot ≠ none ``.
+2. When `s.root = false`, take any `local[disp] = some actual`, `minted[actual] = some disp` or `copy_of[actual] = some disp` with `actual ≠ disp` and `disp` denoting `Model.quotName qk`. Require `` (rows disp).isSome ∨ (qk ≠ .type ∧ k.ownerOf `Quot ≠ none) ``. In particular a distinct route at `Quot` itself requires a row there.
+
+In a non-root view, `protect` is false. A fresh relocation at these displays requires a taken name or a copied proper prefix. None is a reserved recursor name (`env.rs:721–756`). The anonymous name cannot be copied, so the only possible copied prefix is `Quot`. Clause 2 then supplies a row there and `KM.Inv.viewOwned` supplies its owner. Registration of a copy starts or extends the list, carrying this evidence into clause 1. Direct registration in a view adds the key to any existing list. With no view, `register` returns immediately. Here a successful fresh non-root declaration of a non-type primitive uses the exact display key, freshness gives `rows key = none`, and `check_quotient_member` requires the owner of `Quot` to equal the absent current module (`quotient.rs:44–69, 245–248`). Clause 1 therefore rules out a hit at that key, which establishes the direct case of `quotientDisplay`.
+
+**Equality in a root.** For the same three routes at display `Eq`, `eqCopyIsEqName` requires every denoted actual name to satisfy `IsEqName`, including the identity route. For `s.root = true`, `rootQuotEqTether` applies to each `r ∈ Model.logical k.toK.entries` with `r.name = fam`, `r.kind = .quotient .type fam eqName` and **`k.ownerOf fam = k.view.map (·.module)`**. Exhibit handles `disp` and `key` denoting `Eq` and `eqName` with `visible_constant s disp = .ok key` and `s.views.visible key = .ok true`. Carry `∃ dEq, rows key = some dEq ∧ dEq.kind ≠ .Axiom ∧ dEq.kind ≠ .Opaque` on the same witness. The declaration check supplies an inductive row (`quotient.rs:192–204`). Keep these facts across steps in the same view. Visibility of an imported family alone imposes no such constraint. At `load_bootstrap_mapped_root` (`snapshot.rs:166–172`), the DAG proof has `CertSnapshot.quiescent` and `CertSnapshot.noUnowned` for `KM.inv_loadBootstrap`. Inside `load_bootstrap_mapped_sim`, `bootstrapSectionKeys` supplies `NoUnowned` from the writer and registry encoding for `bootstrapRootViews`. The view is absent and every family has an owner, so the ownership premise is impossible. The writer's exact `Eq` satisfies the root branch of `QuotEqNameM6`.
+
+**Coverage of equality copies.** For a root and a display `disp` denoting `Eq`, require `copy_of[c] = some disp` to imply that `copies[disp]` contains `c`. Every such list must have its display in `repeated` and contain `disp` itself if `(rows disp).isSome`. For a distinct installed equality key prove the registration link `copy_of[key] = some disp`. A `local` route justified by `minted` alone cannot supply it. At registration a new list includes an installed display and a later direct registration adds the display to an existing list (`parse/views.rs:420–458`). A root declares only in a view (`declaration.rs:227–251`). Outside roots a fresh copy of `Eq` requires the exact name to be taken already, since it has no copyable proper prefix. On loading a root, establish coverage during registry replay before `into_root`. The first copy includes an earlier direct row by `seen_display`, and a later direct row joins the existing list (`artifact/io/bootstrap.rs:219–240`, `parse/views/bootstrap.rs:46–71`).
+
+**Restoring the equality route.** For a rollback into an active root view, `restorePackedViews` must recover the saved choice after `clear_view` and `select_all` (`parse/views.rs:150–181, 268–323`). Recover the lists and reverse routes from the saved journals and the prefix of `repeated` from its saved length. Restore visibility and the two kind exclusions from the saved witness. A returning rollback supplies a list at every scanned display and success of every `select`, since the index operation and the `expect` on `select_all` must both return. For `key ≠ disp`, coverage forces a scan at `disp` containing `key`. For `key = disp`, any list scanned there contains `key`, and without a scan `visible_constant` defaults to `disp`. Prove the result of the scan in the forward direction. Since `subsumes` is false in both directions against the saved key (`parse/views.rs:479–492`), a competing visible candidate would cause an error. Success therefore selects `key`, recording it in `local` exactly when it differs from `disp`.
+
+**Minted names with a reserved component.** Suppose `lookupModU32 s.views.minted c = .ok (some d)`, `DenotesName s c a` and `DenotesName s d n`. Require `RepViews.mintedDirtyDirect` to give `∃ i, a = .num (.str n "_leap_copy") i` whenever `NameHasCopyComponent n`. Such displays are allowed. In `view_declaration_name` the component test skips `minted_prefix`, so a new mapping can only come from numbering the marker on the display itself (`parse/views.rs:725–757`). Carry the component test through `recordMutation` into `ViewNameMutated`. Its `numOrRelocated` clause alone allows a copied prefix even when the test suppressed relocation. For an old mapping, take both denotations from `displayRouting`, transport them by `ArenasExtend` and identify them with the output denotations by `DenotesName.functional`. The implication is vacuous whenever `minted` is empty, including after `clear_view` on rollback. At recursor registration apply it to an already minted handle to exclude a display containing the marker when the actual name ends in a string. Use `mintedStrRelocated` for the suffix and parent, and `copyOfMintedAgree` when both reverse maps answer (`parse/views.rs:837–852, 1018–1048`).
+
+**Restoring the original row.** Require `MaskedDeclOK.identity` to give `raw.identity = none` for each saved original. At selection, `FullAxiomMaskFrame` identifies the original in the input table and gives `raw.«partial» = true`. Apply `DeclIdentityOK` there. The plain kind from `PartialShape` excludes inductive and constructor identities. A `.Body` or `.Theorem` identity instead supplies a theorem or opaque entry with the same name by `DenotesSig` and `DenotesName.functional`. Before the view opens, `KM.Inv.viewOK` gives `k.masked = []`, so `RepViews.effectiveBackward` and `DenotesRow.partialEq` give a partial row in `allRows k.toK.entries`. The other entry's row is nonpartial by `KM.Inv.base.rows` and `RowsOf`, contradicting `KM.allRows_names_nodup`. This proves the identity fact for the saved declaration independently of the masking axiom's own empty identity.
+
+In `RepViews.maskedExact` include `raw.ty = d'.ty` in the witness for the live axiom `d'` at the original's name. Selection copies the type handle (`parse/views.rs:245–262`). Preserve the equality at that lookup throughout the view. On restoration use `KM.Inv.viewOK` and the saved `DenotesRow.partialEq` to recover `raw.«partial» = true`. The source axiom is unsafe and plain, so the handle equality gives `RowKept d' raw`. Combine the saved rows using `maskedNodup` and the unchanged lookups elsewhere to obtain `RowsKept` for `HolderOK.grow` together with the arena extensions. Use the saved identity to rebuild `DeclIdentityOK` in `commit_module_inner_for_encode_sim`.
+
+**Registration before publication.** Extend the published-name clause of `RepViews.registryMatch` to the active native module. For `k.view = some v` and `k.nativeNameOf v.module = some nm`, take `idx` and `curOrd` from `viewMatch`, with `UInt32.ofNat idx.val = v.module` and `lookupModU32 s.views.modules idx = .ok (some curOrd)`. The read of `views.names` at `curOrd` must give a `rawNm` with `strToUTF8? rawNm = some nm` and `lookupStrU32 s.views.ordinals_by_name rawNm = .ok (some curOrd)`. Carry the successful native-name check from `enter_module_view_sim_strong` into `enter_module_view_ok_repM`. It identifies the supplied name with the registered one. Use `add_module_registration` for the append and both map insertions (`parse/views.rs:182–206, 655–660`). A failed selection restores the saved declarations and removes the new registration (`parse/views.rs:660–666`). On rollback recover the saved reads from `RepMarksM.markViews`, the saved name prefix and the map journals.
+
+The inner commit closes the view while `k.artifactOf M.index = none`. Carry the same registration for `M.index` and `M.name` in `RepViewsPrePublish` across encoding. The successful `artifact_commit_imports` checks the current module and its native name. Publication inserts the artifact without rewriting either name lookup, so `commit_encodes` can establish the published clause for the new artifact (`artifact/mod.rs:269–315`).
+
+**Native module lookup during replay.** Require `RepViews.nativeIndicesFlatNone : s.views.native_indices.flat = none`. Take it from the `RepM` returned on success by `open_module_artifact_checked` in `ModuleBegin.lean`. Replay starts with `manifest::read_references`, which calls `native_module_index` for each reference (`artifact/mod.rs:503–509`, `artifact/manifest.rs:94–108`, `parse/views.rs:911–913`). On the legal cursor at each lookup, apply `mapGet_Arc_Str_U32_Global_ArcStr_BorrowArc_PairArcStrU32` in `Host/Accessors.lean`. The field rules out the flat branch, discharging its conditional `FlatBaseOK` premise. Given `strToUTF8? raw = some nm`, use `RepViews.nativesByName` to relate the returned index to `k.nativeIdxOf nm`.
+
+Start from `MVDefault.nativeIndicesEmpty`. The only insertion is in `name_native_module` (`parse/views.rs:534–548`), and `map_insert_flat` preserves the flat component. Mapped bootstrap also calls this registration function (`parse/views/bootstrap.rs:36–44`). Carry the fact through `BootstrapNativeInv` as the registry is rebuilt. Freeze and thaw both use `ModuleViews::share`, which clones the map with its flat component unchanged (`parse.rs:664–672`, `parse/views.rs:95–106`, `storage.rs:398–418`). Transport it by equality of `native_indices` through view changes, replay and publication, and use `RepMarksM.natives` and `SavedViewColumns.nativeIndices` on rollback.
+
+**Module names at view entry.** `ordinalsByNameFlatNone` records `s.views.ordinals_by_name.flat = none` alongside `nativeIndicesFlatNone` in `RepViews`, `RepViewsPrePublish` and `RepViewsCloseInput`. Mapped bootstrap rebuilds this index by registration (`BootstrapRegistryView.ordinalsFlat`). Sharing clones the map, and `RepFrozen` carries the fact through its `RepViews` for the frozen views. Thus a negative `ordinals_by_name.contains_key(name)` in `add_module` gives a lookup miss for the whole map. By `registryMatch`, any installed artifact with that name would supply a hit. This proves name freshness even at root entry, where the proposed module index has no native name.
+
+**Backing for declaration identities.** Require `RepViews.identitiesFlatOK : FlatBaseOK core.option.OptionArcStr.Insts.Leap_kernelStoragePageRecord s.views.identities`. When `owners.declaration_row` returns a module and row, `declaration_identity` indexes this array by module ordinal (`parse/views.rs:552–555`). The `get_transfer .OptionArcStr` step in `declaration_identity_src` needs the backing of that read. `RepMarksM.parentsIdentitiesWF` gives only `BaseLenWF`. Even an array built entirely in memory acquires a flat part when sealed (`storage.rs:106–128`).
+
+Establish the field for the empty default array. During mapped bootstrap, carry `BootstrapRegistryView.identitiesFlat` (`identities.flat = none`) through each `ModuleRegistration.identityAppend` by `base_push_flat_none`. Combine it with `BootstrapNameSlots.parentsIdentitiesWF.2` by `flatBaseOK_of_flat_none`. For ordinary view entry use `EnterViewProof.flatBaseOK_push` on the same append. If selection fails, `base_pop_push` recovers the input array. On rollback, `SavedViewColumns.identities` identifies the truncated array with the saved one (`parse/views.rs:158, 201, 213, 658–666`). At freeze, apply `sealBaseFrame` to the identity array and use `shareViewsParts` to carry its backing into the shared views (`parse/views.rs:90, 108`). At thaw, `RepFrozen.viewsShared` gives the same views again.
 
 ### 5.2 Named simulation lemmas (uniform 3.4 shape)
 
-- **W (`commit_encodes`):** `encoder_tables` (first-use table order; `writer_tables_self_only`), `writer_decl_ref_exact`, `write_decl_records`, `block_order`, `manifest_written` → `SectionOf k M σ ∧ Encodes σ bytes ∧ blake3 bytes = h`.
-- **R (`import_realizes`):** `manifest_read`, `tables_read`, `directory_read` (fresh, duplicate-free, `rec`/`rec_k` suffix, `check_relocation` fixing `fixedNames`), `terms_read`, `blocks_read`, `links_valid`, `check_replayed_sim`, `partial_recheck_sim`, `replay_rollback` → `RefsInstalled k M σ ∧ Realized k M σ ν new` (stated for writer-shaped `σ` only).
-- **I (`image_round_trip`):** `snapshot_encode_fresh_all` (all 20 sections / 13 lazy record decoders + `HINTS`/`HINT_TABLE` + `FREE_NAMES`/`FREE_BOUNDS`) + `snapshot_encode_extending_all` (`shared_base_image` prefix-copy + suffix-merge across sections 1–13), `from_image_sim` (round-trip via certified `ImageEncodesInput`, which packages `Loaded`, `decodeProjection`, `DerivedAgree`, `EncoderTablesOK`, `WriterRowsWith`, `WriterSectionsAgree` carrying eight section counts (the six term arenas plus `LEVELS` and `NAMES`), per-slot reads for the six term arenas, and exact `BOOTSTRAP` bytes, and `flat.Image.bootstrap`), `encode_bootstrap_registry_spec`, `decode_bootstrap_registry_spec`, `ownerMap_mapped_spec`, `mappedArtifactRows_spec`, `check_quotient_members_spec`, `staged_write_spec` → `Rep s' k'`. The bootstrap encode/load lemmas carry `KM.Inv` (from `CertSnapshot`) and the end-statement host/platform premises (`platform64`, `sizeOfTotal`, `sizeOfUsize`, `sortUnstableByKeyLaw`, `sortUnstableByLaw`).
-- **F (`thaw_of_freeze`):** `freeze_sim` (`ensure_quiescent`, `native::record` `HolderOK` + `native_authorized_phys_frame`, sealing + `renew_pages`) and `thaw_sim` → `Rep s' k'`.
-- **V (views & naming):** `new_root_sim`, `name_native_module_sim`, `enter_root_view_sim`, `begin_module_artifact_sim`, `rollback_module_artifact_sim`, and the six naming/view queries (`visible_constant`, `declaration_name`, `declared`, `display_name`, `repeated`, `view_generation`), plus `rep_to_repM` (embedding a fresh session input carrying `HintChainsOK` into `RepM`) and lifting existing M3–M4 calls from `ViewsIdle`/`InputUnpacked` to `RepViews`/`RepPacked` (preserving `HintChainsOK` via leaf lemmas at `Storage.node` and `Storage.rewind`, threaded through callers either by folding `HintChainsOK` into the term-store invariant or via an explicit frame family).
+- **W (`commit_encodes`).** In `ModuleEncode.lean`, `artifact_encode_sim_strong` and its projection `artifact_encode_sim` prove the codec result for a successful source call under the pre-publication hypotheses. In `ModuleCommit.lean`, `commit_encodes` uses `commit_module_inner_for_encode_sim_strong` to capture the blocks and `encode_src` with `encodeReads_of_prepublish` to recover the source call from the generated subrun. It transports its `QuotEqNameM6 k` premise through flush and view closure and applies the strong codec theorem. Success gives `SectionOf k.flushed M σ ∧ Encodes σ bytes ∧ blake3M6 bytes = h`, the commit step and `RepM` of the returned input. Through `flush_repM_without_blocks` and `flush_with_order_simP`, the commit proof depends on `Native.nativeMatch_verifiedClosed` and the six engine frames under `check_job_phys_frameP`. Dispatch reaches those frames through `work_run_soundP`.
+- **R (`import_realizes`).** Given the successful `import_module_artifact` body run and `Encodes σ bytes`, obtain `RefsInstalled k.flushed M σ` and `Realized k.flushed M σ ν new_R`. In `ModuleOpenImport.lean`, `import_success_run` splits off resolution, the manifest, opening, replay, inner commit, packing, insertion and publication. `resolve_imports_twin_src` and `import_resolved_matches` match the direct imports. `import_manifest_at_payload` and `replay_manifest_input` identify the prefix, provenance and remaining bytes at the opened input. The two callers supply the hash equality to `certified_import_entries` when they match the result with the certified writer. The directory checks cover freshness, duplicates, recursor suffixes and relocation of fixed names (`check_relocation`, `artifact/decls.rs:365–374`). The post-import `RepM` is conditional on `Realized k.flushed M σ ν installed`, `σ.IdentitiesAgree ν (depRowOf k.flushed σ) installed` and safety of the reserved rows of `installed`: every row whose name satisfies `Model.isReservedName`, the 23 names `builtins::validate` checks (`theory/Model/Reserved.lean`), must have both `unsafeFlag` and `partialFlag` clear. Only the partial-block recheck runs `builtins::validate` (§0.2, item 7), so the caller obtains safety from the certified writer (§4.2). `EnvOK.reservedSafe` asks it at five of the 23, the spellings `Nat`, `Nat.zero`, `Nat.succ`, `Bool.true` and `Bool.false`. `import_replay_reserved_safe` uses the opening invariant for old rows. For an installed handle, `reserved_display_name` identifies the fixed spelling and its bytes. With `fixed_plain` and `display_denotes`, `DenotesName.functional` identifies the name in the paired wire row. Membership in the installed entry’s rows gives both flags, which `DenotesRow` transfers to the physical declaration.
+- **I (bootstrap image).** `writeBootstrapDecodes_proved` covers fresh and extending images for every `PtrEqReplies` record. Given a quiescent `RepM`, `KM.Inv` and both sorting laws, `snapshot_encode_sim` takes successful registry and `encodeReply` calls on the writer side. For a slice holding the buffer bytes, the fingerprint, the directory accepted at that fingerprint and `Loaded` for the image, it gives `ImageEncodesInput`. On the 64-bit platform `flat_image_load_run` supplies these four facts from an accepting generated load on backing exposing the buffer bytes (`BackingBytes`). On the same platform, with total `size_of` and eight-byte `Usize`, `from_image_sim` gives `RepPacked` and matching term and name cells for an accepting generated `from_image` run on legal replies. Each flat base it builds is `Base.from_packed` of the page handle in a legal `pagesNew` reply. `ThawedBase` records the handle’s image, length and cache layout. By `flatBaseOK_of_thawed` these give `FlatBaseOK` once the section’s records decode, each page end fits a `Usize` and the decoded sizes are defined.
+
+  For either accepting generated run, plain or root, `load_bootstrap_mapped_sim` first reduces the root case to the plain run, whose result differs only in the root flag (`mappedBootstrapRootCalls`). It then splits the plain run into the image load, `from_image` and the registry decoder (`mappedBootstrapCalls`). The input returned by `from_image` has the default views, so the view maps and arrays listed in `ViewsAllUnpacked` have no flat part. With the flat parts of its declaration and name maps from `RepPacked`, `decode_bootstrap_registry_src` gives the decoder’s source call. `load_bootstrap_mapped_sim` proves agreement of section indices and digests and the toolchain digest, matching cells and `RepM` at `k₀.loadBootstrap isRoot`. File publication (§8) remains open.
+- **F (freeze and thaw).** `freeze_sim` and its budgeted helper `freeze_within_sim` are proved for the generated `BodyRun` and the `SimpleReplies pureClosures` it consumed. By `freezeWithin_record_run`, a preflight refusal returns the input unchanged, preserving `RepMFailed` if it was already failed. Otherwise the input is live and quiescent with empty marks and jobs. On the legal `native::record` subrun, `freezeRecordReadyP` combines `native_record_phys_frameP` and `native_record_backingP` to give `FreezeRecordFrame`. The proof of `freezeSeals_post` follows `FreezeSealsRun` through the seals and optional `renew_pages`. Success gives `RepFrozen`, with `k.failed = false` and quiescence. At each seal refusal the returned input includes the writebacks so far and satisfies `RepM` with `ArenasExtend` in both directions. Given `RepFrozen fr k s₀` and a successful source call to `snapshot.thaw.thaw`, `thaw_sim` gives a ghost `g'` with `TermsCellsEq s'.t s₀.t`, `NamesCellsEq s'.env s₀.env` and `RepM s' k.thaw g' 0`. In `dag_step_local_simple`, `freeze_step_run` supplies the run and replies for `freeze_sim`. The local step proves `DagStepPost` on both verdicts. For thaw, `thaw_body_before_refresh` follows the generated sharing calls, using `freeze_views_share_twin` for the views. It constructs a frozen value with the same pages and transports `RepFrozen` to it. `thaw_body_to_src` applies `refresh_context_packed_src` to the remaining run with its legal replies. The source thaw on that frozen value returns the actual generated output.
+- **V (views & naming):** `new_sim` (`Input::new` at `KM.init false`, supplying `.session (.newInput _)`), `new_root_sim` (`Input::new_root` at `KM.init true`), `name_native_module_sim`, `enter_root_view_sim`, `begin_module_artifact_sim`, `rollback_module_artifact_sim`, and the six naming/view queries (`visible_constant`, `declaration_name`, `declared`, `display_name`, `repeated`, `view_generation`), plus lifting existing M3–M4 calls from `ViewsIdle`/`InputUnpacked` to `RepViews`/`RepPacked` (with `Layered.Terms.HintChainsOK` preserved automatically inside `StoreOK`).
+
+**Thaw and its producer.** For the live handle, `HostSimM6.frozenCert` gives `CertFrozen` with the represented input, its meaning and the quiescent model. `dag_step_thaw_simple` uses the same witness with the transported `RepFrozen`. `FrozensMatchTranscriptM6` gives an earlier successful freeze of that handle, the equality of meanings and `AcceptedSyncM6` at the producing input. `freezeSite_eq_some_of_uniq` identifies that event as the one selected by `acceptedDagState`. The same uniqueness proves `StepReadableM6.thawInherits` for every matching freeze. `acceptedSyncM6_of_thaw` settles all inherited declarations and clears the saved stack. The new input starts at counter zero.
+
+**Naming and opening.** `dag_step_local_nameNative` uses `name_native_module_failed_twin` on a failed input. On a live input `nativeIndicesFlatNone` supplies `name_native_module_twin_src` with the unpacked map. `name_native_module_sim` preserves the entries and marks on either verdict. `dag_step_local_beginModule` handles an already failed input with `begin_module_artifact_failed_twin`. A live call can refuse before flushing, fail in the flush or refuse after flushing. On success the publication owner is drawn before the module owner. The inner mark sits above the outer mark, and both saved inputs agree with the entry meaning by arena extension in both directions. The earlier marks retain their meanings when their dependencies are cleared.
+
+**Root entry.** `enter_root_view_twin_sim` checks readiness, the root flag and the native name lookup before applying `enter_module_view_twin_sim`. On success the module index and name are fresh, the imports are installed and the partial axioms give a valid mask. The model enters a root view whose closure contains the module and the transitive closure of the imports. The theorem gives arena extension in both directions on either verdict. `dag_step_local_enterRootView` uses the forward direction to preserve existing handle meanings. Clearing dependencies on the saved marks preserves their checkpoint meanings.
+
+**Module rollback.** `dag_step_local_rollbackModule` drops the caller’s module token on either verdict. `CpStackModPaired` tracks the inner and outer marks together through `cpStep`. When the transaction owner matches, `mod_tx_owner_implies_top_pair` identifies the same pair on the transcript, ghost and model stacks. `rollback_module_artifact_twin_src` supplies the source call for live and failed inputs. Refusal leaves the input and checkpoint stack unchanged. On success `rollback_module_artifact_exact` gives the remaining marks and arena extension in both directions between the saved outer input and the returned input. Their meanings agree. `checkedPrefix_take` recovers the checked prefix at the outer cut, and rollback-target uniqueness identifies the restored meaning with the one recorded at opening.
+
+**Local dispatch.** In `DagSim.lean`, `dag_step_local_simple` handles input creation, freeze, import errors, both mapped load errors, native module naming, root view entry and module begin, commit and rollback. Its session cases include flush, the three queries, checkpoint, `commitCp`, `rollbackCp`, `takeRelease`, declaration, inspection, `strName`, `numName`, `level`, `node` and `viewOp`. The open local cases are `releaseMem` and `writeBootstrap`. Successful import, mapped load and thaw use `dag_step_import_simple`, `dag_step_loadBootstrap_simple` and `dag_step_thaw_simple`.
+
+**Mapped load.** `dag_step_loadBootstrap` takes the accepting generated run of either mapped entry with its legal replies, backing that exposes the event bytes, and the relied successful write of those bytes at an earlier site. The certified registry gives the writer’s model and represented input at that site. The step returns equality of the section and toolchain arguments, quiescence of the writer’s model, `AcceptedSyncM6` at the writer’s site, equality of the loaded input’s meaning with the writer’s, and `KM.Inv`, `QuotEqNameM6`, `ArtifactsCertified` and `RepM` with counter zero at `kW.loadBootstrap isRoot`. `dag_step_loadBootstrap_simple` reads the backing, its `BackingBytes` and the run from the simple step’s own arguments and takes the writer’s event from `W.snapshotMatch`. The new input has no marks. By `acceptedSyncM6_of_loadBootstrap` it inherits the writer’s accepted declarations as settled, since a quiescent writer has checked every entry.
+
+`dag_step_local_session_inspect` covers all eleven operations without changing the model, meanings or checkpoints. `InspectionAgrees` decodes `nameKey`, `getLevel` and `getNode`. For a successful `getDecl`, `get_decl_src` recovers the actual lookup from the packed map. On a live input `effectiveBackward` identifies the effective row. On a failed input `denotesRow_total_of_arenas` gives a denotation without requiring that the row belong to the model. The two name builders use the packed source equations and `DisplayNameProof.repM_decoder_names_step` to establish `BuilderAgrees` on live and failed inputs.
+
+For `level` and `node`, the packed source equations expose the term builder calls. Both `RepM` and `RepMFailed` supply `DenotationArenasOK`, so `terms_level_builder_agrees` and `terms_node_builder_agrees` give the same `BuilderAgrees` guarantees as in the session proof. `repM_of_terms_growth` preserves the input’s representation and extends its arenas.
+
+For `viewOp`, `StepReadableM6.named` requires the result to denote a name whenever the operand does. In that case the operand indexes the input name arena. `declaration_name_ret_bound` covers the unchanged handle, a local lookup and a fresh name. `display_name_ret_bound` follows the recursive prefix lookup, including direct hits in `copy_of` and `minted` and interning a name after its prefix changes. In both cases the result indexes the output arena, where `denotesName_total_of_wf` supplies its denotation.
+
+`dag_step_local_session_commitCp` applies `failedCommitCheckpointRun` on a failed input and `commit_checkpoint_repM_sim` on a live one. Refusal preserves the stack and marks. On success `session_tx_owner_implies_top` identifies the top session checkpoint with the submitted token. The step pops the corresponding mark and saved snapshot and settles the current declarations.
+
+For `rollbackCp`, `rollback_session_twin_src` recovers the source equation on healthy and poisoned inputs. The caller drops the token on either verdict. A failed ownership check leaves the input and stack unchanged. On success `session_tx_owner_implies_top` identifies the saved mark. If the saved view is active, `EnterViewProof.select_all_full` gives the shape of the rebuilt view and its unpacked local map. `rollback_session_exact` restores `RepM` with the remaining marks and gives arena extension in both directions between the saved and returned inputs. Rollback-target uniqueness identifies their common meaning with the one at the checkpoint event.
+
+**Declaration proof.** For `.session (.declare j raw)`, `dag_step_local_simple` calls `dag_step_local_session_declare`. It extracts the generated `declare` run on the consumed replies and the update of input `j` from `SimpleStepM6`. For a live input it passes the run and `SimpleReplies.allLegal` to `declare_repM_runP` in `Layered/Stateful/ModuleDeclare.lean`. The separate `declare_repM_body_sim` takes a `declareReply` equation and leaves unflagged singles and inductives open. The DAG proof takes its inductive case directly from the generated run.
+
+`declare_wrapper_repM_P` recovers the submitted names, whether any is taken, the root and copy checks, the suffix for `declare_inner`, the registration conditions and the `transaction_result` equation on the continuing path. If `identical_redeclaration` returns true, a submitted name is already present, so the wrapper skips registration. After a negative duplicate check, `declare_noninductive_repM_runP` handles mutual definitions and all single constants. Its fresh quotient arm remains open. For `MutualDefinitions`, `mutual_definition_block_packed_src` recovers the equation from the legal suffix after the check. The two exits use `mutual_declaration_inner_refusal` and `mutual_declaration_inner_success`.
+
+`FlaggedSingle` covers `Axiom` and `Opaque` with the flag set and `Definition` with safety `Unsafe` or `Partial`. On refusal `declare_flagged_inner_run` allows only the string package flag to change before the transaction records failure. The proof skips registration and applies `poisonRepM`. On success the same lemma gives the source equation for `flagged_declaration_inner_success_repM`, with registration in an active view.
+
+For `Axiom` and `Opaque` with the flag clear, safe definitions and theorems, `declare_unflagged_inner_run` lowers the declaration and passes the legal suffix to `install_unflagged_packed_run`. The latter follows the checks on the type and optional value, the identity choice and the signature check. `fingerprint_of_repM_frame` shows that computing a fingerprint can change only the fingerprint cache and preserves `RepM`. `parse.validate_signature_flat_src` replays validation and rewind on the packed input. `validate_signature_repM_frame` restores `RepM` at the returned terms on either verdict and recovers the successful `builtins.validate` equation on acceptance. A refusal skips registration and supplies `RepMFailed` after the transaction records failure.
+
+On success, `deferred_model_reserved` uses that equation and the resolved prerequisite rows to prove `ReservedOK`. Successful insertion proves freshness. The appended job captures the context from before insertion. `deferred_single_install_repM` uses the support argument in §5.1 to prove `DeclareViewOK` and apply `KM.Step.declareDeferred`. It rebuilds the caches with `insert_decl_caches_jobs_of_routes` and carries the marks and declaration identities through the count and queue updates. Outside a view, `append_inactive_views` applies directly. In an active view, freshness excludes a mask on this row and `register_checked_single` uses the actual registration of its one name and empty type list.
+
+On success, `declare_repM_runP` returns `RepM`, `QuotEqNameM6`, `EqRoutePreserved`, the declaration denotation at entry and the matching `KM.Step`. The DAG caller uses `MeaningMatchesStateM6` at entry and `meaningOfInput_readDecl_iff` in `StepSim.lean` to obtain the same `readDecl` for `StepReadableM6.declared` and `ModelEventSimM6`. The name, level and term readers work on a packed input without a session `RepPhysFailed` premise. By `acceptedSyncM6_declare_ok`, an identical declaration leaves the accepted list alone. A fresh declaration appends one pending entry, even for an immediately checked block. By `settledCount_append_false` the settled count stays fixed, so the old settled prefix is unchanged.
+
+On error, `ModelEventSimM6` permits the same model state or just its failure flag set. `failedDeclareRun` shows that an already failed input stops at `transaction_ready` and returns the input unchanged. A refusal by `root_declaration` leaves the live state and `RepM` intact. Errors from the copy screen, dependency visibility or `declare_inner` pass through `transaction_result` and require `RepMFailed` at the returned input. On either exit the arenas extend and the ghost marks are unchanged. The caller uses `hostSimM6_updateInput_sameMarks` and retains the witnesses for the same open checkpoints in `DagStepPost`.
 
 **Writer checkpoints.** Take `views.installed_blocks` and commit the inner module checkpoint before encoding. `commit_module_inner_for_encode_sim` gives the surviving publication mark, the alignment of the taken handles with the module's rows, and `RepMPrePublish` for the closed view whose bytes are being encoded. The artifact lookup for the new module is still empty. An encoder failure rolls back the outer publication checkpoint. After successful encoding, publishing adds the artifact and establishes the row bounds and denotations in `RepViews`.
 
-**Receiver success and rollback.** Feed the successful replay the writer's `Encodes` witness and the receiver's actual imported rows. The directory records a group per block and an address and member index per declaration. At each block preserve earlier lookups and show conversely that every resulting row is either an earlier row or one just installed. `register_artifact_keeps_input` preserves the receiver's environment, terms and jobs while allowing a refresh of its spelling context and generation. For arbitrary input bytes the error proof starts at the represented pre-open state, follows the successful open and failed replay, and shows that a returning rollback succeeds and recovers `RepM` for the flushed pre-open model. `import_open_replay_err_rollback_sim` takes no encoding witness and requires no denotation for partially installed rows at the failed replay.
+**Closing an import.** Start with `RepM` at open and `OpenImportInv k₀ kOpen M`. Keep `KM.Inv` on the caller `k₀`, the idle caller marks and their saved views, and the exact inner and publication marks above them. In particular a root caller has only session marks on the tail. The importer can be a root. Its temporary module view has `root = false`, so both `ViewOK` and `rootNoModMarks` can fail. After the inner commit the publication mark still survives without a view. Neither intermediate state needs `KM.Inv` or the writer's `PrePublishInv`.
+
+Both ordinary registration and the partial-block recheck use `register_artifact_declaration` and `views.register`. Only the writer uses `register_installed`. Thus `read_blocks` leaves `installed_blocks` empty even for a nonempty payload. `import_replay_close_fields` uses the registration frame to recover this empty vector, the empty queue and the active view. The native name check at open makes the block clause of `RepViews.viewMatch` applicable, so full `RepM` with the appended entries would require handles absent from this state. Carry the remaining view facts and the reader's rows and addresses separately. Match directory groups, declaration indices and addresses to the payload in wire order. Use both the flattened equality and the block lengths in `Realized`, with `MEntry.wireRows_length`, to recover each block's correspondence.
+
+**Inputs to the accepting close.** Extract each `commit_artifact_checkpoint` subrun with its consumed `SimpleReplies` and actual unread suffix from the enclosing `BodyRun`. `import_realizes` applies `open_module_artifact_checked` directly to the opening subrun with the direct-import equality and the counter bound transported through resolution. It retains `ValidMask` alongside `OpenImportInv`, the mark equations and `RepM` from the same witnesses. The wrapper `import_open_module_artifact_sim` projects away `ValidMask`. For each masked definition, `Model.maskOf_mem` identifies the original row in `k₀.flushed` and `ValidMask` gives `partialFlag = true` and `unsafeFlag = false`. Carry that `findRow` witness through append. Supply artifact freshness at open and distinct names in `allRows` from prefix uniqueness and the freshness and injectivity in `Realized`.
+
+The registration frame preserves the current view. The accepting block run supplies the unpacked local map. For every admissible installed list, `import_realizes` applies `import_replay_close_views` to obtain `RepViewsCloseInput` at the replayed state with its empty block vector. Carry `RepPacked`, `PartialShape`, live `EnvOK`, `ModuleCloseCaches`, `DeclIdentityOK` and `RepMarksM` at the appended entries, with the same saved marks, journals and owner bound. The saved entry prefixes are unchanged by append. The failure flags are clear, jobs are empty and there is no clique, so on the branch that reaches the inner flush, `flush_when_empty_twin` leaves the reader's state unchanged. The flushed prefix and the checked entries in `Realized` give empty deferred indices. The refusal frame `ReplayRollbackFrame` alone supplies only `RepCachesFailed` for the caches.
+
+**Shared post-flush proof.** In `ModuleCommit.lean`, `commit_close_after_flush_core` proves the accepting tail from the generated `restore_partial_definitions` subrun. The writer calls it in `commit_module_inner_for_encode_sim_strong` and keeps the captured blocks for encoding. `ModuleCloseCaches.of_caches` projects the required cache facts from the writer’s flushed `RepCaches`. The reader helper `commit_import_inner_physical` applies the same proof to the empty vector on a successful inner commit, with `ModuleCloseCaches` proved directly for the replayed state. In `restore_partial_definitions_unmask_full`, use the original flags in place of transient `viewOK`. The `maskedExact`, `maskedNodup` and `maskedDeclOK` fields align the saved rows with the unsafe axioms, give equal types and discharge the saved identities. Restore precisely those rows, keeping the lookup domain and journal. With no saved rows the state is unchanged. Otherwise the forced refresh uses the local-map fact, the name and declaration map backing and the closure base.
+
+Commit the environment transaction, the three index maps and the view, then clear dependencies and refresh the context on the same suffix. Use `repPacked_commit_close` for the restored table and `repViewsPrePublish_commit_close_core` for `RepViewsPrePublish` and `InnerCommitPostExtra`. In `repMarks_commit_close` supply `mark.view = none` for every mark in `mOut :: ms`, including the publication mark. At open both new marks save the caller's inactive view. For the older marks apply `k₀`'s `marksView` with `k₀.view = none`. The writer derives the same tail fact from its own invariant. Use `RepMarksM.markViews` and the saved checkpoint equations for the inactive inner checkpoint and empty saved block vectors. The `parents` field identifies the inner checkpoint's parent with the publication owner. Pop only the inner mark and map `clearMarkDeps` over the surviving saved marks. Clearing the caller tail twice equals clearing it once.
+
+The accepting close needs `ContextWellFormed` at replay. The captured context is non-live, its generation has been issued and its known resolutions hold in every environment. Restoring an empty mask preserves these facts directly. With saved definitions, the forced refresh supplies them through `ContextWellFormed.of_cached`. After the view closes, `refresh_context_cached_of_wf` gives `CachedContextOK` for the actual `refresh_context` run, including spelling agreement when the run reuses the captured context.
+
+`repCaches_commit_close` builds the full `RepCaches`. Dependency recording is off, and `clear_dependencies` clears every ordinary dependency mark and sets the string package flag to false. These facts give `LiteralAdmission` and `StringPackageOK` at the output. Transport the holders with `RowsKept` and the pool with either cache agreement or a fresh context generation. Assemble `RepMPrePublish` at the restored rows with the view closed, mask empty and publication mark still present, using the live table, partial shape, identities, cleared failure flags and empty-job proof. Keep the output ghost fixed across the admissible installed lists by computing `unmaskedRows` from the replay table and saved definitions and its marks from the saved tail. The writer proves `PrePublishInv` separately.
+
+**Publication.** The reader builds `InstalledRows::from_owned` from the returned rows and addresses and inserts the artifact at the new entry count. Use the caller's closed artifact prefix, freshness and direct imports for the publication closure. Prove ownership of the publication checkpoint. With no active module, jobs, clique or failure, the outer commit succeeds. Restore the caller's mark tail with `clearMarkDeps` and derive the original counter bound from the saved caller owners.
+
+Supply the root clauses directly to `commit_outer_publication_sim`, allowing a root receiver. Replay can mint names and change `copies` and `copy_of`. At the inactive caller, `fixedSupportCopyOwner` excludes existing copies of fixed support. Preserve the old reverse routes and use `check_relocation` to exclude new ones, including copies of `Eq` and the quotient names. For `rootEqCandidates` cover old handles, new registrations and restored partial rows. An exact registration adds the key to an existing copies list or leaves the list absent, and restoration preserves the domain. Carry these facts through insertion and outer commit. Use the empty local and minted maps of the inactive view and the fixed-support exclusion for `fixedSupportLocal`. For `rootQuotEqTether`, a logical family witness gives a successful owner search. Every prefix entry is owned by `NoUnowned` through flush and every appended entry has owner `some M.index` by `Realized`. Hence the family owner cannot equal the closed view's `none`.
+
+**Refusal after replay.** Carry `ReplayRollbackFrame` through successful replay even for arbitrary bytes. A prior rollback can leave `root_view` set to the very index being imported. When `closes_module && in_root_view()` holds, the inner commit refuses before flushing. Its `commit_artifact_checkpoint` rolls back the inner mark, then `import_hashed_artifact` rolls back the publication mark. Recover `RepM` at `k₀.flushed` and apply `KM.Step.importModuleRefusedAfter` without `Encodes` or `Realized`.
+
+**Success boundary.** In `ModuleOpenImport.lean`, `import_realizes` applies `import_replay_success_src` to the accepting replay subrun with its legal replies and the input representation after opening. This recovers the equation for `parse.artifact.replay` on the generated run’s actual rows, addresses and returned input. It also gives `replayed.views.«local».flat = none`. The accepting branch of `replay_read_blocks_src` gives this fact at the end of the block loop, and `replay_post_block_input` identifies that state with the input returned after the end and literal checks. In `ModuleReplayTransfer.lean`, `read_tables_src`, `read_directory_src`, `read_terms_src`, `literal_dependencies_src`, `block_term_src`, `valid_universes_src`, `declaration_src`, `validate_links_src` and `env_name_src` cover individual calls. In `ModuleImport.lean`, `replay_read_blocks_src` handles the block loop, using the success clause of `replay_quotient_run_frame` for a quotient. The caller uses the same replay equation for `import_replay_sim_with_tables` and `import_replay_success_frame`. `register_artifact_keeps_input` preserves the environment, terms and jobs across registration while permitting a spelling and generation refresh. The two proofs identify the same table by lookup in the replayed environment. The output ghost uses that table with saved partial definitions restored and the caller’s marks with dependencies cleared. It is fixed before the choice of installed entries.
+
+For each admissible installed list, `Realized` gives the same flattened wire rows as the replay witnesses. This transports row denotations and the exclusion of fixed-name copies. The caller proves `List.Forall₂` between the replayed declaration handles and those wire rows. Their lengths agree. At each index the handle denotes the row’s name under the same `ν`, and its table entry denotes the row. Every entry of the replayed table either comes from the opening table or has a handle in the declaration vector. Using these facts, `import_replay_effective_rows` proves both directions of the correspondence. The effective rows are the opening effective rows followed by the installed entries’ rows. Every name in the opening mask comes from the flushed prefix, so freshness keeps the mask from changing any appended row. The permutation `Model.flatMap_wireRows_perm` relates the appended rows to the wire order.
+
+**The live environment after replay.** `import_realizes` applies `import_replay_env_invariants` to the actual `ReplayBinds`, the opening invariant and representation, arena growth, the packed output, retention of old rows and the coverage, origin and reserved-row facts above. It obtains `PartialShape` and `EnvOK` at `synthetic.Context.LIVE` and proves that every handle in `declMeta` resolves in the same table. `ReplayBinds.registration_frame` describes that table as `installedByKey` on the flattened payload over the opening table. A lookup that misses the payload uses the opening row. On a hit, `PayloadBlocksRead.partial_definitions` shows that a decoded row with the partial flag set has kind `Definition`, which satisfies `plainKind`.
+
+In `ModuleDeclarationReads.lean`, `declaration_payload_term_reads` supplies the successful guarded term reads for the type, the value of a definition and each right-hand side of a recursor rule. In `ModulePayloadStore.lean`, `replay_term_closed` combines `metadata.free = 0` with the store’s decoding invariant to prove `raw.freeBound = 0` for each decoded operand. For a constructor, `declaration_ctor_fields_bound` traces the field count to the four bytes read by `readU32`. The value is strictly below `2 ^ 32`, which implies the bound `fields.val ≤ 2 ^ 32` in `EnvOK`. `PayloadBlocksRead.preserves_store` carries `ReplayDeclSyntaxOK` for each decoded row through subsequent growth of the term store and gives type closure for the whole table. For old definitions and recursors, `closed_at_growing_nodes` transports the opening closure proofs.
+
+**Counts and owners.** In `ModuleInstallRows.lean`, `ReplayBinds.registration_frame` gives `DeclCountGrowth` for the length of the declaration vector. Both direct insertion and the mutual insertion loop of the partial-block recheck use `env_insert_count` from `DeclarationCount.lean` at each vacant key. To discharge the size bound, `effectiveRows_room_at_fresh_keys` counts the old row witnesses and the distinct fresh keys in the replayed name arena. The resulting count is the number of effective rows after append.
+
+`import_replay_registration_rows` pairs the decoded declarations with the installed wire rows in order and identifies each lookup as an old binding or a decoded declaration at its own key. With these facts, the count and the actual `OwnerRegistrations`, `append_active_block_owners` preserves earlier owners and assigns the active module’s ordinal to each fresh key. It bounds the owner count by the declaration count and rules out owners at absent keys. `import_replay_mask_rows` matches each saved definition to an unsafe axiom of the same type and shows that its owner differs from the importing module. `NameBindingsKept` through the prefix and payload preserves the spellings used by `maskedDeclOK`.
+
+**Registered artifacts and copies.** Within `ModuleViews`, `import_replay_prefix_view_frame` allows only the local map, minted map and generation to change before the blocks. Registration preserves the registry columns. Outside the fresh keys, `registration_copy_outside` preserves reverse copy lookups, so `artifactMatches_after_fresh_rows` transports the correspondence for every earlier artifact using row membership in the flushed prefix.
+
+The saved inner mark fixes the root both at opening and after replay. `import_replay_fixed_routes_and_eq` uses this equality and `DirectoryDisplays` for the observed directory. `PayloadBlocksRead.registration_directory_indices` identifies each registration write by its position in the declaration vector. `ReplayCopySource` traces each reverse route to the opening map or to a fresh key with a distinct display whose name is neither anonymous nor fixed. `ReplayFixedCandidates` retains old candidates at fixed displays and supplies each new fixed key as its own candidate. `import_replay_close_views` uses these facts with `registration_copy_buckets` and the canonical names of the decoded quotient rows to establish the copy and quotient clauses.
+
+**Caches at close.** `ReplayCacheFrame` preserves `replayCacheData` through replay. This includes package verdicts, pooled stores, fingerprints, the name, level and expression indices and the ordinary dependency memo. Its `ReplayContextProgress` component combines `ContextProgress` with preservation of `ContextWellFormed`. The generation counter cannot decrease, and either the captured context is unchanged or its generation exceeds the opening counter. `import_replay_close_views` supplies preservation of declaration identities, declared names and spellings.
+
+`insert_decl_context_frame` distinguishes an unchanged context and counter from a successful refresh on the environment after insertion. `replay_insert_decl_context` uses this split for direct insertion and the partial recheck. Directory placement and registration likewise preserve the captured context or supply the refresh equation. `import_replay_success_frame` applies the composed implication to `ContextWellFormed.of_cached` at opening.
+
+In `import_replay_close_backing`, the `rollback` field of `ModuleCloseCaches` holds `RepCachesFailed`, which supplies `baseHolder` and `constant`. Retained rows and arena growth transport `packageHolder` and the physical bounds in `poolPhys`. Arena growth and preservation of declaration identities establish `fingerprints` for the unchanged cache. For `entry`, grow the three indices, use the absence of a clique and transport `DepClosed` along the retained declarations. With dependency recording off, only the ordinary memo matters.
+
+For `pool`, extend the receipts of untagged stores and the holders and native name bounds of tagged stores. The empty job queue rules out queued readers. A fresh captured generation exceeds the opening counter, which bounds every old tag’s generation. For an unchanged context and a matching tag, `EnvOK.nonlive_grow` transports the environment for the non-live context. `StoreInv.env_grow` and `mono_world` use the retained rows and `staticWorld_natOp_back_of_lt` on names within the old arena bound.
+
+**Declaration dependencies.** `import_realizes` supplies `replay_decls_closed` with the partial shape and metadata lookup proofs from `import_replay_env_invariants`. Retained rows inherit closure from the opening table by term growth, retention of declarations and preservation of spellings. For a decoded row, `replay_payload_meta` follows each declaration operand in its metadata. The pairing of handles with wire rows supplies local declarations. For a dependency, `replay_imported_decl` locates the declaration in the opening table through the selected artifact, so retention supplies its replayed lookup.
+
+For each new declaration, the index of its handle identifies the instantiated section row. `replay_decl_root` relates the type, a definition’s value or a recursor rule’s right-hand side to the corresponding section term. For a reachable constant or projection owner, `replay_term_const` and `section_term_ref` recover a reference in that term. `Realized` locates a local reference in the installed wire rows and a dependency reference in a registered artifact of the flushed prefix. Masking preserves the row name, so `effectiveForward` and name-key injectivity give a declaration at the handle used by the term.
+
+A natural or string literal below the same root gives a literal in the instantiated row. `TermRowsRead.literal_records` relates the term records read from the payload to the final literal flags. `decodeTermRecord_literals` and `decodeRow_literals` carry that implication through decoding. When the string flag is true, `import_replay_sim_with_tables` uses the successful `literal_dependencies` run for `strLitNames`, which includes every name in `natLitNames`. When the flag is false and the row contains a natural literal, it uses the run for `natLitNames`. These runs supply the spellings for `DeclsClosed`, which `import_realizes` passes to `import_replay_close_backing`.
+
+The caller combines the caches and views with the live environment, partial shape, identities and marks in `import_close_accepted`, matches the packed artifact by `import_pack_matches` and applies `import_publish_closed` and `import_retained_counter` to recover the final representation at the original counter.
+
+Both direct insertion and the partial-block recheck preserve `replayControlFields`, the job queue, clique and transaction failure flag. `PayloadBlocksRead.rows_frame` carries this equality through the blocks. `ReplayBinds.registration_frame` composes it with the prefix before the blocks. `ReaderBinds.replay_idle` projects the job equality from this same frame. For the generated run, `import_replay_close_fields` uses `import_open_jobs_empty`, `rep.caches.entry.2` and `rep.notFailed.1` from the opening representation `rep` to obtain an empty queue, no clique and a clear failure flag after replay.
+
+The arena extension must hold even before the caller supplies the installed list. `import_open_checkpoint_ready` reads the owner from the saved inner mark and identifies its parent as the publication owner.
+
+`import_accepted_commit_storage` follows each successful `commit_artifact_checkpoint` run. With a matching owner, a clear failure flag, an empty queue and no clique, `checkpoint_commit_quiet` uses `flush_when_empty_twin` to identify the flushed input with the starting input. On success the remaining calls preserve the terms, names and name keys through partial restoration, environment and view commit, and any dependency clearing and context refresh. The transaction returns to the parent with the failure flag clear, the queue empty and no clique. If the checkpoint saved an inactive view, the returned view is inactive. `import_realizes` uses the parent transaction and these queue and control facts for publication on the closed input with the returned registry. It composes the two arena extensions.
+
+In the success branch of `import_module_artifact_sim`, `certified_import_entries` combines the reader result from `import_realizes` with the writer’s certified section. It gives the renaming, realization of the renamed entries, identities, safety, `QuotEqNameM6` and the `KM.Step.importModule` step. The branch applies the conditional representation to those entries. Recover the final `KM.Inv` by `KM.inv_importModule`, with the view closed and the caller marks restored.
+
+**Reader refusals.** `import_failure_run` splits the error branch of `import_module_artifact_sim` without any encoding or writer witness. Before opening, the unchanged input gives `importModuleRefusedBefore`. On an opening error, `import_open_refused_of_frame` uses `import_open_poisoned_same` for a failed caller and `import_open_module_artifact_sim` for a live one. The model stays unchanged, fails in flush or is flushed. The marks stay unchanged or have their dependencies cleared. Each exit retains the original counter in `RepM` or `RepMFailed`.
+
+The `afterOpen` branch splits on the three cases of `ImportLateFailureRun`. Each case applies `import_late_open` to the opening run and its legal replies to recover the paired marks, saved outer rows and representation after opening.
+
+- **`replayRefused`.** `import_replay_failed_block_frame_run` follows the reference, table, directory and term reads. A refusal before `read_blocks` gives the source replay equation for `import_replay_err_frame`. Once the block loop starts, a true poll can defeat that equation. Keep the actual block result and cursor. `replay_post_block_input` shows that the continuation returns the state returned by the loop, including on an end-of-reader or literal-support error. For each accepted block, `replayOneBlockRollback` transports the marks and caches to the next iteration. On refusal, `replay_block_refusal_frame_run` uses the two cases of `replay_block_loop_run`. If `check_replayed` itself refuses, `ReplayBlockQuotientRefusal` retains the actual state returned by the quotient check. Every other exit gives the source equation and preserves `ReplayViewBacking`. This includes count overflow or failed row insertion after an accepted quotient check. On this path `replayOneBlockRollback` supplies the rollback frame and `localFlat` gives the unpacked local map. Both refusal paths give the same rollback inputs at the failed state, including the transaction equality, unpacked local map, packed table, marks and caches. Split the rollback run and its replies once, using the outer rollback when the inner one succeeds. `import_rollback_pair_source` and `import_rollback_refused_step` restore the flushed caller, cleared dependencies and original counter.
+- **`closeRefused`.** For arbitrary bytes, `import_replay_success_src` supplies both the unpacked local map and the accepting replay equation for `import_replay_success_frame`. With the control and queue facts above, `import_refused_inner_commit` uses the rollback inside the refused commit and the subsequent publication rollback to recover the same flushed caller and counter.
+- **`publishRefused`.** `import_open_checkpoint_ready` identifies the inner owner, the publication owner as its parent and the inactive saved view. On successful inner close, `import_accepted_commit_storage` therefore gives an inactive view as well as the publication owner and the queue and control facts. Registry insertion preserves all of them. `import_publication_quiet_success` rules out refusal because the checkpoint guard can refuse under these conditions only in an active view. This argument needs no encoding witness.
+
+**Successful import.** `dag_step_import_simple` extracts the run, replies and writeback from the event. It uses `W.importMatch` to obtain `W.importSrc cur = some t` and the matching commit, and `W.acyclic` to show `W.lt t cur`. In `dag_step_import`, the certificate from `CertReg.sections` at that site identifies the installed declarations with the renamed `moduleDecls` for the producer’s input and checkpoint. Equal section bytes alone cannot select a producer’s theorem proofs. The caller rewrites the source in `acceptedDagState` with the wiring equation and chooses the returned renaming `φ` for `renAt` in `DagStepPost`. The update agrees with the old renaming below `cur`, hence also below `t` and every earlier freeze of this run. Applying `acceptedDagState_congr_lt` at these sites preserves the reader’s prefix, the producer’s accepted state and the frozen histories. The step depends on the replay and commit obligations of `import_realizes`.
+
+**Refused import.** `dag_step_local_import_err` keeps the renaming unchanged. The event installs nothing and `stepOwn` preserves the accepted history. On an already failed input `import_err_failed_same` gives the original input. On a live input the refusal clause of `import_module_artifact_sim` gives the model step, arena extension, marks and representation. The model can stay unchanged, set its failure flag or flush. On a flush, `acceptedSyncM6_of_flushed` preserves the settled bound and every saved prefix because flushing keeps entries below the checked prefix and checks all entries. The caller handles both unchanged marks and marks mapped by `clearMarkDeps`. Late refusals depend on the block and commit proofs above.
+
+**Quotient replay in the reader.** Before installing a single quotient row, `BlockReader.read_block` calls `quotient.check_replayed` (`artifact/decls.rs:732`). In `check_primitive`, `Quot.lift` first gets a checker for `check_eq`. Each primitive gets a fresh checker for `check_quotient_type` (`quotient.rs:216–240`). For each `Checker.new`, `quotientCheckerNewRun` uses the packed name map for `checker_new_sim` and the fresh store’s universe backing for `EvalTransferWF`. It also obtains `RecordedModeOK` and identifies the source checker up to the cancellation token. Both `quotientCheckEqSrc` and `quotientCheckTypeRunPacked` use `checker_local_flat_sim_gen` and `checker_bind_flat_sim_gen` with that token.
+
+In `quotientCheckTypeRunPacked`, `QuotientReplayBuild` pairs the physical facts of `QuotBuild` with `ReplayTermLayout` and `ReplaySupport`. Starting with the bound on `d.ty`, the proof keeps that handle in range through the construction of the expected signature. The type and constructor branches finish with a single binding after the common prefix. `quotientLiftExpectedPacked` and `quotientIndExpectedPacked` follow the longer branches on their own subruns. Each branch returns the checker used for the structural comparison, with the same environment, a term prefix, preserved backing and bounds on the retained handles.
+
+If `same_structure` returns false, the checker refuses and `replayCheckerPacked` applies directly to the constructed signature’s frame. On a match, `check_quotient_type` calls `infer_sort(d.ty, true)` (`quotient.rs:340–345`). Even with `Budget::unlimited` and `CancelToken::never`, a heartbeat can poll (`nbe.rs:5370, 4134`, `limits.rs:116`) and `PureHost` admits a true reply through `ReplyOK.cancelPoll`. `eval_to_consumed` isolates the legal replies consumed by this call, preserving the unread suffix.
+
+- **Both sort verdicts.** On this segment `checker_infer_sort_phys_run` takes `EvalTransferWF`, `EngineTermsPhysOK` and the bound on `d.ty`. Applying its name-preservation clause to the incoming `EngineNamesOK` gives the name facts for the returned checker. Together with the two term frames below, these facts let `replayCheckerPacked` prove arena extension and `RepPacked` for the input with the returned terms. The checker writes these terms back through `into_parts` even on error.
+- **Acceptance.** The source equation for `check_quotient_type` is conditional on success. `allFalsePolls_or_hasTruePoll` splits the consumed segment. On the all-false branch, `checker_infer_sort_false_poll_sim_gen` gives the source result with the chosen token. A true poll gives an error by `checker_infer_sort_true_poll_refusal`, contradicting success. `quotientPrimitiveTailRunPacked` and `replayQuotientPrimitiveRunPacked` carry the source equation on success and give arena growth, `RepPacked` and `ReplayTermBacking` on either verdict. `replay_quotient_run_frame` uses the returned storage for the subsequent member check when required.
+- **Block refusal.** `read_block` calls `check_replayed` only for a `.Single` block whose first declaration has kind `Quot`. A true poll can refuse a block that source replay would accept. For cancellation and ordinary errors alike, `replay_quotient_run_frame` gives a `ReplayQuotientFrame` at the returned state. Only the terms and environment can change. The terms include any checker writeback, and the environment is unchanged or comes from the `input.env.name("Quot.mk")` call that precedes `check_primitive` for `lift` and `ind`. In the latter case `decoderNamesJournal` applied to `replayQuotNameSteps` preserves the journal invariant and leaves `env.written` unchanged. `ReplayQuotientFrame.rollback` uses `replayMarks_store` and `replayCaches_store` to transport the marks and `RepCachesFailed` with the same packed rows. The frame keeps the transaction and native registries unchanged. Separately, `replay_block_refusal_frame_run` uses the unchanged views to carry the unpacked local map to the refused state.
+
+**Term preservation in recorded mode.** In `EvalPollSimTermFrame.lean`, `checker_infer_sort_term_frame_run` proves the term frame independently of the M4 induction over arbitrary worker modes. Its entry mode `HasRecMode false` requires `native = .Recorded` and `wanted = none` and leaves `probe` and `aborted` unrestricted. At calls into the 147-member evaluator group, the proof supplies `StaticTransferWF` and the member’s `L014InTEUC` facts from `EvalTransferWF`, along with the mode and legal replies. With `strict = false`, `l014_rec_uncond` preserves the mode, terms, environment, context and well-formedness of the store universes for either poll reply. Unchanged terms suffice for `CheckerTermFrame.sameStores`.
+
+For any `CheckerTermFrame keeps`, `engine_quote_term_frame_run` allows an unread suffix. Its mutual induction covers all four quotation members and both results of the recursive loop. The checker theorem takes the consumed segment with empty remainder and composes the frames through inference, sort checking, both diagnostic verdicts and level export, including cancellation. Both theorems return `TermFrameRunPost` with the destination `EvalTransferWF`, relaxed mode, `TermsBackingKept` and `keeps`. Supply the entry `HintBasesUnpacked` from `RepPacked.hintBasesUnpacked` and transport it with `TermsBackingKept.hintBasesUnpacked`. The writes themselves use `term_node_flat_src`, `term_constant_flat_src`, `terms_instantiate_levels_flat_src` and `terms_subst_many_flat_src` with the storage facts from `EvalTransferWF`.
+
+`quotientCheckTypeRunPacked` applies `checker_infer_sort_term_frame_run` twice to the same consumed segment as the physical theorem. `HasRecMode.ofRecordedModeOK` followed by weakening gives the required mode. The `kept` projections for `replayTermLayout` and `replaySupportFrame` give `ReplayTermLayout` and `ReplaySupport`. The first application also supplies `TermsBackingKept`. The proof composes these relations with those from signature construction before calling `replayCheckerPacked`.
+
+**Physical preservation on both verdicts.** In `WorkerPhysWiringP.lean`, `checker_infer_sort_phys_run` follows the generated run without assuming a poll result. `workerInferTerm_physP` covers inference and its diagnostic verdict. If inference succeeds, `workerLevelOfSort_physP` recovers the actual `whnf` call at `Engine.whnf.index` inside `sort_level`. It applies the worker frame to the prefix consumed by that call and passes the legal suffix to the verdict. Reduction can fail, return a sort or return another value, in which case `fail_str_workerPost` covers the “type expected” failure.
+
+On a sort error, `typeExpected_or_noStorage` shows that the checker either keeps the original diagnostic or constructs one without attached storage. Given the incoming `EngineNamesOK`, both paths give `ErrorPhysOK`, as does an inference error. On success `workerExportLevel_physP` carries the frame through level export. Both exits preserve the environment and context, extend the terms by `TermsPrefix` and return `EngineTermsPhysOK`.
+
+The open worker proofs are `engine_infer_worker_phys_runP` and `engine_whnf_worker_phys_runP` for the two evaluator calls, and `engine_quote_worker_phys_runP` and `engine_eval_worker_phys_runP` for diagnostic readback. Diagnostic readback reaches evaluation through the term case of `engine_ty_value_worker_phys_runP`. These dependencies are separate from the two control obligations used to exclude a true poll on acceptance.
+
+**Cancellation inside inference.** The refusal theorem in `EvalPollSimRun.lean` uses the same returning run as the physical and term frames. `EvalPollSimCancel.lean` splits a returning cursor as `q = used ++ rest`. A `TerminalTruePoll used` has only false polls before the first true one and no further poll in the consumed tail. Non-poll replies may follow it in the consumed segment. The unread suffix need only be legal. `infer_cancel_post` and `sort_cancel_post` apply the mutual evaluator argument at `Engine.infer.index` and `Engine.sort_level.index`. Its open step `l014_cancel_member_steps` must cover every member. Each call to `Budget::beat` polls even when `reached` is set (`limits.rs:115–117`), so the return path after cancellation must perform no further heartbeat.
+
+In `checker_infer_sort_cancel_control`, `split_consumed_true_poll` locates the first true poll. During inference, `engine_infer_cancel_control` gives an error and `EngineCancelled`. The diagnostic continuation consumes no further poll, and `checker_refusal_of_infer_cancelled` uses the recorded-mode induction for mode preservation. After successful all-false inference, `checker_sort_poll_in_level_of_sort` excludes level export as the source of the poll. A poll in sort reduction uses `checker_refusal_of_sort_cancelled`. If the first true poll occurs while reporting an inference or sort error, the open `verdict_readback_cancel_control` must handle the diagnostic run from that failed call’s engine and remaining cursor. The required result is an error with the cancellation budget and clear abort flag, preserving recorded mode when present. The final diagnostic may change. In `ModuleImport`, `quotient_type_verdict_packed` invokes the refusal theorem directly. In `DeclareInstallP`, `quotientCheckTypeAcceptedSrc` reaches it through `checker_infer_sort_accepted_replay`. `checker_infer_sort_true_poll_refusal` takes these conclusions from `checker_infer_sort_cancel_control` and the `EvalTransferWF` and `EngineStepFrame` fields of `CheckerTruePollPost` from `checker_infer_sort_step_frame_run`. The physical run theorem needs a physical input and operand bound, and the recorded term frame needs mode and hint premises. None of those premises is available from the general cancellation statement.
+
+**The frame in every mode.** In `EvalPollSimArbitrary.lean`, `ArbL014.l014_teuc_uncond` applies `Body.mutual_spec` to all 147 evaluator members. Given `StaticTransferWF`, each returning run consumes a prefix of its cursor. On legal replies, `L014TEUCSpec` transfers `L014InTEUC` to `L014OutTEUC` without a mode premise. For an engine, `TEUCFrame` keeps the terms, environment and context unchanged and preserves `ArenaWF` for the store’s universe levels and `LevelMapFlatOK` for their map. The rest of the store may change.
+
+The arbitrary-mode and recorded-mode inductions share the traversal of generated bodies in `EvalPollSimRecL014.lean`. At a bind, `mbody_frame_bind` passes the frame and legality of the unread suffix to the continuation. Recursive calls use the induction hypothesis on the returning subrun. In `conv_pis` and `conv_lambdas`, the engine comes from the closure’s third writeback, `back2 c`. For calls outside the group, the proof can project a frame from a companion theorem with no mode premise or use a simulation when `reads_within` excludes `cancelPoll`. In the latter case only the consumed prefix needs `AllFalsePolls`.
+
+The polling callees `heartbeat` and `charge_probe` have direct frame proofs. On a cache miss in on-demand mode, `native_arithmetic` sets `wanted`, stops the budget and calls `heartbeat`. The frame allows these changes and covers either poll reply. `charge_probe_run_frame` handles a heartbeat error directly. After a successful heartbeat it covers a missing probe, failure at zero and the decrement of a positive counter. Whether a true poll forces refusal is a separate control question.
+
+The evaluator calls use `WF.EvalTransferWF.toStatic` and the input level-store and level-map facts, at `Engine.infer.index` and `Engine.sort_level.index`. `checker_infer_sort_run_post` composes their results through the checker wrappers, including verdict extraction and level export. `checker_infer_sort_step_frame_run` instantiates this proof with `checkerArenaGrowthFrame` and `track := false`. It keeps the environment and context and applies `arenaGrowth_prefix` to obtain the term prefix without a recorded-mode premise.
 
 **Snapshot publication.** For a write selected by `ReliedWrite`, identify the bytes in the file bound to the staging path at the successful rename. The DAG load uses that publication event and its bytes. Another writer may rename to the same destination before the first call returns, so the file at return need not contain the first writer's bytes.
+
+**Pool replies.** The module theorems use `Stateful/FlushP.lean`'s pool-reply interface (`BodyRun` over the generated `Leap.Host.Twin.Body.Kernel.*` bodies and `SimpleReplies pureSessionProgram.closures` from starting reply state `rs`, threading `rs'` and preserving the unread suffix `rest`). `Stateful/ModuleFlush.lean` supplies `flush_repM_sim`, `whnf_under_repM_sim`, `infer_under_repM_sim` and `is_def_eq_under_repM_sim`. `Stateful/ModuleCheckpoint.lean` supplies `checkpoint_repM_sim`, `commit_checkpoint_repM_sim` and `commit_artifact_checkpoint_sim`. The writer uses `begin_module_artifact_sim` in `Stateful/ModuleBegin.lean` and `commit_module_inner_for_encode_sim` and `commit_encodes` in `Stateful/ModuleCommit.lean`. The reader uses `import_open_module_artifact_sim`, `import_realizes` and `import_module_artifact_sim` in `Stateful/ModuleOpenImport.lean`. The DAG step is `dag_step_import` in `Stateful/DagSim.lean`. The checkpoint-drawing calls take `hctr : ctr = 0 ∨ ∃ v, (iid, v) ∈ rs.draws ∧ ctr ≤ v.val` alongside `SimpleReplies` and `BodyRun`. Like `PureSim.checkpoint_simP`, `checkpoint_repM_sim`, `begin_module_artifact_sim` and `import_open_module_artifact_sim` expose fresh owners in `rs'.draws`, with `publication.owner.val < module.owner.val` on paired opens. The successful import closes both temporary marks and exposes no owner in the conclusion of `import_realizes`, `import_module_artifact_sim` or `dag_step_import`.
+
+**Incoming handles.** An M6 call allows arbitrary initial `rs.handles`. The module query wrappers pass their `SimpleReplies` directly to `query_simP`. Only the nested flush needs an empty handle list for `flush_with_order_simP` ([rep §4](stateful-layer-rep.md)). For a `HandlesBalanced` body, `poolHandleFrame` in `FlushP` gives `SimpleReplies pureSessionProgram.closures o {rs with handles := []} used {rs' with handles := []}` and `rs'.handles.Perm rs.handles`. Both `flush_repM_sim` and the flush subrun inside `query_simP` use `flush_balanced` for this step.
+
+The balance lemmas `checkpoint_balanced` and `commit_checkpoint_balanced` are proved for their generated bodies (`Host/SessionPoolHandles.lean`), and the five M6 artifact-body balance lemmas (`commit_artifact_checkpoint_balanced`, `open_module_artifact_balanced`, `begin_module_artifact_balanced`, `commit_module_artifact_balanced`, `import_module_artifact_balanced`) are proved in `Stateful/ModuleFlush.lean`.
+
+For an embedded call, split `BodyRun` and `SimpleReplies` from the enclosing execution over the consumed segment. Use the source equation where the replies establish it and prove the rollback frame directly from the generated run where they can diverge. At the DAG boundary (`dag_step_import`), supply `BodyRun` and `SimpleReplies` from the same enclosing activation, input, result, consumed prefix, and reply state.
+
+**Checks inside a module call.** The handle permutation leaves the worker and query proofs of [frame §4.1](stateful-layer-frame.md#41-checker-runs-and-retries) to be supplied by the shared rows. In particular, `module_supplier` supplies the state at entry. The run of each attempt and of any intervening native authorization comes from the same consumed segment. A module-level success cannot supply an all-false poll history for that segment.
+
+#### Checking an inductive declaration in a view
+
+In the fresh inductive branch, `declare_repM_runP` takes the suffix after the duplicate check in `declare_inner`. It passes the legal `inductive::add_typed` subrun and the `finish_package` equation to `inductive_add_typed_repM_runP`. One application of `inductive_checked_block_runP` supplies both verdicts and both view cases. It depends on `check_block_neutral_runP` in [M3 §1.8](stateful-layer-m3-inductive.md#18-the-checked-block-without-the-idle-views). Refusal still requires `check_block_with_store_run_frame` on either result of the continuation. Acceptance and the bridge from the generated subruns to the source checks remain open. For the preceding duplicate check, apply `identical_redeclaration_reads_src` in `IdenticalP`. Use `IdenticalReads.of_repM` in `ModuleDeclare.lean`. Take `levels` and `scope` from `packed.terms.phys`, and `keys` and `names` from `packed.keys.keys.tables`. For `declMap` use `(packed.declsFlat.flatOK fm hfm).1` whenever the declaration map is flat. For `identity` apply `declaration_identity_src` to each legal lookup subrun with this same map backing and `views.identitiesFlatOK` from §5.1. Keep the root guard, copy screen, identical branch, `finish_package`, registration and `transaction_result` in the enclosing proof (`declaration.rs:224-252, 293-296`).
+
+**Supplying the checker.** `BlockInputNeutral.of_repM` takes `RepM` and `KM.Inv` and supplies `BlockInputNeutral` at `k.toK` and `k.effectiveRows`. Use `KM.Inv.base`, `RepM.notFailed`, `partialShape`, `live`, `identityOK`, `caches`, `jobs` and `ContextWellFormed.of_cached`. `RepPacked.storeCore` in `Module.lean` projects the arena facts, the entry backing of each flat map and the unpacked mutable hint bases along with the common physical fields. For `BlockMarksReads`, take the empty declaration holders and zero saved undo from `packed.unleased`. Take the journal, reader indices, transaction link, per-mark `DepUndoAt` and outermost undo from `RepMarksM`. Take the S0 and S7 view reads from `RepViews` as in [frame §4.1](stateful-layer-frame.md#41-checker-runs-and-retries). For `EnvOK` at the captured context, apply `EnvOK.of_live_cached` in `CheckedBlock.lean`. Use the live environment, `RepCaches.cached`, `packed.nameMapFlat.total` and `repM_active_route_total`. The latter proves `SpellingRouteTotal` from the local map, owner lookups and the current closure read. The inactive proof `freezeRouteTotal` requires `current = none`. Reestablish the captured invariant after each insertion that refreshes the context.
+
+Use `RepViews.effectiveForward` and `effectiveBackward` for the whole table, including masks. For `rowsSafe` use `KM.inv_effectiveRows_safe_eq`. For `rowNames`, `maskRow` preserves each name, so membership agrees with `allRows k.toK.entries` even for flagged rows. To supply `BlockInputNeutral.strLitSafe`, locate the entry of each safe row containing a string literal. `KM.Inv.strLitSafe` gives every support name in the logical prefix strictly before that entry. Extend membership to `logical k.toK.entries`. The visibility fact there concerns the earlier owner. For new rows the run must establish visibility in the current view. Nested checking also needs the type references below. Visibility of the referenced declarations alone leaves their safety undecided.
+
+**Safe references at a prefix.** The field `RepM.prefixSafeRowRefs` has the following obligation `PrefixSafeRowRefs es` for `es = k.toK.entries`. For every `es[i]? = some e`, put `p = es.take (i + 1)`. If `∃ a ∈ p, a.checked = false`, take each former or constructor row `r ∈ e.rows` with both `unsafeFlag` and `partialFlag` false. Whenever `OpenTerm.toClosedDExpr r.type.toOpen = some t`, every `n ∈ Model.DExpr.constNames t` must name a row of `Model.logical p`. Including the entry itself allows references within its block.
+
+Apply `RepM.safeRowRefs_logical` to supply `SafeRowRefs (Model.logical es)`. Its proof locates the entry of each such row in the logical list. For a prefix containing an unchecked entry, apply the field. Otherwise restrict `KM.Inv.base` to `p` with `Model.inv_take_marks` and an empty mark list. Since `checkedPrefix p = p`, `Model.sound_of_inv` gives a `Pred` with rows `logical p`. Apply `Model.rowRefsClosed_of_pred` with the restricted invariant's `rows`. Both flags are clear, so `r ∈ logical p`. `toClosedDExpr_constNames_mem_mentions` puts every `constNames` member of the converted type in `r.type.mentions`, hence in `r.refs`. In either case extend membership from `logical p` to `logical es` and read both flags from the filter.
+
+The preservation proof splits by the effect on entries.
+
+- Taking a prefix preserves each retained cut. Rollback from a poisoned state can instead use `RepMarksModelM.markChecked` at the restored cut, including the publication mark on a refused module commit. This requires no new field on `RepMFailed`.
+- Initialization is empty. Flush sets every checked flag. A successful import appends only checked entries to the flushed receiver (`Model.Realized`), so the condition holds for every installed list in `import_realizes`. The writer certificate checks the exporting module's entries. It need not check every entry of the writer. Closing a view, masking and restoring partial definitions, freeze, thaw and bootstrap preserve the property through unchanged entries or the corresponding flush and cut. Use `RepFrozen.producerRep` on thaw and the represented writer on bootstrap.
+- A local declaration can append after an unchecked entry. Earlier cuts are unchanged. Deferred and other non-inductive entries add no former or constructor, and `BlockUnsafeLayout` sets every new row's unsafe flag. For a safe inductive entry apply the returned `SafeRowRefs` at the extended logical table to the new entry's rows. That table is exactly their cut. This supplies the new cut without a host for the unchecked prefix.
+
+**From acceptance to registration.** Keep the denoted block, spellings `sp`, raw rows paired with `rs`, fresh names and extended table from `inductive_checked_block_runP`. Use `BlockResolutionWitness` at that same block, `sp` and `rs`. Apply `RowsOf`, `Checks` and the safe block's `RefsInCone` to `KM.Step.declareNow`. The lemma `declareViewOK_of_block_resolution` proves `DeclareViewOK` from the outer root guard, arena growth, the layout and the actual resolution and dependency witnesses. Each spelling must be fixed, spelled, present and visible in the old prefix. Each declaration mention and row reference must be visible there or name a new row. For each literal demand of a new safe row prove safe support in that prefix and current visibility, including memo hits. `DepClosed` uses `Declared`, a successful `get_dependency`, for constant reads. `LiteralAdmission` gives only `Spelled` for literal support. Use the actual literal checks and preserved support facts to bridge that difference. No quotient member is installed by this arm.
+
+Recover the ordered handles from the enclosing `Declaration::names` call (`declaration.rs:137–155`). `declaration_inductive_names` in `Check/ModuleRegistration.lean` gives each former followed by its constructors, and the separate list of primary types. Use `DenotesInductiveBlock` and both layouts of `BlockRows` to align the signatures with `rs`. Transport name denotations along `ArenasExtend` and apply `DenotesName.inj` to the `Forall₂` pairing at the output. Interleave the former and constructor handles by the family counts in `wireRows`. A permutation alone cannot identify the row at a wire index.
+
+**Active view.** Freshness of the installed rows gives absence of every submitted name by `inductive_names_fresh`. On a root input, `root_declaration_in_module` turns the successful root guard into a current view. With `RepViews.viewMatch` this gives `k.isRoot = true → k.view.isSome`. After `finish_package`, the packed state and unchanged views supply `RegisterBacking`. The wrapper applies `register_installed_src` to the actual registration subrun with its legal replies.
+
+`register_checked_inductive_block` takes the resulting equation and checked table. The other registration lemma `register_checked_block` requires `types.val = []`, excludes recursor rows and assumes `entry.wireRows = entry.rows`. For inductives, `inductive_register_installed_trace` uses `register_primary_recursors` to append each type’s `rec` handle. It reads the nested count from the first installed former and uses `register_auxiliary_recursors` to append that type’s `rec_i` handles in increasing order for `1 ≤ i ≤ nested` (`parse/views.rs:1016–1037`).
+
+`inductive_rowsOf_structure` gives the indexed recursor names and kinds for both layouts, using `Model.blockLayoutPos_recNames` for a safe block. `Layered.Session.rec_utf8` in `Session/Spelling.lean` identifies the primary suffix. `aux_recursor_str_eq` uses `Layered.Check.digit_table` to identify the decimal digits of each auxiliary index. `primaryRecursorNames_facts` and `auxiliaryRecursorNames_facts` carry packing and name denotations through each `str_name` call. `inductive_wireRows_names` gives the names in wire order. The proof pairs the installed handles with those rows position by position, then uses `DenotesName.inj` to show that the handles are a permutation of the raw row keys.
+
+`register_installed_rows` gives the registration steps for this list (`parse/views.rs:1038–1052`). The copy screen covers the submitted names. For a generated recursor, `inductive_register_trace` also handles an unminted key whose parent has a minted display. Once the parent’s copy route is installed, `str_name` on that display with the same suffix supplies the recursor’s display. `inductive_block_routes` tracks the resulting lookups. The proof carries the owner updates, the context refresh on a changed route and, for a native module, the ordered handles appended to `installed_blocks`. The model entry records `k.view.map (·.module)`.
+
+`BlockFrame` keeps the fingerprint cache through the checked block. The count update and registration also preserve the cache. `Layered.Check.declaration_identity_of_fresh_keys` compares the block entry with the registered output. Fresh handles had neither a declaration nor an owner at entry by freshness and `RepViews.ownerSupport`. Other handles retain their declaration and owner, and the base and identity columns are unchanged. `FingerprintsAgree.of_arenaExtends` combines this identity result with the arena reads, and `FingerprintsValidFor.mono` transports validity to the output. `register_block_keeps_mark_views` preserves the saved views as the installed list grows.
+
+For masked partial definitions, carry `RepViews.maskedDeclOK` across arena growth. Apply `MaskedDeclOK.mono_lits`. It only requires spelling preservation for `strLitNames`, which includes `natLitNames`. For each old spelling, recover the slot text from the entry `NameTablesOK`. Transport that cell and `NameKeyDenotes` along the arena prefixes. Apply `strLit_fixed` and the output `NameKeysOK.spelling` to recover the name lookup, then `EnvRows.map` and retention of old rows for the declaration lookup.
+
+For `RepViews.declarationCounts`, apply the count clause of `inductive_checked_block_runP` at the input declaration length. Given room, `mapLen` on declarations increases by the length of the fresh raw row list, including generated recursors. The pairing with `rs` gives the same increment in the model. The lemma `effectiveRows_room_at_output_names` proves that the sum fits in a `Usize` by counting distinct old and new handles in the output name arena. Newly generated keys may exceed the entry bound. Transport the bounds on old handles by arena growth and read the new bounds from `RepStoreCore.envNames` at the new table hits. Freshness makes the two sets disjoint, and the new handles are pairwise distinct.
+
+**Inactive view.** When `k.view = none`, the root implication excludes a root input. The wrapper skips registration. `inductive_add_typed_repM_runP` appends a checked, unowned entry by `KM.Step.declareNow`. The two declaration counts use the same increment. The owner count is unchanged and at most the old declaration count. Since `inductive_rowsOf_no_quotient_and_nonempty` gives a nonempty block, the new declaration count strictly exceeds the owner count.
+
+`append_inactive_block_views_grow` transports old row, artifact and routing witnesses forward through the extended arenas. It uses `DisplayNameProof.artifactMatches_grow` for installed artifacts and identifies name denotations by functionality at the output. The inactive view has no masked rows. The block adds no quotient member. `prefixSafeRowRefs_append_inductive` gives the new prefix property. Together with the jobs and identities at the extended entry list, these facts supply the successful `RepM`.
+
+**Packed storage on both exits.** `RepPacked.of_blockPackedFrame` rebuilds `RepPacked` from the entry invariant, `BlockPackedFrame`, `BlockFrame` and the output `RepStoreCore` at the returned table. On refusal take the table and the witnesses of the old rows together from `NeutralFailCore.table`. The ten output arena invariants give the length bounds and base backing. Transport the UTF-8 facts, hint index, hint chains and `ExtendingBaseOK` through `BlockPackedFrame`. The unchanged views keep `OwnerMapOK`.
+
+For the four maps, equality of flat parts preserves the flat lookup rules. `FlatMapOK.of_flat_eq` also needs totality at the output. Use `EnvRows.map` for declarations and `levelMapOfSameFlat` for levels. Repeat the latter argument for the name and interner maps, restricting interner queries to `NameKeyHashable`. A local hit or tombstone answers directly. When the query reaches a flat table, use its first matching entry or its absence rule.
+
+**Refusal and checkpoints.** `RepMarksM.of_block_frame_fail` keeps the entry list and sets the model failure flag. `RepMarksM.of_block_frame_accept` appends one checked entry and retains the prefix at each saved cut. Extend the saved term and name chains by transitivity with the two prefixes in `ArenasExtend`. Use the ten arena and four map flat equalities with the packed hint equality to transport `SingleBaseImage` for the live input and each saved image. `TermsBackingKept` preserves `base_len` and `hints.packed`. Use `BlockMarksKept` for `base_verdicts` and `threads`, and `BlockFrame` for the view and root fields. Recover the journal, reader indices, transaction link, `DepUndoAt` for every mark and the empty outermost undo from the output `BlockMarksReads`. The transaction link supplies the active-transaction premise of `depUndoAt_check_dependencies` for each open mark. With no marks, `check_dependencies_rep_fields` preserves the empty log. On refusal or cancellation preserve denoting witnesses for all old effective rows, allowing extra physical rows. Transport routing bounds by name growth and the unchanged maps. The lemma `inductive_add_typed_repM_refusal` takes the neutral refusal and packed frame, together with the `finish_package` and `transaction_result` equations. It recovers `RepMFailed` after poisoning for either view state. `inductive_add_typed_repM_runP` takes these facts from the refusal clause of the same checked-block run and skips registration. The model step `declareRefused` permits any declaration, so the witness `.inductive 0 []` says nothing about the submitted block. `ModelEventSimM6` checks only the state change on this error. A refusal by `root_declaration` precedes that call and leaves the represented input unpoisoned.
 
 #### Source lemmas for the writer, receiver and snapshot proofs
 
 | Step | Source call and reusable result | Obligation at the model boundary |
 |---|---|---|
-| W, section bytes | Apply `encode_assembly` to the successful artifact encode. Supply the text, quotient-payload and directory guards to `SectionAssembly.decoded`. It returns one `SectionRecords` with the exact `decodeSection` equation, manifest dependencies, table sources, directory addresses and ordered payload sources. The proofs descend through the manifest, table, directory, term and payload writers. | Prove `decodeASection records = some σ` using self-slot name, level and term references. Resolve each declaration operand against its actual local or sparse import row. Use the pre-publication row denotations to prove the row, block, freshness and recursor-parent clauses of `SectionOf`. The two decoder equations compose by the definition of `Encodes`. |
+| W, section bytes | `encode_assembly` gives the declaration order of the captured blocks. With distinct handles, `encode_assembly_seeded` supplies the local references, initial encoder state, block writes and byte assembly. The proof follows the manifest, table, directory, term and payload writers to establish `ModuleWire.decodeSection` on those bytes. | `artifact_encode_sim_strong` combines that equation with the name, level, term and block decodes in `Model.decodeASection` to prove `Model.Encodes`. It resolves operands against the local and sparse import rows and uses the pre-publication denotations to prove the row, block, freshness, recursor-parent and identity clauses of `Model.SectionOf`. |
 | R, section bytes | Use `read_tables_decoded`, `directory_placement`, `resolve_fields`, and the ordered term and payload reads at their actual reader cursors. The manifest, structural table, directory, term and block loops each hand the unread suffix to the next loop. Determinism identifies the records with those decoded by W. | Instantiate the records with the receiver's handles. Use the mapped declaration lookup in both directions, preserve the other tables and views across each loop, and record each fresh declaration's address and denotation. Recursor rules use the decoded right-hand-side term and constructor reference. |
 | R and V, installing rows | Use `single_block_calls` at a singleton group, `block_publication_calls` for the publication steps and the unchanged reader cursor, and the per-call view and input frames. Induct on the concrete registration sequence in `OwnerRegistrations.journal`, using `owner_journal_insert` at each write. Use the begin, commit and rollback lemmas at the surrounding checkpoint operations. Close a successful writer's inner checkpoint with the row and registry frames at the actual close. | Derive the frame for the concrete reply taken at each host operation. Carry the saved mask, outer publication mark and old/new row alternatives through `OpenImportInv` for both session and root importers. The scoped spelling and closure lemmas apply where all required declarations have owners. A failed replay uses its own rollback argument above. |
-| I, bootstrap image | Prove the registry layout and use `encode_bootstrap_registry_of_parts`. Instantiate `fresh_writer_decodes_of_sections` or `extending_writer_decodes_of_sections` at the emitted registry bytes and the actual base-image reply. The fresh proof assembles the individual sections; both branch assemblies export `WriterSectionsAgree` (eight section counts — the six term arenas plus `LEVELS` and `NAMES` — per-slot reads for the six term arenas, and exact `BOOTSTRAP` bytes; `WriterRowsWith` supplies the decoded `LEVELS` and `NAMES` rows). The extending proof needs the earlier image's base and table invariants for the copied prefix and the locally written suffix. | Use `StorageBase` for the base lookups. For a declaration map with `flat = none`, `writerInputOK_of_rows` supplies the writer's input condition from `EnvRows`. For a base with no flat backing, `provAt_of_none` supplies its provenance condition. Supply `repM_writer_inputs`, `repM_bootstrap_views`, the file-sink law and the accepted loader's directory checks (`dirChecks_of_loadDirectory`). Combine the two branch results with the registry decode for `WriteBootstrapDecodes` (carrying `decodeProjection`, `DerivedAgree`, `EncoderTablesOK`, `WriterRowsWith`, `WriterSectionsAgree`, and `BootstrapRegistryOf`) and apply `bootstrap_encode_sim_of_decodes` to obtain `ImageEncodesInput`. |
+| I, bootstrap image | The registry proof applies `encodeBootstrapLayoutSpec` directly. For the emitted registry bytes and the actual base-image replies, `writeBootstrapDecodes_proved` dispatches to `freshWriterDecodes_proved` or `extendingWriterDecodes_proved`. Each branch applies its section proofs directly and gives `WriterSectionsAgree` (eight section counts — the six term arenas plus `LEVELS` and `NAMES` — per-slot reads for the six term arenas, and exact `BOOTSTRAP` bytes; `WriterRowsWith` supplies the decoded `LEVELS` and `NAMES` rows). The extending proof needs the earlier image's base and table invariants for the copied prefix and the locally written suffix. | Use `StorageBase` for the base lookups. For a declaration map with `flat = none`, `writerInputOK_of_rows` supplies the writer's input condition from `EnvRows`. For a base with no flat backing, `provAt_of_none` supplies its provenance condition. The generic `WriteBootstrapDecodes` result includes `decodeProjection`, `DerivedAgree`, `EncoderTablesOK`, `WriterRowsWith`, `WriterSectionsAgree` and `BootstrapRegistryOf`. To obtain `ImageEncodesInput`, `snapshot_encode_sim` applies `writeBootstrapDecodes_proved` with the sorting laws, `repM_writer_inputs`, `repM_bootstrap_views`, `byteBuf_sinkFollows` and the accepted loader’s directory checks (`dirChecks_of_loadDirectory`). |
 
 For local wire and placement facts, use the hypotheses supplied by the actual writer or receiver call. The DAG induction in §4.2 supplies the producing run for an imported section. It also supplies the earlier certified image for an extending snapshot. This keeps the physical reader and writer facts usable without an assumption about externally supplied artifacts.
 
@@ -1304,10 +855,18 @@ Paths are under `kernel/verification/refinement/`.
 | Lemma D and the soundness of an import | `theory/Model/Module/{Corresp, ImportSound, Dag}.lean` | 4.2 |
 | Source lemmas of the artifact writer and reader | `layered/Layered/Check/Module*.lean` | 3.2, and the source-lemma table of 5.2 |
 | Source lemmas of the image writer and loader | `layered/Layered/Check/Writer*.lean`, `src/LeapRefinement/Image/` | 3.3, and the source-lemma table of 5.2 |
-| Simulation of views, module calls, snapshots, `freeze` and `thaw` | `layered/Layered/Stateful/{Module, ModuleImport}.lean` | 5 |
+| Simulation of views, module calls, snapshots, `freeze` and `thaw` | `layered/Layered/Stateful/{Module, ModuleImport, ModuleReplayTransfer, ModuleOpenImport}.lean` | 5 |
 | The multi-process theorem | `layered/Layered/Stateful/{DagTypes, DagSim, DagHost}.lean`, `layered/Layered/Host/PureM6.lean` | 4 |
 
-The fine-grained extraction contains the page-cache bodies. The simple host represents calls to seven of them as reply sites in `src/LeapRefinement/Statement/PureHost.lean`. `pagesNew` fixes the image and length. `pagesGet` requires the extracted `decode_uncached` core to return the same element on a legal reply cursor and consume that cursor. `pagesTrim`, `pagesShare` and `pagesRenewed` preserve the image and length. `pagesBytes` and `pagesIsShared` permit any result of their respective types.
+The fine-grained extraction contains the page-cache bodies. The simple host represents calls to seven of them as reply sites in `src/LeapRefinement/Statement/PureHost.lean`. `pagesNew` fixes the image, length and cache layout. A legal `pagesGet` reply agrees with the successful source decode at the requested index. `pagesTrim`, `pagesShare` and `pagesRenewed` preserve the corresponding `SamePages` relation. `pagesBytes` and `pagesIsShared` permit any result of their respective types.
+
+For a returning trim, `FinePages.pagesTrim_rule` uses the exclusive-borrow rule to prove `SamePages` for the returned handle. The handle keeps the same image and length. If the original cache satisfies `CacheLayoutOK`, so does the returned cache. Given `PagesReadOK` for the original, `PagesReadOK.of_same` and `PagesReadOK.get` therefore give the same decoded record at each in-range index. `BaseSamePages.flatBaseOK` transports base reads once the other base fields agree. A legal simple `pagesGet` reply gives that record by `pagesGet_decode`. The replay argument in §8.1 supplies legality for a fine read.
+
+**Releasing memory with open marks.** `transaction_ready` checks the failure flag. A poisoned input or nonempty jobs give an error with the input unchanged. Keep the corresponding failed or live representation and its ghost. On success follow the store releases, the counting pass of `Budget::visit_input` and the second pass if reclaimable bytes exceed the available budget. Preserve represented reads and lookups, `RepM` and the input’s meaning. `takeRelease` only returns and clears the release flag.
+
+Trimming can replace the page handles in the flat bases of `decls`, `name_map` and `name_intern`. `EnvJournaled` requires each checkpoint’s three flat bases to equal the current ones. For every saved mark, put the resulting three bases into both `e0` and `inpC.env` so that `MarkOKM.agrees` still holds. Preserve the mark’s own overlays, lengths, undo logs, rows and arenas. The snapshots used by `mapSnap` depend only on overlay and length. Use `MapSamePages.flatMapOK` on each saved map to transport lookups and validity, and use image equality to preserve `savedBaseImage`. Reestablish the saved physical, view, identity and holder facts at the original depth. The term and name prefix chains compare arena values. The visit leaves the views and packed hints alone.
+
+Preserve length and, at every position, checkpoint, token identifier and `meaningOfInput`. These transport `HostTokensM6OK` and `MarksMatchTranscriptM6` for both session and paired module marks. Use the actual post-call representation in `HostSimM6`. A later rollback uses the refreshed journal and the saved environment agreement in `packedRollbackCore` to recover the original lookups. Keep the remaining marks aligned after rollback or commit.
 
 The module model for this route is in `theory/Model/Module/`. Its end-theorem files also reach `ModuleTheory.HeadTransport` through `layered/Layered/Check/SigsEmbSyntax.lean`. This is their only import from `theory/ModuleTheory/` in the transitive closure. The closure contains no module from `theory/ImageTheory/`.
 
@@ -1320,8 +879,45 @@ The module model for this route is in `theory/Model/Module/`. Its end-theorem fi
 | **M6a. The model and the tree-level theory** | `KM`, `MaskedDef`, the steps, `KM.Inv`, `effectiveRows_safe_eq`, M1 (`cone_in_closure`), M2 (`checks_rename`), M3 (`rowsOf_rename`, per declaration kind, `BlockLayout` included), `ASection`, `Encodes`, `SectionOf`, `Realized`, Lemma D (`deps_correspond`). |
 | **M6b. Artifact and snapshot codecs** | The artifact writer W and reader R. The flat image: its sections and record decoders, the fresh branch and the branch that extends a shared base image, the bootstrap registry, the packed storage (`OwnerMap`, the mapped artifact rows, the dense index and hash slots), and the staged file. |
 | **M6c. Simulation of views, module calls and snapshots** | `RepViews`, `RepPacked`, `RepFrozen`; the calls of milestones 3 and 4 with an active view and a packed store; the naming and root calls; the artifact calls; the snapshot calls, `freeze` and `thaw`. |
-| **M6d. The multi-process assembly** | `Model.DagSite`, `DagWiring`, `HasBlake3CollisionM6`, `ReadableDag`, `acceptedDag`, `DepClosedM6`, `InventoryModeledM6`, `CertReg`, the readability of the family's handles, `dag_trace_sim`, `kernel_sound_dag`. |
+| **M6d. The multi-process assembly** | `Model.DagSite`, `DagWiring`, `HasBlake3CollisionM6`, `ReadableDag`, `acceptedDag`, `DepClosedM6`, `CertReg`, the readability of the family's handles, `dag_trace_sim`, `kernel_sound_dag`. The separate release check must establish `InventoryModeledM6` (§1). |
 
-For M6d, layer (A) carries the §4.2 induction over the per-process simple runs in `SimpleSystem.RunsOf`. Layer (B) must supply those runs from the concurrent executions, including the publication facts for the snapshot writes on which a load relies; the replies at `arcStrongCount` and `arcPtrEqImage` come from the per-return rows of the fine host's reference-count group (`Arc::strong_count`: `1 ≤ reply`; `Arc::ptr_eq`: `reply = true → a = b`), which (B) obtains from `WellBehavedHost`. The end statement follows by composition.
+For M6d, layer (A) applies `pure_kernel_sound_multi_process` to the family of simple runs over the same wiring `W` (§4.2). Layer (B) supplies each run. In `DagSim.lean`, `runsM6_to_simpleSystem W hruns` specializes `runsM6_to_simpleHost` at `ReliedWrite W k` for each process `k`. The latter unpacks `RunsM6` and applies `execToConcurrentM6_to_simpleHost` in [M6Refinement.lean](../../kernel/verification/refinement/layered/Layered/Host/M6Refinement.lean). The public theorem still uses `host` for non-vacuity and the standard-library laws.
+
+**Return order.** `execToConcurrentM6_runsOf_of_steps` folds the calls in the order of their `leaveABI` events. Between calls, `hostObsM6_apply_afterCallerOps` accounts for the caller’s drops. At each return, `execToConcurrentM6_simpleStep` takes the argument and writeback from the retained frame. `m6CoarseCursor` gives a complete evaluation of `m6CoarseBody` with that result and writeback, and a realization of the same cursor by `Twin.fineOp` on the activation’s replies up to the return. The step prepends this call’s draws in reverse order to `m6DrawsBefore`.
+
+**Pool handles.** For entries other than `writeBootstrap`, `m6_coarseEntry_handlesBalanced` gives a sequence of pool steps from the empty list back to the empty list. The session cases use `coarseEntry_handlesBalanced`. Beginning an artifact uses `checkpoint_balanced`, committing uses `commit_checkpoint_balanced` and importing uses both. Both cursor walks maintain an `M6LiveHandle` for each outstanding handle and work item. It records the activation’s path to the submission, the result channel and the later handle mutex. On success `m6CheckersRun_replyOK` proves freshness by `m6Handle_cells_ne` because every live mutex predates the new allocation. A failed submission leaves the list unchanged. At a wait, `m6NonDraw_step` uses the handle permutation to select the matching witness and retains the others.
+
+**Which work returned.** The session and M6 proofs share `PoolCellTrace` in `SessionPoolCells.lean`. For M6, `m6ToPoolCellTrace` derives the cell steps from the process replay and uses the pinned code to exclude locking or unlocking a handle mutex and cloning a result sender. On a successful wait, `m6WaitOk_workRun` identifies the receiver inside the mutex, including the poisoned case. It traces the received result to the worker’s send and the worker’s task to its submission. The unique result channel allocation fixes the submission point. The caller’s execution there identifies the work recorded in the live handle. The worker prefix through the send suffices, even if the worker stays in its loop. `m6_handleWait_replyOK` uses the resulting `workRun` and its replies with unchanged draws, no handles and no file state. The proof of the replies still depends on page reads (§8.1).
+
+**Draws.** `m6CallDraws` collects successful draws on the caller’s lane between the matching ABI entry and return, in log order. It is empty for a call without a target input. The activation stack and the bounds on reachable sites identify the draw’s parent as the caller’s ticket and show that the call has exclusive access to its input. This excludes draws on every `writeBootstrap` exit (`m6_writeBootstrap_noDraws`). For a targeted call, `m6_fineDraws_cursorFor` identifies the fine cursor’s draws with `m6CallDraws`.
+
+For draw `m` of the call returning at position `j`, `m6_callDraws_fresh` proves `FreshDraw` against `((m6CallDraws σ j).take m).reverse ++ m6DrawsBefore σ k`, where `k` counts earlier returns. `Run.toDrawTrace` and `m6ToDrawTrace` specialize the shared `DrawTrace` to the session run and the M6 process replay. Each uses the activation and draw steps from the same log. For M6, `DrawTrace.returned_owner_pos` and `DrawTrace.returned_owners_ne` use the resulting `DrawReplay` to prove that owners are positive and distinct. Strict increase for the same input follows from the order of the draws’ linearizations within one activation and from exclusive access across calls. Two calls drawing for the same input cannot overlap, so the earlier one returns before the later one enters. Calls on different inputs need no such ordering.
+
+**Publication.** An error or an unrelied write uses `SimpleStepM6.writeBootstrapUnrelied` and leaves the simple state and draws unchanged. For an unrelied success, `writeBootstrap_ok_quiescent` gives a clear failure flag and an empty job list. A relied success uses `SimpleStepM6.intro`. Given the complete coarse evaluation, its fine realization and `RenamedContentM6` with staging protection, `m6_writeBootstrap_relied_replies` derives file discipline from the pinned code by `m6Code_fileDisciplined` and recovers the `.Ok ()` writeback from the leave step of `σ.replay`. The proof of `WriteBootstrapPublication.writeBootstrap_relied_replies` tracks staging, writes and rename to identify the event’s bytes. Its page callback uses `m6_pagesGet_replyOK` on the caller’s log segment (§8.1). The resulting `SimpleReplies` ends with publication `some (bytes.map u8OfUInt8)` (§4.1).
+
+The `arcStrongCount` and `arcPtrEqImage` rules permit every reply value. Their fine sites remain a separate extraction obligation ([plan §4.1](stateful-layer-plan.md)).
+
+### 8.1 Page reads of a created cache (layer (B))
+
+A mapped load creates caches with `Pages.new`. When the shared page bytes exceed the budget, `freeze_within` renews the frozen base’s caches over the same image. Thaw shares the base’s handles. `Pages.share` clones the `Arc`. The session proof in `SessionPages.lean` excludes super-cell allocation and hence realized page reads (`Run.noSuperAlloc`, `Run.realized_noPagesGet`). M6 allows allocation, so it proves that every returned element decodes from the image of the cache passed to the read.
+
+**Cell identities.** In `PageCacheCells.lean`, `PageTags` grows monotonically with fresh cell identifiers. A residents mutex carries `(k, img)`, a super cell carries `(k, img, si)` and a page cell carries `(k, img, pg)`. For `CacheTagged tags c`, the residents handle must have a tag for `c.image`. Each present `c.cache.val[si]` must have a super tag for that image and index. The kind is existential for each handle. `PageCellsInv` ties the tag to the actual kind of each allocated cell and excludes tags at or above `nextId`. In an initialized super cell, each present handle at offset `j` points to a page tagged with index `si * 64 + j`.
+
+**Page contents.** For an initialized page, `DecodedPageOK k img pg vals` certifies each `vals.val[j]? = some x` by an `idx : Usize` with `idx.val = (pg * 64) % (Usize.max + 1) + j` and `k.record.decode img idx = ok x`. The loop end in `decode_page` uses wrapping addition, so the last page can be empty. At a successful read of `i`, `decodedPageOK_get` eliminates the modulus because `(i.val / 64) * 64 ≤ i.val ≤ Usize.max`. Indexing at remainder `i.val % 64` then recovers the decoder result at exactly `i`.
+
+**Values and replay.** `Body.RelOK` transports `PagesValid tags` through the generated entries and closures in `TwinPagesRel.lean` and the fine operations in `PageCacheOps.lean`. Starting at `ProcessStart`, `PageReplayInv.of_replay` inducts over `BoundaryReplay` in `PageCacheReplies.lean`. It preserves the cell invariant, residents-mutex ownership, valid FIFO messages and the public state required by `PagesABI`. For each live ABI, catch, worker or initializer frame, `actHist` and `stackOK` relate its cursor to the saved entry and allocations. The log invariant records `ReplyPageOK` at each `returnSite`.
+
+At `onceLockInit`, `BracketStep` identifies the completed initializer child and `CellEffect` gives the empty cell. During `trim`, `onceLockGetMut`, `take` and `onceLockGetMutBack` empty a page slot and preserve the handle’s tag on writeback. Normal unlock restores `ResidentsParkedOK` for values a decoder can retrieve. Unwinding poisons the mutex, so `resInv` requires this property only when `cell.poisoned = false`. A poisoned lock gives no parked hit. On a `.page` return, including a hit or a lost initialization race, `SiteEffect` identifies the occupied cell. The initializer frame’s entry tag ties it to the requested kind, image and page. The cell invariant supplies the decoded values recorded in the log.
+
+**The M6 instance.** `m6PagesABI` in `M6Refinement.lean` uses `m6HostStateOK` over both `inputs` and `frozens`. It reuses `sessionArgsOK`, `sessionRetOK` and `sessionEntry_relOK` from `SessionPagesABI.lean`. `TwinPagesRel` and `m6Entry_sameHistories` cover all twelve further arms. A successful freeze stores the new frozen handle, while refusal retains the updated input.
+
+**Reading activation.** `m6_pagesGet_replyOK` applies `pagesGet_replyOK_of_replay` with the cursor equation `cursorFor owner (log.take p_end) = cursorFor owner (log.take p_start) ++ pre_op`. For a returning fine read of `(p, i)` consuming exactly `pre_op`, `pagesGet_eval` gives the two replies in order.
+
+1. `⟨.onceLockGetOrInit k .super, (ol, (si, p.cache)), sub, t₁⟩`
+2. `⟨.onceLockGetOrInit k .page, (ol1, (p.cache, page)), values, t₂⟩`
+
+Here `page.val = i.val / 64`, `rem.val = i.val % 64` and `Slice.index_usize values rem = ok reply`. Even on a hit, `takeReply_ok_iff` matches the entire argument `(ol1, (p.cache, page))`. The page reply belongs to the owner’s cursor on the full log by `List.mem_of_mem_take`. This needs no ordering or length hypothesis on the two cuts. Apply `inv.cursorPageOK owner`, then `decodedPageOK_get` and `decodedPageOK_replyOK` to obtain `ReplyOK.pagesGet` with the empty decoder cursor (`SimpleReplies.nil`) and unchanged reply state.
+
+**Four uses.** Direct reads in `m6NonDraw_step`, caught runs in `m6_catchWorker_replyOK` and successful waits in `m6WaitOk_workRun` under `m6_handleWait_replyOK` use `Body.eval_truncate` and `cursorFor_advance` on the corresponding caller, catch child or worker activation. A worker can itself enter a catch. On `waitLost` and `catchErr`, replay still accounts for the executed prefix without requiring a successful child run. For publication, `m6_writeBootstrap_relied_replies` splits the log segment and applies `cursorFor_append_eq` for the callback in §8.
 
 M6a uses the model from milestones 1a to 1c and the wire decoder named in §7. M6b to M6d rest on the pinned extraction and on milestones 2 to 5. The state of each step is in [stateful-layer-plan.md](stateful-layer-plan.md) §4, row 6.

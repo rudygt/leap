@@ -1,5 +1,5 @@
 """Compare the 8-core span (span.py) and peak memory (the build cgroup's peak anonymous memory) of guard closures and full
-projects, as validation and its bisector do. Per-module instructions and peak PSS are diagnostics."""
+projects, as validation and its bisector do. Per-module instructions and peak memory are diagnostics."""
 from dataclasses import dataclass
 import json
 import subprocess, sys

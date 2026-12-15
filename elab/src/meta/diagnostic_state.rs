@@ -95,6 +95,33 @@ impl Rollback {
     }
 }
 
+impl Meta {
+    pub(super) fn tactic_owner(&self) -> usize {
+        self.tactic_owners.last().map_or(0, |&(_, owner)| owner)
+    }
+
+    /// The initial declaration is owner zero. A nested declaration is named by the
+    /// position of its first range, even if its parent has allocated nothing yet.
+    pub(crate) fn enter_tactic_scope(&mut self) -> usize {
+        let outer = self.tactic_owner();
+        self.tactic_owners.push((self.mvars.len() as u32, self.tactic_owners.len() + 1));
+        outer
+    }
+
+    pub(crate) fn leave_tactic_scope(&mut self, outer: usize) {
+        self.tactic_owners.push((self.mvars.len() as u32, outer));
+    }
+
+    fn tactic_start(&self, owner: usize) -> u32 {
+        if owner == 0 { 0 } else { self.tactic_owners[owner - 1].0 }
+    }
+
+    fn tactic_owns(&self, owner: usize, i: u32) -> bool {
+        let end = self.tactic_owners.partition_point(|&(start, _)| start <= i);
+        self.tactic_owners[..end].last().map_or(0, |&(_, id)| id) == owner
+    }
+}
+
 impl Version {
     pub(super) fn trail_position(&self) -> usize {
         self.0.trail
@@ -146,11 +173,11 @@ impl Version {
         Indexed { from, branches, history }
     }
 
-    /// Local-bearing expression metavariable assignments active at this version, below `limit`.
+    /// Local-bearing expression metavariable assignments owned by the declaration at this version.
     /// Maintained lazily along the trail so elaboration pays nothing when no tactic info is projected,
     /// and kept incrementally synced across trail mutations and rollbacks so adjacent live conversions
     /// preserve structural sharing of the `im::OrdMap`.
-    pub(super) fn fvar_assignments(&self, m: &Meta, history: &mut History, limit: u32) -> im::OrdMap<u32, Expr> {
+    pub(super) fn fvar_assignments(&self, m: &Meta, history: &mut History, owner: usize, limit: u32) -> im::OrdMap<u32, Expr> {
         let mut cursor = self;
         let mut branches = smallvec::SmallVec::<[&Branch; 4]>::new();
         while let Some(branch) = cursor.0.branch.get() {
@@ -160,7 +187,10 @@ impl Version {
         let from = cursor.0.trail;
         history.sync(m);
         let ex = &m.st.ex;
-        let fvars = history.fvars.get_or_insert_with(|| FVarHistory::new(m));
+        if history.fvars.as_ref().is_some_and(|h| h.owner != owner) {
+            history.fvars = None;
+        }
+        let fvars = history.fvars.get_or_insert_with(|| FVarHistory::new(m, owner));
         while fvars.cursor > 0 && fvars.log[fvars.cursor - 1].pos >= from {
             fvars.cursor -= 1;
             let step = &fvars.log[fvars.cursor];
@@ -180,7 +210,7 @@ impl Version {
         let mut map = fvars.cursor_map.clone();
         for branch in branches.into_iter().rev() {
             for change in branch.writes[branch.start..].iter().rev() {
-                if let Change::Assignment(i, val) = *change {
+                if let Change::Assignment(i, val) = *change && m.tactic_owns(owner, i) {
                     match val.filter(|&e| ex.has_fvar(e)) {
                         Some(e) => { map.insert(i, e); }
                         None => { map.remove(&i); }
@@ -231,6 +261,7 @@ struct FVarStep {
 }
 
 struct FVarHistory {
+    owner: usize,
     root_state_id: u64,
     undo_epoch: u64,
     tip_len: usize,
@@ -243,19 +274,20 @@ struct FVarHistory {
 }
 
 impl FVarHistory {
-    fn new(m: &Meta) -> Self {
+    fn new(m: &Meta, owner: usize) -> Self {
         let ex = &m.st.ex;
         let mut tip_map = im::OrdMap::new();
-        for (i, &slot) in m.massign.iter().enumerate() {
-            if let Some(e) = slot && ex.has_fvar(e) {
+        for (i, &slot) in m.massign.iter().enumerate().skip(m.tactic_start(owner) as usize) {
+            if let Some(e) = slot && ex.has_fvar(e) && m.tactic_owns(owner, i as u32) {
                 tip_map.insert(i as u32, e);
             }
         }
         let mut log = Vec::new();
-        Self::collect_steps(m, 0, &mut log);
+        Self::collect_steps(m, owner, 0, &mut log);
         let cursor = log.len();
         let cursor_map = tip_map.clone();
         Self {
+            owner,
             root_state_id: m.root_state_id(),
             undo_epoch: m.undo_epoch,
             tip_len: m.trail.len(),
@@ -267,7 +299,7 @@ impl FVarHistory {
     }
 
     /// Append all fvar-bearing assignment transitions in `m.trail[from..m.trail.len()]` in increasing `pos` order.
-    fn collect_steps(m: &Meta, from: usize, out: &mut Vec<FVarStep>) {
+    fn collect_steps(m: &Meta, owner: usize, from: usize, out: &mut Vec<FVarStep>) {
         let to = m.trail.len();
         if from >= to { return; }
         let ex = &m.st.ex;
@@ -279,6 +311,7 @@ impl FVarHistory {
                 Undo::SetAssignment(i, old) | Undo::Reassign(i, old) => (i, Some(old)),
                 _ => continue,
             };
+            if i < m.tactic_start(owner) || !m.tactic_owns(owner, i) { continue; }
             let after = next_assign.insert(i, before).unwrap_or_else(|| m.assignment(i));
             let before_fvar = before.filter(|&e| ex.has_fvar(e));
             let after_fvar = after.filter(|&e| ex.has_fvar(e));
@@ -306,7 +339,7 @@ impl FVarHistory {
             changed = true;
         }
         let added_start = self.log.len();
-        Self::collect_steps(m, common, &mut self.log);
+        Self::collect_steps(m, self.owner, common, &mut self.log);
         for step in &self.log[added_start..] {
             match step.after {
                 Some(e) => { self.tip_map.insert(step.mvar, e); }

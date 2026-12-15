@@ -32,7 +32,8 @@ crate::prim! {
     /// next part of `prev`'s image, or the first of a new one at the address `key`'s hash gives; closures only with
     /// `allowClosures`.
     pub(crate) fn save(rt, _t: Erased, fname: Ref, key: Ref, data: Ref, deps: Ref, prev: Obj<Opt<Any>>, allow_closures: u8, _w: Erased) -> Obj {
-        let path = fname.str().to_string();
+        let (resolved_path, _) = rt.io.resolve_path(std::path::Path::new(fname.str()));
+        let path = resolved_path.display().to_string();
         let compactor: Obj<External<CompactorObj>> = match prev.borrow().get() {
             None => {
                 let key = key.downcast::<crate::views::Name>().map_err(crate::interp::Trap)?;
@@ -44,10 +45,10 @@ crate::prim! {
         drop(prev);
         let mut c = compactor.borrow().get().0.borrow_mut();
         // A closure is written with its function's name, which the reading process resolves (`read`).
-        let names: Vec<Ref<'static>> = if allow_closures != 0 { rt.fns.iter().map(|f| f.name.erase()).collect() } else { Vec::new() };
+        let names: Vec<Ref<'static>> = if allow_closures != 0 { rt.fns.iter().map(|f| f.raw_name()).collect() } else { Vec::new() };
         let mut name_of = |f: usize| names[f];
         let closures: Option<&mut dyn FnMut(usize) -> Ref<'static>> = if allow_closures != 0 { Some(&mut name_of) } else { None };
-        let r = c.save(std::path::Path::new(&path), data, &mut |o| H::ext_value(rt, o).map_err(|crate::interp::Trap(t)| t), closures);
+        let r = c.save(&resolved_path, data, &mut |o| H::ext_value(rt, o).map_err(|crate::interp::Trap(t)| t), closures);
         drop(c);
         match r {
             Ok(_) => ok(compactor.erase()),
@@ -58,10 +59,11 @@ crate::prim! {
 crate::prim! {
     /// `CompactedRegion.read (fname depRegions : @&)`: the file's root object and its region.
     pub(crate) fn read(rt, _t: Erased, fname: Ref, deps: Ref, _w: Erased) -> Obj {
-        let path = fname.str().to_string();
+        let (resolved_path, _) = rt.io.resolve_path(std::path::Path::new(fname.str()));
+        let path = resolved_path.display().to_string();
         // Each closure names its function: it calls this process's function of that name, registered under a copy of
         // the name when new (the region can be freed).
-        let r = match CompactedMapping::read(std::path::Path::new(&path), &regions(deps), |name| rt.fun_of_name_in_region(name) as usize) {
+        let r = match CompactedMapping::read(&resolved_path, &regions(deps), |name| rt.fun_of_name_in_region(name) as usize) {
             Ok(r) => r,
             Err(e) => return user_fail(&format!("failed to read '{path}': {e}")),
         };

@@ -61,7 +61,7 @@ struct Queue<'a> {
 }
 
 impl Queue<'_> {
-    fn render(mut self, mut out: String) -> String {
+    fn render<H: Host>(mut self, rt: &mut Rt<H>, mut out: String) -> String {
         while let Some(kind) = self.kinds.pop() {
             match kind {
                 0 => {
@@ -70,7 +70,11 @@ impl Queue<'_> {
                         JsonView::Null => out.push_str("null"),
                         JsonView::Bool(b) => out.push_str(if b.b() { "true" } else { "false" }),
                         JsonView::Num(n) => number(&mut out, n.n()),
-                        JsonView::Str(s) => quoted(&mut out, s.s().as_str()),
+                        JsonView::Str(s) => {
+                            let s = s.s();
+                            rt.observe_str(s.addr());
+                            quoted(&mut out, s.as_str());
+                        }
                         JsonView::Arr(a) => {
                             out.push('[');
                             self.kinds.push(2);
@@ -99,7 +103,9 @@ impl Queue<'_> {
                 }
                 1 | 3 => {
                     if kind == 3 {
-                        quoted(&mut out, self.keys.pop().expect("JSON queue field key").as_str());
+                        let k = self.keys.pop().expect("JSON queue field key");
+                        rt.observe_str(k.addr());
+                        quoted(&mut out, k.as_str());
                         out.push(':');
                     }
                     if self.kinds.last().copied() != Some(if kind == 1 { 2 } else { 4 }) { self.kinds.push(5); }
@@ -119,7 +125,7 @@ crate::prim! {
     /// `Lean.Json.compress (j)`.
     fn compress(rt) for crate::overrides::JsonCompress => (j) -> Obj<Str> {
         let queue = Queue { kinds: vec![0], values: vec![j.borrow()], keys: Vec::new() };
-        Ok(Obj::string_of(&queue.render(String::new())))
+        Ok(Obj::string_of(&queue.render(rt, String::new())))
     }
 }
 
@@ -127,11 +133,12 @@ crate::prim! {
     /// `Lean.Json.compress.go (acc) (q)`: its work queue `{ kinds, values, keys }`.
     fn compress_go(rt, acc: Obj<Str>, q: Obj) -> Obj<Str> {
         let (acc, q) = (acc.borrow(), q.borrow());
+        rt.observe_str(acc.addr());
         let kinds = q.field(0).as_array().ok_or_else(|| crate::interp::Trap("a compress queue's kinds".into()))?.iter().map(|k| k.unbox()).collect();
         let values = q.field(1).check_shape::<Array<Json>>().map_err(crate::interp::Trap)?.iter().collect();
         let keys = q.field(2).check_shape::<Array<Str>>().map_err(crate::interp::Trap)?.iter().collect();
         let queue = Queue { kinds, values, keys };
-        Ok(Obj::string_of(&queue.render(acc.as_str().to_owned())))
+        Ok(Obj::string_of(&queue.render(rt, acc.as_str().to_owned())))
     }
 }
 
@@ -177,7 +184,7 @@ mod tests {
         let (mut rt, _images) = load(|_| {});
         let (mut native_rt, _native_images) = load(register);
         let go_name = "_private.Lean.Data.Json.Printer.0.Lean.Json.compress.go";
-        let go_of = |rt: &Rt<_>| rt.fns.iter().position(|f| f.name.to_string() == go_name).unwrap() as u32;
+        let go_of = |rt: &Rt<_>| rt.fns.iter().position(|f| f.name().to_string() == go_name).unwrap() as u32;
         let (reference, go) = (rt.find_str("Lean.Json.compress").unwrap(), go_of(&rt));
         let (public, native_go) = (native_rt.find_str("Lean.Json.compress").unwrap(), go_of(&native_rt));
         assert_eq!(rt.fns[go as usize].head.as_ref().unwrap().params.len(), 2);

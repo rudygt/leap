@@ -1,7 +1,7 @@
 //! Native code for the build's modules that Lake precompiles (`precompileModules` on their library or package), as
 //! stock compiles them to shared libraries and loads them into their importers. A module's library is compiled from its
-//! IR declarations (`lean_native::module_code`) and kept by the content of the module's entries and the toolchain's
-//! library (which the binary, its compiler and the functions it replaces key): the first process that imports the
+//! IR declarations (`lean_native::module_code`) and kept by the module artifact, its local call routing and the toolchain's
+//! library: the first process that imports the
 //! module builds it, its compile charged to that process's work as stock's build pays it, and every importer loads it. A dependency's module that Lake precompiled (stock's shared library for it beside its olean) gets its native code
 //! the same way in the processes that import it. No other module gets native code beyond the toolchain's library.
 #![forbid(unsafe_code)]
@@ -11,7 +11,7 @@ use lean_rt::interp::Rt;
 use lean_rt::native::ModuleSource;
 use lean_rt::obj::{Any, Ref};
 use lean_rt::view::Array;
-use lean_rt::views::Name;
+use lean_rt::views::{IrDecl, IrDeclView, Name};
 use rustc_hash::FxHashSet;
 use std::cell::RefCell;
 
@@ -103,18 +103,32 @@ pub(super) fn install<C: Core>(rt: &mut Rt<MetaHost<C>>, module: &str, name: Ref
     let Some(toolchain) = rt.host.native_lib.clone() else { return };
     if native_mode() == NativeMode::Off || LOADED.with(|l| l.borrow().contains(module)) { return; }
     LOADED.with(|l| l.borrow_mut().insert(module.to_string()));
-    let mut key = blake3::Hasher::new();
+    // Only local function bodies can have direct callers in this library. A build lane can
+    // see them before their IR heads are installed, so consult the registered replacements
+    // even for names missing from the runtime's function directory.
+    let decls: Vec<_> = decls.iter().map(|d| d.downcast::<IrDecl>().expect("an IR declaration")).collect();
+    let mut indirect = FxHashSet::default();
+    let mut key = blake3::Hasher::new_derive_key("leap precompiled module v1");
     key.update(toolchain.file_name().expect("the toolchain library's file").as_encoded_bytes());
     key.update(module.as_bytes());
     key.update(&content);
+    for decl in &decls {
+        if let IrDeclView::Fdecl(f) = decl.view()
+            && !rt.runs_from_ir(f.f())
+        {
+            let name = lean_rt::name::to_string(f.f());
+            key.update(&(name.len() as u64).to_le_bytes());
+            key.update(name.as_bytes());
+            indirect.insert(name);
+        }
+    }
     let dir = cache_dir().join("native");
     let lib = dir.join("precompiled").join(format!("{}.so", lean_rt::native::hex(&key.finalize().as_bytes()[..16])));
     build_once(&lib, || {
         // The compile's own instructions are this thread's; its tools' (opt, llc, the linker) are charged with them.
         let own = crate::instr::raw();
         let ((), tools) = crate::instr::charged_tools(|| {
-            let decls: Vec<_> = decls.iter().map(|d| d.downcast::<lean_rt::views::IrDecl>().expect("an IR declaration")).collect();
-            let code = lean_native::module_code(name, &decls, rt.not_from_ir().into_iter().collect());
+            let code = lean_native::module_code(name, &decls, indirect);
             lean_native::build_module(&code, &dir, &lib).unwrap_or_else(|e| panic!("native code for {module}: {e}"));
         });
         if std::env::var_os("LEAP_NATIVE_REPORT").is_some() {
@@ -123,7 +137,6 @@ pub(super) fn install<C: Core>(rt: &mut Rt<MetaHost<C>>, module: &str, name: Ref
         }
     });
     if !exports.is_empty() {
-        let decls: Vec<_> = decls.iter().map(|d| d.downcast::<lean_rt::views::IrDecl>().expect("an IR declaration")).collect();
         let code = lean_native::export_code(&decls, exports).unwrap_or_else(|e| panic!("{module}'s @[export] declarations: {e}"));
         let lib = dir.join("precompiled").join(format!("{}.exports.so", code.key));
         build_once(&lib, || {

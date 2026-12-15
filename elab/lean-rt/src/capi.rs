@@ -127,6 +127,8 @@ pub unsafe extern "C" fn lean_mk_string_from_bytes(s: *const c_char, n: usize) -
 /// `s ++ t`: `s` owned, `t` borrowed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lean_string_append(s: O, t: O) -> O {
+    crate::interp::observe_str_capi(s as usize);
+    crate::interp::observe_str_capi(t as usize);
     // SAFETY: the C ABI passes `s` owned and `t` borrowed, both strings; `push_str` handles aliasing.
     unsafe { Obj::from_word(s as u64).cast::<crate::view::Str>().push_str(Ref::from_word(t as u64).cast()).into_raw() }
 }
@@ -134,6 +136,7 @@ pub unsafe extern "C" fn lean_string_append(s: O, t: O) -> O {
 /// Cold path of inline `lean_string_push`: `s` owned, `c` Unicode scalar value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lean_string_push_cold(s: O, c: u32) -> O {
+    crate::interp::observe_str_capi(s as usize);
     let ch = char::from_u32(c).unwrap_or('\u{fffd}');
     // SAFETY: the C ABI passes `s` as an owned string object.
     unsafe { Obj::from_word(s as u64).cast::<crate::view::Str>().push_char(ch).into_raw() }

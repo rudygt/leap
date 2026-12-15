@@ -73,7 +73,7 @@ structure Entry where
   decl : Decl
   rows : List Row
   checked : Bool
-  spelled : List Name       -- the spelled names its check resolved (section 5)
+  spelled : List Name       -- the spelling seeds of the dependency cone (section 5)
 
 structure K where
   entries : List Entry      -- in the order accepted
@@ -158,7 +158,7 @@ def TypedReads (E : Env ζ) (R : HeadRuleSet ζ) (ρ : Roles E pre) (ps : List N
     (t : Term) (r : Expr ζ ps.length n) (T : Expr ζ ps.length m) : Prop
 ```
 
-**Why names and not spellings.** The kernel reads a literal and the engine-known names through spellings resolved in a context. In the model a spelling is the structural name it displays, a name has at most one row (section 6.3, duplicates), and the context of a check is the rows before it. That a kernel context resolves each of its 25 spellings to the row of that structural name among the rows before the declaration is a clause of the simulation relation, not of the model.
+**Spelling resolution.** A kernel job captures the resolution of the 25 slots of `synthetic::SPELLINGS` before inserting its row. Each successful resolution names an earlier declaration at the exact spelling. The model uses structural names, with at most one row per name (§6.3). The simulation connects the captured handles to these names and proves that the check can use the rows in the model's cone.
 
 ## 4. What it means for rows to denote an environment
 
@@ -292,7 +292,7 @@ inductive Step : K → Call → Outcome → K → Prop
 
 `Immediate d` holds of an inductive block, a quotient member, a mutual definition block and a flagged declaration; a safe constant is deferred. `RowsOf`, `CheckEv`, `Identical` and `Answers` are section 6. A refused step claims nothing about why the kernel refused; it says only what the state is afterwards, which is what the simulation has to match (`parse/transaction.rs:492-504` for the two poisoning calls; the plan's 3.4 for the others).
 
-**The spelled names of an entry.** The kernel uses some rows without the declaration mentioning them: the numerals and strings of a literal, the results of a native operation, the heads its special reductions know. It finds them by spelling, and `e.spelled` is the spelled names the check of `e` resolved, fixed when the declaration is submitted (`Job.context`, `parse.rs`). In this milestone's model every row is visible and the simulation takes every spelled name that has a row. In milestone 6 a module's view hides the rows of modules it does not import, and a spelling resolves only to a visible row (`Input::spelling`, `parse/views.rs:805-808`), so the list is the visible ones; that keeps a declaration's cone inside its module's import closure, which the import of a section needs. A step may take any sublist of `spelledNames`: a smaller list gives a smaller cone and so a stronger `Checks`, and `sound_of_inv` needs only that the cone is a sublist of the rows before the entry.
+**The spelled names of an entry.** `e.spelled` seeds the cone with names a check can use without an explicit mention, including literal support and the heads of special reductions. A step can choose a sublist of `spelledNames`. A smaller cone strengthens `Checks`, since more hosts can satisfy its premise. For deferred declarations the session simulation can take every resolved spelling. The module simulation takes the resolved spellings in `fixedNames`, which every artifact renaming fixes. A module view can hide an earlier declaration or route its display name to a copy. In both cases the corresponding slot is empty. The shared job relation requires positive resolutions for the support the worker needs. [Pending jobs](stateful-layer-rep.md#4-part-4-pending-jobs) · [Module views](stateful-layer-m6.md)
 
 **Why `Checks` speaks of every host.** `Decl.mentions` is the constants and projection owners of a declaration's types and values. Three later steps use a declaration's checks in an environment other than the one its run had: the consistency of a dependency-closed part ([stateful-layer-end.md](stateful-layer-end.md) 2.5), where the host is the part's environment and `ν` is `Renaming.id`; the import of a module section (milestone 6), where the host is the importing input's environment and `ν` is the relocation of the section's names; and `sound_of_inv` below, where the host has exactly the rows before the declaration. The evidence `CheckEv` is a set of judgments about the trees of `d` and of the rows it depends on, and a row is found by its name only, so it holds wherever those rows are, whatever they are called there, as long as the names the kernel itself spells stay (`Renaming.fixed`) and a renamed block's recursors are still the generated ones (`RecStable`). `RecStable` is a condition on the declaration's own recursor rows and not a field of `Renaming` or a condition on every name of the shape `T.rec_k`, because a relocation can move a name `T` and leave where it is an unrelated constant named `T.rec`, or `T.rec_5` when the block of `T` has fewer auxiliaries. The kernel's side of this is milestones 3 and 4: the engine's soundness motives are stated for every logical world that agrees with the run on the judgment's footprint (`L/Nbe/Motives.lean`, `MotiveEval`, `MotiveConv`: `∀ L : LogicalWorld, WorldAgreesC W g (Form.inputNames …) L → …`; *read*), and a logical world holds no names, so the hosts differ only in the map from the kernel's ids to model names.
 
@@ -316,14 +316,15 @@ structure Inv (k : K) : Prop where
 def Sound (k : K) : Prop := ∃ P : Pred, P.rows = logical (checkedPrefix k.entries)
 
 /-- The predecessor after `d`, built structurally from its rows layout and check evidence
-(exported for milestone 5's `trace_sim` and `realizes_step`). -/
+(exported for milestone 5's `trace_sim_core` and `realizes_step`). -/
 noncomputable def extendPred (P : Pred) {before : List Entry} (hP : P.rows = logical before)
-    {d : Decl} {rs : List Row} (hrows : RowsOf before d rs) (ev : CheckEv P d rs) : Pred
+    {d : Decl} {rs : List Row} (hrows : RowsOf before d rs) (ev : CheckEv P d rs)
+    (hprov : P.Provenance) : Pred
 
 theorem extendPred_rows (P : Pred) {before : List Entry} (hP : P.rows = logical before)
     {d : Decl} {rs : List Row} {sp : List Name}
-    (hrows : RowsOf before d rs) (ev : CheckEv P d rs) :
-    (extendPred P hP hrows ev).rows = P.rows ++ logical [⟨d, rs, true, sp⟩]
+    (hrows : RowsOf before d rs) (ev : CheckEv P d rs) (hprov : P.Provenance) :
+    (extendPred P hP hrows ev hprov).rows = P.rows ++ logical [⟨d, rs, true, sp⟩]
 
 theorem inv_init : Inv K.init
 theorem inv_step : Inv k → Step k c o k' → Inv k'
@@ -334,17 +335,17 @@ theorem sound_of_inv : Inv k → Sound k
 
 **`extendPred` and `sound_of_inv`.** `extendPred` is defined structurally (exposed, never `Classical.choose` over an existence theorem) by cases on `d`:
 
-| Kind of `d` | Definition of `extendPred P hP hrows ev` | Shape by `rfl` | Where |
+| Kind of `d` | Definition of `extendPred P hP hrows ev hprov` | Shape by `rfl` | Where |
 |---|---|---|---|
 | flagged declaration, flagged mutual block | `P` | `extendPred … = P` (`logical [e] = []`) | 6.3 |
 | safe axiom, definition, theorem, opaque | `extendAxiom`, `extendDef`, `extendOpaque` | `.ζ = P.ζ.snoc _`, `.E = P.E.snoc entry`, `.pre = P.pre.step`, `.ρ = P.ρ.snocConst entry sig.name _` | 6.2 |
 | quotient `.type` | `extendQuot` (`.type` arm) | `.ζ = P.ζ.snoc .quot`, `.E = P.E.snoc (.quot ηEq)`, `.pre = P.pre.step`, `.ρ = P.ρ.snocQuotTy ηEq sig.name _` | 6.4 |
 | quotient `.ctor`, `.lift`, `.ind` | `extendQuot` (member arms) | `.ζ = P.ζ`, `.E = P.E`, `.pre = P.pre`, `.ρ = P.ρ.addCoord sig.name rc _ _ _` | 6.4 |
-| inductive block | `extendBlock P (hP ▸ hrows) ev` | unexposed in 1a; replaced by `block_wf` + `block_supported` in 1c | 6.1, [stateful-layer-m1c.md](stateful-layer-m1c.md) |
+| inductive block | `extendBlock P (hP ▸ hrows) ev hprov` | `P` for an unsafe block, one inductive entry with the block’s roles for a safe block | 6.1, [stateful-layer-m1c.md](stateful-layer-m1c.md) |
 
 Each per-kind constructor builds all fields of `Pred` explicitly: `wf` by `EnvWF.snoc`, `denotes` at the longer list, and `supported` by `ForallEnv.step` with the new entry's `SetSupported`, which is `True` for every kind but a block (`Extension.lean:67-69`). `sound_of_inv` folds `extendPred` along `es := checkedPrefix k.entries` (`k.entries.take j` for some `j`, every entry checked):
 - `i = 0`: `Pred.seed`, the environment `punitEnv` with no row: `EnvWF punitEnv`, the empty `Roles`, `RowsDenote` at `[]` (every clause is empty; `bound` holds because the only head is the seed), `ForallEnv` at the reflexive prefix.
-- `i + 1`: the entry `e` at `i` is checked, so `Inv.checks` gives `Checks e.spelled (take i) e.decl e.rows`, and at `P_i` and `Renaming.id` it gives `CheckEv P_i e.decl e.rows`: `Hosts P_i .id (cone …)` because the cone is a sublist of `logical (take i) = P_i.rows` (`cone_sublist`) and `Row.rename .id` is the identity (`rename_id`), and `RecStable .id` holds by `rfl`. Then `P_{i+1} := extendPred P_i hP_i (Inv.rows …) ev`, and `extendPred_rows` gives `P_{i+1}.rows = P_i.rows ++ logical [e]`.
+- `i + 1`: the entry `e` at `i` is checked, so `Inv.checks` gives `Checks e.spelled (take i) e.decl e.rows`, and at `P_i` and `Renaming.id` it gives `CheckEv P_i e.decl e.rows`: `Hosts P_i .id (cone …)` because the cone is a sublist of `logical (take i) = P_i.rows` (`cone_sublist`) and `Row.rename .id` is the identity (`rename_id`), and `RecStable .id` holds by `rfl`. The fold starts with `provenance_seed` and carries `hprov : P_i.Provenance`. For `P_{i+1} := extendPred P_i hP_i (Inv.rows …) ev hprov`, `extendPred_rows` gives `P_{i+1}.rows = P_i.rows ++ logical [e]` and `extendPred_provenance` supplies the next provenance proof.
 
 **The native operations are not in `Sound`.** The model has no evaluator, so it never computes a native result. Where a kernel check used one, the simulation produces the judgment of `CheckEv` from the engine's soundness, and that proof calls milestone 1b's `native_row_sound` at the `Pred` of the check. This departs from the plan's 3.2, which listed the native equations as a clause of `Sound`; with judgments the clause has no reader in the model.
 
@@ -371,9 +372,9 @@ public theorem extendBlock_rows (P : Pred) {flagged : List Name} {b : BlockDecl}
 - `extendPred` on `.inductive np types` calls `extendBlock P (hP ▸ hrows) ev`.
 
 In milestone 1a, `BlockRows := False`, `BlockCheckEv := PEmpty`, and `extendBlock` eliminates `hrows` via `False.elim`. In milestone 1c ([stateful-layer-m1c.md](stateful-layer-m1c.md)), `Model.Inductive` is replaced in place without editing `Model.Step`:
-- `BlockRows rows₀ flagged b rs` is `∃ reg, BlockLayout rows₀ flagged b reg rs` (full syntactic layout including freshness against `rows₀` and `flagged`, `ReservedOK` for all seven reserved inductives, nested registry, replacement, field walks, generated recursor rows, uniform occurrences, group order, zero check, and flagged rows for unsafe blocks);
+- `BlockRows rows₀ flagged b rs` is `∃ reg, BlockLayout rows₀ flagged b reg rs` (full syntactic layout including freshness against `rows₀` and `flagged`, `ReservedOK` for all seven reserved inductives, nested registry, replacement, field walks, generated recursor rows, uniform occurrences, group order, zero check, and flagged rows for unsafe blocks, whose recursor rules have the generated shape (`UnsafeRulesShaped`: binders for the parameters, motives, minors and fields around one minor applied to field variables and to induction hypotheses, each hypothesis binders `xs` around a recursor row of the same block, with the rule's parameter, motive and minor counts and an index count equal to its number of index arguments, applied to the rule's own parameters, motives and minors, to its indices, and to a field applied to `xs`, so that the field application is at that recursor's major slot; binder domains and index expressions unconstrained), supplied by generation (`inductive.rs:1926-1955`), nested restoration (`restore_binders`, which renames auxiliary recursor heads and keeps the bound prefix) and `verify_recs`, and used for an ι step through a flagged recursor in the provenance argument of [stateful-layer-m3-inductive.md](stateful-layer-m3-inductive.md) §2.9);
 - `BlockCheckEv P b rs` is `PUnit` for an unsafe block, and `Σ reg, PLift (BlockLayoutPos P.rows b reg rs) × BlockEv P b reg` for a safe block — strictly **positive** in `P.rows` (no freshness or other negative clauses on `P.rows`, since host-parametric `Checks` quantifies over every host `P` hosting the cone, which may already contain unrelated rows of the block's names; freshness stays in `BlockRows` / `RowsOf`, supplied to `extendBlock` via `hP ▸ hrows`);
-- `extendBlock` returns `P` for an unsafe block (whose rows are all flagged) and constructs the extended `Pred` from `block_wf` and `block_supported` for a safe block (with step-shape lemmas matching [stateful-layer-end.md](stateful-layer-end.md) §1.1).
+- `extendBlock` returns `P` for an unsafe block (whose rows are all flagged) and constructs the extended `Pred` from `block_wf` and `block_supported` for a safe block (with the step shape of §5 used by [milestone 5](stateful-layer-end.md) §2.3).
 
 One change to m1c follows from section 4: `Pred` there is this file's `Pred` (it has `pre` and `supported`), and `extendBlock` returns the whole extended `Pred` directly.
 
@@ -478,7 +479,7 @@ def Identical (before : List Entry) : Decl → Prop
       ∃ n r, declName d = some n ∧ findRow before n = some r ∧ SingleIdentical before d r
 ```
 
-For a redeclared theorem, `SingleIdentical` checks the statement (`SigEq sig r`), `.opaque` kind, safety flags, and that an earlier `.theorem sig v'` entry exists, without duplicating the kernel's 128-bit structural body fold (`declaration/identical.rs:129-160, 432-434`): `Step.declareIdentical` is a no-op (`k' = k`), so `inv_step` preserves `Inv` and `Sound` unconditionally (and `identical_iff_all_present` in milestone 5 depends only on names), while avoiding a SplitMix64 simulation in milestone 3. Partial overlap (some submitted names present in `allRows before` and some absent) satisfies neither `FreshName` nor `Identical`, so only `Step.declareRefused` applies (`declaration/identical.rs:481-483, 523-525`).
+For a redeclared theorem, `SingleIdentical` checks the statement (`SigEq sig r`), `.opaque` kind, safety flags, and that an earlier `.theorem sig v'` entry exists, without duplicating the kernel's 128-bit structural body fold (`declaration/identical.rs:129-160, 432-434`): `Step.declareIdentical` is a no-op (`k' = k`), so `inv_step` preserves `Inv` and `Sound` unconditionally (and [milestone 5](stateful-layer-end.md) §2.2 distinguishes an identical redeclaration from a fresh one by `allPresent_of_identical` and `not_allPresent_of_rowsOf`), while avoiding a SplitMix64 simulation in milestone 3. Partial overlap (some submitted names present in `allRows before` and some absent) satisfies neither `FreshName` nor `Identical`, so only `Step.declareRefused` applies (`declaration/identical.rs:481-483, 523-525`).
 
 ### 6.4 Quotient members (family form)
 

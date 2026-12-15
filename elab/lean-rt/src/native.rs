@@ -241,6 +241,8 @@ impl State {
             cell_context: std::cell::Cell::new(&ESCAPED_CONTEXT),
             addr_uses: crate::obj::addr_uses_cell(),
             impure: crate::obj::impure_epoch_cell(),
+            file_name_ptr: std::cell::Cell::new(0),
+            file_name_observed: std::cell::Cell::new(0),
         });
         Box::new(State { ctx, tables, libraries: Vec::new(), modules: Vec::new(), by_index: Default::default(), by_table: Default::default(), trap: None, pending: Default::default(), pending_named: Default::default(), by_decl: Default::default(), newly_resolved: Vec::new() })
     }
@@ -329,6 +331,8 @@ impl<H: Host> Rt<H> {
     pub fn load_native(&mut self, lib: &std::path::Path, source: &mut dyn FnMut(Ref<'_, crate::views::Name>) -> Option<ModuleSource>) -> Result<Loaded, String> {
         if self.native.is_none() {
             let mut st = State::new::<H>();
+            st.ctx.file_name_ptr.set(self.file_name_ptr as u64);
+            st.ctx.file_name_observed.set(self.file_name_observed as u64);
             st.by_decl.reserve(self.fns.len());
             st.by_decl.extend(self.fns.iter().enumerate()
                 .filter(|(f, fun)| fun.native.is_none() && !self.fallback_native.contains_key(&(*f as u32))
@@ -442,7 +446,7 @@ impl<H: Host> Rt<H> {
     /// expansions of replaced functions), by name, sorted: native code calls them through its module's table.
     pub fn not_from_ir(&self) -> Vec<String> {
         let mut v: Vec<String> = self.fns.iter().filter(|f| f.head.is_some() && (f.host || !matches!(f.kind, Kind::Ir)))
-            .map(|f| f.name.to_string()).collect();
+            .map(|f| f.name().to_string()).collect();
         v.sort_unstable();
         v
     }
@@ -466,7 +470,7 @@ impl<H: Host> Rt<H> {
     /// of their declaration and whether they have native code now (installed after they ran).
     pub fn ran_from_ir(&self) -> Vec<(String, usize, bool)> {
         self.fns.iter().filter(|f| f.code.is_some() && matches!(f.kind, Kind::Ir) && !f.host)
-            .map(|f| (f.name.to_string(), f.head.as_ref().map_or(0, |h| h.source_addr()), f.native.is_some())).collect()
+            .map(|f| (f.name().to_string(), f.head.as_ref().map_or(0, |h| h.source_addr()), f.native.is_some())).collect()
     }
 
 

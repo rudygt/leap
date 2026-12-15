@@ -193,7 +193,11 @@ impl Meta {
 
     fn revive_kernel(&mut self, why: &str) {
         eprintln!("kernel process {why}: starting one from its sources");
-        let imported = self.kernel_imported_sections();
+        let deferred: rustc_hash::FxHashSet<u32> = self.kernel_deferred.iter().map(|(m, _, _)| m.index).collect();
+        let imported: Vec<_> = self.kernel_imported_sections()
+            .into_iter()
+            .filter(|(m, _)| !deferred.contains(&m.index))
+            .collect();
         let new = crate::kernel::worker::BuildKernel::from_sources(&self.root_kernels.sources, imported.clone())
             .unwrap_or_else(|e| panic!("restarting the build's kernel: {e}"));
         self.kernel.as_mut().expect("the build's kernel").replace_lost(new);

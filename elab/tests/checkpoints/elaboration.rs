@@ -635,3 +635,82 @@ fn exporting_scopes_hide_definitions() {
 fn exporting_lean_callback_hides_definitions() {
     check_project(&[("CompPoly", include_str!("../fixtures/exporting_lean_callback.lean"))]);
 }
+
+/// Consecutive `let` and `have` declarations, which elaborate as one chain, elaborate as stock's: plain ones, with
+/// binders, anonymous, dependent, under a lambda, in a proof and an instance, and where a chain stops and resumes.
+#[test]
+fn let_have_chains() {
+    check_project(&[("CompPoly", include_str!("../fixtures/let_have_chains.lean"))]);
+}
+
+/// Errors and postponement in `let` and `have` chains a macro makes, which elaborate as one chain: the module fails with
+/// stock's messages, an error inside a value or a type and one outside its elaboration, which makes the rest of its
+/// chain `sorry`, each at its macro's call.
+#[test]
+fn let_have_chain_errors() {
+    // The module fails, so it is no reference of its own: it is compared with the pinned project's module of its name.
+    let module = "CompPoly.Data.Classes.LawfulBEq";
+    let project = fixture_on_stock(&[(module, include_str!("../fixtures/let_have_chain_errors.lean"))], &[module]);
+    let out = project.0.join("out");
+    let stderr = run_build(&project, &out, module, &[]);
+    let row = rows(&out).into_iter().find(|r| r["module"] == module).unwrap_or_else(|| panic!("{stderr}"));
+    assert_eq!(row["status"], "failed", "{row}\n{stderr}");
+    let messages = std::fs::read_to_string(out.join(format!("{module}.messages"))).unwrap();
+    assert_eq!(messages, include_str!("../fixtures/let_have_chain_errors.messages"));
+}
+
+/// Recursive definitions Lean code adds (a command elaborator's `addPreDefinitions` on a pre-definition it builds, as
+/// derive handlers do) have stock's equation lemmas: a structural one's one per constructor, which `simp` rewrites
+/// with, and a well-founded one's unfolding.
+#[test]
+fn lean_code_recursive_definition_equations() {
+    let project = check_project(&[("Aeneas", include_str!("../fixtures/lean_code_recursive_eqns.lean"))]);
+    let messages = std::fs::read_to_string(project.0.join("out/Aeneas.messages")).unwrap();
+    assert_eq!(messages, include_str!("../fixtures/lean_code_recursive_eqns.messages"));
+}
+
+/// A computed field of a nested inductive whose value folds the field over an `Array` of the inductive (Metalean's
+/// `FExpr.data`) is defined as stock defines it.
+#[test]
+fn computed_field_folds_over_a_nested_array() {
+    check_project(&[("CompPoly", include_str!("../fixtures/computed_field_nested_array.lean"))]);
+}
+
+/// Replaying the engine journal during a read of an earlier environment keeps uncommitted auxiliary registrations
+/// (matcher, sparse casesOn, reducibility) made after the journal base.
+#[test]
+fn read_select_preserves_uncommitted_aux_registrations() {
+    check_project(&[("Aeneas", include_str!("../fixtures/read_select_splitter.lean"))]);
+}
+
+/// Re-selecting a layer that modifies reducibility after a read of an earlier environment hid it rebuilds the
+/// instance cache from the outer answers instead of discarding them.
+#[test]
+fn read_select_rebuilds_synth_cache_from_outer() {
+    check_project(&[("Aeneas", include_str!("../fixtures/read_select_synth_cache.lean"))]);
+}
+
+#[test]
+fn nested_projections_reduce_before_assigning_the_structure() {
+    check_project(&[("Aeneas", include_str!("../fixtures/projection_dependent_width.lean"))]);
+}
+
+#[test]
+fn application_mismatches_keep_local_and_private_bindings() {
+    check_project(&[("Aeneas", include_str!("../fixtures/builder_mismatch.lean"))]);
+}
+
+#[test]
+fn forwarded_tactic_info_survives_the_next_declaration() {
+    let project = check_project(&[("Aeneas", include_str!("../fixtures/forwarded_tactic_info.lean"))]);
+    let messages = std::fs::read_to_string(project.0.join("out/Aeneas.messages")).unwrap();
+    assert!(messages.contains("Variable name `unused` is not explicitly referenced"), "{messages}");
+    assert_eq!(messages.matches("is not explicitly referenced").count(), 1, "{messages}");
+}
+
+#[test]
+fn outer_tactic_info_resumes_after_nested_commands() {
+    let project = check_project(&[("Aeneas", include_str!("../fixtures/resumed_tactic_info.lean"))]);
+    let messages = std::fs::read_to_string(project.0.join("out/Aeneas.messages")).unwrap_or_default();
+    assert!(!messages.contains("is not explicitly referenced"), "{messages}");
+}

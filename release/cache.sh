@@ -3,7 +3,7 @@
 # workspace of release/cache-workspaces.txt built cold with the release, in a HOME of its own (an empty ~/.cache/leap),
 # then its dependency modules' cache entries packed (`leap cache pack`) as DIST/cache/FORMAT/KEY.tar.zst with its
 # .sha256. A key serves this release's binary only. Needs network (the workspaces' packages are cloned) and room for
-# the builds.
+# the builds. The extracted release passes release/smoke.sh first, or nothing is built and the release stops there.
 set -euo pipefail
 dist=$(realpath "$1")
 here=$(cd "$(dirname "$0")" && pwd)
@@ -14,6 +14,8 @@ toolchain=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["to
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 tar -C "$work" -xzf "$dist/$name.tar.gz"
+# The extracted release compiles and loads native code on its own tools before anything is built with it.
+bash "$here/smoke.sh" "$work/$name"
 leap=$work/$name/bin/leap
 export HOME=$work/home
 mkdir -p "$HOME/.cache/leap/toolchains" "$dist/cache"

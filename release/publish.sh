@@ -12,6 +12,11 @@ dist=$(realpath "$1")
 root=$(realpath -m "$2")
 here=$(cd "$(dirname "$0")" && pwd)
 tag=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["tag"])' "$dist/metadata.json")
+revision=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["revision"])' "$dist/metadata.json")
+git -C "$here" fetch -q origin refs/heads/main:refs/remotes/origin/main "refs/tags/$tag:refs/tags/$tag"
+tagged=$(git -C "$here" rev-parse --verify "refs/tags/$tag^{commit}")
+[ "$revision" = "$tagged" ] && git -C "$here" merge-base --is-ancestor "$tagged" origin/main ||
+  { echo "release/publish.sh: $revision must match $tag on origin/main" >&2; exit 1; }
 lean=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["toolchain"].removeprefix("leanprover/lean4:v"))' "$dist/metadata.json")
 [[ $lean =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "release/publish.sh: not a Lean version: $lean" >&2; exit 1; }
 rel=$root/releases/$lean

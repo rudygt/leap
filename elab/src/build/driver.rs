@@ -213,6 +213,8 @@ fn build_with(
         tail.extend(only.iter().cloned());
         (head, tail)
     }) };
+    // The files the last startup of this build mapped, read at once from a cold page cache (`startup_files`).
+    let started_list = super::startup_files::prefetch(inputs);
     let mut startup = crate::instr::count_with_workers();
     let mut startup_cycles = crate::instr::cycles_with_workers();
     // The lanes' parent starts no thread, kernel worker or memory sampler: each lane starts its own after the fork.
@@ -300,18 +302,30 @@ fn build_with(
     let targets: Vec<_> = (full_deps..layout.names.len()).filter(|&k| selected[k]).map(|k| layout.names[k].as_str()).collect();
     let deps = out.join("deps");
     std::fs::create_dir_all(&deps).expect("create OUT/deps");
-    let (mut settings, leap_only, olean_only) = match inputs {
-        super::Inputs::Stock { project, .. } => (super::options::resolve(project, lake_workspace, &targets), false, false),
+    let _set_reader_lease = super::deps::acquire_reader_lease(&set.dir);
+    let (mut settings, leap_only, olean_only, skip_precompile, native_keys) = match inputs {
+        super::Inputs::Stock { project, .. } => {
+            let mut settings = super::options::resolve(project, lake_workspace, &targets);
+            if super::plan::synchronous_pass() {
+                for &m in &targets {
+                    let row = super::plan::synchronous(settings.get(m).map(|raw| &**raw));
+                    settings.insert(m.to_owned(), row);
+                }
+            }
+            (settings, false, false, rustc_hash::FxHashSet::default(), std::collections::HashMap::new())
+        }
         super::Inputs::Plan { plan, .. } => {
             let rows = super::plan::Plan::load(plan);
-            crate::elab::lean_meta::precompiled::set_natives(rows.native_files(plan));
-            (rows.settings(), rows.leap_only, rows.olean_only)
+            let resolved = rows.resolve_natives_for_run(plan);
+            crate::elab::lean_meta::precompiled::set_natives(resolved.files);
+            (rows.settings(), rows.leap_only, rows.olean_only, resolved.unverified_modules, resolved.fingerprints)
         }
     };
     #[derive(serde::Deserialize)]
     struct Precompile { precompile: bool }
     crate::elab::lean_meta::precompiled::set_precompiled(settings.iter()
-        .filter(|(_, row)| serde_json::from_str::<Precompile>(row.get()).expect("a resolved module's precompile flag").precompile)
+        .filter(|(m, row)| !skip_precompile.contains(m.as_str())
+            && serde_json::from_str::<Precompile>(row.get()).expect("a resolved module's precompile flag").precompile)
         .map(|(m, _)| m.clone()));
     let static_roots: Vec<String> = if program_extra.is_empty() {
         layout.roots(&order).into_iter().map(str::to_owned).collect()
@@ -339,6 +353,7 @@ fn build_with(
     // `leap build`'s cache of module artifacts across builds, from which a plan's build takes the modules it has; a
     // program's run builds its one module afresh.
     let cache = (matches!(inputs, super::Inputs::Plan { .. }) && run_main.is_none()).then(super::user_cache::UserCache::open);
+    let workspace = std::env::current_dir().unwrap_or_default();
     let set_hashes: Vec<crate::artifact::Hash> = set.modules.iter().map(|m| m.hash).collect();
     startup_phase("dependency snapshot", &mut phase);
     // The toolchain's set the build lies over, which its artifacts and cache keys name, whatever of the rest the
@@ -568,6 +583,8 @@ fn build_with(
     // Held to the end of the build, as the dependency snapshot's lease is.
     let bootstrap_lease = kernel_prep.map(|prep| prep.finish());
     startup_phase("dependencies' kernel image", &mut phase);
+    // A lanes build's startup ends when the zygote has warmed what the lanes share, just before it forks them.
+    if lanes.is_none() { super::startup_files::record(inputs, &started_list); }
     cx.unloaded = match kernel_worker {
         Ok(kernel) => { cx.e.m.kernel = Some(kernel); None }
         Err(reason) => Some(reason),
@@ -647,13 +664,25 @@ fn build_with(
             cx.e.m.root_kernels.close();
         }
         crate::elab::lean_meta::freeze_import_layers();
-        let cached = cache.as_ref().map(|cache| super::checkpoint::CacheInputs { cache, base, set_hashes: &set_hashes, settings: &settings, leap_only });
-        let mut zygote = super::checkpoint::Zygote::new(&mut cx, &layout, &selected, lanes, &mut held, cached);
+        let dep_kernel_cache = (matches!(inputs, super::Inputs::Plan { .. })
+            && !toolchain
+            && parser_bootstrap.is_none()
+            && layout.dep_end > layout.deps
+            && cx.e.m.kernel.is_some()
+            && (layout.deps..layout.dep_end).all(|k| selected[k]))
+            .then(|| super::checkpoint::DepKernelCache {
+                base_hashes: set.modules[..layout.deps].iter().map(|m| m.hash).collect(),
+                cache_source: cache_source.to_path_buf(),
+                dep_end: layout.dep_end,
+            });
+        let cached = cache.as_ref().map(|cache| super::checkpoint::CacheInputs { cache, base, set_hashes: &set_hashes, settings: &settings, native_keys: &native_keys, leap_only });
+        let mut zygote = super::checkpoint::Zygote::new(&mut cx, &layout, &selected, lanes, &mut held, cached, dep_kernel_cache);
         zygote.publish_cached();
         if zygote.remaining_unpublished() > 1 {
             zygote.build_image_caches();
             crate::elab::return_freed_memory();
         }
+        super::startup_files::record(inputs, &started_list);
         let shared = (crate::instr::count_with_workers() - startup, crate::instr::cycles_with_workers() - startup_cycles);
         if *startup_only {
             drop(zygote);
@@ -822,12 +851,18 @@ fn build_with(
         } else {
             let settings = settings.remove(m);
             // The module's module key and key in the user's cache, and the cache's artifact of it.
-            let module_key = cache.as_ref().map(|_| module_cache_key(&layout, &base, k, settings.as_deref().map_or("", |raw| raw.get())));
+            let module_key = cache.as_ref().map(|_| module_cache_key(&layout, &base, k, settings.as_deref().map_or("", |raw| raw.get()), native_keys.get(m).map(String::as_str)));
             let key = module_key.as_ref().and_then(|module| cache_key(&layout, module, &set_hashes, k, |j| cx.artifacts.artifact(j)));
             let hit = cache.as_ref().zip(key.as_ref()).and_then(|(cache, key)| {
-                let entry = cache.lookup(key, &layout.files[k])?;
-                // `--no-olean`: neither a stand-in of stock's build nor a module built over one.
-                if leap_only && !super::user_cache::leap_built(cache, &entry) { return None; }
+                let entry = cache.lookup_in(key, &layout.files[k], &workspace, leap_only)?;
+                // Under `--olean-only`, never serve a cached stock `.olean` stand-in for a module with unverified
+                // native libraries once stock Lake no longer considers that `.olean` up to date (e.g. after a C edit).
+                if native_keys.get(m).is_some_and(|k| k.starts_with("u:"))
+                    && layout.oleans[k].is_none()
+                    && super::user_cache::stand_in(cache, &entry)
+                {
+                    return None;
+                }
                 cache.fetch(&entry.artifact, &cx.artifacts.dir);
                 Some(entry)
             });
@@ -880,7 +915,7 @@ fn build_with(
                     stages.stand_in += crate::instr::count_with_workers() - i0;
                     recovery.leave();
                     match r {
-                        Ok(messages) => Some(messages),
+                        Ok(stood) => Some(stood),
                         Err(e) => {
                             // A module the conversion cannot take is built from source, as if it had no `.olean`.
                             eprintln!("{m}: its stock .olean is not used: {e}");
@@ -893,7 +928,7 @@ fn build_with(
                 }
             {
                 // The messages stock's build logged, which Lake replays for the module.
-                let messages = stood;
+                let (messages, stock_files) = stood;
                 from_olean_module = true;
                 if !messages.is_empty() {
                     std::fs::write(cx.out.join(format!("{m}.messages")), &messages).expect("module messages");
@@ -902,7 +937,11 @@ fn build_with(
                     }
                 }
                 if let (Some(cache), Some(module), Some(key)) = (&cache, &module_key, &key) {
-                    cache.record(module, key, &cx.artifacts.hash(k), &messages, &[], &layout.files[k], &cx.artifacts.dir);
+                    // Stock `.olean` elaboration was not observed by `lean-rt`: scope conservatively to this
+                    // workspace, canonical source, and stock file hashes rather than publishing to `index/<key>`.
+                    cache.record_stand_in(
+                        module, key, &cx.artifacts.hash(k), &messages, &layout.files[k], &workspace, &stock_files, &cx.artifacts.dir,
+                    );
                 }
                 Status::Built { compared: None }
             } else if olean_only {
@@ -919,7 +958,8 @@ fn build_with(
                 drop(cx.e.take_module_messages());
                 if cache.is_some() { crate::elab::lean_meta::record_file_reads(&mut cx.e); }
                 let s = module(&mut cx, &layout.files[k], m, k, layout.stock[k], start, settings.as_deref().map(|raw| raw.get()), &mut stages);
-                let reads = if cache.is_some() { crate::elab::lean_meta::take_file_reads(&mut cx.e) } else { Vec::new() };
+                let reads = if cache.is_some() { crate::elab::lean_meta::take_file_reads(&mut cx.e) } else { None };
+                let file_name_observed = if cache.is_some() { crate::elab::lean_meta::take_file_name_observed(&mut cx.e) } else { None };
                 cx.e.leave_local_simp_scope(0);
                 // The module's messages (`M.messages`, `line:column: severity: text`), as Lean's build prints them.
                 let msgs = cx.e.take_module_messages();
@@ -930,8 +970,12 @@ fn build_with(
                         let _ = std::fs::write(top_out.join(format!("{m}.messages")), &messages);
                     }
                 }
-                if let (Some(cache), Some(module), Some(key), Status::Built { .. }) = (&cache, &module_key, &key, &s) {
-                    cache.record(module, key, &cx.artifacts.hash(k), &messages, &reads, &layout.files[k], &cx.artifacts.dir);
+                if let (Some(cache), Some(module), Some(key), Some(reads), Status::Built { .. }) = (&cache, &module_key, &key, &reads, &s)
+                    && let Some(path_dependent) = classify_path_dependence(
+                        file_name_observed, &cx.artifacts.dir, &cx.artifacts.hash(k), &messages, &layout.files[k],
+                    )
+                {
+                    cache.record(module, key, &cx.artifacts.hash(k), &messages, reads, &layout.files[k], &workspace, &cx.artifacts.dir, path_dependent);
                 }
                 // `--run-main`: the elaborated module's `main`, before a stand-in replaces the module.
                 if let Some(args) = run_main && only.first().is_some_and(|t| t == m)
@@ -1235,8 +1279,9 @@ fn command_status(errors: &[String]) -> &'static str {
 /// lines report it), with the build thread's instruction counters there: without the import work the meta layer does on
 /// first use (`instr::count`), and with it (`instr::raw`), and the heartbeat count (`IO.getNumHeartbeats`) the command's
 /// budgets are measured against, with its engine parts, the meta layer's instructions in interpreted Lean code and in
-/// the native callbacks it makes, the native work units per path, and the times Lean code took an object's address
-/// (`obj::addr_uses`). A command's last end adds how it ended (`command_status`).
+/// the native callbacks it makes, the native work units per path, the times Lean code took an object's address
+/// (`obj::addr_uses`), and whether the command elaborates under `Elab.async` (its proofs and linters in tasks of their
+/// own, which its heartbeats do not include). A command's last end adds how it ended (`command_status`).
 fn profile_command(module: &str, line: usize, k: usize, at: Boundary<'_>, m: &mut crate::meta::Meta) {
     let heartbeats = m.heartbeats();
     let [meta_native, meta_ir] = meta_instructions();
@@ -1249,8 +1294,8 @@ fn profile_command(module: &str, line: usize, k: usize, at: Boundary<'_>, m: &mu
     };
     let clock = monotonic_now();
     eprintln!("command profile: {}.{:09} {phase} {module}:{line}:{k} instructions {} raw {} heartbeats {heartbeats} \
-        meta_ir {meta_ir} meta_native {meta_native}{units} addr_uses {}{status}", clock.tv_sec, clock.tv_nsec,
-        crate::instr::count(), crate::instr::raw(), lean_rt::obj::addr_uses());
+        meta_ir {meta_ir} meta_native {meta_native}{units} addr_uses {} elab_async {}{status}", clock.tv_sec, clock.tv_nsec,
+        crate::instr::count(), crate::instr::raw(), lean_rt::obj::addr_uses(), m.opts.elab_async);
 }
 
 /// Hold the published dependency snapshot for the duration of the build.
@@ -1781,9 +1826,15 @@ pub(super) struct Cx {
 
 /// Module `k`'s module key in the user's cache over the toolchain's set of key `base`: its source and its Lake settings
 /// `settings`.
-pub(super) fn module_cache_key(layout: &Layout, base: &crate::artifact::Hash, k: usize, settings: &str) -> crate::artifact::Hash {
+pub(super) fn module_cache_key(
+    layout: &Layout,
+    base: &crate::artifact::Hash,
+    k: usize,
+    settings: &str,
+    native_key: Option<&str>,
+) -> crate::artifact::Hash {
     let source = std::fs::read(&layout.files[k]).unwrap_or_default();
-    super::user_cache::UserCache::module_key(base, &layout.names[k], &source, settings)
+    super::user_cache::UserCache::module_key_with_natives(base, &layout.names[k], &source, settings, native_key)
 }
 
 /// Module `k`'s key in the user's cache from its module key `module` and its imports' artifacts, the set's (`set_hashes`)
@@ -1794,6 +1845,43 @@ pub(super) fn cache_key(layout: &Layout, module: &crate::artifact::Hash, set_has
     let imports: Vec<crate::artifact::Hash> = layout.imports[k].iter()
         .map(|&(j, _)| if j < layout.deps { Some(set_hashes[j]) } else { artifact(j) }).collect::<Option<_>>()?;
     Some(super::user_cache::UserCache::key(module, &imports))
+}
+
+/// Classify whether a built module is path-dependent for `UserCache` publication.
+/// Fails closed (returns `None`, declining to cache) if `observed` is unknown or the artifact cannot be opened for
+/// scanning, so an unverified module is never published as portable.
+fn classify_path_dependence(
+    observed: Option<bool>,
+    store: &Path,
+    hash: &crate::artifact::Hash,
+    messages: &str,
+    file: &Path,
+) -> Option<bool> {
+    let observed = observed?;
+    if observed {
+        return Some(true);
+    }
+    embeds_source_path(store, hash, messages, file).ok()
+}
+
+/// Whether `messages` or the artifact `hash` in `store` embeds the module's source path (`file` or its canonical path),
+/// catching direct pointer/byte escapes (e.g. persistent lint logs or converted stock `.olean`s).
+fn embeds_source_path(store: &Path, hash: &crate::artifact::Hash, messages: &str, file: &Path) -> Result<bool, String> {
+    let canon = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+    let canon_str = canon.to_string_lossy();
+    let raw_str = file.to_string_lossy();
+    let mut needles: Vec<&[u8]> = Vec::with_capacity(2);
+    if !canon_str.is_empty() {
+        needles.push(canon_str.as_bytes());
+    }
+    if !raw_str.is_empty() && raw_str.as_ref() != canon_str.as_ref() {
+        needles.push(raw_str.as_bytes());
+    }
+    if needles.iter().any(|n| messages.as_bytes().windows(n.len()).any(|w| w == *n)) {
+        return Ok(true);
+    }
+    let artifact = crate::artifact::Artifact::open(store, hash)?;
+    Ok(needles.iter().any(|n| artifact.contains_bytes(n)))
 }
 
 pub(super) fn enter_module(cx: &mut Cx, m: &str) -> crate::name::Name {
@@ -1849,12 +1937,12 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
     use crate::parse::module::Frontend;
     use crate::parse::parsers::Src;
     let i0 = crate::instr::raw();
-    // Package graphs map module names to their source files with symlinks. Lean's file path also
-    // supplies the base directory for `include_str` and other source-relative reads.
-    let file = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+    // Use `file` as supplied by the layout: Lake plans carry Lake's exact lexical `mod.leanFile` (workspace and
+    // package roots resolved by Lake, individual file/subdir symlinks preserved), so `getFileName` and relative
+    // `include_str` match stock Lake. Synthetic stock-export layouts canonicalize their symlink farms in `Layout::place`.
     // `lean` reads its file as bytes and decodes them lossily (`decodeLossyUTF8`); `mkInputContext` normalizes its line
     // endings (`String.crlfToLf`, which keeps every character's line and column).
-    let text = std::fs::read(&file).map(|b| crlf_to_lf(decode_lossy_utf8(&b)));
+    let text = std::fs::read(file).map(|b| crlf_to_lf(decode_lossy_utf8(&b)));
     let name = enter_module(cx, m);
     stages.load += crate::instr::raw() - i0;
     if let Some(reason) = cx.e.m.import_conflict() {
@@ -2349,17 +2437,16 @@ fn stand_in(cx: &mut Cx, m: &str, k: usize, stock: usize, visibility: &str, star
 /// `settings` of it. Returns the messages stock's build of it logged ([`crate::elab::lean_meta::StockFiles`]).
 fn from_olean(cx: &mut Cx, m: &str, k: usize, olean: &std::path::Path, file: &std::path::Path,
     imports: Vec<crate::parse::state::Import>, settings: Option<&str>, leap_built: &[(String, std::path::PathBuf)], start: usize, stages: &mut Stages)
-    -> Result<String, String>
+    -> Result<(String, Vec<(std::path::PathBuf, crate::artifact::Hash)>), String>
 {
     let stand_in_mod = enter_stand_in(cx, m, start);
     let files = crate::elab::lean_meta::StockFiles::of(olean)?;
     olean_fault("read");
-    let (stock, regions, images) = crate::elab::lean_meta::stock_module(&mut cx.e, m, &files, stand_in_mod)?;
+    let (stock, regions, images, consumed) = crate::elab::lean_meta::stock_module(&mut cx.e, m, &files, stand_in_mod)?;
     olean_fault("decode");
     // The module starts as its header starts it ([`module`]), Lake's settings and its imports' initializers included:
     // what those register (simp, simproc and grind sets, options) is what its records' Lean code finds.
-    let file = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
-    let text = std::fs::read(&file).map(|b| crlf_to_lf(decode_lossy_utf8(&b))).map_err(|e| format!("{}: {e}", file.display()))?;
+    let text = std::fs::read(file).map(|b| crlf_to_lf(decode_lossy_utf8(&b))).map_err(|e| format!("{}: {e}", file.display()))?;
     let name = crate::meta::discr::parse_name(&mut cx.e.m.st.names, m);
     cx.e.new_file(name, stock.visibility["module"] == true);
     crate::elab::lean_meta::begin_module(&mut cx.e, &file.to_string_lossy(), &text, settings)?;
@@ -2382,7 +2469,7 @@ fn from_olean(cx: &mut Cx, m: &str, k: usize, olean: &std::path::Path, file: &st
     install_stand_in(cx, m, k, StandIn { consts, wf: stock.wf, structural: stock.structural, visibility: stock.visibility,
         records, parse, regions: Some(regions) }, stages)?;
     olean_fault("install");
-    Ok(files.messages())
+    Ok((files.messages(), consumed))
 }
 
 /// The gate's fault at phase `phase` of a conversion of stock's `.olean` (`LEAP_TEST_OLEAN_FAULT`, which only its test
@@ -3401,7 +3488,7 @@ mod tests {
 
     fn store() -> Store {
         let mut st = Store { names: Names::new(), lv: LevelStore::new(), ex: Exprs::new(Base::default(), Vec::new(), Vec::new(), Vec::new()),
-            pool: MapPool::default(), fvar_alias: Default::default(), aliased_roots: Default::default(), fvar_alias_ver: 0 };
+            pool: MapPool::default(), fvar_alias: Default::default(), aliased_roots: Default::default(), fvar_alias_ver: 0, aliased_root_events: Vec::new() };
         st.set_checkpoint();
         st
     }
@@ -3551,5 +3638,38 @@ mod tests {
         assert!(reads_no_argument("() → tobj"));
         assert!(!reads_no_argument("(@& tobj) → tobj"));
         assert!(!reads_no_argument("(void, u8) → obj"));
+    }
+
+    /// Unknown `fileName` observation or an unreadable artifact fails closed (`None`), never classifying as portable.
+    #[test]
+    fn classify_path_dependence_fails_closed() {
+        use crate::artifact::{Header, Origin, Section};
+        let root = std::env::temp_dir().join(format!("leap-driver-pathdep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = root.join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let src = root.join("Mod.lean");
+        std::fs::write(&src, "def x := 1\n").unwrap();
+        let canon = src.canonicalize().unwrap();
+
+        let missing_hash = [0xAA; 32];
+        assert_eq!(super::classify_path_dependence(None, &store, &missing_hash, "", &src), None);
+        assert_eq!(super::classify_path_dependence(Some(false), &store, &missing_hash, "", &src), None);
+        assert_eq!(super::classify_path_dependence(Some(true), &store, &missing_hash, "", &src), Some(true));
+
+        let hdr = Header { module: "Mod".into(), origin: Origin::Built, base: [1; 32], direct: Vec::new() };
+        let pure_hash = crate::artifact::store(&store, &hdr, &[], &[(Section::Constants, b"pure body")]).unwrap();
+        assert_eq!(super::classify_path_dependence(None, &store, &pure_hash, "", &src), None);
+        assert_eq!(super::classify_path_dependence(Some(false), &store, &pure_hash, "", &src), Some(false));
+        assert_eq!(
+            super::classify_path_dependence(Some(false), &store, &pure_hash, &format!("1:0: info: {}\n", canon.display()), &src),
+            Some(true),
+        );
+
+        let embedded = format!("prefix {} suffix", canon.display());
+        let embed_hash = crate::artifact::store(&store, &hdr, &[], &[(Section::Constants, embedded.as_bytes())]).unwrap();
+        assert_eq!(super::classify_path_dependence(Some(false), &store, &embed_hash, "", &src), Some(true));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

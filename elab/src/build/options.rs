@@ -10,6 +10,9 @@ pub(super) fn resolve(project: &Path, workspace: Option<&Path>, modules: &[&str]
         .any(|name| project.join(name).is_file()).then_some(project)) else { return HashMap::new() };
     let dir = dir.canonicalize().expect("the Lake workspace's directory");
     crate::cli::lake_options(&dir, modules).into_iter()
-        .map(|(m, row)| (m, serde_json::value::to_raw_value(&row).expect("a module's options")))
+        .map(|(m, mut row)| {
+            super::plan::apply_lake_args_to_options_row(&mut row);
+            (m, serde_json::value::to_raw_value(&row).expect("a module's options"))
+        })
         .collect()
 }

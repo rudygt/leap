@@ -119,6 +119,10 @@ pub trait Core: 'static {
     fn finds_imported(&self, n: Name) -> bool;
     /// See `Meta::find_revision`.
     fn find_revision(&self) -> (&crate::meta::Found, crate::meta::FindRevision);
+    /// `Store::abstract_fvars_at`, skipping subterms whose free variables are all older than `xs`.
+    fn abstract_fvars_newer_at(&mut self, e: Expr, off: u32, xs: &[u32]) -> Expr {
+        self.st().abstract_fvars_at(e, off, xs)
+    }
     /// Whether a constant named `n` is in the current module's import closure or the module itself.
     fn sees_name(&self, n: Name) -> bool;
     /// The kernel's verdicts on the declarations `names` now: the pending declarations submitted, the checks waited
@@ -156,6 +160,7 @@ pub trait Core: 'static {
     /// Add an auxiliary declaration the current declaration's elaboration made: `find` returns it, ahead of the
     /// hidden stock constant of the same name, until `reset`.
     fn add_aux(&mut self, c: Const, export: crate::modules::Exported);
+    fn add_staged_aux(&mut self, c: Const, export: crate::modules::Exported, check: crate::meta::aux::Check);
     /// The auxiliary declarations' count, and their prefix of that count again.
     fn aux_len(&self) -> usize;
     /// Auxiliary constants in declaration order, including shadowed entries.
@@ -174,7 +179,8 @@ pub trait Core: 'static {
     fn forget_consts(&mut self, names: &[Name]) -> Result<(), String>;
     /// The current module's constant of name `n` is its earlier installation at index position `kept` again (none when
     /// that one is not indexed): the later one leaves the index and the kernel, which checks the earlier one again.
-    fn repoint_const(&mut self, n: Name, kept: Option<u32>) -> Result<(), String>;
+    /// Returns whether the later installation contributed a module entry.
+    fn repoint_const(&mut self, n: Name, kept: Option<u32>) -> Result<bool, String>;
     /// Take up `c`, realized by the current module, as an identical constant another module added (`Meta::adopt_const`).
     fn adopt_const(&mut self, c: &Const, export: crate::modules::Exported) -> bool;
     /// The declarations of `n`'s well-founded recursion clique, when an import defined `n` by it (Lean's
@@ -204,7 +210,8 @@ pub trait Core: 'static {
     /// Lean's synchronous `addDecl` check of declarations a command publishes next, with a kernel attached: checked
     /// once and kept by the kernel unless `retract_declarations` takes them back (`BuildKernel::check_tentative`).
     fn check_declarations(&mut self, cs: &[&Const]) -> R<()> {
-        self.check_declaration_batch(cs, false, &crate::kernel::worker::Limits::NONE)
+        let limits = crate::kernel::worker::Limits::from_options(self.opts());
+        self.check_declaration_batch(cs, false, &limits)
     }
     /// Check and keep a batch. An explicit mutual block contains precisely the submitted definitions.
     fn check_declaration_batch(&mut self, cs: &[&Const], mutual: bool, limits: &crate::kernel::worker::Limits) -> R<()>;
@@ -212,7 +219,7 @@ pub trait Core: 'static {
     fn limit_pending_declarations(&mut self, names: &[Name], heartbeats: u64, max_rec_depth: u32);
     /// Check a declaration against its live auxiliary prefix without publishing either. The auxiliary
     /// declarations are still owned by the surrounding term elaboration.
-    fn check_staged_declaration_batch(&mut self, prefix: &[&Const], cs: &[&Const], mutual: bool) -> R<()>;
+    fn check_staged_declaration_batch(&mut self, prefix: &[(Const, crate::kernel::worker::CheckLimit)], cs: &[&Const], mutual: bool, limits: &crate::kernel::worker::Limits) -> R<()>;
     /// Take back declarations `check_declarations` checked that will not be published.
     fn retract_declarations(&mut self, names: &[Name]) -> R<()>;
     /// The current module's constants `names`, which Lean code that went back from their environments declares again:
@@ -222,6 +229,7 @@ pub trait Core: 'static {
     /// The kernel holds `replacement` (`addAsAxiom`'s axiom) for the current module's constant of its name, a refused
     /// declaration Lean's environment keeps (`BuildKernel::hold`).
     fn kernel_holds(&mut self, replacement: Const);
+    fn kernel_omit(&mut self, name: Name);
     /// The structured exception of the last declaration the kernel refused, once.
     fn take_kernel_report(&mut self) -> Option<crate::kernel::report::Report>;
     /// Take up a record of `TermElab.lean meta` the current module adds (Lean's `modifyEnv` on an extension), in
@@ -247,6 +255,7 @@ pub trait Core: 'static {
     /// Go back to the layer `enter_record_layer` left: whether the layer it entered took a record.
     fn leave_record_layer(&mut self, outer: (crate::record::RecordLayer, bool)) -> bool;
     /// Select the layers whose records the caller's environment sees.
+    fn would_select_record_layers(&self, visibility: &dyn Fn(crate::record::RecordLayer) -> Option<bool>) -> bool;
     fn select_record_layers(&mut self, visibility: &dyn Fn(crate::record::RecordLayer) -> Option<bool>) -> bool;
     /// The records taken so far are the module's.
     fn settle_record_layers(&mut self);
@@ -270,6 +279,7 @@ pub trait Core: 'static {
     fn set_unification_hint_scope(&mut self, hints: &crate::info::UnificationHintScopes);
     fn set_reducibility_scope(&mut self, scope: &crate::info::RedScope);
     fn note_aux_reducibility(&mut self, name: Name, red_before: u64);
+    fn reconcile_aux_reducibility(&mut self, red_before: u64, changed: &[Name]);
     fn stash_xcache(&mut self) -> crate::meta::xcache::XCache;
     fn restore_xcache(&mut self, xcache: crate::meta::xcache::XCache);
 
@@ -876,6 +886,11 @@ impl Core for Meta {
     }
     fn checked_kernel_replacement(&mut self, n: Name) -> R<Option<Option<Const>>> {
         self.select_kernel_branch();
+        if self.aux_const(n).is_some() && self.aux.check(n) != crate::meta::aux::Check::Ordinary {
+            let term = self.st.cnst(n, &[]);
+            let (_, _, aux) = self.kernel_inputs(&[term])?;
+            return Ok(Some(aux.into_iter().find(|c| c.name == n)));
+        }
         let Some(kernel) = self.kernel.as_mut() else { return Ok(None) };
         if self.kernel_pending.contains(&n) || kernel.has_parked() {
             let pending = self.kernel_pending.iter().map(|&n| {
@@ -928,6 +943,9 @@ impl Core for Meta {
     fn find_revision(&self) -> (&crate::meta::Found, crate::meta::FindRevision) {
         Meta::find_revision(self)
     }
+    fn abstract_fvars_newer_at(&mut self, e: Expr, off: u32, xs: &[u32]) -> Expr {
+        Meta::abstract_fvars_newer_at(self, e, off, xs)
+    }
     fn shared_begin(&mut self) -> bool {
         Meta::shared_begin(self)
     }
@@ -959,6 +977,9 @@ impl Core for Meta {
     fn add_aux(&mut self, c: Const, export: crate::modules::Exported) {
         self.aux.push(c, export);
     }
+    fn add_staged_aux(&mut self, c: Const, export: crate::modules::Exported, check: crate::meta::aux::Check) {
+        self.aux.push_checked(c, export, check);
+    }
     fn aux_len(&self) -> usize {
         self.aux.len()
     }
@@ -989,7 +1010,8 @@ impl Core for Meta {
     fn add_const(&mut self, c: Const, export: crate::modules::Exported) {
         Meta::add_const(self, c, export)
     }
-    fn repoint_const(&mut self, n: Name, kept: Option<u32>) -> Result<(), String> {
+    fn repoint_const(&mut self, n: Name, kept: Option<u32>) -> Result<bool, String> {
+        let preliminary = self.env.index_of(n).is_some_and(|i| self.kernel.as_ref().is_some_and(|k| k.preliminary_only(i)));
         let retracted = self.kernel.as_mut().map(|k| k.retract(&self.env, &[n])).unwrap_or_default();
         if let Some(later) = self.env.index_of(n) {
             self.env.unlist(n, |i| i != later);
@@ -1007,7 +1029,7 @@ impl Core for Meta {
         if let Some(kernel) = self.kernel.as_mut() {
             kernel.park(retracted);
         }
-        Ok(())
+        Ok(!preliminary)
     }
     fn forget_consts(&mut self, names: &[Name]) -> Result<(), String> {
         // Constants of a realization branch or of another module's environment: not this one's.
@@ -1087,6 +1109,12 @@ impl Core for Meta {
         }
         Ok(())
     }
+    fn kernel_omit(&mut self, name: Name) {
+        self.kernel_pending.retain(|&n| n != name);
+        if let Some(kernel) = self.kernel.as_mut() {
+            kernel.omit(&self.env, name);
+        }
+    }
     fn kernel_holds(&mut self, replacement: Const) {
         if let Some(kernel) = self.kernel.as_mut() {
             kernel.hold(&self.env, replacement.name, replacement);
@@ -1111,13 +1139,13 @@ impl Core for Meta {
             }
         }
     }
-    fn check_staged_declaration_batch(&mut self, prefix: &[&Const], cs: &[&Const], mutual: bool) -> R<()> {
+    fn check_staged_declaration_batch(&mut self, prefix: &[(Const, crate::kernel::worker::CheckLimit)], cs: &[&Const], mutual: bool, limits: &crate::kernel::worker::Limits) -> R<()> {
         self.select_kernel_branch();
         let Some(kernel) = self.kernel.as_mut() else { return Ok(()) };
         let pending = self.kernel_pending.iter().map(|&n| {
             self.env.get(&self.st, n).ok_or_else(|| crate::meta::Ex::error("kernel check: pending declaration is absent"))
         }).collect::<R<Vec<_>>>()?;
-        kernel.probe_declarations(&mut self.st, &self.env, &pending, prefix, cs, mutual).map_err(crate::meta::Ex::error)
+        kernel.probe_declarations(&mut self.st, &self.env, &pending, prefix, cs, mutual, limits).map(|_| ()).map_err(crate::meta::Ex::error)
     }
     fn take_kernel_report(&mut self) -> Option<crate::kernel::report::Report> {
         self.kernel.as_mut().and_then(|k| k.take_report())
@@ -1151,6 +1179,9 @@ impl Core for Meta {
     }
     fn leave_record_layer(&mut self, outer: (crate::record::RecordLayer, bool)) -> bool {
         Meta::leave_record_layer(self, outer)
+    }
+    fn would_select_record_layers(&self, visibility: &dyn Fn(crate::record::RecordLayer) -> Option<bool>) -> bool {
+        Meta::would_select_record_layers(self, visibility)
     }
     fn select_record_layers(&mut self, visibility: &dyn Fn(crate::record::RecordLayer) -> Option<bool>) -> bool {
         Meta::select_record_layers(self, visibility)
@@ -1208,6 +1239,15 @@ impl Core for Meta {
         if self.xcache.red_version == red_before {
             let cut = self.env.index_of(name).unwrap_or_else(|| self.env.len());
             self.xcache.keep_older_than(cut);
+            self.xcache.red_version = self.info.red.version();
+        }
+    }
+    fn reconcile_aux_reducibility(&mut self, red_before: u64, changed: &[Name]) {
+        if self.xcache.red_version == red_before {
+            for &name in changed {
+                let cut = self.env.index_of(name).unwrap_or_else(|| self.env.len());
+                self.xcache.keep_older_than(cut);
+            }
             self.xcache.red_version = self.info.red.version();
         }
     }

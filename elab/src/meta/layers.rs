@@ -115,18 +115,8 @@ impl Meta {
                     journal.base_xcache.is_none() && !journal.base_xcache_dirty
                 };
                 if stash {
-                    // A status change of a constant leaves in force the answers found before the constant existed, as
-                    // Lean's declaration change log does (`checkDeclChangeLog`); other changes start the layer afresh.
-                    let env = match &t {
-                        Take::Entry(Record::Reducibility { name, .. }) => {
-                            let cut = self.env.index_of(*name).unwrap_or_else(|| self.env.len());
-                            let mut kept = self.xcache.clone();
-                            kept.keep_older_than(cut);
-                            kept
-                        }
-                        _ => self.xcache.environment(),
-                    };
-                    let prev = std::mem::replace(&mut self.xcache, env);
+                    let layered = self.layer_xcache(&t);
+                    let prev = std::mem::replace(&mut self.xcache, layered);
                     self.entry_journals.last_mut().expect("the overlay depth's journal").base_xcache = Some(prev);
                 }
             }
@@ -168,6 +158,21 @@ impl Meta {
         }
     }
 
+    /// The answers in force once a Lean layer's first change `t` to instances, reducibility or unification hints
+    /// applies over the outer ones: a status change of a constant leaves in force the answers found before the constant
+    /// existed, as Lean's declaration change log does (`checkDeclChangeLog`); other changes start the layer afresh.
+    fn layer_xcache(&self, t: &Take) -> super::xcache::XCache {
+        match t {
+            Take::Entry(Record::Reducibility { name, .. }) => {
+                let cut = self.env.index_of(*name).unwrap_or_else(|| self.env.len());
+                let mut kept = self.xcache.clone();
+                kept.keep_older_than(cut);
+                kept
+            }
+            _ => self.xcache.environment(),
+        }
+    }
+
     /// End the innermost overlay's journal and return the view for its records that go to the parent.
     pub(crate) fn close_entry_journal(&mut self, depth: usize) -> (RecordLayerMask, Option<super::xcache::XCache>) {
         if self.entry_journals.last().is_some_and(|j| j.depth > depth) {
@@ -175,6 +180,16 @@ impl Meta {
             return (j.hidden, j.base_xcache);
         }
         (RecordLayerMask::default(), None)
+    }
+
+    /// Whether `select_record_layers` would replay the innermost overlay's journal from its base snapshot.
+    pub fn would_select_record_layers(&self, visibility: &dyn Fn(RecordLayer) -> Option<bool>) -> bool {
+        let depth = self.overlay_entries.len();
+        self.entry_journals.last().is_some_and(|j| {
+            j.depth == depth && j.takes.iter().any(|&(l, _)| {
+                visibility(l).is_some_and(|selected| j.hidden.sees(l) != selected)
+            })
+        })
     }
 
     /// Restore the native registrations of the layers the selected environment sees.
@@ -197,11 +212,36 @@ impl Meta {
             prev_hidden.sees(*layer) != hidden.sees(*layer) && take_affects_synth(t)
         });
         let visible_affects_synth = takes.iter().any(|(layer, t)| hidden.sees(*layer) && take_affects_synth(t));
+        // Selecting the layers back after a selection without them (a read of an earlier environment) starts from the
+        // outer answers again, as their first change did.
+        let from_outer = synth_changed && visible_affects_synth && journal.base_xcache.is_none() && !journal.base_xcache_dirty
+            && !takes.iter().any(|(layer, t)| prev_hidden.sees(*layer) && take_affects_synth(t));
         let restored_xcache = if !synth_changed {
             let env = self.xcache.environment();
             Some(std::mem::replace(&mut self.xcache, env))
         } else if !visible_affects_synth {
             journal.base_xcache.take()
+        } else if from_outer {
+            let mut layered: Option<super::xcache::XCache> = None;
+            for (layer, t) in &takes {
+                if !hidden.sees(*layer) || !take_affects_synth(t) { continue; }
+                match (t, &mut layered) {
+                    (Take::Entry(Record::Reducibility { name, .. }), Some(kept)) => {
+                        let cut = self.env.index_of(*name).unwrap_or_else(|| self.env.len());
+                        kept.keep_older_than(cut);
+                    }
+                    (_, None) => layered = Some(self.layer_xcache(t)),
+                    _ => {
+                        layered = Some(self.xcache.environment());
+                        break;
+                    }
+                }
+            }
+            let layered = layered.expect("a visible change to instances");
+            let outer = std::mem::replace(&mut self.xcache, layered);
+            self.entry_journals.last_mut().expect("the overlay depth's journal").base_xcache = Some(outer);
+            let env = self.xcache.environment();
+            Some(std::mem::replace(&mut self.xcache, env))
         } else {
             None
         };

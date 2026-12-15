@@ -97,7 +97,7 @@ fn simp_trie_insertion_equals_lean_including_replacement_and_shared_versions() {
         let mut layer = super::super::super::Meta::<Native>::load().expect("meta image");
         let mut e = crate::elab::Elab::new(Native::new(crate::env::Store::empty(), crate::env::Env::new(Vec::new()), crate::info::Info::default()));
         layer.rt.with_test_elab(&mut e, |rt| {
-            let f = rt.fns.iter().position(|f| f.name.to_string() == <lean_rt::overrides::DiscrTreeInsertAuxSimpTheorem as lean_rt::typed::Signature>::NAME).expect("simp trie insertion") as u32;
+            let f = rt.fns.iter().position(|f| f.name().to_string() == <lean_rt::overrides::DiscrTreeInsertAuxSimpTheorem as lean_rt::typed::Signature>::NAME).expect("simp trie insertion") as u32;
             force_ir(rt, f);
             let mut versions = Vec::new();
             let cmp = rt.find_str("Lean.Meta.DiscrTree.Key.lt").unwrap();
@@ -122,7 +122,7 @@ fn simp_trie_insertion_equals_lean_including_replacement_and_shared_versions() {
                     assert_eq!(key_lt(a.borrow(), b.borrow()), expected);
                 }
             }
-            let search = rt.fns.iter().position(|f| f.name.to_string() == "Array.binSearchAux._at_._private.Lean.Meta.DiscrTree.Main.0.Lean.Meta.DiscrTree.getMatchLoop.spec_0._redArg").unwrap() as u32;
+            let search = rt.fns.iter().position(|f| f.name().to_string() == "Array.binSearchAux._at_._private.Lean.Meta.DiscrTree.Main.0.Lean.Meta.DiscrTree.getMatchLoop.spec_0._redArg").unwrap() as u32;
             force_ir(rt, search);
             cases.sort_by(|a, b| {
                 if key_lt(a.borrow(), b.borrow()) {

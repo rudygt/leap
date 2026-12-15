@@ -603,3 +603,11 @@ fn cases_after_convert_replaces_a_local() {
 fn cbv_ground_projections_match_stock_equation_metadata() {
     check_project(&[("AeneasMeta", include_str!("../fixtures/cbv_ground_projections.lean"))]);
 }
+
+/// `split` at a hypothesis under `backward.split` simplifies each branch with `SplitIf`'s discharger as simp's, which
+/// starts a fresh cache under each binder: a hypothesis whose levels sit under binders of their own takes simp past its
+/// step limit, and `split` fails, as in stock.
+#[test]
+fn split_backward_discharge_restarts_the_cache_under_binders() {
+    check_project(&[("Aeneas", include_str!("../fixtures/split_backward_discharge.lean"))]);
+}

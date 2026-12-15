@@ -1,6 +1,6 @@
 # Milestone 1c, nested support: container constructor validity (N4 and N5′)
 
-Part of [section 5 of the milestone 1c plan](../stateful-layer-m1c.md). The text has not been compiled. Lean is cited on `origin/model-m1c` at `147c5d8b94`, under `kernel/verification/refinement/theory/` and `kernel/verification/metalean/`.
+Part of [section 5 of the milestone 1c plan](../stateful-layer-m1c.md). The proof is in `theory/Model/Inductive/CtorValid.lean` and `CtorValidProof.lean`. The excerpts below describe its construction. Lean is cited on `origin/model-m1c` at `147c5d8b94`, under `kernel/verification/refinement/theory/` and `kernel/verification/metalean/`.
 
 Fix `P : Pred`, `hprov : P.Provenance` ([provenance.md](provenance.md)), `b : BlockDecl`, `syn : BlockSyn b`, `rs : List Row`, `hlay : BlockLayoutPos P.rows b syn rs`, `bev : BlockEv P b syn`. Set:
 - `I := blockOf P b syn bev`, `ι := blockSig P b syn bev`, `p := b.types.length`, `r := syn.registry.length`,

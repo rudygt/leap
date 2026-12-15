@@ -343,7 +343,7 @@ impl<H: Host> Rt<H> {
             return None;
         }
         let i = self.prepared_image(f)?;
-        let key = encode_name(self.fns[f as usize].name);
+        let key = encode_name(self.fns[f as usize].name());
         let file = self.prepared.as_mut()?.loaded(i);
         let begins = file.begins.as_ref()?;
         let idx = file.entries.binary_search_by(|&(kr, _)| {
@@ -437,7 +437,7 @@ impl<H: Host> Rt<H> {
             }
         }
         let entry = Entry { decoded, lits: lit_rows, vals, ops, args: p.args.clone(), tables: p.tables.clone(), nvars: p.nvars, np: p.np, erased: p.erased };
-        let pending = Pending { name: encode_name(self.fns[f as usize].name), images, callees, entry };
+        let pending = Pending { name: encode_name(self.fns[f as usize].name()), images, callees, entry };
         let st = self.prepared.as_mut().unwrap();
         st.recorded += 1;
         st.pending.entry(i).or_default().push(pending);
@@ -469,7 +469,7 @@ impl<H: Host> Rt<H> {
                     index_of(&mut file.images, (m.name.clone(), m.hash))
                 }).collect();
                 let names: Vec<u32> = p.callees.iter().map(|&g| {
-                    let n = encode_name(self.fns[g as usize].name);
+                    let n = encode_name(self.fns[g as usize].name());
                     *name_index.entry(n.clone()).or_insert_with(|| {
                         file.names.push(n);
                         file.names.len() as u32 - 1

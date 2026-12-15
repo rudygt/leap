@@ -26,7 +26,7 @@ impl<C: Core> Elab<C> {
         let decls: Vec<AuxDecl> = clique.iter().map(|p| {
             let value = self.erase_rec_app_syntax(p.value);
             let exported = self.clique_export(p.name, kind, clique.len());
-            AuxDecl { name: p.name, lparams: p.lparams.clone(), ty: p.ty, value, kind, exported, unsafe_: true, partial: false, kernel_replacement: None, all: all.clone() }
+            AuxDecl { name: p.name, lparams: p.lparams.clone(), ty: p.ty, value, kind, exported, unsafe_: true, partial: false, check_limit: None, kernel_replacement: None, all: all.clone() }
         }).collect();
         self.warn_if_clique_uses_sorry(&clique[0].ref_, &decls)?;
         self.unsafe_cliques.extend(names.iter().copied());
@@ -60,7 +60,7 @@ impl<C: Core> Elab<C> {
             });
             let value = self.erase_rec_app_syntax(value);
             let exported = self.clique_export(rec, AuxKind::Def(Hints::Opaque), clique.len());
-            AuxDecl { name: rec, lparams: p.lparams.clone(), ty: p.ty, value, kind: AuxKind::Def(Hints::Opaque), exported, unsafe_: false, partial: true, kernel_replacement: None, all: crate::env::Block::of(rec, recs.clone()) }
+            AuxDecl { name: rec, lparams: p.lparams.clone(), ty: p.ty, value, kind: AuxKind::Def(Hints::Opaque), exported, unsafe_: false, partial: true, check_limit: None, kernel_replacement: None, all: crate::env::Block::of(rec, recs.clone()) }
         }).collect();
         self.warn_if_clique_uses_sorry(&clique[0].ref_, &decls)?;
         self.unsafe_cliques.extend(recs.iter().copied());

@@ -1,6 +1,6 @@
 # Milestone 1c, nested support: canonical exposure, `defAuxEnv`, and specialization
 
-Part of [section 5 of the milestone 1c plan](../stateful-layer-m1c.md). The text has not been compiled. Lean is cited on `origin/model-m1c` at `147c5d8b94`, under `kernel/verification/refinement/theory/`.
+Part of [section 5 of the milestone 1c plan](../stateful-layer-m1c.md). The proof is in `theory/Model/Inductive/Exposure.lean`. The excerpts below describe its construction. Lean is cited on `origin/model-m1c` at `147c5d8b94`, under `kernel/verification/refinement/theory/`.
 
 ## 1. Canonical head exposure (`ExposeStepCanon`) and `LvlMapEq` bisimulation
 

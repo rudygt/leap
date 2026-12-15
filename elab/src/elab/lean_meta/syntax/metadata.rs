@@ -6,6 +6,23 @@ use crate::expr::syntax_value::{
 };
 use rustc_hash::FxHashMap;
 
+/// The module's text as the parser view holds it, when it is the module's Lean source text (`MetaHost::source`):
+/// compared once per pair, then the pair is kept (`MetaHost::source_text`).
+fn module_text<C: Core>(h: &mut MetaHost<C>) -> Option<Rc<str>> {
+    let view = h.elab_held().parser_view.as_ref().map(|v| v.src.clone())?;
+    if let Some((text, source)) = &h.source_text
+        && Rc::ptr_eq(text, &view)
+        && source.borrow().addr() == h.source.borrow().addr()
+    {
+        return Some(view);
+    }
+    if h.source.borrow().erase().str() != &*view {
+        return None;
+    }
+    h.source_text = Some((view.clone(), h.source.clone()));
+    Some(view)
+}
+
 pub(in crate::elab::lean_meta) fn metadata_syntax<C: Core>(
     h: &mut MetaHost<C>,
     stx: Ref<'_>,
@@ -24,7 +41,7 @@ pub(in crate::elab::lean_meta) fn metadata_syntax<C: Core>(
         let text = o.field(0);
         let source = *indexes.entry(text.addr()).or_insert_with(|| {
             let string = match current {
-                Some((p, shared)) if *p == text.addr() && &**shared == text.str() => shared.clone(),
+                Some((p, shared)) if *p == text.addr() => shared.clone(),
                 _ => text.str().into(),
             };
             intern_source(sources, &string)
@@ -80,12 +97,7 @@ pub(in crate::elab::lean_meta) fn metadata_syntax<C: Core>(
     let stx = stx.downcast::<lean::Syntax>().map_err(Trap)?;
     let mut indexes = FxHashMap::default();
     let mut sources = Vec::new();
-    let source = h.source.borrow().addr();
-    let current = h
-        .elab_held()
-        .parser_view
-        .as_ref()
-        .map(|v| (source, v.src.clone()));
+    let current = module_text(h).map(|text| (h.source.borrow().addr(), text));
     let tree = tree(h, stx, &mut indexes, &mut sources, &current)?;
     Ok(SyntaxValue { sources, tree })
 }
@@ -133,6 +145,79 @@ pub(in crate::elab::lean_meta) fn lean_metadata_syntax<C: Core>(
             }
         }
     }
-    let strings: Vec<Obj> = stx.sources.iter().map(|s| Obj::string(s)).collect();
+    // The module's text is its Lean source text, shared; another text is copied.
+    let module = module_text(h);
+    let strings: Vec<Obj> = stx
+        .sources
+        .iter()
+        .map(|s| match &module {
+            Some(text) if Rc::ptr_eq(text, s) => h.source.clone().erase(),
+            _ => Obj::string(s),
+        })
+        .collect();
     tree(h, &stx.tree, &strings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::elab::Elab;
+    use crate::elab::syntax_cmds::elab_host::ParserView;
+    use crate::env::{Env, Store};
+    use crate::syntax::{Info, Node, Syntax};
+
+    /// Syntax over the current module's text shares its Lean source text both ways; after another file of the same
+    /// length becomes current, syntax over the earlier text still has that text, its own substrings and positions.
+    #[test]
+    #[ignore = "requires LEAP_LEAN_PATH with LeapMeta"]
+    fn metadata_syntax_shares_the_current_text_and_keeps_an_earlier_one() {
+        std::thread::Builder::new().stack_size(crate::stack::STACK_BYTES).spawn(|| {
+            type Native = crate::meta::Meta;
+            super::super::super::set_imports(&["Lean".into()]);
+            let mut el = Elab::new(Native::new(Store::empty(), Env::new(Vec::new()), Default::default()));
+            let first: Rc<str> = "def f := g".into();
+            let second: Rc<str> = "abc d := e".into();
+            let scope = Rc::new(crate::parse::engine::Scope {
+                tokens: Default::default(), cats: Default::default(), scoped: Default::default(), active: Default::default(), kinds: Default::default(),
+            });
+            let current = |el: &mut Elab<Native>, file: &str, text: &Rc<str>| {
+                el.set_parser_view(ParserView { scope: scope.clone(), aliases: Default::default(), src: text.clone() });
+                super::super::super::diagnostic_file(el, file, text).unwrap();
+            };
+            current(&mut el, "A.lean", &first);
+            let g = el.m.n("g");
+            let ident = Syntax::with_info(Node::Ident(g, Vec::new()), Info::Orig { lead: 9, pos: 9, trail: 10, end: 10 });
+            let value = SyntaxValue::capture(&ident, &el.m.st_ref().names, &first);
+            // The identifier's `rawVal`: its substring's text and positions.
+            let raw = |o: &Obj| {
+                let s = o.borrow().field(1);
+                (s.field(0).addr(), s.field(0).str().to_owned(), s.field(1).unbox(), s.field(2).unbox())
+            };
+            {
+                let mut meta = super::super::super::Meta::enter(&mut el).unwrap();
+                let h = &mut meta.rt.host;
+                let lean = lean_metadata_syntax(h, &value);
+                assert_eq!(raw(&lean), (h.source.borrow().addr(), first.to_string(), 9, 10));
+                let back = metadata_syntax(h, lean.borrow()).unwrap();
+                assert!(Rc::ptr_eq(&back.sources[0], &first));
+                assert!(back.equiv(&value));
+            }
+            current(&mut el, "B.lean", &second);
+            let mut meta = super::super::super::Meta::enter(&mut el).unwrap();
+            let h = &mut meta.rt.host;
+            let lean = lean_metadata_syntax(h, &value);
+            let (addr, text, start, stop) = raw(&lean);
+            assert_ne!(addr, h.source.borrow().addr());
+            assert_eq!((text.as_str(), start, stop), (&*first, 9, 10));
+            let back = metadata_syntax(h, lean.borrow()).unwrap();
+            assert_eq!(&*back.sources[0], &*first);
+            assert!(back.equiv(&value));
+            // Syntax over the new current text shares it.
+            let ident = Syntax::with_info(Node::Ident(g, Vec::new()), Info::Orig { lead: 9, pos: 9, trail: 10, end: 10 });
+            let now = SyntaxValue::capture(&ident, &meta.rt.host.elab_held().m.st_ref().names, &second);
+            let h = &mut meta.rt.host;
+            let lean = lean_metadata_syntax(h, &now);
+            assert_eq!(raw(&lean), (h.source.borrow().addr(), second.to_string(), 9, 10));
+        }).unwrap().join().unwrap();
+    }
 }

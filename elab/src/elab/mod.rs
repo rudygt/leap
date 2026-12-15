@@ -706,6 +706,9 @@ pub struct Elab<C: Core> {
     /// and `indirectModUseExt` entries stay there, as `realizeConst` replays it into its caller without them
     /// (`extraModUses`' `replay?` keeps only the entries the caller has, `indirectModUseExt` has none).
     pub(in crate::elab) realizing: Vec<Name>,
+    /// Whether Lean code's reads changed the record layers the frames selected since the last command's end
+    /// (`lean_meta::layers::select_for_read`): the command's end selects the frames' again.
+    pub(in crate::elab) read_selected: bool,
     /// Where the module's published constants stood when the proof of each theorem being elaborated on a branch of its
     /// own (`elabAsync`) began.
     pub(in crate::elab) proof_branch_starts: rustc_hash::FxHashMap<Name, usize>,
@@ -1026,6 +1029,7 @@ impl<C: Core> Elab<C> {
             realized_undo: Vec::new(),
             realized_by: Default::default(),
             realizing: Vec::new(),
+            read_selected: false,
             proof_branch_starts: Default::default(),
             proof_branches: Default::default(),
             realized_consts: Default::default(),
@@ -1087,35 +1091,62 @@ impl<C: Core> Elab<C> {
 
     /// Select the registrations in force from the engine journal and from uncommitted auxiliaries.
     fn select_native_layers(&mut self, visibility: &dyn Fn(RecordLayer) -> Option<bool>) {
-        let Some(start) = self.aux_restore.iter().position(|r| {
-            visibility(r.layer).is_some_and(|seen| seen == r.suspended.is_some())
-        }) else {
+        if self.aux_restore.is_empty() {
             self.m.select_record_layers(visibility);
+            return;
+        }
+        let journal_changes = self.m.would_select_record_layers(visibility);
+        let start = if journal_changes {
+            // Replaying the engine journal restores a base snapshot that may precede (missing) or follow (containing)
+            // any uncommitted auxiliary registration in `aux_restore`, so all of `aux_restore` must be unwound before
+            // `select_record_layers` and its visible registrations re-applied after.
+            0
+        } else if let Some(start) = self.aux_restore.iter().position(|r| {
+            visibility(r.layer).is_some_and(|seen| seen == r.suspended.is_some())
+        }) {
+            start
+        } else {
             return;
         };
         let mut journal = std::mem::take(&mut self.aux_restore);
         let suffix = &mut journal[start..];
         let was_visible: Vec<_> = suffix.iter().map(|r| r.suspended.is_none()).collect();
+        let mut changed_reds = Vec::new();
+        for (entry, &was_visible) in suffix.iter().zip(&was_visible) {
+            if visibility(entry.layer).is_some_and(|seen| seen != was_visible)
+                && let decl::AuxRestore::Red(n, _) = entry.restore
+            {
+                changed_reds.push(n);
+            }
+        }
+        let red_before = self.m.info().red.version();
         for (entry, &was_visible) in suffix.iter_mut().zip(&was_visible).rev() {
             if was_visible {
                 let mut actual = entry.restore.clone();
-                self.exchange_aux(&mut actual);
+                self.exchange_aux_raw(&mut actual);
                 entry.suspended = Some(actual);
             }
         }
-        if self.m.select_record_layers(visibility) {
-            // A journal base taken while an auxiliary was registered can contain that registration.
-            for (entry, &was_visible) in suffix.iter().zip(&was_visible).rev() {
-                if was_visible { self.undo_aux(entry.restore.clone()); }
+        let red_after_select = if journal_changes && self.m.select_record_layers(visibility) {
+            let red_after_select = self.m.info().red.version();
+            // A journal base taken while an auxiliary was registered can contain that registration, including one
+            // already suspended before this selection; undo every entry in `suffix` so only the newly selected ones
+            // remain after replay.
+            for entry in suffix.iter().rev() {
+                self.undo_aux_raw(entry.restore.clone());
             }
-        }
+            red_after_select
+        } else {
+            red_before
+        };
         for (entry, was_visible) in suffix.iter_mut().zip(was_visible) {
             if visibility(entry.layer).unwrap_or(was_visible) {
                 let mut actual = entry.suspended.take().expect("a registration to select");
-                self.exchange_aux(&mut actual);
+                self.exchange_aux_raw(&mut actual);
                 entry.restore = actual;
             }
         }
+        self.m.reconcile_aux_reducibility(red_after_select, &changed_reds);
         self.aux_restore = journal;
     }
 
@@ -1127,34 +1158,43 @@ impl<C: Core> Elab<C> {
         self.aux_restore.extract_if(.., |r| r.suspended.is_none()).collect()
     }
 
-    /// Swap an auxiliary declaration's cached registration with its saved value.
-    fn exchange_aux(&mut self, r: &mut decl::AuxRestore) {
+    /// Swap an auxiliary declaration's cached registration with its saved value, without updating `xcache`.
+    fn exchange_aux_raw(&mut self, r: &mut decl::AuxRestore) {
+        let info = self.m.info_mut();
         match r {
             decl::AuxRestore::Matcher(n, value) => {
-                let info = self.m.info_mut();
                 *value = match value.take() {
                     Some(value) => info.matchers.insert(*n, value),
                     None => info.matchers.remove(n),
                 };
             }
             decl::AuxRestore::Sparse(n, value) => {
-                let info = self.m.info_mut();
                 *value = match value.take() {
                     Some(value) => info.sparse_cases_on.insert(*n, value),
                     None => info.sparse_cases_on.remove(n),
                 };
             }
             decl::AuxRestore::Red(n, value) => {
-                let n = *n;
-                let prev = self.m.info().red.version();
                 *value = match value.take() {
-                    Some(value) => self.m.info_mut().red.insert(n, value),
-                    None => self.m.info_mut().red.remove(&n),
+                    Some(value) => info.red.insert(*n, value),
+                    None => info.red.remove(n),
                 };
-                self.m.note_aux_reducibility(n, prev);
             }
         }
     }
+
+    /// Swap an auxiliary declaration's cached registration with its saved value.
+    fn exchange_aux(&mut self, r: &mut decl::AuxRestore) {
+        if let decl::AuxRestore::Red(n, _) = *r {
+            let prev = self.m.info().red.version();
+            self.exchange_aux_raw(r);
+            self.m.note_aux_reducibility(n, prev);
+        } else {
+            self.exchange_aux_raw(r);
+        }
+    }
+
+    fn undo_aux_raw(&mut self, mut r: decl::AuxRestore) { self.exchange_aux_raw(&mut r); }
 
     fn undo_aux(&mut self, mut r: decl::AuxRestore) { self.exchange_aux(&mut r); }
 

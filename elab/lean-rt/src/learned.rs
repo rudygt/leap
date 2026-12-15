@@ -88,11 +88,11 @@ impl<H: Host> Rt<H> {
         let mut seen = rustc_hash::FxHashSet::default();
         let mut out = Vec::new();
         for &(f, d) in &l.decls {
-            let name = encode_name(self.fns[f as usize].name);
+            let name = encode_name(self.fns[f as usize].name());
             if seen.insert(name.clone()) { out.push((name, d, computed.contains(&f))); }
         }
         for &f in l.coded.iter().filter(|&&f| self.preparable(f)).chain(&l.computed) {
-            let name = encode_name(self.fns[f as usize].name);
+            let name = encode_name(self.fns[f as usize].name());
             if seen.insert(name.clone()) { out.push((name, 0, computed.contains(&f))); }
         }
         let decoded = std::mem::take(&mut *DECODED.lock().unwrap());

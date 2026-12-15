@@ -1301,9 +1301,12 @@ pub struct Exts {
     checked_env: Option<CheckedEnvironment>,
     /// The environment layers of native work Lean code entered that took records Lean code can still drop, each
     /// with the constants epoch of the Lean environment it is in (`bind_record_layer`).
-    record_layers: Shared<Vec<BoundRecordLayer>>,
+    pub(super) record_layers: Shared<RecordLayers>,
     /// The last layer made, and the last one whose records are the module's (`settle_record_layers`).
     last_record_layer: RecordLayer,
+    /// While a logged message's live environment is current (`LiveEnvironment::with`): its reads see the record
+    /// layers selected when it was logged, and select none (`layers::select_for_read`).
+    pub(super) live_reads: bool,
     settled_record_layer: RecordLayer,
     /// For each extension taking the module's records (`applied`), its state before it took up the first record of
     /// a layer not yet settled, with the revision of the latest of the module's records and how many scope changes it
@@ -1327,6 +1330,11 @@ pub struct Exts {
 }
 
 impl Exts {
+    /// Whether no record layer of native work is bound to a Lean environment.
+    pub(super) fn record_layers_empty(&self) -> bool {
+        self.record_layers.bound.is_empty()
+    }
+
     fn intern_module(&mut self, name: &str) -> ModuleId {
         if let Some(&id) = self.module_names.ids.get(name) { return id; }
         let id = ModuleId(u32::try_from(self.module_names.names.len()).expect("module name index"));
@@ -2141,25 +2149,35 @@ fn build_imported<C: Core>(rt: &mut Rt<H<C>>, module: Name) -> R<Imported> {
     };
     let (mut modules, mut module_names, mut all, mut data) = (Vec::with_capacity(cap), Vec::with_capacity(cap), Vec::new(), Vec::with_capacity(cap));
     let mut srcs: Vec<(Src, Option<OLeanLevel>)> = Vec::with_capacity(cap);
-    let mut image_pos = FxHashMap::with_capacity_and_hasher(cap, Default::default());
-    let mut build_pos = FxHashMap::with_capacity_and_hasher(cap.saturating_sub(rt.host.im.modules().len()), Default::default());
+    let resolved_imgs: Vec<Option<usize>> = match &known {
+        Some(h) => h.modules.iter().map(|(name, _)| {
+            match rt.host.exts.image_by_name.get(name) {
+                Some(&i) => i,
+                None => {
+                    let text = rt.elab().m.st_ref().names.display(*name);
+                    let i = rt.host.exts.module_indices.get(&text).copied();
+                    let id = rt.host.exts.intern_module(&text);
+                    rt.host.exts.module_id_by_name.insert(*name, id);
+                    rt.host.exts.image_by_name.insert(*name, i);
+                    i
+                }
+            }
+        }).collect(),
+        None => Vec::new(),
+    };
+    let n_img = if known.is_some() {
+        resolved_imgs.iter().filter(|i| i.is_some()).count()
+    } else {
+        cap
+    };
+    let mut image_pos = FxHashMap::with_capacity_and_hasher(n_img, Default::default());
+    let mut build_pos = FxHashMap::with_capacity_and_hasher(cap - n_img, Default::default());
     let mut by_native_module = FxHashMap::with_capacity_and_hasher(cap, Default::default());
     let mut images_without_data = Vec::new();
     let mut builds_without_data = Vec::new();
     let (is_module, imports) = match &known {
         Some(h) => {
-            for (k, (name, e)) in h.modules.iter().enumerate() {
-                let img = match rt.host.exts.image_by_name.get(name) {
-                    Some(&i) => i,
-                    None => {
-                        let text = rt.elab().m.st_ref().names.display(*name);
-                        let i = rt.host.exts.module_indices.get(&text).copied();
-                        let id = rt.host.exts.intern_module(&text);
-                        rt.host.exts.module_id_by_name.insert(*name, id);
-                        rt.host.exts.image_by_name.insert(*name, i);
-                        i
-                    }
-                };
+            for (k, ((name, e), &img)) in h.modules.iter().zip(resolved_imgs.iter()).enumerate() {
                 let src = match img {
                     Some(i) => Src::Image(u32::try_from(i).expect("image module index")),
                     None => {
@@ -3563,7 +3581,29 @@ pub(super) fn new_record_layer<C: Core>(rt: &mut Rt<H<C>>) -> RecordLayer {
 
 /// The records of `layer` are in the Lean environments at constants epoch `epoch`.
 pub(super) fn bind_record_layer_at<C: Core>(rt: &mut Rt<H<C>>, layer: RecordLayer, epoch: usize) {
-    rt.host.exts.record_layers.push(BoundRecordLayer { layer, epoch, caller: None, visible: true });
+    rt.host.exts.record_layers.bind(BoundRecordLayer { layer, epoch, caller: None, visible: true });
+}
+
+/// The record layers bound to Lean environments, and which of them the selected environment sees.
+#[derive(Clone, Default)]
+pub(super) struct RecordLayers {
+    bound: Vec<BoundRecordLayer>,
+    /// Constants epochs whose environments see exactly the visible layers: the one `layers::select_environment`
+    /// selected all of them for, and those whose reads found nothing to change (`layers::select_for_read`). A read of
+    /// another engine environment's states selects that one's first.
+    pub(super) selected: Vec<usize>,
+    /// While reads of other environments' states have changed the selection (`layers::select_for_read`), the
+    /// selection the frames made, which the module's records take at the end of the command
+    /// (`layers::restore_frame_selection`).
+    pub(super) frame_selection: Option<(Vec<usize>, Vec<(RecordLayer, bool)>)>,
+}
+
+impl RecordLayers {
+    /// A layer visible from now on, which the selected epochs do not see.
+    fn bind(&mut self, layer: BoundRecordLayer) {
+        self.bound.push(layer);
+        self.selected.clear();
+    }
 }
 
 /// A committed record layer and the Core state that can replace its environment while a frame is running.
@@ -3582,27 +3622,45 @@ pub(super) fn bind_record_layer<C: Core, S: EnvState>(rt: &mut Rt<H<C>>, layer: 
     let module = rt.elab().module;
     let epoch = rt.host.exts.enter_constants_epoch(module, parent, &[]);
     set_state_epoch(rt, state, epoch)?;
-    rt.host.exts.record_layers.push(BoundRecordLayer { layer, epoch, caller: Some(State::of(state.erase())), visible: true });
+    rt.host.exts.record_layers.bind(BoundRecordLayer { layer, epoch, caller: Some(State::of(state.erase())), visible: true });
     Ok(())
 }
 
 /// Changes in which record layers the selected environment sees, with the epochs that own them.
 pub(super) fn select_record_layers<C: Core>(rt: &mut Rt<H<C>>, seen: usize, scope: super::layers::Selection) -> Vec<(RecordLayer, usize, bool)> {
-    if rt.host.exts.record_layers.is_empty() { return Vec::new(); }
+    if rt.host.exts.record_layers.bound.is_empty() { return Vec::new(); }
     
     let exts = &mut rt.host.exts;
     let selected = |b: &BoundRecordLayer| match scope {
         super::layers::Selection::After(epoch) => b.epoch > epoch,
         super::layers::Selection::Caller(state) => b.caller.as_ref().is_some_and(|caller| caller.ref_handle().addr() == state),
     };
-    let changed: Vec<_> = exts.record_layers.iter().filter(|b| selected(b))
+    let changed: Vec<_> = exts.record_layers.bound.iter().filter(|b| selected(b))
         .filter_map(|b| {
             let visible = exts.epochs.sees(seen, b.epoch);
             (visible != b.visible).then_some((b.layer, b.epoch, visible))
         }).collect();
     if !changed.is_empty() {
-        for b in exts.record_layers.iter_mut().filter(|b| selected(b)) {
+        for b in exts.record_layers.bound.iter_mut().filter(|b| selected(b)) {
             b.visible = exts.epochs.sees(seen, b.epoch);
+        }
+    }
+    changed
+}
+
+/// Which record layers are visible.
+pub(super) fn record_layer_visibility<C: Core>(rt: &Rt<H<C>>) -> Vec<(RecordLayer, bool)> {
+    rt.host.exts.record_layers.bound.iter().map(|b| (b.layer, b.visible)).collect()
+}
+
+/// Changes that make the record layers in `visibility` visible as it says, with the epochs that own them.
+pub(super) fn reselect_record_layers<C: Core>(rt: &mut Rt<H<C>>, visibility: &[(RecordLayer, bool)]) -> Vec<(RecordLayer, usize, bool)> {
+    let mut changed = Vec::new();
+    for b in rt.host.exts.record_layers.bound.iter_mut() {
+        let Some(&(_, visible)) = visibility.iter().find(|&&(layer, _)| layer == b.layer) else { continue };
+        if visible != b.visible {
+            b.visible = visible;
+            changed.push((b.layer, b.epoch, visible));
         }
     }
     changed
@@ -3645,8 +3703,8 @@ pub(super) fn restore_layered_states<C: Core>(rt: &mut Rt<H<C>>, removed: &[std:
 pub(super) fn settle_record_layers<C: Core>(rt: &mut Rt<H<C>>) -> bool {
     let exts = &mut rt.host.exts;
     exts.settled_record_layer = exts.last_record_layer;
-    let suspended = exts.record_layers.iter().any(|b| !b.visible);
-    if !exts.record_layers.is_empty() { exts.record_layers = Default::default(); }
+    let suspended = exts.record_layers.bound.iter().any(|b| !b.visible);
+    if !exts.record_layers.bound.is_empty() { exts.record_layers = Default::default(); }
     if !exts.layered_bases.is_empty() { exts.layered_bases = Default::default(); }
     exts.version_undo.clear();
     exts.purge_retired();
@@ -3764,6 +3822,7 @@ fn retired_view<C: Core>(rt: &mut Rt<H<C>>, i: usize, s: State, seen: usize) -> 
 /// The state of extension `ext` (borrowed) at extension version `v` of environment `env` (borrowed): one the version
 /// does not hold a state of its own for is the module's, with the retired records the environment's epoch sees.
 fn env_state<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'_>, v: usize, env: Env<'_>) -> R<State> {
+    super::layers::select_for_read(rt, env).map_err(Trap)?;
     let (s, own) = state_of(rt, ext, v)?;
     if own || !env.engine() { return Ok(s); }
     retired_view(rt, ext_idx(ext), s, env.epoch())
@@ -4951,17 +5010,17 @@ lean_rt::prim! {
         let checked = if has_extra {
             None
         } else {
-            in_environments_view(rt, |rt| realize::with_environment(rt, checked_env, |rt| {
+            with_kernel_environment(rt, checked_env, |rt| {
                 if hidden(rt, checked_env, n) || rt.elab().m.find_kernel(n).is_none() { return Ok(None); }
                 let replacement = rt.elab().m.checked_kernel_replacement(n).map_err(|e| lean_rt::interp::Trap(format!("{e:?}")))?;
                 if let Some(c) = replacement {
                     return Ok(Some(c.map_or_else(|| Obj::scalar(0), |c| some_obj(encode_constant_info(&mut rt.host, &c)))));
                 }
-                let Some(i) = rt.elab().m.env().index_of(n) else { return Ok(None) };
+                let Some(crate::meta::Resolved::Indexed { i, .. }) = rt.elab().m.resolve_kernel(n) else { return Ok(None) };
                 if !rt.host.exts.preliminary_consts.contains_key(&i) { return Ok(None); }
                 let c = rt.elab().m.find_kernel(n).unwrap().clone();
                 Ok(Some(some_obj(encode_constant_info(&mut rt.host, &c))))
-            }))?
+            })?
         };
         if let Some(checked) = checked { return Ok(checked); }
         find_constant(rt, checked_env, name)
@@ -5870,7 +5929,7 @@ fn extra_owner<C: Core>(rt: &mut Rt<H<C>>, n: Ref<'_>) -> Option<usize> {
     let n_name = n.downcast::<lean::Name>().ok()?;
     let id = rt.find_name(n_name)? as usize;
     let fun = &rt.fns[id];
-    let (name, declaration) = (fun.name, fun.head.as_ref()?.source_addr());
+    let (name, declaration) = (fun.name(), fun.head.as_ref()?.source_addr());
     if rt.host.exts.ir_regions.is_empty() {
         let n_im = rt.host.im.modules().len();
         let mut regions: Vec<_> = rt.host.im.modules().iter().enumerate()
@@ -6077,24 +6136,37 @@ fn ensure_project_ext_index<C: Core>(rt: &mut Rt<H<C>>) {
     let project = rt.host.exts.project.clone();
     let main_module = rt.host.exts.main_module;
     let entries_revision = rt.host.exts.entries_revision;
-    let mut by_ext: Vec<Vec<(ModuleId, Ref<'static>)>> = Vec::with_capacity(rt.host.exts.ext_names.len());
+    let mut by_ext: Vec<Vec<(ModuleId, Ref<'static>)>> = rt.host.exts.project_ext_index.take()
+        .map(|mut old| {
+            for v in &mut old.by_ext {
+                v.clear();
+            }
+            old.by_ext
+        })
+        .unwrap_or_default();
+    let ext_len = rt.host.exts.ext_names.len();
+    if by_ext.len() < ext_len {
+        by_ext.resize_with(ext_len, Vec::new);
+    }
     for &(m, private) in project.iter() {
         if Some(m) == main_module {
             continue;
         }
-        if rt.host.exts.module_entries.get(&m).is_none() {
-            ensure_module_entries_by_id(rt, m);
-        }
         let level = OLeanLevel::declaration(private) as usize;
-        if let Some(parts) = rt.host.exts.module_entries.get(&m) {
+        let parts = if let Some(parts) = rt.host.exts.module_entries.get(&m) {
+            Some(parts)
+        } else {
+            ensure_module_entries_by_id(rt, m);
+            let new_len = rt.host.exts.ext_names.len();
+            if by_ext.len() < new_len {
+                by_ext.resize_with(new_len, Vec::new);
+            }
+            rt.host.exts.module_entries.get(&m)
+        };
+        if let Some(parts) = parts {
             for &(ext_id, arr) in parts[level].iter() {
-                if non_empty_array(arr) {
-                    let idx = ext_id as usize;
-                    if idx >= by_ext.len() {
-                        by_ext.resize_with(idx + 1, Vec::new);
-                    }
-                    by_ext[idx].push((m, arr));
-                }
+                debug_assert!(non_empty_array(arr));
+                by_ext[ext_id as usize].push((m, arr));
             }
         }
     }
@@ -6269,10 +6341,25 @@ fn query_projection<C: Core>(m: &mut C, terms: &mut [crate::expr::Expr], op: cra
     })
 }
 
+/// A query takes its environment as a value. Even two environments that
+/// contain the same names can select different installations of those names.
+fn with_kernel_environment<C: Core, T>(
+    rt: &mut Rt<H<C>>, env: Env<'_>, query: impl FnOnce(&mut Rt<H<C>>) -> R<T>,
+) -> R<T> {
+    if !env.engine() { return query(rt); }
+    realize::with_environment(rt, env, |rt| {
+        let view = hidden_constants(rt, env.epoch());
+        let outer = rt.elab().m.replace_branch_view(view);
+        let result = query(rt);
+        super::leave_caller(rt, outer);
+        result
+    })
+}
+
 fn kernel_query<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, lctx: Ref<'_, lean::LocalContext>, args: &[Ref<'_>], op: crate::kernel::Op) -> R<Obj> {
     drop(rt.elab().m.take_kernel_report());
     let saved = rt.elab().m.lctx();
-    let result = (|| {
+    let result = with_kernel_environment(rt, env, |rt| {
         let ctx = super::state::to_ctx_typed(rt, lctx)?;
         rt.elab().m.set_lctx(ctx);
         let terms = args[..op.arity()].iter().map(|&t| super::handles::to_expr(&mut rt.host, t)).collect::<R<Vec<_>>>()?;
@@ -6281,7 +6368,7 @@ fn kernel_query<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, lctx: Ref<'_, lean::Lo
             return Ok(result);
         }
         Ok(rt.elab().m.kernel_query(&terms, op).map_err(KernelRefusal::Engine))
-    })();
+    });
     rt.elab().m.set_lctx(saved);
     Ok(match result? {
         Ok(crate::kernel::Answer::Whnf(e)) => Obj::ctor(1, [expr(&mut rt.host, e).erase()], 0),
@@ -6302,7 +6389,7 @@ lean_rt::prim! {
 fn kernel_check_in<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, lctx: Ref<'_, lean::LocalContext>, term: Ref<'_>) -> R<Obj> {
     drop(rt.elab().m.take_kernel_report());
     let saved = rt.elab().m.lctx();
-    let result = (|| {
+    let result = with_kernel_environment(rt, env, |rt| {
         let ctx = super::state::to_ctx_typed(rt, lctx)?;
         rt.elab().m.set_lctx(ctx);
         let e = super::handles::to_expr(&mut rt.host, term)?;
@@ -6330,7 +6417,7 @@ fn kernel_check_in<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, lctx: Ref<'_, lean:
             }
         }
         Ok(rt.elab().m.check_with_kernel(e).map_err(KernelRefusal::Engine))
-    })();
+    });
     rt.elab().m.set_lctx(saved);
     if rt.trace_frames {
         eprintln!("[kernel] check {}", if result.is_ok() { "passed" } else { "rejected" });
@@ -6409,7 +6496,11 @@ pub(super) fn differing_extension_states<C: Core>(rt: &mut Rt<H<C>>, env0: Ref<'
     let (exts0, exts) = (checked.exts(), env.exts());
     if lean_states(exts0) || lean_states(exts) { return Ok(indices.to_vec()); }
     let (v0, v) = (exts_version(exts0)?, exts_version(exts)?);
-    let same_epoch = rt.host.exts.retired.is_empty() || checked.epoch() == env.epoch();
+    // The states can differ by retired records only if one environment sees a record the other does not: whether a
+    // record is still kept (some environment, an info tree's or a message's, holds its epoch) must not decide it.
+    let (e0, e1) = (checked.epoch(), env.epoch());
+    let exts_ = &rt.host.exts;
+    let same_epoch = e0 == e1 || exts_.retired.iter().all(|r| exts_.sees_epoch(e0, r.epoch) == exts_.sees_epoch(e1, r.epoch));
     if v == v0 && same_epoch { return Ok(Vec::new()); }
     sync_version(rt, v0)?;
     sync_version(rt, v)?;
@@ -10418,7 +10509,8 @@ fn get_state_unsafe_in<C: Core>(
     let checked = async_mode.is_scalar() && async_mode.unbox() == 0;
     let v = if checked { checked_exts_version(rt, env.borrow())? } else { exts_version(checked_env_.exts())? };
     let retired_epoch = checked_env_.engine().then(|| checked_env_.epoch());
-    if let Some(obj) = with_env_state_fast(rt, ext, v, retired_epoch, |r| r.to_owned()) {
+    // A read that selects other record layers takes the slow path, which selects them.
+    if !super::layers::selects_for_read(rt, checked_env_) && let Some(obj) = with_env_state_fast(rt, ext, v, retired_epoch, |r| r.to_owned()) {
         return Ok(obj);
     }
     let s = env_state(rt, ext, v, checked_env_)?;
@@ -10672,6 +10764,8 @@ fn with_persistent_state_fast<C: Core, T>(
     rt: &mut Rt<H<C>>, ext_base: Ref<'_>, v: usize, env: Env<'_>, simple: bool,
     f: impl FnOnce(Ref<'_>) -> T,
 ) -> Option<T> {
+    // A read that selects other record layers takes the slow path, which selects them.
+    if super::layers::selects_for_read(rt, env) { return None; }
     let retired_epoch = env.engine().then(|| env.epoch());
     with_env_state_fast(rt, ext_base, v, retired_epoch, |s| {
         let r = s.field(1);
@@ -11750,7 +11844,7 @@ fn eval_const_in<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, n: Ref<'_, lean::Name
             // Isolated evaluations may compile a fresh wrapper under a name the runtime has used before.
             let boxed = super::boxed_function(rt, f)?;
             if !direct && boxed != f {
-                let name = rt.fns[boxed as usize].name;
+                let name = rt.fns[boxed as usize].name();
                 load_reachable(rt, env, name)?;
             }
             super::closure(rt, boxed)?
@@ -11770,7 +11864,7 @@ fn run_image_initializers<C: Core>(rt: &mut Rt<H<C>>, image: usize, env: Ref<'_>
     let names = Obj::<lean_rt::view::Array<lean::Name>>::array_of(std::iter::once(name.to_owned()));
     let out = lean_rt::calls::mark_mod_inits_run(rt, names.borrow(), Erased)?;
     est_value_obj(rt, out.erase(), "the imported modules' initializers")?;
-    let decls = Obj::<lean_rt::view::Array<lean::Name>>::array_of(inits.iter().map(|&f| rt.fns[f as usize].name.to_owned()));
+    let decls = Obj::<lean_rt::view::Array<lean::Name>>::array_of(inits.iter().map(|&f| rt.fns[f as usize].name().to_owned()));
     let runs = lean_rt::calls::inits_to_run(rt, env.to_owned(), opts, import, decls)?;
     for (k, f) in inits.into_iter().enumerate() {
         if runs.borrow().get(k).is_none_or(|r| r.unbox() == 0) { continue; }
@@ -12019,7 +12113,7 @@ fn add_decl_here<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, d: Ref<'_>, check: bo
                     elab.m.check_declaration_batch(&decls.iter().map(|(c, _)| c).collect::<Vec<_>>(), mutual, limits)?;
                 }
                 for (c, export) in decls {
-                    if let Err(e) = elab.publish_lean_const(c, export) {
+                    if let Err(e) = elab.publish_lean_const(c, export, limits.check_limit()) {
                         elab.m.retract_declarations(&names)?;
                         return Err(e);
                     }
@@ -12037,7 +12131,7 @@ fn add_decl_here<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, d: Ref<'_>, check: bo
                     elab.m.check_declaration_batch(&cs.iter().collect::<Vec<_>>(), false, limits)?;
                 }
                 for c in cs {
-                    if let Err(e) = elab.publish_lean_const(c, crate::modules::Exported::AsIs) {
+                    if let Err(e) = elab.publish_lean_const(c, crate::modules::Exported::AsIs, limits.check_limit()) {
                         elab.m.retract_declarations(&names)?;
                         return Err(e);
                     }
@@ -12054,6 +12148,7 @@ fn add_decl_here<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, d: Ref<'_>, check: bo
     match added {
         Ok(names) => {
             let module = rt.elab().module;
+            rt.elab().m.limit_pending_declarations(&names, limits.heartbeats, limits.max_rec_depth);
             let installations = installed(rt, names.iter().copied());
             let epoch = rt.host.exts.enter_constants_epoch(module, env.epoch(), &installations);
             let mut out = with_epoch(rt, env, epoch);
@@ -12268,7 +12363,7 @@ fn decode_decls<C: Core>(rt: &mut Rt<H<C>>, d: Ref<'_>) -> R<Vec<crate::elab::de
             }
         };
         let exported = rt.elab().aux_export(name, kind);
-        aux.push(crate::elab::decl::AuxDecl { name, lparams, ty, value, kind, exported, unsafe_, partial, kernel_replacement: None, all });
+        aux.push(crate::elab::decl::AuxDecl { name, lparams, ty, value, kind, exported, unsafe_, partial, check_limit: None, kernel_replacement: None, all });
     }
     Ok(aux)
 }
@@ -12310,8 +12405,10 @@ enum StagedRefusal {
 /// owned by that term, but the kernel's refusal is returned before the caller continues.
 fn check_staged_add_decl<C: Core>(
     rt: &mut Rt<H<C>>, call: AddDecl<'_>, opts: Ref<'_, lean::Options>, aux: &mut Vec<crate::elab::decl::AuxDecl>, mutual: bool,
+    limit: crate::kernel::worker::CheckLimit,
 ) -> R<Option<Obj>> {
     use crate::elab::decl::{AuxDecl, AuxKind};
+    let limits = crate::kernel::worker::Limits { heartbeats: limit.heartbeats, max_rec_depth: limit.max_rec_depth, cancelled: &|| false };
     let elab = rt.elab();
     let names: Vec<_> = aux.iter().map(|x| x.name).collect();
     if let [name] = names.as_slice()
@@ -12335,7 +12432,7 @@ fn check_staged_add_decl<C: Core>(
             d.constant()
         }).collect();
         let batch: Vec<_> = decls.iter().collect();
-        if let Err(error) = elab.check_staged_aux(&batch, mutual) {
+        if let Err(error) = elab.check_staged_aux(&batch, mutual, &limits) {
             let report = elab.m.take_kernel_report();
             StagedRefusal::Kernel(report, super::messages::ex_text(rt, &error))
         } else {
@@ -12354,7 +12451,11 @@ fn check_staged_add_decl<C: Core>(
         }
         _ => None,
     };
-    let axiom = elab.add_as_axiom_with(&names, at_type, |me, a| me.check_staged_aux(&[a], false).is_ok());
+    let axiom = if matches!(&refusal, StagedRefusal::Kernel(Some(r), _) if r.exhausted()) {
+        None
+    } else {
+        elab.add_as_axiom_with(&names, at_type, |me, a| me.check_staged_aux(&[a], false, &limits))
+    };
     let mut retained = None;
     if let Some(axiom) = axiom {
         let name = axiom.name;
@@ -12365,13 +12466,13 @@ fn check_staged_add_decl<C: Core>(
             AuxDecl {
                 name, lparams: axiom.lparams, ty: axiom.ty, value: axiom.ty,
                 kind: AuxKind::Axiom, exported: Exported::AsIs, unsafe_: false,
-                partial: false, kernel_replacement: None, all: crate::env::Block::Alone,
+                partial: false, check_limit: Some(limit), kernel_replacement: None, all: crate::env::Block::Alone,
             }
         };
         rt.elab().queue_aux_decl(queued);
         retained = Some(name);
     } else if let [d] = &aux[..] {
-        rt.elab().add_preliminary_aux(d.constant(), d.exported);
+        rt.elab().add_preliminary_aux(d.constant(), d.exported, crate::meta::aux::Check::Omitted);
         retained = Some(d.name);
     }
     if let Some(name) = retained {
@@ -12411,6 +12512,8 @@ fn add_decl_active<C: Core>(rt: &mut Rt<H<C>>, call: AddDecl<'_>, opts: Ref<'_, 
         _ => return super::boundary::meta_error(rt, "addDecl from Lean code: an unknown kind of declaration"),
     }
     let mut aux = decode_decls(rt, d)?;
+    let limit = super::boundary::declaration_limit(rt, opts)?;
+    let crate::kernel::worker::CheckLimit { heartbeats, max_rec_depth } = limit;
     let mutual = d.obj_tag() == 5;
     // Constants of these names that an environment Lean code went back from has stay for the environments that have
     // them, superseded where these are bound.
@@ -12459,9 +12562,13 @@ fn add_decl_active<C: Core>(rt: &mut Rt<H<C>>, call: AddDecl<'_>, opts: Ref<'_, 
             let report = crate::kernel::report::Report::already_declared(&rt.elab().m.st_ref().names, *name);
             return super::kernel_exception::kernel_error(rt, Some(&report), "", opts);
         }
+        // addAsAxiom checks both fallback types under the original addDecl options.
+        let cancel = call.ctx.erase().field(0).field(10);
+        let cancelled = || cancel_token_set(cancel);
+        let limits = crate::kernel::worker::Limits { heartbeats, max_rec_depth, cancelled: &cancelled };
         let header_error = mutual.then(|| mutual_header_error(rt.elab(), &aux)).flatten();
         if let Some(report) = &header_error && !async_check {
-            let recovered = match rt.elab().publish_refused_mutual(&names) {
+            let recovered = match rt.elab().publish_refused_mutual(&names, &limits) {
                 Ok(name) => name,
                 Err(e) => return super::boundary::ex_error(rt, e),
             };
@@ -12491,7 +12598,7 @@ fn add_decl_active<C: Core>(rt: &mut Rt<H<C>>, call: AddDecl<'_>, opts: Ref<'_, 
             let name = d.name;
             let elab = rt.elab();
             let (c, export, fallback, replacement) = elab.provisional_lean_const(d, export, mutual);
-            if let Err(e) = elab.publish_lean_const(c, export) {
+            if let Err(e) = elab.publish_lean_const(c, export, limits.check_limit()) {
                 return super::boundary::meta_error(rt, &format!("{e:?}"));
             }
             rt.elab().m.kernel_refuse(name, text, fallback, replacement);
@@ -12504,22 +12611,20 @@ fn add_decl_active<C: Core>(rt: &mut Rt<H<C>>, call: AddDecl<'_>, opts: Ref<'_, 
         let result = (|| {
             let decls = aux.into_iter().map(|x| elab.prepare_lean_const(x, export)).collect::<crate::meta::R<Vec<_>>>()?;
             if !async_check {
+                // An asynchronous predecessor owns its refusal and its recovery.
+                // Keep it out of the synchronous candidate's atomic check.
+                elab.m.submit_pending_kernel_declarations()?;
                 let batch = decls.iter().map(|(c, _)| c).collect::<Vec<_>>();
-                let core_ctx = call.ctx;
-                let (_, heartbeats) = super::boundary::core_heartbeat_budget(core_ctx);
-                let cancel = core_ctx.erase().field(0).field(10);
-                let cancelled = || cancel_token_set(cancel);
-                let max_rec_depth = super::boundary::core_recursion_depth(core_ctx).limit.unwrap_or(0);
-                let limits = crate::kernel::worker::Limits { heartbeats, max_rec_depth, cancelled: &cancelled };
                 if let Err(e) = elab.m.check_declaration_batch(&batch, mutual, &limits) {
                     let report = elab.m.take_kernel_report();
-                    let recovered = elab.publish_refused(decls, mutual)?;
+                    let exhausted = report.as_ref().is_some_and(crate::kernel::report::Report::exhausted);
+                    let recovered = elab.publish_refused(decls, mutual, &limits, exhausted)?;
                     refused = Some((report, recovered));
                     return Err(e);
                 }
             }
             for (c, export) in decls {
-                if let Err(e) = elab.publish_lean_const(c, export) {
+                if let Err(e) = elab.publish_lean_const(c, export, limits.check_limit()) {
                     elab.m.retract_declarations(&names)?;
                     return Err(e);
                 }
@@ -12536,18 +12641,15 @@ fn add_decl_active<C: Core>(rt: &mut Rt<H<C>>, call: AddDecl<'_>, opts: Ref<'_, 
             }
             return super::boundary::meta_error(rt, &msg);
         }
-        if async_check {
-            let core_ctx = call.ctx;
-            let (_, heartbeats) = super::boundary::core_heartbeat_budget(core_ctx);
-            let max_rec_depth = super::boundary::core_recursion_depth(core_ctx).limit.unwrap_or(0);
-            rt.elab().m.limit_pending_declarations(&names, heartbeats, max_rec_depth);
-        }
         added_constants(rt, &names, state)?;
         return Ok(Obj::<lean_rt::view::IoResult<Any>>::ok(Obj::scalar(0)).erase());
     }
+    for d in &mut aux {
+        d.check_limit = Some(limit);
+    }
     let staged_sync = rt.host.realizing.is_empty() && !async_check;
     if staged_sync {
-        if let Some(error) = check_staged_add_decl(rt, call, opts, &mut aux, mutual)? {
+        if let Some(error) = check_staged_add_decl(rt, call, opts, &mut aux, mutual, limit)? {
             return Ok(error);
         }
     } else if mutual && let Some(report) = mutual_header_error(rt.elab(), &aux) {
@@ -12572,7 +12674,7 @@ fn add_decl_active<C: Core>(rt: &mut Rt<H<C>>, call: AddDecl<'_>, opts: Ref<'_, 
                 false
             };
             let c = crate::env::Const { name: x.name, lparams: x.lparams, ty: x.ty, kind, unsafe_: x.unsafe_ };
-            if let Err(e) = rt.elab().add_realized_const_with_reservation(parent, c, lean_reserved) {
+            if let Err(e) = rt.elab().add_realized_const_with_reservation(parent, c, lean_reserved, x.check_limit) {
                 return super::boundary::meta_error(rt, &format!("{e:?}"));
             }
         } else {

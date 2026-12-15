@@ -32,7 +32,7 @@ No hypothesis of this plan is left to a caller. Where the mathematics does not g
 **Why the split (no new check for all-ordinary containers; confined check R1–R4 for nested containers).**
 - The Lean value kernel searches for a rank and declines the block when the search fails (`computeZeroRanks`, `verifyZeroRanks`, `M/Checker/Value/Check.lean:1526-1563`, `:1612-1618`; *read*).
 - The layered bridge from the Rust derives support only at positive level (`nested_block_admit_and_setSupported`, `L/Check/NestedSetSupported.lean:446`, header `:21-27`; *read*).
-- `group_order` (`inductive.rs:2669-2766`, called for every block at `:3768`; *read*) already orders all groups whose container is ordinary (`*nested == 0`), refuses a cycle across groups, and refuses an own-prefix parameter (`has_own_prefix`, `:2465-2482`, `:2689`, `:2762`). When every container in the block is ordinary, no intra-group unbacked edge can exist (proved via the syntactic `Mask` relation in N7a), so `group_order` already yields `NestedZeroGraph.rank` with zero kernel change.
+- `group_order` (`inductive.rs:2669-2766`, called for every block at `:3768`; *read*) already orders all groups whose container is ordinary (`*nested == 0`), refuses a cycle across groups, and refuses an own-prefix parameter (`has_own_prefix`, `:2465-2482`, `:2689`, `:2762`). When every container in the block is ordinary, no intra-group unbacked edge can exist (proved via the syntactic `Mask` relation in N7a), so its dependency ordering yields `NestedZeroGraph.rank`. The returning source run supplies the queue invariant via the checked edge count in [M3 §2.2](stateful-layer-m3-inductive.md#22-stage-by-stage).
 - However, `group_order` exempts groups of nested containers as sources and as targets (`:2701-2703`, `:2714`). When a zero-capable block has at least one nested container, proving a rank without a kernel check reduces to a missing metatheory piece that Metalean's set model does not supply (0.5).
 
 **The confined check (R1–R4).** It runs **only** on a block with nested occurrences whose result level the kernel does not find positive at every valuation (`!positive`) **and** at least one of whose registry containers is itself nested (`∃ a ∈ reg, container(a).nested > 0`). When triggered, it runs across all groups of the block (both ordinary-container and nested-container groups, since a nested container's template can reference ordinary-container groups): a group is the auxiliaries the kernel allocates for one nested occurrence, one for each member of the container's mutual block at the same levels and parameters.
@@ -41,7 +41,7 @@ No hypothesis of this plan is left to a caller. Where the mathematics does not g
 - **R3. Matched mentions.** Take a family member of `G`, one of its constructors, and one field. If that field of the template constructor ends, after its products are peeled syntactically, in a member of `K`'s block or in a template auxiliary `τ`, and the same field of the block's auxiliary constructor ends, likewise, in the auxiliary of the entry that `τ` instantiates to (for a member of `K`'s block, the member of `G`), then that one mention, the head constant of the peeled field, is *matched*. No reduction is used. The domains of the peeled products and the arguments of the head are still searched for other auxiliaries.
 - **R4. Order.** Every other occurrence of an auxiliary of an entry `e'` in a field of a family member of `G` is a constraint: the group of `e'` lies below `G`. A constraint from `G` to itself refuses the block. The kernel sorts all groups of the block topologically by the constraints and refuses the block when there is a cycle.
 
-`group_order` (`inductive.rs:2669-2766`; *read*) handles the all-ordinary case without change, and confined R1–R4 is implemented in `Nested::check_zero_rank` (`inductive.rs:2488-2516`, called from `generate_nested` at `:3784`) and `Nested::check_zero_rank_inner` (`:2519-2565`, with its family builders `zero_rank_ordinary_family` `:2567-2590` and `zero_rank_nested_family` `:2592-2663`: R1 at `:2602-2638` via `Nested::new_template` `:2376-2384`, `fresh_local_name` `:2432-2442`, and `skip_containers` at `:3628`; R2 at `:2639-2650` with `find_nested_key` `:3400-3410`; R3 & R4 called at `:2561-2564` and implemented by the free functions `zero_rank_scan_family` `:3370-3398`, `zero_rank_peel_domains` `:3412-3435`, `zero_rank_scan_ctor` `:3438-3469`, `zero_rank_scan_field` `:3471-3537` and `zero_rank_check_acyclic` `:3539-3567`; *read*). A log-only probe over the corpora found that Mathlib and Init have no zero-capable nested block at all, and of the fifteen such blocks in the regression suite and one in the arena tests, only two have a nested container (both valid Lean, which R1–R4 accepts) and none has an unmatched edge inside a group (`/home/agent/scratch/arena/nested-probe-out/summary.txt`; *measured* by the kernel lead, recounted from the raw rows). Thus `block_supported` holds for every block the kernel accepts — via N7a when all containers are ordinary and via N7b + N8 when any container is nested — with no unproved premise.
+`group_order` (`inductive.rs:2669-2766`; *read*) supplies the all-ordinary group order, and confined R1–R4 is implemented in `Nested::check_zero_rank` (`inductive.rs:2488-2516`, called from `generate_nested` at `:3784`) and `Nested::check_zero_rank_inner` (`:2519-2565`, with its family builders `zero_rank_ordinary_family` `:2567-2590` and `zero_rank_nested_family` `:2592-2663`: R1 at `:2602-2638` via `Nested::new_template` `:2376-2384`, `fresh_local_name` `:2432-2442`, and `skip_containers` at `:3628`; R2 at `:2639-2650` with `find_nested_key` `:3400-3410`; R3 & R4 called at `:2561-2564` and implemented by the free functions `zero_rank_scan_family` `:3370-3398`, `zero_rank_peel_domains` `:3412-3435`, `zero_rank_scan_ctor` `:3438-3469`, `zero_rank_scan_field` `:3471-3537` and `zero_rank_check_acyclic` `:3539-3567`; *read*). A log-only probe over the corpora found that Mathlib and Init have no zero-capable nested block at all, and of the fifteen such blocks in the regression suite and one in the arena tests, only two have a nested container (both valid Lean, which R1–R4 accepts) and none has an unmatched edge inside a group (`/home/agent/scratch/arena/nested-probe-out/summary.txt`; *measured* by the kernel lead, recounted from the raw rows). Thus `block_supported` holds for every block the kernel accepts — via N7a when all containers are ordinary and via N7b + N8 when any container is nested — with no unproved premise.
 
 **What the confined check may refuse.** Blocks whose containers are all ordinary never run R1–R4 and are unaffected. On a zero-capable nested block with at least one nested container, the substantive refusals are: a cycle of unmatched mentions among its groups (`inductive.rs:3516, 3564`), a container hiding its recursion behind a definition so that R3 does not see it, or an R2 lookup mismatch (`:2646`); we expect the first never to happen for a well-typed block and the third never to happen at all. The implementation also has defensive `Err` returns for structural invariant mismatches (`:2534-2546, 2580, 2608-2615, 3381, 3422-3429, 3454-3463`), local template-name exhaustion (`:2438`), and errors propagated from the template run (`new_template` / `checked_local`, `replace_ctors`, `copy_levels`, `instantiate_params`); these are expected to be unreachable on any block that has passed `generate_auxiliary` (not proved, and sound if ever hit).
 
@@ -53,7 +53,7 @@ No hypothesis of this plan is left to a caller. Where the mathematics does not g
 
 Both reviewers worked separately on replacing 0.3's kernel check by a pure proof with the kernel unchanged. The result: it succeeds for blocks whose containers are all ordinary (which is why 0.3 confines R1–R4 to blocks with a nested container, and section 5 proves the all-ordinary case directly as N7a), and for a block with a nested container it reduces to one missing metatheory piece, which Metalean's set model does not supply. Gregor chose **option (a)** (confined R1–R4 of 0.3) for this proof; **option (b)** below is kept on record as a possible later replacement if we ever wish to drop R1–R4 from the kernel.
 
-**All containers ordinary: no new check is needed (proved as N7a).** A rank is the kernel's `group_order` position. Between two groups the order gives the inequality (N5′). Inside a group there is no unbacked edge: an occurrence of the group's own auxiliary in an instantiated field lies inside a parameter (impossible by AST size), straddles a parameter (refused by `has_own_prefix`, `inductive.rs:2465-2482`), or comes from a literal mention in the container's field, which the container's own walk discarded by head steps that the instance's walk repeats, because head exposure commutes with the substitution of parameters and with the replacement of occurrences. The second reviewer's syntactic relation `Mask` (section 5, N7a) states this in a few lines and uses no typing. So the rank is a theorem of the kernel as it stands.
+**All containers ordinary: no new check is needed (proved as N7a).** A rank is the kernel's `group_order` position. Between two groups the order gives the inequality (N5′). Inside a group there is no unbacked edge: an occurrence of the group's own auxiliary in an instantiated field lies inside a parameter (impossible by AST size), straddles a parameter (refused by `has_own_prefix`, `inductive.rs:2465-2482`), or comes from a literal mention in the container's field, which the container's own walk discarded by head steps that the instance's walk repeats, because head exposure commutes with the substitution of parameters and with the replacement of occurrences. The second reviewer's syntactic relation `Mask` (section 5, N7a) states this in a few lines and uses no typing. N7a consumes this order at tree level. M3 supplies it from the physical traversal.
 
 **The model cannot do without the rank.** `rank` is used at one site (`BOf_subset_YCand`, `NestedZero.lean:2835`). Without acyclicity of the unbacked edges the statement there is false: with one state `C a₀` whose field is convertible to the state itself, the auxiliary recursor at motives `False` proves `C a₀ → False`, while the installed `C` at that parameter can be inhabited. Seen from the model: the installed fibres solve the equations of the joint system, and each is the least solution of its own equation given the others; that makes them the joint least solution only when the dependency has no cycle (`x = y`, `y = x`). No set-theoretic rank on propositions can replace it, since `propext` identifies `C α` with `α` whenever they are equivalent.
 
@@ -1066,68 +1066,13 @@ otherwise. -/
 def BlockCheckEv (P : Pred) (b : BlockDecl) (rs : List Row) : Type :=
   b.isUnsafe = false → (∀ r ∈ rs, r.name ∉ P.rows.map (·.name)) →
     Σ syn : BlockSyn b, PLift (BlockLayoutPos P.rows b syn rs) × BlockEv P b syn
-
-theorem block_wf (P : Pred) {flagged : List Name} {b : BlockDecl} {syn : BlockSyn b} {rs : List Row}
-    (hfresh : BlockFresh P.rows flagged rs) (hres : ∀ r ∈ rs, ReservedOK P.rows r)
-    (hpos : BlockLayoutPos P.rows b syn rs) (bev : BlockEv P b syn) :
-    let I := blockOf P b syn bev
-    let ρ' := P.ρ.snocInd I (blockDecor P b syn bev) (blockBind P b syn bev)
-      (blockBind_here P b syn bev) (blockBind_inj P b syn bev)
-      (blockBind_fresh P b syn bev)
-    InductiveBlockWF P.E I ∧
-    RowsDenote (P.E.snoc (.inductive I)) ρ' (P.rows ++ rs)
-
-theorem block_supported (P : Pred) {b : BlockDecl} {syn : BlockSyn b} {rs : List Row}
-    (hpos : BlockLayoutPos P.rows b syn rs) (bev : BlockEv P b syn) (hprov : P.Provenance) :
-    Entry.SetSupported P.E (.inductive (blockOf P b syn bev))
-
-/-- Structural `Pred` for a safe inductive block: every field (`ζ`, `E`, `pre`, `ρ`, `rows`)
-holds definitionally by `rfl` with no `Classical.choose`. -/
-noncomputable def blockPred (P : Pred) {flagged : List Name} {b : BlockDecl} {rs : List Row}
-    (hfresh : BlockFresh P.rows flagged rs) (hres : ∀ r ∈ rs, ReservedOK P.rows r)
-    (syn : BlockSyn b) (hpos : BlockLayoutPos P.rows b syn rs) (bev : BlockEv P b syn)
-    (hprov : P.Provenance) : Pred where
-  ζ         := P.ζ.snoc (.inductive (blockSig P b syn bev))
-  E         := P.E.snoc (.inductive (blockOf P b syn bev))
-  pre       := P.pre.step
-  wf        := EnvWF.snoc P.wf (EntryWF.inductive (block_wf P hfresh hres hpos bev).1)
-  rows      := P.rows ++ rs
-  ρ         := P.ρ.snocInd (blockOf P b syn bev) (blockDecor P b syn bev)
-                 (blockBind P b syn bev) (blockBind_here P b syn bev)
-                 (blockBind_inj P b syn bev) (blockBind_fresh P b syn bev)
-  denotes   := (block_wf P hfresh hres hpos bev).2
-  supported := P.supported.step (block_supported P hpos bev hprov)
-
-/-- `Model.Inductive.extendBlock`: takes only
-`BlockFresh` and `ReservedOK` from `hrows` (never needing the two `syn`s to agree), discharges the
-freshness antecedent of `ev` from `hrows.1`, and takes `(syn, hpos, bev)` directly from `ev`. -/
-noncomputable def extendBlock (P : Pred) {flagged : List Name} {b : BlockDecl} {rs : List Row}
-    (hrows : BlockRows P.rows flagged b rs) (ev : BlockCheckEv P b rs) (hprov : P.Provenance) : Pred :=
-  if hs : b.isUnsafe = false then
-    let ⟨syn, ⟨hpos⟩, bev⟩ := ev hs (fun r hr => (hrows.1.2 r hr).2.1)
-    blockPred P hrows.1 hrows.2.1 syn hpos bev hprov
-  else
-    P
-
-theorem extendBlock_unsafe (P : Pred) {flagged : List Name} {b : BlockDecl} {rs : List Row}
-    (hrows : BlockRows P.rows flagged b rs) (ev : BlockCheckEv P b rs) (hprov : P.Provenance)
-    (hu : b.isUnsafe = true) :
-    extendBlock P hrows ev hprov = P
-
-theorem extendBlock_safe (P : Pred) {flagged : List Name} {b : BlockDecl} {rs : List Row}
-    (hrows : BlockRows P.rows flagged b rs) (ev : BlockCheckEv P b rs) (hprov : P.Provenance)
-    (hs : b.isUnsafe = false) :
-    let res := ev hs (fun r hr => (hrows.1.2 r hr).2.1)
-    extendBlock P hrows ev hprov = blockPred P hrows.1 hrows.2.1 res.1 res.2.1.down res.2.2 hprov
-
-theorem extendBlock_rows (P : Pred) {flagged : List Name} {b : BlockDecl} {rs : List Row}
-    (hrows : BlockRows P.rows flagged b rs) (ev : BlockCheckEv P b rs) (hprov : P.Provenance) :
-    (extendBlock P hrows ev hprov).rows = P.rows ++ rs.filter (fun r => !r.unsafeFlag && !r.partialFlag)
 ```
 
-`extendBlock_rows` splits on `b.isUnsafe`: when `true`, `BlockUnsafeLayout` sets `unsafeFlag = true` on every `r ∈ rs` so `rs.filter … = []`; when `false`, `BlockLayoutPos` sets `unsafeFlag = false ∧ partialFlag = false` on every `r ∈ rs` so `rs.filter … = rs`. Together with `extendBlock_unsafe`, `extendBlock_safe`, `Roles.snocInd_extends`, and the `rfl` field equations on `blockPred`, this supplies the exact inductive step shape assumed by milestone 5 ([stateful-layer-end.md](stateful-layer-end.md) §1.1).
+**Building the predecessor.** In `Model/Inductive.lean`, `extendBlock` applies `extendBlock_of_supported` to `block_supported`. On an unsafe block the predecessor stays `P`. On a safe block the proof takes freshness and reserved-name validity from `BlockRows`. Freshness discharges the second premise of `BlockCheckEv`, which supplies `syn`, the positive layout `hpos` and the evidence `bev` together. This keeps the evidence and its layout on the same syntax.
 
-`hprov : P.Provenance` ([provenance.md](stateful-layer-m1c/provenance.md)) is what `block_supported` needs about the containers of a nested block, so `blockPred`, `extendBlock` and its three lemmas take it, and so does `Model.Step.extendPred`, which calls `extendBlock`. `Pred.Provenance` is defined from `Pred`, `BlockEv`, `BlockLayoutPos` and `blockOf` only, so it precedes `block_supported`. The signatures in `Model.Step` are in provenance.md §3.
+Let `bev' := canonBlockEv P b syn hpos hres bev` where `hres` is the reserved-name proof. In `Model/Inductive/BlockPred.lean`, `extendBlock_of_supported` applies the support function to `P`, `hpos`, `bev'` and `hprov : P.Provenance`. It passes the resulting `Entry.SetSupported` proof to `blockPred`. That constructor uses `blockOf P b syn bev'` for the new entry and `blockRoles P b syn bev'` for the roles. The two obligations in `Model/Inductive/Corresp.lean` are distinct. `block_wf` supplies `EnvWF` of the extended environment and `blockOf_rowsDenote` supplies `RowsDenote` at those roles for `P.rows ++ rs`.
+
+**Using the predecessor.** `extendBlock_rows` appends the rows whose unsafe and partial flags are both false. In `Statement/RealizesStep.lean`, `extendBlock_envExtends` and `extendBlock_realizes` split on the safety of all formers and constructors. On the unsafe branch `extendBlock_unsafe` gives equality with `P`. On the safe branch `extendBlock_safe_shape` gives the single new inductive entry, extension of the old roles and the coordinates and metadata of the new names. This is the inductive step in [milestone 1a](stateful-layer-m1a.md) §5 used by [milestone 5](stateful-layer-end.md) §2.3. The next step obtains provenance from `provenance_block` through `extendPred_provenance` ([provenance.md](stateful-layer-m1c/provenance.md) §3).
 
 ### 1.3 Typed evidence (`BlockEv`), generation/restoration (`GenRestoreOK`), and `Roles.snocInd`
 
@@ -1579,7 +1524,7 @@ theorem axMapCtx_noSelfCtorRecr {ζ₀ : Sigs} {ι : IndSig} {ℓ₀ k : Nat}
     {ℓ a b : Nat} (Δ : Ctx (famAxSigs ζ₀ ℓ₀ k) ℓ a b) :
     (axMapCtx (.step .refl) target Δ).Forall fun _ t => t.NoSelfCtorRecr := ...   -- induction on `Δ`
 
--- Two 1-line `NoSelfCtorRecr` companions (not yet in `Metalean`; `NoSelfCtorRecr.rename` is at `M/Syntax/Expr.lean:948`):
+-- Both transport lemmas are in theory/Model/Inductive/AxInst.lean.
 theorem Expr.NoSelfCtorRecr.map_step {ζ : Sigs} {ι : IndSig} {ℓ n : Nat} (e : Expr ζ ℓ n) :
     (e.map (.step (sig := .inductive ι) .refl)).NoSelfCtorRecr := ...   -- 1-line induction on `e` (every head is `.there _`)
 
@@ -2235,7 +2180,7 @@ The route of N5's key in one paragraph. The zero graph compares targets as regis
 
 *In the interface of section 1.* `GroupPartition` gains the fields `occ`, `whole` and `complete`, and `ZeroCheckNestedOK` gains a clause that pins each group's template to the container's rows ([layout.md](stateful-layer-m1c/layout.md)). `Term.UniformOccs` asks, at a literal, that no name its expansion reads is a primary of the block ([layout.md](stateful-layer-m1c/layout.md) §3). All are clauses of `BlockLayoutPos`, so milestone 3 proves them of the kernel's run and `blockLayoutPos_hosts` carries them; the file says what the kernel code does for each. None changes what the kernel accepts.
 
-*In the model's soundness proof.* `Pred.Provenance` is a property beside `Pred`, established at the seed and kept by every step ([provenance.md](stateful-layer-m1c/provenance.md): `provenance_seed`, `provenance_ext`, `provenance_block`). `block_supported` takes it as a hypothesis, so `extendBlock` and `Model.Step.extendPred` take it as an argument, `extendPred_provenance` returns it for the extended predicate, and the fold behind `sound_of_inv` carries it with the predicate. `Sound`, `K_sound`, `Checks` and `Inv` are unchanged. A later milestone that folds `extendPred` from the seed (milestone 5's `trace_sim` and `realizes_step`, milestone 6's `dag_trace_sim`) carries it the same way. It is not a field of `Pred` and no caller supplies it.
+*In the model's soundness proof.* `Pred.Provenance` is a property beside `Pred`, established at the seed and kept by every step ([provenance.md](stateful-layer-m1c/provenance.md): `provenance_seed`, `provenance_ext`, `provenance_block`). `block_supported` takes it as a hypothesis, so `extendBlock` and `Model.extendPred` take it as an argument, `extendPred_provenance` returns it for the extended predicate, and the fold behind `sound_of_inv` carries it with the predicate. `Sound`, `K_sound`, `Checks` and `Inv` are unchanged. A later milestone that folds `extendPred` from the seed (milestone 5's `trace_sim_core` and `realizes_step`, milestone 6's `dag_trace_sim`) carries it the same way. The fold supplies the provenance argument internally.
 
 *Nothing else.* The files add no hypothesis to `kernel_sound`, no clause to `BlockEv`, and no kernel check.
 

@@ -1,6 +1,6 @@
 # Milestone 1c, nested support: the primary fields and the states
 
-Part of [section 5 of the milestone 1c plan](../stateful-layer-m1c.md). Lean is cited on `origin/model-m1c` at `147c5d8b94`, under `kernel/verification/refinement/theory/Model/Inductive/` unless a path says otherwise. The text has not been compiled.
+Part of [section 5 of the milestone 1c plan](../stateful-layer-m1c.md). Lean is cited on `origin/model-m1c` at `147c5d8b94`, under `kernel/verification/refinement/theory/Model/Inductive/` unless a path says otherwise. The proof is in `theory/Model/Inductive/PrimaryStates.lean`. The excerpts below describe its construction.
 
 Throughout: `(P : Pred) (b : BlockDecl) (syn : BlockSyn b) (bev : BlockEv P b syn) {rs : List Row} (hlay : BlockLayoutPos P.rows b syn rs)`, `I := blockOf P b syn bev`, `ι := blockSig P b syn bev`.
 

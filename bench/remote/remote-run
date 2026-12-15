@@ -26,7 +26,7 @@ fi
 # elab/target/release), with REMOTE_BUILD=measure the build whose speed is measured (the `measure` profile, fat LTO,
 # at elab/target/measure), or with REMOTE_BUILD=check only the check that the tree compiles (cargo check of every
 # target, the tests included, and lean-meta's lake build), on the caller's own VM (REMOTE_VM; role `check`, which
-# reads no shared data); a kernel session's checkout (under ~/kp-wt/) checks on its VM, and a commit's check
+# reads no shared data); a kernel session's checkout (under ~/code/leap-kernel-worktrees/) checks on its VM, and a commit's check
 # (REMOTE_COMMIT, `land`'s: role `commit`) on REMOTE_VM.
 case ${REMOTE_BUILD:-release} in
   release) cargo='cargo build --release -q' bin=target/release/leap-elab ;;
@@ -41,7 +41,7 @@ esac
 # dependency validation's back-to-back parts (`deps-part.sh OUT mathlib|compstark-deps ...`) take the `deps` VM, kept
 # for them.
 case $top in
-  "$HOME"/kp-wt/*) role=kernel ;;
+  "$HOME"/code/leap-kernel-worktrees/*) role=kernel ;;
   *) case ${REMOTE_BUILD:-release}/${REMOTE_TYPE:-}/${REMOTE_EXCLUSIVE:-} in
        check/*) role=check ;;
        */xlarge/*) role=worker-xl ;;
@@ -228,7 +228,7 @@ vm_ssh "$id" "mkdir -p $jobs && printf '%s\n' '$top' > $jobs/lease"
 # The checkout: the caller's commit pushed to the VM's clone at /home/agent/code/leap, checked out at the caller's
 # path (a worktree of that clone), then the caller's uncommitted changes and untracked files copied over it.
 ref=refs/remote-run/$key
-GIT_SSH_COMMAND="ssh -F $R/ssh/$id" git -C "$repo_top" push -q -f "$id:/home/agent/code/leap" "$sha:$ref"
+vm_push "$id" "$repo_top" "$sha" "$ref"
 vm_ssh "$id" bash -s -- "$top" "$ref" <<'EOF'
 set -euo pipefail
 top=$1 ref=$2
@@ -267,14 +267,12 @@ fi
 [ ! -s "$deleted" ] || vm_ssh "$id" "cd '$top' && xargs -0 rm -f" < "$deleted"
 
 if [ "$role" = kernel ]; then
-  # The Lean project's dependencies come from the host; its own build stays on the VM.
-  sync_packages "$id" "$top/kernel/verification/aeneas/lean"
   sync_kernel_data "$id"
-  kernel_verify_build "$id" "$top/kernel/verification/aeneas/lean"
+  kernel_verify_cache "$id"
   # Files the command names under the kernel scratch directory (probes run with `lake lean`) on the VM at the same paths.
   for a in "${args[@]}"; do
     case $a in
-      "$HOME"/kp-wt/scratch/*)
+      "$HOME"/scratch/leap-kernel/*)
         [ -f "$a" ] || continue
         vm_ssh "$id" "mkdir -p '$(dirname "$a")'"
         vm_rsync "$id" -a "$a" "$id:$a" ;;
@@ -337,11 +335,6 @@ for a in "$@"; do
   prev=$a
 done
 exports="export REMOTE_SHARED_GENERATION=${generation:-none}"$'\n'
-# The kernel's Lean project builds through Lake's artifact cache of the VM (vm-setup.sh's ~/rk-lake), whoever calls.
-case $cwd in */kernel/verification/aeneas/lean | */kernel/verification/aeneas/lean/*)
-  exports+="export LAKE_ARTIFACT_CACHE=true LAKE_CACHE_DIR=/home/agent/.cache/rk-lake"$'\n'
-  vars=$(echo "$vars" | grep -vxE 'LAKE_ARTIFACT_CACHE|LAKE_CACHE_DIR' || true) ;;
-esac
 for v in $(echo "$vars" | sort -u); do
   [ -n "${!v+x}" ] && exports+="export $v=$(printf %q "${!v}")"$'\n'
 done

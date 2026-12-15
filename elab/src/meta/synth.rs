@@ -684,8 +684,8 @@ impl Meta {
             }
             match self.st.get(e) {
                 E::FVar(x) => {
-                    let decl = self.fdecl(x);
-                    let (ty, val) = (decl.ty, decl.val.filter(|_| !decl.nondep));
+                    let ty = self.fdecl(x).ty;
+                    let val = self.fvar_let_val(x);
                     todo.push(self.instantiate_mvars(ty));
                     if let Some(v) = val {
                         todo.push(self.instantiate_mvars(v));

@@ -43,3 +43,11 @@ For an agent iterating on one file, feedback costs 2 to 5 s from the command lin
 2. In the toolchain, cut off at the declaration level: rebuild an importer only if something it used changed, by recording during elaboration which constants and environment-extension entries (instances, simp sets, notation, attributes) each module consulted. That would turn the 262-module rebuild after an unused new theorem into none, and is the [content-addressed store](../ideas/content-addressed-store.md) applied to builds. The hard part is soundness of the "used" set: a new instance or simp lemma changes elaboration downstream without being named.
 
 A persistent worker holding imports saves about 1 s per module checked, about a third of a dependent's rebuild cost, and is worth less than either cutoff.
+
+## Comparing CLI feedback on real proof edits
+
+Time the command a developer runs from launch through exit, including workspace resolution, native libraries, import checks, diagnostics and cleanup. For a failing edit, also record time to the first diagnostic on the edited file. A progress line or a replayed warning from an import gives no feedback on that edit.
+
+Use separate, equally prepared workspace copies on the same quiet VM with identical sources, dependency revisions, Lean version, options and CPU access. Compare `lake build TARGET` with `leap build TARGET`. Record a single-file check with explicit `-D` options separately if the workflow uses it. Check the exit status, target diagnostics and which modules were rebuilt. A warning promoted to an error changes the outcome.
+
+Measure the first invocation, successive distinct proof edits, a switch to a related file and back, and an unchanged run separately. Keep the normal caches between edits. Apply the same new edit to both copies and confirm both checked the changed file. Alternate which tool runs first. Report elapsed seconds for each pair, the median stock-to-Leap ratio and peak memory. A module's printed build time helps locate a bottleneck but excludes work developers wait for.

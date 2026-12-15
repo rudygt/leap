@@ -78,6 +78,7 @@ struct KernelRecovery {
 pub struct Definition {
     consts: Vec<(Const, Exported)>,
     kernel_replacements: Vec<KernelRecovery>,
+    check_limits: rustc_hash::FxHashMap<Name, crate::kernel::worker::CheckLimit>,
     groups: Vec<super::decl::PreDefGroup>,
 }
 
@@ -160,6 +161,7 @@ pub struct Out {
     /// Constants with the exported forms captured where each declaration was elaborated.
     pub consts: Vec<(Const, Exported)>,
     kernel_replacements: Vec<KernelRecovery>,
+    check_limits: rustc_hash::FxHashMap<Name, crate::kernel::worker::CheckLimit>,
     groups: Vec<super::decl::PreDefGroup>,
     pub parser: Vec<(Entry, Kind)>,
     pub docs: Vec<(Name, Stx)>,

@@ -709,7 +709,7 @@ impl<C: Core> Elab<C> {
                     exported: self.aux_export(functional_name, func_kind),
                     unsafe_: false,
                     partial: false,
-                    kernel_replacement: None,
+                    check_limit: None, kernel_replacement: None,
                     all: Block::Alone,
                 };
                 self.push_aux_decl(func_decl, None, None);
@@ -740,7 +740,7 @@ impl<C: Core> Elab<C> {
                     exported: self.aux_export(name, thm_kind),
                     unsafe_,
                     partial: false,
-                    kernel_replacement: None,
+                    check_limit: None, kernel_replacement: None,
                     all: Block::Alone,
                 };
                 self.push_aux_decl(thm_decl, None, None);

@@ -227,10 +227,14 @@ impl BranchContext {
                     },
                 }),
         );
-        m.ctx_nodes = self
-            .ctx_nodes
-            .into_iter()
-            .map(|(fvar, name, prev, len, last_inst, run, jump)| CtxNode {
+        let mut ctx_nodes: Vec<CtxNode> = Vec::with_capacity(self.ctx_nodes.len());
+        for (i, (fvar, name, prev, len, last_inst, run, jump)) in self.ctx_nodes.into_iter().enumerate() {
+            let max_root = if i == 0 {
+                0
+            } else {
+                ctx_nodes[prev.0 as usize].max_root.max(m.st.fvar_root(fvar))
+            };
+            ctx_nodes.push(CtxNode {
                 fvar,
                 name: names[name as usize],
                 prev,
@@ -238,8 +242,10 @@ impl BranchContext {
                 last_inst,
                 run,
                 jump,
-            })
-            .collect();
+                max_root,
+            });
+        }
+        m.ctx_nodes = ctx_nodes;
         m.ctx_names = self
             .ctx_names
             .into_iter()

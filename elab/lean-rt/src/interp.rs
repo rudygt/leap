@@ -417,8 +417,9 @@ impl<H: Host> Clone for Kind<H> {
 }
 
 pub struct Fun<H: Host> {
-    /// Its name, persistent: the runtime keeps it for good.
-    pub name: Ref<'static, crate::views::Name>,
+    /// Its name, persistent: the runtime keeps it for good. Stored untyped and validated lazily via [`Fun::name`]
+    /// so restoring an imported function directory faults no unused IR pages.
+    name: Ref<'static>,
     pub head: Option<Head>,
     pub kind: Kind<H>,
     /// The decoded body, kept for the process.
@@ -433,7 +434,30 @@ pub struct Fun<H: Host> {
 
 impl<H: Host> Fun<H> {
     pub(crate) fn new(name: Ref<'static, crate::views::Name>, head: Option<Head>, kind: Kind<H>, host: bool) -> Self {
+        Self { name: name.erase(), head, kind, code: None, host, const_failed: false, native: None }
+    }
+
+    pub(crate) fn new_deferred(name: Ref<'static>, head: Option<Head>, kind: Kind<H>, host: bool) -> Self {
         Self { name, head, kind, code: None, host, const_failed: false, native: None }
+    }
+
+    #[inline]
+    pub fn name(&self) -> Ref<'static, crate::views::Name> {
+        self.name.downcast().expect("IR decl name")
+    }
+
+    #[inline]
+    pub fn raw_name(&self) -> Ref<'static> {
+        self.name
+    }
+
+    #[inline]
+    pub fn name_addr(&self) -> usize {
+        self.name.addr()
+    }
+
+    pub fn set_name(&mut self, name: Ref<'static, crate::views::Name>) {
+        self.name = name.erase();
     }
 }
 
@@ -523,8 +547,8 @@ impl<H: Host> Functions<H> {
     #[inline(always)]
     pub(crate) fn imported_name(&self, id: usize) -> Ref<'static, crate::views::Name> {
         match self.imported.fns.get(id) {
-            Some(fun) => fun.name,
-            None => self.added[id - self.imported.fns.len()].name,
+            Some(fun) => fun.name(),
+            None => self.added[id - self.imported.fns.len()].name(),
         }
     }
 
@@ -573,7 +597,7 @@ impl<H: Host> Functions<H> {
     fn install_shared(&mut self, shared: SharedFunctions<H>) {
         assert_eq!(self.imported_len(), shared.0.fns.len(), "shared function directories differ");
         for (mine, theirs) in self.imported.fns.iter().zip(shared.0.fns.iter()) {
-            assert!(crate::name::eq(mine.name, theirs.name), "shared function names differ");
+            assert!(crate::name::eq(mine.name(), theirs.name()), "shared function names differ");
         }
         self.imported = shared.0;
     }
@@ -963,11 +987,79 @@ pub struct Rt<H: Host> {
     /// The key of the function directory the imports were numbered by, when they come from or go to the directory
     /// cache: runs under the same key number every imported function alike.
     pub(crate) directory_key: Option<blake3::Hash>,
+    /// Address of the current module's `fileName` string object (`0` outside a module).
+    pub(crate) file_name_ptr: usize,
+    /// Whether Lean code inspected the content, length, hash, or equality of the current module's `fileName`.
+    pub(crate) file_name_observed: bool,
+}
+
+thread_local! {
+    static FILE_NAME_CAPI: std::cell::Cell<(usize, bool)> = const { std::cell::Cell::new((0, false)) };
+}
+
+/// Record C-ABI string operations touching the active module's `fileName` object.
+#[inline(always)]
+pub(crate) fn observe_str_capi(addr: usize) {
+    FILE_NAME_CAPI.with(|cell| {
+        let (ptr, observed) = cell.get();
+        if !observed && ptr != 0 && addr == ptr {
+            cell.set((ptr, true));
+        }
+    });
 }
 
 impl<H: Host> Rt<H> {
     pub fn new(host: H) -> Self {
-        Rt { registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: Vec::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, fallback_native: FxHashMap::default(), prepared: None, taken: Default::default(), learning: None, directory_key: None }
+        Rt { registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: Vec::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, fallback_native: FxHashMap::default(), prepared: None, taken: Default::default(), learning: None, directory_key: None, file_name_ptr: 0, file_name_observed: false }
+    }
+
+    /// Track observations of the current module's `fileName` string object at `addr`.
+    pub fn track_file_name(&mut self, addr: usize) {
+        self.file_name_ptr = addr;
+        self.file_name_observed = false;
+        FILE_NAME_CAPI.with(|c| c.set((addr, false)));
+        if let Some(n) = &self.native {
+            n.ctx.file_name_ptr.set(addr as u64);
+            n.ctx.file_name_observed.set(0);
+        }
+    }
+
+    /// Stop tracking the current module's `fileName` and return whether its value was inspected.
+    pub fn clear_file_name(&mut self) -> bool {
+        let observed = self.file_name_observed();
+        self.file_name_ptr = 0;
+        self.file_name_observed = false;
+        FILE_NAME_CAPI.with(|c| c.set((0, false)));
+        if let Some(n) = &self.native {
+            n.ctx.file_name_ptr.set(0);
+            n.ctx.file_name_observed.set(0);
+        }
+        observed
+    }
+
+    /// Whether the current module's `fileName` string has been inspected so far.
+    pub fn file_name_observed(&self) -> bool {
+        self.file_name_observed
+            || FILE_NAME_CAPI.with(|c| c.get().1)
+            || self.native.as_ref().is_some_and(|n| n.ctx.file_name_observed.get() != 0)
+    }
+
+    /// Override the current module's `fileName` observation flag (used around `include_str` of a static relative literal).
+    pub fn set_file_name_observed(&mut self, observed: bool) {
+        self.file_name_observed = observed;
+        let ptr = self.file_name_ptr;
+        FILE_NAME_CAPI.with(|c| c.set((ptr, observed)));
+        if let Some(n) = &self.native {
+            n.ctx.file_name_observed.set(observed as u64);
+        }
+    }
+
+    /// Note that a string operation inspected the string object at `addr`.
+    #[inline(always)]
+    pub fn observe_str(&mut self, addr: usize) {
+        if addr != 0 && addr == self.file_name_ptr {
+            self.file_name_observed = true;
+        }
     }
 
     /// Replace the temporary cold-load name hash map with a compact imported `FunctionIndex` and trim slack.
@@ -1004,10 +1096,10 @@ impl<H: Host> Rt<H> {
                 Some(decl) => {
                     // Shared between threads before the reference the packet takes, so that its counts are atomic.
                     decl.mark_mt();
-                    local.decls.push((id as u32, f.name, decl.to_owned()));
+                    local.decls.push((id as u32, f.name(), decl.to_owned()));
                 }
-                _ if matches!(f.kind, Kind::Prim(..)) => local.registered.push((id as u32, f.name)),
-                _ => local.refused.push((id as u32, f.name)),
+                _ if matches!(f.kind, Kind::Prim(..)) => local.registered.push((id as u32, f.name())),
+                _ => local.refused.push((id as u32, f.name())),
             }
         }
         local
@@ -1084,7 +1176,7 @@ impl<H: Host> Rt<H> {
                 }
                 _ => return None,
             };
-            Some((id as u32, self.fns[id].name.addr(), value))
+            Some((id as u32, self.fns[id].name_addr(), value))
         }).collect();
         InitializedConstants { imported, directory_key: self.directory_key.clone(), values }
     }
@@ -1094,7 +1186,7 @@ impl<H: Host> Rt<H> {
         assert_eq!(self.fns.imported_len(), initialized.imported, "compiler imports differ");
         assert_eq!(self.directory_key, initialized.directory_key, "compiler function directory differs");
         for (id, name, value) in initialized.values {
-            assert_eq!(self.fns[id as usize].name.addr(), name, "compiler function numbering differs");
+            assert_eq!(self.fns[id as usize].name_addr(), name, "compiler function numbering differs");
             self.entry[id as usize] = match value {
                 InitializedValue::Persistent(value) => Entry::Const(value),
                 InitializedValue::Shared(value) => Entry::ConstShared(value),
@@ -1179,7 +1271,7 @@ impl<H: Host> Rt<H> {
     /// [`Rt::over_specialized`]) that no loaded function has: a registration that binds nothing. A specialized
     /// override binds the function of its name or a specialization named under it.
     pub fn unbound_registrations(&self) -> Vec<&str> {
-        let loaded: Vec<String> = self.fns.iter().map(|f| f.name.to_string()).collect();
+        let loaded: Vec<String> = self.fns.iter().map(|f| f.name().to_string()).collect();
         let exact: rustc_hash::FxHashSet<&str> = loaded.iter().map(String::as_str).collect();
         let mut out: Vec<&str> = [&self.prims, &self.overrides].into_iter().flat_map(|t| t.names()).filter(|n| !exact.contains(n))
             .chain(self.specialized.names().filter(|n| !exact.contains(n) && !loaded.iter().any(|f| f.strip_prefix(*n).is_some_and(|r| r.starts_with('.')))))
@@ -1304,7 +1396,7 @@ impl<H: Host> Rt<H> {
             if !matches!(self.fns[f].kind, Kind::Prim(..)) || self.fns[f].head.is_none() {
                 continue;
             }
-            let red = crate::name::mk_str(self.fns[f].name.to_owned(), "_redArg");
+            let red = crate::name::mk_str(self.fns[f].name().to_owned(), "_redArg");
             if let Some(r) = self.find_name(red.borrow())
                 && self.fns[r as usize].head.is_some()
                 && !matches!(self.fns[r as usize].kind, Kind::Prim(..))
@@ -1374,7 +1466,7 @@ impl<H: Host> Rt<H> {
     pub(crate) fn set_native(&mut self, f: u32, n: crate::native::NativeFn, params: bool) {
         let fun = &self.fns[f as usize];
         // A function the host replaces is reached through its replacement, never its compiled body.
-        assert!(matches!(fun.kind, Kind::Ir) && !fun.host, "native code for {}, which the host replaces", fun.name.to_string());
+        assert!(matches!(fun.kind, Kind::Ir) && !fun.host, "native code for {}, which the host replaces", fun.name().to_string());
         self.fns.set_native(f as usize, n);
         if params {
             self.entry[f as usize] = Entry::Native(n);
@@ -1485,7 +1577,7 @@ impl<H: Host> Rt<H> {
             let head = self.fns[f as usize].head.as_ref().expect("a foreign extern's signature");
             let unsupported = |t: &Ty| matches!(t, Ty::Float | Ty::Float32 | Ty::Struct | Ty::Union);
             if head.params.iter().any(|p| unsupported(&p.ty)) || unsupported(&head.ret) {
-                return trap(format!("C extern {} with a floating-point or structure type", self.fns[f as usize].name.to_string()));
+                return trap(format!("C extern {} with a floating-point or structure type", self.fns[f as usize].name().to_string()));
             }
             let passed: Vec<u64> = head.params.iter().zip(args).filter(|(p, _)| !matches!(p.ty, Ty::Erased)).map(|(_, &a)| a).collect();
             (passed, head.ret)
@@ -1494,7 +1586,7 @@ impl<H: Host> Rt<H> {
         // SAFETY: `p` was resolved from `@[extern]` via `dlsym` and `passed` matches its non-erased word arguments.
         let r = unsafe { crate::capi::call_c(p, &passed) };
         current.leave()?;
-        let r = r.ok_or_else(|| Trap(format!("C extern {} with {} arguments", self.fns[f as usize].name.to_string(), passed.len())))?;
+        let r = r.ok_or_else(|| Trap(format!("C extern {} with {} arguments", self.fns[f as usize].name().to_string(), passed.len())))?;
         Ok(match ret {
             Ty::U8 => r & 0xff,
             Ty::U16 => r & 0xffff,
@@ -1582,7 +1674,7 @@ impl<H: Host> Rt<H> {
     }
 
     pub fn name_of(&self, f: u32) -> String {
-        self.fns[f as usize].name.to_string()
+        self.fns[f as usize].name().to_string()
     }
 
     /// The registrations that decide how code is prepared: primitives, replacements and their ownership.
@@ -1830,7 +1922,7 @@ impl<H: Host> Rt<H> {
     fn inline_body_of(&mut self, g: u32) -> Option<Code> {
         let fun = &self.fns[g as usize];
         // A callee with native code runs faster called than interpreted inline.
-        if !matches!(fun.kind, Kind::Ir) || core_builtin(fun.name).is_some() || fun.native.is_some() {
+        if !matches!(fun.kind, Kind::Ir) || core_builtin(fun.name()).is_some() || fun.native.is_some() {
             return None;
         }
         let h = fun.head.as_ref()?;
@@ -1859,7 +1951,7 @@ impl<H: Host> Rt<H> {
         let fun = &self.fns[f as usize];
         let h = fun.head.as_ref()?;
         if matches!(fun.kind, Kind::Ir) {
-            let bi = core_builtin(fun.name)?;
+            let bi = core_builtin(fun.name())?;
             let abi = match bi {
                 Bi::ExprHash | Bi::ExprHas { .. } | Bi::ExprIs(_) | Bi::ExprIsAtomic | Bi::ExprAppFn { .. } | Bi::ExprAppNumArgs { .. } => h.params.len() == 1 && h.params[0].ty.is_obj() && h.params[0].borrow,
                 Bi::ExprIsAppOf | Bi::NameLexCmp | Bi::NameLexLt => h.params.len() == 2 && h.params.iter().all(|p| p.ty.is_obj() && p.borrow),
@@ -1879,7 +1971,7 @@ impl<H: Host> Rt<H> {
         let bi = match cached {
             Some(cached) => cached?,
             None => {
-                let computed = builtin(&fun.name.to_string());
+                let computed = builtin(&fun.name().to_string());
                 self.primitive_builtins.borrow_mut().insert(f, computed);
                 computed?
             }
@@ -2019,7 +2111,7 @@ impl<H: Host> Rt<H> {
         for f in 0..self.fns.len() as u32 {
             let fun = &self.fns[f as usize];
             if !matches!(fun.kind, Kind::Prim(..)) { continue; }
-            let name = fun.name;
+            let name = fun.name();
             self.primitive_builtins.borrow_mut().entry(f).or_insert_with(|| builtin(&name.to_string()));
             self.resolve_primitive_entry(f);
         }
@@ -2032,7 +2124,7 @@ impl<H: Host> Rt<H> {
         match fun.kind {
             Kind::Prim(p, own) => {
                 if self.trace {
-                    eprintln!("[prim] {}", fun.name.to_string());
+                    eprintln!("[prim] {}", fun.name().to_string());
                 }
                 // A host function may run long without calls: charge what ran before it on entry, and it on return.
                 if self.fns[f as usize].host
@@ -2140,7 +2232,7 @@ impl<H: Host> Rt<H> {
                 }
                 let fun = &self.fns[f as usize];
                 let what = if fun.head.as_ref().is_some_and(|h| h.ext.is_some()) { "primitive" } else { "function" };
-                trap(format!("missing {what} {}", fun.name.to_string()))
+                trap(format!("missing {what} {}", fun.name().to_string()))
             }
             Kind::Ir => {
                 if args.is_empty() && fun.head.as_ref().is_some_and(|h| h.params.is_empty()) {
@@ -2150,7 +2242,7 @@ impl<H: Host> Rt<H> {
                     return self.call_native(n, args);
                 }
                 if self.trace {
-                    eprintln!("[ir] {} {:x?}", fun.name.to_string(), args);
+                    eprintln!("[ir] {} {:x?}", fun.name().to_string(), args);
                 }
                 let code = self.code(f);
                 self.enter(f, code, args)
@@ -2305,7 +2397,7 @@ impl<H: Host> Rt<H> {
 
     fn compute_constant(&mut self, f: u32) -> R<Result<u64, Obj>> {
         if self.uninitialized.contains_key(&f) {
-            return trap(format!("cannot evaluate `[init]` declaration '{}' in the same module", self.fns[f as usize].name.to_string()));
+            return trap(format!("cannot evaluate `[init]` declaration '{}' in the same module", self.fns[f as usize].name().to_string()));
         }
         let impure_before = crate::obj::impure_epoch();
         let mut v = if let Some(&init) = self.inits.get(&f) {
@@ -2514,6 +2606,21 @@ impl<H: Host> Rt<H> {
     /// # Safety
     /// Words in `a` must hold valid live Lean object values (owned or borrowed as required by `bi`).
     unsafe fn eval_bi2(&mut self, bi: Bi, a: [u64; 2]) -> R<Option<u64>> {
+        if self.file_name_ptr != 0 {
+            match bi {
+                Bi::StrEq => {
+                    self.observe_str(a[0] as usize);
+                    self.observe_str(a[1] as usize);
+                }
+                Bi::StrAtEnd | Bi::StrGet { .. } | Bi::StrNext { .. } | Bi::BytesSize { string: true } => {
+                    self.observe_str(a[0] as usize);
+                }
+                Bi::NameStr => {
+                    self.observe_str(a[1] as usize);
+                }
+                _ => {}
+            }
+        }
         // SAFETY: caller guarantees `a` holds valid live Lean values matching `bi`'s ABI.
         unsafe {
             Ok(match bi {
@@ -2916,6 +3023,11 @@ impl<H: Host> Rt<H> {
                         for (d, &y) in v.iter_mut().zip(sl!(a, n)) {
                             *d = fval!(y);
                         }
+                        if self.file_name_ptr != 0
+                            && matches!(bi, Bi::StrGet { .. } | Bi::StrNext { .. } | Bi::ByteGet { string: true, .. })
+                        {
+                            self.observe_str(v[0] as usize);
+                        }
                         if let Some(r) = eval_bi_obj(bi, &v) {
                             wr!(x, r);
                             continue;
@@ -3196,6 +3308,27 @@ mod tests {
         unsafe { Obj::from_word(w) }
     }
 
+    #[test]
+    fn file_name_observation_tracks_only_active_string_addr() {
+        let mut rt = Rt::new(TestHost);
+        let file = Obj::<crate::view::Str>::string_of("/checkout-a/Foo.lean");
+        let other = Obj::<crate::view::Str>::string_of("/checkout-a/Foo.lean");
+        rt.track_file_name(file.borrow().addr());
+        assert!(!rt.file_name_observed());
+        rt.observe_str(other.borrow().addr());
+        assert!(!rt.file_name_observed(), "unrelated string with same text must not trigger");
+        rt.observe_str(file.borrow().addr());
+        assert!(rt.file_name_observed());
+        rt.set_file_name_observed(false);
+        assert!(!rt.file_name_observed());
+        observe_str_capi(file.borrow().addr());
+        assert!(rt.file_name_observed(), "C-ABI observer must report into file_name_observed");
+        assert!(rt.clear_file_name());
+        assert!(!rt.file_name_observed());
+        rt.observe_str(file.borrow().addr());
+        assert!(!rt.file_name_observed(), "cleared tracker must ignore later accesses");
+    }
+
     fn ref_word<'a>(w: u64) -> Ref<'a> {
         // SAFETY: test helper borrowing a live Lean value word.
         unsafe { Ref::from_word(w) }
@@ -3327,7 +3460,7 @@ mod tests {
         let mut rt = Rt::new(TestHost);
         rt.prim("record_task_order", record, Own::Decl);
         let f = named(&mut rt, "record_task_order");
-        rt.fns[f as usize].head = Some(DeclHead::new(rt.fns[f as usize].name, (0..2).map(|x| Param { x, borrow: false, ty: Ty::TObject }).collect(), Ty::TObject, None).into());
+        rt.fns[f as usize].head = Some(DeclHead::new(rt.fns[f as usize].name(), (0..2).map(|x| Param { x, borrow: false, ty: Ty::TObject }).collect(), Ty::TObject, None).into());
         let tasks = [1, 8, 3, 8, 9].into_iter().enumerate().map(|(id, priority)| {
             let closure = Obj::closure_of(f, 2, vec![Obj::scalar(id)]);
             (io_as_task().imp)(&mut rt, &[0, closure.into_raw() as u64, bx(priority) as u64, 0]).unwrap()
@@ -3506,7 +3639,7 @@ mod tests {
         let mut rt = Rt::new(TestHost);
         rt.prim("delay_timer_result", delay, Own::Decl);
         let f = named(&mut rt, "delay_timer_result");
-        rt.fns[f as usize].head = Some(DeclHead::new(rt.fns[f as usize].name, (0..2).map(|x| Param { x, borrow: false, ty: Ty::TObject }).collect(), Ty::TObject, None).into());
+        rt.fns[f as usize].head = Some(DeclHead::new(rt.fns[f as usize].name(), (0..2).map(|x| Param { x, borrow: false, ty: Ty::TObject }).collect(), Ty::TObject, None).into());
         let promise = new_promise(&mut rt);
         let source = (promise_result_opt().imp)(&mut rt, &[0, promise.borrow().addr() as u64]).unwrap();
         let closure = Obj::closure(f, 2);
@@ -3546,7 +3679,7 @@ mod tests {
             _ => 0,
         }).max().unwrap_or(0).max(np).max(2);
         let p = Box::leak(Box::new(Prog { ops, args, tables: Vec::new(), nvars, np, erased: false }));
-        rt.fns[f as usize].head = Some(DeclHead::new(rt.fns[f as usize].name, (0..np).map(|x| Param { x, borrow: true, ty: Ty::U64 }).collect(), Ty::U64, None).into());
+        rt.fns[f as usize].head = Some(DeclHead::new(rt.fns[f as usize].name(), (0..np).map(|x| Param { x, borrow: true, ty: Ty::U64 }).collect(), Ty::U64, None).into());
         rt.fns[f as usize].kind = Kind::Ir;
         rt.fns[f as usize].code = Some(p);
         if np > 0 { rt.entry[f as usize] = Entry::Ir(p); }
@@ -3602,7 +3735,7 @@ mod tests {
             let mut rt = Rt::new(TestHost);
             rt.prim("shared_thunk_fixture", evaluate, Own::Decl);
             let f = named(&mut rt, "shared_thunk_fixture");
-            rt.fns[f as usize].head = Some(DeclHead::new(rt.fns[f as usize].name, vec![Param { x: 0, borrow: false, ty: Ty::Object }], Ty::Object, None).into());
+            rt.fns[f as usize].head = Some(DeclHead::new(rt.fns[f as usize].name(), vec![Param { x: 0, borrow: false, ty: Ty::Object }], Ty::Object, None).into());
             (rt, f)
         }
         let (mut rt, f) = runtime();
@@ -3641,7 +3774,7 @@ mod tests {
                 let read = if take { crate::prims::sys::ref_take::<TestHost>() } else { crate::prims::sys::ref_get::<TestHost>() };
                 rt.prim(name, read.imp, Own::Typed(read.sig));
                 let g = named(&mut rt, name);
-                rt.fns[g as usize].head = Some(DeclHead::new(rt.fns[g as usize].name, (0..4).map(|x| Param { x, borrow: true, ty: if x == 2 { Ty::Object } else { Ty::Erased } }).collect(), Ty::Object, None).into());
+                rt.fns[g as usize].head = Some(DeclHead::new(rt.fns[g as usize].name(), (0..4).map(|x| Param { x, borrow: true, ty: if x == 2 { Ty::Object } else { Ty::Erased } }).collect(), Ty::Object, None).into());
                 let f = ir(&mut rt, "read_reference", 1, vec![], vec![]);
                 let code = Code { params: vec![0], nvars: 2, jps: vec![], body: Block {
                     instrs: vec![Instr::VDecl(1, Ty::Object, Expr::Fap(g, vec![Arg::Erased, Arg::Erased, Arg::Var(0), Arg::Erased]))],
@@ -3687,7 +3820,7 @@ mod tests {
         rt.prim("ST.Prim.Ref.swap", swap.imp, Own::Typed(swap.sig));
         let swap_id = named(&mut rt, "ST.Prim.Ref.swap");
         rt.fns[swap_id as usize].head = Some(DeclHead::new(
-            rt.fns[swap_id as usize].name,
+            rt.fns[swap_id as usize].name(),
             (0..5).map(|x| Param {
                 x,
                 borrow: x != 3,
@@ -3765,7 +3898,7 @@ mod tests {
                     let put = crate::prims::sys::ref_put::<Retaining>();
                     rt.prim("ST.Prim.Ref.put", put.imp, Own::Typed(put.sig));
                     let put = named(&mut rt, "ST.Prim.Ref.put");
-                    rt.fns[put as usize].head = Some(DeclHead::new(rt.fns[put as usize].name, (0..5).map(|x| Param { x, borrow: x != 3,
+                    rt.fns[put as usize].head = Some(DeclHead::new(rt.fns[put as usize].name(), (0..5).map(|x| Param { x, borrow: x != 3,
                             ty: if matches!(x, 2 | 3) { Ty::Object } else { Ty::Erased } }).collect(), Ty::Object, None).into());
                     let f = ir(&mut rt, "write_reference", 2, vec![], vec![]);
                     rt.fns[f as usize].head.as_mut().unwrap().params[1].borrow = false;
@@ -4002,7 +4135,7 @@ mod tests {
         assert_eq!(linked.fun_id_of(c), 2);
         assert_eq!(linked.find_name(c), Some(2));
         assert!(std::ptr::eq(imported, &linked.fns[first as usize]));
-        assert!(linked.fns[2].name.same(c));
+        assert!(linked.fns[2].name().same(c));
     }
 
     #[test]
@@ -4114,11 +4247,11 @@ mod tests {
         let mut rt = Rt::new(TestHost);
         let red = ir(&mut rt, "fallback._redArg", 1, vec![Op::Inc { x: 0, n: 1 }, Op::Ret { y: 0 }], vec![]);
         let full = ir(&mut rt, "fallback", 2, vec![Op::Fap { x: 0, f: red, a: 0, n: 1 }, Op::Ret { y: 0 }], vec![1]);
-        let name = rt.fns[full as usize].name;
-        rt.fns[red as usize].name = crate::name::mk_str(name.to_owned(), "_redArg").persist();
-        rt.by_name.insert(NameKey::of(rt.fns[red as usize].name), red);
+        let name = rt.fns[full as usize].name();
+        rt.fns[red as usize].set_name(crate::name::mk_str(name.to_owned(), "_redArg").persist());
+        rt.by_name.insert(NameKey::of(rt.fns[red as usize].name()), red);
         for f in [red, full] {
-            let name = rt.fns[f as usize].name;
+            let name = rt.fns[f as usize].name();
             let h = rt.fns[f as usize].head.as_mut().unwrap();
             h.set_name(name);
             h.ret = Ty::Object;
@@ -4145,7 +4278,7 @@ mod tests {
         let mut rt = Rt::new(TestHost);
         rt.over("opaque", fallback, Own::Borrow);
         let f = named(&mut rt, "opaque");
-        rt.fns[f as usize].head = Some(DeclHead::new(rt.fns[f as usize].name, vec![Param { x: 0, borrow: true, ty: Ty::Object }], Ty::Object, Some(vec!["exported".into()])).into());
+        rt.fns[f as usize].head = Some(DeclHead::new(rt.fns[f as usize].name(), vec![Param { x: 0, borrow: true, ty: Ty::Object }], Ty::Object, Some(vec!["exported".into()])).into());
         let imp = ir(&mut rt, "implementation", 1, vec![Op::Ret { y: 0 }], vec![]);
         let head = rt.fns[imp as usize].head.as_mut().unwrap();
         head.params[0].ty = Ty::Object;
@@ -4304,7 +4437,7 @@ mod tests {
                     rt.prim("closure_failure", fail, Own::Borrow);
                     let f = named(&mut rt, "closure_fields");
                     let n = fixed + 2;
-                    rt.fns[f as usize].head = Some(DeclHead::new(rt.fns[f as usize].name, (0..n as u32).map(|x| Param { x, borrow: false, ty: [Ty::Object, Ty::Struct, Ty::Union][x as usize % 3] }).collect(), Ty::Object, None).into());
+                    rt.fns[f as usize].head = Some(DeclHead::new(rt.fns[f as usize].name(), (0..n as u32).map(|x| Param { x, borrow: false, ty: [Ty::Object, Ty::Struct, Ty::Union][x as usize % 3] }).collect(), Ty::Object, None).into());
                     // Exercise both initial resolution and the cached primitive entry.
                     for _ in 0..2 {
                         let values: Vec<_> = (0..n).map(|i| Obj::string(&format!("argument {i}"))).collect();
@@ -4317,7 +4450,7 @@ mod tests {
                         assert!(rt.frames.is_empty());
                     }
                     let fail = named(&mut rt, "closure_failure");
-                    rt.fns[fail as usize].head = Some(DeclHead::new(rt.fns[fail as usize].name, (0..n as u32).map(|x| Param { x, borrow: false, ty: [Ty::Object, Ty::Struct, Ty::Union][x as usize % 3] }).collect(), Ty::Object, None).into());
+                    rt.fns[fail as usize].head = Some(DeclHead::new(rt.fns[fail as usize].name(), (0..n as u32).map(|x| Param { x, borrow: false, ty: [Ty::Object, Ty::Struct, Ty::Union][x as usize % 3] }).collect(), Ty::Object, None).into());
                     for _ in 0..2 {
                         let values: Vec<_> = (0..n).map(|i| Obj::string(&format!("failed argument {i}"))).collect();
                         let closure = Obj::closure_of(fail, n, values[..fixed].to_vec());
@@ -4344,7 +4477,7 @@ mod tests {
         let mut rt = Rt::new(TestHost);
         rt.prim("capture", capture, Own::Decl);
         let f = named(&mut rt, "capture");
-        rt.fns[f as usize].head = Some(DeclHead::new(rt.fns[f as usize].name, (0..3).map(|x| Param { x, borrow: false, ty: Ty::TObject }).collect(), Ty::TObject, None).into());
+        rt.fns[f as usize].head = Some(DeclHead::new(rt.fns[f as usize].name(), (0..3).map(|x| Param { x, borrow: false, ty: Ty::TObject }).collect(), Ty::TObject, None).into());
         for fixed in 0..=1 {
             for shared in [false, true] {
                 for partial in [false, true] {
@@ -4401,7 +4534,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<Op>(), 32);
         assert_eq!(p.ops.iter().filter(|op| matches!(op, Op::ValPair { .. })).count(), 4);
         let p = Box::leak(Box::new(p));
-        rt.fns[f as usize].head = Some(DeclHead::new(rt.fns[f as usize].name, vec![Param { x: 0, borrow: false, ty: Ty::U8 }], Ty::U8, None).into());
+        rt.fns[f as usize].head = Some(DeclHead::new(rt.fns[f as usize].name(), vec![Param { x: 0, borrow: false, ty: Ty::U8 }], Ty::U8, None).into());
         rt.fns[f as usize].kind = Kind::Ir;
         rt.fns[f as usize].code = Some(p);
         rt.entry[f as usize] = Entry::Ir(p);
@@ -4447,7 +4580,7 @@ mod tests {
                         }).collect();
                     }
                     let p = Box::leak(Box::new(p));
-                    rt.fns[f as usize].head = Some(DeclHead::new(rt.fns[f as usize].name, vec![Param { x: 0, borrow: true, ty: Ty::TObject }], Ty::U32, None).into());
+                    rt.fns[f as usize].head = Some(DeclHead::new(rt.fns[f as usize].name(), vec![Param { x: 0, borrow: true, ty: Ty::TObject }], Ty::U32, None).into());
                     rt.fns[f as usize].kind = Kind::Ir;
                     rt.fns[f as usize].code = Some(p);
                     rt.entry[f as usize] = Entry::Ir(p);
@@ -4503,12 +4636,12 @@ mod tests {
         let lt = crate::prims::num::nat_lt::<TestHost>();
         rt.prim("test_nat_lt", lt.imp, Own::Typed(lt.sig));
         let cmp = named(&mut rt, "test_nat_lt");
-        rt.fns[cmp as usize].head = Some(DeclHead::new(rt.fns[cmp as usize].name, (0..2).map(|x| Param { x, borrow: true, ty: Ty::TObject }).collect(), Ty::U8, None).into());
+        rt.fns[cmp as usize].head = Some(DeclHead::new(rt.fns[cmp as usize].name(), (0..2).map(|x| Param { x, borrow: true, ty: Ty::TObject }).collect(), Ty::U8, None).into());
         let big = Obj::<crate::view::Nat>::of_u64(u64::MAX).erase();
         for explicit in 0..=1 {
             let f = named(&mut rt, &format!("branch{explicit}"));
             rt.fns[f as usize].kind = Kind::Ir;
-            rt.fns[f as usize].head = Some(DeclHead::new(rt.fns[f as usize].name, (0..2).map(|x| Param { x, borrow: true, ty: Ty::TObject }).collect(), Ty::U64, None).into());
+            rt.fns[f as usize].head = Some(DeclHead::new(rt.fns[f as usize].name(), (0..2).map(|x| Param { x, borrow: true, ty: Ty::TObject }).collect(), Ty::U64, None).into());
             let code = Code {
                 params: vec![0, 1], nvars: 3,
                 body: Block {
@@ -5296,7 +5429,7 @@ mod tests {
                     };
                     rt.prim("read", prim, Own::Borrow);
                     let get = named(&mut rt, "read");
-                    rt.fns[get as usize].head = Some(DeclHead::new(rt.fns[get as usize].name, vec![
+                    rt.fns[get as usize].head = Some(DeclHead::new(rt.fns[get as usize].name(), vec![
                             Param { x: 0, borrow: true, ty: Ty::Erased },
                             Param { x: 1, borrow: true, ty: Ty::Object },
                             Param { x: 2, borrow: true, ty: if usize { Ty::USize } else { Ty::Object } },
@@ -5312,7 +5445,7 @@ mod tests {
                     };
                     let p = Box::leak(Box::new(flatten(f, code, &|_| Some(Bi::Get { owned, usize }))));
                     assert!(matches!(p.ops[0], Op::ArrayGet { .. }));
-                    rt.fns[f as usize].head = Some(DeclHead::new(rt.fns[f as usize].name, vec![Param { x: 0, borrow: true, ty: Ty::Object },
+                    rt.fns[f as usize].head = Some(DeclHead::new(rt.fns[f as usize].name(), vec![Param { x: 0, borrow: true, ty: Ty::Object },
                             Param { x: 1, borrow: true, ty: if usize { Ty::USize } else { Ty::Object } }], Ty::Object, None).into());
                     rt.fns[f as usize].kind = Kind::Ir;
                     rt.fns[f as usize].code = Some(p);
@@ -5441,7 +5574,7 @@ mod tests {
             fn resolve(rt: &mut Rt<Self>, f: u32) -> R<bool> {
                 rt.host.resolved += 1;
                 rt.fns[f as usize].head = Some(DeclHead::new(
-                    rt.fns[f as usize].name,
+                    rt.fns[f as usize].name(),
                     vec![Param { x: 0, borrow: true, ty: Ty::U64 }],
                     Ty::U64,
                     None,

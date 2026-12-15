@@ -4,7 +4,7 @@
 # Reports each module's instructions, user and kernel cycles (the speed number's weight) and build verdict in
 # OUT/NAME/baseline.jsonl (with its kernel instructions and CPU time, diagnostics for models of the speed number),
 # refusing counts perf time-shared, and measures
-# peak PSS of a project build. Modules already measured are skipped.
+# peak memory of a project build (stock-memory.sh). Modules already measured are skipped.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 project=$(cd "$1" && pwd)

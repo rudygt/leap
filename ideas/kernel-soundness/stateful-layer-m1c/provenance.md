@@ -1,6 +1,6 @@
 # Milestone 1c, nested support: where an installed block came from
 
-Part of [section 5 of the milestone 1c plan](../stateful-layer-m1c.md). The text has not been compiled. Lean is cited on `origin/model-m1c` at `147c5d8b94`, under `kernel/verification/refinement/theory/`.
+Part of [section 5 of the milestone 1c plan](../stateful-layer-m1c.md). The proof is in `theory/Model/Inductive/Provenance.lean`. The excerpts below describe its construction. Lean is cited on `origin/model-m1c` at `147c5d8b94`, under `kernel/verification/refinement/theory/`.
 
 ## 1. Why
 
@@ -55,7 +55,7 @@ theorem provenance_block (P : Pred) {flagged : List Name} {b : BlockDecl} {rs : 
     (extendBlock P hrows ev h).Provenance
 ```
 
-`block_supported` takes `(hprov : P.Provenance)`, and it fills `Pred.supported` of the extended predicate, so every function that builds that predicate takes `hprov` as an explicit argument, placed last. In `Model/Inductive.lean`: `blockPred`, `extendBlock`, `extendBlock_unsafe`, `extendBlock_safe`, `extendBlock_rows` ([the plan](../stateful-layer-m1c.md) §1.2). In `Model/Step.lean`:
+`extendBlock` passes `hprov : P.Provenance` through `extendBlock_of_supported` to `block_supported` at the canonical evidence. `blockPred` in `Model/Inductive/BlockPred.lean` takes the resulting support proof. The public lemmas `extendBlock_unsafe`, `extendBlock_safe_shape` and `extendBlock_rows` take provenance explicitly ([milestone 1c](../stateful-layer-m1c.md) §1.2). The signatures in `Model/Step.lean` carry the same argument.
 
 ```lean
 noncomputable def extendPred (P : Pred) {before : List Entry} (hP : P.rows = logical before)
@@ -76,7 +76,7 @@ theorem extendPred_provenance (P : Pred) {before : List Entry} (hP : P.rows = lo
 
 `provenance_ext` composes each recorded `ext` with the step's prefix (`Roles.Extends.trans`, `Model/Inductive/Evidence.lean:118`). For a step that adds a constant or a quotient, `hnew` is vacuous or about a non-inductive head. `provenance_block` uses `provenance_ext` for the old heads and, for `Head.here`, the step itself with `ext` the identity. `Checks` (`Model/Step.lean:60-62`) quantifies the *evidence* over every host of a declaration's cone and is unchanged: provenance is a fact about the one `Pred` being extended.
 
-The interface changes of this file are the argument `hprov` on `block_supported`, `blockPred`, `extendBlock` and `extendPred` with their lemmas, the new `extendPred_provenance`, the model-level `OrientedRuleRhs` placed in `Model/Pred.lean` (next to `RowReadsT`, taking `coord : Name → Option (RoleCoord (ζ := ζ))` and aliased by `Leap.Statement.OrientedRuleRhs`), and the three exported provenance corollaries (`Provenance.former_extra`, `Provenance.recursor_rules_oriented`, `Provenance.recursor_head_typed`) in `Model/Inductive.lean`.
+The model-level `OrientedRuleRhs` in `Model/Reads.lean` is aliased by `Leap.Statement.OrientedRuleRhs`. The provenance corollaries `Provenance.former_extra`, `Provenance.recursor_rules_oriented` and `Provenance.recursor_head_typed` are in `Model/Inductive/RecRules.lean`.
 
 ## 4. What is derived from it
 

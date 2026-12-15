@@ -197,10 +197,10 @@ enum Request {
     Check(#[serde(with = "bytes")] Vec<u8>, Vec<CheckLimit>),
     Inductive(#[serde(with = "bytes")] Vec<u8>),
     /// Check a batch and keep it installed as a tentative layer: the elaborator publishes it next, or retracts it.
-    /// Its last declarations, the candidates, are checked within the heartbeat budget (`Limits`), the others without.
+    /// The prefix retains each installation's limits; the candidates use the caller's explicit limits.
     Tentative(#[serde(with = "bytes")] Vec<u8>, Option<usize>, Budget),
     /// Validate a staged declaration after a recoverable prefix, then discard the entire check.
-    Probe(#[serde(with = "bytes")] Vec<u8>, usize, bool),
+    Probe(#[serde(with = "bytes")] Vec<u8>, Budget, bool),
     /// Roll back the tentative layers from this depth on.
     Retract(u32),
     /// Lean's `Kernel.whnf`, `Kernel.isDefEq` or `Kernel.check`: auxiliary declarations, then the query's terms as
@@ -230,17 +230,30 @@ enum Request {
 pub const LOST_IDLE: &str = "kernel lost while idle";
 pub const LOST_IN_REQUEST: &str = "kernel lost during a request";
 
-/// The heartbeat budget of a tentative check's last `candidates` declarations, none with 0.
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
-pub(crate) struct Budget { candidates: usize, heartbeats: u64, max_rec_depth: u32 }
+/// Previously installed declarations in transport order, followed by one candidate batch.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub(crate) struct Budget { prefix: Vec<CheckLimit>, candidates: CheckLimit }
 
 /// Per-declaration limits paired with the declarations in transport order.
 #[derive(Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq, Debug)]
-struct CheckLimit { heartbeats: u64, max_rec_depth: u32 }
+pub(crate) struct CheckLimit { pub heartbeats: u64, pub max_rec_depth: u32 }
 
 impl Budget {
+    fn apply_staged(prefix: &mut [CheckLimit], written: &[&Const], staged: &[(Const, CheckLimit)]) {
+        // An auxiliary isn't installed yet. Match the exact declaration emitted by
+        // transport, even if a different installation has the same name.
+        if !staged.is_empty() {
+            let limits: rustc_hash::FxHashMap<_, _> = staged.iter().map(|(c, limit)| (std::ptr::from_ref(c), *limit)).collect();
+            for (c, bound) in written.iter().zip(prefix) {
+                if let Some(limit) = limits.get(&std::ptr::from_ref(*c)) {
+                    *bound = *limit;
+                }
+            }
+        }
+    }
+
     #[cfg(test)]
-    const NONE: Self = Budget { candidates: 0, heartbeats: 0, max_rec_depth: 0 };
+    const NONE: Self = Budget { prefix: Vec::new(), candidates: CheckLimit { heartbeats: 0, max_rec_depth: 0 } };
 }
 
 /// Lean's limits on an `addDecl` check (`Environment.addDecl`'s `maxHeartbeat` and `cancelTk?`): the kernel's heartbeat
@@ -252,8 +265,19 @@ pub struct Limits<'a> {
     pub cancelled: &'a dyn Fn() -> bool,
 }
 
+impl Limits<'_> {
+    pub(crate) fn check_limit(&self) -> CheckLimit {
+        CheckLimit { heartbeats: self.heartbeats, max_rec_depth: self.max_rec_depth }
+    }
+}
+
 impl Limits<'static> {
-    /// No budget, never cancelled: checks Lean makes without limits (the pending declarations of a kernel query).
+    /// Native declarations use the options at the declaration, in raw heartbeats.
+    pub(crate) fn from_options(opts: &crate::meta::Opts) -> Self {
+        Self { heartbeats: opts.max_heartbeats.saturating_mul(1000), max_rec_depth: opts.max_rec_depth, cancelled: &|| false }
+    }
+
+    /// No candidate budget or cancellation token. Pending declarations carry their own limits.
     pub const NONE: Self = Limits { heartbeats: 0, max_rec_depth: 0, cancelled: &|| false };
 }
 
@@ -614,8 +638,8 @@ impl BuildKernel {
                 if batch.is_empty() {
                     return Ok(());
                 }
-                let budget = Budget { candidates: candidates.len(), heartbeats: limits.heartbeats, max_rec_depth: limits.max_rec_depth };
-                w.request(&Request::Tentative(Writer::transport_in(st, env.env, &batch), mutual, budget));
+                let (packet, budget) = w.budgeted_packet(st, env, &batch, &[], candidates, limits);
+                w.request(&Request::Tentative(packet, mutual, budget));
                 w.done_unless(limits.cancelled)?;
                 w.kept.remove_replayed(env, &pending);
                 w.kept.add_layer(st, env, &batch);
@@ -633,33 +657,40 @@ impl BuildKernel {
 
     /// Check staged declarations within a temporary kernel branch. A predecessor awaiting asynchronous
     /// checking contributes the same kernel form it would publish on success or recovery.
-    pub fn probe_declarations(
-        &mut self, st: &mut Store, env: &Env, pending: &[&Const], staged: &[&Const],
-        candidates: &[&Const], mutual: bool,
-    ) -> Result<(), String> {
+    pub(crate) fn probe_declarations(
+        &mut self, st: &mut Store, env: &Env, pending: &[&Const], staged: &[(Const, CheckLimit)],
+        candidates: &[&Const], mutual: bool, limits: &Limits,
+    ) -> Result<Vec<Refusal>, String> {
         match self {
             Self::Background(w) => {
                 w.finish()?;
-                w.settle_absent(st, env, &[pending, staged, candidates].concat(), &[]);
+                if !w.absent.is_empty() {
+                    let all = pending.iter().copied().chain(staged.iter().map(|(c, _)| c)).chain(candidates.iter().copied());
+                    w.settle_absent(st, env, &all.collect::<Vec<_>>(), &[]);
+                }
                 let env = Declarations::branch(env, w.branch.as_ref(), w.own_from);
                 w.kept.resolve(env);
                 let pending = w.kept.with_parked(st, env, pending);
                 let forms = w.kernel_forms(st, env, &pending);
                 let pending: Vec<_> = pending.iter().zip(&forms).map(|(&c, f)| f.as_ref().unwrap_or(c)).collect();
                 let mut batch = w.kept.unchecked(st, &pending, env);
-                batch.extend_from_slice(staged);
-                let prefix = batch.len();
+                batch.extend(staged.iter().map(|(c, _)| c));
                 batch.extend_from_slice(candidates);
-                w.request(&Request::Probe(Writer::transport_in(st, env.env, &batch), prefix, mutual));
-                w.done().map(|_| ())
+                let (packet, budget) = w.budgeted_packet(st, env, &batch, staged, candidates, limits);
+                w.request(&Request::Probe(packet, budget, mutual));
+                let bytes = w.done()?;
+                if bytes.is_empty() { return Ok(Vec::new()) }
+                bincode::deserialize(&bytes).map_err(|e| format!("kernel probe refusals: {e}"))
             }
             #[cfg(test)]
             Self::Local(k) => {
                 let mut batch = pending.to_vec();
-                batch.extend_from_slice(staged);
-                let prefix = batch.len();
+                batch.extend(staged.iter().map(|(c, _)| c));
+                let mut prefix = vec![CheckLimit::default(); pending.len()];
+                prefix.extend(staged.iter().map(|(_, limit)| *limit));
                 batch.extend_from_slice(candidates);
-                probe_declarations(k, st, &batch, prefix, mutual)
+                let budget = Budget { prefix, candidates: limits.check_limit() };
+                probe_declarations(k, st, &batch, budget, mutual)
             }
         }
     }
@@ -724,6 +755,26 @@ impl BuildKernel {
         }
     }
 
+    /// The preliminary installation has no checked declaration, even on replay.
+    pub fn omit(&mut self, env: &Env, n: Name) {
+        match self {
+            Self::Background(w) => {
+                let i = env.index_of(n).expect("an installed constant");
+                w.kept.preliminary_only.insert(i);
+            }
+            #[cfg(test)]
+            Self::Local(_) => {}
+        }
+    }
+
+    pub fn preliminary_only(&self, index: usize) -> bool {
+        match self {
+            Self::Background(w) => w.kept.preliminary_only.contains(&index),
+            #[cfg(test)]
+            Self::Local(_) => false,
+        }
+    }
+
     /// The kernel holds `replacement` (`addAsAxiom`'s axiom) for the constant of name `n` that `env` has, a
     /// declaration the kernel refused that the elaborator keeps as Lean's preliminary constant: that installation is
     /// `replacement` wherever the kernel checks it again.
@@ -753,8 +804,10 @@ impl BuildKernel {
     }
 
     pub fn limit_pending(&mut self, index: usize, heartbeats: u64, max_rec_depth: u32) {
-        if let Self::Background(w) = self && (heartbeats != 0 || max_rec_depth != 0) {
-            w.limits.insert(index, CheckLimit { heartbeats, max_rec_depth });
+        match self {
+            Self::Background(w) => { w.limits.insert(index, CheckLimit { heartbeats, max_rec_depth }); }
+            #[cfg(test)]
+            Self::Local(_) => {}
         }
     }
 
@@ -793,11 +846,25 @@ impl BuildKernel {
         let env = Declarations::branch(env, w.branch.as_ref(), w.own_from);
         w.kept.resolve(env);
         let Some(i) = env.index_of(n) else { return Ok(None) };
-        if let Some(fallback) = w.kept.fallbacks.get(&i) {
-            let c = env.env.at(st, i).clone();
-            return Ok(Some(fallback.replacement(st, &c)));
-        }
-        Ok(w.kept.held.get(&i).filter(|_| w.kept.confirmed.contains(&Confirmed::Held(i))).cloned().map(Some))
+        Ok(w.kept.checked_replacement(st, env.env, i))
+    }
+
+    /// The checked axioms that differ from the elaborator's preliminary declarations
+    /// in the selected branch. The query has already finished the pending checks.
+    pub(super) fn checked_axioms(&mut self, st: &mut Store, env: &Env) -> Vec<Const> {
+        let w = match self {
+            Self::Background(w) => w,
+            #[cfg(test)]
+            Self::Local(_) => return Vec::new(),
+        };
+        if w.kept.held.is_empty() && w.kept.fallbacks.is_empty() { return Vec::new(); }
+        let view = Declarations::branch(env, w.branch.as_ref(), w.own_from);
+        w.kept.resolve(view);
+        let held = w.kept.held.keys().filter(|&i| !w.kept.fallbacks.contains_key(i));
+        held.chain(w.kept.fallbacks.keys()).copied()
+            .filter(|&i| view.index_of(env.name_at(i)) == Some(i))
+            .filter_map(|i| w.kept.checked_replacement(st, env, i).flatten())
+            .collect()
     }
 
     /// Lean's `Kernel.whnf`, `Kernel.isDefEq` or `Kernel.check` (`Kernel::query`): the auxiliary declarations `aux` in a transaction
@@ -1334,7 +1401,7 @@ pub struct Worker {
     /// The endpoint of the kernel process serving this client, which a cancelled check is cancelled at.
     endpoint: EndpointId,
     /// The submitted batch awaiting its reply: each declaration's name, key and wire name.
-    pending: Option<Vec<(Name, Option<Confirmed>, WireName)>>,
+    pending: Option<PendingBatch>,
     /// Pipelined `Request::ImportSection` requests awaiting their `Ok(())` replies.
     pending_imports: usize,
     deferred_failure: Option<String>,
@@ -1452,6 +1519,12 @@ pub(crate) struct Installation {
     pub(crate) index: usize,
 }
 
+struct PendingBatch {
+    names: Vec<(Name, Option<Confirmed>, WireName)>,
+    /// Term faults detected before the worker checks the declaration's type.
+    preliminary: Vec<Refusal>,
+}
+
 impl Worker {
     fn retract(&mut self, env: &Env, names: &[Name]) -> Vec<Installation> {
         // A failed batch is the module's failure; its layer is not installed.
@@ -1535,6 +1608,25 @@ impl Worker {
             .and_then(|(i, _)| self.kept.held.get(&i)).cloned()).collect()
     }
 
+    fn check_limits(&self, st: &Store, env: Declarations<'_>, written: &[&Const]) -> Vec<CheckLimit> {
+        written.iter().map(|c| match self.kept.key(st, env, c) {
+            Some(Confirmed::At(index) | Confirmed::Held(index)) => self.limits.get(&index).copied().unwrap_or_default(),
+            _ => CheckLimit::default(),
+        }).collect()
+    }
+
+    fn budgeted_packet(&self, st: &Store, env: Declarations<'_>, batch: &[&Const], staged: &[(Const, CheckLimit)], candidates: &[&Const], limits: &Limits) -> (Vec<u8>, Budget) {
+        if candidates.len() == batch.len() {
+            return (Writer::transport_in(st, env.env, batch), Budget { prefix: Vec::new(), candidates: limits.check_limit() });
+        }
+        let (packet, written) = Writer::transport_ordered_in(st, env.env, batch);
+        // Transport deduplicates declarations and keeps inductive blocks together.
+        let prefix = written.len() - candidates.len();
+        let mut prefix = self.check_limits(st, env, &written[..prefix]);
+        Budget::apply_staged(&mut prefix, &written, staged);
+        (packet, Budget { prefix, candidates: limits.check_limit() })
+    }
+
     fn submit(&mut self, st: &Store, env: &Env, cs: &[&Const]) -> Result<(), String> {
         self.finish()?;
         self.settle_absent(st, env, cs, &[]);
@@ -1549,9 +1641,10 @@ impl Worker {
         let cs = self.kept.with_parked(st, env, cs);
         self.kept.remove_replayed(env, &cs);
         let mut forms = self.kernel_forms(st, env, &cs);
+        let mut preliminary = Vec::new();
         for (&c, form) in cs.iter().zip(&mut forms) {
             if let Some((message, fallback, replacement)) = self.refused_before.remove(&c.name) {
-                self.refused.push(Refusal { name: name(st, c.name), message, report: None, fallback });
+                preliminary.push(Refusal { name: name(st, c.name), message, report: None, fallback });
                 if let Some(replacement) = replacement {
                     if let Some(i) = env.index_of(c.name) {
                         self.kept.held.insert(i, replacement.clone());
@@ -1562,15 +1655,15 @@ impl Worker {
         }
         let cs: Vec<&Const> = cs.iter().zip(&forms).map(|(&c, f)| f.as_ref().unwrap_or(c)).collect();
         let cs = self.kept.unchecked(st, &cs, env);
-        if cs.is_empty() { return Ok(()) }
+        if cs.is_empty() {
+            self.refused.extend(preliminary);
+            return Ok(())
+        }
         let (packet, written) = Writer::transport_ordered_in(st, env.env, &cs);
         let batch = written.iter().map(|c| (c.name, self.kept.key(st, env, c), name(st, c.name))).collect();
-        let budgets = written.iter().map(|c| match self.kept.key(st, env, c) {
-            Some(Confirmed::At(index) | Confirmed::Held(index)) => self.limits.get(&index).copied().unwrap_or_default(),
-            _ => CheckLimit::default(),
-        }).collect::<Vec<_>>();
+        let budgets = self.check_limits(st, env, &written);
         self.request(&Request::Check(packet, budgets));
-        self.pending = Some(batch);
+        self.pending = Some(PendingBatch { names: batch, preliminary });
         Ok(())
     }
     // A transport failure loses the kernel environment. Panic in the active module or stand-in
@@ -1681,7 +1774,7 @@ impl Worker {
         if let Some(err) = import_err {
             return Err(err);
         }
-        let Some(names) = self.pending.take() else { return Ok(()) };
+        let Some(PendingBatch { names, preliminary }) = self.pending.take() else { return Ok(()) };
         let bytes = match self.done() {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -1708,6 +1801,13 @@ impl Worker {
             }
         }
         self.kept.tentative.push(layer);
+        // Lean checks a definition or theorem's type before inspecting its
+        // value. If that times out, the value's term fault was never reached.
+        self.refused.extend(preliminary.into_iter().filter(|p| {
+            p.fallback != Fallback::AtType || !refused.iter().any(|r| {
+                r.name == p.name && r.report.as_ref().is_some_and(super::report::Report::exhausted)
+            })
+        }));
         self.refused.extend(refused);
         Ok(())
     }
@@ -1725,6 +1825,8 @@ struct Kept {
     held: rustc_hash::FxHashMap<usize, Const>,
     /// The fallback actually installed by the worker for a refused declaration, by installation position.
     fallbacks: FxHashMap<usize, Fallback>,
+    /// A caught synchronous refusal with no kernel layer or module entry.
+    preliminary_only: FxHashSet<usize>,
     /// What was confirmed since the module started, which a module rollback discards.
     module: Option<Vec<Confirmed>>,
     /// The open tentative layers, oldest first.
@@ -1746,6 +1848,15 @@ impl Kept {
         if new && let Some(module) = &mut self.module { module.push(k); }
         new
     }
+    fn checked_replacement(&self, st: &mut Store, env: &Env, i: usize) -> Option<Option<Const>> {
+        if self.preliminary_only.contains(&i) { return Some(None) }
+        if let Some(fallback) = self.fallbacks.get(&i) {
+            let c = env.at(st, i).clone();
+            return Some(fallback.replacement(st, &c));
+        }
+        self.held.get(&i).filter(|_| self.confirmed.contains(&Confirmed::Held(i))).cloned().map(Some)
+    }
+
     /// What a check of `c` confirms: the environment's constant at its name's position, the axiom held for that
     /// position, or the name the environment does not have; nothing for another constant of a name the environment
     /// has.
@@ -1781,7 +1892,10 @@ impl Kept {
     }
     fn unchecked<'a, 'e>(&self, st: &'e Store, cs: &[&'a Const], env: impl Into<Declarations<'e>>) -> Vec<&'a Const> {
         let env = env.into();
-        unchecked(cs, |c| self.key(st, env, c).is_some_and(|k| self.confirmed.contains(&k)))
+        unchecked(cs, |c| self.key(st, env, c).is_some_and(|k| {
+            self.confirmed.contains(&k) || matches!(k, Confirmed::At(i) | Confirmed::Held(i)
+                if self.preliminary_only.contains(&i) || self.fallbacks.get(&i) == Some(&Fallback::None))
+        }))
     }
 
     fn with_parked<'c, 'e>(
@@ -1821,6 +1935,7 @@ impl Kept {
         self.module = Some(Vec::new());
         self.held.clear();
         self.fallbacks.clear();
+        self.preliminary_only.clear();
         self.parked.clear();
     }
     fn commit_module(&mut self) {
@@ -1830,6 +1945,7 @@ impl Kept {
         for k in self.module.take().expect("active module") { self.confirmed.remove(&k); }
         self.unresolved.clear();
         self.fallbacks.clear();
+        self.preliminary_only.clear();
     }
     /// A batch the worker installed as a tentative layer: what the environment has is confirmed by position, the
     /// rest once it is published.
@@ -1861,6 +1977,9 @@ impl Kept {
         for key in &keys {
             self.confirmed.remove(key);
             if let Confirmed::At(index) | Confirmed::Held(index) = *key {
+                // No kernel layer owns a missing declaration. Replaying a different
+                // branch cannot give this installation another recovery budget.
+                if self.fallbacks.get(&index) == Some(&Fallback::None) { continue }
                 self.fallbacks.remove(&index);
                 installations.push(Installation { name: env.name_at(index), index });
             }
@@ -2056,15 +2175,20 @@ fn run(input: Box<dyn Read>, output: Box<dyn Write>) -> Result<(), String> {
                 return send(&mut output, &endpoint.response(Ok(Vec::new()), None, true));
             }
             Stop::Retire => {
+                BASE_RETIRING.store(true, std::sync::atomic::Ordering::Release);
                 *LATEST_FROZEN.lock().unwrap() = None;
                 *ROOT_IMAGE_CACHE.lock().unwrap() = None;
                 drop(frozen);
                 drop(kernel);
-                if let Some(map) = endpoint.image.take() {
-                    let _ = crate::expr::release_mmap_pages(&map);
+                if let Some(map) = endpoint.image.as_deref() {
+                    let _ = crate::expr::release_mmap_pages(map);
                 }
                 collect_pages();
                 wait_sessions();
+                *BASE_IMAGE.lock().unwrap() = None;
+                if let Some(map) = endpoint.image.take() {
+                    let _ = crate::expr::release_mmap_pages(&map);
+                }
                 return Ok(());
             }
             Stop::Closed => {
@@ -2151,6 +2275,20 @@ static LATEST_FROZEN: std::sync::Mutex<Option<(std::sync::Arc<leap_kernel::snaps
 /// Weakly cached read-only mapping of the dependencies' bootstrap image so concurrent root sessions share one mmap
 /// without pinning the mapping after the last root session closes.
 static ROOT_IMAGE_CACHE: std::sync::Mutex<Option<(std::path::PathBuf, std::sync::Weak<memmap2::Mmap>)>> = std::sync::Mutex::new(None);
+
+/// Weak handle to the base worker's mapped `kernel-*.image` so session threads can trim clean file-backed PTEs
+/// when sessions finish (and immediately as each draining session exits while the worker is retiring).
+static BASE_IMAGE: std::sync::Mutex<Option<std::sync::Weak<memmap2::Mmap>>> = std::sync::Mutex::new(None);
+static BASE_RETIRING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SESSIONS_SINCE_IMAGE_TRIM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const SESSION_TRIM_INTERVAL: u32 = 4;
+
+fn trim_base_image() {
+    let map = BASE_IMAGE.lock().unwrap().as_ref().and_then(std::sync::Weak::upgrade);
+    if let Some(map) = map {
+        let _ = crate::expr::release_mmap_pages(&map);
+    }
+}
 
 const TRUST_TAG_STARTED: u8 = 1;
 const TRUST_TAG_BEGUN: u8 = 2;
@@ -2722,7 +2860,7 @@ fn start_write_image(
                 scope.spawn(move || {
                     let mut finished = done_ref.0.lock().unwrap();
                     while !*finished {
-                        let (guard, _) = done_ref.1.wait_timeout(finished, std::time::Duration::from_millis(150)).unwrap();
+                        let (guard, _) = done_ref.1.wait_timeout(finished, std::time::Duration::from_millis(50)).unwrap();
                         finished = guard;
                         if !*finished {
                             let _ = crate::expr::release_mmap_pages(map);
@@ -2786,6 +2924,11 @@ fn session_thread(host: &mut Host) -> Result<&'static Slot, String> {
                 eprintln!("kernel session {}: {e}", slot.index);
             }
             collect_pages();
+            if BASE_RETIRING.load(std::sync::atomic::Ordering::Acquire)
+                || SESSIONS_SINCE_IMAGE_TRIM.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % SESSION_TRIM_INTERVAL == SESSION_TRIM_INTERVAL - 1
+            {
+                trim_base_image();
+            }
             *slot.session.lock().unwrap() = (0, None);
             let mut host = HOST.lock().unwrap();
             host.idle.push(slot.index);
@@ -2927,7 +3070,7 @@ enum Stop {
 
 /// Imports on the base kernel worker between periodic `MADV_DONTNEED` trims of its mapped `kernel-*.image`,
 /// dropping cold file-backed pages touched by finished sessions while leaving hot pages in the OS page cache.
-const IMAGE_TRIM_IMPORTS: u32 = 32;
+const IMAGE_TRIM_IMPORTS: u32 = 8;
 
 /// Serve requests until `Quit`, `Retire` (answered), clean EOF between requests (`Closed`), or a `Fork`, whose socket
 /// name it answers.
@@ -3087,10 +3230,14 @@ fn requests(
                     endpoint.imports_since_image_trim = 0;
                     endpoint.replayed_count = 0;
                     let _ = crate::expr::release_mmap_pages(&map);
+                    *BASE_IMAGE.lock().unwrap() = Some(std::sync::Arc::downgrade(&map));
                     endpoint.image = Some(map);
                     *kernel = Kernel { input, to: super::ToKernel::new() };
                     if !in_session() && module.0.is_none() {
                         publish_frozen(kernel, frozen, &mut endpoint.changed, 0)?;
+                        if let Some(map) = endpoint.image.as_deref() {
+                            let _ = crate::expr::release_mmap_pages(map);
+                        }
                     }
                     Ok(Vec::new())
                 }),
@@ -3156,11 +3303,12 @@ fn requests(
                 let cs: Vec<_> = cs.iter().collect();
                 tentative.layer(kernel, |kernel| check_within(kernel, st, &cs, mutual, budget)).map(|()| Vec::new())
             }
-            Request::Probe(bytes, prefix, mutual) => {
+            Request::Probe(bytes, budget, mutual) => {
                 let cs = decode(&mut store, &bytes);
                 drop(bytes);
                 let st = store.as_mut().unwrap();
-                probe_declarations(kernel, st, &cs.iter().collect::<Vec<_>>(), prefix, mutual).map(|()| Vec::new())
+                probe_declarations(kernel, st, &cs.iter().collect::<Vec<_>>(), budget, mutual)
+                    .map(|refused| if refused.is_empty() { Vec::new() } else { bincode::serialize(&refused).expect("serialize refusals") })
             }
             Request::Retract(depth) => tentative.retract(kernel, depth as usize).map(|()| Vec::new()),
             Request::KernelQuery(bytes, nlocals, op) => {
@@ -3252,29 +3400,55 @@ impl ModuleCheckpoint {
 }
 
 fn probe_declarations(
-    kernel: &mut Kernel, st: &mut Store, cs: &[&Const], prefix: usize, mutual: bool,
-) -> Result<(), String> {
+    kernel: &mut Kernel, st: &mut Store, cs: &[&Const], budget: Budget, mutual: bool,
+) -> Result<Vec<Refusal>, String> {
     let checkpoint = ModuleCheckpoint::new(kernel)?;
-    let (prefix, candidates) = cs.split_at(prefix);
+    let (prefix, candidates) = cs.split_at(budget.prefix.len());
     let result = (|| {
-        if !prefix.is_empty() {
-            check_recovering(kernel, st, prefix, &[])?;
-        }
-        kernel.check_finished_batch(st, candidates, mutual.then_some(candidates.len()))
+        let refused = if prefix.is_empty() { Vec::new() } else {
+            check_recovering(kernel, st, prefix, &budget.prefix)?
+        };
+        // A checked-environment read asks for the prefix itself. A synchronous
+        // addDecl needs only its candidate's verdict in that environment.
+        if candidates.is_empty() { return Ok(refused) }
+        budget.candidates.check(kernel, st, candidates, mutual.then_some(candidates.len()))?;
+        Ok(Vec::new())
     })();
     let rollback = kernel.input.rollback(checkpoint.input).map_err(|e| e.to_string());
     kernel.to.rollback(checkpoint.memo);
     rollback.and(result)
 }
 
-/// Check the batch `cs`, its last `budget.candidates` declarations (`mutual`'s) within `budget.heartbeats`.
+impl CheckLimit {
+    fn check(self, kernel: &mut Kernel, st: &Store, cs: &[&Const], mutual: Option<usize>) -> Result<(), String> {
+        leap_kernel::limits::with_limits(self.heartbeats, self.max_rec_depth, cancel_flag(), || kernel.check_finished_batch(st, cs, mutual))
+    }
+
+    fn unit(unit: &[(usize, &Const)], budgets: &[Self]) -> Self {
+        let limits = unit.iter().filter_map(|(i, _)| budgets.get(*i));
+        Self {
+            heartbeats: limits.clone().map(|limit| limit.heartbeats).filter(|&n| n != 0).min().unwrap_or(0),
+            max_rec_depth: limits.map(|limit| limit.max_rec_depth).filter(|&n| n != 0).min().unwrap_or(0),
+        }
+    }
+}
+
+/// A tentative layer is atomic: a prefix refusal propagates without installing an axiom.
 fn check_within(kernel: &mut Kernel, st: &Store, cs: &[&Const], mutual: Option<usize>, budget: Budget) -> Result<(), String> {
-    let (unlimited, candidates) = cs.split_at(cs.len() - budget.candidates);
-    if !unlimited.is_empty() {
-        kernel.check_finished_batch(st, unlimited, None)?;
+    let (prefix, candidates) = cs.split_at(budget.prefix.len());
+    if let Some(first) = budget.prefix.first() {
+        if budget.prefix.iter().all(|b| b == first) {
+            first.check(kernel, st, prefix, None)?;
+        } else {
+            for unit in units(st, prefix) {
+                let limit = CheckLimit::unit(&unit, &budget.prefix);
+                let decls: Vec<_> = unit.into_iter().map(|(_, c)| c).collect();
+                limit.check(kernel, st, &decls, None)?;
+            }
+        }
     }
     if candidates.is_empty() { return Ok(()) }
-    leap_kernel::limits::with_limits(budget.heartbeats, budget.max_rec_depth, cancel_flag(), || kernel.check_finished_batch(st, candidates, mutual))
+    budget.candidates.check(kernel, st, candidates, mutual)
 }
 
 #[cfg(test)]
@@ -3295,7 +3469,7 @@ fn take_named(refused: &mut Vec<Refusal>, names: &[WireName]) -> Vec<Refusal> {
 }
 
 /// A declaration the kernel refused in a `Check`, and what Lean's `addAsAxiom` put in its place.
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Refusal {
     name: WireName,
     /// The kernel's error.
@@ -3353,31 +3527,33 @@ fn check_recovering(kernel: &mut Kernel, st: &mut Store, cs: &[&Const], budgets:
     assert!(budgets.is_empty() || budgets.len() == cs.len());
     if budgets.is_empty() || budgets.iter().all(|&budget| budget == budgets[0]) {
         let budget = budgets.first().copied().unwrap_or_default();
-        if leap_kernel::limits::with_limits(budget.heartbeats, budget.max_rec_depth, cancel_flag(), || attempt(kernel, st, cs))?.is_ok() {
+        if attempt(kernel, st, cs, budget)?.is_ok() {
             return Ok(Vec::new());
         }
     }
     let mut refused = Vec::new();
     for unit in units(st, cs) {
-        let limits = unit.iter().filter_map(|(i, _)| budgets.get(*i));
-        let budget = CheckLimit {
-            heartbeats: limits.clone().map(|limit| limit.heartbeats).filter(|&n| n != 0).min().unwrap_or(0),
-            max_rec_depth: limits.map(|limit| limit.max_rec_depth).filter(|&n| n != 0).min().unwrap_or(0),
-        };
+        let budget = CheckLimit::unit(&unit, budgets);
         let unit: Vec<&Const> = unit.into_iter().map(|(_, c)| c).collect();
-        let Err((message, report)) = leap_kernel::limits::with_limits(budget.heartbeats, budget.max_rec_depth, cancel_flag(), || attempt(kernel, st, &unit))? else { continue };
+        let Err((message, report)) = attempt(kernel, st, &unit, budget)? else { continue };
         let [c] = unit[..] else { return Err(message) };
         if matches!(c.kind, Kind::Induct { .. } | Kind::Ctor { .. } | Kind::Rec { .. } | Kind::Quot(..)) {
             return Err(message);
         }
-        let at_type = matches!(c.kind, Kind::Def { .. } | Kind::Thm { .. })
-            .then(|| Fallback::AtType.replacement(st, c).unwrap());
-        let fallback = if let Some(a) = at_type && attempt(kernel, st, &[&a])?.is_ok() {
-            Fallback::AtType
-        } else {
-            let a = Fallback::Sorry.replacement(st, c).unwrap();
-            if attempt(kernel, st, &[&a])?.is_ok() { Fallback::Sorry } else { Fallback::None }
-        };
+        // Lean retries in the same task. Only the individual declaration's
+        // failure (or its own replacement's) can exhaust its recovery budget.
+        let mut fallback = Fallback::None;
+        if !report.as_ref().is_some_and(super::report::Report::exhausted) {
+            for form in [Fallback::AtType, Fallback::Sorry] {
+                if form == Fallback::AtType && !matches!(c.kind, Kind::Def { .. } | Kind::Thm { .. }) { continue }
+                let a = form.replacement(st, c).unwrap();
+                match attempt(kernel, st, &[&a], budget)? {
+                    Ok(()) => { fallback = form; break }
+                    Err((_, Some(r))) if r.exhausted() => break,
+                    Err(_) => {}
+                }
+            }
+        }
         refused.push(Refusal { name: name(st, c.name), message, report, fallback });
     }
     Ok(refused)
@@ -3426,9 +3602,9 @@ fn units<'a>(st: &Store, cs: &[&'a Const]) -> Vec<Vec<(usize, &'a Const)>> {
 
 /// Check `cs` in a checkpoint of its own: kept when accepted; rolled back when refused, with the kernel's error and
 /// its structured exception (read before the rollback invalidates its terms).
-fn attempt(kernel: &mut Kernel, st: &Store, cs: &[&Const]) -> Result<Result<(), (String, Option<super::report::Report>)>, String> {
+fn attempt(kernel: &mut Kernel, st: &Store, cs: &[&Const], budget: CheckLimit) -> Result<Result<(), (String, Option<super::report::Report>)>, String> {
     let checkpoint = ModuleCheckpoint::new(kernel)?;
-    let result = kernel.check_finished(st, cs);
+    let result = leap_kernel::limits::with_limits(budget.heartbeats, budget.max_rec_depth, cancel_flag(), || kernel.check_finished(st, cs));
     match result {
         Ok(()) => {
             kernel.input.commit_checkpoint(&checkpoint.input).map_err(|e| e.to_string())?;
@@ -3787,6 +3963,23 @@ mod tests {
     }
 
     #[test]
+    fn staged_limits_follow_the_written_declaration() {
+        let mut st = Store::empty();
+        let a = Const { name: st.names.of("a"), lparams: vec![], ty: st.prop(), kind: Kind::Axiom, unsafe_: false };
+        let b = Const { name: st.names.of("b"), ..a.clone() };
+        let zero = CheckLimit { heartbeats: 0, max_rec_depth: 811 };
+        let local = CheckLimit { heartbeats: 31_789_000, max_rec_depth: 812 };
+        let staged = [(a.clone(), zero), (b, local)];
+        let outer = CheckLimit { heartbeats: 20_000_000, max_rec_depth: 647 };
+        let mut prefix = [outer, outer];
+        let (_, written) = Writer::transport_ordered(&st, &[&a, &staged[0].0, &staged[1].0]);
+        Budget::apply_staged(&mut prefix, &written, &staged);
+        assert_eq!(prefix, [outer, local]);
+        Budget::apply_staged(&mut prefix, &[&staged[1].0, &staged[0].0], &staged);
+        assert_eq!(prefix, [local, zero]);
+    }
+
+    #[test]
     fn transport_budgets_follow_deduplicated_inductive_order() {
         let mut st = Store::empty();
         let prop = st.prop();
@@ -3871,9 +4064,38 @@ mod tests {
         kernel.input.begin_module_artifact(&module).unwrap();
         let prefix = definitions.iter().collect::<Vec<_>>();
         assert!(check_recovering(&mut kernel, &mut st, &prefix, &[]).unwrap().is_empty());
-        let refused = check_recovering(&mut kernel, &mut st, &[&c], &[h(1)]).unwrap();
-        assert_eq!(refused.len(), 1);
-        assert!(refused[0].message.contains("deterministic timeout"), "{}", refused[0].message);
+        // A kernel query can check the declaration in a tentative prefix before
+        // normal submission. Retraction must leave the same check for replay.
+        let mut layers = Tentative(Vec::new());
+        let generous = Budget { prefix: vec![h(1_000_000)], candidates: h(1) };
+        layers.layer(&mut kernel, |k| check_within(k, &st, &[&c], None, generous)).unwrap();
+        layers.retract(&mut kernel, 0).unwrap();
+        let bounded = Budget { prefix: vec![h(1)], candidates: h(0) };
+        let error = layers.layer(&mut kernel, |k| check_within(k, &st, &[&c], None, bounded)).unwrap_err();
+        assert!(error.contains("deterministic timeout"), "{error}");
+        let staged = Budget { prefix: vec![], candidates: h(1) };
+        let error = probe_declarations(&mut kernel, &mut st, &[&c], staged, false).unwrap_err();
+        assert!(error.contains("deterministic timeout"), "{error}");
+        let sibling = Const { name: st.names.of("sibling"), ty: prop, kind: Kind::Axiom, ..c.clone() };
+        let refused = check_recovering(&mut kernel, &mut st, &[&c, &sibling], &[h(1), h(1)]).unwrap();
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(refused[0].name(&mut st), c.name);
+        assert!(refused[0].report.as_ref().is_some_and(crate::kernel::report::Report::exhausted));
+        assert_eq!(refused[0].fallback, Fallback::None);
+        // The rejected declaration was not installed. An independent unlimited
+        // declaration with its name can use the sibling checked in this batch.
+        let ty = st.cnst(sibling.name, &[]);
+        let retry = Const { ty, kind: Kind::Axiom, ..c };
+        assert!(check_recovering(&mut kernel, &mut st, &[&retry], &[h(0)]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_a_heartbeat_timeout_exhausts_recovery() {
+        use crate::kernel::report::{Exception, Report};
+        for exception in [Exception::Interrupted, Exception::DeepRecursion, Exception::Other("deterministic timeout".into())] {
+            assert!(!Report::without_terms(exception).exhausted());
+        }
+        assert!(Report::without_terms(Exception::DeterministicTimeout).exhausted());
     }
 
     fn register(index: u32) -> Request {

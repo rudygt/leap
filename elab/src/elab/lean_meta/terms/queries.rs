@@ -1457,7 +1457,7 @@ mod tests {
                     }
                 }
                 let assoc = rt.fns.iter().position(|f| {
-                    let n = f.name.to_string();
+                    let n = f.name().to_string();
                     n.starts_with("Std.DHashMap.Internal.AssocList.get?.") && n.contains("normalizeLevels") && n.ends_with("._redArg")
                 }).unwrap() as u32;
                 let assoc: Fun<(Ref<lean::Expr>, Ref<lean::AssocList<lean::Expr, Any>>), Obj<Opt<Any>>> = rt.typed_fn(assoc);

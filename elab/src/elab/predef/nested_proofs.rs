@@ -281,7 +281,7 @@ impl<C: Core> Elab<C> {
             (Exported::Axiom, "_simp") => Exported::AsIs,
             (exported, _) => exported,
         };
-        self.add_aux_decl(AuxDecl { name: n, lparams, ty, value, kind: aux_kind, exported, unsafe_, partial: false, kernel_replacement: None, all: crate::env::Block::Alone }, None, None)?;
+        self.add_aux_decl(AuxDecl { name: n, lparams, ty, value, kind: aux_kind, exported, unsafe_, partial: false, check_limit: None, kernel_replacement: None, all: crate::env::Block::Alone }, None, None)?;
         self.fork_on_add(aux_kind, false);
         if defeq {
             self.tag_defeq(n);

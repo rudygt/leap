@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# kernel-vm.sh ID: give VM ID (role `kernel`) what the kernel session's jobs read outside its worktrees: Lake's
-# artifact cache (~/.cache/rk-lake), the Rust toolchain Charon builds with, the Charon and Aeneas binaries
+# kernel-vm.sh ID: give VM ID (role `kernel`) what the kernel session's jobs read outside its worktrees: an empty
+# Lake artifact cache (~/.cache/rk-lake), the Rust toolchain Charon builds with, the Charon and Aeneas binaries
 # (~/code/aeneas-pp) and the kernel tests' inputs (~/code/leap-scratch/kernel-data/arena/_build/tests/{init,mathlib}.ndjson,
 # con-leche). Run once, and
 # again when these change.
@@ -14,18 +14,8 @@ vm_up "$id" kernel-seed
 # A kernel VM reads none of the shared data the other roles share (it starts from leap-vm, which has it), and needs
 # the room for the Lake cache.
 vm_ssh "$id" "cd /home/agent/code/leap-scratch && rm -rf projects aeneas-lib ml-check verif-elab term-elab kernel-deps snap parse pgo baseline-run env-cache"
-# Lake's cache entries are content-addressed: copy the ones the host finished writing (untouched for 10 minutes) and
-# never overwrite one the VM has.
-# Only the working set (the artifacts the host's kernel worktrees' builds name, rk-keep.py) and the output records. A
-# host without the cache (its kernel builds run on the VMs) gives the VM an empty one, which its builds fill.
+# Lake's artifact cache, which the VM's kernel Lake builds (kernel/verification/six-roots) fill.
 vm_ssh "$id" "mkdir -p /home/agent/rk-lake/artifacts /home/agent/rk-lake/outputs"
-if [ -d "$HOME/.cache/rk-lake" ]; then
-  python3 "$REMOTE_DIR/rk-keep.py" "$R/rk-keep.txt"
-  (cd "$HOME/.cache/rk-lake" && { find outputs -type f -mmin +10 -print0; find artifacts -type f -mmin +10 -printf '%f\n' |
-    awk -F. 'NR == FNR {k[$1]; next} $1 in k {printf "artifacts/%s\0", $0}' "$R/rk-keep.txt" -; }) > "$R/rk-lake-files.$$"
-  vm_rsync "$id" -a --ignore-existing --from0 --files-from="$R/rk-lake-files.$$" "$HOME/.cache/rk-lake/" "$id:/home/agent/rk-lake/"
-  rm -f "$R/rk-lake-files.$$"
-fi
 vm_ssh "$id" ". /home/agent/.remote-env && rustup toolchain install --profile minimal nightly-2026-09-17 --component rustc-dev,llvm-tools,rust-src,miri && mkdir -p /home/agent/code/aeneas-pp/charon /home/agent/code/leap-scratch/kernel-data/arena/_build/tests"
 vm_rsync "$id" -a "$HOME/code/aeneas-pp/bin" "$id:/home/agent/code/aeneas-pp/"
 vm_rsync "$id" -a "$HOME/code/aeneas-pp/charon/bin" "$id:/home/agent/code/aeneas-pp/charon/"

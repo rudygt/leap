@@ -98,6 +98,10 @@ pub struct Report {
 }
 
 impl Report {
+    pub(crate) fn exhausted(&self) -> bool {
+        matches!(self.exception, Exception::DeterministicTimeout)
+    }
+
     pub fn without_terms(exception: Exception) -> Self {
         Self { names: Vec::new(), levels: Vec::new(), terms: Vec::new(), locals: Vec::new(), bound: 0, provisional: Vec::new(), exception }
     }

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::path::{Path, PathBuf};
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, Clone)]
 pub struct Plan {
     /// The workspace's root package.
     pub root: Option<String>,
@@ -28,6 +28,86 @@ pub struct Plan {
     /// Custom Lake `target` declarations requested directly (e.g. `leap build auditModules`).
     #[serde(default, rename = "customTargets")]
     pub custom_targets: Vec<CustomTarget>,
+    /// Resolved native library mappings for this build invocation, embedded directly into a per-invocation plan file
+    /// so child builds never race on a shared `natives.json` and `--olean-only` builds never panic when natives are
+    /// absent or stale.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "nativeFiles")]
+    pub native_files: Option<Vec<NativeFile>>,
+    /// Lake's `ws.leanOptions` (`ws.root.leanOptions`) for files outside declared libraries (`lake lean`).
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "rootLeanOptions")]
+    pub root_lean_options: Option<Box<RawValue>>,
+    /// Lake's `ws.leanArgs` (`ws.root.moreLeanArgs`) for files outside declared libraries (`lake lean`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "rootLeanArgs")]
+    pub root_lean_args: Vec<String>,
+    /// Lake's `ws.root.moreGlobalServerArgs` (passed by `lake serve` to `lean --server`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "moreGlobalServerArgs")]
+    pub more_global_server_args: Vec<String>,
+    /// Lake's `ws.serverOptions` (`ws.root.moreServerOptions`) for files outside declared libs.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "rootServerOptions")]
+    pub root_server_options: Option<Box<RawValue>>,
+}
+
+/// One library's linked native inputs, persisted in `.lake/leap/natives.json` and embedded in a build's plan.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct NativeFile {
+    #[serde(default)]
+    pub package: String,
+    #[serde(default)]
+    pub library: String,
+    pub modules: Vec<String>,
+    pub file: Option<PathBuf>,
+    /// Content hash (BLAKE3 hex) of the exact link inputs linked into `file` (empty when `file` is `None`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hash: String,
+    /// Link inputs (`objects` and `libraries`) with their file stamps when `file` was linked, so stale mappings
+    /// (deleted `.so` or modified/removed `.o`/`.a`/`.so` inputs) are rejected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<NativeInput>,
+}
+
+/// One link input of a [`NativeFile`] with its file stamp at link time.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct NativeInput {
+    pub path: PathBuf,
+    pub len: u64,
+    pub modified: i64,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+impl NativeFile {
+    /// Whether this native mapping carries package/library identity, any linked shared library still exists on disk
+    /// with a non-empty content hash and recorded inputs, and every recorded link input still exists with the same stamp.
+    pub fn is_fresh(&self) -> bool {
+        if self.package.is_empty() || self.library.is_empty() {
+            return false;
+        }
+        if let Some(ref file) = self.file {
+            if !file.is_file() || self.inputs.is_empty() || self.hash.is_empty() {
+                return false;
+            }
+        } else if !self.inputs.is_empty() {
+            return false;
+        }
+        self.inputs.iter().all(|inp| {
+            super::plan_cache::stamp(&inp.path)
+                .is_some_and(|s| s.matches(inp.len, inp.modified, inp.dev, inp.ino))
+        })
+    }
+
+    /// Whether this mapping's recorded link inputs have the exact ordered path list `expected`.
+    pub fn matches_input_paths(&self, expected: &[PathBuf]) -> bool {
+        self.inputs.len() == expected.len()
+            && self.inputs.iter().zip(expected).all(|(inp, exp)| inp.path == *exp)
+    }
+}
+
+/// Verified native libraries and derived per-module native cache keys resolved once for a build invocation.
+#[derive(Default)]
+pub struct ResolvedNatives {
+    pub files: std::collections::HashMap<String, PathBuf>,
+    pub unverified_modules: rustc_hash::FxHashSet<String>,
+    pub fingerprints: std::collections::HashMap<String, String>,
 }
 
 /// A custom Lake `target` declaration ([`Plan::custom_targets`]).
@@ -38,7 +118,7 @@ pub struct CustomTarget {
 }
 
 /// A library that takes more than its modules ([`Plan::natives`]), with its planned modules.
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, Clone)]
 pub struct Natives {
     pub package: String,
     pub library: String,
@@ -46,7 +126,7 @@ pub struct Natives {
 }
 
 /// A target as Lake's command line resolves its name.
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, Clone)]
 pub struct Target {
     pub target: String,
     pub modules: Vec<String>,
@@ -60,7 +140,7 @@ pub struct Exe {
     pub file: PathBuf,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, Clone)]
 pub struct Module {
     pub name: String,
     pub file: PathBuf,
@@ -78,6 +158,41 @@ pub struct Module {
     /// (`cli`'s stock check) unless the build uses leap's own artifacts alone.
     #[serde(default)]
     pub olean: Option<PathBuf>,
+    /// Lake's `mod.leanArgs` (`buildType.leanArgs ++ pkg.moreLeanArgs ++ lib.moreLeanArgs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "leanArgs")]
+    pub lean_args: Vec<String>,
+    /// Lake's `mod.weakLeanArgs` (`pkg.weakLeanArgs ++ lib.weakLeanArgs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "weakLeanArgs")]
+    pub weak_lean_args: Vec<String>,
+    /// Lake's `mod.serverOptions` (`leanOptions ++ moreServerOptions`) when distinct from `settings`.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "serverOptions")]
+    pub server_options: Option<Box<RawValue>>,
+    /// Set on the target module of `leap lean` when `weakLeanArgs` `-D`s were stripped to match stock `lake lean`
+    /// (`prepareLeanCommand` passes `mod.leanArgs` only), or on `rawLean` invocations: prevents reusing a
+    /// `weakLeanArgs`-built / default stock `.olean` or polluting `dependency_set`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", rename = "skipStockOlean")]
+    pub skip_stock_olean: bool,
+    /// Raw CLI `-D name=value` overrides passed to `leap lean` / `lake env lean` / `lean` for this module,
+    /// in command-line order. Kept empty on normal plans; when non-empty, every entry is validated against
+    /// Lean's option registry and hashed into [`Plan::settings`] so default and overridden cache keys stay disjoint.
+    #[serde(default, rename = "cliDefines", skip_serializing_if = "Vec::is_empty")]
+    pub cli_defines: Vec<(String, String)>,
+    /// Whether this module is elaborated under raw `lean` / `lake env lean` semantics without Lake's
+    /// `--setup` options, package, or precompile flag.
+    #[serde(default, rename = "rawLean", skip_serializing_if = "is_false")]
+    pub raw_lean: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+impl Module {
+    /// Whether this module has an ad-hoc CLI invocation override (`rawLean`, `-D`, or stripped `weakLeanArgs`)
+    /// that must stay isolated from default workspace builds, stock `.olean` reuse, and shared dependency sets.
+    pub fn is_ad_hoc_override(&self) -> bool {
+        self.raw_lean || !self.cli_defines.is_empty() || self.skip_stock_olean
+    }
 }
 
 /// Lean's `Import`.
@@ -98,17 +213,233 @@ impl Import {
 }
 
 impl Plan {
-    /// Each module of a library of [`Plan::natives`] whose link inputs make a shared library, with that library's file,
-    /// as `natives.json` beside the plan at `path` names them (`leap build`'s natives step).
-    pub fn native_files(&self, path: &Path) -> std::collections::HashMap<String, PathBuf> {
-        if self.natives.is_empty() { return Default::default(); }
-        #[derive(Deserialize)]
-        struct Row { modules: Vec<String>, file: Option<PathBuf> }
-        let file = path.with_file_name("natives.json");
-        let rows: Vec<Row> = serde_json::from_str(&std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display())))
-            .unwrap_or_else(|e| panic!("{}: {e}", file.display()));
-        rows.into_iter().filter_map(|r| Some((r.modules, r.file?)))
-            .flat_map(|(modules, file)| modules.into_iter().map(move |m| (m, file.clone()))).collect()
+    /// Match each library in [`Plan::natives`] against `rows`, keeping only fresh rows whose `(package, library)`
+    /// matches and whose linked `.so`, content hash, and input stamps still hold. Each returned [`NativeFile`] carries
+    /// the current plan's `modules` list rather than any stale module list from an earlier build.
+    pub fn match_native_rows(&self, rows: &[NativeFile]) -> (Vec<NativeFile>, rustc_hash::FxHashSet<(String, String)>) {
+        let mut matched = Vec::new();
+        let mut verified = rustc_hash::FxHashSet::default();
+        for n in &self.natives {
+            if let Some(row) = rows.iter().find(|r| r.package == n.package && r.library == n.library && r.is_fresh()) {
+                verified.insert((n.package.clone(), n.library.clone()));
+                matched.push(NativeFile {
+                    package: n.package.clone(),
+                    library: n.library.clone(),
+                    modules: n.modules.clone(),
+                    file: row.file.clone(),
+                    hash: row.hash.clone(),
+                    inputs: row.inputs.clone(),
+                });
+            }
+        }
+        (matched, verified)
+    }
+
+    /// Modules belonging to any library in [`Plan::natives`] whose `(package, library)` is not in `verified`.
+    /// Excluding these from `precompiled` when natives have not been built prevents `dlopen(RTLD_NOW)` from aborting
+    /// on unresolved native C symbols under `--olean-only` / LSP `dependencyBuildMode: "never"`.
+    pub fn unverified_native_modules(&self, verified: &rustc_hash::FxHashSet<(String, String)>) -> rustc_hash::FxHashSet<String> {
+        let mut out = rustc_hash::FxHashSet::default();
+        for n in &self.natives {
+            if !verified.contains(&(n.package.clone(), n.library.clone())) {
+                for m in &n.modules {
+                    out.insert(m.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Per-module transitive native fingerprint for `UserCache::module_key_with_natives`. A module whose transitive
+    /// import closure (including itself) touches no library in [`Plan::natives`] is omitted (pure-Lean modules keep
+    /// their exact base `UserCache::module_key`). Modules reaching any native library get a deterministic BLAKE3 hex
+    /// over every reachable `(package, library, state)` where `state` is `"hash:<hex>"`, `"none"`, or `"unverified"`.
+    pub fn native_fingerprints(
+        &self,
+        rows: &[NativeFile],
+        verified: &rustc_hash::FxHashSet<(String, String)>,
+    ) -> std::collections::HashMap<String, String> {
+        if self.natives.is_empty() || self.modules.is_empty() {
+            return Default::default();
+        }
+        let mut row_map: rustc_hash::FxHashMap<(&str, &str), &NativeFile> = Default::default();
+        for r in rows {
+            row_map.insert((r.package.as_str(), r.library.as_str()), r);
+        }
+        let mut unique_libs: Vec<(&str, &str)> = self
+            .natives
+            .iter()
+            .map(|n| (n.package.as_str(), n.library.as_str()))
+            .collect();
+        unique_libs.sort_unstable();
+        unique_libs.dedup();
+
+        let lib_index: rustc_hash::FxHashMap<(&str, &str), usize> = unique_libs
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| (k, i))
+            .collect();
+        let lib_states: Vec<(&str, &str, String, bool)> = unique_libs
+            .iter()
+            .map(|&(pkg, lib)| {
+                let is_verified = verified.contains(&(pkg.to_owned(), lib.to_owned()));
+                let (state, unverified) = if is_verified {
+                    match row_map.get(&(pkg, lib)) {
+                        Some(r) if r.file.is_some() => (format!("hash:{}", r.hash), false),
+                        Some(_) => (String::from("none"), false),
+                        None => (String::from("unverified"), true),
+                    }
+                } else {
+                    (String::from("unverified"), true)
+                };
+                (pkg, lib, state, unverified)
+            })
+            .collect();
+
+        let n_mods = self.modules.len();
+        let words = unique_libs.len().div_ceil(64);
+        let mod_idx: rustc_hash::FxHashMap<&str, usize> = self
+            .modules
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.name.as_str(), i))
+            .collect();
+        let mut bits = vec![0u64; n_mods * words];
+        for n in &self.natives {
+            let bit = lib_index[&(n.package.as_str(), n.library.as_str())];
+            let (w, mask) = (bit / 64, 1u64 << (bit % 64));
+            for m in &n.modules {
+                if let Some(&idx) = mod_idx.get(m.as_str()) {
+                    bits[idx * words + w] |= mask;
+                }
+            }
+        }
+
+        // Single iterative post-order DFS over the module graph: O(V + E * ceil(N/64)), handling diamonds,
+        // arbitrary module orders, and defensive cycles without quadratic per-module traversals.
+        let mut state = vec![0u8; n_mods]; // 0 = unvisited, 1 = on stack, 2 = done
+        let mut stack: Vec<(usize, usize)> = Vec::new();
+        for start in 0..n_mods {
+            if state[start] != 0 {
+                continue;
+            }
+            state[start] = 1;
+            stack.push((start, 0));
+            while let Some((u, edge)) = stack.last_mut() {
+                let u_idx = *u;
+                let imports = &self.modules[u_idx].imports;
+                if *edge < imports.len() {
+                    let imp_name = imports[*edge].module.as_str();
+                    *edge += 1;
+                    if let Some(&v) = mod_idx.get(imp_name) {
+                        if state[v] == 0 {
+                            state[v] = 1;
+                            stack.push((v, 0));
+                        } else if state[v] == 2 {
+                            let (dst, src) = (u_idx * words, v * words);
+                            for w in 0..words {
+                                bits[dst + w] |= bits[src + w];
+                            }
+                        }
+                    }
+                } else {
+                    state[u_idx] = 2;
+                    stack.pop();
+                    if let Some(&(parent, _)) = stack.last() {
+                        let (dst, src) = (parent * words, u_idx * words);
+                        for w in 0..words {
+                            bits[dst + w] |= bits[src + w];
+                        }
+                    }
+                }
+            }
+        }
+
+        // Memoize hashes by exact bitset so long chains sharing the same native closure hash once.
+        let mut hash_cache: rustc_hash::FxHashMap<&[u64], String> = Default::default();
+        let mut out = std::collections::HashMap::new();
+        for (idx, m) in self.modules.iter().enumerate() {
+            let slice = &bits[idx * words..(idx + 1) * words];
+            if slice.iter().all(|&w| w == 0) {
+                continue;
+            }
+            let fp = hash_cache
+                .entry(slice)
+                .or_insert_with(|| {
+                    let mut h = blake3::Hasher::new_derive_key("leap module natives v1");
+                    let mut any_unverified = false;
+                    for (w_idx, &word) in slice.iter().enumerate() {
+                        let mut rem = word;
+                        while rem != 0 {
+                            let tz = rem.trailing_zeros() as usize;
+                            let bit = w_idx * 64 + tz;
+                            let (pkg, lib, ref st, unv) = lib_states[bit];
+                            if unv {
+                                any_unverified = true;
+                            }
+                            for part in [pkg.as_bytes(), lib.as_bytes(), st.as_bytes()] {
+                                h.update(&(part.len() as u64).to_le_bytes());
+                                h.update(part);
+                            }
+                            rem &= rem - 1;
+                        }
+                    }
+                    let prefix = if any_unverified { "u:" } else { "v:" };
+                    format!("{prefix}{}", h.finalize().to_hex())
+                })
+                .clone();
+            out.insert(m.name.clone(), fp);
+        }
+        out
+    }
+
+    /// Resolve and verify this plan's native libraries once for a child build at `path`.
+    /// Under [`Plan::olean_only`], missing or stale native mappings never panic and their libraries' modules are
+    /// reported in [`ResolvedNatives::unverified_modules`]. In normal mode (`!olean_only`), any missing or stale
+    /// native mapping fails closed instead of silently dropping native files while leaving `precompile` enabled.
+    pub fn resolve_natives_for_run(&self, path: &Path) -> ResolvedNatives {
+        if self.natives.is_empty() {
+            return ResolvedNatives::default();
+        }
+        let source_rows: Option<Vec<NativeFile>> = if let Some(ref rows) = self.native_files {
+            Some(rows.clone())
+        } else {
+            let file = path.with_file_name("natives.json");
+            if self.olean_only {
+                std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok())
+            } else {
+                let text = std::fs::read_to_string(&file)
+                    .unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+                let rows: Vec<NativeFile> = serde_json::from_str(&text)
+                    .unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+                Some(rows)
+            }
+        };
+        let (matched, verified) = match source_rows {
+            Some(ref rows) => self.match_native_rows(rows),
+            None => (Vec::new(), Default::default()),
+        };
+        let unverified_modules = self.unverified_native_modules(&verified);
+        if !self.olean_only && !unverified_modules.is_empty() {
+            let missing: Vec<String> = self
+                .natives
+                .iter()
+                .filter(|n| !verified.contains(&(n.package.clone(), n.library.clone())))
+                .map(|n| format!("{} {}", n.package, n.library))
+                .collect();
+            panic!(
+                "{}: missing or stale native library mapping(s) in normal build: {}",
+                path.display(),
+                missing.join(", ")
+            );
+        }
+        let fingerprints = self.native_fingerprints(&matched, &verified);
+        let files = matched
+            .into_iter()
+            .filter_map(|r| Some((r.modules, r.file?)))
+            .flat_map(|(modules, file)| modules.into_iter().map(move |m| (m, file.clone())))
+            .collect();
+        ResolvedNatives { files, unverified_modules, fingerprints }
     }
 
     pub fn load(path: &Path) -> Plan {
@@ -116,19 +447,302 @@ impl Plan {
         serde_json::from_slice(&text).unwrap_or_else(|e| panic!("{}: a Lake build plan: {e}", path.display()))
     }
 
-    /// The modules of the workspace's other packages, in the plan's order.
+    /// The modules of the workspace's other packages, in the plan's order, excluding any module with
+    /// ad-hoc CLI overrides (`rawLean` or `-D`) and anything transitively importing one, so overridden
+    /// targets under `.lake/packages` never enter or pollute the shared dependency set.
     pub fn dependencies(&self) -> Vec<&Module> {
-        self.modules.iter().filter(|m| m.package != self.root).collect()
+        if !self.modules.iter().any(|m| m.is_ad_hoc_override()) {
+            return self.modules.iter().filter(|m| m.package != self.root).collect();
+        }
+        let mut tainted: rustc_hash::FxHashSet<&str> = rustc_hash::FxHashSet::default();
+        for m in &self.modules {
+            if m.is_ad_hoc_override() || m.imports.iter().any(|i| tainted.contains(i.module.as_str())) {
+                tainted.insert(m.name.as_str());
+            }
+        }
+        self.modules
+            .iter()
+            .filter(|m| m.package != self.root && !tainted.contains(m.name.as_str()))
+            .collect()
     }
 
     /// Each module's Lake settings, as the meta layer reads a module's (`lean_meta::begin_module`): its options, its
-    /// package and whether Lake precompiles it.
+    /// package, whether Lake precompiles it, and any `-D` defines extracted from `mod.weakLeanArgs ++ mod.leanArgs`
+    /// (`Lake/Build/Module.lean:1107`); in the heartbeat report's synchronous pass ([`synchronous`]) the root package's
+    /// with `Elab.async` false.
     pub fn settings(&self) -> std::collections::HashMap<String, Box<RawValue>> {
+        let sync = synchronous_pass();
         self.modules.iter().map(|m| {
-            let row = serde_json::json!({"settings": &m.settings, "package": &m.package, "precompile": m.precompile});
-            (m.name.clone(), RawValue::from_string(row.to_string()).expect("a module's settings"))
+            let row = if m.raw_lean {
+                let val = if m.cli_defines.is_empty() {
+                    serde_json::json!({
+                        "settings": [],
+                        "package": serde_json::Value::Null,
+                        "precompile": false,
+                        "rawLean": true,
+                    })
+                } else {
+                    serde_json::json!({
+                        "settings": [],
+                        "package": serde_json::Value::Null,
+                        "precompile": false,
+                        "rawLean": true,
+                        "cliDefines": &m.cli_defines,
+                    })
+                };
+                RawValue::from_string(val.to_string()).expect("a module's settings")
+            } else {
+                let defines = if m.weak_lean_args.is_empty() && m.lean_args.is_empty() {
+                    Ok(m.cli_defines.clone())
+                } else {
+                    let mut combined = Vec::with_capacity(m.weak_lean_args.len() + m.lean_args.len());
+                    combined.extend_from_slice(&m.weak_lean_args);
+                    combined.extend_from_slice(&m.lean_args);
+                    extract_lean_arg_defines(&combined, true).map(|mut defs| {
+                        defs.extend(m.cli_defines.iter().cloned());
+                        defs
+                    })
+                };
+                settings_row_json(&m.settings, m.package.as_deref(), m.precompile, defines)
+            };
+            (m.name.clone(), if sync && !m.raw_lean && m.package == self.root { synchronous(Some(&row)) } else { row })
         }).collect()
     }
+
+    /// Effective language-server settings for a declared module (`setupEditedModule` + `Lake/CLI/Serve.lean:95`):
+    /// `mod.serverOptions` (`leanOptions ++ moreServerOptions`) merged over `ws.root.moreGlobalServerArgs` `-D`s,
+    /// without `mod.leanArgs` or `mod.weakLeanArgs`.
+    pub fn server_settings(&self, module: &str) -> Option<Box<RawValue>> {
+        let m = self.modules.iter().find(|m| m.name == module)?;
+        let opts = m.server_options.as_deref().unwrap_or(&m.settings);
+        let defines = extract_lean_arg_defines(&self.more_global_server_args, false);
+        Some(settings_row_json(opts, m.package.as_deref(), m.precompile, defines))
+    }
+
+    /// Effective language-server settings for a workspace file outside declared libraries (`setupExternalModule` +
+    /// `Lake/CLI/Serve.lean:95`): `ws.serverOptions` merged over `ws.root.moreGlobalServerArgs` `-D`s.
+    pub fn external_server_settings(&self) -> Option<Box<RawValue>> {
+        let defines = extract_lean_arg_defines(&self.more_global_server_args, false);
+        let has_defines = !matches!(&defines, Ok(v) if v.is_empty());
+        let has_opts = self.root_server_options.as_deref().is_some_and(|raw| raw.get() != "[]");
+        if !has_defines && !has_opts {
+            return None;
+        }
+        let empty = RawValue::from_string("[]".to_owned()).expect("empty JSON array");
+        let opts = self.root_server_options.as_deref().unwrap_or(&empty);
+        Some(settings_row_json(opts, None, false, defines))
+    }
+
+    /// Match stock `lake lean` (`Lake/Build/Module.lean:1733`, `prepareLeanCommand`) for the target module: pass
+    /// `mod.leanArgs` without `mod.weakLeanArgs` (while keeping `weakLeanArgs` on imported dependencies).
+    /// Returns `true` iff `weakLeanArgs` contained `-D` options (or a malformed `-D`), in which case `skip_stock_olean`
+    /// is also set on the target module so it is elaborated cleanly rather than reusing a `weakLeanArgs` `.olean`.
+    pub fn strip_target_weak_lean_args(&mut self, module: &str) -> bool {
+        let Some(m) = self.modules.iter_mut().find(|m| m.name == module) else {
+            return false;
+        };
+        if m.weak_lean_args.is_empty() {
+            return false;
+        }
+        let had_defines = !matches!(extract_lean_arg_defines(&m.weak_lean_args, true), Ok(ref v) if v.is_empty());
+        m.weak_lean_args.clear();
+        if had_defines {
+            m.skip_stock_olean = true;
+        }
+        had_defines
+    }
+}
+
+/// Extract `-D name=value` defines from a Lean CLI argv list (`moreLeanArgs`, `weakLeanArgs`, `moreGlobalServerArgs`)
+/// following Lean 4.36's `getopt_long` flag arities (`Lean/Shell.lean`):
+/// - Handles `-Dname=val`, `-D` + `name=val`, and clustered short options like `-qDname=val`.
+/// - Skips required arguments of other Lean flags (`-R`, `-o`, `-j`, `--root`, etc.) so `-R -Dfoo=bar` is not misparsed.
+/// - Stops scanning at `--`.
+/// - Reports stock's `"invalid -D parameter, argument must contain '='"` on `-D` without `=` (and on a trailing `-D`
+///   when `trailing_missing_eq` is true, as `compileLeanModule` / `prepareLeanCommand` follow `args` with `<leanFile>`;
+///   or `"argument missing for option '-D'"` when `trailing_missing_eq` is false, as in `lake serve`).
+pub fn extract_lean_arg_defines(args: &[String], trailing_missing_eq: bool) -> Result<Vec<(String, String)>, String> {
+    const MISSING_EQ: &str = "invalid -D parameter, argument must contain '='";
+    const MISSING_ARG: &str = "argument missing for option '-D'";
+    fn takes_long_arg(flag: &str) -> bool {
+        matches!(
+            flag,
+            "--root"
+                | "--o"
+                | "--i"
+                | "--c"
+                | "--bc"
+                | "--trust"
+                | "--memory"
+                | "--timeout"
+                | "--threads"
+                | "--tstack"
+                | "--plugin"
+                | "--load-dynlib"
+                | "--setup"
+                | "--error"
+                | "--debug"
+                | "--incr-save"
+                | "--incr-load"
+                | "--incr-header-save"
+        )
+    }
+    fn is_no_arg_short(c: char) -> bool {
+        matches!(c, 'h' | 'v' | 'V' | 'g' | 'q' | 'd' | 'O' | 'N' | 'J' | 'a' | 'x' | 'L' | 'S' | 'W' | 'P' | 'e')
+    }
+    fn is_other_arg_short(c: char) -> bool {
+        matches!(c, 'R' | 'o' | 'i' | 'c' | 'b' | 't' | 'M' | 'T' | 'j' | 's' | 'p' | 'l' | 'u' | 'E' | 'B' | 'Y' | 'Z' | 'H')
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if let Some(rest) = arg.strip_prefix("--") {
+            if !rest.contains('=') && takes_long_arg(arg) {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(shorts) = arg.strip_prefix('-')
+            && !shorts.is_empty()
+        {
+            let mut chars = shorts.char_indices();
+            while let Some((pos, c)) = chars.next() {
+                if c == 'D' {
+                    let tail = &shorts[pos + c.len_utf8()..];
+                    let raw = if !tail.is_empty() {
+                        tail
+                    } else if i + 1 < args.len() {
+                        i += 1;
+                        args[i].as_str()
+                    } else {
+                        return Err(if trailing_missing_eq { MISSING_EQ } else { MISSING_ARG }.to_owned());
+                    };
+                    let Some((name, value)) = raw.split_once('=') else {
+                        return Err(MISSING_EQ.to_owned());
+                    };
+                    out.push((name.to_owned(), value.to_owned()));
+                    break;
+                } else if is_other_arg_short(c) {
+                    let tail = &shorts[pos + c.len_utf8()..];
+                    if tail.is_empty() {
+                        i += 1;
+                    }
+                    break;
+                } else if !is_no_arg_short(c) {
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn settings_row_json(
+    settings: &RawValue,
+    package: Option<&str>,
+    precompile: bool,
+    defines: Result<Vec<(String, String)>, String>,
+) -> Box<RawValue> {
+    let row = match defines {
+        Ok(defs) if defs.is_empty() => serde_json::json!({
+            "settings": settings,
+            "package": package,
+            "precompile": precompile,
+        }),
+        Ok(defs) => serde_json::json!({
+            "settings": settings,
+            "package": package,
+            "precompile": precompile,
+            "cliDefines": defs,
+        }),
+        Err(err) => serde_json::json!({
+            "settings": settings,
+            "package": package,
+            "precompile": precompile,
+            "cliDefineError": err,
+        }),
+    };
+    RawValue::from_string(row.to_string()).expect("a module's settings")
+}
+
+/// Normalize a `LakeOptions options` JSON row (used by `build::options::resolve`) by folding its `weakLeanArgs` and
+/// `leanArgs` `-D` entries into `cliDefines` / `cliDefineError`, matching [`Plan::settings`].
+pub(crate) fn apply_lake_args_to_options_row(row: &mut serde_json::Value) {
+    let Some(obj) = row.as_object_mut() else { return };
+    let weak: Vec<String> = obj
+        .remove("weakLeanArgs")
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let lean: Vec<String> = obj
+        .remove("leanArgs")
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    if weak.is_empty() && lean.is_empty() {
+        return;
+    }
+    let mut combined = Vec::with_capacity(weak.len() + lean.len());
+    combined.extend(weak);
+    combined.extend(lean);
+    match extract_lean_arg_defines(&combined, true) {
+        Ok(defs) if defs.is_empty() => {}
+        Ok(defs) => {
+            obj.insert("cliDefines".into(), serde_json::json!(defs));
+        }
+        Err(err) => {
+            obj.insert("cliDefineError".into(), serde_json::json!(err));
+        }
+    }
+}
+
+/// Record raw CLI `-D name=value` overrides on a single requested module, keeping Lake's `module.settings`
+/// unmodified so the elaborator's `options::prepare_import` performs stock Lean 4.36's two-phase validation
+/// (`Lean/Shell.lean:264-276`), exact-key setup merge (`Lean/Elab/Frontend.lean:306`), and `reparseOptions`.
+pub fn apply_cli_defines(module: &mut Module, defines: &[(String, String)]) {
+    if defines.is_empty() {
+        return;
+    }
+    module.cli_defines = defines.to_vec();
+}
+
+/// Configure a single requested module for raw `lean` / `lake env lean` semantics: clear Lake's `--setup`
+/// options, precompile flag, and Lake-level warnings while preserving `module.package` for plan/layout
+/// classification (`Plan::settings` emits `"package": null` and `"rawLean": true`), and apply only explicit
+/// CLI `-D` overrides.
+pub fn apply_raw_lean(module: &mut Module, defines: &[(String, String)]) {
+    module.raw_lean = true;
+    module.settings = RawValue::from_string("[]".to_owned()).expect("empty settings");
+    module.precompile = false;
+    module.warnings.clear();
+    module.lean_args.clear();
+    module.weak_lean_args.clear();
+    module.server_options = None;
+    module.skip_stock_olean = true;
+    module.cli_defines = defines.to_vec();
+}
+
+/// Whether this build is the heartbeat report's synchronous pass (`LEAP_ELAB_SYNC`; ideas/heartbeats.md, G2).
+pub(crate) fn synchronous_pass() -> bool {
+    std::env::var_os("LEAP_ELAB_SYNC").is_some()
+}
+
+/// A root module's Lake settings `row` (none: no Lake settings) as the synchronous pass elaborates it: `Elab.async` false
+/// unless Lake sets it, so that a command's proofs and linters run inside the command, as on stock's side of the report
+/// (`bench/heartbeats/stock-heartbeats.lean`). Its module key changes with its settings; other modules' do not.
+pub(crate) fn synchronous(row: Option<&RawValue>) -> Box<RawValue> {
+    let mut row: serde_json::Value = row.map_or_else(
+        || serde_json::json!({"settings": [], "package": null, "precompile": false}),
+        |raw| serde_json::from_str(raw.get()).expect("a module's Lake settings"));
+    let list = row.get_mut("settings").and_then(|s| s.as_array_mut()).expect("a module's Lake settings list");
+    if !list.iter().any(|s| s.get("name").and_then(|n| n.as_str()) == Some("Elab.async")) {
+        list.push(serde_json::json!({"name": "Elab.async", "value": false, "frontend": true}));
+    }
+    serde_json::value::to_raw_value(&row).expect("a module's Lake settings")
 }
 
 /// A module's header as Lake's build reads it (`Lean.parseImports'`, `Lean.Elab.ParseImportsFast`): whether it is a
@@ -384,6 +998,14 @@ pub struct WorkspaceMeta {
     pub env: Vec<(String, Option<String>)>,
     #[serde(default)]
     pub custom_targets: Vec<CustomTarget>,
+    #[serde(default)]
+    pub root_lean_options: Option<Box<RawValue>>,
+    #[serde(default)]
+    pub root_lean_args: Vec<String>,
+    #[serde(default)]
+    pub more_global_server_args: Vec<String>,
+    #[serde(default)]
+    pub root_server_options: Option<Box<RawValue>>,
 }
 
 /// Metadata for a target or root module resolved directly by Lake (`resolveTargets` / `rootModules`), covering both
@@ -400,6 +1022,12 @@ pub struct SeedModuleMeta {
     pub pkg_pretty_name: String,
     pub lib_name: String,
     pub settings: Box<RawValue>,
+    #[serde(default)]
+    pub lean_args: Vec<String>,
+    #[serde(default)]
+    pub weak_lean_args: Vec<String>,
+    #[serde(default)]
+    pub server_options: Option<Box<RawValue>>,
     pub precompile: bool,
     pub allow_non_modules: bool,
     pub requires_module_system: bool,
@@ -420,6 +1048,12 @@ pub struct LibMeta {
     pub roots: Vec<String>,
     pub globs: Vec<GlobMeta>,
     pub settings: Box<RawValue>,
+    #[serde(default)]
+    pub lean_args: Vec<String>,
+    #[serde(default)]
+    pub weak_lean_args: Vec<String>,
+    #[serde(default)]
+    pub server_options: Option<Box<RawValue>>,
     pub precompile: bool,
     pub allow_non_modules: bool,
     pub requires_module_system: bool,
@@ -556,6 +1190,18 @@ fn line_col(input: &str, pos: usize) -> (usize, usize) {
     (line, col)
 }
 
+/// Clean `.` components and anchor relative paths against `base` without resolving symlinks.
+fn clean_lexical_path(base: &Path, path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() { path.to_path_buf() } else { base.join(path) };
+    let mut out = PathBuf::new();
+    for comp in joined.components() {
+        if !matches!(comp, std::path::Component::CurDir) {
+            out.push(comp.as_os_str());
+        }
+    }
+    out
+}
+
 #[derive(Clone, Copy)]
 enum ModRef {
     Seed(usize),
@@ -564,7 +1210,7 @@ enum ModRef {
 
 enum Scanned {
     Ok {
-        real_file: PathBuf,
+        file: PathBuf,
         is_module: bool,
         imports: Vec<Import>,
     },
@@ -610,8 +1256,9 @@ pub fn resolve_from_meta(meta: WorkspaceMeta, kept_path: &Path, cwd: &Path) -> R
         Vec::new()
     };
 
-    // Wave-parallel BFS over target modules (and root modules when `kept` is non-empty) to read, parse, and
-    // canonicalize every reachable `.lean` header across cores.
+    // Wave-parallel BFS over target modules (and root modules when `kept` is non-empty) to read and parse
+    // every reachable `.lean` header across cores, preserving Lake's lexical `mod.leanFile` paths (workspace
+    // and package roots are already resolved by Lake; individual file/directory symlinks are not resolved).
     let mut discovered: FxHashSet<String> = FxHashSet::default();
     let mut frontier: Vec<(String, PathBuf)> = Vec::new();
     let mut read_files: Vec<PathBuf> = Vec::new();
@@ -646,21 +1293,18 @@ pub fn resolve_from_meta(meta: WorkspaceMeta, kept_path: &Path, cwd: &Path) -> R
     while !frontier.is_empty() {
         let batch = std::mem::take(&mut frontier);
         for (_, file) in &batch {
-            let abs = if file.is_absolute() { file.clone() } else { cwd.join(file) };
-            read_files.push(abs);
+            read_files.push(clean_lexical_path(cwd, file));
         }
         let results: Vec<(String, Scanned)> = super::par::map(&batch, |(name, file)| {
-            let res = match std::fs::read_to_string(file) {
+            let abs = clean_lexical_path(cwd, file);
+            let res = match std::fs::read_to_string(&abs) {
                 Err(e) => Scanned::Err(format!("{}: {e}", file.display())),
                 Ok(text) => match parse_imports(&text) {
                     Err((pos, msg)) => {
                         let (line, col) = line_col(&text, pos);
                         Scanned::Err(format!("{}:{line}:{col}: {msg}", file.display()))
                     }
-                    Ok((is_module, imports)) => match std::fs::canonicalize(file) {
-                        Ok(real_file) => Scanned::Ok { real_file, is_module, imports },
-                        Err(e) => Scanned::Err(format!("{}: {e}", file.display())),
-                    },
+                    Ok((is_module, imports)) => Scanned::Ok { file: abs, is_module, imports },
                 },
             };
             (name.clone(), res)
@@ -738,23 +1382,45 @@ pub fn resolve_from_meta(meta: WorkspaceMeta, kept_path: &Path, cwd: &Path) -> R
             find_ws_lib(name).map(ModRef::Lib)
         }.ok_or_else(|| format!("unknown module {name}"))?;
 
-        let (real_file, is_module, imports) = match scanned.get(name) {
-            Some(Scanned::Ok { real_file, is_module, imports }) => (real_file.clone(), *is_module, imports.clone()),
+        let (file, is_module, imports) = match scanned.get(name) {
+            Some(Scanned::Ok { file, is_module, imports }) => (file.clone(), *is_module, imports.clone()),
             Some(Scanned::Err(e)) => return Err(e.clone()),
             None => return Err(format!("missing header scan for {name}")),
         };
 
-        let (pkg_id, pkg_key_name, rel_file, settings, precompile, allow_non_modules) = match mref {
+        let (pkg_id, pkg_key_name, rel_file, settings, lean_args, weak_lean_args, server_options, precompile, allow_non_modules) = match mref {
             ModRef::Seed(i) => {
                 let s = &meta.seed_modules[i];
-                (s.pkg_id.clone(), s.pkg_key_name.as_str(), s.rel_file.clone(), s.settings.clone(), s.precompile, s.allow_non_modules)
+                let server_options = s.server_options.as_ref().filter(|so| so.get() != s.settings.get()).cloned();
+                (
+                    s.pkg_id.clone(),
+                    s.pkg_key_name.as_str(),
+                    s.rel_file.clone(),
+                    s.settings.clone(),
+                    s.lean_args.clone(),
+                    s.weak_lean_args.clone(),
+                    server_options,
+                    s.precompile,
+                    s.allow_non_modules,
+                )
             }
             ModRef::Lib(i) => {
                 let lib = &meta.libs[i];
                 let parts = split_lean_name(name);
                 let lean_file = mod_to_file_path(&lib.src_dir, &parts);
                 let rel_file = rel_path_from(&lib.pkg_dir, &lean_file);
-                (lib.pkg_id.clone(), lib.pkg_key_name.as_str(), rel_file, lib.settings.clone(), lib.precompile, lib.allow_non_modules)
+                let server_options = lib.server_options.as_ref().filter(|so| so.get() != lib.settings.get()).cloned();
+                (
+                    lib.pkg_id.clone(),
+                    lib.pkg_key_name.as_str(),
+                    rel_file,
+                    lib.settings.clone(),
+                    lib.lean_args.clone(),
+                    lib.weak_lean_args.clone(),
+                    server_options,
+                    lib.precompile,
+                    lib.allow_non_modules,
+                )
             }
         };
 
@@ -781,7 +1447,7 @@ pub fn resolve_from_meta(meta: WorkspaceMeta, kept_path: &Path, cwd: &Path) -> R
         done.insert(name.to_owned());
         rows.push(Module {
             name: name.to_owned(),
-            file: real_file,
+            file,
             package: pkg_id,
             module: is_module,
             imports,
@@ -789,6 +1455,12 @@ pub fn resolve_from_meta(meta: WorkspaceMeta, kept_path: &Path, cwd: &Path) -> R
             precompile,
             warnings,
             olean: None,
+            lean_args,
+            weak_lean_args,
+            server_options,
+            skip_stock_olean: false,
+            cli_defines: Vec::new(),
+            raw_lean: false,
         });
         Ok(())
     }
@@ -841,6 +1513,11 @@ pub fn resolve_from_meta(meta: WorkspaceMeta, kept_path: &Path, cwd: &Path) -> R
         leap_only: false,
         olean_only: false,
         custom_targets: meta.custom_targets,
+        native_files: None,
+        root_lean_options: meta.root_lean_options.filter(|o| o.get() != "[]"),
+        root_lean_args: meta.root_lean_args,
+        more_global_server_args: meta.more_global_server_args,
+        root_server_options: meta.root_server_options.filter(|so| so.get() != "[]"),
     };
     Ok((plan, read_files))
 }
@@ -1016,5 +1693,555 @@ mod tests {
         assert_eq!(err, "import cycle at App.Main");
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Individual symlinked `.lean` files and symlinked subdirectories keep Lake's lexical `mod.leanFile` path
+    /// (never canonicalizing to the symlink target), so `fileName`, relative `include_str`, and `lake_olean` match Lake.
+    #[test]
+    fn resolve_meta_preserves_file_and_subdir_symlinks() {
+        use super::{WorkspaceMeta, lake_olean, resolve_from_meta};
+        let root = std::env::temp_dir().join(format!("leap-resolve-meta-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        let shared = root.join("shared");
+        let shared_sub = root.join("shared-sub");
+        std::fs::create_dir_all(ws.join("Pkg")).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&shared_sub).unwrap();
+        std::fs::write(ws.join("lakefile.toml"), "name = \"ws\"\n").unwrap();
+        std::fs::write(shared.join("Main.lean"), "import Sub.Helper\ndef main := helper\n").unwrap();
+        std::fs::write(shared_sub.join("Helper.lean"), "def helper : Nat := 1\n").unwrap();
+        std::os::unix::fs::symlink(shared.join("Main.lean"), ws.join("Pkg/Main.lean")).unwrap();
+        std::os::unix::fs::symlink(&shared_sub, ws.join("Sub")).unwrap();
+
+        let meta: WorkspaceMeta = serde_json::from_value(serde_json::json!({
+            "root": "ws",
+            "rootBaseName": "ws",
+            "targets": [{"target": "Pkg", "modules": ["Pkg.Main"], "exe": null}],
+            "seedModules": [{
+                "name": "Pkg.Main",
+                "file": ws.join("./Pkg/Main.lean"),
+                "relFile": "Pkg/Main.lean",
+                "pkgId": "ws",
+                "pkgBaseName": "ws",
+                "pkgKeyName": "ws",
+                "pkgPrettyName": "ws",
+                "libName": "Pkg",
+                "settings": [],
+                "precompile": false,
+                "allowNonModules": false,
+                "requiresModuleSystem": false,
+                "hasNatives": false
+            }],
+            "rootModules": [],
+            "libs": [
+                {
+                    "pkgId": "ws", "pkgBaseName": "ws", "pkgKeyName": "ws", "pkgPrettyName": "ws",
+                    "pkgDir": &ws, "name": "Pkg", "srcDir": &ws,
+                    "roots": ["Pkg"], "globs": [{"kind": "andSubmodules", "name": "Pkg"}],
+                    "settings": [], "precompile": false, "allowNonModules": false, "requiresModuleSystem": false, "hasNatives": false
+                },
+                {
+                    "pkgId": "ws", "pkgBaseName": "ws", "pkgKeyName": "ws", "pkgPrettyName": "ws",
+                    "pkgDir": &ws, "name": "Sub", "srcDir": &ws,
+                    "roots": ["Sub"], "globs": [{"kind": "andSubmodules", "name": "Sub"}],
+                    "settings": [], "precompile": false, "allowNonModules": false, "requiresModuleSystem": false, "hasNatives": false
+                }
+            ],
+            "env": [],
+            "customTargets": []
+        })).unwrap();
+
+        let (plan, read_files) = resolve_from_meta(meta, &ws.join("missing.txt"), &ws).unwrap();
+        let by_name: std::collections::HashMap<&str, &std::path::Path> =
+            plan.modules.iter().map(|m| (m.name.as_str(), m.file.as_path())).collect();
+        assert_eq!(by_name["Pkg.Main"], ws.join("Pkg/Main.lean"));
+        assert_eq!(by_name["Sub.Helper"], ws.join("Sub/Helper.lean"));
+        assert!(read_files.contains(&ws.join("Pkg/Main.lean")));
+        assert!(read_files.contains(&ws.join("Sub/Helper.lean")));
+        assert_eq!(
+            lake_olean("Pkg.Main", by_name["Pkg.Main"]),
+            Some(ws.join(".lake/build/lib/lean/Pkg/Main.olean")),
+        );
+        assert_eq!(
+            lake_olean("Sub.Helper", by_name["Sub.Helper"]),
+            Some(ws.join(".lake/build/lib/lean/Sub/Helper.olean")),
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn native_files_olean_only_and_stale_rejection() {
+        use super::{Import, Module, NativeFile, NativeInput, Natives, Plan};
+        let root = std::env::temp_dir().join(format!("leap-plan-natives-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let plan_path = root.join("plan.json");
+        let obj = root.join("add.o");
+        let so = root.join("lib.so");
+        std::fs::write(&obj, b"obj-v1").unwrap();
+        std::fs::write(&so, b"so-v1").unwrap();
+        let st = crate::build::plan_cache::stamp(&obj).unwrap();
+        let (len, modified, dev, ino) = st.parts();
+        let raw = serde_json::value::RawValue::from_string("[]".to_string()).unwrap();
+
+        let mk_mod = |name: &str, imports: Vec<&str>, precompile: bool| Module {
+            name: name.into(),
+            file: root.join(format!("{name}.lean")),
+            package: Some("r".into()),
+            module: false,
+            imports: imports
+                .into_iter()
+                .map(|m| Import { module: m.into(), import_all: false, is_exported: true, is_meta: false })
+                .collect(),
+            settings: raw.clone(),
+            precompile,
+            warnings: Vec::new(),
+            olean: None,
+            lean_args: Vec::new(),
+            weak_lean_args: Vec::new(),
+            server_options: None,
+            skip_stock_olean: false,
+            cli_defines: Vec::new(),
+            raw_lean: false,
+        };
+
+        // 1. olean_only with no natives.json must not panic, returns empty files, marks unverified,
+        // and only assigns fingerprints to modules reaching NatLib (not NatPure).
+        let mut plan = Plan {
+            root: Some("r".into()),
+            targets: Vec::new(),
+            modules: vec![
+                mk_mod("NatLib.Basic", vec![], true),
+                mk_mod("NatLib", vec!["NatLib.Basic"], true),
+                mk_mod("NatUse", vec!["NatLib"], false),
+                mk_mod("NatPure", vec![], false),
+            ],
+            env: Vec::new(),
+            natives: vec![Natives {
+                package: "r".into(),
+                library: "NatLib".into(),
+                modules: vec!["NatLib.Basic".into(), "NatLib".into()],
+            }],
+            leap_only: false,
+            olean_only: true,
+            custom_targets: Vec::new(),
+            native_files: None,
+            root_lean_options: None,
+            root_lean_args: Vec::new(),
+            more_global_server_args: Vec::new(),
+            root_server_options: None,
+        };
+        let r_unv = plan.resolve_natives_for_run(&plan_path);
+        assert!(r_unv.files.is_empty());
+        assert!(r_unv.unverified_modules.contains("NatLib.Basic"));
+        assert!(r_unv.fingerprints.contains_key("NatUse"));
+        assert!(!r_unv.fingerprints.contains_key("NatPure"), "pure module must keep base key");
+
+        // 2. Normal mode with missing embedded native_files must fail closed (panic), never silently drop natives.
+        plan.olean_only = false;
+        plan.native_files = Some(Vec::new());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            plan.resolve_natives_for_run(&plan_path)
+        })).is_err());
+
+        // 3. Unverified legacy row (missing package/library or missing hash/inputs) is rejected.
+        let legacy_row = NativeFile {
+            package: String::new(),
+            library: String::new(),
+            modules: vec!["NatLib.Basic".into()],
+            file: Some(so.clone()),
+            hash: String::new(),
+            inputs: Vec::new(),
+        };
+        plan.olean_only = true;
+        plan.native_files = Some(vec![legacy_row]);
+        assert!(plan.resolve_natives_for_run(&plan_path).files.is_empty());
+
+        // 4. Matching fresh row uses current plan.natives modules (not stale row.modules) and changes fingerprints with hash.
+        let fresh_row = NativeFile {
+            package: "r".into(),
+            library: "NatLib".into(),
+            modules: vec!["NatLib.StaleOnly".into()],
+            file: Some(so.clone()),
+            hash: "aaaa1111".into(),
+            inputs: vec![NativeInput { path: obj.clone(), len, modified, dev, ino }],
+        };
+        let other_row = NativeFile {
+            package: "other".into(),
+            library: "OtherLib".into(),
+            modules: vec!["Other".into()],
+            file: Some(so.clone()),
+            hash: "bbbb2222".into(),
+            inputs: vec![NativeInput { path: obj.clone(), len, modified, dev, ino }],
+        };
+        plan.olean_only = false;
+        plan.native_files = Some(vec![other_row, fresh_row.clone()]);
+        let r1 = plan.resolve_natives_for_run(&plan_path);
+        assert_eq!(r1.files.get("NatLib.Basic"), Some(&so));
+        assert_eq!(r1.files.get("NatLib"), Some(&so));
+        assert!(!r1.files.contains_key("NatLib.StaleOnly"), "stale module list must not be reused");
+        assert!(!r1.files.contains_key("Other"), "unrelated library must not be loaded");
+        assert!(r1.unverified_modules.is_empty());
+        assert_ne!(r1.fingerprints.get("NatUse"), r_unv.fingerprints.get("NatUse"));
+        assert!(!r1.fingerprints.contains_key("NatPure"));
+
+        let mut fresh_row_v2 = fresh_row.clone();
+        fresh_row_v2.hash = "cccc3333".into();
+        plan.native_files = Some(vec![fresh_row_v2]);
+        let r2 = plan.resolve_natives_for_run(&plan_path);
+        assert_ne!(r1.fingerprints.get("NatUse"), r2.fingerprints.get("NatUse"), "native hash change must change importer key");
+
+        // 5. Modifying input object invalidates the mapping: normal mode fails closed, olean_only rejects without panic.
+        std::fs::write(&obj, b"obj-v2-changed-len").unwrap();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            plan.resolve_natives_for_run(&plan_path)
+        })).is_err());
+        plan.olean_only = true;
+        let r_stale = plan.resolve_natives_for_run(&plan_path);
+        assert!(r_stale.files.is_empty());
+        assert!(r_stale.unverified_modules.contains("NatLib.Basic"));
+
+        // 6. Deleting linked .so invalidates the mapping.
+        let st2 = crate::build::plan_cache::stamp(&obj).unwrap();
+        let (len2, modified2, dev2, ino2) = st2.parts();
+        plan.native_files = Some(vec![NativeFile {
+            package: "r".into(),
+            library: "NatLib".into(),
+            modules: vec!["NatLib.Basic".into()],
+            file: Some(so.clone()),
+            hash: "dddd4444".into(),
+            inputs: vec![NativeInput { path: obj.clone(), len: len2, modified: modified2, dev: dev2, ino: ino2 }],
+        }]);
+        assert_eq!(plan.resolve_natives_for_run(&plan_path).files.get("NatLib.Basic"), Some(&so));
+        std::fs::remove_file(&so).unwrap();
+        assert!(plan.resolve_natives_for_run(&plan_path).files.is_empty(), "deleted .so must invalidate mapping");
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn native_fingerprints_transitive_diamond_pure_and_linear_scale() {
+        use super::*;
+        let mk_mod = |name: &str, imports: &[&str]| Module {
+            name: name.into(),
+            file: PathBuf::from(format!("/tmp/{name}.lean")),
+            package: Some("r".into()),
+            module: false,
+            imports: imports.iter().map(|i| Import {
+                module: (*i).into(),
+                is_exported: true,
+                import_all: false,
+                is_meta: false,
+            }).collect(),
+            settings: serde_json::value::RawValue::from_string("[]".into()).unwrap(),
+            precompile: false,
+            warnings: Vec::new(),
+            olean: None,
+            lean_args: Vec::new(),
+            weak_lean_args: Vec::new(),
+            server_options: None,
+            skip_stock_olean: false,
+            cli_defines: Vec::new(),
+            raw_lean: false,
+        };
+        let mk_row = |lib: &str, hash: &str| NativeFile {
+            package: "r".into(),
+            library: lib.into(),
+            modules: vec![lib.into()],
+            file: Some(PathBuf::from(format!("/tmp/{lib}.so"))),
+            hash: hash.into(),
+            inputs: Vec::new(),
+        };
+
+        // Diamond: Top -> {Left, Right} -> Base, with Base + Left + Right owning native libs, plus an isolated pure branch.
+        // Deliberately placed out of topological order to verify order-independence.
+        let plan = Plan {
+            root: Some("r".into()),
+            targets: Vec::new(),
+            modules: vec![
+                mk_mod("Top", &["Left", "Right", "PureTop"]),
+                mk_mod("Left", &["Base"]),
+                mk_mod("Right", &["Base"]),
+                mk_mod("Base", &[]),
+                mk_mod("PureTop", &["PureLeaf"]),
+                mk_mod("PureLeaf", &[]),
+            ],
+            env: Vec::new(),
+            natives: vec![
+                Natives { package: "r".into(), library: "Right".into(), modules: vec!["Right".into()] },
+                Natives { package: "r".into(), library: "Base".into(), modules: vec!["Base".into()] },
+                Natives { package: "r".into(), library: "Left".into(), modules: vec!["Left".into()] },
+            ],
+            custom_targets: Vec::new(),
+            leap_only: false,
+            olean_only: false,
+            native_files: None,
+            root_lean_options: None,
+            root_lean_args: Vec::new(),
+            more_global_server_args: Vec::new(),
+            root_server_options: None,
+        };
+        let rows = vec![mk_row("Base", "h_base_1"), mk_row("Left", "h_left_1"), mk_row("Right", "h_right_1")];
+        let mut verified: rustc_hash::FxHashSet<(String, String)> = Default::default();
+        verified.insert(("r".into(), "Base".into()));
+        verified.insert(("r".into(), "Left".into()));
+        // Leave Right unverified: Base & Left stay verified ("v:"), Right & Top become unverified ("u:").
+        let fp_partial = plan.native_fingerprints(&rows, &verified);
+        assert!(!fp_partial.contains_key("PureLeaf"), "pure leaf must be excluded");
+        assert!(!fp_partial.contains_key("PureTop"), "pure branch must be excluded");
+        assert!(fp_partial["Base"].starts_with("v:"));
+        assert!(fp_partial["Left"].starts_with("v:"));
+        assert!(fp_partial["Right"].starts_with("u:"));
+        assert!(fp_partial["Top"].starts_with("u:"));
+        assert_ne!(fp_partial["Left"], fp_partial["Base"]);
+        assert_ne!(fp_partial["Top"], fp_partial["Right"]);
+
+        // Verifying Right transitions both Right and Top to "v:" without changing Base/Left.
+        verified.insert(("r".into(), "Right".into()));
+        let fp_all = plan.native_fingerprints(&rows, &verified);
+        assert_eq!(fp_all["Base"], fp_partial["Base"]);
+        assert_eq!(fp_all["Left"], fp_partial["Left"]);
+        assert!(fp_all["Right"].starts_with("v:"));
+        assert!(fp_all["Top"].starts_with("v:"));
+
+        // Changing Base's hash invalidates Base, Left, Right, and Top, while Pure stays absent.
+        let rows_v2 = vec![mk_row("Base", "h_base_2"), mk_row("Left", "h_left_1"), mk_row("Right", "h_right_1")];
+        let fp_v2 = plan.native_fingerprints(&rows_v2, &verified);
+        for m in ["Base", "Left", "Right", "Top"] {
+            assert_ne!(fp_v2[m], fp_all[m], "{m} must change when transitive native Base changes");
+        }
+
+        // Scale check: 2,000-module linear chain over 1 FFI library + 1,000-module pure chain must stay fast (non-quadratic).
+        let mut big_mods = Vec::with_capacity(3000);
+        big_mods.push(mk_mod("N0", &[]));
+        for i in 1..2000 {
+            let prev = format!("N{}", i - 1);
+            big_mods.push(mk_mod(&format!("N{i}"), &[&prev]));
+        }
+        big_mods.push(mk_mod("P0", &[]));
+        for i in 1..1000 {
+            let prev = format!("P{}", i - 1);
+            big_mods.push(mk_mod(&format!("P{i}"), &[&prev]));
+        }
+        let big_plan = Plan {
+            root: Some("r".into()),
+            targets: Vec::new(),
+            modules: big_mods,
+            env: Vec::new(),
+            natives: vec![Natives { package: "r".into(), library: "N0".into(), modules: vec!["N0".into()] }],
+            custom_targets: Vec::new(),
+            leap_only: false,
+            olean_only: false,
+            native_files: None,
+            root_lean_options: None,
+            root_lean_args: Vec::new(),
+            more_global_server_args: Vec::new(),
+            root_server_options: None,
+        };
+        let mut big_ver = rustc_hash::FxHashSet::default();
+        big_ver.insert(("r".into(), "N0".into()));
+        let big_rows = vec![mk_row("N0", "h_n0")];
+        let t0 = std::time::Instant::now();
+        let big_fp = big_plan.native_fingerprints(&big_rows, &big_ver);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2), "native_fingerprints must be linear, took {:?}", t0.elapsed());
+        assert_eq!(big_fp.len(), 2000);
+        assert_eq!(big_fp["N0"], big_fp["N1999"]);
+        assert!(!big_fp.contains_key("P0"));
+        assert!(!big_fp.contains_key("P999"));
+    }
+
+    #[test]
+    fn extract_lean_arg_defines_and_plan_settings_precedence() {
+        use super::*;
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+
+        // Attached, split, clustered, non-D arg-taking flags, `--` stop, and `=` inside values.
+        assert_eq!(
+            extract_lean_arg_defines(
+                &s(&[
+                    "-j1",
+                    "-R", "-Dignored=1",
+                    "--root", "-DalsoIgnored=2",
+                    "--root=-DstillIgnored=3",
+                    "-DmaxHeartbeats=20000",
+                    "-D", "weak.foo=a=b",
+                    "-qDbar=true",
+                    "-qD", "baz=",
+                    "--",
+                    "-DafterDashDash=99",
+                ]),
+                true,
+            ),
+            Ok(vec![
+                ("maxHeartbeats".into(), "20000".into()),
+                ("weak.foo".into(), "a=b".into()),
+                ("bar".into(), "true".into()),
+                ("baz".into(), "".into()),
+            ]),
+        );
+
+        // Missing `=` and trailing `-D` errors match stock build/lean vs serve.
+        assert_eq!(
+            extract_lean_arg_defines(&s(&["-Dfoo"]), true),
+            Err("invalid -D parameter, argument must contain '='".into()),
+        );
+        assert_eq!(
+            extract_lean_arg_defines(&s(&["-D"]), true),
+            Err("invalid -D parameter, argument must contain '='".into()),
+        );
+        assert_eq!(
+            extract_lean_arg_defines(&s(&["-D"]), false),
+            Err("argument missing for option '-D'".into()),
+        );
+        assert_eq!(extract_lean_arg_defines(&s(&["-j1", "-q", "--profile"]), true), Ok(vec![]));
+
+        // Plan::settings(), Plan::server_settings(), and strip_target_weak_lean_args() scoping.
+        let empty = RawValue::from_string("[]".into()).unwrap();
+        let server_opts = RawValue::from_string(
+            r#"[{"name":"pp.explicit","value":true,"frontend":true}]"#.into(),
+        )
+        .unwrap();
+        let mut plan = Plan {
+            root: Some("r".into()),
+            targets: Vec::new(),
+            modules: vec![
+                Module {
+                    name: "Dep".into(),
+                    file: PathBuf::from("/tmp/Dep.lean"),
+                    package: Some("dep".into()),
+                    module: false,
+                    imports: Vec::new(),
+                    settings: empty.clone(),
+                    precompile: false,
+                    warnings: Vec::new(),
+                    olean: None,
+                    lean_args: s(&["-DmaxHeartbeats=88888"]),
+                    weak_lean_args: s(&["-DmaxHeartbeats=11111"]),
+                    server_options: None,
+                    skip_stock_olean: false,
+                    cli_defines: Vec::new(),
+                    raw_lean: false,
+                },
+                Module {
+                    name: "Root".into(),
+                    file: PathBuf::from("/tmp/Root.lean"),
+                    package: Some("r".into()),
+                    module: false,
+                    imports: Vec::new(),
+                    settings: empty.clone(),
+                    precompile: false,
+                    warnings: Vec::new(),
+                    olean: None,
+                    lean_args: s(&["-D", "maxHeartbeats=44444"]),
+                    weak_lean_args: s(&["-DmaxHeartbeats=33333"]),
+                    server_options: Some(server_opts.clone()),
+                    skip_stock_olean: false,
+                    cli_defines: Vec::new(),
+                    raw_lean: false,
+                },
+                Module {
+                    name: "Plain".into(),
+                    file: PathBuf::from("/tmp/Plain.lean"),
+                    package: Some("r".into()),
+                    module: false,
+                    imports: Vec::new(),
+                    settings: empty,
+                    precompile: false,
+                    warnings: Vec::new(),
+                    olean: None,
+                    lean_args: s(&["-j1"]),
+                    weak_lean_args: Vec::new(),
+                    server_options: None,
+                    skip_stock_olean: false,
+                    cli_defines: Vec::new(),
+                    raw_lean: false,
+                },
+            ],
+            env: Vec::new(),
+            natives: Vec::new(),
+            leap_only: false,
+            olean_only: false,
+            custom_targets: Vec::new(),
+            native_files: None,
+            root_lean_options: Some(RawValue::from_string(
+                r#"[{"name":"pp.proofs","value":true,"frontend":true}]"#.into(),
+            ).unwrap()),
+            root_lean_args: s(&["-DmaxHeartbeats=33333"]),
+            more_global_server_args: s(&["-DmaxHeartbeats=15000"]),
+            root_server_options: Some(server_opts),
+        };
+
+        let settings = plan.settings();
+        let dep_v: serde_json::Value = serde_json::from_str(settings["Dep"].get()).unwrap();
+        assert_eq!(
+            dep_v["cliDefines"],
+            serde_json::json!([["maxHeartbeats", "11111"], ["maxHeartbeats", "88888"]]),
+        );
+        let root_v: serde_json::Value = serde_json::from_str(settings["Root"].get()).unwrap();
+        assert_eq!(
+            root_v["cliDefines"],
+            serde_json::json!([["maxHeartbeats", "33333"], ["maxHeartbeats", "44444"]]),
+        );
+        // Non-`-D` flags produce byte-for-byte identical settings (no cliDefines key).
+        let plain_v: serde_json::Value = serde_json::from_str(settings["Plain"].get()).unwrap();
+        assert!(plain_v.get("cliDefines").is_none() && plain_v.get("cliDefineError").is_none());
+
+        // Editor uses serverOptions + moreGlobalServerArgs, NOT leanArgs/weakLeanArgs.
+        let srv_v: serde_json::Value = serde_json::from_str(plan.server_settings("Root").unwrap().get()).unwrap();
+        assert_eq!(srv_v["cliDefines"], serde_json::json!([["maxHeartbeats", "15000"]]));
+        assert_eq!(srv_v["settings"][0]["name"], "pp.explicit");
+
+        // `leap lean` strips weak_lean_args only on the target module and marks skip_stock_olean.
+        assert!(plan.strip_target_weak_lean_args("Root"));
+        assert!(!plan.strip_target_weak_lean_args("Plain"));
+        assert!(plan.modules[1].skip_stock_olean);
+        assert!(!plan.modules[0].skip_stock_olean);
+        let settings_after = plan.settings();
+        let root_after: serde_json::Value = serde_json::from_str(settings_after["Root"].get()).unwrap();
+        assert_eq!(root_after["cliDefines"], serde_json::json!([["maxHeartbeats", "44444"]]));
+        let dep_after: serde_json::Value = serde_json::from_str(settings_after["Dep"].get()).unwrap();
+        assert_eq!(
+            dep_after["cliDefines"],
+            serde_json::json!([["maxHeartbeats", "11111"], ["maxHeartbeats", "88888"]]),
+        );
+
+        // Explicit CLI `-D` appends after Lake's `lean_args` in `cliDefines`.
+        apply_cli_defines(&mut plan.modules[1], &[("maxHeartbeats".into(), "99999".into())]);
+        let settings_cli = plan.settings();
+        let root_cli: serde_json::Value = serde_json::from_str(settings_cli["Root"].get()).unwrap();
+        assert_eq!(
+            root_cli["cliDefines"],
+            serde_json::json!([["maxHeartbeats", "44444"], ["maxHeartbeats", "99999"]]),
+        );
+
+        // `resolve_from_meta` carries `rootLeanOptions` / `rootLeanArgs` and omits empty `"[]"`.
+        let tmp = std::env::temp_dir().join(format!("leap-root-opts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let meta: WorkspaceMeta = serde_json::from_value(serde_json::json!({
+            "root": "ws",
+            "rootBaseName": "ws",
+            "targets": [],
+            "seedModules": [],
+            "rootModules": [],
+            "libs": [],
+            "env": [],
+            "customTargets": [],
+            "rootLeanOptions": [{"name": "maxHeartbeats", "value": 20000, "frontend": true}],
+            "rootLeanArgs": ["-Dpp.all=true"],
+            "moreGlobalServerArgs": ["-Dpp.notation=false"],
+            "rootServerOptions": []
+        }))
+        .unwrap();
+        let (ws_plan, _) = resolve_from_meta(meta, &tmp.join("missing.txt"), &tmp).unwrap();
+        let root_opts_v: serde_json::Value =
+            serde_json::from_str(ws_plan.root_lean_options.as_deref().unwrap().get()).unwrap();
+        assert_eq!(root_opts_v[0]["name"], "maxHeartbeats");
+        assert_eq!(root_opts_v[0]["value"], 20000);
+        assert_eq!(ws_plan.root_lean_args, vec!["-Dpp.all=true"]);
+        assert!(ws_plan.root_server_options.is_none(), "empty [] rootServerOptions must normalize to None");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

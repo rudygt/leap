@@ -4,7 +4,6 @@ mod set;
 pub use set::NameSet;
 
 use hashbrown::HashTable;
-use rustc_hash::FxHashMap;
 use std::hash::BuildHasher;
 use std::path::Path;
 
@@ -101,8 +100,44 @@ pub struct Names {
     /// The names `of` made, by their dotted strings, layered for lanes.
     of_map: crate::shared::LaneMap<Box<str>, Name>,
     /// Lean computed hashes for the immutable names whose hash has been read (layered for lanes).
-    zygote_lean_hashes: FxHashMap<Name, u64>,
-    lean_hashes: std::cell::RefCell<FxHashMap<Name, u64>>,
+    zygote_lean_hashes: LeanHashPages,
+    lean_hashes: std::cell::RefCell<LeanHashPages>,
+}
+
+const LEAN_HASH_PAGE_SHIFT: usize = 10;
+const LEAN_HASH_PAGE_LEN: usize = 1 << LEAN_HASH_PAGE_SHIFT;
+const LEAN_HASH_PAGE_MASK: usize = LEAN_HASH_PAGE_LEN - 1;
+
+/// Paged direct-indexed cache of non-zero Lean `Name.hash` values (`0` = uncached).
+#[derive(Default)]
+struct LeanHashPages {
+    pages: Vec<Option<Box<[u64; LEAN_HASH_PAGE_LEN]>>>,
+}
+
+impl LeanHashPages {
+    #[inline(always)]
+    fn get(&self, id: u32) -> u64 {
+        let idx = id as usize;
+        let page = idx >> LEAN_HASH_PAGE_SHIFT;
+        match self.pages.get(page).and_then(|p| p.as_deref()) {
+            Some(p) => p[idx & LEAN_HASH_PAGE_MASK],
+            None => 0,
+        }
+    }
+
+    #[inline(always)]
+    fn set(&mut self, id: u32, h: u64) {
+        if h == 0 {
+            return;
+        }
+        let idx = id as usize;
+        let page = idx >> LEAN_HASH_PAGE_SHIFT;
+        if page >= self.pages.len() {
+            self.pages.resize_with(page + 1, || None);
+        }
+        let slot = self.pages[page].get_or_insert_with(|| Box::new([0u64; LEAN_HASH_PAGE_LEN]));
+        slot[idx & LEAN_HASH_PAGE_MASK] = h;
+    }
 }
 
 fn part_hash(pre: Name, p: Part) -> u64 {
@@ -170,20 +205,24 @@ impl Names {
 
     /// Lean's cached `Name.hash`, including the hashes of the prefix's components.
     pub fn lean_hash(&self, n: Name) -> u64 {
-        fn compute(names: &Names, hashes: &mut FxHashMap<Name, u64>, n: Name) -> u64 {
+        fn compute(names: &Names, hashes: &mut LeanHashPages, n: Name) -> u64 {
             if n.is_anon() { return 1723; }
-            if let Some(&h) = names.zygote_lean_hashes.get(&n) { return h; }
-            if let Some(&h) = hashes.get(&n) { return h; }
+            let zh = names.zygote_lean_hashes.get(n.0);
+            if zh != 0 { return zh; }
+            let lh = hashes.get(n.0);
+            if lh != 0 { return lh; }
             let prefix = compute(names, hashes, names.prefix(n));
             let component = match names.part(n) {
                 Part::Str(s) => lean_rt::name::string_hash(names.sym_str(s).as_bytes()),
                 Part::Num(v) => v,
             };
             let h = lean_rt::name::mix_hash(prefix, component);
-            hashes.insert(n, h);
+            hashes.set(n.0, h);
             h
         }
-        if let Some(&h) = self.zygote_lean_hashes.get(&n) { return h; }
+        if n.is_anon() { return 1723; }
+        let zh = self.zygote_lean_hashes.get(n.0);
+        if zh != 0 { return zh; }
         compute(self, &mut self.lean_hashes.borrow_mut(), n)
     }
     /// The base's symbol `s`.

@@ -78,6 +78,7 @@ pub struct RegionRange {
 }
 
 impl RegionRange {
+    pub fn begin(self) -> usize { self.begin }
     pub fn size(self) -> usize { self.size }
     fn advise(self, advice: libc::c_int) {
         // SAFETY: constructed only from an un-displaced permanent `Region` (`begin == base`, `size > 0`).
@@ -328,10 +329,10 @@ fn map_region_bytes(
 
 /// Map a pre-relocated packed region file read-only (`PROT_READ | MAP_SHARED`) at fixed address `base`
 /// and register the whole range once as an immutable compacted region.
-pub fn map_pack_readonly(f: &File, base: usize, size: usize) -> Result<usize, Error> {
+pub fn map_pack_readonly(f: &File, base: usize, size: usize) -> Result<RegionRange, Error> {
     let begin = map_file_range(f, 0, size, base, true)?;
     crate::obj::register_immutable_range(begin, size);
-    Ok(begin)
+    Ok(RegionRange { begin, size })
 }
 
 /// Construct a [`Region`] view over an already-mapped packed section at `begin` (pre-relocated to `begin`).
@@ -403,11 +404,16 @@ pub fn prepare_packed_section(buf: &mut [u8], target_base: usize) -> Result<Opti
 
 /// An append-only unlinked read-only mapped file (`PROT_READ | MAP_SHARED`) holding immutable compacted sections
 /// appended during a zygote build, collapsing thousands of per-module VMAs into one mapping.
+///
+/// Only the process that created the arena (`owner_pid`) may append to the underlying file; forked children inherit
+/// read-only access to the prefix populated before `fork()` and must never compete with the parent or siblings for
+/// offsets.
 pub struct RegionArena {
     file: File,
     base: usize,
     cap: usize,
     cursor: usize,
+    owner_pid: u32,
 }
 
 impl RegionArena {
@@ -415,14 +421,15 @@ impl RegionArena {
         std::fs::create_dir_all(dir)?;
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = dir.join(format!(".zygote-pack-{}-{id}.tmp", std::process::id()));
+        let owner_pid = std::process::id();
+        let path = dir.join(format!(".zygote-pack-{owner_pid}-{id}.tmp"));
         let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
         let _ = std::fs::remove_file(&path);
         let begin = map_file_range(&file, 0, cap, base, true)?;
         if register_immutable {
             crate::obj::register_immutable_range(begin, cap);
         }
-        Ok(Self { file, base: begin, cap, cursor: 0 })
+        Ok(Self { file, base: begin, cap, cursor: 0, owner_pid })
     }
 
     pub fn open(dir: &std::path::Path, base: usize, cap: usize) -> Result<Self, Error> {
@@ -435,12 +442,32 @@ impl RegionArena {
         Self::open_inner(dir, base, cap, false)
     }
 
+    /// Whether the calling process created this arena and may append to it.
+    #[inline]
+    pub fn is_owner(&self) -> bool {
+        std::process::id() == self.owner_pid
+    }
+
     /// The populated range of this read-only `MAP_SHARED` file arena, if non-empty.
     pub fn used_range(&self) -> Option<RegionRange> {
         (self.cursor > 0).then_some(RegionRange { begin: self.base, size: self.cursor })
     }
 
+    fn write_all_at_chunked(&self, buf: &[u8], mut offset: u64) -> Result<(), Error> {
+        // Cap individual write(2) calls at 64 KiB so filesystems with large folios (e.g. ext4 on Linux 7.0)
+        // do not allocate 1-2 MiB folios that inflate subsequent `MADV_RANDOM` mmap PSS.
+        const CHUNK: usize = 64 << 10;
+        for part in buf.chunks(CHUNK) {
+            self.file.write_all_at(part, offset)?;
+            offset += part.len() as u64;
+        }
+        Ok(())
+    }
+
     pub fn append_section(&mut self, src: &File, offset: usize, len: usize, content: &[u8; 32]) -> Result<Option<Region>, Error> {
+        if !self.is_owner() {
+            return Ok(None);
+        }
         let aligned = len.next_multiple_of(4096);
         if aligned == 0 || self.cursor.saturating_add(aligned) > self.cap {
             return Ok(None);
@@ -451,13 +478,16 @@ impl RegionArena {
         let Some((root_rel, _)) = prepare_packed_section(&mut buf, target_base)? else {
             return Ok(None);
         };
-        self.file.write_all_at(&buf, self.cursor as u64)?;
+        self.write_all_at_chunked(&buf, self.cursor as u64)?;
         self.cursor += aligned;
         Ok(packed_region(target_base, len, root_rel, content))
     }
 
     /// Append raw immutable bytes from `src[offset..offset+len]` into the arena and return a process-lifetime read-only slice.
     pub fn append_bytes(&mut self, src: &File, offset: usize, len: usize) -> Result<Option<&'static [u8]>, Error> {
+        if !self.is_owner() {
+            return Ok(None);
+        }
         let aligned = len.next_multiple_of(4096);
         if aligned == 0 || self.cursor.saturating_add(aligned) > self.cap {
             return Ok(None);
@@ -465,7 +495,7 @@ impl RegionArena {
         let mut buf = vec![0u8; len];
         src.read_exact_at(&mut buf, offset as u64)?;
         let target_base = self.base + self.cursor;
-        self.file.write_all_at(&buf, self.cursor as u64)?;
+        self.write_all_at_chunked(&buf, self.cursor as u64)?;
         self.cursor += aligned;
         // SAFETY: `target_base..target_base+len` lies within our process-lifetime read-only `MAP_SHARED` file mapping
         // and was just populated via `write_all_at`.
@@ -1632,11 +1662,13 @@ mod tests {
         let pack_file_path = dir.join("single.pack");
         std::fs::write(&pack_file_path, &imm_bytes).unwrap();
         let pack_file = std::fs::File::open(&pack_file_path).unwrap();
-        let mapped_base = map_pack_readonly(&pack_file, target_base, imm_bytes.len()).unwrap();
-        assert_eq!(mapped_base, target_base);
-        let reg = packed_region(mapped_base, imm_bytes.len(), root_rel, &[1u8; 32]).unwrap();
+        let mapped = map_pack_readonly(&pack_file, target_base, imm_bytes.len()).unwrap();
+        assert_eq!(mapped.begin(), target_base);
+        assert_eq!(mapped.size(), imm_bytes.len());
+        let reg = packed_region(mapped.begin(), imm_bytes.len(), root_rel, &[1u8; 32]).unwrap();
         assert_eq!(reg.root().field(0).str(), "hello packed");
         assert_eq!(reg.root().field(1).str(), "world");
+        mapped.release_pages();
 
         // Test RegionArena append_section
         let mut arena = RegionArena::open(&dir, 0x5a5e_0000_0000, 1 << 24).unwrap();
@@ -1654,8 +1686,8 @@ mod tests {
         release_arena_slice(slice);
 
         unsafe {
-            crate::obj::unregister_immutable_range(mapped_base, imm_bytes.len());
-            libc::munmap(mapped_base as *mut libc::c_void, imm_bytes.len());
+            crate::obj::unregister_immutable_range(mapped.begin(), imm_bytes.len());
+            libc::munmap(mapped.begin() as *mut libc::c_void, imm_bytes.len());
             crate::obj::unregister_immutable_range(0x5a5e_0000_0000, 1 << 24);
             libc::munmap(0x5a5e_0000_0000 as *mut libc::c_void, 1 << 24);
             libc::munmap(0x5a5f_0000_0000 as *mut libc::c_void, 1 << 24);

@@ -4,7 +4,7 @@ passes(out) returns the passing items, one string each: `built PROJECT MODULE` (
 (the rc-check part's build of the project ended without a report; `rc-check-interp PROJECT` the same interpreted, `heap-check PROJECT` with lean-rt's heap-check)
 `interp files` (the interp part's native and
 interpreted file builds' outputs are the same), `fixture TEST` (a test of the fixtures part that
-passed), `leap-build smoke` (leap built and ran the tiny workspace of bench/leap-build), `selfhost toolchain` (the toolchain leap builds itself built), `selfhost test DIR/NAME` (a Lean-test sample test
+passed), `leap-build smoke` (leap built and ran the tiny workspace of bench/leap-build), `leap-build FILE.lean` (a standalone regression accepted by stock and Leap), `selfhost toolchain` (the toolchain leap builds itself built), `selfhost test DIR/NAME` (a Lean-test sample test
 that passes over it) and `selfhost core MODULE` (a Lean core guard module compatible on own imports over it), and the
 headline numbers of the parts present. `passes.py OUT` prints the items."""
 import json, sys
@@ -19,6 +19,15 @@ def check_builds(d):
 
 def lines(p):
     return [json.loads(l) for l in p.read_text().splitlines()] if p.exists() else []
+
+
+def lean_regressions(out):
+    """Exit codes from fresh Leap CLI checks of standalone files accepted by stock."""
+    results = out / 'leap-build/regressions.tsv'
+    complete = out / 'complete.txt'
+    if not results.is_file() or (complete.exists() and 'leap-build' not in complete.read_text().split()):
+        return {}
+    return {name: int(code) for name, code in (line.split('\t') for line in results.read_text().splitlines())}
 
 
 def passes(out):
@@ -55,6 +64,13 @@ def passes(out):
         ok = not (smoke / 'smoke.report').exists()
         items |= {'leap-build smoke'} if ok else set()
         heads.append(f'leap-build: the smoke {"passes" if ok else "fails"}')
+    regressions = lean_regressions(out)
+    if regressions:
+        passed = {f'leap-build {name}' for name, code in regressions.items() if code == 0}
+        items.update(passed)
+        failed = [name for name, code in regressions.items() if code != 0]
+        heads.append(f'Lean regressions: {len(passed)}/{len(regressions)} pass' +
+                     (f', failed: {", ".join(failed)}' if failed else ''))
     selfhost = out / 'selfhost'
     if selfhost.is_dir():
         if (selfhost / 'report').exists():

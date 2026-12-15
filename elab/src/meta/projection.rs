@@ -95,6 +95,8 @@ fn context_roots(m: &impl Core, mut c: Ctx, seen: &mut FxHashSet<u32>, out: &mut
 /// A tactic state's engine bindings. A retained bookmark follows the state's branch when the engine rolls back.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct TacticVersion {
+    /// The caller can still hold older handles, but its assignments are not this declaration's.
+    owner: usize,
     depth: u32,
     version: Version,
     exprs: u32,
@@ -107,7 +109,8 @@ impl TacticVersion {
     }
 
     pub(crate) fn capture(m: &mut Meta) -> Self {
-        Self { depth: m.depth, version: m.diagnostic_versions.capture(m.trail.len()),
+        Self { owner: m.tactic_owner(), depth: m.depth,
+            version: m.diagnostic_versions.capture(m.trail.len()),
             exprs: m.mvars.len() as u32, levels: m.lmvars.len() as u32 }
     }
 
@@ -152,8 +155,9 @@ impl TacticVersion {
         }
         // The unused-variables linter reads `ti.mctxAfter.eAssignment` across all tactic states,
         // including assignments from implicit arguments in the declaration header that no tactic goal reaches.
-        // Keep those local-bearing assignments in `fvar_assignments` without projecting their declarations.
-        let fvar_assignments = self.version.fvar_assignments(m, versions, self.exprs);
+        // A forwarded declaration starts a fresh Meta state in Lean. Bound only this extra
+        // inventory to that declaration. Roots above can still refer to the caller's variables.
+        let fvar_assignments = self.version.fvar_assignments(m, versions, self.owner, self.exprs);
         exprs.sort_unstable_by_key(|d| d.0);
         levels.sort_unstable_by_key(|d| d.0);
         Metavariables { depth: self.depth, exprs, levels, fvar_assignments }
@@ -445,6 +449,37 @@ impl super::Meta {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn resumed_tactics_exclude_nested_assignments_even_after_rollback() {
+        let mut m = Meta::new(Store::empty(), Env::new(Vec::new()), Default::default());
+        let prop = m.st.prop();
+        let local = m.push_local_raw(crate::name::Name::ANON, prop, None, crate::expr::BI::Default);
+        let fresh = |m: &mut Meta| {
+            let e = m.new_mvar(prop, MKind::Natural);
+            let E::MVar(id) = m.st.get(e) else { unreachable!() };
+            m.assign(id, local);
+            id
+        };
+        let first = fresh(&mut m);
+        let before = TacticVersion::capture(&mut m);
+        let branch = m.save();
+        let outer = m.enter_tactic_scope();
+        let child = fresh(&mut m);
+        let inner = TacticVersion::capture(&mut m);
+        m.leave_tactic_scope(outer);
+        let last = fresh(&mut m);
+        let resumed = TacticVersion::capture(&mut m);
+        let mut history = History::default();
+        let ids = |m: &mut Meta, history: &mut History, v: &TacticVersion| {
+            v.project(m, history, vec![], &[]).fvar_assignments.keys().copied().collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&mut m, &mut history, &resumed), vec![first, last]);
+        m.restore(branch);
+        assert_eq!(ids(&mut m, &mut history, &inner), vec![child]);
+        assert_eq!(ids(&mut m, &mut history, &before), vec![first]);
+        assert_eq!(ids(&mut m, &mut history, &resumed), vec![first, last]);
+    }
+
     use super::*;
     use crate::{env::{Env, Store}, meta::MKind};
 
@@ -488,6 +523,34 @@ mod tests {
         assert_eq!(before.exprs[0].1.kind, MKind::Natural);
         assert!(before.exprs[0].2.is_none());
         assert!(before.exprs[1].3.is_none());
+    }
+
+    #[test]
+    fn forwarded_tactic_info_keeps_header_assignments_and_earlier_roots() {
+        let mut m = Meta::new(Store::empty(), Env::new(Vec::new()), Default::default());
+        let prop = m.st.prop();
+        let local = m.push_local_raw(crate::name::Name::ANON, prop, None, crate::expr::BI::Default);
+        let old = m.new_mvar(prop, MKind::Natural);
+        let E::MVar(id) = m.st.get(old) else { unreachable!() };
+        m.assign(id, local);
+        let earlier = TacticVersion::capture(&mut m);
+        m.reset_settings();
+        let child = m.push_local_raw(crate::name::Name::ANON, prop, None, crate::expr::BI::Default);
+        let header = m.new_mvar(prop, MKind::Natural);
+        let E::MVar(h) = m.st.get(header) else { unreachable!() };
+        let branch = m.save();
+        m.assign(h, child);
+        let inner = TacticVersion::capture(&mut m);
+        m.restore(branch);
+        let later = TacticVersion::capture(&mut m);
+        let mut history = History::default();
+        let p = inner.project(&mut m, &mut history, vec![old], &[]);
+        assert_eq!(p.exprs.iter().find(|d| d.0 == id).unwrap().2, Some(local));
+        assert_eq!(p.fvar_assignments.get(&h), Some(&child));
+        assert_eq!(p.fvar_assignments.get(&id), None);
+        assert!(later.project(&mut m, &mut history, vec![], &[]).fvar_assignments.is_empty());
+        assert_eq!(earlier.project(&mut m, &mut history, vec![], &[]).fvar_assignments.get(&id), Some(&local));
+        assert_eq!(inner.project(&mut m, &mut history, vec![], &[]).fvar_assignments.get(&h), Some(&child));
     }
 
     #[test]

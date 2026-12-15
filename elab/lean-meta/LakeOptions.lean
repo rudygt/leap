@@ -6,6 +6,8 @@ import Lake
 
 open Lean Lake
 
+namespace Leap.LakeOptions
+
 /-- The configuration Lake loads the workspace in the current directory with, with the toolchain installed at
 `installPath`. -/
 unsafe def loadConfigHere (installPath : String) : IO LoadConfig := do
@@ -20,6 +22,8 @@ unsafe def loadConfigHere (installPath : String) : IO LoadConfig := do
     pure (some install)
   let some lean := lean? | throw <| IO.userError "Lean installation not found"
   let lakeEnv ← (Lake.Env.compute (.ofLean install) lean elan?).toIO IO.userError
+  if !lakeEnv.githashOverride.startsWith "leap-" then
+    throw <| IO.userError s!"LakeOptions requires a Leap LEAN_GITHASH override (got '{lakeEnv.githashOverride}')"
   return { lakeEnv, wsDir := ← IO.currentDir }
 
 /-- `x` with the workspace directory `wsDir` locked: Lake writes the manifest while it loads or updates the workspace,
@@ -44,11 +48,19 @@ unsafe def update (installPath : String) (packages : List String) : IO Unit := d
   let toUpdate := packages.foldl (·.insert <| stringToLegalOrSimpleName ·) {}
   let some _ ← withWorkspaceLock config.wsDir (updateManifest config toUpdate).toBaseIO | IO.Process.exit 1
 
-/-- A module's effective options in the workspace Lake builds it in, each with whether the frontend declares it. -/
-def settingsJ (frontend : OptionDecls) (mod : Lake.Module) : Json :=
-  Json.arr <| mod.leanOptions.values.toArray.map fun (key, value) => Json.mkObj [
+/-- Serialize a `LeanOptions` map, tagging each entry with whether the Lean frontend declares it. -/
+def leanOptionsJ (frontend : OptionDecls) (opts : LeanOptions) : Json :=
+  Json.arr <| opts.values.toArray.map fun (key, value) => Json.mkObj [
     ("name", key.toString), ("value", toJson value),
     ("frontend", frontend.contains (key.replacePrefix `weak .anonymous))]
+
+/-- A module's effective options in the workspace Lake builds it in, each with whether the frontend declares it. -/
+def settingsJ (frontend : OptionDecls) (mod : Lake.Module) : Json :=
+  leanOptionsJ frontend mod.leanOptions
+
+/-- A module's effective language-server options (`leanOptions ++ moreServerOptions`). -/
+def serverSettingsJ (frontend : OptionDecls) (mod : Lake.Module) : Json :=
+  leanOptionsJ frontend mod.serverOptions
 
 /-- Each build target's effective options in the same workspace Lake uses to build it, and whether Lake precompiles
 it: the modules listed in the file `targets`. -/
@@ -58,11 +70,17 @@ unsafe def options (ws : Workspace) (targets : String) : IO Unit := do
   for name in ← IO.FS.lines targets do
     let some mod := ws.findTargetModule? name.toName |
       throw <| IO.userError s!"module {name} has no Lake target in {ws.dir}"
-    rows := rows.push (name, Json.mkObj [
+    let mut fields : List (String × Json) := [
       ("settings", settingsJ frontend mod),
       ("package", toJson mod.pkg.id?),
       -- Lake compiles and loads the module natively (`precompileModules` on its library or package).
-      ("precompile", toJson mod.shouldPrecompile)])
+      ("precompile", toJson mod.shouldPrecompile)
+    ]
+    if !mod.leanArgs.isEmpty then
+      fields := fields ++ [("leanArgs", toJson mod.leanArgs)]
+    if !mod.weakLeanArgs.isEmpty then
+      fields := fields ++ [("weakLeanArgs", toJson mod.weakLeanArgs)]
+    rows := rows.push (name, Json.mkObj fields)
   IO.println (Json.mkObj rows.toList).compress
 
 /-- Resolve one target name within package `pkg` (executable, library, custom target, or module). -/
@@ -148,10 +166,21 @@ def resolveSpec (ws : Workspace) (spec : String)
     | _ =>
       throw <| IO.userError s!"invalid target spec `{spec}`"
   -- Existing file path (e.g. `Main.lean`, `src/Foo/Bar.lean`, `/abs/path/Foo.lean`).
-  if let some path ← resolvePath? spec then
-    if !(← path.isDir) then
-      if let some mod := ws.findModuleBySrc? path then
-        return modRow mod
+  -- Try the lexical path under `ws.dir` first so individual symlinked `.lean` files and symlinked
+  -- subdirectories resolve to their own library/module (including non-default libraries and nontrivial `srcDir`)
+  -- rather than being canonicalized away by `resolvePath?`.
+  let rawPath := System.FilePath.mk spec
+  let lexPath := (if rawPath.isAbsolute then rawPath else ws.dir / rawPath).normalize
+  if (← lexPath.pathExists) && !(← lexPath.isDir) then
+    if let some mod := ws.findModuleBySrc? lexPath then
+      return modRow mod
+  -- Only fall back to canonical `resolvePath?` when the lexical path is outside `ws.dir` (e.g. via a symlinked
+  -- workspace root), so a symlinked file inside `ws.dir` that belongs to no library is not hijacked to another module.
+  if !lexPath.toString.startsWith (ws.dir.toString ++ "/") then
+    if let some path ← resolvePath? spec then
+      if !(← path.isDir) then
+        if let some mod := ws.findModuleBySrc? path then
+          return modRow mod
   -- `pkg/target` form when not a file path.
   match spec.splitOn "/" with
   | [pkgSpec, targetSpec] =>
@@ -200,9 +229,11 @@ def rootModules (ws : Workspace) : IO (Array Lake.Module) := do
 
 /-- A library's effective Lean options, matching `Module.leanOptions`. -/
 def libSettingsJ (frontend : OptionDecls) (lib : LeanLib) : Json :=
-  Json.arr <| lib.leanOptions.values.toArray.map fun (key, value) => Json.mkObj [
-    ("name", key.toString), ("value", toJson value),
-    ("frontend", frontend.contains (key.replacePrefix `weak .anonymous))]
+  leanOptionsJ frontend lib.leanOptions
+
+/-- A library's effective language-server options, matching `Module.serverOptions`. -/
+def libServerSettingsJ (frontend : OptionDecls) (lib : LeanLib) : Json :=
+  leanOptionsJ frontend lib.serverOptions
 
 def globJ : Lake.Glob → Json
   | .one n => Json.mkObj [("kind", "one"), ("name", n.toString)]
@@ -220,6 +251,9 @@ def seedModJ (frontend : OptionDecls) (mod : Lake.Module) : Json :=
     ("pkgPrettyName", toJson mod.pkg.prettyName),
     ("libName", toJson mod.lib.name),
     ("settings", settingsJ frontend mod),
+    ("leanArgs", toJson mod.leanArgs),
+    ("weakLeanArgs", toJson mod.weakLeanArgs),
+    ("serverOptions", serverSettingsJ frontend mod),
     ("precompile", toJson mod.shouldPrecompile),
     ("allowNonModules", toJson mod.allowNonModules),
     ("requiresModuleSystem", toJson mod.requiresModuleSystem),
@@ -256,8 +290,9 @@ module headers in parallel; when `nativesOut` is non-empty, read reached `PACKAG
 their native inputs inside the already-loaded workspace without a second resolver invocation. -/
 unsafe def workspaceMeta (ws : Workspace) (out keep nativesSysroot nativesOut : System.FilePath) (specs : List String) : IO Unit := do
   let frontend ← getOptionDecls
-  let (targets, custom) ← resolveTargets ws specs
-  let kept ← if (← keep.pathExists) then IO.FS.lines keep else pure #[]
+  let noTargets := specs == ["--no-targets"]
+  let (targets, custom) ← if noTargets then pure (#[], #[]) else resolveTargets ws specs
+  let kept ← if noTargets then pure #[] else if (← keep.pathExists) then IO.FS.lines keep else pure #[]
   let rootMods ← if kept.isEmpty then pure #[] else rootModules ws
   let mut seeds : Array Json := #[]
   let mut seenSeeds : NameSet := {}
@@ -285,6 +320,9 @@ unsafe def workspaceMeta (ws : Workspace) (out keep nativesSysroot nativesOut : 
         ("roots", toJson (lib.config.roots.map (·.toString))),
         ("globs", Json.arr (lib.config.globs.map globJ)),
         ("settings", libSettingsJ frontend lib),
+        ("leanArgs", toJson lib.leanArgs),
+        ("weakLeanArgs", toJson lib.weakLeanArgs),
+        ("serverOptions", libServerSettingsJ frontend lib),
         ("precompile", toJson lib.precompileModules),
         ("allowNonModules", toJson lib.allowNonModules),
         ("requiresModuleSystem", toJson lib.requiresModuleSystem),
@@ -300,7 +338,11 @@ unsafe def workspaceMeta (ws : Workspace) (out keep nativesSysroot nativesOut : 
     ("rootModules", toJson (rootMods.map (·.name.toString))),
     ("libs", Json.arr libs),
     ("env", Json.arr env),
-    ("customTargets", Json.arr customTargets)
+    ("customTargets", Json.arr customTargets),
+    ("rootLeanOptions", leanOptionsJ frontend ws.leanOptions),
+    ("rootLeanArgs", toJson ws.leanArgs),
+    ("moreGlobalServerArgs", toJson ws.root.moreGlobalServerArgs),
+    ("rootServerOptions", leanOptionsJ frontend ws.serverOptions)
   ]).compress
   let tmp := System.FilePath.mk (out.toString ++ ".tmp")
   IO.FS.writeFile tmp payload
@@ -340,6 +382,48 @@ unsafe def natives (ws : Workspace) (libraries out : System.FilePath) : IO Unit 
 build's failure. -/
 def unmonitored (x : FetchM α) : FetchM α := .ofFn fun fetch pkg? stack store ctx log => do
   x.toFn fetch pkg? stack store { ctx with registeredJobs := ← mkJobQueue } log
+
+/-- Check whether each library in `libraries` (`PACKAGE LIBRARY` lines) has all native inputs up to date under Lake's
+`noBuild := true` without running any compiler or build action, writing `[{"package", "library", "upToDate", "objects",
+"libraries"}]` atomically to `out`. -/
+unsafe def nativesCheck (ws : Workspace) (libraries out : System.FilePath) : IO Unit := do
+  let lines := (← IO.FS.lines libraries).map (fun s => s.trimAscii.toString) |>.filter (!·.isEmpty)
+  let libs ← lines.mapM fun line => do
+    let [pkg, lib] := line.splitOn " " | throw <| IO.userError s!"natives-check: a line is a package and a library: `{line}`"
+    let some p := ws.packages.find? (·.baseName.toString == pkg) | throw <| IO.userError s!"no package {pkg} in {ws.dir}"
+    let some l := p.leanLibs.find? (·.name.toString == lib) | throw <| IO.userError s!"no library {lib} in package {pkg}"
+    return l
+  let rows ← ws.runBuild (cfg := { noBuild := true, verbosity := .quiet }) do
+    let jobs ← libs.mapM fun lib => unmonitored do
+      let job ← withCurrPackage lib.pkg do
+        let dep ← lib.extraDep.fetch
+        let objs ← lib.moreLinkObjs.mapM (·.fetchIn lib.pkg)
+        let externs ← lib.pkg.externLibs.mapM (·.static.fetch)
+        let dynlibs ← lib.moreLinkLibs.mapM (·.fetchIn lib.pkg)
+        let objs := Job.collectArray (objs ++ externs) "natives-check:objects"
+        let dynlibs := Job.collectArray dynlibs "natives-check:libraries"
+        dep.bindM (sync := true) fun _ => objs.bindM (sync := true) fun (os : Array System.FilePath) =>
+          dynlibs.mapM (sync := true) fun (ls : Array Lake.Dynlib) =>
+            pure (os.map (·.toString), ls.map (·.path.toString))
+      return job.mapResult (sync := true) fun
+        | .ok (os, ls) s =>
+          .ok (Json.mkObj [
+            ("package", toJson lib.pkg.baseName),
+            ("library", toJson lib.name),
+            ("upToDate", toJson true),
+            ("objects", toJson os),
+            ("libraries", toJson ls)]) { s with log := {} }
+        | .error _ s =>
+          .ok (Json.mkObj [
+            ("package", toJson lib.pkg.baseName),
+            ("library", toJson lib.name),
+            ("upToDate", toJson false),
+            ("objects", Json.arr #[]),
+            ("libraries", Json.arr #[])]) { s with log := {}, wantsRebuild := false }
+    return Job.collectArray jobs "natives-check"
+  let tmp := System.FilePath.mk (out.toString ++ ".tmp")
+  IO.FS.writeFile tmp (Json.arr rows).compress
+  IO.FS.rename tmp out
 
 /-- The modules the file `modules` lists whose `.olean` files Lake's build would take as they are: its no-build check of
 each module's artifacts against its source, its imports' artifacts, its options and the toolchain, whose githash is
@@ -400,11 +484,12 @@ date for stock Lean of GITHASH, with their paths, in the file OUT (`stock`);
 `leap-lake-options script PACKAGE NAME PREFIX ARG…`: package PACKAGE's script NAME run with the ARGs (`script`);
 `leap-lake-options update PREFIX PACKAGE…`: `lake update` of the PACKAGEs, or of all (`update`). PREFIX is the
 toolchain's installation. -/
-unsafe def main : List String → IO Unit
+unsafe def runMain : List String → IO Unit
   | ["options", targetList, installPath] => do options (← loadWorkspaceHere installPath) targetList
   | "meta" :: out :: installPath :: keep :: nativesSysroot :: nativesOut :: specs => do
       workspaceMeta (← loadWorkspaceHere installPath) out keep nativesSysroot nativesOut specs
   | ["natives", libraries, out, installPath] => do natives (← loadWorkspaceHere installPath) libraries out
+  | ["natives-check", libraries, out, installPath] => do nativesCheck (← loadWorkspaceHere installPath) libraries out
   | ["custom-targets", targetsFile, installPath] => do customTargets (← loadWorkspaceHere installPath) targetsFile
   | ["stock", modules, out, installPath, githash] => do stock (← loadWorkspaceHere installPath) modules out githash
   | ["driver", kind, out, installPath] => do driver (← loadWorkspaceHere installPath) kind out
@@ -414,3 +499,8 @@ unsafe def main : List String → IO Unit
       "expected `options TARGETS PREFIX`, `plan OUT PREFIX KEEP TARGET…`, `natives LIBRARIES OUT PREFIX`, " ++
       "`custom-targets TARGETS PREFIX`, `stock MODULES OUT PREFIX GITHASH`, `driver KIND OUT PREFIX`, " ++
       "`script PACKAGE NAME PREFIX ARG…` or `update PREFIX PACKAGE…`"
+
+end Leap.LakeOptions
+
+unsafe def main (args : List String) : IO Unit :=
+  Leap.LakeOptions.runMain args

@@ -217,7 +217,7 @@ impl<C: Core> Elab<C> {
         let ty = self.cnst_named("Lean.Syntax", &[]);
         let kind = super::decl::AuxKind::Def(crate::env::Hints::Opaque);
         let exported = self.aux_export(name, kind);
-        self.add_aux_decl(super::decl::AuxDecl { name, lparams: Vec::new(), ty, value, kind, exported, unsafe_: false, partial: false, kernel_replacement: None, all: crate::env::Block::Alone }, None, None)?;
+        self.add_aux_decl(super::decl::AuxDecl { name, lparams: Vec::new(), ty, value, kind, exported, unsafe_: false, partial: false, check_limit: None, kernel_replacement: None, all: crate::env::Block::Alone }, None, None)?;
         // `declareTacticSyntax`: the tactic's syntax is `meta`.
         self.mark_meta(name);
         self.fork_on_add(kind, true);

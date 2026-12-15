@@ -10,8 +10,7 @@ bench/leap-build/message-deviations.tsv for the projects' messages (applied by c
 A failing verdict ends with the commands that run exactly its failing items again in a built checkout (rerun.sh).
 verdict.py --rerun OUT PART [ITEM...]: the same judgement of rerun.sh's results in OUT, for PART alone; exit status 0
 when they pass."""
-import shlex
-import json, statistics, subprocess, sys
+import json, os, shlex, statistics, subprocess, sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -90,7 +89,9 @@ def cold(out, name, failures):
 
 
 STOCK_OLEAN_CASES = ['convert', 'edit', 'no-olean', 'mix-taken', 'mix-run', 'mix-redarg', 'mix-io', 'mix-closure', 'mix-module', 'mix-specialised', 'mix-chain', 'mix-hygienic', 'mix-hygienic-extern', 'mix-aux-other', 'mix-undefined', 'mix-again', 'dep-set', 'overwritten', 'truncated', 'foreign', 'fault-read', 'fault-decode', 'fault-records',
-                     'fault-install', 'mathlib', 'lsp-never', 'lsp-always']
+                     'fault-install', 'mathlib', 'lsp-never', 'lsp-always', 'path-olean', 'path-source', 'path-symlink',
+                     'native-olean-only', 'lsp-native-never-always', 'concurrent-plans', 'lean-dash-d', 'lake-lean-args',
+                     'lake-config-coexistence', 'dep-warning-replay']
 
 
 def stock_olean(out, failures):
@@ -219,11 +220,22 @@ MEASUREMENTS = {'memory-milestone', 'memory-milestone-user', 'heartbeat-lanes'}
 # increase over the previous night's that fails the nightly, in percent: the peak's anonymous memory and the process
 # tree's Pss at it by 5%, the cold build's wall time by 10%, in units of the VM's speed at the time (run.sh's
 # calibrationSeconds, their mean): a slower VM or a busier host is not a slower build. A wall time is judged only
-# against a night that has a calibration too, and every measure only against a night on the same Mathlib pin and Lean
-# version (a cutover's first night has none). Above all, the peak's anonymous memory and the Pss at it are at most
-# stock's for the same pin, Lean version and shape (the median of stock's runs, memory-milestone/stock/PIN-LEAN[-user]).
+# against a night that has a calibration too, and every measure only against a night on the same Mathlib pin, Lean
+# version and running kernel release (a cutover's or kernel upgrade's first night has none). Above all, the peak's
+# anonymous memory and the Pss at it are at most stock's for the same pin, Lean version, shape and running kernel
+# release (the median of stock's matched runs, memory-milestone/stock/PIN-LEAN[-user]); cached stock runs with a
+# different or unknown kernel are excluded, and fewer than MIN_STOCK_SAMPLES matched samples mark the check incomplete,
+# never pass.
 MILESTONE = ('memory-milestone', 'memory-milestone-user')
+MILESTONE_MEMORY = ('peakCgroup', 'peakPss')
 MILESTONE_LIMITS = {'peakCgroup': ('anon', 5), 'peakPss': ('pss', 5), 'wallSeconds': ('wall', 10)}
+MIN_STOCK_SAMPLES = 1
+
+
+def kernel_release(result):
+    """The running VM kernel release recorded in RESULT (machine.kernel), or None when unknown."""
+    k = (result.get('machine') or {}).get('kernel')
+    return k.strip() if isinstance(k, str) and k.strip() else None
 
 
 def milestone_regressions(before, after):
@@ -253,43 +265,158 @@ def lean_version(revision):
     return toolchain.removeprefix('leanprover/lean4:v')
 
 
-def previous_milestone(out, name, result):
+def previous_milestone(out, name, result, lean_of=lean_version):
     """(directory, result) of the newest nightly before OUT (beside it, by name) whose milestone shard NAME passed on
-    RESULT's Mathlib pin and Lean version."""
-    lean = lean_version(result['revision'])
-    for d in sorted((d for d in out.parent.iterdir() if d.name < out.name), reverse=True):
+    RESULT's Mathlib pin, Lean version and running kernel release (None when RESULT's kernel is unknown or unmatched)."""
+    kernel = kernel_release(result)
+    if kernel is None:
+        return None
+    lean = lean_of(result['revision'])
+    for d in sorted((d for d in out.parent.iterdir() if d.is_dir() and d.name < out.name), reverse=True):
         r = json.loads((d / name / 'result.json').read_text()) if (d / name / 'result.json').is_file() else None
-        if r and r.get('exit') == 0 and r.get('mathlib') == result['mathlib'] and lean_version(r['revision']) == lean:
+        if (r and r.get('exit') == 0 and r.get('mathlib') == result['mathlib']
+                and lean_of(r['revision']) == lean and kernel_release(r) == kernel):
             return d, r
     return None
 
 
-def stock_milestone(result):
-    """{measure: (stock's median, runs)} of stock's runs for RESULT's Mathlib pin, Lean version and shape."""
-    suffix = '' if result['shape'] == 'root' else f'-{result["shape"]}'
-    d = Path.home() / f'code/leap-scratch/memory-milestone/stock/{result["mathlib"][:12]}-{lean_version(result["revision"])}{suffix}'
-    runs = [json.loads(p.read_text()) for p in d.glob('*/result.json')]
-    runs = [r for r in runs if r.get('exit') == 0]
-    return {k: (statistics.median(r[k] for r in runs), len(runs)) for k in ('peakCgroup', 'peakPss')} if runs else {}
+def stock_lean_version(result):
+    """The Lean version of a stock result.json (revision like 'leanprover/lean4:v4.36.0')."""
+    rev = result.get('revision')
+    return rev.strip().removeprefix('leanprover/lean4:v') if isinstance(rev, str) and rev.strip() else None
 
 
-def milestone(out, name, failures):
-    """The memory milestone's shard NAME: its peak memory at most stock's (a hard gate), and against the previous
-    night's on the same pin and Lean version, each measure beyond its limit fails the nightly."""
+def stock_milestone(result, stock_root=None, lean_of=lean_version):
+    """Stock's matched runs for RESULT's exact Mathlib pin, Lean version, shape and running kernel release. Cached
+    stock runs with a different pin, Lean version, shape, or a different or unknown kernel are excluded."""
+    shape = result.get('shape', 'root')
+    pin = result.get('mathlib') or ''
+    lean = lean_of(result['revision']) if result.get('revision') else ''
+    suffix = '' if shape == 'root' else f'-{shape}'
+    root = (Path(stock_root) if stock_root is not None
+            else Path(os.environ['LEAP_MILESTONE_STOCK_ROOT']) if os.environ.get('LEAP_MILESTONE_STOCK_ROOT')
+            else Path.home() / 'code/leap-scratch/memory-milestone/stock')
+    d = root / f'{pin[:12]}-{lean}{suffix}' if pin and lean else None
+    ok_runs = [r for p in (sorted(d.glob('*/result.json')) if d is not None else [])
+               if (r := json.loads(p.read_text())).get('exit') == 0]
+    kernel = kernel_release(result)
+    matched = [r for r in ok_runs
+               if kernel is not None
+               and r.get('mathlib') == pin
+               and stock_lean_version(r) == lean
+               and r.get('shape', 'root') == shape
+               and kernel_release(r) == kernel]
+    excluded = len(ok_runs) - len(matched)
+    metrics = {}
+    for k in MILESTONE_MEMORY:
+        vals = [r[k] for r in matched if r.get(k)]
+        if vals:
+            metrics[k] = {'median': statistics.median(vals), 'runs': len(vals)}
+    return {'kernel': kernel, 'matched': len(matched), 'excluded': excluded, 'metrics': metrics}
+
+
+def milestone(out, name, failures, stock_root=None, lean_of=lean_version):
+    """Judge memory milestone shard NAME and return its structured summary (stock + previous comparable Leap for both
+    memory metrics), or None when NAME has no passing result.json."""
     path = out / name / 'result.json'
     result = json.loads(path.read_text()) if path.is_file() else None
     if not result or result.get('exit') != 0:
-        return
-    for key, (median, n) in stock_milestone(result).items():
-        if result.get(key) and result[key] > median:
-            label = MILESTONE_LIMITS[key][0]
-            failures.append((name, f'{label} over stock', f'{label} {result[key] / 2**30:.2f} GiB, over stock\'s '
-                             f'{median / 2**30:.2f} GiB (median of {n} runs on the same pin and Lean version)'))
-    previous = previous_milestone(out, name, result)
-    if not previous:
-        return
-    for label, text in milestone_regressions(previous[1], result).items():
-        failures.append((name, label, f'{text} against {previous[0].name}'))
+        return None
+    kernel = kernel_release(result)
+    stock = stock_milestone(result, stock_root=stock_root, lean_of=lean_of)
+    previous = previous_milestone(out, name, result, lean_of=lean_of)
+    regs = milestone_regressions(previous[1], result) if previous else {}
+    report = {
+        'shard': name,
+        'shape': result.get('shape', 'root' if name == 'memory-milestone' else 'user'),
+        'revision': result.get('revision', ''),
+        'mathlib': result.get('mathlib', ''),
+        'kernel': kernel,
+        'stockMatched': stock['matched'],
+        'stockExcluded': stock['excluded'],
+        'previousRun': previous[0].name if previous else None,
+        'metrics': {},
+    }
+    for key in MILESTONE_MEMORY:
+        label = MILESTONE_LIMITS[key][0]
+        val = result.get(key)
+        sm = stock['metrics'].get(key)
+        if kernel is None:
+            stock_info = {'status': 'incomplete', 'runs': 0, 'excluded': stock['excluded'],
+                          'reason': 'unknown kernel release'}
+            failures.append((name, f'{label} stock baseline incomplete',
+                             f'incomplete: measurement has unknown kernel release (excluded {stock["excluded"]} cached stock sample(s))'))
+        elif not sm or sm['runs'] < MIN_STOCK_SAMPLES:
+            runs = sm['runs'] if sm else 0
+            stock_info = {'status': 'incomplete', 'runs': runs, 'excluded': stock['excluded'],
+                          'reason': f'{runs} matched stock sample(s) for kernel {kernel} (need >= {MIN_STOCK_SAMPLES})'}
+            failures.append((name, f'{label} stock baseline incomplete',
+                             f'incomplete: {runs} matched stock sample(s) for kernel {kernel} '
+                             f'(need >= {MIN_STOCK_SAMPLES}; excluded {stock["excluded"]} with different or unknown kernel)'))
+        else:
+            median = sm['median']
+            over = bool(val and val > median)
+            stock_info = {
+                'status': 'fail' if over else 'pass',
+                'medianBytes': median,
+                'runs': sm['runs'],
+                'excluded': stock['excluded'],
+                'ratio': round(val / median, 4) if val else None,
+                'deltaBytes': (val - median) if val else None,
+                'deltaPct': round(100 * (val - median) / median, 2) if val else None,
+            }
+            if over:
+                failures.append((name, f'{label} over stock', f'{label} {val / 2**30:.2f} GiB, over stock\'s '
+                                 f'{median / 2**30:.2f} GiB (median of {sm["runs"]} runs on the same pin, Lean version and kernel {kernel})'))
+        if previous and previous[1].get(key) and val:
+            prev_val = previous[1][key]
+            delta_b = val - prev_val
+            prev_info = {
+                'status': 'comparable',
+                'run': previous[0].name,
+                'revision': previous[1].get('revision', ''),
+                'bytes': prev_val,
+                'deltaBytes': delta_b,
+                'deltaPct': round(100 * delta_b / prev_val, 2),
+                'regression': label in regs,
+            }
+        else:
+            why = 'unknown kernel release' if kernel is None else f'no earlier passing run on same pin, Lean version and kernel {kernel}'
+            prev_info = {'status': 'unavailable', 'reason': why}
+        report['metrics'][label] = {'bytes': val, 'stock': stock_info, 'previousLeap': prev_info}
+    if previous:
+        for label, text in regs.items():
+            failures.append((name, label, f'{text} against {previous[0].name}'))
+    return report
+
+
+def format_milestone_summary(reports):
+    """Human-readable lines for each milestone shard: both memory metrics vs matched stock and vs previous comparable Leap."""
+    lines = []
+    for name in MILESTONE:
+        rep = reports.get(name)
+        if not rep:
+            continue
+        k = rep['kernel'] or 'unknown'
+        lines.append(f'milestone {name} ({rep["shape"]}, kernel {k}):')
+        for label in ('anon', 'pss'):
+            m = rep['metrics'].get(label, {})
+            val = m.get('bytes')
+            cur = f'{val / 2**30:.2f} GiB' if val else 'missing'
+            st = m.get('stock', {})
+            if st.get('status') == 'incomplete':
+                st_str = f'stock INCOMPLETE ({st.get("reason", "insufficient matched samples")}, excl={st.get("excluded", 0)})'
+            else:
+                st_str = (f'stock {st["medianBytes"] / 2**30:.2f} GiB ({st["ratio"]:.2f}x, n={st["runs"]}, '
+                          f'excl={st["excluded"]}, {st["status"].upper()})')
+            pv = m.get('previousLeap', {})
+            if pv.get('status') == 'comparable':
+                pv_str = (f'prev {pv["run"]}: {pv["bytes"] / 2**30:.2f} -> {val / 2**30:.2f} GiB '
+                          f'({pv["deltaBytes"] / 2**20:+.1f} MiB, {pv["deltaPct"]:+.1f}%)')
+            else:
+                pv_str = f'prev comparable Leap: unavailable ({pv.get("reason", "unmatched")})'
+            lines.append(f'  {label:4s} {cur} | {st_str} | {pv_str}')
+    return lines
 
 
 # The parts rerun.sh runs again item by item, and the items of a failure that name none of them (a whole part's).
@@ -375,6 +502,7 @@ def main():
     # judged: one that did not finish is named in the verdict without failing it.
     measured = [(name, status) for name, status, *_ in shards if name in MEASUREMENTS and status != '0']
     runner = runner_shards(out, shards)
+    milestone_reports = {}
     for name, status, *_ in shards:
         if status != '0' and name not in MEASUREMENTS:
             why = f' in its {runner[name]} step, through the runner' if name in runner else ''
@@ -382,7 +510,9 @@ def main():
         if name.startswith('mathlib'):
             cold(out, name, failures)
         if name in MILESTONE:
-            milestone(out, name, failures)
+            rep = milestone(out, name, failures)
+            if rep is not None:
+                milestone_reports[name] = rep
     core(out, failures)
     tests(out, failures)
     if any(name == 'core-tests' for name, *_ in shards):
@@ -396,14 +526,19 @@ def main():
         checkpoints(out, failures)
         lsp(out, failures)
     runner_parts = set(runner) | {p for n in runner for p in SHARD_PARTS.get(n, ())}
-    kind = lambda part: 'runner' if part in runner_parts or part == 'gate' else 'candidate'
+    kind = lambda part, item='': 'runner' if part in runner_parts or part == 'gate' or item.endswith('incomplete') else 'candidate'
     verdict = {'pass': not failures, 'revision': (out / 'revision').read_text().strip(),
-               'failures': [{'part': p, 'item': i, 'first': f, 'class': kind(p)} for p, i, f in failures]}
+               'failures': [{'part': p, 'item': i, 'first': f, 'class': kind(p, i)} for p, i, f in failures]}
+    if milestone_reports:
+        verdict['milestone'] = milestone_reports
     (out / 'verdict.json').write_text(json.dumps(verdict, indent=1) + '\n')
-    through = sum(kind(p) == 'runner' for p, *_ in failures)
-    lines = [f"gate {'PASSES' if not failures else 'FAILS'} at {verdict['revision'][:12]}: {len(failures)} failures"
+    through = sum(kind(p, i) == 'runner' for p, i, *_ in failures)
+    only_incomplete = bool(failures) and all(i.endswith('incomplete') for _, i, _ in failures)
+    state = 'PASSES' if not failures else ('INCOMPLETE' if only_incomplete else 'FAILS')
+    lines = [f"gate {state} at {verdict['revision'][:12]}: {len(failures)} failures"
              + (f', {through} of them through the runner (not the candidate; infra is told)' if through else '')]
-    lines += [f"  {'runner: ' if kind(p) == 'runner' else ''}{p} {i}: {f}" for p, i, f in failures]
+    lines += [f"  {'runner: ' if kind(p, i) == 'runner' else ''}{p} {i}: {f}" for p, i, f in failures]
+    lines += format_milestone_summary(milestone_reports)
     lines += [f'measurement {name} exited {status} (see {name}.log); not part of the verdict' for name, status in measured]
     commands = reruns(failures)
     if commands:

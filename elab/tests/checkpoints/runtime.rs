@@ -346,3 +346,37 @@ fn compiler_types_follow_the_saved_environment() {
 fn lowering_inlines_a_matcher_lean_code_registers() {
     check_project(&[("CompPoly", include_str!("../fixtures/compiler_lean_matcher.lean"))]);
 }
+
+/// Recursive calls' syntax in expression metadata shares the module's source text across conversions between native
+/// and Lean expressions: a recursive clique in a module of 16 MiB takes far less memory at its build's peak than a copy of
+/// the text per recursive call.
+#[test]
+fn recursive_calls_share_the_module_text() {
+    let source = format!("{}\n/-{}-/\n", include_str!("../fixtures/rec_app_long_source.lean"), " ".repeat(16 << 20));
+    let project = check_project(&[("CompPoly", &source)]);
+    let memory = &rows(&project.0.join("out"))[0]["memory"];
+    let peak = memory["peakPrivate"].as_u64().unwrap() - memory["before"]["private"].as_u64().unwrap();
+    assert!(peak < 256 << 20, "the module's build took {} MiB more at its peak", peak >> 20);
+}
+
+/// Lean code's terms keep meaning what their metavariables name across restores of the metavariable context, which
+/// retire, undo and declare again expression and universe metavariables, with native terms inside them too.
+#[test]
+fn held_terms_follow_restored_metavariable_contexts() {
+    check_project(&[("CompPoly", include_str!("../fixtures/conversion_memo_restore.lean"))]);
+}
+
+/// A scoped declaration budget reaches the kernel and expires before the next theorem.
+#[test]
+fn native_declaration_limits_follow_the_scope() {
+    let module = "CompPoly.Data.Classes.LawfulBEq";
+    let project = fixture_on_stock(&[(module, include_str!("../fixtures/native_declaration_limits.lean"))], &[module]);
+    let out = project.0.join("out");
+    let stderr = run_build(&project, &out, module, &[]);
+    let messages = std::fs::read_to_string(out.join(format!("{module}.messages"))).unwrap_or_default();
+    assert!(messages.contains("17:8-17:15: error: (kernel) deterministic timeout"), "{messages}\n{stderr}");
+    for line in ["37:", "38:"] {
+        assert!(messages.lines().any(|m| m.starts_with(line) && m.ends_with("error: (kernel) deterministic timeout")), "{messages}");
+    }
+    assert_eq!(messages.matches("error:").count(), 3, "{messages}");
+}

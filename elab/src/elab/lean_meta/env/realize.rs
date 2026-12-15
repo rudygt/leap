@@ -164,7 +164,7 @@ pub(super) struct View {
     applied: Shared<Applied>,
     found: super::Found,
     checked_env: Option<CheckedEnvironment>,
-    record_layers: Shared<Vec<super::BoundRecordLayer>>,
+    record_layers: Shared<super::RecordLayers>,
     layered_bases: Shared<FxHashMap<usize, (State, usize, usize)>>,
 }
 

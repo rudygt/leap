@@ -22,6 +22,9 @@ mkdir -p "$R/lock" "$R/ssh" "$R/shared" "$R/affinity"
 # says so once, in time to add credits.
 BUDGET_FLOOR=15
 BUDGET_WARN=30
+# The day's compute cap, in dollars: an optional check (the canary) starts a VM only while the fleet's rate leaves
+# room under it (fleet_rate).
+DAILY_CAP=80
 
 say() { echo "remote: $*" >&2; }
 
@@ -53,6 +56,14 @@ budget_check() {
   local left
   left=$(budget_left)
   [ "$left" -ge "$BUDGET_FLOOR" ] || { say "only \$$left of compute credit is left; no VM starts"; return 1; }
+}
+
+# fleet_rate: what every Boat VM that runs or is starting now costs a day at that rate, in dollars (the pool's, the
+# workers', the kernel and proof VMs, CI's): each VM's billing multiplier is the credit-seconds it uses a second.
+fleet_rate() {
+  local list per
+  list=$(bo list --filter rp) && per=$(bo limits | jq -er .creditSecondsPerDollar) || return 1
+  jq -er --argjson per "$per" '[.sandboxes[].billingMultiplier] | add // 0 | . * 86400 / $per' <<< "$list"
 }
 
 vm_state() { bo info "$1" | jq -r .sandbox.state; }
@@ -201,13 +212,17 @@ vm_up() {
   # by REMOTE_VM stays the pool's, whose setup trims its disk.
   if [ -n "${REMOTE_VM:-}" ] && ! awk -v id="$id" '$1 == id {f = 1} END {exit !f}' "$R/pool.tsv"; then
     vm_prune_synced "$id" || return 1
-    vm_ssh "$id" "OWN=1 LEAN_TOOLCHAIN=$LEAN_TOOLCHAIN LEAN_ELAN=$LEAN_ELAN LEAN_TOOLCHAINS='$LEAN_TOOLCHAINS' CACHED_PACKAGES='$(sed -n 's|^- .lake/packages/\([^/]*\)/.lake/build$|\1|p' "$REMOTE_DIR/shared.filter" | tr '\n' ' ')' bash -s" < "$REMOTE_DIR/vm-setup.sh" >&2 ||
+    vm_ssh "$id" "OWN=1 LEAN_TOOLCHAIN=$LEAN_TOOLCHAIN LEAN_ELAN=$LEAN_ELAN LEAN_TOOLCHAINS='$LEAN_TOOLCHAINS' CACHED_PACKAGES='$(sed -n 's|^- .lake/packages/\([^/]*\)/.lake/build$|\1|p' "$REMOTE_DIR/shared.filter" | tr '\n' ' ')' bash -s" < <(cat "$REMOTE_DIR/vm-perf.sh" "$REMOTE_DIR/vm-setup.sh") >&2 ||
       { say "$id: vm-setup.sh failed"; return 1; }
   else
-    (flock 9 && vm_prepare_disk "$id" "$role") 9>> "$R/lock/$id.setup" || return 1
+    (flock 9 && vm_prepare_disk "$id") 9>> "$R/lock/$id.setup" || return 1
   fi
-  # What a job runs must run: the toolchains' commands, and for the roles with the shared data Mathlib's builds.
+  # What a job runs must run: the toolchains' commands, and for the roles with the shared data Mathlib's builds and perf
+  # for the running kernel (the build windows' counters: validation, probes, qualified sessions).
+  local perf=
+  [ -z "$(ready_paths "$role")" ] || perf='perf stat -e instructions:u true > /dev/null 2>&1 || echo "perf for kernel $(uname -r)"'
   missing=$(vm_ssh "$id" ". /home/agent/.remote-env && cd /home/agent/code/leap/elab/lean-meta && for c in lake lean cargo rustc; do \$c --version > /dev/null 2>&1 || echo \$c; done
+    $perf
     for f in $(ready_paths "$role" | of_roots "$id" | of_series "$id" | tr '\n' ' '); do [ -e \$f ] || echo \$f; done") || { say "$id: no ssh for the check after setup"; return 1; }
   [ -z "$missing" ] || { say "$id is not ready after setup: $(echo $missing)"; return 1; }
 }
@@ -239,14 +254,14 @@ vm_wait_disk() {
 
 # vm_prune_worktrees ID: remove VM ID's checkouts whose path no longer exists on the host (nothing runs in them again,
 # and their builds take most of a disk): the worktrees of its clone, which remote-run makes at the callers' paths, and
-# the directories under ~/kp-wt. The validation's own checkout on the VM (~/validate/tree) has no host path and stays.
+# the directories under ~/code/leap-kernel-worktrees. The validation's own checkout on the VM (~/validate/tree) has no host path and stays.
 vm_prune_worktrees() {
   local id=$1 checkouts p gone=()
   # Another slot's job may have made a checkout on the VM alone (a same-VM A/B's base): pruning waits for a VM no other
   # job uses.
   ! vm_busy "$id" || return 0
   checkouts=$(vm_ssh "$id" 'git -C /home/agent/code/leap worktree list --porcelain | sed -n "s/^worktree //p"
-      ls -d /home/agent/kp-wt/*/ 2> /dev/null | sed "s|/\$||"') || { say "$id: could not list its checkouts"; return 1; }
+      ls -d /home/agent/code/leap-kernel-worktrees/*/ 2> /dev/null | sed "s|/\$||"') || { say "$id: could not list its checkouts"; return 1; }
   for p in $checkouts; do
     # The lanes' trees (/home/agent/validate/: validation's, the probes' and their bases') exist on VMs alone.
     case $p in /home/agent/code/leap | /home/agent/validate/* | /home/agent/land) ;; /home/agent/?* | /tmp/?*) [ -e "$p" ] || gone+=("$p") ;; esac
@@ -275,26 +290,10 @@ vm_prune_synced() {
     { say "$id: could not remove its copies of deleted checkouts"; return 1; }
 }
 
-# Remove the VM's checkouts of deleted worktrees, and on a kernel VM supply the host's current kernel cache working set,
-# before setup trims the disk.
+# Remove the VM's checkouts of deleted worktrees before setup trims the disk.
 vm_prepare_disk() {
-  local id=$1 role=$2
+  local id=$1
   vm_prune_worktrees "$id" || return 1
-  if [ "$role" = kernel ]; then
-    [ -n "$(find "$R/rk-keep.txt" -mmin -60 2>/dev/null)" ] || python3 "$REMOTE_DIR/rk-keep.py" "$R/rk-keep.txt" || return 1
-    # A disk too full for the list first loses its least recently used kernel build (never while the other slot's job
-    # runs: its build and the cache artifacts it reads stay, vm-setup.sh leaving the cache alone too).
-    vm_rsync "$id" -a "$R/rk-keep.txt" "$id:/home/agent/rk-lake/.keep" 2> /dev/null ||
-      { ! vm_busy "$id" && vm_ssh "$id" 'rm -rf "$(ls -td /home/agent/kp-wt/*/kernel/verification/aeneas/lean/.lake/build | tail -1)"' &&
-        vm_rsync "$id" -a "$R/rk-keep.txt" "$id:/home/agent/rk-lake/.keep"; } || { say "$id: could not hand over the cache's keep list"; return 1; }
-    # Below the lease minimum after setup, a kernel VM no other job uses loses its least recently used kernel builds,
-    # one at a time.
-    local k
-    vm_busy "$id" || for k in 1 2 3; do
-      vm_setup "$id" 2> /dev/null && return 0
-      vm_ssh "$id" 'rm -rf "$(ls -td /home/agent/kp-wt/*/kernel/verification/aeneas/lean/.lake/build | tail -1)"' || break
-    done
-  fi
   vm_setup "$id"
 }
 
@@ -315,7 +314,7 @@ vm_setup() {
   # On a VM of several slots, another slot's job may be running: the trim then leaves what its lease uses (vm-setup.sh,
   # from the slots' lease marks).
   ! vm_busy "$id" || busy=1
-  vm_ssh "$id" "LEAN_TOOLCHAIN=$LEAN_TOOLCHAIN LEAN_ELAN=$LEAN_ELAN LEAN_TOOLCHAINS='$LEAN_TOOLCHAINS' BUSY=$busy SLOT=${LEASE_SLOT:-0} FLOOR=$(lease_min_gb "$id") SHARED_ROOTS='$(shared_roots "$id" | tr '\n' ' ')' CACHED_PACKAGES='$(sed -n 's|^- .lake/packages/\([^/]*\)/.lake/build$|\1|p' "$REMOTE_DIR/shared.filter" | tr '\n' ' ')' bash -s" < "$REMOTE_DIR/vm-setup.sh" >&2 ||
+  vm_ssh "$id" "LEAN_TOOLCHAIN=$LEAN_TOOLCHAIN LEAN_ELAN=$LEAN_ELAN LEAN_TOOLCHAINS='$LEAN_TOOLCHAINS' BUSY=$busy SLOT=${LEASE_SLOT:-0} FLOOR=$(lease_min_gb "$id") SHARED_ROOTS='$(shared_roots "$id" | tr '\n' ' ')' CACHED_PACKAGES='$(sed -n 's|^- .lake/packages/\([^/]*\)/.lake/build$|\1|p' "$REMOTE_DIR/shared.filter" | tr '\n' ' ')' bash -s" < <(cat "$REMOTE_DIR/vm-perf.sh" "$REMOTE_DIR/vm-setup.sh") >&2 ||
     { say "$id: vm-setup.sh failed"; return 1; }
   vm_disk_has_room "$id"
 }
@@ -338,15 +337,45 @@ vm_disk_has_room() {
 # objects used in the last three days before it works (native_objects_get, skipped while the store is as at its last
 # copy there) and gives back those it made (native_objects_put).
 NATIVE_OBJECTS=$HOME/.cache/leap/native/objects
+# native_find FIND-ARGS... / native_tar FIND-ARGS...: what find prints over the host store's objects (FIND-ARGS select and
+# print), or a tar stream of the objects FIND-ARGS select. An object removed from the store meanwhile (host-disk.sh, a
+# leap-elab's cache bound) is left out; any other error fails.
+native_find() {
+  local err status=0
+  err=$(mktemp)
+  (cd "$NATIVE_OBJECTS" && find . -maxdepth 1 -name '*.o' "$@") 2> "$err" || status=$?
+  native_vanished "$err" "$status"
+}
+native_tar() {
+  local err statuses
+  err=$(mktemp)
+  native_find "$@" -printf '%f\n' | (cd "$NATIVE_OBJECTS" && tar --ignore-failed-read -cf - -T -) 2> "$err"
+  statuses=("${PIPESTATUS[@]}")
+  [ "${statuses[0]}" = 0 ] || { rm -f "$err"; return "${statuses[0]}"; }
+  native_vanished "$err" "${statuses[1]}"
+}
+# native_vanished ERR STATUS: STATUS, unless every error in file ERR is find's or tar's of an object that no longer
+# exists; ERR goes.
+native_vanished() {
+  local status=$2
+  if grep -E -v -e "^([^ :]*/)?find: (‘|')\./[0-9a-f]+\.o(’|'): No such file or directory$" \
+      -e '^tar: [0-9a-f]+\.o: Warning: Cannot (stat|open): No such file or directory$' "$1" >&2; then
+    [ "$status" != 0 ] || status=1
+  elif [ -s "$1" ]; then
+    status=0
+  fi
+  rm -f "$1"
+  return "$status"
+}
 native_objects_get() {
   local id=$1 sig list
   mkdir -p "$NATIVE_OBJECTS"
-  sig="$(ls "$NATIVE_OBJECTS" | wc -l) $(find "$NATIVE_OBJECTS" -maxdepth 1 -name '*.o' -printf '%T@\n' | sort -n | tail -1)"
+  sig="$(ls "$NATIVE_OBJECTS" | wc -l) $(native_find -printf '%T@\n' | sort -n | tail -1)"
   [ "$(cat "$R/shared/$id-native" 2>/dev/null)" != "$sig" ] || return 0
   list=$(mktemp)
-  (cd "$NATIVE_OBJECTS" && find . -maxdepth 1 -name '*.o' \( -atime -3 -o -mtime -3 \) -printf '%f\n') > "$list"
+  native_find \( -atime -3 -o -mtime -3 \) -printf '%f\n' > "$list" || { rm -f "$list"; return 1; }
   vm_ssh "$id" "mkdir -p /home/agent/.cache/leap/native/objects" &&
-    vm_rsync "$id" -a --ignore-existing --files-from="$list" "$NATIVE_OBJECTS/" "$id:/home/agent/.cache/leap/native/objects/" &&
+    vm_rsync "$id" -a --ignore-existing --ignore-missing-args --files-from="$list" "$NATIVE_OBJECTS/" "$id:/home/agent/.cache/leap/native/objects/" &&
     echo "$sig" > "$R/shared/$id-native"
   rm -f "$list"
 }
@@ -473,11 +502,22 @@ vm_ssh_for() {
   return "$status"
 }
 # vm_ssh_stream ID ARGS...: vm_ssh on a connection of its own, not the shared master: one connection carries about
-# 40 MB/s, so a bulk stream (an archive piped in or out) takes its own.
+# 40 MB/s, so a bulk stream (an archive piped in or out) takes its own. A changed host key fails the connection before
+# ssh reads or writes any of the stream, so the retry on the derived ssh_config carries all of it.
 vm_ssh_stream() {
-  local id=$1
+  local id=$1 err status=0
   shift
-  ssh -F "$R/ssh/$id" -o ControlMaster=no -o ControlPath=none "$id" "$@"
+  err=$(mktemp)
+  ssh -F "$R/ssh/$id" -o ControlMaster=no -o ControlPath=none "$id" "$@" 2> >(tee "$err" >&2) || status=$?
+  if [ "$status" = 255 ] && host_key_changed "$err"; then
+    say "$id is on another machine now; deriving its ssh_config again"
+    rm -f "$err"
+    vm_ssh_config "$id" || return 255
+    ssh -F "$R/ssh/$id" -o ControlMaster=no -o ControlPath=none "$id" "$@"
+    return
+  fi
+  rm -f "$err"
+  return "$status"
 }
 
 # vm_rsync ID ARGS...: rsync over the VM's ssh connection; owners and groups are the VM user's.
@@ -684,7 +724,7 @@ vm_resume() {
 # as the guards do (validation's parts and the bisection's probes alike, part_lanes): a lane count that followed the VM's
 # free memory would make runs incomparable.
 FULL_LANES=8
-part_lanes() { case $1 in files-* | full-pss-*) echo "$FULL_LANES" ;; *) echo 1 ;; esac; }
+part_lanes() { case $1 in files-* | full-memory-*) echo "$FULL_LANES" ;; *) echo 1 ;; esac; }
 
 # pool ROLE: the VMs of ROLE, one per line.
 pool() { awk -v r="$1" '{for (i = 2; i <= NF; i++) if ($i == r) {print $1; next}}' "$R/pool.tsv"; }
@@ -717,6 +757,18 @@ writer_waiting() {
     priority_waiting "writer-$role" && return 0
   done
   return 1
+}
+
+# vm_perf: vm-perf.sh on every running leap VM (the pool's, the workers' own, the kernel team's), so that one resumed
+# onto a newer kernel has perf for it within minutes.
+vm_perf() {
+  local running id
+  running=$(bo list | jq -r '.sandboxes[] | select(.state == "idle" or .state == "ready" or .state == "running") | .id') || return 0
+  for id in $( { awk '$1 ~ /^bx_/ {print $1}' "$R/pool.tsv"; awk -F'\t' '{print $1}' "$VMS"; cat "$IDLE_STOP"; } | sort -u); do
+    grep -qx "$id" <<< "$running" || continue
+    { [ -s "$R/ssh/$id" ] || vm_ssh_config "$id" > /dev/null; } && vm_ssh_for 600 "$id" bash -s < "$REMOTE_DIR/vm-perf.sh" &
+  done
+  wait
 }
 
 # stateless_reap: delete each ephemeral VM of the CI and the nightlies (stateless-run.sh's, named leap-ci-…-PID and
@@ -987,20 +1039,16 @@ sync_shared() {
   echo "$synced" > "$R/shared/$id"
 }
 
-# sync_packages ID PROJECT: the Lake project PROJECT's dependencies (.lake/packages, builds included) on the VM as on
-# the host, when their manifest or top-level entries changed since the last sync; nothing for a checkout without them. Files equal to another checkout's
-# copy on the VM are hard-linked from it instead of sent.
-sync_packages() {
-  local id=$1 project=$2 sig key other
-  [ -d "$project/.lake/packages" ] || return 0
-  sig=$( { cat "$project/lake-manifest.json"; find "$project/.lake/packages" -maxdepth 3 -printf '%p %T@\n' | sort; } | sha256sum | cut -c1-16)
-  key=$(echo "$project" | sha256sum | cut -c1-16)
-  [ "$(cat "$R/shared/$id-$key" 2>/dev/null)" = "$sig" ] && return 0
-  say "syncing $project/.lake/packages to $id"
-  other=$(vm_ssh "$id" "ls -d /home/agent/kp-wt/*/kernel/verification/aeneas/lean/.lake/packages 2>/dev/null | grep -vx '$project/.lake/packages' | head -1" || true)
-  vm_ssh "$id" "mkdir -p '$project/.lake'"
-  vm_rsync "$id" -aH --delete ${other:+--link-dest="$other/"} "$project/.lake/packages/" "$id:$project/.lake/packages/"
-  echo "$sig" > "$R/shared/$id-$key"
+# vm_push ID REPO SHA REF: commit SHA of REPO pushed to ref REF of the VM's clone. A push whose connection drops (the
+# VM's receive-pack ends mid-stream: "unexpected disconnect while reading sideband packet") is tried again, three
+# times in all: a session's VM, minutes of setup in, would otherwise be lost to one dropped connection.
+vm_push() {
+  local id=$1 repo=$2 sha=$3 ref=$4 i
+  for i in 1 2 3; do
+    GIT_SSH_COMMAND="ssh -F $R/ssh/$id" git -C "$repo" push -q -f "$id:/home/agent/code/leap" "$sha:$ref" && return 0
+    [ "$i" = 3 ] || { say "$id: the push of ${sha:0:12} failed; trying again"; sleep 10; }
+  done
+  return 1
 }
 
 # vm_tree ID REPO SHA TREE TARGET: commit SHA of REPO checked out at TREE on the VM (a worktree of its clone, cleaned),
@@ -1010,7 +1058,7 @@ vm_tree() {
   local id=$1 repo=$2 sha=$3 tree=$4 target=$5 ref
   ref=refs/remote-run/$(basename "$tree")
   sha=$(git -C "$repo" rev-parse --verify "$sha^{commit}") || return 1
-  GIT_SSH_COMMAND="ssh -F $R/ssh/$id" git -C "$repo" push -q -f "$id:/home/agent/code/leap" "$sha:$ref" || return 1
+  vm_push "$id" "$repo" "$sha" "$ref" || return 1
   vm_ssh "$id" bash -s -- "$tree" "$ref" "$target" "$sha" <<'SH'
 set -euo pipefail
 tree=$1 ref=$2 target=$3 sha=$4
@@ -1396,51 +1444,34 @@ budget_warn() {
   fi
 }
 
-# kernel_verify_build ID PROJECT: on kernel VM ID, Lake's artifact cache and the Lake project PROJECT's build outputs
-# checked once after each boot or disk restore of the VM (Boat restores bring back memory, so the boot id stays; the
-# lazy disk's boot-epoch marks each restore). Lake hard-links artifacts into the builds, and a restore does not keep
-# hard links: it left cache files with the content of another version of the build file they had been linked to,
-# under the old name, which Lake then served. So every artifact whose content does not hash to its name is removed
-# (Lake builds what it was for again), and every build output whose content does not hash to its .hash is removed with
-# its module's other outputs and trace (lake-hashes.lean checks both, with Lake's hash, run by the pinned toolchain's
-# lean). Each check runs whole before anything is removed or marked: a check that fails marks nothing and fails the
-# job's preparation. A marker holds the restore it covers and the toolchain that checked it.
-kernel_verify_build() {
-  local id=$1 project=$2 r
+# kernel_verify_cache ID: on kernel VM ID, Lake's artifact cache (~/rk-lake, which kernel Lake builds such as
+# kernel/verification/six-roots read) checked once after each boot or disk restore of the VM (Boat restores bring back
+# memory, so the boot id stays; the lazy disk's boot-epoch marks each restore). Lake hard-links artifacts into the
+# builds, and a restore does not keep hard links: it left cache files with the content of another version of the build
+# file they had been linked to, under the old name, which Lake then served. So every artifact whose content does not
+# hash to its name is removed (Lake builds what it was for again; lake-hashes.lean checks with Lake's hash, run by the
+# pinned toolchain's lean). The check runs whole before anything is removed or marked: a check that fails marks
+# nothing and fails the job's preparation. A marker holds the restore it covers and the toolchain that checked it.
+kernel_verify_cache() {
+  local id=$1 bad
   vm_rsync "$id" "$REMOTE_DIR/lake-hashes.lean" "$id:/home/agent/.local/lake-hashes.lean" ||
     { say "$id: could not copy lake-hashes.lean for the cache check"; return 1; }
-  r=$(vm_ssh "$id" bash -s -- "$project" "$LEAN_ELAN" <<'SH'
+  bad=$(vm_ssh "$id" bash -s -- "$LEAN_ELAN" <<'SH'
 set -o pipefail
-p=$1 elan=$2 A=/home/agent/rk-lake/artifacts
+elan=$1 A=/home/agent/rk-lake/artifacts
 lean=/home/agent/.elan/toolchains/$elan/bin/lean
 [ -n "$elan" ] && [ -x "$lean" ] || { echo "no lean at $lean" >&2; exit 1; }
-check() { "$lean" --run /home/agent/.local/lake-hashes.lean "$@"; }
 restore="$(cat /proc/sys/kernel/random/boot_id) $(stat -c %Y /var/lib/ascii-lazy/boot-epoch 2>/dev/null) $elan"
-bad=0 outs=0
+bad=0
 if [ -d $A ] && [ "$(cat $A/../.remote-verified 2>/dev/null)" != "$restore" ]; then
-  stale=$(check artifacts $A) || { echo "the artifact check failed" >&2; exit 1; }
+  stale=$("$lean" --run /home/agent/.local/lake-hashes.lean artifacts $A) || { echo "the artifact check failed" >&2; exit 1; }
   while IFS= read -r a; do [ -z "$a" ] || { rm -f "$a"; bad=$((bad + 1)); }; done <<< "$stale"
   echo "$restore" > $A/../.remote-verified
 fi
-m=$p/.lake/.remote-verified
-if [ -d $p/.lake/build ] && [ "$(cat $m 2>/dev/null)" != "$restore" ]; then
-  stale=$(check outputs $p/.lake/build) || { echo "the build output check failed" >&2; exit 1; }
-  while IFS= read -r o; do
-    [ -n "$o" ] || continue
-    rel=${o#$p/.lake/build/}
-    case $rel in ir/*) stem=$p/.lake/build/lib/lean/${rel#ir/} ;; *) stem=$p/.lake/build/$rel ;; esac
-    stem=${stem%.*}
-    rm -f "$o" "$o.hash" "$stem".{olean,olean.hash,ilean,ilean.hash,trace} "${stem/\/lib\/lean\//\/ir\/}".{c,c.hash}
-    outs=$((outs + 1))
-  done <<< "$stale"
-fi
-[ ! -d $p/.lake ] || echo "$restore" > $m
-echo "$bad $outs"
+echo "$bad"
 SH
-) || { say "$id: checking the kernel cache and $project's build outputs against their hashes failed"; return 1; }
-  read -r bad outs <<< "$r"
+) || { say "$id: checking the kernel's Lake artifact cache against its names failed"; return 1; }
   [ "$bad" = 0 ] || say "$id: removed $bad cache artifacts whose content does not match their names"
-  [ "$outs" = 0 ] || say "$id: removed $outs build outputs of $project that differ from their .hash; Lake builds them again"
 }
 
 # job_state STATE: a submitted job's state (remote-job), when this remote-run runs one (REMOTE_JOB).

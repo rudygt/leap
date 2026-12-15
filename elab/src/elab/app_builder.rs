@@ -18,6 +18,12 @@ pub(in crate::elab) struct Built {
     pub from: Vec<Option<usize>>,
 }
 
+/// A failed application keeps the bindings needed by the diagnostic across depth rollback.
+pub(in crate::elab) enum Outcome {
+    Application(Built),
+    Mismatch(Expr, Expr, Box<crate::meta::projection::DiagnosticContext>),
+}
+
 impl<C: Core> Elab<C> {
     /// `mk_app_m_of` of the constant named `c`.
     pub(in crate::elab) fn mk_app_m(&mut self, c: &str, xs: &[Expr]) -> R<Expr> {
@@ -27,13 +33,18 @@ impl<C: Core> Elab<C> {
 
     /// Lean's `mkAppM c xs`.
     pub(in crate::elab) fn mk_app_m_of(&mut self, c: Name, xs: &[Expr]) -> R<Expr> {
-        let b = self.mk_app_m_built(c, xs)?;
-        Ok(self.m.st().apps(b.head, &b.args))
+        self.with_new_mctx_depth(|me| {
+            let (f, t) = me.app_builder_const(c)?;
+            match me.mk_app_m_args(f, t, xs)? {
+                Outcome::Application(b) => Ok(me.m.st().apps(b.head, &b.args)),
+                Outcome::Mismatch(f, x, _) => me.throw_builder_mismatch(f, x),
+            }
+        })
     }
 
     /// Lean's `mkAppM c xs` in parts, under a new metavariable context depth (`withNewMCtxDepth`): the
     /// metavariables of `xs` stay as they are.
-    pub(in crate::elab) fn mk_app_m_built(&mut self, c: Name, xs: &[Expr]) -> R<Built> {
+    pub(in crate::elab) fn mk_app_m_built(&mut self, c: Name, xs: &[Expr]) -> R<Outcome> {
         self.with_new_mctx_depth(|me| {
             let (f, t) = me.app_builder_const(c)?;
             me.mk_app_m_args(f, t, xs)
@@ -91,19 +102,24 @@ impl<C: Core> Elab<C> {
 
     fn app_builder_mismatch<T>(&mut self, f: Expr, args: &[Expr], x: Expr) -> R<T> {
         let fa = self.m.st().apps(f, args);
-        let args = vec![self.m.instantiate_mvars(fa), self.m.instantiate_mvars(x)];
+        let (f, x) = (self.m.instantiate_mvars(fa), self.m.instantiate_mvars(x));
+        self.throw_builder_mismatch(f, x)
+    }
+
+    fn throw_builder_mismatch<T>(&mut self, f: Expr, x: Expr) -> R<T> {
+        let args = vec![f, x];
         let msg = Msg::Throw { lean: LeanThrow::AppTypeMismatch, args };
         Err(Ex::error(self.structured_message("Application type mismatch".into(), msg)))
     }
 
     /// Lean's `mkAppM' f xs` in parts: `mkAppM` of the term `f`, whose type is inferred before the new depth.
-    pub(in crate::elab) fn mk_app_m_term_built(&mut self, f: Expr, xs: &[Expr]) -> R<Built> {
+    pub(in crate::elab) fn mk_app_m_term_built(&mut self, f: Expr, xs: &[Expr]) -> R<Outcome> {
         let t = self.m.infer(f)?;
         self.with_new_mctx_depth(|me| me.mk_app_m_args(f, t, xs))
     }
 
     /// `mkAppMArgs`: the binders of `f`'s type `t` taken in order until every explicit argument is placed.
-    fn mk_app_m_args(&mut self, f: Expr, t: Expr, xs: &[Expr]) -> R<Built> {
+    fn mk_app_m_args(&mut self, f: Expr, t: Expr, xs: &[Expr]) -> R<Outcome> {
         let mut t = t;
         let mut args = Vec::new();
         let mut from = Vec::new();
@@ -136,7 +152,11 @@ impl<C: Core> Elab<C> {
                     let xt = self.m.infer(x)?;
                     let at_least = self.m.transparency().max(Transparency::Default);
                     if !self.m.with_transparency(at_least, |m| m.is_def_eq(d, xt))? {
-                        return self.app_builder_mismatch(f, &args, x);
+                        let fa = self.m.st().apps(f, &args);
+                        let (fa, x) = (self.m.instantiate_mvars(fa), self.m.instantiate_mvars(x));
+                        let reader = self.m.diagnostic_reader();
+                        let ctx = self.m.project_diagnostic(&reader, &[fa, x]);
+                        return Ok(Outcome::Mismatch(fa, x, Box::new(ctx)));
                     }
                     i += 1;
                     x
@@ -147,7 +167,7 @@ impl<C: Core> Elab<C> {
             t = self.m.st().instantiate1(b, a);
         }
         let (head, args) = self.app_builder_final("mkAppM", f, args, insts)?;
-        Ok(Built { head, args, from })
+        Ok(Outcome::Application(Built { head, args, from }))
     }
 
     fn app_builder_final(&mut self, method: &str, f: Expr, args: Vec<Expr>, insts: Vec<Expr>) -> R<(Expr, Vec<Expr>)> {

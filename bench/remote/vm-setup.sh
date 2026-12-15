@@ -76,6 +76,15 @@ for p in lake lean leanc leanchecker leanmake leanpkg; do [ -e $H/.elan/bin/$p ]
 if [ ! -x $H/.cargo/bin/rustup ]; then
   curl -sSf https://sh.rustup.rs | sh -s -- -y -q --default-toolchain 1.100.0 --component llvm-tools --no-modify-path
 fi
+# Boat's own services (the fanotify watchers that feed its incremental snapshots, ariana-fswatch*, and its other
+# ascii-* helpers but the agent that carries commands) keep running, which stop and resume need, on CPUs 8-15 of a
+# 16-CPU VM: the measured builds run on CPUs 0-7, where the watchers took about 3% of the CPU time of a cold Veil build.
+# A runtime property, applied without a restart, so that no watcher loses track of a change; every setup sets it again.
+if [ "$(nproc)" -ge 16 ]; then
+  for u in $(systemctl list-units --all --no-pager --plain --type=service | grep -oE '^(ariana|ascii)[^ ]*\.service' | grep -vx 'ascii-agent\.service'); do
+    sudo systemctl set-property --runtime "$u" AllowedCPUs=8-15 || true
+  done
+fi
 # The clone remote-run, probes and sessions push revisions into: one made shallow (the saved snapshot's) takes a push
 # that moves its shallow boundary.
 [ ! -d $H/code/leap/.git ] || git -C $H/code/leap config receive.shallowUpdate true
@@ -201,8 +210,8 @@ PY
 # Disk: a job needs room (FLOOR, lib.sh's lease_min_gb: a validation lane's builds and parts take about 25 GB, a
 # shared VM's slot less). Below TARGET free (45 GB, or FLOOR where a lease needs more), what is made again when missing
 # goes, least recently used first, until TARGET is free (a large VM's shared data, toolchains and system leave about 50);
-# what was used in the last six hours goes only while below FLOOR. On a kernel VM first Lake's cache artifacts outside the host's
-# working set (rk-lake/.keep, from rk-keep.py, and the kernel worktrees' builds). The candidates: kernel base files (the
+# what was used in the last six hours goes only while below FLOOR. On a kernel VM first Lake's cache artifacts no build
+# wrote in the last six hours (rk-lake). The candidates: kernel base files (the
 # gate rebuilds a missing one), leap-elab's cache files (~/.cache/leap; its native objects last, since everything else in
 # it is made from them in seconds, and their compilation takes minutes), the build directories of the clone's
 # worktrees (cargo's target directories and Lake's builds outside .lake/packages; the checkouts stay),
@@ -219,14 +228,8 @@ find $H/.cache/leap/term-index -maxdepth 1 -type f -mmin +20 -exec cmp -s -n 8 {
 rm -f $magic
 # Not while another slot's job runs: its build reads cache artifacts nothing pins yet.
 if [ "$(free_gb)" -lt $TARGET ] && [ -d $H/rk-lake/artifacts ] && [ "${BUSY:-0}" != 1 ]; then
-  (
-    set +e
-    keep=$(mktemp)
-    { cat $H/rk-lake/.keep 2>/dev/null; find $H/kp-wt/*/kernel/verification/aeneas/lean/.lake -name '*.hash' -exec cat {} + 2>/dev/null | fold -w 16; } | sort -u > $keep
-    # Artifacts a build wrote in the last six hours stay: it may be running.
-    cd $H/rk-lake/artifacts && find . -maxdepth 1 -type f -mmin +360 -printf '%f\n' | awk -F. 'NR == FNR {k[$1]; next} !($1 in k)' $keep - | xargs -r rm -f
-    rm -f $keep
-  ) || true
+  # Artifacts a build wrote in the last six hours stay: it may be running.
+  find $H/rk-lake/artifacts -maxdepth 1 -type f -mmin +360 -delete 2> /dev/null || true
 fi
 [ "$(free_gb)" -ge $TARGET ] || TARGET=$TARGET SHARED_ROOTS=${SHARED_ROOTS:-} python3 - <<'EOF' || true
 import glob, os, shutil, subprocess, time

@@ -228,8 +228,10 @@ pub struct Store {
     /// Roots that currently have at least one alias, mapped to a lower bound on `Expr.0` for any node containing
     /// that root or any of its aliases.
     pub aliased_roots: rustc_hash::FxHashMap<u32, u32>,
-    /// Monotonic version incremented whenever `fvar_alias` changes.
+    /// Monotonic version incremented whenever `aliased_roots` gains a key or lowers an entry's bound.
     pub fvar_alias_ver: u64,
+    /// Append-only log of `(fvar_alias_ver, root)` events (`root == 0` forces full recomputation) for O(1) ancestor cache validation.
+    pub aliased_root_events: Vec<(u64, u32)>,
 }
 
 impl Store {
@@ -259,14 +261,24 @@ impl Store {
         let e_root = self.ex.find_fvar(root).map_or(next, |e| e.0);
         let e_alias = self.ex.find_fvar(alias).map_or(next, |e| e.0);
         let lo = e_root.min(e_alias);
-        self.aliased_roots.entry(root).and_modify(|m| *m = (*m).min(lo)).or_insert(lo);
-        self.fvar_alias_ver = self.fvar_alias_ver.wrapping_add(1);
+        let changed = match self.aliased_roots.entry(root) {
+            std::collections::hash_map::Entry::Vacant(v) => { v.insert(lo); true }
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                if lo < *o.get() { *o.get_mut() = lo; true } else { false }
+            }
+        };
+        if changed {
+            self.fvar_alias_ver = self.fvar_alias_ver.wrapping_add(1);
+            let ev_root = if root <= alias { root } else { 0 };
+            self.aliased_root_events.push((self.fvar_alias_ver, ev_root));
+        }
     }
     /// Clear all free-variable aliases and their root bounds.
     pub fn clear_fvar_aliases(&mut self) {
         if !self.fvar_alias.is_empty() {
             crate::shared::clear_map(&mut self.fvar_alias);
             crate::shared::clear_map(&mut self.aliased_roots);
+            self.aliased_root_events.clear();
             self.fvar_alias_ver = self.fvar_alias_ver.wrapping_add(1);
         }
     }
@@ -294,7 +306,7 @@ impl Store {
     /// A store with no names, levels or terms beyond the ones every store has.
     pub fn empty() -> Store {
         let ex = crate::expr::Exprs::new(crate::expr::Base::default(), Vec::new(), Vec::new(), Vec::new());
-        Store { names: crate::name::Names::new(), lv: crate::level::LevelStore::new(), ex, pool: Default::default(), fvar_alias: Default::default(), aliased_roots: Default::default(), fvar_alias_ver: 0 }
+        Store { names: crate::name::Names::new(), lv: crate::level::LevelStore::new(), ex, pool: Default::default(), fvar_alias: Default::default(), aliased_roots: Default::default(), fvar_alias_ver: 0, aliased_root_events: Vec::new() }
     }
 }
 
@@ -581,6 +593,8 @@ pub(crate) struct Walk {
 const ZYGOTE_CONST_BASE: usize = 0x5c00_0000_0000;
 const ZYGOTE_CONST_CAP: usize = 16 << 30;
 
+static ZYGOTE_CONST_ARENA: OnceLock<std::sync::Mutex<Result<lean_rt::region::RegionArena, ()>>> = OnceLock::new();
+
 fn zygote_const_append(file: &std::fs::File, offset: usize, len: usize) -> Option<&'static [u8]> {
     if crate::build::recovery::in_lane()
         || !crate::elab::lean_meta::is_multi_module_build()
@@ -588,8 +602,7 @@ fn zygote_const_append(file: &std::fs::File, offset: usize, len: usize) -> Optio
     {
         return None;
     }
-    static ARENA: OnceLock<std::sync::Mutex<Result<lean_rt::region::RegionArena, ()>>> = OnceLock::new();
-    let mu = ARENA.get_or_init(|| {
+    let mu = ZYGOTE_CONST_ARENA.get_or_init(|| {
         let dir = crate::elab::lean_meta::cache_dir().join("region-packs");
         std::sync::Mutex::new(lean_rt::region::RegionArena::open_bytes(&dir, ZYGOTE_CONST_BASE, ZYGOTE_CONST_CAP)
             .map_err(|e| eprintln!("zygote constant pack: not opened, each process maps the build's constants itself: {e}")))
@@ -600,6 +613,20 @@ fn zygote_const_append(file: &std::fs::File, offset: usize, len: usize) -> Optio
         eprintln!("zygote constant pack: a section not appended, each process maps it itself: {e}");
         None
     })
+}
+
+/// Prevent a forked worker that did not inherit an open constant pack arena from creating a
+/// fresh per-worker unlinked pack file; an inherited arena already refuses child appends by
+/// owner PID in [`lean_rt::region::RegionArena::append_bytes`].
+pub(crate) fn after_fork() {
+    let _ = ZYGOTE_CONST_ARENA.set(std::sync::Mutex::new(Err(())));
+}
+
+fn zygote_const_used_range() -> Option<lean_rt::region::RegionRange> {
+    let mu = ZYGOTE_CONST_ARENA.get()?;
+    let guard = mu.lock().ok()?;
+    let Ok(arena) = guard.as_ref() else { return None };
+    arena.used_range()
 }
 
 enum MappedSlice {
@@ -724,11 +751,18 @@ impl MappedModule {
 
     /// Release clean mapped `Section::Constants` pages from this process's page tables (`MADV_DONTNEED`).
     pub(crate) fn release_pages(&self) {
+        self.release_pages_filtered(false);
+    }
+
+    fn release_pages_filtered(&self, skip_arena: bool) {
         let slice = match &self.backing {
             MappedBacking::Eager(s) => Some(s),
             MappedBacking::Deferred { slice, .. } => slice.get(),
         };
         if let Some(s) = slice {
+            if skip_arena && matches!(s, MappedSlice::Arena(_)) {
+                return;
+            }
             s.release_pages();
         }
     }
@@ -1638,8 +1672,14 @@ impl Env {
     }
     /// Release clean file-backed `Section::Constants` pages across all mapped modules from this process's page tables.
     pub(crate) fn release_mapped_pages(&self) {
+        let swept_arena = if let Some(range) = zygote_const_used_range() {
+            range.release_pages();
+            true
+        } else {
+            false
+        };
         for m in &self.mapped {
-            m.release_pages();
+            m.release_pages_filtered(swept_arena);
         }
     }
     /// The constant at mapped `(module, row)` without its type or value, with its value's node, decoded for one read and
@@ -1941,7 +1981,7 @@ pub fn load_prefix(dir: &Path, bounds: &[u32; 8]) -> (Store, Vec<Const>) {
     ex.base_limits = [names as u32, levels as u32, lists as u32, nbig as u32, nstr as u32];
     let mut r = R(const_records(dir), 0);
     let consts = (0..nconsts).map(|_| read_const::<true>(&mut r)).collect();
-    (Store { names: Names::map_prefix(dir, names, syms), lv, ex, pool: MapPool::default(), fvar_alias: Default::default(), aliased_roots: Default::default(), fvar_alias_ver: 0 }, consts)
+    (Store { names: Names::map_prefix(dir, names, syms), lv, ex, pool: MapPool::default(), fvar_alias: Default::default(), aliased_roots: Default::default(), fvar_alias_ver: 0, aliased_root_events: Vec::new() }, consts)
 }
 
 /// The term table of the snapshot in `dir` as it was after its first `nodes` terms: its table, from which the later
@@ -2340,7 +2380,7 @@ pub fn load_in(dir: &Path, artifacts_dir: Option<&Path>) -> (Store, Env, u64) {
         structural: read_structural(dir).expect("structural.bin").into(), wf_lazy,
         structural_lazy, lane_decoded: None, lane_memos: None, lane_wf: None, lane_structural: None, revisions: MapVec::default(),
         revision: 0, last_walk: None, repeated: Default::default(), kernel_only: Default::default() };
-    (Store { names, lv, ex, pool: MapPool::default(), fvar_alias: Default::default(), aliased_roots: Default::default(), fvar_alias_ver: 0 }, env, stamp)
+    (Store { names, lv, ex, pool: MapPool::default(), fvar_alias: Default::default(), aliased_roots: Default::default(), fvar_alias_ver: 0, aliased_root_events: Vec::new() }, env, stamp)
 }
 
 /// Recompute the hashes of a snapshot's nodes and its index (after a change of `hash_node`).

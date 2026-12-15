@@ -14,7 +14,7 @@
 # drain. rerun SHA (below): audit a tip with a verdict again.
 # drain: the queued tips one at a time, newest first among those not asked for by name (the others it supersedes get
 # index.tsv's exit `superseded` and a meta.json naming the tip that superseded them, and no event), each `kernel/verification/audit/run.sh OUT PREV` at that commit, from the
-# worktree ~/kp-wt/kernel-audit (a kernel checkout, so remote-run runs it on the audit VM, warm from tip to tip), with
+# worktree ~/code/leap-kernel-worktrees/kernel-audit (a kernel checkout, so remote-run runs it on the audit VM, warm from tip to tip), with
 # OUT ~/code/leap-scratch/kernel-audit/SHA and PREV the OUT of the last audited tip that wrote both inventories (or nothing). A tip whose
 # audit inputs (the paths its kernel/verification/audit/inputs.txt lists, as git's tree entries) match an audited tip's
 # and that wrote both inventories takes that audit's result instead of running again (OUT/meta.json's reusedFrom), with its contracts.diff and
@@ -32,7 +32,7 @@ source "$(dirname "$(readlink -f "$0")")/lib.sh"
 repo=$(cd "$REMOTE_DIR/../.." && pwd)
 A=$R/kernel-audit
 results=$HOME/code/leap-scratch/kernel-audit
-tree=$HOME/kp-wt/kernel-audit
+tree=$HOME/code/leap-kernel-worktrees/kernel-audit
 branch=origin/kernel-metatheory
 mkdir -p "$A" "$results"
 

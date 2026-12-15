@@ -85,7 +85,7 @@ vm=$(boat new --type xlarge --name "leap-ci-base-build-$$" --json | jq -r 'selec
 vm_ssh_config "$vm" || { echo "stateless-base: no ssh to $vm" >&2; exit 1; }
 
 echo "stateless-base: running vm-setup.sh on $vm"
-vm_ssh "$vm" "LEAN_TOOLCHAIN=$LEAN_TOOLCHAIN LEAN_ELAN=$LEAN_ELAN LEAN_TOOLCHAINS='$LEAN_TOOLCHAINS' bash -s" < "$HERE/../remote/vm-setup.sh"
+vm_ssh "$vm" "LEAN_TOOLCHAIN=$LEAN_TOOLCHAIN LEAN_ELAN=$LEAN_ELAN LEAN_TOOLCHAINS='$LEAN_TOOLCHAINS' bash -s" < <(cat "$HERE/../remote/vm-perf.sh" "$HERE/../remote/vm-setup.sh")
 
 echo "stateless-base: cloning origin/main into /home/agent/land"
 vm_ssh "$vm" 'set -euo pipefail
@@ -136,7 +136,7 @@ rm -f "$new_objs"
 
 # The pool's native objects of the last three days into the base, outside ~/.cache; base.native marks when.
 touch "$STATE/base.native.tmp"
-(cd "$NATIVE_OBJECTS" && find . -maxdepth 1 -name '*.o' \( -atime -3 -o -mtime -3 \) -printf '%f\n' | tar -cf - -T - | zstd -T4 -1 -q) |
+native_tar \( -atime -3 -o -mtime -3 \) | zstd -T4 -1 -q |
   vm_ssh_stream "$vm" 'mkdir -p /home/agent/leap-native && zstd -d -T4 | tar -xf - -C /home/agent/leap-native'
 vm_ssh "$vm" 'set -euo pipefail
   . /home/agent/.remote-env
