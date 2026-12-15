@@ -95,7 +95,7 @@ derive_transfer_source Leap.Host.Transfer.FixedInputReplay.unpack_src
 
 derive_transfer_source Leap.Host.Transfer.error.Diagnostic.attach_loop1_src
   from Leap.Host.Twin.Body.Kernel.error.Diagnostic.attach_loop1
-  with "10.0.0.0" "10.0.1.0" "10.0.2.0" "10.0.4.0" "10.0.5.0"
+  with "11.0.0.0" "11.0.1.0" "11.0.2.0" "11.0.4.0" "11.0.5.0"
 
 derive_transfer_source Leap.Host.Transfer.inductive.constructor_field_origins_src
   from Leap.Host.Twin.Body.Kernel.inductive.constructor_field_origins
