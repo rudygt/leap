@@ -1049,8 +1049,9 @@ inductive error.Presentation where
   error.Presentation
 
 /-- [leap_kernel::error::Details]
-    Source: 'src/error.rs', lines 198:0-204:1 -/
+    Source: 'src/error.rs', lines 198:0-205:1 -/
 structure error.Details where
+  remaining : Option Std.U64
   exception : error.KernelException
   presentation : error.Presentation
   contexts : alloc.vec.Vec String
@@ -1058,7 +1059,7 @@ structure error.Details where
   provisional_constants : alloc.vec.Vec declaration.Signature
 
 /-- [leap_kernel::error::Diagnostic]
-    Source: 'src/error.rs', lines 206:0-206:36
+    Source: 'src/error.rs', lines 207:0-207:36
     Visibility: public -/
 @[reducible]
 def error.Diagnostic := error.Details
@@ -1494,7 +1495,7 @@ inductive scope_backend.NodeView where
 | Str : scope_backend.NodeView
 
 /-- [leap_kernel::error::Importer]
-    Source: 'src/error.rs', lines 454:0-459:1 -/
+    Source: 'src/error.rs', lines 464:0-469:1 -/
 structure error.Importer where
   source : term.Terms
   target : term.Terms
@@ -2417,12 +2418,12 @@ def nbe.diagnostic.diagnostic_expr.closure := Std.U32
 def nbe.diagnostic.Engine.diagnostic_context.closure := nbe.Engine
 
 /-- [leap_kernel::error::{leap_kernel::error::Diagnostic}::attach::{closure}]
-    Source: 'src/error.rs', lines 293:46-293:72 -/
+    Source: 'src/error.rs', lines 295:46-295:72 -/
 @[reducible]
 def error.Diagnostic.attach.closure := env.Environment
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::infer_sort::{closure}]
-    Source: 'src/check.rs', lines 344:45-350:9 -/
+    Source: 'src/check.rs', lines 346:45-352:9 -/
 def check.Checker.infer_sort.closure := nbe.Engine × Std.U32
 
 /-- [leap_kernel::inductive::Gadgets]
@@ -2432,7 +2433,7 @@ structure inductive.Gadgets where
   binary : Array (Option Std.U32) 2#usize
 
 /-- [leap_kernel::check::Checker]
-    Source: 'src/check.rs', lines 157:0-165:1 -/
+    Source: 'src/check.rs', lines 159:0-167:1 -/
 structure check.Checker where
   en : nbe.Engine
   gadgets : Option inductive.Gadgets
@@ -2778,12 +2779,12 @@ def inductive.Gadgets.find.closure :=
   env.Environment × synthetic.Context × term.Terms
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::is_whnf::{closure}]
-    Source: 'src/check.rs', lines 450:37-450:57 -/
+    Source: 'src/check.rs', lines 452:37-452:57 -/
 @[reducible]
 def check.Checker.is_whnf.closure := Unit
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::is_whnf::{closure#1}]
-    Source: 'src/check.rs', lines 438:56-438:67 -/
+    Source: 'src/check.rs', lines 440:56-440:67 -/
 @[reducible]
 def check.Checker.is_whnf.closure_1 := Unit
 
@@ -3804,7 +3805,7 @@ structure parse.Progress where
   budget : parse.CheckingBudget
 
 /-- [leap_kernel::check::check_typed::{closure}]
-    Source: 'src/check.rs', lines 86:17-86:71 -/
+    Source: 'src/check.rs', lines 88:17-88:71 -/
 def check.check_typed.closure := nbe.Engine × env.Decl
 
 /-- [leap_kernel::parse::StoreAction]
@@ -3985,7 +3986,7 @@ def storage.Base.share.closure (_ : Type _) := Unit
 def storage.Base.seal.closure (_ : Type _) := Unit
 
 /-- [leap_kernel::error::{leap_kernel::error::Storage}::show::{closure}]
-    Source: 'src/error.rs', lines 437:18-437:45 -/
+    Source: 'src/error.rs', lines 447:18-447:45 -/
 def error.Storage.show.closure := error.Storage × Std.Usize
 
 /-- [leap_kernel::flat::writer::Writer]

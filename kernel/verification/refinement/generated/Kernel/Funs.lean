@@ -6790,7 +6790,7 @@ def scope_backend.Storage.unpack
   scope_backend.Storage.unpack_packed self pn
 
 /-- [leap_kernel::error::{leap_kernel::error::Importer<'_0>}::level]: loop 0:
-    Source: 'src/error.rs', lines 463:8-488:9 -/
+    Source: 'src/error.rs', lines 473:8-498:9 -/
 @[rust_loop]
 def error.Importer.level_loop
   (ret : alloc.vec.Vec (Std.U32 × Bool)) (i : error.Importer) :
@@ -6899,7 +6899,7 @@ def error.Importer.level_loop
 partial_fixpoint monotonicity by kernel_monotonicity
 
 /-- [leap_kernel::error::{leap_kernel::error::Importer<'_0>}::level]:
-    Source: 'src/error.rs', lines 461:4-490:5 -/
+    Source: 'src/error.rs', lines 471:4-500:5 -/
 def error.Importer.level
   (self : error.Importer) (root : Std.U32) :
   Result (Std.U32 × error.Importer)
@@ -6917,7 +6917,7 @@ def error.Importer.level
   _root_.Aeneas.Std.Result.ok (i1, i)
 
 /-- [leap_kernel::error::{leap_kernel::error::Importer<'_0>}::expr]: loop 1:
-    Source: 'src/error.rs', lines 519:20-521:21 -/
+    Source: 'src/error.rs', lines 529:20-531:21 -/
 @[rust_loop]
 def error.Importer.expr_loop0_loop0
   (iter : core.slice.iter.Iter Std.U32) (self : error.Importer)
@@ -6938,7 +6938,7 @@ def error.Importer.expr_loop0_loop0
 partial_fixpoint monotonicity by kernel_monotonicity
 
 /-- [leap_kernel::error::{leap_kernel::error::Importer<'_0>}::expr]: loop 0:
-    Source: 'src/error.rs', lines 493:8-536:9 -/
+    Source: 'src/error.rs', lines 503:8-546:9 -/
 @[rust_loop]
 def error.Importer.expr_loop0
   (ret : alloc.vec.Vec (Std.U32 × Bool)) (i : error.Importer) (root : Std.U32)
@@ -7146,7 +7146,7 @@ def error.Importer.expr_loop0
 partial_fixpoint monotonicity by kernel_monotonicity
 
 /-- [leap_kernel::error::{leap_kernel::error::Importer<'_0>}::expr]:
-    Source: 'src/error.rs', lines 491:4-538:5 -/
+    Source: 'src/error.rs', lines 501:4-548:5 -/
 def error.Importer.expr
   (self : error.Importer) (root : Std.U32) :
   Result (Std.U32 × error.Importer)
@@ -7164,7 +7164,7 @@ def error.Importer.expr
   _root_.Aeneas.Std.Result.ok (i1, i)
 
 /-- [leap_kernel::error::{leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>}::diagnostic_mut]:
-    Source: 'src/error.rs', lines 331:4-335:5 -/
+    Source: 'src/error.rs', lines 341:4-345:5 -/
 def error.ErrorDiagnostic.diagnostic_mut
   (self : error_ast.Error error.Diagnostic) :
   Result (error.Diagnostic × (error.Diagnostic → error_ast.Error
@@ -7603,7 +7603,7 @@ def declaration.Signature.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [leap_kernel::error::{leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>}::import]: loop 0:
-    Source: 'src/error.rs', lines 379:12-383:13 -/
+    Source: 'src/error.rs', lines 389:12-393:13 -/
 @[rust_loop]
 def error.ErrorDiagnostic.import_loop
   (v : alloc.vec.Vec declaration.Signature) (importer : error.Importer)
@@ -7627,7 +7627,7 @@ def error.ErrorDiagnostic.import_loop
 partial_fixpoint monotonicity by kernel_monotonicity
 
 /-- [leap_kernel::error::{leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>}::import]:
-    Source: 'src/error.rs', lines 366:4-386:5 -/
+    Source: 'src/error.rs', lines 376:4-396:5 -/
 def error.ErrorDiagnostic.import
   (self : error_ast.Error error.Diagnostic) (terms : term.Terms) :
   Result ((error_ast.Error error.Diagnostic) × term.Terms)
@@ -7986,13 +7986,14 @@ def alloc.sync.ArcStr.Insts.Leap_kernelStoragePageRecord : storage.PageRecord
 }
 
 /-- [leap_kernel::error::{leap_kernel::error::Diagnostic}::new]:
-    Source: 'src/error.rs', lines 227:4-235:5 -/
+    Source: 'src/error.rs', lines 228:4-237:5 -/
 def error.Diagnostic.new
   (exception : error.KernelException) (presentation : error.Presentation) :
   Result error.Diagnostic
   := do
   _root_.Aeneas.Std.Result.ok
     {
+      remaining := none,
       exception,
       presentation,
       contexts := (alloc.vec.Vec.new String),
@@ -8001,7 +8002,7 @@ def error.Diagnostic.new
     }
 
 /-- [leap_kernel::error::{leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>}::with_presentation]:
-    Source: 'src/error.rs', lines 341:4-346:5 -/
+    Source: 'src/error.rs', lines 351:4-356:5 -/
 def error.ErrorDiagnostic.with_presentation
   (exception : error.KernelException) (presentation : error.Presentation) :
   Result (error_ast.Error error.Diagnostic)
@@ -8010,7 +8011,7 @@ def error.ErrorDiagnostic.with_presentation
   _root_.Aeneas.Std.Result.ok (error_ast.Error.Invalid d)
 
 /-- [leap_kernel::error::{leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>}::structured]:
-    Source: 'src/error.rs', lines 337:4-339:5 -/
+    Source: 'src/error.rs', lines 347:4-349:5 -/
 def error.ErrorDiagnostic.structured
   {T0 : Type _} (coreconvertIntoT0StringInst : core.convert.Into T0 String)
   (exception : error.KernelException) (message : T0) :
@@ -10558,7 +10559,7 @@ def term.Terms.same_structure
   verified_structural.same self.scope a b
 
 /-- [leap_kernel::error::{impl core::convert::From<alloc::string::String> for leap_kernel::error::Diagnostic}::from]:
-    Source: 'src/error.rs', lines 213:4-218:5
+    Source: 'src/error.rs', lines 214:4-219:5
     Visibility: public -/
 def error.Diagnostic.Insts.CoreConvertFromString.from
   (message : String) : Result error.Diagnostic := do
@@ -10567,7 +10568,7 @@ def error.Diagnostic.Insts.CoreConvertFromString.from
     message)
 
 /-- Trait implementation: [leap_kernel::error::{impl core::convert::From<alloc::string::String> for leap_kernel::error::Diagnostic}]
-    Source: 'src/error.rs', lines 212:0-219:1 -/
+    Source: 'src/error.rs', lines 213:0-220:1 -/
 @[reducible]
 def error.Diagnostic.Insts.CoreConvertFromString : core.convert.From
   error.Diagnostic String := {
@@ -10575,7 +10576,7 @@ def error.Diagnostic.Insts.CoreConvertFromString : core.convert.From
 }
 
 /-- [leap_kernel::error::{impl core::convert::From<&'_0 str> for leap_kernel::error::Diagnostic}::from]:
-    Source: 'src/error.rs', lines 221:4-223:5
+    Source: 'src/error.rs', lines 222:4-224:5
     Visibility: public -/
 def error.Diagnostic.Insts.CoreConvertFromShared0Str.from
   (message : Str) : Result error.Diagnostic := do
@@ -10583,7 +10584,7 @@ def error.Diagnostic.Insts.CoreConvertFromShared0Str.from
   core.convert.IntoFrom.into error.Diagnostic.Insts.CoreConvertFromString s
 
 /-- Trait implementation: [leap_kernel::error::{impl core::convert::From<&'_0 str> for leap_kernel::error::Diagnostic}]
-    Source: 'src/error.rs', lines 220:0-224:1 -/
+    Source: 'src/error.rs', lines 221:0-225:1 -/
 @[reducible]
 def error.Diagnostic.Insts.CoreConvertFromShared0Str : core.convert.From
   error.Diagnostic Str := {
@@ -10591,7 +10592,7 @@ def error.Diagnostic.Insts.CoreConvertFromShared0Str : core.convert.From
 }
 
 /-- [leap_kernel::error::{impl core::convert::From<&'_0 str> for leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>}::from]:
-    Source: 'src/error.rs', lines 394:4-396:5
+    Source: 'src/error.rs', lines 404:4-406:5
     Visibility: public -/
 def error_ast.ErrorDiagnostic.Insts.CoreConvertFromShared0Str.from
   (message : Str) : Result (error_ast.Error error.Diagnostic) := do
@@ -10601,7 +10602,7 @@ def error_ast.ErrorDiagnostic.Insts.CoreConvertFromShared0Str.from
   _root_.Aeneas.Std.Result.ok (error_ast.Error.Invalid d)
 
 /-- Trait implementation: [leap_kernel::error::{impl core::convert::From<&'_0 str> for leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>}]
-    Source: 'src/error.rs', lines 393:0-397:1 -/
+    Source: 'src/error.rs', lines 403:0-407:1 -/
 @[reducible]
 def error_ast.ErrorDiagnostic.Insts.CoreConvertFromShared0Str :
   core.convert.From (error_ast.Error error.Diagnostic) Str := {
@@ -13893,7 +13894,7 @@ def nbe.View.name (self : nbe.View) (n : Std.U32) : Result Str := do
   _root_.Aeneas.Std.Result.ok (alloc.sync.Arc.deref a1)
 
 /-- [leap_kernel::error::{impl core::convert::From<alloc::string::String> for leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>}::from]:
-    Source: 'src/error.rs', lines 389:4-391:5
+    Source: 'src/error.rs', lines 399:4-401:5
     Visibility: public -/
 def error_ast.ErrorDiagnostic.Insts.CoreConvertFromString.from
   (message : String) : Result (error_ast.Error error.Diagnostic) := do
@@ -13903,7 +13904,7 @@ def error_ast.ErrorDiagnostic.Insts.CoreConvertFromString.from
   _root_.Aeneas.Std.Result.ok (error_ast.Error.Invalid d)
 
 /-- Trait implementation: [leap_kernel::error::{impl core::convert::From<alloc::string::String> for leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>}]
-    Source: 'src/error.rs', lines 388:0-392:1 -/
+    Source: 'src/error.rs', lines 398:0-402:1 -/
 @[reducible]
 def error_ast.ErrorDiagnostic.Insts.CoreConvertFromString : core.convert.From
   (error_ast.Error error.Diagnostic) String := {
@@ -13929,7 +13930,7 @@ def nbe.Failure.Insts.CoreConvertFromString : core.convert.From nbe.Failure
 }
 
 /-- [leap_kernel::error::undefined_universe]: loop 0:
-    Source: 'src/error.rs', lines 648:4-659:1 -/
+    Source: 'src/error.rs', lines 660:4-671:1 -/
 @[rust_loop]
 def error.undefined_universe_loop
   (params : Slice Std.U32) (todo : alloc.vec.Vec Std.U32)
@@ -14028,7 +14029,7 @@ def error.undefined_universe_loop
 partial_fixpoint monotonicity by kernel_monotonicity
 
 /-- [leap_kernel::error::undefined_universe]:
-    Source: 'src/error.rs', lines 645:0-659:1 -/
+    Source: 'src/error.rs', lines 657:0-671:1 -/
 def error.undefined_universe
   (env1 : env.Environment) (levels : verified_arena.Arena level_ast.Univ)
   (level : Std.U32) (params : Slice Std.U32) :
@@ -14044,7 +14045,7 @@ def error.undefined_universe
   error.undefined_universe_loop params ret env1 levels seen
 
 /-- [leap_kernel::error::universe_arity]:
-    Source: 'src/error.rs', lines 640:0-643:1 -/
+    Source: 'src/error.rs', lines 652:0-655:1 -/
 def error.universe_arity
   (env1 : env.Environment) («name» : Std.U32) (expected : Std.Usize)
   (actual : Std.Usize) :
@@ -16031,7 +16032,7 @@ def nbe.Engine.closed
     | some closed => _root_.Aeneas.Std.Result.ok (closed, self)
 
 /-- [leap_kernel::error::{leap_kernel::error::Diagnostic}::resource]:
-    Source: 'src/error.rs', lines 236:4-238:5 -/
+    Source: 'src/error.rs', lines 238:4-240:5 -/
 def error.Diagnostic.resource
   (exception : error.KernelException) (message : Str) :
   Result error.Diagnostic
@@ -16040,7 +16041,7 @@ def error.Diagnostic.resource
   error.Diagnostic.new exception (error.Presentation.Text s)
 
 /-- [leap_kernel::limits::exceeded]:
-    Source: 'src/limits.rs', lines 147:0-153:1 -/
+    Source: 'src/limits.rs', lines 152:0-158:1 -/
 def limits.exceeded
   (limit : limits.Exceeded) : Result (error_ast.Error error.Diagnostic) := do
   match limit with
@@ -16056,7 +16057,7 @@ def limits.exceeded
     _root_.Aeneas.Std.Result.ok (error_ast.Error.Unsupported d)
 
 /-- [leap_kernel::limits::{leap_kernel::limits::Budget}::beat]:
-    Source: 'src/limits.rs', lines 115:4-130:5 -/
+    Source: 'src/limits.rs', lines 120:4-135:5 -/
 def limits.Budget.beat
   (self : limits.Budget) :
   Result ((core.result.Result Unit (error_ast.Error error.Diagnostic)) ×
@@ -21987,7 +21988,7 @@ def nbe.Engine.native_count
   | some v => _root_.Aeneas.Std.Result.ok (core.result.Result.Ok v, self)
 
 /-- [leap_kernel::error::{leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>}::diagnostic]:
-    Source: 'src/error.rs', lines 326:4-330:5 -/
+    Source: 'src/error.rs', lines 336:4-340:5 -/
 def error.ErrorDiagnostic.diagnostic
   (self : error_ast.Error error.Diagnostic) : Result error.Diagnostic := do
   match self with
@@ -21995,7 +21996,7 @@ def error.ErrorDiagnostic.diagnostic
   | error_ast.Error.Unsupported d => _root_.Aeneas.Std.Result.ok d
 
 /-- [leap_kernel::error::{leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>}::exception]:
-    Source: 'src/error.rs', lines 301:4-303:5
+    Source: 'src/error.rs', lines 311:4-313:5
     Visibility: public -/
 def error.ErrorDiagnostic.exception
   (self : error_ast.Error error.Diagnostic) :
@@ -23943,14 +23944,14 @@ def native.Op.Insts.CoreCmpPartialEqOp.eq
   _root_.Aeneas.Std.Result.ok (Decidable.decide (self1 = other1))
 
 /-- [leap_kernel::limits::{leap_kernel::limits::Budget}::spent]:
-    Source: 'src/limits.rs', lines 104:4-106:5 -/
+    Source: 'src/limits.rs', lines 109:4-111:5 -/
 def limits.Budget.spent (self : limits.Budget) : Result Bool := do
   if self.left = 0#u64
   then _root_.Aeneas.Std.Result.ok true
   else _root_.Aeneas.Std.Result.ok (core.option.Option.is_some self.reached)
 
 /-- [leap_kernel::limits::{leap_kernel::limits::Budget}::stop]:
-    Source: 'src/limits.rs', lines 99:4-101:5 -/
+    Source: 'src/limits.rs', lines 104:4-106:5 -/
 def limits.Budget.stop (self : limits.Budget) : Result limits.Budget := do
   _root_.Aeneas.Std.Result.ok { self with left := 0#u64 }
 
@@ -41085,7 +41086,7 @@ def nbe.diagnostic.diagnostic_term
     | core.result.Result.Err _ => _root_.Aeneas.Std.Result.ok (r, engine1)
 
 /-- [leap_kernel::error::{leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>}::replace_exception]:
-    Source: 'src/error.rs', lines 353:4-357:5 -/
+    Source: 'src/error.rs', lines 363:4-367:5 -/
 def error.ErrorDiagnostic.replace_exception
   (self : error_ast.Error error.Diagnostic) (exception : error.KernelException)
   :
@@ -41365,7 +41366,7 @@ def error.KernelException.lctx_mut
          _root_.Aeneas.Std.Result.ok (none, back)
 
 /-- [leap_kernel::error::{leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>}::local_context_mut]:
-    Source: 'src/error.rs', lines 350:4-352:5 -/
+    Source: 'src/error.rs', lines 360:4-362:5 -/
 def error.ErrorDiagnostic.local_context_mut
   (self : error_ast.Error error.Diagnostic) :
   Result ((Option error.LocalContext) × (Option error.LocalContext →
@@ -41635,7 +41636,7 @@ def term.Terms.new : Result term.Terms := do
   term.Terms.Insts.CoreDefaultDefault.default
 
 /-- [leap_kernel::error::{leap_kernel::error::Diagnostic}::attach::{impl core::ops::function::FnMut<(usize,), alloc::sync::Arc<str>> for leap_kernel::error::{leap_kernel::error::Diagnostic}::attach::{closure}<'_0>}::call_mut]:
-    Source: 'src/error.rs', lines 293:46-293:72 -/
+    Source: 'src/error.rs', lines 295:46-295:72 -/
 def
   error.Diagnostic.attach.closure.Insts.CoreOpsFunctionFnMutTupleUsizeArcStr.call_mut
   (c : error.Diagnostic.attach.closure) (tupled_args : Std.Usize) :
@@ -41649,7 +41650,7 @@ def
   _root_.Aeneas.Std.Result.ok (a2, c)
 
 /-- [leap_kernel::error::{leap_kernel::error::Diagnostic}::attach::{impl core::ops::function::FnOnce<(usize,), alloc::sync::Arc<str>> for leap_kernel::error::{leap_kernel::error::Diagnostic}::attach::{closure}<'_0>}::call_once]:
-    Source: 'src/error.rs', lines 293:46-293:72 -/
+    Source: 'src/error.rs', lines 295:46-295:72 -/
 def
   error.Diagnostic.attach.closure.Insts.CoreOpsFunctionFnOnceTupleUsizeArcStr.call_once
   (c : error.Diagnostic.attach.closure) (i : Std.Usize) :
@@ -41661,7 +41662,7 @@ def
   _root_.Aeneas.Std.Result.ok a
 
 /-- Trait implementation: [leap_kernel::error::{leap_kernel::error::Diagnostic}::attach::{impl core::ops::function::FnOnce<(usize,), alloc::sync::Arc<str>> for leap_kernel::error::{leap_kernel::error::Diagnostic}::attach::{closure}<'_0>}]
-    Source: 'src/error.rs', lines 293:46-293:72 -/
+    Source: 'src/error.rs', lines 295:46-295:72 -/
 @[reducible]
 def error.Diagnostic.attach.closure.Insts.CoreOpsFunctionFnOnceTupleUsizeArcStr
   : core.ops.function.FnOnce error.Diagnostic.attach.closure Std.Usize
@@ -41671,7 +41672,7 @@ def error.Diagnostic.attach.closure.Insts.CoreOpsFunctionFnOnceTupleUsizeArcStr
 }
 
 /-- Trait implementation: [leap_kernel::error::{leap_kernel::error::Diagnostic}::attach::{impl core::ops::function::FnMut<(usize,), alloc::sync::Arc<str>> for leap_kernel::error::{leap_kernel::error::Diagnostic}::attach::{closure}<'_0>}]
-    Source: 'src/error.rs', lines 293:46-293:72 -/
+    Source: 'src/error.rs', lines 295:46-295:72 -/
 @[reducible]
 def error.Diagnostic.attach.closure.Insts.CoreOpsFunctionFnMutTupleUsizeArcStr
   : core.ops.function.FnMut error.Diagnostic.attach.closure Std.Usize
@@ -41683,7 +41684,7 @@ def error.Diagnostic.attach.closure.Insts.CoreOpsFunctionFnMutTupleUsizeArcStr
 }
 
 /-- [leap_kernel::error::{leap_kernel::error::Diagnostic}::attach]: loop 0:
-    Source: 'src/error.rs', lines 255:8-259:9 -/
+    Source: 'src/error.rs', lines 257:8-261:9 -/
 @[rust_loop]
 def error.Diagnostic.attach_loop0
   (importer : error.Importer)
@@ -41708,12 +41709,13 @@ def error.Diagnostic.attach_loop0
 partial_fixpoint monotonicity by kernel_monotonicity
 
 /-- [leap_kernel::error::{leap_kernel::error::Diagnostic}::attach]: loop 1:
-    Source: 'src/error.rs', lines 270:22-289:13 -/
+    Source: 'src/error.rs', lines 272:22-291:13 -/
 @[rust_loop]
 def error.Diagnostic.attach_loop1
-  (ret : alloc.vec.Vec Std.U32) (ke : error.KernelException) (app : Std.U32)
-  (arg : Std.U32) (domain : Std.U32) (arg_type : Std.U32) (i : Std.U32)
-  (v : alloc.vec.Vec String) (o : Option error.Storage)
+  (ret : alloc.vec.Vec Std.U32) (o : Option Std.U64)
+  (ke : error.KernelException) (app : Std.U32) (arg : Std.U32)
+  (domain : Std.U32) (arg_type : Std.U32) (i : Std.U32)
+  (v : alloc.vec.Vec String) (o1 : Option error.Storage)
   (v1 : alloc.vec.Vec declaration.Signature) (terms : term.Terms)
   (env1 : env.Environment) (i1 : error.Importer)
   (exception : error.KernelException)
@@ -41725,8 +41727,8 @@ def error.Diagnostic.attach_loop1
   Result (std.collections.hash.map.HashMap Std.U32 expr_ast.Node
     rustc_hash.FxBuildHasher alloc.alloc.Global)
   := do
-  let (o1, ret1) ← alloc.vec.Vec.pop alloc.alloc.Global ret
-  match o1 with
+  let (o2, ret1) ← alloc.vec.Vec.pop alloc.alloc.Global ret
+  match o2 with
   | none => _root_.Aeneas.Std.Result.ok legacy_nodes
   | some e =>
     let b ←
@@ -41737,7 +41739,7 @@ def error.Diagnostic.attach_loop1
         core.cmp.EqU32 legacy_nodes e
     if b
     then
-      error.Diagnostic.attach_loop1 ret1 ke app arg domain arg_type i v o v1
+      error.Diagnostic.attach_loop1 ret1 o ke app arg domain arg_type i v o1 v1
         terms env1 i1 exception provisional_constants index legacy_nodes app1
         arg1 domain1 arg_type1
     else
@@ -41776,13 +41778,13 @@ def error.Diagnostic.attach_loop1
           U32.Insts.CoreHashHash
           rustc_hash.FxBuildHasher.Insts.CoreHashBuildHasherFxHasher
           legacy_nodes e node1
-      error.Diagnostic.attach_loop1 todo ke app arg domain arg_type i v o v1
+      error.Diagnostic.attach_loop1 todo o ke app arg domain arg_type i v o1 v1
         terms env1 i1 exception provisional_constants index legacy_nodes1 app1
         arg1 domain1 arg_type1
 partial_fixpoint monotonicity by kernel_monotonicity
 
 /-- [leap_kernel::error::{leap_kernel::error::Diagnostic}::attach]:
-    Source: 'src/error.rs', lines 240:4-298:5 -/
+    Source: 'src/error.rs', lines 242:4-300:5 -/
 def error.Diagnostic.attach
   (self : error.Diagnostic) (terms : term.Terms) (env1 : env.Environment) :
   Result error.Diagnostic
@@ -41822,10 +41824,10 @@ def error.Diagnostic.attach
             4#usize))
         let ret := alloc.slice.Slice.into_vec y
         let legacy_nodes2 ←
-          error.Diagnostic.attach_loop1 ret self.exception app arg domain
-            arg_type i1 self.contexts self.storage self.provisional_constants
-            terms env1 i exception provisional_constants1 index legacy_nodes
-            app arg domain arg_type
+          error.Diagnostic.attach_loop1 ret self.remaining self.exception app
+            arg domain arg_type i1 self.contexts self.storage
+            self.provisional_constants terms env1 i exception
+            provisional_constants1 index legacy_nodes app arg domain arg_type
         _root_.Aeneas.Std.Result.ok (self.presentation, legacy_nodes2)
     let a ← env.Environment.impl.names env1
     let i1 ← verified_arena.Arena.len a
@@ -41857,7 +41859,7 @@ def error.Diagnostic.attach
       }
 
 /-- [leap_kernel::error::{leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>}::attach]:
-    Source: 'src/error.rs', lines 347:4-349:5 -/
+    Source: 'src/error.rs', lines 357:4-359:5 -/
 def error.ErrorDiagnostic.attach
   (self : error_ast.Error error.Diagnostic) (terms : term.Terms)
   (env1 : env.Environment) :
@@ -41953,7 +41955,7 @@ def nbe.Engine.type_expected
   else _root_.Aeneas.Std.Result.ok error1
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::infer_sort::{impl core::ops::function::FnOnce<(leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>,), leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>> for leap_kernel::check::{leap_kernel::check::Checker<'a>}::infer_sort::{closure}<'a, '_1, '_2, '_3, '_4>}::call_once]:
-    Source: 'src/check.rs', lines 344:45-350:9 -/
+    Source: 'src/check.rs', lines 346:45-352:9 -/
 def
   check.Checker.infer_sort.closure.Insts.CoreOpsFunctionFnOnceTupleErrorDiagnosticErrorDiagnostic.call_once
   (c : check.Checker.infer_sort.closure)
@@ -41977,7 +41979,7 @@ def
     String)) e tupled_args args s1
 
 /-- Trait implementation: [leap_kernel::check::{leap_kernel::check::Checker<'a>}::infer_sort::{impl core::ops::function::FnOnce<(leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>,), leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>> for leap_kernel::check::{leap_kernel::check::Checker<'a>}::infer_sort::{closure}<'a, '_1, '_2, '_3, '_4>}]
-    Source: 'src/check.rs', lines 344:45-350:9 -/
+    Source: 'src/check.rs', lines 346:45-352:9 -/
 @[reducible]
 def
   check.Checker.infer_sort.closure.Insts.CoreOpsFunctionFnOnceTupleErrorDiagnosticErrorDiagnostic
@@ -41988,7 +41990,7 @@ def
 }
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::infer_sort]:
-    Source: 'src/check.rs', lines 341:4-352:5 -/
+    Source: 'src/check.rs', lines 343:4-354:5 -/
 def check.Checker.infer_sort
   (self : check.Checker) (e : Std.U32) (check1 : Bool) :
   Result ((core.result.Result Std.U32 (error_ast.Error error.Diagnostic)) ×
@@ -42310,7 +42312,7 @@ def nbe.Engine.impl.locals
   _root_.Aeneas.Std.Result.ok (alloc.vec.Vec.deref self.locals)
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::free]:
-    Source: 'src/check.rs', lines 264:4-269:5 -/
+    Source: 'src/check.rs', lines 266:4-271:5 -/
 def check.Checker.free
   (self : check.Checker) (v : Std.U32) : Result Std.U32 := do
   let s ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref self.en.t
@@ -42320,7 +42322,7 @@ def check.Checker.free
   | _ => _root_.Aeneas.Std.Result.fail panic
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::consecutive]: loop 0:
-    Source: 'src/check.rs', lines 273:14-280:5 -/
+    Source: 'src/check.rs', lines 275:14-282:5 -/
 @[rust_loop]
 def check.Checker.consecutive_loop
   (self : check.Checker) (vars : Slice Std.U32) (t : term.Terms)
@@ -42425,7 +42427,7 @@ def check.Checker.consecutive_loop
 partial_fixpoint monotonicity by kernel_monotonicity
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::consecutive]:
-    Source: 'src/check.rs', lines 271:4-280:5 -/
+    Source: 'src/check.rs', lines 273:4-282:5 -/
 @[reducible]
 def check.Checker.consecutive
   (self : check.Checker) (vars : Slice Std.U32) : Result Bool := do
@@ -42452,7 +42454,7 @@ def
 }
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::bind]: loop 0:
-    Source: 'src/check.rs', lines 289:12-301:13 -/
+    Source: 'src/check.rs', lines 291:12-303:13 -/
 @[rust_loop]
 def check.Checker.bind_loop0
   (self : check.Checker)
@@ -42533,7 +42535,7 @@ def check.Checker.bind_loop0
 partial_fixpoint monotonicity by kernel_monotonicity
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::bind]: loop 1:
-    Source: 'src/check.rs', lines 304:8-315:9 -/
+    Source: 'src/check.rs', lines 306:8-317:9 -/
 @[rust_loop]
 def check.Checker.bind_loop1
   (self : check.Checker)
@@ -42609,7 +42611,7 @@ def check.Checker.bind_loop1
 partial_fixpoint monotonicity by kernel_monotonicity
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::bind]:
-    Source: 'src/check.rs', lines 281:4-317:5 -/
+    Source: 'src/check.rs', lines 283:4-319:5 -/
 def check.Checker.bind
   (self : check.Checker) (vars : Slice Std.U32) (body : Std.U32)
   (lambda : Bool) :
@@ -42695,7 +42697,7 @@ def nbe.Engine.push_local
   _root_.Aeneas.Std.Result.ok (index, { self with locals := v })
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::local]:
-    Source: 'src/check.rs', lines 247:4-253:5 -/
+    Source: 'src/check.rs', lines 249:4-255:5 -/
 def check.Checker.local
   (self : check.Checker) (ty : Std.U32) (val : Option Std.U32)
   (binder : Option Std.U32) :
@@ -43264,7 +43266,7 @@ def nbe.Engine.into_parts
   _root_.Aeneas.Std.Result.ok (self.t, self.s)
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::into_parts]:
-    Source: 'src/check.rs', lines 220:4-222:5 -/
+    Source: 'src/check.rs', lines 222:4-224:5 -/
 def check.Checker.into_parts
   (self : check.Checker) : Result (term.Terms × nbe.Store) := do
   nbe.Engine.into_parts self.en
@@ -43775,7 +43777,7 @@ def nbe.Store.new_local_context (self : nbe.Store) : Result nbe.Store := do
   _root_.Aeneas.Std.Result.ok { self with insts := l, context := i }
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::with_safety]:
-    Source: 'src/check.rs', lines 175:4-192:5 -/
+    Source: 'src/check.rs', lines 177:4-194:5 -/
 def check.Checker.with_safety
   (t : term.Terms) (env1 : env.Environment) (context : synthetic.Context)
   (store : nbe.Store) (params : alloc.vec.Vec Std.U32) (unsafe_ : Bool) :
@@ -43786,7 +43788,7 @@ def check.Checker.with_safety
   _root_.Aeneas.Std.Result.ok { en := e, gadgets := none }
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::new]:
-    Source: 'src/check.rs', lines 171:4-173:5 -/
+    Source: 'src/check.rs', lines 173:4-175:5 -/
 def check.Checker.new
   (t : term.Terms) (env1 : env.Environment) (context : synthetic.Context)
   (store : nbe.Store) (params : alloc.vec.Vec Std.U32) :
@@ -45501,7 +45503,7 @@ def term.Terms.succ
   _root_.Aeneas.Std.Result.ok (i, { self with u })
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::named_const]:
-    Source: 'src/check.rs', lines 470:4-474:5 -/
+    Source: 'src/check.rs', lines 472:4-476:5 -/
 def check.Checker.named_const
   (self : check.Checker) (n : Str) (us : Slice Std.U32) :
   Result ((core.result.Result Std.U32 (error_ast.Error error.Diagnostic)) ×
@@ -58028,7 +58030,7 @@ def inductive.constructor_field_origins
     _root_.Aeneas.Std.Result.ok (local_context_mut_back (some lc1))
 
 /-- [leap_kernel::error::{leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>}::with_provisional_constants]:
-    Source: 'src/error.rs', lines 310:4-316:5 -/
+    Source: 'src/error.rs', lines 320:4-326:5 -/
 def error.ErrorDiagnostic.with_provisional_constants
   (self : error_ast.Error error.Diagnostic)
   (constants : alloc.vec.Vec declaration.Signature) (terms : term.Terms)
@@ -58561,7 +58563,7 @@ def inductive.signature_binder_origins
   inductive.signature_binder_origins_loop ret t origins seen
 
 /-- [leap_kernel::error::{leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>}::refresh_storage]:
-    Source: 'src/error.rs', lines 318:4-322:5 -/
+    Source: 'src/error.rs', lines 328:4-332:5 -/
 def error.ErrorDiagnostic.refresh_storage
   (self : error_ast.Error error.Diagnostic) (terms : term.Terms)
   (env1 : env.Environment) :
@@ -60523,7 +60525,7 @@ def
 }
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::defeq]:
-    Source: 'src/check.rs', lines 464:4-469:5 -/
+    Source: 'src/check.rs', lines 466:4-471:5 -/
 def check.Checker.defeq
   (self : check.Checker) (a : Std.U32) (b : Std.U32) :
   Result ((core.result.Result Bool (error_ast.Error error.Diagnostic)) ×
@@ -60544,7 +60546,7 @@ def check.Checker.defeq
     _root_.Aeneas.Std.Result.ok (core.result.Result.Err e, { self with en })
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::certify]:
-    Source: 'src/check.rs', lines 413:4-427:5 -/
+    Source: 'src/check.rs', lines 415:4-429:5 -/
 def check.Checker.certify
   (self : check.Checker) (e : Std.U32) (w : Std.U32) :
   Result ((core.result.Result Unit (error_ast.Error error.Diagnostic)) ×
@@ -60599,7 +60601,7 @@ def nbe.Engine.weak_head
   nbe.diagnostic.verdict self1 r
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::is_whnf::{impl core::ops::function::FnOnce<(&'_2 (u32, core::option::Option<u32>),), bool> for leap_kernel::check::{leap_kernel::check::Checker<'a>}::is_whnf::{closure}<'a, '_1, '_2>}::call_once]:
-    Source: 'src/check.rs', lines 450:37-450:57 -/
+    Source: 'src/check.rs', lines 452:37-452:57 -/
 def
   check.Checker.is_whnf.closure.Insts.CoreOpsFunctionFnOnceTupleShared1PairU32OptionU32Bool.call_once
   (_ : check.Checker.is_whnf.closure)
@@ -60610,7 +60612,7 @@ def
   _root_.Aeneas.Std.Result.ok (core.option.Option.is_none v)
 
 /-- Trait implementation: [leap_kernel::check::{leap_kernel::check::Checker<'a>}::is_whnf::{impl core::ops::function::FnOnce<(&'_2 (u32, core::option::Option<u32>),), bool> for leap_kernel::check::{leap_kernel::check::Checker<'a>}::is_whnf::{closure}<'a, '_1, '_2>}]
-    Source: 'src/check.rs', lines 450:37-450:57 -/
+    Source: 'src/check.rs', lines 452:37-452:57 -/
 @[reducible]
 def
   check.Checker.is_whnf.closure.Insts.CoreOpsFunctionFnOnceTupleShared1PairU32OptionU32Bool
@@ -60621,7 +60623,7 @@ def
 }
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::is_whnf::{impl core::ops::function::FnOnce<(&'_2 alloc::sync::Arc<leap_kernel::env::Decl>,), &'_3 leap_kernel::env::Kind> for leap_kernel::check::{leap_kernel::check::Checker<'a>}::is_whnf::{closure#1}<'a, '_1, '_2, '_3>}::call_once]:
-    Source: 'src/check.rs', lines 438:56-438:67 -/
+    Source: 'src/check.rs', lines 440:56-440:67 -/
 def
   check.Checker.is_whnf.closure_1.Insts.CoreOpsFunctionFnOnceTupleShared1ArcDeclShared2Kind.call_once
   (_ : check.Checker.is_whnf.closure_1) (tupled_args : alloc.sync.Arc env.Decl)
@@ -60632,7 +60634,7 @@ def
   _root_.Aeneas.Std.Result.ok d.kind
 
 /-- Trait implementation: [leap_kernel::check::{leap_kernel::check::Checker<'a>}::is_whnf::{impl core::ops::function::FnOnce<(&'_2 alloc::sync::Arc<leap_kernel::env::Decl>,), &'_3 leap_kernel::env::Kind> for leap_kernel::check::{leap_kernel::check::Checker<'a>}::is_whnf::{closure#1}<'a, '_1, '_2, '_3>}]
-    Source: 'src/check.rs', lines 438:56-438:67 -/
+    Source: 'src/check.rs', lines 440:56-440:67 -/
 @[reducible]
 def
   check.Checker.is_whnf.closure_1.Insts.CoreOpsFunctionFnOnceTupleShared1ArcDeclShared2Kind
@@ -60643,7 +60645,7 @@ def
 }
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::is_whnf]:
-    Source: 'src/check.rs', lines 431:4-456:5 -/
+    Source: 'src/check.rs', lines 433:4-458:5 -/
 def check.Checker.is_whnf
   (self : check.Checker) (e : Std.U32) : Result Bool := do
   let s ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref self.en.t
@@ -60701,7 +60703,7 @@ def check.Checker.is_whnf
   | Sum.inr b => _root_.Aeneas.Std.Result.ok b
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::reduce]:
-    Source: 'src/check.rs', lines 398:4-410:5 -/
+    Source: 'src/check.rs', lines 400:4-412:5 -/
 def check.Checker.reduce
   (self : check.Checker) (e : Std.U32) :
   Result ((core.result.Result Std.U32 (error_ast.Error error.Diagnostic)) ×
@@ -60726,7 +60728,7 @@ def check.Checker.reduce
       _root_.Aeneas.Std.Result.ok (core.result.Result.Err e1, { self with en })
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::whnf]:
-    Source: 'src/check.rs', lines 392:4-396:5 -/
+    Source: 'src/check.rs', lines 394:4-398:5 -/
 def check.Checker.whnf
   (self : check.Checker) (e : Std.U32) :
   Result ((core.result.Result Std.U32 (error_ast.Error error.Diagnostic)) ×
@@ -60743,7 +60745,7 @@ def check.Checker.whnf
   | core.result.Result.Err _ => _root_.Aeneas.Std.Result.ok (r, self1)
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::telescope]: loop 0:
-    Source: 'src/check.rs', lines 329:8-339:5 -/
+    Source: 'src/check.rs', lines 331:8-341:5 -/
 @[rust_loop]
 def check.Checker.telescope_loop
   {T1 : Type _}
@@ -60788,7 +60790,7 @@ def check.Checker.telescope_loop
 partial_fixpoint monotonicity by kernel_monotonicity
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::telescope]:
-    Source: 'src/check.rs', lines 322:4-339:5 -/
+    Source: 'src/check.rs', lines 324:4-341:5 -/
 @[reducible]
 def check.Checker.telescope
   {T1 : Type _}
@@ -60931,7 +60933,7 @@ def
 }
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::infer]:
-    Source: 'src/check.rs', lines 386:4-390:5 -/
+    Source: 'src/check.rs', lines 388:4-392:5 -/
 def check.Checker.infer
   (self : check.Checker) (e : Std.U32) (check1 : Bool) :
   Result ((core.result.Result Std.U32 (error_ast.Error error.Diagnostic)) ×
@@ -61167,13 +61169,13 @@ def
 }
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::local_context]:
-    Source: 'src/check.rs', lines 243:4-245:5 -/
+    Source: 'src/check.rs', lines 245:4-247:5 -/
 def check.Checker.local_context
   (self : check.Checker) : Result error.LocalContext := do
   nbe.diagnostic.Engine.diagnostic_context self.en
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::pi]:
-    Source: 'src/check.rs', lines 368:4-379:5 -/
+    Source: 'src/check.rs', lines 370:4-381:5 -/
 def check.Checker.pi
   (self : check.Checker) (e : Std.U32) :
   Result ((core.result.Result (Std.U32 × Std.U32 × Std.U32) (error_ast.Error
@@ -62223,7 +62225,7 @@ def
 }
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::checked_local]:
-    Source: 'src/check.rs', lines 255:4-258:5 -/
+    Source: 'src/check.rs', lines 257:4-260:5 -/
 def check.Checker.checked_local
   (self : check.Checker) (ty : Std.U32) (binder : Option Std.U32) :
   Result ((core.result.Result Std.U32 (error_ast.Error error.Diagnostic)) ×
@@ -62751,7 +62753,7 @@ def inductive.positive
   inductive.positive_loop inds params levels earlier ck e xs argument names
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::annotation]:
-    Source: 'src/check.rs', lines 260:4-262:5 -/
+    Source: 'src/check.rs', lines 262:4-264:5 -/
 def check.Checker.annotation
   (self : check.Checker) (v : Std.U32) : Result Std.U32 := do
   let s ← nbe.Engine.impl.locals self.en
@@ -63155,7 +63157,7 @@ def
         back1, back2, back3)
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::telescope::<_, _, leap_kernel::inductive::check_ctor::{closure}<_, _, _, _, _, _, _, _, _, _, _, _, _>>]: loop 0:
-    Source: 'src/check.rs', lines 329:8-339:5 -/
+    Source: 'src/check.rs', lines 331:8-341:5 -/
 @[rust_loop]
 def check.Checker.telescope01check_ctorclosure_loop
   (back : inductive.check_ctor.closure → alloc.vec.Vec Std.U32)
@@ -63254,7 +63256,7 @@ def check.Checker.telescope01check_ctorclosure_loop
 partial_fixpoint monotonicity by kernel_monotonicity
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::telescope::<_, _, leap_kernel::inductive::check_ctor::{closure}<_, _, _, _, _, _, _, _, _, _, _, _, _>>]:
-    Source: 'src/check.rs', lines 322:4-339:5 -/
+    Source: 'src/check.rs', lines 324:4-341:5 -/
 def check.Checker.telescope01check_ctorclosure
   (self : check.Checker) (e : Std.U32) (next : inductive.check_ctor.closure) :
   Result ((core.result.Result ((alloc.vec.Vec Std.U32) × Std.U32)
@@ -64777,7 +64779,7 @@ def nbe.Engine.is_sort_zero
     _root_.Aeneas.Std.Result.ok (core.result.Result.Err e, self2)
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::is_prop]:
-    Source: 'src/check.rs', lines 381:4-385:5 -/
+    Source: 'src/check.rs', lines 383:4-387:5 -/
 def check.Checker.is_prop
   (self : check.Checker) (e : Std.U32) :
   Result ((core.result.Result Bool (error_ast.Error error.Diagnostic)) ×
@@ -65115,7 +65117,7 @@ def inductive.type_former_telescope
     _root_.Aeneas.Std.Result.ok (core.result.Result.Err e, ck1, params)
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::ensure_sort]:
-    Source: 'src/check.rs', lines 355:4-366:5 -/
+    Source: 'src/check.rs', lines 357:4-368:5 -/
 def check.Checker.ensure_sort
   (self : check.Checker) (e : Std.U32) :
   Result ((core.result.Result Std.U32 (error_ast.Error error.Diagnostic)) ×
@@ -66529,7 +66531,7 @@ def inductive.dependencies.check
       | Sum.inr e => _root_.Aeneas.Std.Result.ok (core.result.Result.Err e)
 
 /-- [leap_kernel::check::{leap_kernel::check::Checker<'a>}::continuing]:
-    Source: 'src/check.rs', lines 197:4-218:5 -/
+    Source: 'src/check.rs', lines 199:4-220:5 -/
 def check.Checker.continuing
   (t : term.Terms) (env1 : env.Environment) (context : synthetic.Context)
   (store : nbe.Store) (params : alloc.vec.Vec Std.U32) (unsafe_ : Bool)
@@ -77147,7 +77149,7 @@ def parse.has_duplicates (names : Slice Std.U32) : Result Bool := do
       | Sum.inr _ => _root_.Aeneas.Std.Result.ok true
 
 /-- [leap_kernel::error::duplicate_universe]: loop 0:
-    Source: 'src/error.rs', lines 662:4-669:1 -/
+    Source: 'src/error.rs', lines 674:4-681:1 -/
 @[rust_loop]
 def error.duplicate_universe_loop
   (params : Slice Std.U32)
@@ -77201,7 +77203,7 @@ def error.duplicate_universe_loop
 partial_fixpoint monotonicity by kernel_monotonicity
 
 /-- [leap_kernel::error::duplicate_universe]:
-    Source: 'src/error.rs', lines 661:0-669:1 -/
+    Source: 'src/error.rs', lines 673:0-681:1 -/
 def error.duplicate_universe
   (env1 : env.Environment) (params : Slice Std.U32) :
   Result (error_ast.Error error.Diagnostic)
@@ -77698,7 +77700,7 @@ def
 }
 
 /-- [leap_kernel::error::duplicate_mutual]: loop 0:
-    Source: 'src/error.rs', lines 673:4-679:1 -/
+    Source: 'src/error.rs', lines 685:4-691:1 -/
 @[rust_loop]
 def error.duplicate_mutual_loop
   (names : Slice Std.U32)
@@ -77749,7 +77751,7 @@ def error.duplicate_mutual_loop
 partial_fixpoint monotonicity by kernel_monotonicity
 
 /-- [leap_kernel::error::duplicate_mutual]:
-    Source: 'src/error.rs', lines 672:0-679:1 -/
+    Source: 'src/error.rs', lines 684:0-691:1 -/
 def error.duplicate_mutual
   (env1 : env.Environment) (names : Slice Std.U32) :
   Result (error_ast.Error error.Diagnostic)
@@ -92758,7 +92760,7 @@ def error.KernelException.Insts.CoreFmtDebug.fmt
     core.fmt.Formatter.write_str f (toStr "Interrupted")
 
 /-- [leap_kernel::error::{impl core::fmt::Debug for leap_kernel::error::Diagnostic}::fmt]:
-    Source: 'src/error.rs', lines 208:4-210:5
+    Source: 'src/error.rs', lines 209:4-211:5
     Visibility: public -/
 def error.Diagnostic.Insts.CoreFmtDebug.fmt
   (self : error.Diagnostic) (f : core.fmt.Formatter) :
@@ -92767,7 +92769,7 @@ def error.Diagnostic.Insts.CoreFmtDebug.fmt
   error.KernelException.Insts.CoreFmtDebug.fmt self.exception f
 
 /-- Trait implementation: [leap_kernel::error::{impl core::fmt::Debug for leap_kernel::error::Diagnostic}]
-    Source: 'src/error.rs', lines 207:0-211:1 -/
+    Source: 'src/error.rs', lines 208:0-212:1 -/
 @[reducible]
 def error.Diagnostic.Insts.CoreFmtDebug : core.fmt.Debug error.Diagnostic := {
   fmt := error.Diagnostic.Insts.CoreFmtDebug.fmt
@@ -95445,7 +95447,7 @@ def synthetic.Context.impl.live (self : synthetic.Context) : Result Bool := do
   _root_.Aeneas.Std.Result.ok self.live
 
 /-- [leap_kernel::limits::recursion_limit]:
-    Source: 'src/limits.rs', lines 143:0-145:1 -/
+    Source: 'src/limits.rs', lines 148:0-150:1 -/
 def limits.recursion_limit
   (configured : Std.U32) (physical : Std.U32) : Result Std.U32 := do
   if configured = 0#u32
@@ -95467,7 +95469,7 @@ def nbe.Engine.native_on_demand (self : nbe.Engine) : Result nbe.Engine := do
   _root_.Aeneas.Std.Result.ok { self with native := nbe.Native.OnDemand }
 
 /-- [leap_kernel::limits::{leap_kernel::limits::Budget}::finish]:
-    Source: 'src/limits.rs', lines 133:4-138:5 -/
+    Source: 'src/limits.rs', lines 138:4-143:5 -/
 def limits.Budget.finish
   {T : Type _} (self : limits.Budget)
   (r : core.result.Result T (error_ast.Error error.Diagnostic)) :
@@ -95480,16 +95482,31 @@ def limits.Budget.finish
     _root_.Aeneas.Std.Result.ok (core.result.Result.Err e)
 
 /-- [leap_kernel::limits::{leap_kernel::limits::Budget}::from]:
-    Source: 'src/limits.rs', lines 109:4-111:5 -/
+    Source: 'src/limits.rs', lines 114:4-116:5 -/
 def limits.Budget.from (limits1 : limits.Limits) : Result limits.Budget := do
   _root_.Aeneas.Std.Result.ok
     { left := limits1.heartbeats, cancel := limits1.cancel, reached := none }
+
+/-- [leap_kernel::limits::{leap_kernel::limits::Budget}::remaining]:
+    Source: 'src/limits.rs', lines 99:4-101:5 -/
+def limits.Budget.remaining
+  (self : limits.Budget) : Result (Option Std.U64) := do
+  core.bool.Bool.then_some (self.left != core.num.U64.MAX) self.left
 
 /-- [leap_kernel::limits::{leap_kernel::limits::Limits}::max_rec_depth]:
     Source: 'src/limits.rs', lines 69:4-71:5 -/
 def limits.Limits.impl.max_rec_depth
   (self : limits.Limits) : Result Std.U32 := do
   _root_.Aeneas.Std.Result.ok self.max_rec_depth
+
+/-- [leap_kernel::error::{leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>}::set_remaining_heartbeats]:
+    Source: 'src/error.rs', lines 308:4-310:5 -/
+def error.ErrorDiagnostic.set_remaining_heartbeats
+  (self : error_ast.Error error.Diagnostic) (remaining : Option Std.U64) :
+  Result (error_ast.Error error.Diagnostic)
+  := do
+  let (d, diagnostic_mut_back) ← error.ErrorDiagnostic.diagnostic_mut self
+  _root_.Aeneas.Std.Result.ok (diagnostic_mut_back { d with remaining })
 
 /-- [leap_kernel::nbe::{leap_kernel::nbe::Engine<'a>}::is_level_zero]:
     Source: 'src/nbe.rs', lines 6798:4-6800:5 -/
@@ -95498,7 +95515,7 @@ def nbe.Engine.is_level_zero
   nbe.Engine.level_eq self l 0#u32
 
 /-- [leap_kernel::check::check_typed::{impl core::ops::function::FnOnce<(leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>,), leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>> for leap_kernel::check::check_typed::{closure}<'_0, '_1, '_2>}::call_once]:
-    Source: 'src/check.rs', lines 86:17-86:71 -/
+    Source: 'src/check.rs', lines 88:17-88:71 -/
 def
   check.check_typed.closure.Insts.CoreOpsFunctionFnOnceTupleErrorDiagnosticErrorDiagnostic.call_once
   (c : check.check_typed.closure)
@@ -95511,7 +95528,7 @@ def
     d.ty (toStr "type expected")
 
 /-- Trait implementation: [leap_kernel::check::check_typed::{impl core::ops::function::FnOnce<(leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>,), leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>> for leap_kernel::check::check_typed::{closure}<'_0, '_1, '_2>}]
-    Source: 'src/check.rs', lines 86:17-86:71 -/
+    Source: 'src/check.rs', lines 88:17-88:71 -/
 @[reducible]
 def
   check.check_typed.closure.Insts.CoreOpsFunctionFnOnceTupleErrorDiagnosticErrorDiagnostic
@@ -95522,7 +95539,7 @@ def
 }
 
 /-- [leap_kernel::check::check_typed]:
-    Source: 'src/check.rs', lines 83:0-152:1 -/
+    Source: 'src/check.rs', lines 85:0-154:1 -/
 def check.check_typed
   (en : nbe.Engine) (d : env.Decl) (value : Option Std.U32) («theorem» : Bool)
   :
@@ -95656,7 +95673,7 @@ def check.check_typed
     _root_.Aeneas.Std.Result.ok (core.result.Result.Err e, en1)
 
 /-- [leap_kernel::error::{leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>}::is_unknown_local]:
-    Source: 'src/error.rs', lines 323:4-325:5 -/
+    Source: 'src/error.rs', lines 333:4-335:5 -/
 def error.ErrorDiagnostic.is_unknown_local
   (self : error_ast.Error error.Diagnostic) : Result Bool := do
   let ke ← error.ErrorDiagnostic.exception self
@@ -95671,7 +95688,7 @@ def error.ErrorDiagnostic.is_unknown_local
   | _ => _root_.Aeneas.Std.Result.ok false
 
 /-- [leap_kernel::check::declaration_error]:
-    Source: 'src/check.rs', lines 67:0-80:1 -/
+    Source: 'src/check.rs', lines 69:0-82:1 -/
 def check.declaration_error
   (error1 : error_ast.Error error.Diagnostic) (terms : term.Terms)
   (d : env.Decl) (value : Option Std.U32) :
@@ -95697,14 +95714,14 @@ def check.declaration_error
   else _root_.Aeneas.Std.Result.ok error1
 
 /-- [leap_kernel::check::check_declaration]: loop 0:
-    Source: 'src/check.rs', lines 29:12-54:5 -/
+    Source: 'src/check.rs', lines 29:25-55:5 -/
 @[rust_loop]
 def check.check_declaration_loop
   (t : term.Terms) (env1 : env.Environment) (context : synthetic.Context)
   (store : nbe.Store) (d : env.Decl) (value : Option Std.U32)
   («theorem» : Bool) (limits1 : limits.Limits) :
   Result (term.Terms × nbe.Store × (core.result.Result Unit (error_ast.Error
-    error.Diagnostic)))
+    error.Diagnostic)) × (Option Std.U64))
   := do
   let frozen ← term.Terms.frozen t
   let v ← alloc.vec.CloneVec.clone core.clone.CloneU32 d.params
@@ -95717,9 +95734,10 @@ def check.check_declaration_loop
   let (r, en3) ← check.check_typed { en2 with budget := b } d value «theorem»
   let r1 ← limits.Budget.finish en3.budget r
   let wanted ← nbe.Engine.impl.wanted en3
+  let remaining ← limits.Budget.remaining en3.budget
   let (t1, store1) ← nbe.Engine.into_parts en3
   match wanted with
-  | none => _root_.Aeneas.Std.Result.ok (t1, store1, r1)
+  | none => _root_.Aeneas.Std.Result.ok (t1, store1, r1, remaining)
   | some op =>
     let (hm, verdicts_back) ← nbe.Store.verdicts store1
     let (_, t2, hm1) ← native.authorized t1 env1 context hm op
@@ -95729,7 +95747,7 @@ def check.check_declaration_loop
 partial_fixpoint monotonicity by kernel_monotonicity
 
 /-- [leap_kernel::check::check_declaration]:
-    Source: 'src/check.rs', lines 18:0-64:1 -/
+    Source: 'src/check.rs', lines 18:0-66:1 -/
 def check.check_declaration
   (t : term.Terms) (env1 : env.Environment) (context : synthetic.Context)
   (store : nbe.Store) (d : env.Decl) (value : Option Std.U32)
@@ -95739,7 +95757,7 @@ def check.check_declaration
   := do
   let b ← synthetic.Context.impl.live context
   massert (! b)
-  let (t1, store1, r) ←
+  let (t1, store1, r, remaining) ←
     check.check_declaration_loop t env1 context store d value «theorem» limits1
   let r1 ←
     match r with
@@ -95748,8 +95766,10 @@ def check.check_declaration
     | core.result.Result.Err error1 =>
       do
       let error2 ← check.declaration_error error1 t1 d value
-      let error3 ← error.ErrorDiagnostic.attach error2 t1 env1
-      _root_.Aeneas.Std.Result.ok (core.result.Result.Err error3)
+      let error3 ←
+        error.ErrorDiagnostic.set_remaining_heartbeats error2 remaining
+      let error4 ← error.ErrorDiagnostic.attach error3 t1 env1
+      _root_.Aeneas.Std.Result.ok (core.result.Result.Err error4)
   _root_.Aeneas.Std.Result.ok (t1, store1, r1)
 
 /-- [leap_kernel::parse::check_job]:
@@ -96553,7 +96573,7 @@ def nbe.Store.clear (self : nbe.Store) : Result nbe.Store := do
     }
 
 /-- [leap_kernel::error::{leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>}::context]:
-    Source: 'src/error.rs', lines 358:4-362:5 -/
+    Source: 'src/error.rs', lines 368:4-372:5 -/
 def error.ErrorDiagnostic.context
   (self : error_ast.Error error.Diagnostic) («prefix» : Str) :
   Result (error_ast.Error error.Diagnostic)
@@ -102850,8 +102870,16 @@ def error.KernelException.Insts.CoreFmtDebug : core.fmt.Debug
   fmt := error.KernelException.Insts.CoreFmtDebug.fmt
 }
 
+/-- [leap_kernel::error::{leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>}::remaining_heartbeats]:
+    Source: 'src/error.rs', lines 305:4-307:5
+    Visibility: public -/
+def error.ErrorDiagnostic.remaining_heartbeats
+  (self : error_ast.Error error.Diagnostic) : Result (Option Std.U64) := do
+  let d ← error.ErrorDiagnostic.diagnostic self
+  _root_.Aeneas.Std.Result.ok d.remaining
+
 /-- [leap_kernel::error::{leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>}::provisional_constants]:
-    Source: 'src/error.rs', lines 306:4-308:5
+    Source: 'src/error.rs', lines 316:4-318:5
     Visibility: public -/
 def error.ErrorDiagnostic.provisional_constants
   (self : error_ast.Error error.Diagnostic) :
@@ -102863,7 +102891,7 @@ def error.ErrorDiagnostic.provisional_constants
 mutual
 
 /-- [leap_kernel::error::{leap_kernel::error::Storage}::show]:
-    Source: 'src/error.rs', lines 433:4-451:5 -/
+    Source: 'src/error.rs', lines 443:4-461:5 -/
 def error.Storage.show
   (self : error.Storage) (e : Std.U32) (depth : Std.Usize) :
   Result String
@@ -103055,7 +103083,7 @@ def error.Storage.show
 partial_fixpoint
 
 /-- [leap_kernel::error::{leap_kernel::error::Storage}::show::{impl core::ops::function::Fn<(u32,), alloc::string::String> for leap_kernel::error::{leap_kernel::error::Storage}::show::{closure}<'_0, '_1>}::call]:
-    Source: 'src/error.rs', lines 437:18-437:45 -/
+    Source: 'src/error.rs', lines 447:18-447:45 -/
 def error.Storage.show.closure.Insts.CoreOpsFunctionFnTupleU32String.call
   (c : error.Storage.show.closure) (tupled_args : Std.U32) :
   Result String
@@ -103068,7 +103096,7 @@ partial_fixpoint
 end
 
 /-- [leap_kernel::error::{impl core::fmt::Display for leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>}::fmt]: loop 0:
-    Source: 'src/error.rs', lines 401:23-430:5
+    Source: 'src/error.rs', lines 411:23-440:5
     Visibility: public -/
 @[rust_loop]
 def error_ast.ErrorDiagnostic.Insts.CoreFmtDisplay.fmt_loop
@@ -103099,7 +103127,7 @@ def error_ast.ErrorDiagnostic.Insts.CoreFmtDisplay.fmt_loop
 partial_fixpoint monotonicity by kernel_monotonicity
 
 /-- [leap_kernel::error::{impl core::fmt::Display for leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>}::fmt]:
-    Source: 'src/error.rs', lines 399:4-430:5
+    Source: 'src/error.rs', lines 409:4-440:5
     Visibility: public -/
 def error_ast.ErrorDiagnostic.Insts.CoreFmtDisplay.fmt
   (self : error_ast.Error error.Diagnostic) (f : core.fmt.Formatter) :
@@ -103164,7 +103192,7 @@ def error_ast.ErrorDiagnostic.Insts.CoreFmtDisplay.fmt
   | Sum.inr p => _root_.Aeneas.Std.Result.ok p
 
 /-- Trait implementation: [leap_kernel::error::{impl core::fmt::Display for leap_kernel::error_ast::Error<leap_kernel::error::Diagnostic>}]
-    Source: 'src/error.rs', lines 398:0-431:1 -/
+    Source: 'src/error.rs', lines 408:0-441:1 -/
 @[reducible]
 def error_ast.ErrorDiagnostic.Insts.CoreFmtDisplay : core.fmt.Display
   (error_ast.Error error.Diagnostic) := {

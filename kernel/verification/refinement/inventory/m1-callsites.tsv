@@ -1138,6 +1138,7 @@ core.array.iter.IntoIter.remaining	StdModel.arrayNext	D	kernelmodel-helper	M1_PU
 core.bool.Bool.then_some	Kernel.env.Environment.recursor_family	D	linked-model-def	M1_PUBLIC	axiom-free
 core.bool.Bool.then_some	Kernel.hint_index.key.closure.Insts.CoreOpsFunctionFnTupleU32OptionU32.call	D	linked-model-def	M1_PUBLIC	axiom-free
 core.bool.Bool.then_some	Kernel.inductive.Gadgets.find.closure.Insts.CoreOpsFunctionFnPairShared3StrBoolOptionU32.call	D	linked-model-def	M1_PUBLIC	axiom-free
+core.bool.Bool.then_some	Kernel.limits.Budget.remaining	D	linked-model-def	M1_PUBLIC	axiom-free
 core.bool.Bool.then_some	Kernel.nbe.Engine.static_proof_open	D	linked-model-def	M1_PUBLIC	axiom-free
 core.bool.Bool.then_some	Kernel.nbe.Engine.static_proof_open_mono	D	linked-model-def	M1_PUBLIC	axiom-free
 core.bool.Bool.then_some	Kernel.nbe.Engine.step.closure.Insts.CoreOpsFunctionFnOnceTupleMut6EngineResultOptionVFail.call_once_open	D	linked-model-def	M1_PUBLIC	axiom-free
