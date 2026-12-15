@@ -5759,7 +5759,8 @@ impl<'a> Engine<'a> {
     /// Conversion iterates over steps that replace the compared pair by an
     /// equivalent one (unfolding, reduction, proof irrelevance), so the
     /// native stack does not grow with the length of a reduction sequence.
-    /// Every pair visited this way has the same verdict and is cached with it.
+    /// Cache only the prefix justified by the verdict. If comparing a saved
+    /// pair succeeds, its reduced suffix need not have been decided.
     fn conv(&mut self, x: V, y: V) -> Result<bool> {
         let mut deferred = None;
         let (mut x, mut y) = (x, y);
@@ -7158,6 +7159,207 @@ mod tests {
             }
             assert_eq!(en.s.vals[application.0 as usize].whnf_or_domain, NONE);
         }
+    }
+
+    #[test]
+    fn regular_conversion_before_duplication() {
+        std::thread::Builder::new().stack_size(crate::parse::STACK_BYTES)
+            .spawn(check_regular_conversion).unwrap().join().unwrap();
+    }
+
+    fn check_regular_conversion() {
+        use crate::declaration::{Declaration, Safety, Signature};
+        use crate::env::Hints;
+        use crate::limits::Budget;
+
+        let mut input = crate::parse::Input::new(std::num::NonZeroUsize::MIN);
+        input.read(include_bytes!("../tests/nat-init-4.35.0.ndjson").as_slice(), None).unwrap();
+        let nat = input.env.name_map()["Nat"];
+        let nt = input.t.constant(nat, &[]);
+        let zero = input.t.constant(input.env.name_map()["Nat.zero"], &[]);
+        let arrow = input.t.node(Node::Pi(nt, nt));
+        let binary = input.t.node(Node::Pi(nt, arrow));
+        let split_ty = input.t.node(Node::Pi(arrow, arrow));
+        let id = input.env.name("idNat");
+        let fork = input.env.name("fork");
+        let l = input.env.name("left");
+        let r = input.env.name("right");
+        let split = input.env.name("split");
+        let hold = input.env.name("hold");
+        let abbrev = input.env.name("abbrevHold");
+        for (name, ty) in [(fork, binary), (l, arrow), (r, arrow)] {
+            input.declare(Declaration::Axiom {
+                signature: Signature { name, params: vec![], ty },
+                unsafe_: false,
+            }).unwrap();
+        }
+        // split f x := fork (f (left x)) (f (right x))
+        let x = input.t.node(Node::Bound(0));
+        let f = input.t.node(Node::Bound(1));
+        let mut body = input.t.constant(fork, &[]);
+        for side in [l, r] {
+            let g = input.t.constant(side, &[]);
+            let gx = input.t.app(g, x);
+            let fgx = input.t.app(f, gx);
+            body = input.t.app(body, fgx);
+        }
+        let inner = input.t.node(Node::Lam(nt, body));
+        let split_value = input.t.node(Node::Lam(arrow, inner));
+        let identity = input.t.node(Node::Lam(nt, x));
+        // The argument occurs in the body but beta reduction discards it.
+        let ignore = input.t.node(Node::Lam(nt, zero));
+        let discard = input.t.app(ignore, x);
+        let erase = input.t.node(Node::Lam(nt, discard));
+        let wrap = input.env.name("wrap");
+        let h = input.t.constant(hold, &[]);
+        let hx = input.t.app(h, x);
+        let pair = input.t.constant(fork, &[]);
+        let pair = input.t.app(pair, hx);
+        let pair = input.t.app(pair, zero);
+        let wrapped = input.t.node(Node::Lam(nt, pair));
+        for (name, ty, value) in [
+            (id, arrow, identity), (split, split_ty, split_value),
+            (hold, arrow, erase), (abbrev, arrow, erase), (wrap, arrow, wrapped),
+        ] {
+            input.declare(Declaration::Definition {
+                signature: Signature { name, params: vec![], ty },
+                value,
+                hints: if name == abbrev { Hints::Abbrev } else { Hints::Regular(1) },
+                safety: Safety::Safe,
+            }).unwrap();
+        }
+        input.flush().unwrap();
+        let c = input.t.constant(id, &[]);
+        let mut slow = x;
+        for _ in 0..=PROBE_BUDGET {
+            slow = input.t.app(c, slow);
+        }
+        let slow = input.t.node(Node::Lam(nt, slow));
+        let mut en = Engine::new(
+            input.t, None, &input.env, &crate::synthetic::Context::LIVE,
+            Store::default(), vec![], false, false,
+        );
+        let mut a = en.eval(ROOT, slow).ok().unwrap();
+        let mut b = en.eval(ROOT, identity).ok().unwrap();
+        let split = en.named(split, &[]);
+        let z = en.eval(ROOT, zero).ok().unwrap();
+        for _ in 0..6 {
+            a = en.neutral_apply(split, a);
+            b = en.neutral_apply(split, b);
+        }
+        let x = en.neutral_apply(a, z);
+        let y = en.neutral_apply(b, z);
+        let key = |a: V, b: V| pack(a.0.min(b.0), a.0.max(b.0));
+        // A nested probe cannot clear its owner's abort or publish a verdict.
+        en.probe = Some(1);
+        assert!(en.conv(x, y).is_err());
+        assert!(en.aborted);
+        assert_eq!(en.probe, Some(0));
+        assert!(en.s.equal[0].get(key(x, y)).is_none());
+        assert!(en.s.unequal[0].get(key(x, y)).is_none());
+        en.probe = None;
+        en.aborted = false;
+        en.failure = None;
+
+        // Unfolding split duplicates the argument under distinct calls.
+        // Comparing it just once fits the budget, expanding the tree does not.
+        en.budget = Budget::fixed(100_000);
+        assert_eq!(en.conv(x, y).ok(), Some(true));
+        assert!(en.s.equal[0].get(key(x, y)).is_some());
+        let sx = en.step(x, false).ok().flatten().unwrap();
+        let sy = en.step(y, false).ok().flatten().unwrap();
+        assert!(en.s.equal[0].get(key(sx, sy)).is_none());
+        assert!(en.s.unequal[0].get(key(sx, sy)).is_none());
+        assert_eq!(en.conv(y, x).ok(), Some(true));
+        en.budget = Budget::fixed(100_000);
+        assert_eq!(en.conv(sy, sx).ok(), Some(true));
+
+        let id = en.named(id, &[]);
+        let hold = en.named(hold, &[]);
+        let abbrev = en.named(abbrev, &[]);
+        let mut long = z;
+        for _ in 0..2100 {
+            long = en.neutral_apply(id, long);
+        }
+        let hx = en.neutral_apply(hold, long);
+        let hy = en.neutral_apply(hold, z);
+        en.depth_limit = 4;
+        en.budget = Budget::fixed(2300);
+        assert_eq!(en.conv(hx, hy).ok(), Some(true));
+        assert!(!en.aborted);
+        assert_eq!(en.probe, None);
+
+        let ax = en.neutral_apply(abbrev, long);
+        let ay = en.neutral_apply(abbrev, z);
+        en.budget = Budget::fixed(2300);
+        assert_eq!(en.conv(ax, ay).ok(), Some(true));
+        assert_ne!(en.s.vals[ax.0 as usize].red, NONE);
+
+        // A completed negative verdict is reusable in either direction.
+        en.depth_limit = DEPTH_LIMIT;
+        let one = en.nat(BigUint::one());
+        let ix = en.neutral_apply(id, long);
+        let iy = en.neutral_apply(id, one);
+        en.budget = Budget::fixed(20_000);
+        assert_eq!(en.conv(ix, iy).ok(), Some(false));
+        assert!(en.s.unequal[0].get(key(ix, iy)).is_some());
+        en.budget = Budget::fixed(1);
+        assert_eq!(en.conv(iy, ix).ok(), Some(false));
+        assert!(en.budget.finish(Ok(())).is_ok());
+
+        // wrap n := fork (hold n) 0. Both probes expire. The saved
+        // arguments differ but ordinary conversion of the fork succeeds.
+        let wrap = en.named(wrap, &[]);
+        let mut other = one;
+        for _ in 0..2100 {
+            other = en.neutral_apply(id, other);
+        }
+        let wx = en.neutral_apply(wrap, other);
+        let wy = en.neutral_apply(wrap, z);
+        en.budget = Budget::fixed(20_000);
+        assert_eq!(en.conv(wx, wy).ok(), Some(true));
+        assert!(en.s.unequal[0].get(key(other, z)).is_some());
+        assert_eq!(en.conv(wy, wx).ok(), Some(true));
+
+        // A missing native verdict stops the declaration, even in a probe.
+        en.native_on_demand();
+        let add = input.env.name_map()["Nat.add"];
+        let plus = en.named(add, &[]);
+        let left = en.neutral_apply(plus, z);
+        let sum = en.neutral_apply(left, one);
+        en.probe = Some(PROBE_BUDGET);
+        assert!(en.conv(sum, one).is_err());
+        assert_eq!(en.wanted(), Some(add));
+        assert!(!en.aborted);
+        assert!(en.s.equal[0].get(key(sum, one)).is_none());
+        assert!(en.s.unequal[0].get(key(sum, one)).is_none());
+    }
+
+    #[test]
+    fn probe_zero_does_not_hide_declaration_limits() {
+        use crate::limits::{Budget, Limits, with_limits};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static CANCEL: AtomicBool = AtomicBool::new(false);
+        let env = Environment::new();
+        let mut en = Engine::new(
+            Terms::new(), None, &env, &crate::synthetic::Context::LIVE,
+            Store::default(), vec![], false, false,
+        );
+        en.probe = Some(1);
+        en.budget = Budget::fixed(1);
+        assert!(en.charge_probe().is_ok());
+        assert_eq!(en.probe, Some(0));
+        assert!(en.budget.finish(Ok(())).is_ok());
+        assert!(en.charge_probe().is_err());
+        assert!(!en.aborted);
+        assert!(matches!(en.budget.finish(Ok(())).unwrap_err().exception(), KernelException::DeterministicTimeout));
+
+        en.budget = with_limits(1, 0, &CANCEL, || Budget::from(Limits::declaring()));
+        CANCEL.store(true, Ordering::Relaxed);
+        assert!(en.charge_probe().is_err());
+        CANCEL.store(false, Ordering::Relaxed);
+        assert!(!en.aborted);
+        assert!(matches!(en.budget.finish(Ok(())).unwrap_err().exception(), KernelException::Interrupted));
     }
 
     #[test]
