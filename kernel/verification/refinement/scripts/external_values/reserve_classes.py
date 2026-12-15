@@ -88,7 +88,7 @@ def equation(fn, key, value, length, n, size, reply):
     {fn} eqK hashK build m (UScalar.mk (BitVec.ofNat _ {n})) = {REPLY[reply]} := by
   simp only [{fn}, abi, bind_ok, card, Usize.max, Usize.numBits, UScalarTy.numBits, UScalar.val,
     BitVec.toNat_ofNat, arch, show ({size}#usize).bv.toNat = {size} from rfl]
-  first | norm_num | rfl
+  norm_num
 """
 
 
