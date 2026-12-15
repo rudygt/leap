@@ -158,10 +158,11 @@ private theorem arenaReads_of_fork_child {α : Type} [Leap.EndStatement.ArenaRec
     {a b : verified_arena.Arena α} (ht0 : a.tail.val = []) (hb : b.base = a.base) (ht : b.tail.val = []) :
     Layered.Stateful.ArenaReads a b := by
   have hteq : b.tail = a.tail := by
-    cases hbt : b.tail with | mk vb hbp =>
-    cases hat : a.tail with | mk va hap =>
+    cases hbt : b.tail with | mk sb =>
+    cases hat : a.tail with | mk sa =>
     simp only [hbt, hat] at ht ht0
-    subst ht; subst ht0; rfl
+    congr 1
+    exact Subtype.ext (ht.trans ht0.symm)
   exact arenaReads_of_base_tail hb hteq
 
 private theorem terms_fork_leased_parent {t child parent' : term.Terms} {lease : term.TermsLease}
@@ -225,9 +226,9 @@ private theorem terms_fork_leased_parent {t child parent' : term.Terms} {lease :
   have rNC := arenaReads_of_fork_child tn0 cnB cnT
   have rSC := arenaReads_of_fork_child ts0 csB csT
   let s0 : scope_backend.Storage := t.scope
-  let scP : scope_backend.Storage :=
-    { s0 with packed := pP, extra := eP, level_args := laP, wide_masks := wP,
-      nats := nP, strs := stP, free_bounds := fbP, hints := hP }
+  let scP : scope_backend.Storage := { s0 with
+    packed := pP, extra := eP, level_args := laP, wide_masks := wP,
+    nats := nP, strs := stP, free_bounds := fbP, hints := hP }
   have hTO : Layered.Stateful.TermStoreSame t.scope scP :=
     ⟨rP, rE, rLA, rW, rN, rS, rFB, rfl, fun _ => rfl,
       by change t.scope.base_len.val ≤ arenaLen pP; rw [rP.len]; exact hok.terms.freeBounds.baseLen,
@@ -483,7 +484,7 @@ private theorem release_batch_frame {a b : parse.Input} {batch : parse.Batch}
     termsBacking := ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
     env := hE, cache := rfl, compact := rfl
     namesWF := hwN', keysWF := hwK'
-    backing := ⟨by rw [hnb], by rw [hkb]⟩ }, hnt.agree hE hwN' hwK'⟩
+    backing := ⟨by rw [hnb], by rw [hkb]⟩ }, FlushNameTablesOK.agree hnt hE hwN' hwK'⟩
 
 /-- Every returned settlement is a settlement step followed by the import of its verdict's diagnostic into the settled terms. -/
 theorem settle_batch_pre {a out : parse.Input}
@@ -519,7 +520,8 @@ theorem settle_batch_pre {a out : parse.Input}
   obtain ⟨⟨self1, seen1, covered_count, coverage_ok, earliest, panic1⟩, hloop, h⟩ := bind_eq_ok h
   obtain ⟨hfr1, hok1, hlw1, hinst1, hcN1, hcL1, hbk1⟩ :=
     settle_loop_terms batch _ _ _ _ _ _ _ _ hok hlw hinst hloop
-  dsimp only at hfr1 h
+  dsimp only at hfr1
+  simp only [Aeneas.Std.uncurry_apply_pair] at h
   have hev1 : self1.env = a.env := by rw [hfr1]
   have hsf1 : SettleFrame a self1 :=
     SettleFrame.ofTerms hnt (by rw [hfr1]) (by rw [hfr1]) (by rw [hfr1]) hev1
@@ -653,7 +655,6 @@ private theorem snapshot_for_checking_frame {ev ev' : env.Environment}
   have hbt : b = true := massert_ok hMb
   subst hbt
   obtain ⟨⟨b1, a1⟩, hfrK, h⟩ := bind_eq_ok h
-  dsimp only at h
   obtain ⟨uMb1, hMb1, h⟩ := bind_eq_ok h
   cases uMb1
   have hb1t : b1 = true := massert_ok hMb1
@@ -723,7 +724,6 @@ theorem dispatch_batch_frame {a b : parse.Input} {budgets : Usize × Usize} {use
       exact dispatch_loop_frame _ _ _ _ _ _ _ hokF hlwF hinstF hnte hd
     · obtain ⟨_, -, hdisp⟩ := bind_eq_ok hdisp
       obtain ⟨_, -, hdisp⟩ := bind_eq_ok hdisp
-      obtain ⟨_, -, hdisp⟩ := bind_eq_ok hdisp
       obtain ⟨⟨d1, s2⟩, hd, hdisp⟩ := bind_eq_ok hdisp
       obtain ⟨rfl, -⟩ := Prod.mk.inj (Result.ok_injective hdisp)
       unfold parse.Input.dispatch at hd
@@ -791,7 +791,7 @@ theorem InputCore.check_queued {a out : parse.Input} {budgets : Usize × Usize}
           unfold parse.Input.settle_batch.closure_1.Insts.CoreOpsFunctionFnOnceTupleErrorDiagnosticErrorDiagnostic.call_once at hinner
           obtain ⟨⟨e1, t1⟩, himp, hinner⟩ := bind_eq_ok hinner
           obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hinner)
-          simp only [Bool.false_eq_true, ↓reduceIte] at hmap
+          rw [ite_self] at hmap
           have htEq : self1.t = t1 := (Prod.mk.inj (Result.ok_injective hmap)).2.symm
           have hcImp := (hcMid.importDiag himp).1
           rw [hOutEq, htEq]
