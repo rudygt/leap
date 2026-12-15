@@ -144,18 +144,25 @@ private theorem arenaReads_of_base_tail {α : Type} [Leap.EndStatement.ArenaReco
   have hcell : arenaCell b = arenaCell a := by
     funext k
     unfold arenaCell verified_arena.Arena.try_get
-    simp only [hb, ht]
+    rw [hb, ht]
   have hlen : arenaLen b = arenaLen a := by
     change b.base.len.val + b.tail.val.length = a.base.len.val + a.tail.val.length
     rw [hb, ht]
-  exact ⟨fun hw => ⟨hb ▸ hw.base, by rw [hlen]; exact hw.bounded,
-    fun i hi => by rw [hcell]; exact hw.cells i (hlen ▸ hi),
-    fun i hi => by rw [hcell]; exact hw.past i (hlen ▸ hi)⟩, hcell, hlen⟩
+  exact ⟨fun hw => {
+    cells := fun i hi => by rw [hcell]; exact hw.cells i (hlen ▸ hi)
+    past := fun i hi => by rw [hcell]; exact hw.past i (hlen ▸ hi)
+    base := hb ▸ hw.base
+    bounded := by rw [hlen]; exact hw.bounded }, hcell, hlen⟩
 
 private theorem arenaReads_of_fork_child {α : Type} [Leap.EndStatement.ArenaRecord α]
     {a b : verified_arena.Arena α} (ht0 : a.tail.val = []) (hb : b.base = a.base) (ht : b.tail.val = []) :
-    Layered.Stateful.ArenaReads a b :=
-  arenaReads_of_base_tail hb (Subtype.ext (ht.trans ht0.symm))
+    Layered.Stateful.ArenaReads a b := by
+  have hteq : b.tail = a.tail := by
+    cases hbt : b.tail with | mk vb hbp =>
+    cases hat : a.tail with | mk va hap =>
+    simp only [hbt, hat] at ht ht0
+    subst ht; subst ht0; rfl
+  exact arenaReads_of_base_tail hb hteq
 
 private theorem terms_fork_leased_parent {t child parent' : term.Terms} {lease : term.TermsLease}
     (hok : StoreOK t.u.levels t.scope) (hlw : LevelArenaWF t.u.levels) (hinst : InstOK t)
@@ -217,9 +224,11 @@ private theorem terms_fork_leased_parent {t child parent' : term.Terms} {lease :
   have rWC := arenaReads_of_fork_child tw0 cwB cwT
   have rNC := arenaReads_of_fork_child tn0 cnB cnT
   have rSC := arenaReads_of_fork_child ts0 csB csT
-  have hTO : Layered.Stateful.TermStoreSame t.scope
-      { t.scope with packed := pP, extra := eP, level_args := laP, wide_masks := wP,
-        nats := nP, strs := stP, free_bounds := fbP, hints := hP } :=
+  let s0 : scope_backend.Storage := t.scope
+  let scP : scope_backend.Storage :=
+    { s0 with packed := pP, extra := eP, level_args := laP, wide_masks := wP,
+      nats := nP, strs := stP, free_bounds := fbP, hints := hP }
+  have hTO : Layered.Stateful.TermStoreSame t.scope scP :=
     ⟨rP, rE, rLA, rW, rN, rS, rFB, rfl, fun _ => rfl,
       by change t.scope.base_len.val ≤ arenaLen pP; rw [rP.len]; exact hok.terms.freeBounds.baseLen,
       hok.terms.freeBounds.baseBelowTail⟩
@@ -235,9 +244,7 @@ private theorem terms_fork_leased_parent {t child parent' : term.Terms} {lease :
      fun k x hx => by rw [rLA.cell]; exact hx, fun k x hx => by rw [rW.cell]; exact hx,
      fun k x hx => by rw [rN.cell]; exact hx, fun k x hx => by rw [rS.cell]; exact hx⟩
     rP.len rfl hh
-  have hSS : Layered.Stateful.StoreSame t.scope
-      { t.scope with packed := pP, extra := eP, level_args := laP, wide_masks := wP,
-        nats := nP, strs := stP, free_bounds := fbP, hints := hP } :=
+  have hSS : Layered.Stateful.StoreSame t.scope scP :=
     ⟨hTO, rfl, rfl, rfl, rfl, rfl, hcO⟩
   have hPhys := Layered.Stateful.TermsPhysOK.of_same ⟨hok, hlw, hinst⟩ hSS rL rfl rfl rfl
   exact ⟨hPhys.store, hPhys.levels, hPhys.inst, fun k => congrFun hTO.termCell k,
@@ -284,7 +291,6 @@ theorem settle_loop_terms (batch : parse.Batch) :
       exact ⟨by rw [hfr], hok2, hlw2, hinst2, fun k => (hcN2 k).trans (hcN' k),
         fun k => (hcL2 k).trans (hcL' k), hbk'.trans hbk2⟩
     | some n =>
-      simp only [lift, bind_ok] at h
       obtain ⟨hfr, hok2, hlw2, hinst2, hcN2, hcL2, hbk2⟩ := ih _ _ _ _ _ _ _ _ hok' hlw' hinst' h
       exact ⟨by rw [hfr], hok2, hlw2, hinst2, fun k => (hcN2 k).trans (hcN' k),
         fun k => (hcL2 k).trans (hcL' k), hbk'.trans hbk2⟩
@@ -407,11 +413,11 @@ theorem recheck_frame {a b : parse.Input} {batch : parse.Batch} {seen : Slice Bo
   obtain ⟨⟨r, progress⟩, -, h⟩ := bind_eq_ok h
   obtain ⟨hok1, hlw1, hinst1, hcN1, hcL1, hbk1⟩ := terms_fork_leased_parent hok hlw hinst hfk
   obtain ⟨hpsEq, -, -⟩ := pooled_store_frame hps
-  have ht1 : self1.t = t := congrArg parse.Input.t hpsEq
-  have hev1 : self1.env = a.env := congrArg parse.Input.env hpsEq
-  have hvw1 : self1.views = a.views := congrArg parse.Input.views hpsEq
-  have hrt1 : self1.root = a.root := congrArg parse.Input.root hpsEq
-  have hfp1 : self1.fingerprints = a.fingerprints := congrArg parse.Input.fingerprints hpsEq
+  have ht1 : self1.t = t := by rw [hpsEq]
+  have hev1 : self1.env = a.env := by rw [hpsEq]
+  have hvw1 : self1.views = a.views := by rw [hpsEq]
+  have hrt1 : self1.root = a.root := by rw [hpsEq]
+  have hfp1 : self1.fingerprints = a.fingerprints := by rw [hpsEq]
   cases r with
   | Ok p =>
     rcases p with ⟨found, store1⟩
@@ -459,8 +465,8 @@ private theorem release_batch_frame {a b : parse.Input} {batch : parse.Batch}
   unfold env.Environment.retire_snapshot at hret
   obtain ⟨aN, haN, hret⟩ := bind_eq_ok hret
   obtain ⟨aK, haK, hret⟩ := bind_eq_ok hret
-  obtain ⟨_, -, hret⟩ := bind_eq_ok hret
-  obtain ⟨_, -, hret⟩ := bind_eq_ok hret
+  obtain ⟨dl, -, hret⟩ := bind_eq_ok hret
+  obtain ⟨nl, -, hret⟩ := bind_eq_ok hret
   cases Result.ok_injective hret
   obtain ⟨hnb, hntail, -, -⟩ := arena_retire_ok haN
   obtain ⟨hkb, hktail, -, -⟩ := arena_retire_ok haK
@@ -468,7 +474,7 @@ private theorem release_batch_frame {a b : parse.Input} {batch : parse.Batch}
   have rK := arenaReads_of_base_tail hkb hktail
   have hwN' := rN.wf hnt.1
   have hwK' := rK.wf hnt.2.1
-  have hE : EnvAgrees { a.env with names := aN, name_keys := aK, decls_ledger := _, names_ledger := _ } a.env :=
+  have hE : EnvAgrees { a.env with names := aN, name_keys := aK, decls_ledger := dl, names_ledger := nl } a.env :=
     ⟨rfl, rfl, rfl, rfl, rfl, rfl, rN.vals hnt.1, rK.vals hnt.2.1⟩
   refine ⟨{
     views := rfl, root := rfl, fingerprints := rfl
@@ -513,11 +519,12 @@ theorem settle_batch_pre {a out : parse.Input}
   obtain ⟨⟨self1, seen1, covered_count, coverage_ok, earliest, panic1⟩, hloop, h⟩ := bind_eq_ok h
   obtain ⟨hfr1, hok1, hlw1, hinst1, hcN1, hcL1, hbk1⟩ :=
     settle_loop_terms batch _ _ _ _ _ _ _ _ hok hlw hinst hloop
+  dsimp only at hfr1 h
+  have hev1 : self1.env = a.env := by rw [hfr1]
   have hsf1 : SettleFrame a self1 :=
-    SettleFrame.ofTerms hnt (congrArg parse.Input.views hfr1) (congrArg parse.Input.root hfr1)
-      (congrArg parse.Input.fingerprints hfr1) (congrArg parse.Input.env hfr1)
+    SettleFrame.ofTerms hnt (by rw [hfr1]) (by rw [hfr1]) (by rw [hfr1]) hev1
       hok1 hlw1 hinst1 hcN1 hcL1 hbk1
-  have hnt1 : FlushNameTablesOK self1.env := (congrArg parse.Input.env hfr1).symm ▸ hnt
+  have hnt1 : FlushNameTablesOK self1.env := hev1.symm ▸ hnt
   cases panic1 with
   | some p =>
     rcases p with ⟨_, err⟩
@@ -603,11 +610,10 @@ theorem dispatch_loop_frame {T1 : Type}
     obtain ⟨runR, -, h⟩ := bind_eq_ok h
     obtain ⟨hok1, hlw1, hinst1, hcN1, hcL1, hbk1⟩ := terms_fork_leased_parent hok hlw hinst hfk
     obtain ⟨hpsEq, -, -⟩ := pooled_store_frame hps
-    have ht1 : self1.t = t := congrArg parse.Input.t hpsEq
-    have hev1 : self1.env = a.env := congrArg parse.Input.env hpsEq
+    have ht1 : self1.t = t := by rw [hpsEq]
+    have hev1 : self1.env = a.env := by rw [hpsEq]
     have hsf1 : SettleFrame a self1 :=
-      SettleFrame.ofTerms hnt (congrArg parse.Input.views hpsEq) (congrArg parse.Input.root hpsEq)
-        (congrArg parse.Input.fingerprints hpsEq) hev1
+      SettleFrame.ofTerms hnt (by rw [hpsEq]) (by rw [hpsEq]) (by rw [hpsEq]) hev1
         (ht1 ▸ hok1) (ht1 ▸ hlw1) (ht1 ▸ hinst1)
         (fun k => by rw [ht1]; exact hcN1 k) (fun k => by rw [ht1]; exact hcL1 k) (ht1 ▸ hbk1)
     have hnt1 : FlushNameTablesOK self1.env := hev1.symm ▸ hnt
@@ -641,11 +647,13 @@ private theorem snapshot_for_checking_frame {ev ev' : env.Environment}
       FlushNameTablesOK ev' := by
   unfold env.Environment.snapshot_for_checking at h
   obtain ⟨⟨b, a⟩, hfrN, h⟩ := bind_eq_ok h
+  dsimp only at h
   obtain ⟨uMb, hMb, h⟩ := bind_eq_ok h
   cases uMb
   have hbt : b = true := massert_ok hMb
   subst hbt
   obtain ⟨⟨b1, a1⟩, hfrK, h⟩ := bind_eq_ok h
+  dsimp only at h
   obtain ⟨uMb1, hMb1, h⟩ := bind_eq_ok h
   cases uMb1
   have hb1t : b1 = true := massert_ok hMb1
@@ -692,7 +700,7 @@ theorem dispatch_batch_frame {a b : parse.Input} {budgets : Usize × Usize} {use
   obtain ⟨sm, -, h⟩ := bind_eq_ok h
   obtain ⟨⟨v3, order⟩, -, h⟩ := bind_eq_ok h
   obtain ⟨⟨⟨env1, snap1⟩, e⟩, hsnap, h⟩ := bind_eq_ok h
-  simp only [lift, alloc.sync.Arc.clone, bind_ok] at h
+  simp only [alloc.sync.Arc.clone] at h
   obtain ⟨i1, -, h⟩ := bind_eq_ok h
   obtain ⟨workers, -, h⟩ := bind_eq_ok h
   obtain ⟨⟨self1, dispatched⟩, hdisp, h⟩ := bind_eq_ok h
@@ -715,13 +723,13 @@ theorem dispatch_batch_frame {a b : parse.Input} {budgets : Usize × Usize} {use
       exact dispatch_loop_frame _ _ _ _ _ _ _ hokF hlwF hinstF hnte hd
     · obtain ⟨_, -, hdisp⟩ := bind_eq_ok hdisp
       obtain ⟨_, -, hdisp⟩ := bind_eq_ok hdisp
-      simp only [lift, alloc.sync.Arc.new, bind_ok] at hdisp
+      obtain ⟨_, -, hdisp⟩ := bind_eq_ok hdisp
       obtain ⟨⟨d1, s2⟩, hd, hdisp⟩ := bind_eq_ok hdisp
       obtain ⟨rfl, -⟩ := Prod.mk.inj (Result.ok_injective hdisp)
       unfold parse.Input.dispatch at hd
       exact dispatch_loop_frame _ _ _ _ _ _ _ hokF hlwF hinstF hnte hd
   have hsf01 : SettleFrame a self1 := hsf0.trans hsf1
-  have hnt1 : FlushNameTablesOK self1.env := hnte.agree hsf1.env hsf1.namesWF hsf1.keysWF
+  have hnt1 : FlushNameTablesOK self1.env := FlushNameTablesOK.agree hnte hsf1.env hsf1.namesWF hsf1.keysWF
   cases dispatched with
   | Ok dispatched1 =>
     obtain ⟨-, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
@@ -773,15 +781,17 @@ theorem InputCore.check_queued {a out : parse.Input} {budgets : Usize × Usize}
         | Ok u =>
           cases u
           unfold core.result.Result.map_errT0ErrorDiagnosticErrorDiagnosticsettle_batchclosure_1 at hmap
-          simp only [bind_ok, ↓reduceIte] at hmap
+          simp only [bind_ok] at hmap
           have htEq : self1.t = mid.t := (Prod.mk.inj (Result.ok_injective hmap)).2.symm
           have hEq : self1 = mid := by rw [hOutEq, htEq]
           exact hEq ▸ hcMid
         | Err e =>
-          unfold core.result.Result.map_errT0ErrorDiagnosticErrorDiagnosticsettle_batchclosure_1
-            parse.Input.settle_batch.closure_1.Insts.CoreOpsFunctionFnOnceTupleErrorDiagnosticErrorDiagnostic.call_once at hmap
-          obtain ⟨⟨e1, t1⟩, himp, hmap⟩ := bind_eq_ok hmap
-          simp only [bind_ok, Bool.false_eq_true, ↓reduceIte] at hmap
+          unfold core.result.Result.map_errT0ErrorDiagnosticErrorDiagnosticsettle_batchclosure_1 at hmap
+          obtain ⟨⟨r2, b2, c2⟩, hinner, hmap⟩ := bind_eq_ok hmap
+          unfold parse.Input.settle_batch.closure_1.Insts.CoreOpsFunctionFnOnceTupleErrorDiagnosticErrorDiagnostic.call_once at hinner
+          obtain ⟨⟨e1, t1⟩, himp, hinner⟩ := bind_eq_ok hinner
+          obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hinner)
+          simp only [Bool.false_eq_true, ↓reduceIte] at hmap
           have htEq : self1.t = t1 := (Prod.mk.inj (Result.ok_injective hmap)).2.symm
           have hcImp := (hcMid.importDiag himp).1
           rw [hOutEq, htEq]
