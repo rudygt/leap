@@ -9,7 +9,7 @@ import Layered.Stateful.Phys
 /-!
 # Input Transactions (`parse/transaction.rs`)
 
-`Terms::rewind` (`term.rs:174-180`) to the mark of an earlier `Terms` whose arenas are prefixes of
+`Terms::rewind` (`term.rs:181-191`) to the mark of an earlier `Terms` whose arenas are prefixes of
 the current ones gives back exactly those arenas, with the free-name cache restricted to them and
 the other caches emptied, so the term-store invariants of the earlier `Terms` hold again.
 `Input::checkpoint`, `Input::commit_checkpoint` and `Input::rollback` are described by their frames:
@@ -398,7 +398,7 @@ private theorem forget_fingerprints_fields {a b : parse.Input}
   cases Result.ok_injective h
   exact ⟨rfl, rfl, rfl, rfl⟩
 
-/-- `Input::rollback` (`parse/transaction.rs:558-588`) with no batch in flight, to a checkpoint
+/-- `Input::rollback` (`parse/transaction.rs:579-613`) with no batch in flight, to a checkpoint
 whose terms `t0` and environment `e0` the current ones extend, restores `t0`'s arenas and term-store
 invariants and an environment that agrees with `e0`, closing the checkpoint. -/
 theorem input_rollback_restores {inp inp' : parse.Input}
@@ -637,7 +637,7 @@ theorem checkpoint_after_flush_frame {inp inp' : parse.Input} {cp : parse.transa
       cases hinp'
       exact ⟨hown, hfr, hbeg, htc, hvb, hrep'.1, hrep'.2, rfl, rfl⟩
 
-/-- `Input::checkpoint` (`parse/transaction.rs:495-516`) flushes, freezes the terms, begins the
+/-- `Input::checkpoint` (`parse/transaction.rs:508-533`) flushes, freezes the terms, begins the
 environment's transaction and the module views' journal, and records the terms' mark, the name-arena
 length and the enclosing transaction. -/
 theorem input_checkpoint_frame {inp inp' : parse.Input} {cp : parse.transaction.Checkpoint}
@@ -668,7 +668,7 @@ private theorem clear_dependencies_fields {a b : parse.Input}
   cases Result.ok_injective h
   exact ⟨rfl, rfl, rfl, rfl⟩
 
-/-- `Input::commit_checkpoint` (`parse/transaction.rs:529-550`) flushes, restores the partial
+/-- `Input::commit_checkpoint` (`parse/transaction.rs:546-571`) flushes, restores the partial
 definitions exactly when it closes a module, commits the environment's transaction and the module
 views' journal, and reopens the enclosing transaction. -/
 theorem input_commit_frame {inp inp' : parse.Input} {cp : parse.transaction.Checkpoint}
@@ -1116,7 +1116,7 @@ private theorem known_new_agree {ev ev' : env.Environment} (hE : EnvAgrees ev' e
 
 /-- `Input::rollback` with no batch in flight, to the checkpoint taken at `inpC`, gives back `inpC`'s
 static world, environment invariant, name tables and term-store invariants, with the checkpoint closed
-(`parse/transaction.rs:558-588`). The checkpoint's journal entry `e0` agrees with `inpC`'s environment,
+(`parse/transaction.rs:579-613`). The checkpoint's journal entry `e0` agrees with `inpC`'s environment,
 as `env_begin_journaled` gives. -/
 theorem input_rollback_world
     {inp inpC inp' : parse.Input} {cp : parse.transaction.Checkpoint} {e0 : env.Environment}
@@ -1576,7 +1576,7 @@ private theorem termsPrefix_of_eq {t1 t2 : term.Terms}
    ha.nats ▸ List.prefix_refl _, ha.strs ▸ List.prefix_refl _, hl ▸ List.prefix_refl _⟩
 
 /-- A nested transaction over a fresh input, on the path with no batch in flight
-(`parse.rs`, `parse/transaction.rs:495-588`): after `Input::new`, a checkpoint, builder calls, an inner
+(`parse.rs`, `parse/transaction.rs:508-613`): after `Input::new`, a checkpoint, builder calls, an inner
 checkpoint, builder calls, the inner commit, builder calls and the rollback of the outer checkpoint, the
 input reads the static world it read right after the outer checkpoint, keeps its invariants and is
 outside any transaction again. -/

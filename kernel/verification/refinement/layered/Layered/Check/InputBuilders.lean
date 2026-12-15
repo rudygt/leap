@@ -487,7 +487,6 @@ private theorem storage_map_default_empty {K V : Type}
   cases Result.ok_injective hhm
   exact ⟨rfl, rfl, rfl⟩
 
-/-- `Environment::new` builds consistent name tables whose map resolves only the root's empty text. -/
 private theorem map_default_get {K Q V : Type} [DecidableEq Q] {H : core.hash.Hash K} {E : core.cmp.Eq K}
     {S : storage.StableHash K} {H1 : core.hash.Hash Q} {E1 : core.cmp.Eq Q} {S1 : storage.StableHash Q}
     {B : core.borrow.Borrow K Q} {f : K → Q} {P : storage.PageRecord (K × V)}
@@ -505,6 +504,7 @@ private theorem map_default_get {K Q V : Type} [DecidableEq Q] {H : core.hash.Ha
   rw [hashmap_get _ _ _ hB _ hE1]
   simp [KernelModel.FiniteMap.empty, core.option.Option.is_none]
 
+/-- `Environment::new` builds consistent name tables whose map resolves only the root's empty text. -/
 theorem env_new_tables {e : env.Environment} (he : env.Environment.new = Result.ok e) :
     NameTablesOK e ∧ (∀ q n, nameGet e q = Result.ok (some n) → q = toStr "" ∧ n = 0#u32) := by
   unfold env.Environment.new at he
@@ -832,7 +832,7 @@ theorem input_level_sound {inp inp' : parse.Input} {lv : level_ast.Univ} {idx : 
       quotKind := hE.quotKind }
 
 /-- `parse.Input.node` frames all non-term fields, preserves `StoreOK`, `LevelArenaWF`,
-`InstOK`, `EnvOK`, extends `t.scope` and `t.scope.meta`, and denotes `raw` at `idx`. -/
+`InstOK`, `EnvOK`, extends `t.scope`, and denotes `raw` at `idx`. -/
 theorem input_node_sound {inp inp' : parse.Input} {nd : expr_ast.Node} {idx : U32}
     {raw : RawTerm} {rows : U32 → Option env.Decl} {ctx : synthetic.Context}
     (hok : StoreOK inp.t.u.levels inp.t.scope) (hlw : LevelArenaWF inp.t.u.levels)
@@ -1037,8 +1037,8 @@ private theorem termNamesIn_all (t : term.Terms) : Layered.Stateful.TermNamesIn 
     | Proj n _ _ => exact Nat.lt_of_lt_of_le n.hBounds hge
     | _ => trivial
 
-/-- `term.Terms.retire` preserves `StoreOK`, `LevelArenaWF`, `InstOK`, `arenaLen`, and every
-`arenaCell` of `nodes`, `meta`, and `levels` (only decrementing lease counters). -/
+/-- `term.Terms.retire` preserves `StoreOK`, `LevelArenaWF`, `InstOK`, `termLen`, `termCell`,
+and the level arena length and cells (only decrementing lease counters). -/
 theorem terms_retire_ok {t t' : term.Terms} {lease : term.TermsLease}
     (hok : StoreOK t.u.levels t.scope) (hlw : LevelArenaWF t.u.levels) (hinst : InstOK t)
     (h : term.Terms.retire t lease = Result.ok t') :
@@ -1175,8 +1175,8 @@ private theorem arena_freeze_tail_nil {α : Type} {a a' : verified_arena.Arena �
           · obtain ⟨-, rfl⟩ := Prod.mk.inj (Result.ok_injective hva); rfl
           · simp at hva
 
-/-- `term.Terms.freeze` preserves `StoreOK`, `LevelArenaWF`, `InstOK`, every node/meta/level cell,
-and leaves `nodes`/`meta`/`levels` with empty `tail`. -/
+/-- `term.Terms.freeze` preserves `StoreOK`, `LevelArenaWF`, `InstOK`, `termLen`, `termCell`,
+and the level arena length and cells, and leaves `packed`, `extra`, and `levels` with empty `tail`. -/
 theorem terms_freeze_ok {t t' : term.Terms}
     (hok : StoreOK t.u.levels t.scope) (hlw : LevelArenaWF t.u.levels) (hinst : InstOK t)
     (h : term.Terms.freeze t = Result.ok t') :
