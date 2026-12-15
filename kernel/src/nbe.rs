@@ -1303,10 +1303,11 @@ fn numeral_bytes(n: &BigUint) -> u64 {
     n.bits().div_ceil(8)
 }
 
-/// One step of conversion: a verdict, or an equivalent pair to compare next.
+/// A verdict, an equivalent pair, or an inconclusive argument comparison.
 enum Step {
     Done(bool),
     Next(V, V),
+    Defer,
 }
 
 pub(crate) struct Engine<'a> {
@@ -5760,13 +5761,7 @@ impl<'a> Engine<'a> {
     /// native stack does not grow with the length of a reduction sequence.
     /// Every pair visited this way has the same verdict and is cached with it.
     fn conv(&mut self, x: V, y: V) -> Result<bool> {
-        self.conv_loop(x, y, true)
-    }
-
-    /// The reduction probe bypasses argument probes along this chain of
-    /// head reductions. Recursive comparisons still use ordinary conversion
-    /// under the enclosing probe.
-    fn conv_loop(&mut self, x: V, y: V, try_args: bool) -> Result<bool> {
+        let mut deferred = None;
         let (mut x, mut y) = (x, y);
         let mut visited = SmallVec::<[u64; 4]>::new();
         let eager = usize::from(self.eager);
@@ -5786,18 +5781,34 @@ impl<'a> Engine<'a> {
             if self.s.unequal[eager].get(key).is_some() {
                 break false;
             }
-            visited.push(key);
-            // Let head reduction use its own native operand probes. Only
-            // bound the recursive work when the reduction chain ends.
-            let probe = !try_args && !self.view().reducible(x) && !self.view().reducible(y);
+            // A retry can prove the original pair by its arguments. That
+            // evidence does not justify publishing the abandoned suffix.
+            if deferred.is_none() {
+                visited.push(key);
+            }
+            // Keep native operand probes intact during head reduction.
+            // Bound only the guarded step at a pair of irreducible heads.
+            let probe = deferred.is_some() && !self.view().reducible(x) && !self.view().reducible(y);
             if probe {
                 self.probe = Some(PROBE_BUDGET);
             }
-            let step = self.guarded(|en| en.conv_step(x, y, try_args));
+            let step = self.guarded(|en| en.conv_step(x, y, deferred.is_none()));
             if probe {
                 self.probe = None;
+                if std::mem::take(&mut self.aborted) {
+                    self.failure = None;
+                    if let Some((a, b)) = deferred.take() {
+                        if self.guarded(|en| en.conv_spines(a, b))? {
+                            break true;
+                        }
+                    }
+                    // Arguments can differ while the applications agree.
+                    // Resume ordinary conversion at the reduced pair.
+                    continue;
+                }
             }
             match step? {
+                Step::Defer => deferred = Some((x, y)),
                 Step::Done(r) => break r,
                 Step::Next(a, b) => (x, y) = (a, b),
             }
@@ -6159,19 +6170,9 @@ impl<'a> Engine<'a> {
             }
             match self.probe_spines(x, y)? {
                 Some(true) => return Ok(Step::Done(true)),
-                None if rank == 1 => {
-                    // Unfolding can erase the expensive argument outright.
-                    // Give that route a bounded turn before committing to
-                    // comparing arguments that unfolding might duplicate.
-                    let reduced = self.conv_loop(x, y, false);
-                    if !std::mem::take(&mut self.aborted) {
-                        return reduced.map(Step::Done);
-                    }
-                    self.failure = None;
-                    if self.conv_spines(x, y)? {
-                        return Ok(Step::Done(true));
-                    }
-                }
+                // Try unfolding before committing to a comparison of
+                // arguments that the definition may discard.
+                None if rank == 1 => return Ok(Step::Defer),
                 _ => {}
             }
         }
