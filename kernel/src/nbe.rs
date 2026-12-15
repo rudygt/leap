@@ -5787,27 +5787,28 @@ impl<'a> Engine<'a> {
             if deferred.is_none() {
                 visited.push(key);
             }
-            // Definitions need their own native operand probes. Bound
-            // each other guarded step, including an eliminator that can
-            // be stuck and compare its arguments rather than reduce.
-            let probe = deferred.is_some() && !self.view().is_definition(x) && !self.view().is_definition(y);
+            // Let reduction, including a recursor's major premise, use
+            // its own native operand probes. Bound a recursive comparison
+            // only once the heads are known to be stuck.
+            let probe = deferred.is_some() && !self.view().reducible(x) && !self.view().reducible(y);
             if probe {
                 self.probe = Some(PROBE_BUDGET);
             }
             let step = self.guarded(|en| en.conv_step(x, y, deferred.is_none()));
             if probe {
                 self.probe = None;
-                if std::mem::take(&mut self.aborted) {
-                    self.failure = None;
-                    if let Some((a, b)) = deferred.take() {
-                        if self.guarded(|en| en.conv_spines(a, b))? {
-                            break true;
-                        }
-                    }
-                    // Arguments can differ while the applications agree.
-                    // Resume ordinary conversion at the reduced pair.
-                    continue;
+            }
+            if let Some((a, b)) = deferred
+                && std::mem::take(&mut self.aborted)
+            {
+                self.failure = None;
+                if self.guarded(|en| en.conv_spines(a, b))? {
+                    break true;
                 }
+                // Arguments can differ while the applications agree.
+                // Resume ordinary conversion at the reduced pair.
+                deferred = None;
+                continue;
             }
             match step? {
                 Step::Defer => deferred = Some((x, y)),
@@ -6224,8 +6225,20 @@ impl<'a> Engine<'a> {
             }
             (false, false) => {}
         }
-        if same && self.conv_spines(x, y)? {
-            return Ok(Step::Done(true));
+        if same {
+            // A recursor can be stuck even though its class admits iota.
+            // Start the local probe after trying the reduction, so it
+            // cannot change the evaluation of the major premise.
+            if !try_args {
+                self.probe = Some(PROBE_BUDGET);
+            }
+            let equal = self.conv_spines(x, y);
+            if !try_args {
+                self.probe = None;
+            }
+            if equal? {
+                return Ok(Step::Done(true));
+            }
         }
         if let (
             Val::Neutral(Head::Proj(nx, ix, sx), spx),
@@ -7160,6 +7173,95 @@ mod tests {
             }
             assert_eq!(en.s.vals[application.0 as usize].whnf_or_domain, NONE);
         }
+    }
+
+    #[test]
+    fn deferred_recursor_keeps_native_major_iterative() {
+        // D n := Nat.rec n (fun _ _ => 0) (Nat.add (Nat.rec 0 (fun _ i => i + 1) 128) 1)
+        // The major reduces to a successor. Reading its nested additions
+        // recurses if an enclosing probe disables the iterative operand path.
+        use crate::declaration::{Declaration, Safety, Signature};
+        use crate::env::Hints;
+        use crate::limits::Budget;
+        let mut input = crate::parse::Input::new(std::num::NonZeroUsize::MIN);
+        input
+            .read(include_bytes!("../tests/nat-init-4.35.0.ndjson").as_slice(), None)
+            .unwrap();
+        let nat = input.env.name_map()["Nat"];
+        let nt = input.t.constant(nat, &[]);
+        let zero = input.t.constant(input.env.name_map()["Nat.zero"], &[]);
+        let arrow = input.t.node(Node::Pi(nt, nt));
+        let id = input.env.name("idNat");
+        let hold = input.env.name("D");
+        let arg = input.t.node(Node::Bound(0));
+        let identity = input.t.node(Node::Lam(nt, arg));
+        let level = input.t.succ(0);
+        let rec = input.t.constant(input.env.name_map()["Nat.rec"], &[level]);
+        let motive = input.t.node(Node::Lam(nt, nt));
+        let rec = input.t.app(rec, motive);
+        let add = input.env.name_map()["Nat.add"];
+        let plus = input.t.constant(add, &[]);
+        let one = input.t.node(Node::Nat(BigUint::from(1u32).into()));
+        let count = input.t.node(Node::Nat(BigUint::from(128u32).into()));
+        let inc = input.t.app(plus, arg);
+        let inc = input.t.app(inc, one);
+        let inc = input.t.node(Node::Lam(nt, inc));
+        let inc = input.t.node(Node::Lam(nt, inc));
+        let major = input.t.app(rec, zero);
+        let major = input.t.app(major, inc);
+        let major = input.t.app(major, count);
+        let major = input.t.app(plus, major);
+        let major = input.t.app(major, one);
+        let discard = input.t.node(Node::Lam(nt, zero));
+        let discard = input.t.node(Node::Lam(nt, discard));
+        let body = input.t.app(rec, arg);
+        let body = input.t.app(body, discard);
+        let body = input.t.app(body, major);
+        let body = input.t.node(Node::Lam(nt, body));
+        for (name, value) in [(id, identity), (hold, body)] {
+            input
+                .declare(Declaration::Definition {
+                    signature: Signature {
+                        name,
+                        params: vec![],
+                        ty: arrow,
+                    },
+                    value,
+                    hints: Hints::Regular(1),
+                    safety: Safety::Safe,
+                })
+                .unwrap();
+        }
+        input.flush().unwrap();
+        let mut en = Engine::new(
+            input.t,
+            None,
+            &input.env,
+            &crate::synthetic::Context::LIVE,
+            Store::default(),
+            vec![],
+            false,
+            false,
+        );
+        assert!(crate::native::authorized(
+            &mut en.t,
+            &input.env,
+            &crate::synthetic::Context::LIVE,
+            &mut en.s.native,
+            add
+        ));
+        let id = en.named(id, &[]);
+        let hold = en.named(hold, &[]);
+        let z = en.eval(ROOT, zero).ok().unwrap();
+        let mut long = z;
+        for _ in 0..2100 {
+            long = en.neutral_apply(id, long);
+        }
+        let x = en.neutral_apply(hold, long);
+        let y = en.neutral_apply(hold, z);
+        en.depth_limit = 32;
+        en.budget = Budget::fixed(1_000_000);
+        assert_eq!(en.conv(x, y).ok(), Some(true));
     }
 
     #[test]
