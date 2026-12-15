@@ -1080,6 +1080,7 @@ Kernel.Funs	def	Kernel.error.ErrorDiagnostic.is_unknown_local	public
 Kernel.Funs	def	Kernel.error.ErrorDiagnostic.local_context_mut	public
 Kernel.Funs	def	Kernel.error.ErrorDiagnostic.refresh_storage	public
 Kernel.Funs	def	Kernel.error.ErrorDiagnostic.replace_exception	public
+Kernel.Funs	def	Kernel.error.ErrorDiagnostic.set_remaining_heartbeats	public
 Kernel.Funs	def	Kernel.error.ErrorDiagnostic.structured	public
 Kernel.Funs	def	Kernel.error.ErrorDiagnostic.with_presentation	public
 Kernel.Funs	def	Kernel.error.ErrorDiagnostic.with_provisional_constants	public
@@ -1758,6 +1759,7 @@ Kernel.Funs	def	Kernel.limits.Budget.beat	public
 Kernel.Funs	def	Kernel.limits.Budget.finish	public
 Kernel.Funs	def	Kernel.limits.Budget.fixed	public
 Kernel.Funs	def	Kernel.limits.Budget.from	public
+Kernel.Funs	def	Kernel.limits.Budget.remaining	public
 Kernel.Funs	def	Kernel.limits.Budget.spent	public
 Kernel.Funs	def	Kernel.limits.Budget.stop	public
 Kernel.Funs	def	Kernel.limits.Budget.unlimited	public
@@ -4974,6 +4976,7 @@ Kernel.Types	field	Kernel.error.Details.contexts	public
 Kernel.Types	field	Kernel.error.Details.exception	public
 Kernel.Types	field	Kernel.error.Details.presentation	public
 Kernel.Types	field	Kernel.error.Details.provisional_constants	public
+Kernel.Types	field	Kernel.error.Details.remaining	public
 Kernel.Types	field	Kernel.error.Details.storage	public
 Kernel.Types	field	Kernel.error.Importer.exprs	public
 Kernel.Types	field	Kernel.error.Importer.levels	public
