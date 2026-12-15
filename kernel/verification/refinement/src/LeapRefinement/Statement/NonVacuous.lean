@@ -6427,7 +6427,7 @@ theorem quietEval_check_declaration_good {p : Nat} {tls : ThreadLocal p}
   unfold Body.Kernel.check.check_declaration
   apply QuietEval.bind (QuietEval.lift (v := false) (by unfold initContext synthetic.Context.impl.live; rfl))
   apply QuietEval.bind (QuietEval.lift (v := ()) (by simp [massert]))
-  apply QuietEval.bind (a := (t, en4.s, .Ok ()))
+  apply QuietEval.bind (a := (t, en4.s, .Ok (), none))
   · rw [Body.Kernel.check.check_declaration_loop.eq_body]
     apply QuietEval.ofMutual
     dsimp only
@@ -6446,6 +6446,8 @@ theorem quietEval_check_declaration_good {p : Nat} {tls : ThreadLocal p}
       unfold limits.Budget.finish; simp [en4, en3, en2, en1, en_start, b0]))
     apply MQuietEval.bind (MQuietEval.lift (v := none) (by
       unfold nbe.Engine.impl.wanted; simp [en4, en3, en2, en1, en_start, hwant0]))
+    apply MQuietEval.bind (MQuietEval.lift (v := none) (by
+      unfold limits.Budget.remaining; simp [en4, en3, en2, en1, en_start, b0, witnessLimits, core.bool.Bool.then_some]))
     apply MQuietEval.bind (MQuietEval.lift (v := (t, en4.s)) (by
       unfold nbe.Engine.into_parts; simp [en4, en3, en2, en1, en_start, ht0]))
     exact MQuietEval.lift rfl
@@ -8072,7 +8074,7 @@ theorem quietEval_error_attach_bad {p : Nat} {tls : ThreadLocal p}
       (alloc.vec.Vec.deref env1.names.base.values) 1#usize = Result.ok (some strD)) :
     let exc := error.KernelException.DeclTypeMismatch (declDef 0#u32) 1#u32
     let diag0 : error.Diagnostic := {
-      exception := exc, presentation := .Text msg,
+      remaining := none, exception := exc, presentation := .Text msg,
       contexts := alloc.vec.Vec.new String, storage := none,
       provisional_constants := alloc.vec.Vec.new declaration.Signature }
     let diag1 : error.Diagnostic := {
@@ -8278,7 +8280,7 @@ private theorem errorDiagnostic_structured_bad
       (core.convert.IntoFrom alloc.string.String.Insts.CoreConvertFromShared0Str)
       exc (toStr "value does not have the declared type") =
     Result.ok (error_ast.Error.Invalid {
-      exception := exc,
+      remaining := none, exception := exc,
       presentation := .Text "value does not have the declared type",
       contexts := alloc.vec.Vec.new String, storage := none,
       provisional_constants := alloc.vec.Vec.new declaration.Signature }) := by
@@ -8315,6 +8317,7 @@ private theorem quietEval_check_decl_bad_wrap {p : Nat} {tls : ThreadLocal p}
       (error.KernelException.DeclTypeMismatch (declDef 0#u32) 1#u32)
       (toStr "value does not have the declared type") = Result.ok (error_ast.Error.Invalid diag0))
     (hreached : en4.budget.reached = none)
+    (hleft : en4.budget.left = core.num.U64.MAX)
     (hwant : en4.wanted = none)
     (hdiag0_exc : diag0.exception = error.KernelException.DeclTypeMismatch (declDef 0#u32) 1#u32)
     (hattach : QuietEval tls (Body.Kernel.error.ErrorDiagnostic.attach (error_ast.Error.Invalid diag0) t2 env1)
@@ -8323,6 +8326,9 @@ private theorem quietEval_check_decl_bad_wrap {p : Nat} {tls : ThreadLocal p}
       (Body.Kernel.check.check_declaration t env1 initContext s
         (envDeclDef 0#u32) (some 0#u32) false witnessLimits)
       (t2, en4.s, .Err (error_ast.Error.Invalid diag)) := by
+  have hdiag0_rem : diag0.remaining = none := by
+    cases Result.ok_injective ((errorDiagnostic_structured_bad _).symm.trans hstruct)
+    rfl
   subst hen_start hb0
   let bS : limits.Budget := { left := witnessLimits.heartbeats, cancel := witnessLimits.cancel, reached := none }
   let enS : nbe.Engine := { en0 with native := nbe.Native.OnDemand, depth_limit := nbe.DEPTH_LIMIT, budget := bS }
@@ -8365,7 +8371,7 @@ private theorem quietEval_check_decl_bad_wrap {p : Nat} {tls : ThreadLocal p}
   unfold Body.Kernel.check.check_declaration
   apply QuietEval.bind (QuietEval.lift (v := false) (by unfold initContext synthetic.Context.impl.live; rfl))
   apply QuietEval.bind (QuietEval.lift (v := ()) (by simp [massert]))
-  apply QuietEval.bind (a := (t2, en4.s, .Err (error_ast.Error.Invalid diag0)))
+  apply QuietEval.bind (a := (t2, en4.s, .Err (error_ast.Error.Invalid diag0), none))
   · rw [Body.Kernel.check.check_declaration_loop.eq_body]
     apply QuietEval.ofMutual; dsimp only
     apply MQuietEval.bind (MQuietEval.lift (v := fb) hfr)
@@ -8381,6 +8387,8 @@ private theorem quietEval_check_decl_bad_wrap {p : Nat} {tls : ThreadLocal p}
       unfold limits.Budget.finish; simp [hreached]))
     apply MQuietEval.bind (MQuietEval.lift (v := none) (by
       unfold nbe.Engine.impl.wanted; simp [hwant]))
+    apply MQuietEval.bind (MQuietEval.lift (v := none) (by
+      unfold limits.Budget.remaining; simp [hleft, core.bool.Bool.then_some]))
     apply MQuietEval.bind (MQuietEval.lift (v := (t2, en4.s)) (by unfold nbe.Engine.into_parts; rfl))
     exact MQuietEval.lift rfl
   · apply QuietEval.bind (a := core.result.Result.Err (error_ast.Error.Invalid diag))
@@ -8391,8 +8399,12 @@ private theorem quietEval_check_decl_bad_wrap {p : Nat} {tls : ThreadLocal p}
             error.ErrorDiagnostic.diagnostic
           simp only [hdiag0_exc, bind_ok]))
         rw [dite_eq_right (by decide)]; exact QuietEval.lift rfl
-      · apply QuietEval.bind hattach
-        exact QuietEval.lift rfl
+      · apply QuietEval.bind (a := error_ast.Error.Invalid diag0)
+        · exact QuietEval.lift (by
+            unfold error.ErrorDiagnostic.set_remaining_heartbeats error.ErrorDiagnostic.diagnostic_mut
+            cases diag0; simp_all)
+        · apply QuietEval.bind hattach
+          exact QuietEval.lift rfl
     · exact QuietEval.lift rfl
 
 private theorem quietEval_check_decl_bad_step1 {p : Nat} {tls : ThreadLocal p}
@@ -8508,7 +8520,7 @@ theorem quietEval_check_declaration_bad {p : Nat} {tls : ThreadLocal p}
       (alloc.vec.Vec.deref env1.names.base.values) 1#usize = Result.ok (some strD)) :
     let exc := error.KernelException.DeclTypeMismatch (declDef 0#u32) 1#u32
     let diag : error.Diagnostic := {
-      exception := exc,
+      remaining := none, exception := exc,
       presentation := .Text "value does not have the declared type",
       contexts := alloc.vec.Vec.new String,
       storage := some {
@@ -8693,7 +8705,7 @@ theorem quietEval_check_declaration_bad {p : Nat} {tls : ThreadLocal p}
   have hread_back : QuietEval tls (Body.Kernel.nbe.Engine.read_back en4 v1) (.Ok 1#u32, { en4 with t := t2 }) :=
     quietEval_engine_read_back_ok en4 { en4 with t := t2 } v1 1#u32 hquote
   let diag0 : error.Diagnostic := {
-    exception := exc,
+    remaining := none, exception := exc,
     presentation := .Text "value does not have the declared type",
     contexts := alloc.vec.Vec.new String, storage := none,
     provisional_constants := alloc.vec.Vec.new declaration.Signature }
@@ -8714,7 +8726,8 @@ theorem quietEval_check_declaration_bad {p : Nat} {tls : ThreadLocal p}
       (by simp only [ht2_pk])
       hn_bl hn_tail hn0 hn1
   exact ⟨t2, en4.s, quietEval_check_decl_bad_wrap t t2 { packed := t.scope.packed.base, extra := t.scope.extra.base } env1 s en0 en_start en2 en4 b0 v1 diag0 diag
-    hfr hcl_params hen0_eval rfl rfl htel hchk_val hinfer_term hread_back hstruct rfl (by simp [en4, en3, en2, en_start, hwant0]) rfl hattach⟩
+    hfr hcl_params hen0_eval rfl rfl htel hchk_val hinfer_term hread_back hstruct rfl rfl
+    (by simp [en4, en3, en2, en_start, hwant0]) rfl hattach⟩
 
 
 /-! ### Worker `catchWorkerCursor` evaluation for the good and bad witnesses -/
@@ -9340,7 +9353,7 @@ theorem quietEval_check_one_bad {p : Nat} {tls : ThreadLocal p}
       (alloc.vec.Vec.deref env1.names.base.values) 1#usize = Result.ok (some strD)) :
     let exc := error.KernelException.DeclTypeMismatch (declDef 0#u32) 1#u32
     let diag : error.Diagnostic := {
-      exception := exc,
+      remaining := none, exception := exc,
       presentation := .Text "value does not have the declared type",
       contexts := alloc.vec.Vec.from ["D"] (by scalar_tac),
       storage := some {
@@ -9401,7 +9414,7 @@ theorem quietEval_check_one_bad {p : Nat} {tls : ThreadLocal p}
           simp; scalar_tac
         rw [dite_eq_left_of_eq_true (eq_true hc)]; rfl
       have hctx_res : error.ErrorDiagnostic.context (error_ast.Error.Invalid
-          { exception := exc, presentation := .Text "value does not have the declared type",
+          { remaining := none, exception := exc, presentation := .Text "value does not have the declared type",
             contexts := alloc.vec.Vec.new String, storage := diag.storage,
             provisional_constants := alloc.vec.Vec.new declaration.Signature }) strD =
           Result.ok (error_ast.Error.Invalid diag) := by
@@ -10627,7 +10640,7 @@ private theorem quietEval_termsFrozen_bad_node1 {p : Nat} {tls : ThreadLocal p} 
 theorem quietEval_error_import_bad {p : Nat} {tls : ThreadLocal p} :
     let exc := error.KernelException.DeclTypeMismatch (declDef 0#u32) 1#u32
     let diag : error.Diagnostic := {
-      exception := exc,
+      remaining := none, exception := exc,
       presentation := .Text "value does not have the declared type",
       contexts := alloc.vec.Vec.from ["D"] (by scalar_tac),
       storage := some {
