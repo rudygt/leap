@@ -1441,12 +1441,13 @@ private theorem addAuxNames {self next : inductive.Nested} {inp out : parse.Inpu
               obtain ⟨indsPushed, hpush, h⟩ := bind_eq_ok h
               cases Result.ok_injective h
               rw [sameEnv] at names4
+              have hpushEq := Layered.Nbe.vec_push hpush
+              rw [inds4, inds1] at hpushEq
               refine ⟨by rw [fields4, fields3, fields2, fields1], names1.trans names4, local4,
-                ps4.trans ps1, [_], ?_, ?_⟩
-              · rw [Layered.Nbe.vec_push hpush, inds4, inds1]
-              · intro i hi
-                rcases List.mem_singleton.mp hi with rfl
-                exact ⟨ps4.trans ps1, auxNamed.mono names4.names⟩
+                ps4.trans ps1, _, hpushEq, ?_⟩
+              intro i hi
+              rcases List.mem_singleton.mp hi with rfl
+              exact ⟨ps4.trans ps1, auxNamed.mono names4.names⟩
     · obtain ⟨_, _, h⟩ := bind_eq_ok h
       cases Result.ok_injective h
       exact ⟨rfl, .refl tables compact, localNone, .refl self inp.env⟩
