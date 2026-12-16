@@ -4303,7 +4303,7 @@ private theorem queryPushLocalTerms {en en' : nbe.Engine} {ty i : U32} {value : 
   cases Result.ok_injective call
   rfl
 
-private theorem checkerLocalFrame {keeps : term.Terms → term.Terms → Prop}
+theorem checkerLocalFrame {keeps : term.Terms → term.Terms → Prop}
     (laws : CheckerTermFrame keeps) {ck : check.Checker} {ty : U32}
     {value binder : Option U32} {out : U32 × check.Checker}
     (run : check.Checker.local ck ty value binder = .ok out) : keeps ck.en.t out.2.en.t := by
@@ -4881,7 +4881,7 @@ private theorem recursorCheckerReduceFrame {ck : check.Checker} {e : U32}
         exact laws.trans second (recursorReadBackFrame laws quote)
 
 include laws in
-private theorem recursorCheckerInferFrame {ck : check.Checker} {e : U32} {checked : Bool}
+theorem recursorCheckerInferFrame {ck : check.Checker} {e : U32} {checked : Bool}
     {out : core.result.Result U32 (error_ast.Error error.Diagnostic) × check.Checker}
     (call : check.Checker.infer ck e checked = .ok out) : keeps ck.en.t out.2.en.t := by
   unfold check.Checker.infer nbe.Engine.infer_term at call
@@ -4898,7 +4898,7 @@ private theorem recursorCheckerInferFrame {ck : check.Checker} {e : U32} {checke
     exact laws.trans first (recursorReadBackFrame laws quote)
 
 include laws in
-private theorem recursorCheckerDefeqFrame {ck : check.Checker} {a b : U32}
+theorem recursorCheckerDefeqFrame {ck : check.Checker} {a b : U32}
     {out : core.result.Result Bool (error_ast.Error error.Diagnostic) × check.Checker}
     (call : check.Checker.defeq ck a b = .ok out) : keeps ck.en.t out.2.en.t := by
   unfold check.Checker.defeq at call
@@ -5806,7 +5806,7 @@ private theorem unannotatedTerms {ck : check.Checker} {e : U32} {out : U32 × ch
   cases Result.ok_injective h
   rfl
 
-private theorem unannotatedFrame {keeps : term.Terms → term.Terms → Prop}
+theorem unannotatedFrame {keeps : term.Terms → term.Terms → Prop}
     (laws : CheckerTermFrame keeps) {ck : check.Checker} {e : U32} {out : U32 × check.Checker}
     (call : inductive.unannotated ck e = .ok out) : keeps ck.en.t out.2.en.t :=
   laws.of_eq (unannotatedTerms call)
