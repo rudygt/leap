@@ -303,17 +303,38 @@ fn extension_version_slots_are_reused_only_after_the_last_reference_dies() {
 }
 
 #[test]
+fn imported_infos_keep_indices_and_export_forms_distinct() {
+    let mut infos = ImportedInfos::default();
+    let mut expected = Vec::new();
+    for (index, axiom) in [(63, false), (64, true), (32, false), (0, false), (63, true), (500_000, false)] {
+        let root = State::from(Obj::string(&format!("{index}-{axiom}")));
+        expected.push((index, axiom, root.ref_handle().addr()));
+        infos.insert(index, axiom, root);
+    }
+    for (index, axiom, addr) in expected {
+        assert_eq!(infos.get(index, axiom).unwrap().ref_handle().addr(), addr);
+    }
+    assert!(infos.get(31, false).is_none());
+    assert!(infos.get(64, false).is_none());
+    let replacement = Obj::string("replacement");
+    let addr = replacement.borrow().addr();
+    infos.insert(32, false, State::from(replacement));
+    assert_eq!(infos.get(32, false).unwrap().ref_handle().addr(), addr);
+    assert_eq!(infos.len, 6);
+}
+
+#[test]
 fn reset_releases_auxiliary_constant_objects_and_keeps_imported_constant_versions() {
     let local = Obj::string("local constant");
     let imported = Obj::string("imported constant");
     let imported_addr = imported.borrow().addr();
     let mut exts = Exts::default();
     exts.consts.insert(1, (ConstVersion { kind: 2, ty: crate::expr::Expr(0), value: None }, State::from(local.clone())));
-    exts.imported_consts.insert((2, false), State::from(imported));
+    exts.imported_consts.insert(2, false, State::from(imported));
     exts.forget_terms();
     assert!(exts.consts.is_empty());
     assert_eq!(local.borrow().ref_count(), 1);
-    assert_eq!(exts.imported_consts[&(2, false)].ref_handle().addr(), imported_addr);
+    assert_eq!(exts.imported_consts.get(2, false).unwrap().ref_handle().addr(), imported_addr);
     drop(local);
 }
 

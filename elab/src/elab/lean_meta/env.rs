@@ -971,6 +971,43 @@ fn constants_data(o: Ref<'_>) -> usize {
     o.external::<Constants>().map_or(0, |c| c.get().epoch_scope)
 }
 
+/// Imported constant indices cluster by module. Keep a bit for each index in a touched
+/// group and only the occupied roots, in index order. A whole-environment traversal
+/// then retains one pointer per constant without a second copy of every key.
+#[derive(Default)]
+struct ImportedInfos {
+    groups: [FxHashMap<usize, InfoGroup>; 2],
+    len: usize,
+}
+
+#[derive(Default)]
+struct InfoGroup {
+    present: u64,
+    roots: Vec<State>,
+}
+
+impl ImportedInfos {
+    fn get(&self, index: usize, axiom: bool) -> Option<&State> {
+        let group = self.groups[axiom as usize].get(&(index / 64))?;
+        let bit = 1u64 << (index % 64);
+        if group.present & bit == 0 { return None; }
+        Some(&group.roots[(group.present & (bit - 1)).count_ones() as usize])
+    }
+
+    fn insert(&mut self, index: usize, axiom: bool, value: State) {
+        let group = self.groups[axiom as usize].entry(index / 64).or_default();
+        let bit = 1u64 << (index % 64);
+        let rank = (group.present & (bit - 1)).count_ones() as usize;
+        if group.present & bit == 0 {
+            group.roots.insert(rank, value);
+            group.present |= bit;
+            self.len += 1;
+        } else {
+            group.roots[rank] = value;
+        }
+    }
+}
+
 /// Extension states: those of the environment (built once, shared), and the versions Lean code made by
 /// modifying them in this declaration (persistent maps from extension index to state).
 #[derive(Default)]
@@ -1088,7 +1125,7 @@ pub struct Exts {
     /// `lookup_constant`'s answers for constants of imported modules in the current declaration.
     find_memo: FindMemo,
     /// Constant versions in the native environment, separately for original and axiom export forms.
-    imported_consts: FxHashMap<(usize, bool), State>,
+    imported_consts: ImportedInfos,
     /// A rejected declaration's preliminary elaboration info, keyed by its installation.
     preliminary_consts: FxHashMap<usize, (State, Exported)>,
     /// The axiom forms the public environment has of constants without an exposed value, by constant name.
@@ -1396,7 +1433,7 @@ impl Exts {
 
     pub(super) fn memory_counts(&self) -> serde_json::Value {
         serde_json::json!({"baseStates": self.base.len(), "versions": self.versions.len(), "freeVersions": self.free_versions.len(),
-            "environments": self.envs.len(), "constants": self.consts.len(), "importedConstants": self.imported_consts.len(),
+            "environments": self.envs.len(), "constants": self.consts.len(), "importedConstants": self.imported_consts.len,
             "realizationContexts": self.realizations.retained_contexts(),
             "dependencyStates": self.dependency_states.len(), "importedStates": self.imported_states.len(),
             "scopedStates": self.scoped_imports.values().map(|i| i.states.len()).sum::<usize>(),
@@ -2571,7 +2608,7 @@ fn indexed_constant_info<C: Core, const KERNEL: bool>(h: &mut H<C>, n: Name) -> 
 /// The `ConstantInfo` of the `i`-th constant, or of its axiom form, from the cache that every reader of that version and
 /// form shares (`find?`, `moduleData.constants`): an index and form identify an immutable version.
 fn indexed_info<C: Core>(h: &mut H<C>, i: usize, axiom: bool) -> State {
-    if let Some(o) = h.exts.imported_consts.get(&(i, axiom)) {
+    if let Some(o) = h.exts.imported_consts.get(i, axiom) {
         return o.clone();
     }
     let mark = h.elab_held().m.import_work_begin();
@@ -2599,7 +2636,7 @@ fn indexed_info<C: Core>(h: &mut H<C>, i: usize, axiom: bool) -> State {
     };
     let o = State::from(o);
     h.elab_held().m.import_work_end(mark);
-    h.exts.imported_consts.insert((i, axiom), o.clone());
+    h.exts.imported_consts.insert(i, axiom, o.clone());
     o
 }
 
