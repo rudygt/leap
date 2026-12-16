@@ -13,6 +13,21 @@ open Leap.Statement Leap.EndStatement Leap.Refinement.Terms Leap.Host.Accessors
 
 namespace Leap.Host.Transfer
 
+/-- A returning twin run of the default `term.Terms` is the source's default term store. -/
+theorem term.Terms.Insts.CoreDefaultDefault.default_src {o : Option InputId}
+    {out : term.Terms} {q rest : Cursor pureSignature}
+    (legal : AllReplies (LegalReply pureSessionProgram.closures o) q)
+    (run : (Twin.Body.Kernel.term.Terms.Insts.CoreDefaultDefault.default).eval
+      (Twin.Body.Kernel.term.Terms.Insts.CoreDefaultDefault.default).entry q = Result.ok (out, rest)) :
+    term.Terms.Insts.CoreDefaultDefault.default = Result.ok out := by
+  rw [Twin.Body.Kernel.term.Terms.Insts.CoreDefaultDefault.default.eq_body] at run
+  rw [term.Terms.Insts.CoreDefaultDefault.default.eq_def]
+  obtain ⟨_, storage, run⟩ := body_bind_lift_ok run
+  rw [storage, bind_ok]
+  obtain ⟨_, _, levelStore, run⟩ := body_bind_ok run
+  rw [term.Universes.Insts.CoreDefaultDefault.default_src legal levelStore, bind_ok]
+  exact (body_lift_ok run).1
+
 /-- A returning twin run of the default `nbe.Store` is the source's default store. -/
 theorem nbe.Store.Insts.CoreDefaultDefault.default_src {own : Option InputId}
     {q rest : Cursor pureSignature} {r : nbe.Store}

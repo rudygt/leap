@@ -1,6 +1,7 @@
 import Layered.Stateful.EvalPollSimBind
 import Layered.Stateful.EvalPollSimExt
 import Layered.Stateful.WorkerSubstituteP
+import LeapRefinement.Transfer.Twin.NbeStore
 import LeapRefinement.Transfer.Twin.DeclarationM4
 import LeapRefinement.Transfer.Twin.ProjectionReplay
 import LeapRefinement.Transfer.Twin.UniverseSubstitute
@@ -13,8 +14,10 @@ import LeapRefinement.Host.Twin.Bodies.L003_0
 import LeapRefinement.Host.Twin.Bodies.L004_0
 import LeapRefinement.Host.Twin.Bodies.L005_1
 import LeapRefinement.Host.Twin.Bodies.L006_0
+import LeapRefinement.Host.Twin.Bodies.L015_0
 import LeapRefinement.Host.Twin.Bodies.L019_0
 import LeapRefinement.Host.Twin.Bodies.L020_0
+import LeapRefinement.Host.Twin.Bodies.L021_0
 
 /-! Flat-base source replay for term substitution, diagnostic attachment,
 `Checker.is_whnf`, and `inductive.unannotated` under `EvalTransferWF` / `TermsFlatWF`. -/
@@ -100,20 +103,62 @@ section ErrorAttach
 private abbrev ImporterFlatOK (src : term.Terms) (i : error.Importer) : Prop :=
   i.source = src ∧ TermsFlatWF i.target ∧ Layered.Nbe.LevelMapFlatOK i.target.u
 
+private theorem importer_level_flat_ok {src : term.Terms} {imp imp' : error.Importer} {l lv : U32}
+    (hsrc : error.Importer.level imp l = Result.ok (lv, imp'))
+    (hi : ImporterFlatOK src imp) : ImporterFlatOK src imp' := by
+  unfold error.Importer.level at hsrc
+  obtain ⟨_, _, hsrc⟩ := bind_eq_ok hsrc
+  obtain ⟨imp1, hloop, hsrc⟩ := bind_eq_ok hsrc
+  obtain ⟨_, _, hsrc⟩ := bind_eq_ok hsrc
+  cases Result.ok_injective hsrc
+  have hgen : ∀ todo (x y : error.Importer),
+      error.Importer.level_loop todo x = Result.ok y →
+      ImporterFlatOK src x → ImporterFlatOK src y := by
+    partial_induct error.Importer.level_loop
+    intro _ ihL todo x y hlp hx
+    obtain ⟨⟨e0, td⟩, _, hlp⟩ := bind_eq_ok hlp
+    cases e0 with
+    | none => cases Result.ok_injective hlp; exact hx
+    | some p =>
+      rcases p with ⟨l0, r0⟩
+      obtain ⟨cached, _, hlp⟩ := bind_eq_ok hlp
+      by_cases hc : cached = true
+      · rw [ite_eq_left hc] at hlp; exact ihL td x y hlp hx
+      · rw [ite_eq_right hc] at hlp
+        obtain ⟨_, _, hlp⟩ := bind_eq_ok hlp
+        obtain ⟨_, _, hlp⟩ := bind_eq_ok hlp
+        by_cases hr : r0 = true
+        · rw [ite_eq_left hr] at hlp
+          obtain ⟨_, _, hlp⟩ := bind_eq_ok hlp
+          obtain ⟨⟨_, u'⟩, hlv, hlp⟩ := bind_eq_ok hlp
+          obtain ⟨⟨_, _⟩, _, hlp⟩ := bind_eq_ok hlp
+          have hu := term.Universes.level_wf hx.2.1.levelsWF hx.2.2 hlv
+          exact ihL _ _ y hlp ⟨hx.1, ⟨hx.2.1.storeWF, hu.1⟩, hu.2⟩
+        · rw [ite_eq_right hr] at hlp
+          obtain ⟨_, _, hlp⟩ := bind_eq_ok hlp
+          obtain ⟨_, _, hlp⟩ := bind_eq_ok hlp
+          obtain ⟨_, _, hlp⟩ := bind_eq_ok hlp
+          exact ihL _ x y hlp hx
+  exact hgen _ imp imp' hloop hi
+
 private theorem importer_expr_loop0_loop0_flat_src
-    {src : term.Terms} {iter : core.slice.iter.Iter U32}
+    {iter : core.slice.iter.Iter U32}
     {i : error.Importer} {root : U32} {todo : alloc.vec.Vec (U32 × Bool)}
     {e : U32} {ready : Bool} {e1 : U32} {ready1 : Bool} {n n1 : U32}
     {us : expr_ast.universe_args.UniverseArgs} {out : alloc.vec.Vec U32}
     {sl : Slice U32} {t t1 : term.Terms}
     {r : error.Importer × alloc.vec.Vec U32}
     {own : Option InputId} {q rest : Cursor pureSignature}
-    (hs : ArenaWF src.u.levels) (hi : ImporterFlatOK src i)
+    (hs : ArenaWF i.source.u.levels)
+    (ht : TermStoreWF i.target.scope) (htl : ArenaWF i.target.u.levels)
+    (hm : ∀ fm, (alloc.sync.Arc.deref i.target.u.map.base).flat = some fm →
+      FlatBaseOK PairUnivU32.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries)
     (legal : AllReplies (LegalReply pureClosures own) q)
     (run : (Twin.Body.Kernel.error.Importer.expr_loop0_loop0 iter i root todo e ready e1 ready1 n n1 us out sl t t1).eval
       (Twin.Body.Kernel.error.Importer.expr_loop0_loop0 iter i root todo e ready e1 ready1 n n1 us out sl t t1).entry q = Result.ok (r, rest)) :
     error.Importer.expr_loop0_loop0 iter i root todo e ready e1 ready1 n n1 us out sl t t1 = Result.ok r ∧
-      ImporterFlatOK src r.1 := by
+      ImporterFlatOK i.source r.1 := by
+  have hi : ImporterFlatOK i.source i := ⟨rfl, ⟨ht, htl⟩, hm⟩
   rw [Twin.Body.Kernel.error.Importer.expr_loop0_loop0.eq_body] at run
   let spec (_ : Unit)
       (p : core.slice.iter.Iter U32 × error.Importer × U32 × alloc.vec.Vec (U32 × Bool) × U32 × Bool ×
@@ -121,12 +166,12 @@ private theorem importer_expr_loop0_loop0_flat_src
         Slice U32 × term.Terms × term.Terms)
       (start : Cursor pureSignature) (res : error.Importer × alloc.vec.Vec U32) (finish : Cursor pureSignature) :=
     (∃ used, start = used ++ finish) ∧
-      (ImporterFlatOK src p.2.1 → AllReplies (LegalReply pureClosures own) start →
+      (ImporterFlatOK i.source p.2.1 → AllReplies (LegalReply pureClosures own) start →
         error.Importer.expr_loop0_loop0 p.1 p.2.1 p.2.2.1 p.2.2.2.1 p.2.2.2.2.1 p.2.2.2.2.2.1
           p.2.2.2.2.2.2.1 p.2.2.2.2.2.2.2.1 p.2.2.2.2.2.2.2.2.1 p.2.2.2.2.2.2.2.2.2.1
           p.2.2.2.2.2.2.2.2.2.2.1 p.2.2.2.2.2.2.2.2.2.2.2.1 p.2.2.2.2.2.2.2.2.2.2.2.2.1
           p.2.2.2.2.2.2.2.2.2.2.2.2.2.1 p.2.2.2.2.2.2.2.2.2.2.2.2.2.2 = Result.ok res ∧
-          ImporterFlatOK src res.1)
+          ImporterFlatOK i.source res.1)
   apply (Body.mutual_spec (spec := spec) _ ?_ ()
     (iter, i, root, todo, e, ready, e1, ready1, n, n1, us, out, sl, t, t1) q r rest run).2 hi legal
   intro _ ⟨it, imp, root, todo, e, ready, e1, ready1, n, n1, us, acc, sl, t, t1⟩ calls ih start value finish run
@@ -145,41 +190,7 @@ private theorem importer_expr_loop0_loop0_flat_src
   | some l =>
     obtain ⟨⟨lv, imp'⟩, mid, lrun, run⟩ := bind_body_ok run
     have lsrc := error.Importer.level_src (hi.1 ▸ hs) hi.2.1.levelsWF hi.2.2 legal lrun
-    have lwf : ImporterFlatOK src imp' := by
-      unfold error.Importer.level at lsrc
-      obtain ⟨_, _, lsrc⟩ := bind_eq_ok lsrc
-      obtain ⟨imp1, hloop, lsrc⟩ := bind_eq_ok lsrc
-      obtain ⟨_, _, lsrc⟩ := bind_eq_ok lsrc
-      cases Result.ok_injective lsrc
-      have hgen : ∀ todo (x y : error.Importer),
-          error.Importer.level_loop todo x = Result.ok y →
-          ImporterFlatOK src x → ImporterFlatOK src y := by
-        partial_induct error.Importer.level_loop
-        intro _ ihL todo x y hlp hx
-        obtain ⟨⟨e0, td⟩, _, hlp⟩ := bind_eq_ok hlp
-        cases e0 with
-        | none => cases Result.ok_injective hlp; exact hx
-        | some p =>
-          rcases p with ⟨l0, r0⟩
-          obtain ⟨cached, _, hlp⟩ := bind_eq_ok hlp
-          by_cases hc : cached = true
-          · rw [ite_eq_left hc] at hlp; exact ihL td x y hlp hx
-          · rw [ite_eq_right hc] at hlp
-            obtain ⟨_, _, hlp⟩ := bind_eq_ok hlp
-            obtain ⟨_, _, hlp⟩ := bind_eq_ok hlp
-            by_cases hr : r0 = true
-            · rw [ite_eq_left hr] at hlp
-              obtain ⟨_, _, hlp⟩ := bind_eq_ok hlp
-              obtain ⟨⟨_, u'⟩, hlv, hlp⟩ := bind_eq_ok hlp
-              obtain ⟨⟨_, _⟩, _, hlp⟩ := bind_eq_ok hlp
-              have hu := term.Universes.level_wf hx.2.1.levelsWF hx.2.2 hlv
-              exact ihL _ _ y hlp ⟨hx.1, ⟨hx.2.1.storeWF, hu.1⟩, hu.2⟩
-            · rw [ite_eq_right hr] at hlp
-              obtain ⟨_, _, hlp⟩ := bind_eq_ok hlp
-              obtain ⟨_, _, hlp⟩ := bind_eq_ok hlp
-              obtain ⟨_, _, hlp⟩ := bind_eq_ok hlp
-              exact ihL _ x y hlp hx
-      exact hgen _ imp imp' hloop hi
+    have lwf : ImporterFlatOK i.source imp' := importer_level_flat_ok lsrc hi
     obtain ⟨_, pre⟩ := body_prefix _ _ lrun
     obtain ⟨acc', hpush, run⟩ := bind_lift_ok run
     dsimp only at lsrc hpush ⊢
@@ -194,20 +205,24 @@ private theorem importer_expr_loop0_loop0_flat_src
       (MBody.evalWith_call_ok run)).2 lwf (allReplies_suffix (pre ▸ legal))
 
 private theorem importer_expr_loop0_flat_src
-    {src : term.Terms} {todo : alloc.vec.Vec (U32 × Bool)} {i : error.Importer}
+    {todo : alloc.vec.Vec (U32 × Bool)} {i : error.Importer}
     {root : U32} {t : term.Terms} {out : error.Importer}
     {own : Option InputId} {q rest : Cursor pureSignature}
-    (hs : TermStoreWF src.scope) (hsl : ArenaWF src.u.levels) (hi : ImporterFlatOK src i)
+    (hs : TermStoreWF i.source.scope) (hsl : ArenaWF i.source.u.levels)
+    (ht : TermStoreWF i.target.scope) (htl : ArenaWF i.target.u.levels)
+    (hm : ∀ fm, (alloc.sync.Arc.deref i.target.u.map.base).flat = some fm →
+      FlatBaseOK PairUnivU32.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries)
     (legal : AllReplies (LegalReply pureClosures own) q)
     (run : (Twin.Body.Kernel.error.Importer.expr_loop0 todo i root t).eval
       (Twin.Body.Kernel.error.Importer.expr_loop0 todo i root t).entry q = Result.ok (out, rest)) :
-    error.Importer.expr_loop0 todo i root t = Result.ok out ∧ ImporterFlatOK src out := by
+    error.Importer.expr_loop0 todo i root t = Result.ok out ∧ ImporterFlatOK i.source out := by
+  have hi : ImporterFlatOK i.source i := ⟨rfl, ⟨ht, htl⟩, hm⟩
   rw [Twin.Body.Kernel.error.Importer.expr_loop0.eq_body] at run
   let spec (_ : Unit) (p : alloc.vec.Vec (U32 × Bool) × error.Importer × U32 × term.Terms)
       (start : Cursor pureSignature) (res : error.Importer) (finish : Cursor pureSignature) :=
     (∃ used, start = used ++ finish) ∧
-      (ImporterFlatOK src p.2.1 → AllReplies (LegalReply pureClosures own) start →
-        error.Importer.expr_loop0 p.1 p.2.1 p.2.2.1 p.2.2.2 = Result.ok res ∧ ImporterFlatOK src res)
+      (ImporterFlatOK i.source p.2.1 → AllReplies (LegalReply pureClosures own) start →
+        error.Importer.expr_loop0 p.1 p.2.1 p.2.2.1 p.2.2.2 = Result.ok res ∧ ImporterFlatOK i.source res)
   apply (Body.mutual_spec (spec := spec) _ ?_ () (todo, i, root, t) q out rest run).2 hi legal
   intro _ ⟨todo, imp, root, t⟩ calls ih start value finish run
   have consumed := fun j x q w mid c => (ih j x q w mid c).1
@@ -235,9 +250,9 @@ private theorem importer_expr_loop0_flat_src
     replace legal := allReplies_suffix (pre ▸ legal)
     refine substitute_bind (a := next)
       (P := fun nx => match nx with
-        | .inl (imp', _) => ImporterFlatOK src imp'
-        | .inr (imp', _, _, _) => ImporterFlatOK src imp')
-      (Q := fun v => ImporterFlatOK src v) ?_ (fun hok => ?_)
+        | .inl (imp', _) => ImporterFlatOK i.source imp'
+        | .inr (imp', _, _, _) => ImporterFlatOK i.source imp')
+      (Q := fun v => ImporterFlatOK i.source v) ?_ (fun hok => ?_)
     · by_cases hc : cached = true
       · rw [ite_eq_left hc]
         have fin := (MBody.evalWith_lift_ok ((evalWith_dite_pos hc).symm.trans step)).1
@@ -263,8 +278,8 @@ private theorem importer_expr_loop0_flat_src
         have finStep := (MBody.evalWith_lift_ok finishStep).1
         refine bind_ok_and (a := sel)
           (P := fun sl => match sl with
-            | Sum.inl (imp', _) => ImporterFlatOK src imp'
-            | Sum.inr (imp', _, _, _) => ImporterFlatOK src imp') ?_ (fun hselOK => ?_)
+            | Sum.inl (imp', _) => ImporterFlatOK i.source imp'
+            | Sum.inr (imp', _, _, _) => ImporterFlatOK i.source imp') ?_ (fun hselOK => ?_)
         · by_cases hr : ready = true
           · rw [ite_eq_left hr]
             replace select := (evalWith_dite_pos hr).symm.trans select
@@ -273,8 +288,8 @@ private theorem importer_expr_loop0_flat_src
             have writeLegal := allReplies_suffix (pre3 ▸ stepLegal)
             refine bind_ok_and (a := nr)
               (P := fun n => match n with
-                | .inl (imp', _, _) => ImporterFlatOK src imp'
-                | .inr (imp', _) => ImporterFlatOK src imp') ?_ (fun hnrOK => ?_)
+                | .inl (imp', _, _) => ImporterFlatOK i.source imp'
+                | .inr (imp', _) => ImporterFlatOK i.source imp') ?_ (fun hnrOK => ?_)
             · cases node <;> dsimp only at rebuild ⊢
               case «Sort» l =>
                 obtain ⟨⟨lv, imp'⟩, _, lrun, done⟩ := bind_body_ok rebuild
@@ -283,40 +298,7 @@ private theorem importer_expr_loop0_flat_src
                 have hdone := (MBody.evalWith_lift_ok done).1
                 refine ⟨hdone, ?_⟩
                 cases Result.ok_injective hdone
-                unfold error.Importer.level at lsrc
-                obtain ⟨_, _, lsrc⟩ := bind_eq_ok lsrc
-                obtain ⟨imp1, hloop, lsrc⟩ := bind_eq_ok lsrc
-                obtain ⟨_, _, lsrc⟩ := bind_eq_ok lsrc
-                cases Result.ok_injective lsrc
-                have hgen : ∀ todo (x y : error.Importer),
-                    error.Importer.level_loop todo x = Result.ok y →
-                    ImporterFlatOK src x → ImporterFlatOK src y := by
-                  partial_induct error.Importer.level_loop
-                  intro _ ihL todo x y hlp hx
-                  obtain ⟨⟨e0, td0⟩, _, hlp⟩ := bind_eq_ok hlp
-                  cases e0 with
-                  | none => cases Result.ok_injective hlp; exact hx
-                  | some p0 =>
-                    rcases p0 with ⟨l0, r0⟩
-                    obtain ⟨c0, _, hlp⟩ := bind_eq_ok hlp
-                    by_cases hc0 : c0 = true
-                    · rw [ite_eq_left hc0] at hlp; exact ihL td0 x y hlp hx
-                    · rw [ite_eq_right hc0] at hlp
-                      obtain ⟨_, _, hlp⟩ := bind_eq_ok hlp
-                      obtain ⟨_, _, hlp⟩ := bind_eq_ok hlp
-                      by_cases hr0 : r0 = true
-                      · rw [ite_eq_left hr0] at hlp
-                        obtain ⟨_, _, hlp⟩ := bind_eq_ok hlp
-                        obtain ⟨⟨_, u'⟩, hlv, hlp⟩ := bind_eq_ok hlp
-                        obtain ⟨⟨_, _⟩, _, hlp⟩ := bind_eq_ok hlp
-                        have hu := term.Universes.level_wf hx.2.1.levelsWF hx.2.2 hlv
-                        exact ihL _ _ y hlp ⟨hx.1, ⟨hx.2.1.storeWF, hu.1⟩, hu.2⟩
-                      · rw [ite_eq_right hr0] at hlp
-                        obtain ⟨_, _, hlp⟩ := bind_eq_ok hlp
-                        obtain ⟨_, _, hlp⟩ := bind_eq_ok hlp
-                        obtain ⟨_, _, hlp⟩ := bind_eq_ok hlp
-                        exact ihL _ x y hlp hx
-                exact hgen _ imp imp' hloop hi
+                exact importer_level_flat_ok lsrc hi
               case Const nm us =>
                 obtain ⟨s1, hs1, rebuild⟩ := bind_lift_ok rebuild
                 obtain ⟨s2, hs2, rebuild⟩ := bind_lift_ok rebuild
@@ -324,7 +306,8 @@ private theorem importer_expr_loop0_flat_src
                 obtain ⟨it, hit, rebuild⟩ := bind_lift_ok rebuild
                 rw [hs1, bind_ok, bind_ok, hit, bind_ok]
                 obtain ⟨⟨imp', args⟩, mid4, lrun, rebuild⟩ := bind_body_ok rebuild
-                obtain ⟨lsrc, hi'⟩ := importer_expr_loop0_loop0_flat_src hsl hi stepLegal lrun
+                obtain ⟨lsrc, hi'⟩ := importer_expr_loop0_loop0_flat_src
+                  (hi.1 ▸ hsl) hi.2.1.storeWF hi.2.1.levelsWF hi.2.2 stepLegal lrun
                 rw [lsrc, bind_ok]
                 simp only [Aeneas.Std.uncurry_apply_pair]
                 obtain ⟨_, pre4⟩ := body_prefix _ _ lrun
@@ -336,7 +319,7 @@ private theorem importer_expr_loop0_flat_src
                 refine ⟨hdone, ?_⟩
                 obtain ⟨⟨_, _⟩, _, hdone⟩ := bind_eq_ok hdone
                 cases Result.ok_injective hdone
-                exact ⟨hi'.1, ht', hu'.symm ▸ hi'.2.2⟩
+                exact ⟨hi'.1.trans hi.1, ht', hu'.symm ▸ hi'.2.2⟩
               all_goals
                 have hdone := (MBody.evalWith_lift_ok rebuild).1
                 refine ⟨hdone, ?_⟩
@@ -389,20 +372,23 @@ private theorem importer_expr_loop0_flat_src
         exact (ih () (td', imp', r', t') mid value finish (MBody.evalWith_call_ok run)).2 hok legal
 
 private theorem importer_expr_flat_src
-    {src : term.Terms} {i : error.Importer} {root : U32} {r : U32 × error.Importer}
+    {i : error.Importer} {root : U32} {r : U32 × error.Importer}
     {own : Option InputId} {q rest : Cursor pureSignature}
-    (hs : TermStoreWF src.scope) (hsl : ArenaWF src.u.levels) (hi : ImporterFlatOK src i)
+    (hs : TermStoreWF i.source.scope) (hsl : ArenaWF i.source.u.levels)
+    (ht : TermStoreWF i.target.scope) (htl : ArenaWF i.target.u.levels)
+    (hm : ∀ fm, (alloc.sync.Arc.deref i.target.u.map.base).flat = some fm →
+      FlatBaseOK PairUnivU32.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries)
     (legal : AllReplies (LegalReply pureClosures own) q)
     (run : (Twin.Body.Kernel.error.Importer.expr i root).eval
       (Twin.Body.Kernel.error.Importer.expr i root).entry q = Result.ok (r, rest)) :
-    error.Importer.expr i root = Result.ok r ∧ ImporterFlatOK src r.2 := by
+    error.Importer.expr i root = Result.ok r ∧ ImporterFlatOK i.source r.2 := by
   rw [Twin.Body.Kernel.error.Importer.expr.eq_body] at run
   unfold error.Importer.expr
   obtain ⟨sl, hsl1, run⟩ := body_bind_lift_ok run
   rw [hsl1, bind_ok]
   dsimp only
   obtain ⟨imp', _, lrun, run⟩ := body_bind_ok run
-  obtain ⟨lsrc, hi'⟩ := importer_expr_loop0_flat_src hs hsl hi legal lrun
+  obtain ⟨lsrc, hi'⟩ := importer_expr_loop0_flat_src hs hsl ht htl hm legal lrun
   erw [lsrc, bind_ok]
   have fin := (body_lift_ok run).1
   refine ⟨fin, ?_⟩
@@ -411,18 +397,21 @@ private theorem importer_expr_flat_src
   exact hi'
 
 private theorem local_decl_import_exprs_flat_src
-    {src : term.Terms} {decl : error.LocalDeclaration} {i : error.Importer}
+    {decl : error.LocalDeclaration} {i : error.Importer}
     {r : error.LocalDeclaration × error.Importer}
     {own : Option InputId} {q rest : Cursor pureSignature}
-    (hs : TermStoreWF src.scope) (hsl : ArenaWF src.u.levels) (hi : ImporterFlatOK src i)
+    (hs : TermStoreWF i.source.scope) (hsl : ArenaWF i.source.u.levels)
+    (ht : TermStoreWF i.target.scope) (htl : ArenaWF i.target.u.levels)
+    (hm : ∀ fm, (alloc.sync.Arc.deref i.target.u.map.base).flat = some fm →
+      FlatBaseOK PairUnivU32.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries)
     (legal : AllReplies (LegalReply pureClosures own) q)
     (run : (Twin.Body.Kernel.error.LocalDeclaration.import_exprs decl i).eval
       (Twin.Body.Kernel.error.LocalDeclaration.import_exprs decl i).entry q = Result.ok (r, rest)) :
-    error.LocalDeclaration.import_exprs decl i = Result.ok r ∧ ImporterFlatOK src r.2 := by
+    error.LocalDeclaration.import_exprs decl i = Result.ok r ∧ ImporterFlatOK i.source r.2 := by
   rw [Twin.Body.Kernel.error.LocalDeclaration.import_exprs.eq_body] at run
   unfold error.LocalDeclaration.import_exprs
   obtain ⟨⟨ty, imp1⟩, _, tyRun, run⟩ := body_bind_ok run
-  obtain ⟨tySrc, hi1⟩ := importer_expr_flat_src hs hsl hi legal tyRun
+  obtain ⟨tySrc, hi1⟩ := importer_expr_flat_src hs hsl ht htl hm legal tyRun
   rw [tySrc, bind_ok]
   simp only [Aeneas.Std.uncurry_apply_pair]
   obtain ⟨_, pre1⟩ := body_prefix _ _ tyRun
@@ -430,8 +419,8 @@ private theorem local_decl_import_exprs_flat_src
   obtain ⟨⟨imp2, val⟩, _, valRun, run⟩ := body_bind_ok run
   obtain ⟨_, pre2⟩ := body_prefix _ _ valRun
   have legal2 := allReplies_suffix (pre2 ▸ legal1)
-  refine substitute_bind (a := (imp2, val)) (P := fun p => ImporterFlatOK src p.1)
-    (Q := fun (res : error.LocalDeclaration × error.Importer) => ImporterFlatOK src res.2) ?_ (fun hi2 => ?_)
+  refine substitute_bind (a := (imp2, val)) (P := fun p => ImporterFlatOK i.source p.1)
+    (Q := fun (res : error.LocalDeclaration × error.Importer) => ImporterFlatOK i.source res.2) ?_ (fun hi2 => ?_)
   · cases hdv : decl.value with
     | none =>
       rw [hdv] at valRun; dsimp only at valRun ⊢
@@ -441,12 +430,13 @@ private theorem local_decl_import_exprs_flat_src
     | some v =>
       rw [hdv] at valRun; dsimp only at valRun ⊢
       obtain ⟨⟨v1, imp2'⟩, _, vRun, vDone⟩ := body_bind_ok valRun
-      obtain ⟨vSrc, hi2⟩ := importer_expr_flat_src hs hsl hi1 legal1 vRun
+      obtain ⟨vSrc, hi2⟩ := importer_expr_flat_src (hi1.1 ▸ hs) (hi1.1 ▸ hsl)
+        hi1.2.1.storeWF hi1.2.1.levelsWF hi1.2.2 legal1 vRun
       erw [vSrc, bind_ok]
       simp only [Aeneas.Std.uncurry_apply_pair]
       have hval := (body_lift_ok vDone).1
       refine ⟨hval, ?_⟩
-      cases Result.ok_injective hval; exact hi2
+      cases Result.ok_injective hval; exact ⟨hi2.1.trans hi1.1, hi2.2⟩
   · simp only [Aeneas.Std.uncurry_apply_pair] at hi2 ⊢
     cases hdb : decl.binder with
     | none =>
@@ -457,31 +447,36 @@ private theorem local_decl_import_exprs_flat_src
     | some b =>
       rw [hdb] at run; dsimp only at run ⊢
       obtain ⟨⟨b1, imp3⟩, _, bRun, bDone⟩ := body_bind_ok run
-      obtain ⟨bSrc, hi3⟩ := importer_expr_flat_src hs hsl hi2 legal2 bRun
+      obtain ⟨bSrc, hi3⟩ := importer_expr_flat_src (hi2.1 ▸ hs) (hi2.1 ▸ hsl)
+        hi2.2.1.storeWF hi2.2.1.levelsWF hi2.2.2 legal2 bRun
       erw [bSrc, bind_ok]
       simp only [Aeneas.Std.uncurry_apply_pair]
       have fin := (body_lift_ok bDone).1
       refine ⟨fin, ?_⟩
-      cases Result.ok_injective fin; exact hi3
+      cases Result.ok_injective fin; exact ⟨hi3.1.trans hi2.1, hi3.2⟩
 
 private theorem local_context_import_loop0_flat_src
-    {src : term.Terms} {iter : alloc.vec.into_iter.IntoIter error.LocalDeclaration}
+    {iter : alloc.vec.into_iter.IntoIter error.LocalDeclaration}
     {i : error.Importer} {locals : alloc.vec.Vec error.LocalDeclaration}
     {r : error.Importer × alloc.vec.Vec error.LocalDeclaration}
     {own : Option InputId} {q rest : Cursor pureSignature}
-    (hs : TermStoreWF src.scope) (hsl : ArenaWF src.u.levels) (hi : ImporterFlatOK src i)
+    (hs : TermStoreWF i.source.scope) (hsl : ArenaWF i.source.u.levels)
+    (ht : TermStoreWF i.target.scope) (htl : ArenaWF i.target.u.levels)
+    (hm : ∀ fm, (alloc.sync.Arc.deref i.target.u.map.base).flat = some fm →
+      FlatBaseOK PairUnivU32.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries)
     (legal : AllReplies (LegalReply pureClosures own) q)
     (run : (Twin.Body.Kernel.error.LocalContext.import_exprs_loop0 iter i locals).eval
       (Twin.Body.Kernel.error.LocalContext.import_exprs_loop0 iter i locals).entry q = Result.ok (r, rest)) :
-    error.LocalContext.import_exprs_loop0 iter i locals = Result.ok r ∧ ImporterFlatOK src r.1 := by
+    error.LocalContext.import_exprs_loop0 iter i locals = Result.ok r ∧ ImporterFlatOK i.source r.1 := by
+  have hi : ImporterFlatOK i.source i := ⟨rfl, ⟨ht, htl⟩, hm⟩
   rw [Twin.Body.Kernel.error.LocalContext.import_exprs_loop0.eq_body] at run
   let spec (_ : Unit)
       (p : alloc.vec.into_iter.IntoIter error.LocalDeclaration × error.Importer × alloc.vec.Vec error.LocalDeclaration)
       (start : Cursor pureSignature) (res : error.Importer × alloc.vec.Vec error.LocalDeclaration)
       (finish : Cursor pureSignature) :=
     (∃ used, start = used ++ finish) ∧
-      (ImporterFlatOK src p.2.1 → AllReplies (LegalReply pureClosures own) start →
-        error.LocalContext.import_exprs_loop0 p.1 p.2.1 p.2.2 = Result.ok res ∧ ImporterFlatOK src res.1)
+      (ImporterFlatOK i.source p.2.1 → AllReplies (LegalReply pureClosures own) start →
+        error.LocalContext.import_exprs_loop0 p.1 p.2.1 p.2.2 = Result.ok res ∧ ImporterFlatOK i.source res.1)
   apply (Body.mutual_spec (spec := spec) _ ?_ () (iter, i, locals) q r rest run).2 hi legal
   intro _ ⟨it, imp, acc⟩ calls ih start value finish run
   refine ⟨member_prefix (fun j x q w mid c => (ih j x q w mid c).1) _ _ run, ?_⟩
@@ -498,7 +493,8 @@ private theorem local_context_import_loop0_flat_src
     exact hi
   | some decl =>
     obtain ⟨⟨d', imp'⟩, mid, dRun, run⟩ := bind_body_ok run
-    obtain ⟨dSrc, hi'⟩ := local_decl_import_exprs_flat_src hs hsl hi legal dRun
+    obtain ⟨dSrc, hi'⟩ := local_decl_import_exprs_flat_src (hi.1 ▸ hs) (hi.1 ▸ hsl)
+      hi.2.1.storeWF hi.2.1.levelsWF hi.2.2 legal dRun
     obtain ⟨_, pre⟩ := body_prefix _ _ dRun
     obtain ⟨acc', hpush, run⟩ := bind_lift_ok run
     dsimp only at dSrc hpush ⊢
@@ -510,26 +506,30 @@ private theorem local_context_import_loop0_flat_src
     simp only [Aeneas.Std.uncurry_apply_pair]
     rw [hpush, bind_ok]
     exact (ih () (it', imp', acc') mid value finish (MBody.evalWith_call_ok run)).2
-      hi' (allReplies_suffix (pre ▸ legal))
+      ⟨hi'.1.trans hi.1, hi'.2⟩ (allReplies_suffix (pre ▸ legal))
 
 private theorem local_context_import_loop1_flat_src
-    {src : term.Terms} {iter : alloc.vec.into_iter.IntoIter error.LocalDeclaration}
+    {iter : alloc.vec.into_iter.IntoIter error.LocalDeclaration}
     {i : error.Importer} {locals : alloc.vec.Vec error.LocalDeclaration}
     {r : error.Importer × alloc.vec.Vec error.LocalDeclaration}
     {own : Option InputId} {q rest : Cursor pureSignature}
-    (hs : TermStoreWF src.scope) (hsl : ArenaWF src.u.levels) (hi : ImporterFlatOK src i)
+    (hs : TermStoreWF i.source.scope) (hsl : ArenaWF i.source.u.levels)
+    (ht : TermStoreWF i.target.scope) (htl : ArenaWF i.target.u.levels)
+    (hm : ∀ fm, (alloc.sync.Arc.deref i.target.u.map.base).flat = some fm →
+      FlatBaseOK PairUnivU32.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries)
     (legal : AllReplies (LegalReply pureClosures own) q)
     (run : (Twin.Body.Kernel.error.LocalContext.import_exprs_loop1 iter i locals).eval
       (Twin.Body.Kernel.error.LocalContext.import_exprs_loop1 iter i locals).entry q = Result.ok (r, rest)) :
-    error.LocalContext.import_exprs_loop1 iter i locals = Result.ok r ∧ ImporterFlatOK src r.1 := by
+    error.LocalContext.import_exprs_loop1 iter i locals = Result.ok r ∧ ImporterFlatOK i.source r.1 := by
+  have hi : ImporterFlatOK i.source i := ⟨rfl, ⟨ht, htl⟩, hm⟩
   rw [Twin.Body.Kernel.error.LocalContext.import_exprs_loop1.eq_body] at run
   let spec (_ : Unit)
       (p : alloc.vec.into_iter.IntoIter error.LocalDeclaration × error.Importer × alloc.vec.Vec error.LocalDeclaration)
       (start : Cursor pureSignature) (res : error.Importer × alloc.vec.Vec error.LocalDeclaration)
       (finish : Cursor pureSignature) :=
     (∃ used, start = used ++ finish) ∧
-      (ImporterFlatOK src p.2.1 → AllReplies (LegalReply pureClosures own) start →
-        error.LocalContext.import_exprs_loop1 p.1 p.2.1 p.2.2 = Result.ok res ∧ ImporterFlatOK src res.1)
+      (ImporterFlatOK i.source p.2.1 → AllReplies (LegalReply pureClosures own) start →
+        error.LocalContext.import_exprs_loop1 p.1 p.2.1 p.2.2 = Result.ok res ∧ ImporterFlatOK i.source res.1)
   apply (Body.mutual_spec (spec := spec) _ ?_ () (iter, i, locals) q r rest run).2 hi legal
   intro _ ⟨it, imp, acc⟩ calls ih start value finish run
   refine ⟨member_prefix (fun j x q w mid c => (ih j x q w mid c).1) _ _ run, ?_⟩
@@ -546,7 +546,8 @@ private theorem local_context_import_loop1_flat_src
     exact hi
   | some decl =>
     obtain ⟨⟨d', imp'⟩, mid, dRun, run⟩ := bind_body_ok run
-    obtain ⟨dSrc, hi'⟩ := local_decl_import_exprs_flat_src hs hsl hi legal dRun
+    obtain ⟨dSrc, hi'⟩ := local_decl_import_exprs_flat_src (hi.1 ▸ hs) (hi.1 ▸ hsl)
+      hi.2.1.storeWF hi.2.1.levelsWF hi.2.2 legal dRun
     obtain ⟨_, pre⟩ := body_prefix _ _ dRun
     obtain ⟨acc', hpush, run⟩ := bind_lift_ok run
     dsimp only at dSrc hpush ⊢
@@ -558,23 +559,26 @@ private theorem local_context_import_loop1_flat_src
     simp only [Aeneas.Std.uncurry_apply_pair]
     rw [hpush, bind_ok]
     exact (ih () (it', imp', acc') mid value finish (MBody.evalWith_call_ok run)).2
-      hi' (allReplies_suffix (pre ▸ legal))
+      ⟨hi'.1.trans hi.1, hi'.2⟩ (allReplies_suffix (pre ▸ legal))
 
 private theorem local_context_import_exprs_flat_src
-    {src : term.Terms} {ctx : error.LocalContext} {i : error.Importer}
+    {ctx : error.LocalContext} {i : error.Importer}
     {r : error.LocalContext × error.Importer}
     {own : Option InputId} {q rest : Cursor pureSignature}
-    (hs : TermStoreWF src.scope) (hsl : ArenaWF src.u.levels) (hi : ImporterFlatOK src i)
+    (hs : TermStoreWF i.source.scope) (hsl : ArenaWF i.source.u.levels)
+    (ht : TermStoreWF i.target.scope) (htl : ArenaWF i.target.u.levels)
+    (hm : ∀ fm, (alloc.sync.Arc.deref i.target.u.map.base).flat = some fm →
+      FlatBaseOK PairUnivU32.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries)
     (legal : AllReplies (LegalReply pureClosures own) q)
     (run : (Twin.Body.Kernel.error.LocalContext.import_exprs ctx i).eval
       (Twin.Body.Kernel.error.LocalContext.import_exprs ctx i).entry q = Result.ok (r, rest)) :
-    error.LocalContext.import_exprs ctx i = Result.ok r ∧ ImporterFlatOK src r.2 := by
+    error.LocalContext.import_exprs ctx i = Result.ok r ∧ ImporterFlatOK i.source r.2 := by
   rw [Twin.Body.Kernel.error.LocalContext.import_exprs.eq_body] at run
   unfold error.LocalContext.import_exprs
   obtain ⟨it1, hit1, run⟩ := body_bind_lift_ok run
   rw [hit1, bind_ok]
   obtain ⟨⟨imp1, l1⟩, _, lRun1, run⟩ := body_bind_ok run
-  obtain ⟨lSrc1, hi1⟩ := local_context_import_loop0_flat_src hs hsl hi legal lRun1
+  obtain ⟨lSrc1, hi1⟩ := local_context_import_loop0_flat_src hs hsl ht htl hm legal lRun1
   rw [lSrc1, bind_ok]
   simp only [Aeneas.Std.uncurry_apply_pair]
   obtain ⟨_, pre1⟩ := body_prefix _ _ lRun1
@@ -582,34 +586,39 @@ private theorem local_context_import_exprs_flat_src
   obtain ⟨it2, hit2, run⟩ := body_bind_lift_ok run
   rw [hit2, bind_ok]
   obtain ⟨⟨imp2, l2⟩, _, lRun2, run⟩ := body_bind_ok run
-  obtain ⟨lSrc2, hi2⟩ := local_context_import_loop1_flat_src hs hsl hi1 legal1 lRun2
+  obtain ⟨lSrc2, hi2⟩ := local_context_import_loop1_flat_src (hi1.1 ▸ hs) (hi1.1 ▸ hsl)
+    hi1.2.1.storeWF hi1.2.1.levelsWF hi1.2.2 legal1 lRun2
   erw [lSrc2, bind_ok]
   simp only [Aeneas.Std.uncurry_apply_pair]
   have fin := (body_lift_ok run).1
   refine ⟨fin, ?_⟩
   cases Result.ok_injective fin
-  exact hi2
+  exact ⟨hi2.1.trans hi1.1, hi2.2⟩
 
 set_option hygiene false in
 local macro "attach_import_child " lem:ident : tactic => `(tactic| (
   obtain ⟨⟨_, _⟩, _, subRun, run⟩ := body_bind_ok run
-  obtain ⟨subSrc, hi'⟩ := $lem hs hsl hi legal subRun
+  obtain ⟨subSrc, hi'⟩ := $lem (hi.1 ▸ hs) (hi.1 ▸ hsl) hi.2.1.storeWF hi.2.1.levelsWF hi.2.2 legal subRun
   erw [subSrc, bind_ok]
   simp only [Aeneas.Std.uncurry_apply_pair]
   obtain ⟨_, pre⟩ := body_prefix _ _ subRun
   replace legal := allReplies_suffix (pre ▸ legal)
-  replace hi := hi'
+  replace hi : ImporterFlatOK i.source _ := ⟨hi'.1.trans hi.1, hi'.2⟩
 ))
 
 private theorem kernel_exception_import_exprs_flat_src
-    {src : term.Terms} {exc : error.KernelException} {i : error.Importer}
+    {exc : error.KernelException} {i : error.Importer}
     {r : error.KernelException × error.Importer}
     {own : Option InputId} {q rest : Cursor pureSignature}
-    (hs : TermStoreWF src.scope) (hsl : ArenaWF src.u.levels) (hi : ImporterFlatOK src i)
+    (hs : TermStoreWF i.source.scope) (hsl : ArenaWF i.source.u.levels)
+    (ht : TermStoreWF i.target.scope) (htl : ArenaWF i.target.u.levels)
+    (hm : ∀ fm, (alloc.sync.Arc.deref i.target.u.map.base).flat = some fm →
+      FlatBaseOK PairUnivU32.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries)
     (legal : AllReplies (LegalReply pureClosures own) q)
     (run : (Twin.Body.Kernel.error.KernelException.import_exprs exc i).eval
       (Twin.Body.Kernel.error.KernelException.import_exprs exc i).entry q = Result.ok (r, rest)) :
-    error.KernelException.import_exprs exc i = Result.ok r ∧ ImporterFlatOK src r.2 := by
+    error.KernelException.import_exprs exc i = Result.ok r ∧ ImporterFlatOK i.source r.2 := by
+  have hi : ImporterFlatOK i.source i := ⟨rfl, ⟨ht, htl⟩, hm⟩
   rw [Twin.Body.Kernel.error.KernelException.import_exprs.eq_body] at run
   unfold error.KernelException.import_exprs
   cases exc <;> dsimp only at run ⊢
@@ -624,22 +633,26 @@ private theorem kernel_exception_import_exprs_flat_src
     first | (cases Result.ok_injective fin; exact hi) | (simp at fin)
 
 private theorem attach_loop0_flat_src
-    {src : term.Terms} {i : error.Importer}
+    {i : error.Importer}
     {provs : alloc.vec.Vec declaration.Signature} {idx : Usize}
     {r : error.Importer × alloc.vec.Vec declaration.Signature × Usize}
     {own : Option InputId} {q rest : Cursor pureSignature}
-    (hs : TermStoreWF src.scope) (hsl : ArenaWF src.u.levels) (hi : ImporterFlatOK src i)
+    (hs : TermStoreWF i.source.scope) (hsl : ArenaWF i.source.u.levels)
+    (ht : TermStoreWF i.target.scope) (htl : ArenaWF i.target.u.levels)
+    (hm : ∀ fm, (alloc.sync.Arc.deref i.target.u.map.base).flat = some fm →
+      FlatBaseOK PairUnivU32.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries)
     (legal : AllReplies (LegalReply pureClosures own) q)
     (run : (Twin.Body.Kernel.error.Diagnostic.attach_loop0 i provs idx).eval
       (Twin.Body.Kernel.error.Diagnostic.attach_loop0 i provs idx).entry q = Result.ok (r, rest)) :
-    error.Diagnostic.attach_loop0 i provs idx = Result.ok r ∧ ImporterFlatOK src r.1 := by
+    error.Diagnostic.attach_loop0 i provs idx = Result.ok r ∧ ImporterFlatOK i.source r.1 := by
+  have hi : ImporterFlatOK i.source i := ⟨rfl, ⟨ht, htl⟩, hm⟩
   rw [Twin.Body.Kernel.error.Diagnostic.attach_loop0.eq_body] at run
   let spec (_ : Unit) (p : error.Importer × alloc.vec.Vec declaration.Signature × Usize)
       (start : Cursor pureSignature) (res : error.Importer × alloc.vec.Vec declaration.Signature × Usize)
       (finish : Cursor pureSignature) :=
     (∃ used, start = used ++ finish) ∧
-      (ImporterFlatOK src p.1 → AllReplies (LegalReply pureClosures own) start →
-        error.Diagnostic.attach_loop0 p.1 p.2.1 p.2.2 = Result.ok res ∧ ImporterFlatOK src res.1)
+      (ImporterFlatOK i.source p.1 → AllReplies (LegalReply pureClosures own) start →
+        error.Diagnostic.attach_loop0 p.1 p.2.1 p.2.2 = Result.ok res ∧ ImporterFlatOK i.source res.1)
   apply (Body.mutual_spec (spec := spec) _ ?_ () (i, provs, idx) q r rest run).2 hi legal
   intro _ ⟨imp, provs, idx⟩ calls ih start value finish run
   refine ⟨member_prefix (fun j x q w mid c => (ih j x q w mid c).1) _ _ run, ?_⟩
@@ -652,7 +665,8 @@ private theorem attach_loop0_flat_src
     obtain ⟨s0, hs0, run⟩ := bind_lift_ok run
     rw [hs0, bind_ok]
     obtain ⟨⟨ty', imp'⟩, mid, eRun, run⟩ := bind_body_ok run
-    obtain ⟨eSrc, hi'⟩ := importer_expr_flat_src hs hsl hi legal eRun
+    obtain ⟨eSrc, hi'⟩ := importer_expr_flat_src (hi.1 ▸ hs) (hi.1 ▸ hsl)
+      hi.2.1.storeWF hi.2.1.levelsWF hi.2.2 legal eRun
     rw [eSrc, bind_ok]
     simp only [Aeneas.Std.uncurry_apply_pair]
     obtain ⟨_, pre⟩ := body_prefix _ _ eRun
@@ -662,7 +676,7 @@ private theorem attach_loop0_flat_src
     obtain ⟨idx', hidx, run⟩ := bind_lift_ok run
     rw [hidx, bind_ok]
     exact (ih () (imp', back { s1 with ty := ty' }, idx') mid value finish
-      (MBody.evalWith_call_ok run)).2 hi' (allReplies_suffix (pre ▸ legal))
+      (MBody.evalWith_call_ok run)).2 ⟨hi'.1.trans hi.1, hi'.2⟩ (allReplies_suffix (pre ▸ legal))
   · rw [ite_eq_right hlt]
     replace run := (evalWith_dite_neg hlt).symm.trans run
     have fin := (MBody.evalWith_lift_ok run).1
@@ -795,9 +809,8 @@ private theorem diagnostic_attach_flat_src
     subst hhmEq
     rw [hhm, bind_ok, bind_ok, hke, bind_ok]
     obtain ⟨⟨exc1, imp1⟩, _, impRun, run⟩ := body_bind_ok run
-    have hi0 : ImporterFlatOK t { source := t, target := tNew, exprs := hm, levels := hm } :=
-      ⟨rfl, hNewFlat.1, hNewFlat.2⟩
-    obtain ⟨impSrc, hi1⟩ := kernel_exception_import_exprs_flat_src ht hl hi0 legal impRun
+    obtain ⟨impSrc, hi1⟩ := kernel_exception_import_exprs_flat_src ht hl
+      hNewFlat.1.storeWF hNewFlat.1.levelsWF hNewFlat.2 legal impRun
     rw [impSrc, bind_ok]
     simp only [Aeneas.Std.uncurry_apply_pair]
     obtain ⟨_, pre1⟩ := body_prefix _ _ impRun
@@ -805,7 +818,8 @@ private theorem diagnostic_attach_flat_src
     obtain ⟨provs, hprovs, run⟩ := body_bind_lift_ok run
     rw [hprovs, bind_ok]
     obtain ⟨⟨imp2, provs1, idx1⟩, _, l0Run, run⟩ := body_bind_ok run
-    obtain ⟨l0Src, _⟩ := attach_loop0_flat_src ht hl hi1 legal l0Run
+    obtain ⟨l0Src, _⟩ := attach_loop0_flat_src (hi1.1 ▸ ht) (hi1.1 ▸ hl)
+      hi1.2.1.storeWF hi1.2.1.levelsWF hi1.2.2 legal l0Run
     rw [l0Src, bind_ok]
     simp only [Aeneas.Std.uncurry_apply_pair]
     obtain ⟨_, pre2⟩ := body_prefix _ _ l0Run
@@ -881,6 +895,150 @@ theorem error_attach_flat_src
   obtain ⟨d', _, aRun, run⟩ := body_bind_ok run
   rw [diagnostic_attach_flat_src ht hl hn legal aRun, bind_ok]
   exact (body_lift_ok run).1
+
+private theorem error_import_loop_flat_src
+    {v : alloc.vec.Vec declaration.Signature} {i : error.Importer} {idx : Usize}
+    {r : alloc.vec.Vec declaration.Signature × error.Importer}
+    {own : Option InputId} {q rest : Cursor pureSignature}
+    (hs : TermStoreWF i.source.scope) (hsl : ArenaWF i.source.u.levels)
+    (ht : TermStoreWF i.target.scope) (htl : ArenaWF i.target.u.levels)
+    (hm : ∀ fm, (alloc.sync.Arc.deref i.target.u.map.base).flat = some fm →
+      FlatBaseOK PairUnivU32.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries)
+    (legal : AllReplies (LegalReply pureClosures own) q)
+    (run : (Twin.Body.Kernel.error.ErrorDiagnostic.import_loop v i idx).eval
+      (Twin.Body.Kernel.error.ErrorDiagnostic.import_loop v i idx).entry q = Result.ok (r, rest)) :
+    error.ErrorDiagnostic.import_loop v i idx = Result.ok r ∧ ImporterFlatOK i.source r.2 := by
+  have hi : ImporterFlatOK i.source i := ⟨rfl, ⟨ht, htl⟩, hm⟩
+  rw [Twin.Body.Kernel.error.ErrorDiagnostic.import_loop.eq_body] at run
+  let spec (_ : Unit) (p : alloc.vec.Vec declaration.Signature × error.Importer × Usize)
+      (start : Cursor pureSignature) (res : alloc.vec.Vec declaration.Signature × error.Importer)
+      (finish : Cursor pureSignature) :=
+    (∃ used, start = used ++ finish) ∧
+      (ImporterFlatOK i.source p.2.1 → AllReplies (LegalReply pureClosures own) start →
+        error.ErrorDiagnostic.import_loop p.1 p.2.1 p.2.2 = Result.ok res ∧ ImporterFlatOK i.source res.2)
+  apply (Body.mutual_spec (spec := spec) _ ?_ () (v, i, idx) q r rest run).2 hi legal
+  intro _ ⟨decls, imp, idx⟩ calls ih start value finish run
+  refine ⟨member_prefix (fun j x q w mid c => (ih j x q w mid c).1) _ _ run, ?_⟩
+  intro hi legal
+  dsimp only at run ⊢
+  rw [error.ErrorDiagnostic.import_loop.eq_def]
+  by_cases hlt : idx < decls.len
+  · rw [ite_eq_left hlt]
+    replace run := (evalWith_dite_pos hlt).symm.trans run
+    obtain ⟨s0, hs0, run⟩ := bind_lift_ok run
+    rw [hs0, bind_ok]
+    obtain ⟨⟨ty', imp'⟩, mid, eRun, run⟩ := bind_body_ok run
+    obtain ⟨eSrc, hi'⟩ := importer_expr_flat_src (hi.1 ▸ hs) (hi.1 ▸ hsl)
+      hi.2.1.storeWF hi.2.1.levelsWF hi.2.2 legal eRun
+    rw [eSrc, bind_ok]
+    simp only [Aeneas.Std.uncurry_apply_pair]
+    obtain ⟨_, pre⟩ := body_prefix _ _ eRun
+    obtain ⟨⟨s1, back⟩, hs1, run⟩ := bind_lift_ok run
+    rw [hs1, bind_ok]
+    simp only [Aeneas.Std.uncurry_apply_pair]
+    obtain ⟨idx', hidx, run⟩ := bind_lift_ok run
+    rw [hidx, bind_ok]
+    exact (ih () (back { s1 with ty := ty' }, imp', idx') mid value finish
+      (MBody.evalWith_call_ok run)).2 ⟨hi'.1.trans hi.1, hi'.2⟩ (allReplies_suffix (pre ▸ legal))
+  · rw [ite_eq_right hlt]
+    replace run := (evalWith_dite_neg hlt).symm.trans run
+    have fin := (MBody.evalWith_lift_ok run).1
+    refine ⟨fin, ?_⟩
+    cases Result.ok_injective fin
+    exact hi
+
+private theorem error_import_flat_src
+    {err : error_ast.Error error.Diagnostic} {t : term.Terms}
+    {r : error_ast.Error error.Diagnostic × term.Terms}
+    {own : Option InputId} {q rest : Cursor pureSignature}
+    (hs : ∀ d back st, error.ErrorDiagnostic.diagnostic_mut err = Result.ok (d, back) →
+      d.storage = some st → TermStoreWF st.terms.scope ∧ ArenaWF st.terms.u.levels)
+    (ht : TermStoreWF t.scope) (htl : ArenaWF t.u.levels)
+    (hm : ∀ fm, (alloc.sync.Arc.deref t.u.map.base).flat = some fm →
+      FlatBaseOK PairUnivU32.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries)
+    (legal : AllReplies (LegalReply pureClosures own) q)
+    (run : (Twin.Body.Kernel.error.ErrorDiagnostic.import err t).eval
+      (Twin.Body.Kernel.error.ErrorDiagnostic.import err t).entry q = Result.ok (r, rest)) :
+    error.ErrorDiagnostic.import err t = Result.ok r := by
+  rw [Twin.Body.Kernel.error.ErrorDiagnostic.import.eq_body] at run
+  unfold error.ErrorDiagnostic.import
+  obtain ⟨⟨d, back⟩, hd, run⟩ := body_bind_lift_ok run
+  rw [hd, bind_ok]
+  simp only [Aeneas.Std.uncurry_apply_pair]
+  cases hst : d.storage with
+  | none =>
+    rw [hst] at run; dsimp only at run ⊢
+    exact (body_lift_ok run).1
+  | some st =>
+    rw [hst] at run; dsimp only at run ⊢
+    obtain ⟨hsStore, hsLevels⟩ := hs d back st hd hst
+    obtain ⟨⟨t0, spare⟩, _, takeRun, run⟩ := body_bind_ok run
+    obtain ⟨_, _, defRun, takeDone⟩ := body_bind_ok takeRun
+    have times := (body_lift_ok takeDone).1
+    have takeSrc : core.mem.take term.Terms.Insts.CoreDefaultDefault t = Result.ok (t0, spare) := by
+      unfold core.mem.take
+      exact (Leap.Host.Accessors.bind_ok_of (term.Terms.Insts.CoreDefaultDefault.default_src legal defRun)).trans times
+    rw [takeSrc, bind_ok]
+    have t0Eq : t0 = t := (Prod.mk.inj (Result.ok_injective times)).1.symm
+    subst t0
+    simp only [Aeneas.Std.uncurry_apply_pair]
+    obtain ⟨_, pre0⟩ := body_prefix _ _ takeRun
+    replace legal := allReplies_suffix (pre0 ▸ legal)
+    obtain ⟨hm0, hhm0, run⟩ := body_bind_lift_ok run
+    obtain ⟨hm1, hhm1, run⟩ := body_bind_lift_ok run
+    obtain ⟨ke, hke, run⟩ := body_bind_lift_ok run
+    obtain ⟨ke1, hke1, run⟩ := body_bind_lift_ok run
+    have hhmEq := Result.ok_injective (hhm0.symm.trans hhm1)
+    subst hhmEq
+    rw [hhm0, bind_ok, bind_ok, hke, bind_ok, hke1, bind_ok]
+    obtain ⟨⟨ke2, imp1⟩, _, excRun, run⟩ := body_bind_ok run
+    obtain ⟨excSrc, hi1⟩ := kernel_exception_import_exprs_flat_src
+      hsStore hsLevels ht htl hm legal excRun
+    rw [excSrc, bind_ok]
+    simp only [Aeneas.Std.uncurry_apply_pair]
+    obtain ⟨_, pre1⟩ := body_prefix _ _ excRun
+    replace legal := allReplies_suffix (pre1 ▸ legal)
+    obtain ⟨provs, hprovs, run⟩ := body_bind_lift_ok run
+    rw [hprovs, bind_ok]
+    obtain ⟨⟨provs1, imp2⟩, _, lRun, run⟩ := body_bind_ok run
+    obtain ⟨lSrc, _⟩ := error_import_loop_flat_src (hi1.1 ▸ hsStore) (hi1.1 ▸ hsLevels)
+      hi1.2.1.storeWF hi1.2.1.levelsWF hi1.2.2 legal lRun
+    rw [lSrc, bind_ok]
+    simp only [Aeneas.Std.uncurry_apply_pair]
+    exact (body_lift_ok run).1
+
+private theorem error_refresh_storage_flat_src
+    {err err' : error_ast.Error error.Diagnostic} {t : term.Terms} {ev : env.Environment}
+    {own : Option InputId} {q rest : Cursor pureSignature}
+    (ht : TermStoreWF t.scope) (hl : ArenaWF t.u.levels) (hn : ArenaWF ev.names)
+    (legal : AllReplies (LegalReply pureClosures own) q)
+    (run : (Twin.Body.Kernel.error.ErrorDiagnostic.refresh_storage err t ev).eval
+      (Twin.Body.Kernel.error.ErrorDiagnostic.refresh_storage err t ev).entry q = Result.ok (err', rest)) :
+    error.ErrorDiagnostic.refresh_storage err t ev = Result.ok err' := by
+  rw [Twin.Body.Kernel.error.ErrorDiagnostic.refresh_storage.eq_body] at run
+  unfold error.ErrorDiagnostic.refresh_storage
+  obtain ⟨⟨d, back⟩, hd, run⟩ := body_bind_lift_ok run
+  rw [hd, bind_ok]
+  simp only [Aeneas.Std.uncurry_apply_pair]
+  exact error_attach_flat_src ht hl hn legal run
+
+private theorem error_with_provisional_constants_flat_src
+    {err err' : error_ast.Error error.Diagnostic}
+    {constants : alloc.vec.Vec declaration.Signature}
+    {t : term.Terms} {ev : env.Environment}
+    {own : Option InputId} {q rest : Cursor pureSignature}
+    (ht : TermStoreWF t.scope) (hl : ArenaWF t.u.levels) (hn : ArenaWF ev.names)
+    (legal : AllReplies (LegalReply pureClosures own) q)
+    (run : (Twin.Body.Kernel.error.ErrorDiagnostic.with_provisional_constants err constants t ev).eval
+      (Twin.Body.Kernel.error.ErrorDiagnostic.with_provisional_constants err constants t ev).entry q =
+      Result.ok (err', rest)) :
+    error.ErrorDiagnostic.with_provisional_constants err constants t ev = Result.ok err' := by
+  rw [Twin.Body.Kernel.error.ErrorDiagnostic.with_provisional_constants.eq_body] at run
+  unfold error.ErrorDiagnostic.with_provisional_constants
+  obtain ⟨⟨d, back⟩, hd, run⟩ := body_bind_lift_ok run
+  rw [hd, bind_ok]
+  simp only [Aeneas.Std.uncurry_apply_pair]
+  exact error_attach_flat_src ht hl hn legal run
 
 end ErrorAttach
 

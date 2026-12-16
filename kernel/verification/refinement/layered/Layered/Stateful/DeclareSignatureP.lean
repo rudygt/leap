@@ -182,20 +182,6 @@ private theorem check_signature_for_budget_of_expected_post {ck : check.Checker}
         cases Result.ok_injective finish
         exact resultPost
 
-theorem term.Terms.Insts.CoreDefaultDefault.default_src {o : Option InputId}
-    {out : term.Terms} {q rest : Cursor pureSignature}
-    (legal : AllReplies (LegalReply pureSessionProgram.closures o) q)
-    (run : (Twin.Body.Kernel.term.Terms.Insts.CoreDefaultDefault.default).eval
-      (Twin.Body.Kernel.term.Terms.Insts.CoreDefaultDefault.default).entry q = Result.ok (out, rest)) :
-    term.Terms.Insts.CoreDefaultDefault.default = Result.ok out := by
-  rw [Twin.Body.Kernel.term.Terms.Insts.CoreDefaultDefault.default.eq_body] at run
-  rw [term.Terms.Insts.CoreDefaultDefault.default.eq_def]
-  obtain ⟨_, storage, run⟩ := body_bind_lift_ok run
-  rw [storage, bind_ok]
-  obtain ⟨_, _, levelStore, run⟩ := body_bind_ok run
-  rw [term.Universes.Insts.CoreDefaultDefault.default_src legal levelStore, bind_ok]
-  exact (body_lift_ok run).1
-
 private theorem fresh_default_store {st : nbe.Store}
     (source : nbe.Store.Insts.CoreDefaultDefault.default = Result.ok st) :
     st.last_scope.2.2.2 = 0#u32 := by
