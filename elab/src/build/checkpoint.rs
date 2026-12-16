@@ -5583,8 +5583,7 @@ pub(crate) fn validate_stand_in_artifact(
     let Some(m) = modules.index(mod_name) else { return false };
     let Ok(bytes) = artifact.section_lazy(Section::Constants) else { return false };
     let Ok(sec) = super::const_section::ConstSection::parse(bytes) else { return false };
-    let loaded = modules.loaded(m);
-    let visible = modules.visible(m);
+    let mut views = None;
     let mut seen_ids = rustc_hash::FxHashSet::with_capacity_and_hasher(sec.const_count(), Default::default());
     let mut seen_names = rustc_hash::FxHashSet::default();
     let mut seen_spellings = rustc_hash::FxHashSet::default();
@@ -5600,7 +5599,12 @@ pub(crate) fn validate_stand_in_artifact(
             if !seen_names.insert(name) {
                 return false;
             }
-            if meta.loaded_copy_in(m, &loaded, &visible, name).is_none() {
+            // Only a constant already in the environment can have an imported copy to compare.
+            if meta.env.index_of(name).is_none() {
+                continue;
+            }
+            let (loaded, visible) = views.get_or_insert_with(|| (modules.loaded(m), modules.visible(m)));
+            if meta.loaded_copy_in(m, loaded, visible, name).is_none() {
                 continue;
             }
             let forms_map = forms.get_or_insert_with(|| {
@@ -5616,7 +5620,7 @@ pub(crate) fn validate_stand_in_artifact(
             });
             let form = forms_map.get(&name).copied().unwrap_or(Exported::AsIs);
             let c = sec.decode_const(ci, None, &mut sink, &mut memo);
-            match meta.check_stand_in_adoption(m, &loaded, &visible, &c, form, true) {
+            match meta.check_stand_in_adoption(m, loaded, visible, &c, form, true) {
                 Ok(Some(_)) => {}
                 Ok(None) | Err(_) => return false,
             }
@@ -5771,6 +5775,15 @@ mod stand_in_validation_tests {
         let env_len_before = meta.env.len();
         let gen_before = meta.environment_generation;
         let current_before = meta.modules.as_ref().unwrap().current;
+
+        let modules = meta.modules.as_ref().unwrap();
+        modules.clear_closures();
+        let fresh_visibility = serde_json::json!({"module": true, "absent": [], "axioms": []});
+        let (fresh, data) = build_artifact(&[&c_fresh], fresh_visibility.clone());
+        assert!(validate_stand_in_artifact(&meta, "Target", &fresh, &data));
+        let (duplicate, data) = build_artifact(&[&c_fresh, &c_fresh], fresh_visibility);
+        assert!(!validate_stand_in_artifact(&meta, "Target", &duplicate, &data));
+        assert_eq!(modules.closures_len(), 0);
 
         // 1. Valid stand-in artifact (installed `c_thm_pf1` with `axioms` visibility + matching `c_def_zero` + fresh const).
         let (art_ok, data_ok) = build_artifact(
