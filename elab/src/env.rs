@@ -501,13 +501,60 @@ struct LazyImportedMeta {
     lparams: u32,
 }
 
+/// Fixed-width little-endian records can start at any byte after the snapshot's path.
+struct ImportedIndex {
+    file: memmap2::Mmap,
+    offset: usize,
+    len: usize,
+}
+
+impl ImportedIndex {
+    const WIDTH: usize = 16;
+
+    #[inline]
+    fn at(&self, i: usize) -> LazyImportedMeta {
+        assert!(i < self.len);
+        let mut r = R(&self.file, self.offset + i * Self::WIDTH);
+        LazyImportedMeta { name: Name(r.u32()), mod_idx: r.u32(), const_idx: r.u32(), lparams: r.u32() }
+    }
+}
+
+type DecodedSlot = OnceLock<Box<Const>>;
+const DECODE_PAGE: usize = 256;
+
+/// The parent and its lanes probe many more declarations than they materialize.
+/// Only a decode in the shared environment needs writable slots here.
+#[derive(Default)]
+struct DecodedPages(Box<[OnceLock<Box<[DecodedSlot; DECODE_PAGE]>>]>);
+
+impl DecodedPages {
+    fn new(len: usize) -> Self {
+        Self((0..len.div_ceil(DECODE_PAGE)).map(|_| OnceLock::new()).collect())
+    }
+
+    #[inline]
+    fn slot(&self, i: usize) -> &DecodedSlot {
+        let page = self.0[i / DECODE_PAGE].get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())));
+        &page[i % DECODE_PAGE]
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> Option<&Const> {
+        self.0[i / DECODE_PAGE].get()?[i % DECODE_PAGE].get().map(Box::as_ref)
+    }
+
+    fn count(&self) -> usize {
+        self.0.iter().filter_map(OnceLock::get).flat_map(|p| p.iter()).filter(|s| s.get().is_some()).count()
+    }
+}
+
 /// Snapshot declarations retain their wire representation (or lazy artifact handle) until a caller needs their kernel data.
 #[derive(Default)]
 struct ImportedConstants {
     bytes: &'static [u8],
     starts: Vec<usize>,
-    lazy: Option<Box<[LazyImportedMeta]>>,
-    decoded: Box<[std::sync::OnceLock<Box<Const>>]>,
+    lazy: Option<ImportedIndex>,
+    decoded: DecodedPages,
 }
 
 impl ImportedConstants {
@@ -518,19 +565,14 @@ impl ImportedConstants {
             starts.push(r.1);
             read_const::<false>(&mut r);
         }
-        let decoded = (0..starts.len()).map(|_| std::sync::OnceLock::new()).collect();
+        let decoded = DecodedPages::new(starts.len());
         Self { bytes, starts, lazy: None, decoded }
-    }
-
-    fn from_lazy(entries: Vec<LazyImportedMeta>) -> Self {
-        let decoded = (0..entries.len()).map(|_| std::sync::OnceLock::new()).collect();
-        Self { bytes: &[], starts: Vec::new(), lazy: Some(entries.into_boxed_slice()), decoded }
     }
 
     #[inline]
     fn len(&self) -> usize {
         match &self.lazy {
-            Some(l) => l.len(),
+            Some(l) => l.len,
             None => self.starts.len(),
         }
     }
@@ -538,13 +580,13 @@ impl ImportedConstants {
     #[inline]
     fn name_at(&self, i: usize) -> Name {
         match &self.lazy {
-            Some(l) => l[i].name,
+            Some(l) => l.at(i).name,
             None => Name(R(self.bytes, self.starts[i]).u32()),
         }
     }
 
     fn get(&self, i: usize) -> &Const {
-        self.decoded[i].get_or_init(|| {
+        self.decoded.slot(i).get_or_init(|| {
             assert!(self.lazy.is_none(), "eager access to undecoded lazy dependency constant {i}");
             Box::new(read_const::<true>(&mut R(self.bytes, self.starts[i])))
         })
@@ -552,7 +594,7 @@ impl ImportedConstants {
 
     #[inline]
     fn get_if_decoded(&self, i: usize) -> Option<&Const> {
-        self.decoded[i].get().map(|b| &**b)
+        self.decoded.get(i)
     }
 
     #[cold]
@@ -560,7 +602,7 @@ impl ImportedConstants {
     fn decode_value(&self, i: usize, mapped: &[Rc<MappedModule>], st: &Store, lane_memos: Option<&LaneMemos>) -> Const {
         match &self.lazy {
             Some(l) => {
-                let meta = l[i];
+                let meta = l.at(i);
                 mapped[meta.mod_idx as usize].decode_const(meta.mod_idx, meta.const_idx, st, lane_memos)
             }
             None => read_const::<true>(&mut R(self.bytes, self.starts[i])),
@@ -569,13 +611,13 @@ impl ImportedConstants {
 
     #[inline]
     fn get_with(&self, i: usize, mapped: &[Rc<MappedModule>], st: &Store) -> &Const {
-        self.decoded[i].get_or_init(|| Box::new(self.decode_value(i, mapped, st, None)))
+        self.decoded.slot(i).get_or_init(|| Box::new(self.decode_value(i, mapped, st, None)))
     }
 
     #[inline]
     fn lparam_count(&self, i: usize) -> usize {
         match &self.lazy {
-            Some(l) => l[i].lparams as usize,
+            Some(l) => l.at(i).lparams as usize,
             None => R(self.bytes, self.starts[i] + 4).u32() as usize,
         }
     }
@@ -1254,7 +1296,7 @@ impl Env {
     /// The structure census's decoded constants: in the imported table (the zygote's, which a lane inherits), among
     /// the local constants, and in the lane's own cache; and the bytes of one.
     pub fn census_decoded(&self) -> ([usize; 3], usize) {
-        let imported = self.imported.decoded.iter().filter(|p| p.get().is_some()).count();
+        let imported = self.imported.decoded.count();
         let local = self.consts.prefix.chunks.iter().flat_map(|c| c.get().into_iter().flat_map(|c| c.iter())).take(self.consts.prefix.len)
             .filter(|c| c.get().is_some()).count();
         let lane = self.lane_decoded.as_ref().map_or(0, |l| l.filled.get());
@@ -1661,7 +1703,7 @@ impl Env {
         let count = self.imported.len();
         if i < count {
             if self.imported.get_if_decoded(i).is_some() { return None; }
-            let meta = self.imported.lazy.as_ref()?[i];
+            let meta = self.imported.lazy.as_ref()?.at(i);
             Some((meta.mod_idx, meta.const_idx))
         } else {
             let local = i - count;
@@ -2294,7 +2336,7 @@ fn read_lazy_deps(
     path: &Path,
     artifacts_dir: Option<&Path>,
 ) -> (ImportedConstants, Vec<Rc<MappedModule>>, rustc_hash::FxHashMap<Name, LazyWf>, rustc_hash::FxHashMap<Name, LazyStructural>) {
-    let data = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let data = snapshot_mapping(path).expect("nonempty lazy dependency snapshot");
     assert!(data.len() >= 8 && &data[..8] == LAZY_DEPS_MAGIC, "{}: bad lazy_deps header", path.display());
     let mut r = R(&data, 8);
     let fallback = std::path::PathBuf::from(std::str::from_utf8(r.bytes()).expect("UTF-8 artifacts dir"));
@@ -2312,10 +2354,9 @@ fn read_lazy_deps(
         mapped.push(Rc::new(MappedModule::deferred(crate::artifact::path(store_dir, &hash), offset, len, hash)));
     }
     let n_consts = r.u32() as usize;
-    let mut consts = Vec::with_capacity(n_consts);
-    for _ in 0..n_consts {
-        consts.push(LazyImportedMeta { name: Name(r.u32()), mod_idx: r.u32(), const_idx: r.u32(), lparams: r.u32() });
-    }
+    let offset = r.1;
+    assert!(n_consts <= (data.len() - offset) / ImportedIndex::WIDTH, "truncated lazy constant index");
+    r.1 += n_consts * ImportedIndex::WIDTH;
     let n_wf = r.u32() as usize;
     let mut wf_lazy = rustc_hash::FxHashMap::with_capacity_and_hasher(n_wf, Default::default());
     for _ in 0..n_wf {
@@ -2331,7 +2372,9 @@ fn read_lazy_deps(
         structural_lazy.insert(name, LazyStructural { source, decoded: OnceLock::new() });
     }
     assert!(r.done(), "{}: trailing bytes", path.display());
-    (ImportedConstants::from_lazy(consts), mapped, wf_lazy, structural_lazy)
+    let index = ImportedIndex { file: data, offset, len: n_consts };
+    let imported = ImportedConstants { lazy: Some(index), decoded: DecodedPages::new(n_consts), ..Default::default() };
+    (imported, mapped, wf_lazy, structural_lazy)
 }
 
 /// The snapshot in `dir` and its stamp.
@@ -2623,9 +2666,9 @@ mod structural_source_tests {
         for decl in &cs { write_const(&mut wire, &env, &st, decl); }
         let base = ImportedConstants::read(wire.0.leak());
         assert_eq!(base.starts.len(), cs.len());
-        assert!(base.decoded.iter().all(|cell| cell.get().is_none()));
+        assert_eq!(base.decoded.count(), 0);
         for i in (0..cs.len()).rev() {
-            assert!(base.decoded[i].get().is_none());
+            assert!(base.get_if_decoded(i).is_none());
             std::thread::scope(|scope| {
                 let reader = scope.spawn(|| base.get(i));
                 let decoded = base.get(i);
@@ -2692,6 +2735,26 @@ mod structural_source_tests {
     }
 
     #[test]
+    fn imported_decodes_allocate_only_written_pages() {
+        let pages = DecodedPages::new(2 * DECODE_PAGE + 1);
+        assert_eq!(pages.0.len(), 3);
+        assert!(pages.get(DECODE_PAGE - 1).is_none());
+        assert!(pages.get(DECODE_PAGE).is_none());
+        assert!(pages.0.iter().all(|page| page.get().is_none()));
+        let index = 2 * DECODE_PAGE;
+        let slot = pages.slot(index);
+        let value = slot.get_or_init(|| Box::new(Const {
+            name: Name(4), lparams: vec![], ty: Expr(0), kind: Kind::Axiom, unsafe_: false,
+        }));
+        assert!(std::ptr::eq(pages.get(index).unwrap(), value.as_ref()));
+        assert!(pages.0[0].get().is_none() && pages.0[1].get().is_none());
+        assert_eq!(pages.count(), 1);
+        assert!(pages.slot(DECODE_PAGE - 1).get().is_none());
+        assert!(pages.0[1].get().is_none());
+        assert_eq!(pages.count(), 1);
+    }
+
+    #[test]
     fn lazy_deps_snapshot_decodes_constants_and_proofs_on_demand() {
         let mut st = Store::empty();
         let u = st.names.of("u");
@@ -2748,6 +2811,9 @@ mod structural_source_tests {
 
         let (st2, env2, _) = load_in(&snap_dir, Some(&store_dir));
         assert_eq!(env2.imported_len(), 2);
+        assert!(env2.imported.decoded.0[0].get().is_none());
+        assert_eq!(env2.unmaterialized_source(1), Some((0, 1)));
+        assert_eq!(env2.imported.decoded.count(), 0);
         assert_eq!(env2.len(), 2);
         assert_eq!(env2.lparam_count(a_name), Some(1));
         assert_eq!(env2.lparam_count(thm_name), Some(0));
@@ -2759,6 +2825,8 @@ mod structural_source_tests {
         let (st2, env2) = (m2.st, m2.env);
         // Theorem decodes without materializing its proof; `thm_value` materializes it on demand.
         let c_thm = env2.get(&st2, thm_name).unwrap();
+        assert_eq!(env2.imported.decoded.count(), 1);
+        assert_eq!(env2.unmaterialized_source(1), None);
         assert!(c_thm.value_if_ready().is_none(), "lazy theorem proof must stay unmaterialized until read");
         let materialized = env2.value(&st2, c_thm).unwrap();
         assert_eq!(st2.ex.get(materialized), expr::E::Const(a_name, Levels(0)));
@@ -2773,7 +2841,7 @@ mod structural_source_tests {
         env3.layer_for_lane();
         let c_a = env3.get(&st3, a_name).unwrap();
         assert_eq!(c_a.name, a_name);
-        assert!(env3.imported.decoded[0].get().is_none(), "lane decode must not write inherited OnceLock");
+        assert!(env3.imported.decoded.0[0].get().is_none(), "lane decode must not write inherited OnceLock");
         assert!(std::ptr::eq(c_a, env3.get(&st3, a_name).unwrap()));
         let wf3 = env3.wf_get(&st3, a_name).unwrap();
         assert_eq!(wf3.non_rec, wf_name);
