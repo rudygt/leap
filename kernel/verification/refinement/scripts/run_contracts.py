@@ -42,8 +42,8 @@ def inspect_declarations(modules, names):
     checks = {}
     for line in output.splitlines():
         if line.startswith("CONTRACT\t"):
-            name, status, axioms, runs = json.loads(line.split("\t", 1)[1])
-            checks[name] = (status, axioms, runs)
+            name, status, axioms, runs, callbacks = json.loads(line.split("\t", 1)[1])
+            checks[name] = (status, axioms, runs, callbacks)
     if checks.keys() != names:
         raise ValueError("Lean did not report every mapped declaration")
     return checks

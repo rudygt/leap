@@ -50,6 +50,19 @@ def check_borrow_mapping(roots, bodies, sites, candidates, proved, canonical):
     def has_run(name, body):
         return body in {canonical(raw) for raw, _ in checks[name][2]}
 
+    def role_callbacks(role_names):
+        found = []
+        seen = set()
+        for role, name in role_names:
+            if not name or checks[name][0] in MISSING_DECLARATION:
+                continue
+            for raw, mode in checks[name][3]:
+                item = (role, canonical(raw), mode)
+                if item not in seen:
+                    seen.add(item)
+                    found.append(item)
+        return found
+
     for body, entry in sorted(entries.items()):
         row = entry["row"]
         boundary = entry.get("boundary")
@@ -89,6 +102,7 @@ def check_borrow_mapping(roots, bodies, sites, candidates, proved, canonical):
     accepted = {}
     invalid = set()
     closed = 0
+
     for body, entry in sorted(entries.items()):
         row = entry["row"]
         boundary = entry.get("boundary")
@@ -104,23 +118,32 @@ def check_borrow_mapping(roots, bodies, sites, candidates, proved, canonical):
         else:
             invalid.add(body)
         consumer_bridge_status = checks[consumer_bridge][0] if consumer_bridge else ""
+        callbacks = role_callbacks((
+            ("specification", specification),
+            ("bridge", bridge),
+            ("consumer", consumer),
+            ("consumer_bridge", consumer_bridge),
+        ))
         if has_run(consumer, consumer_body):
-            consumer_run = "direct"
+            consumer_run = "callback" if callbacks else "direct"
         elif not consumer_bridge or consumer_bridge_status in MISSING_DECLARATION:
             consumer_run = "missing-bridge"
         elif has_run(consumer_bridge, consumer_body):
-            consumer_run = "bridge"
+            consumer_run = "callback" if callbacks else "bridge"
         else:
             consumer_run = "run-mismatch"
         consumer_closed = (
             status == "recorded" and checks[consumer][0] == "checked"
+            and not callbacks
             and (consumer_run == "direct" or
                  (consumer_run == "bridge" and consumer_bridge_status == "checked"))
         )
         closed += consumer_closed
         consumer_status = "closed" if consumer_closed else "open" if status == "recorded" else "invalid"
+        callback_text = ",".join(f"{role}:{cb_body}({mode})" for role, cb_body, mode in callbacks)
         print("BORROW_RECORD", body, status, row, boundary or "", specification, checks[specification][0],
               bridge or "", checks[bridge][0] if bridge else "", consumer, checks[consumer][0],
-              consumer_body, consumer_bridge or "", consumer_bridge_status, consumer_run, consumer_status, sep="\t")
+              consumer_body, consumer_bridge or "", consumer_bridge_status, consumer_run, consumer_status,
+              callback_text, sep="\t")
     print("SUMMARY", "borrow_consumers_closed", closed, len(accepted), sep="\t")
     return accepted, invalid

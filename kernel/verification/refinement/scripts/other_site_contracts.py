@@ -26,7 +26,7 @@ def run_matches(name, checks, instance):
     return {instance(raw): mode for raw, mode in checks[name][2]}
 
 
-def check_item(body, item, checks, candidates):
+def check_item(body, item, checks, candidates, instance):
     contract = item["theorem"]
     bridge = item.get("bridge")
     for role, name in (("contract", contract), ("bridge", bridge)):
@@ -39,6 +39,18 @@ def check_item(body, item, checks, candidates):
     if body not in candidates:
         print("RUN_MISMATCH", body, run_theorem, *sorted(candidates), sep="\t")
         return "run-mismatch"
+
+    callbacks = [
+        (role, name, instance(raw), mode)
+        for role, name in (("contract", contract), ("bridge", bridge))
+        if name
+        for raw, mode in checks[name][3]
+    ]
+    if callbacks:
+        for role, name, cb_body, mode in callbacks:
+            print("CALLBACK", body, role, name, cb_body, mode, sep="\t")
+        return "callback"
+
     print("RUN_MATCH", body, run_theorem, candidates[body], sep="\t")
     return "statement-present"
 
@@ -60,7 +72,7 @@ def main():
         for name in (item["theorem"], item.get("bridge")) if name
     }
     checks = inspect_declarations(mapping["modules"], names)
-    for name, (status, axioms, _) in sorted(checks.items()):
+    for name, (status, axioms, _, _) in sorted(checks.items()):
         print("AXIOMS", name, status, *sorted(set(axioms)), sep="\t")
 
     contracts_by_body = defaultdict(list)
@@ -79,7 +91,7 @@ def main():
         sources[source].add(body)
         matches = []
         for item, candidates in contracts_by_body[body]:
-            status = check_item(body, item, checks, candidates)
+            status = check_item(body, item, checks, candidates, instance)
             contract, bridge = item["theorem"], item.get("bridge", "")
             matches.append(status)
             print("STATEMENT", body, status, contract, checks[contract][0], bridge,
