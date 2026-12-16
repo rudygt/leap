@@ -347,9 +347,10 @@ private theorem NestedName.not_fixedSpelling {ev : env.Environment} (hnt : NameT
     Layered.Session.joinBytes_lt hpl _ (hb ▸ List.mem_map_of_mem (f := Char.toNat) hc)
   have hbv : bv (toStr (nm.toStringWithSep "." false)) = Layered.Session.joinBytes nm := by
     unfold bv
-    rw [Layered.Session.toStr_ascii (lit_fits _ hlen) ha, hb]
-  have hqe : text = toStr (nm.toStringWithSep "." false) :=
-    Slice.ext (List.map_injective_iff.mpr (fun _ _ hab => UScalar.eq_of_val_eq hab) (hbq.trans hbv.symm))
+    rw [toStr_ascii (lit_fits _ hlen) ha, hb]
+  have hqe : text = toStr (nm.toStringWithSep "." false) := by
+    apply Slice.ext
+    exact List.map_injective_iff.mpr (fun _ _ hab => UScalar.eq_of_val_eq hab) (hbq.trans hbv.symm)
   have hsp : SpellingText text := by
     rw [hqe]
     have hperm := fixedSpellings_registry.mem_iff.mp (List.mem_map_of_mem hmem)
@@ -1197,7 +1198,7 @@ private theorem auxNameFresh {nst nst' : inductive.Nested} {inp out : parse.Inpu
     unwind h
     all_goals first
       | (cases Result.ok_injective h; exact ⟨initial, rfl, rfl⟩)
-      | exact ih _ _ _ h initial
+      | (obtain ⟨a, b, c⟩ := ih _ _ _ h initial; exact ⟨a, b, c⟩)
   unfold inductive.Nested.auxiliary_name at h
   iterate 2 obtain ⟨_, _, h⟩ := bind_eq_ok h
   obtain ⟨⟨r, nst0⟩, fresh, h⟩ := bind_eq_ok h
@@ -1441,7 +1442,7 @@ private theorem addAuxNames {self next : inductive.Nested} {inp out : parse.Inpu
               cases Result.ok_injective h
               rw [sameEnv] at names4
               refine ⟨by rw [fields4, fields3, fields2, fields1], names1.trans names4, local4,
-                ps4.trans ps1, [⟨⟨n, self2.ps, ty, _, self2.unsafe_, false, none⟩, self2.np, _, _, _, _, _⟩], ?_, ?_⟩
+                ps4.trans ps1, [_], ?_, ?_⟩
               · rw [Layered.Nbe.vec_push hpush, inds4, inds1]
               · intro i hi
                 rcases List.mem_singleton.mp hi with rfl
@@ -1677,7 +1678,7 @@ private theorem replaceCtorsNamesAux {self next : inductive.Nested} {inp out : p
             obtain ⟨⟨_, inp3⟩, bindCall, h⟩ := bind_eq_ok h
             have h3 := nestedBindFields bindCall
             have pass3 := NestedInputNames.onlyTerms pass2.env.tables pass2.env.compact h3
-            have env3 : inp3.env = inp2.env := congrArg parse.Input.env h3
+            have env3 : inp3.env = inp2.env := by rw [h3]
             obtain ⟨⟨_, _⟩, _, h⟩ := bind_eq_ok h
             obtain ⟨nextIdx, _, h⟩ := bind_eq_ok h
             obtain ⟨pass4, local4, aux4⟩ := ih _ _ _ _ h local2 pass3.env.tables pass3.env.compact
