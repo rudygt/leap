@@ -7343,66 +7343,6 @@ private theorem declNamesIn_mono {n m : Nat} {d : env.Decl} (h : DeclNamesIn n d
     exact ⟨hk.1.trans_le hle, fun r hr => (hk.2 r hr).trans_le hle⟩
   | _ => trivial
 
-private theorem recursor_declarations_not_quot {ck ck' : check.Checker}
-    {inds : Slice inductive.Ind} {ctors : Slice inductive.Ctor}
-    {shapes : Slice (alloc.vec.Vec (Option (U32 × Usize)))}
-    {recnames recps levels : Slice U32} {kFlag : Bool} {elim : U32}
-    {decls : alloc.vec.Vec env.Decl}
-    (hcall : inductive.recursor_declarations ck inds ctors shapes recnames recps levels kFlag elim =
-      .ok (.Ok decls, ck')) :
-    ∀ d ∈ decls.val, ∀ q, d.kind ≠ .Quot q := by
-  have hlp : ∀ (rec : inductive.Recursors) (is : Slice inductive.Ind) (infos : Slice inductive.Info)
-      (cs : Slice inductive.Ctor)
-      (cargs : Slice (alloc.vec.Vec U32 × alloc.vec.Vec (U32 × Usize × alloc.vec.Vec U32 × alloc.vec.Vec U32)))
-      (b : Bool)
-      (it : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter inductive.Ind))
-      (c0 : check.Checker) (acc : alloc.vec.Vec env.Decl) (mi : Usize)
-      (out : alloc.vec.Vec env.Decl × check.Checker),
-      inductive.Recursors.declarations_loop rec is infos cs cargs it b c0 acc mi = .ok out →
-      (∀ d ∈ acc.val, ∀ q, d.kind ≠ .Quot q) →
-      ∀ d ∈ out.1.val, ∀ q, d.kind ≠ .Quot q := by
-    intro rec is infos cs cargs b
-    partial_induct inductive.Recursors.declarations_loop
-    intro lp ih it c0 acc mi out h hacc
-    obtain ⟨⟨o, it1⟩, _, h⟩ := bind_eq_ok h
-    cases o with
-    | none => cases Result.ok_injective h; exact hacc
-    | some _ =>
-      dsimp only at h
-      iterate 14 obtain ⟨_, _, h⟩ := bind_eq_ok h
-      obtain ⟨acc1, hpush, h⟩ := bind_eq_ok h
-      apply ih _ _ _ _ _ h
-      intro d hd q
-      have hpushV := vec_push_val_phys hpush
-      rw [hpushV, List.mem_append, List.mem_singleton] at hd
-      rcases hd with hd | rfl
-      · exact hacc d hd q
-      · intro hc; cases hc
-  unfold inductive.recursor_declarations at hcall
-  obtain ⟨⟨_, _⟩, _, hcall⟩ := bind_eq_ok hcall
-  iterate 2 obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
-  obtain ⟨⟨r1, _⟩, _, hcall⟩ := bind_eq_ok hcall
-  cases r1 with
-  | Err _ => cases Result.ok_injective hcall
-  | Ok _ =>
-    reduce_lets hcall
-    obtain ⟨⟨r2, _⟩, _, hcall⟩ := bind_eq_ok hcall
-    cases r2 with
-    | Err _ => cases Result.ok_injective hcall
-    | Ok _ =>
-      reduce_lets hcall
-      iterate 3 obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
-      obtain ⟨⟨r3, _⟩, _, hcall⟩ := bind_eq_ok hcall
-      cases r3 with
-      | Err _ => cases Result.ok_injective hcall
-      | Ok _ =>
-        reduce_lets hcall
-        obtain ⟨⟨v, _⟩, h4, hcall⟩ := bind_eq_ok hcall
-        cases (Prod.mk.inj (Result.ok_injective hcall)).1
-        unfold inductive.Recursors.declarations at h4
-        iterate 2 obtain ⟨_, _, h4⟩ := bind_eq_ok h4
-        exact hlp _ _ _ _ _ _ _ _ _ _ _ h4 (fun d hd => by simp [alloc.vec.Vec.new] at hd)
-
 private theorem check_computation_rules_during_save_twin {s₀ s s₁ cur out : parse.Input}
     {saved : env.SavedDecls} {g : RepGhost} {rowsIn rowsMid : U32 → Option env.Decl}
     {checks checks' : nbe.Store} {recs : Slice env.Decl}
@@ -7653,7 +7593,7 @@ private theorem generate_inner_stage45_during_save {s₀ s s₁ cur out : parse.
     have hpb8 : Layered.Session.TermsFlatBasesKept cur.t ck8.en.t ∧ (StrsUtf8 cur.t → StrsUtf8 ck8.en.t) := by
       have := recursorDeclarationsPackedBacking hrecSrc
       simpa [hck7sPhys.2.1, withTokenChecker, withToken] using this
-    have hnotQuot := recursor_declarations_not_quot hrecSrc
+    have hnotQuot := (recursor_declarations_layout hrecSrc).2
     have hgenNames := recursor_declarations_names hrecSrc
     obtain ⟨_, hgenBounds⟩ := hgenOk val4 rfl
     unfold check.Checker.into_parts at hinto4
@@ -11935,7 +11875,7 @@ private theorem flat_generate_stage45_twin {s₀ cur out : parse.Input}
         d.name ∈ recnames.val ∧ ∀ q, d.kind ≠ .Quot q := by
       have hgb := (hgenOk val4 rfl).2
       have hgn := recursor_declarations_names hrecSrc
-      have hnq := recursor_declarations_not_quot hrecSrc
+      have hnq := (recursor_declarations_layout hrecSrc).2
       intro d hd
       exact ⟨by simpa [withTokenChecker, withToken] using (hgb d hd).1,
         by rw [← henv8']; simpa [withTokenChecker, withToken] using (hgb d hd).2,

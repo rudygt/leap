@@ -541,9 +541,5 @@ theorem declarations_ok {self : inductive.Recursors} {ck ck' : check.Checker} {i
   rw [hnew]
   simpa [sliceRest] using hall
 
-#print axioms rules_loop_ok
-#print axioms rules_ok
-#print axioms declarations_loop_ok
-#print axioms declarations_ok
 
 end Layered.Check

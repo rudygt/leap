@@ -359,16 +359,9 @@ theorem checker_with_safety_extends {rows rows' : U32 → Option env.Decl} {M : 
     checker_with_safety_ok (rows := rows') h hok hlw hinst hE hkn hKO hW hNat hst'
   exact ⟨G', Δ, hinv, ho, hX, hst2, ht2, hev2, hctx2, hkn2, hl, hpar, huns, hpart, hgad⟩
 
-#print axioms NatReservedOK.mono_world
-#print axioms checker_with_safety_extends
 
-#print axioms phase_continuing
 
-#print axioms checker_with_safety_ok
-#print axioms checker_continuing_ok
-#print axioms engineWorld_extends_grow
 
-#print axioms fresh_engine_outer
 
 /-- A fresh checker over a store whose key is the context's known constants keeps its verdict map. -/
 theorem checker_with_safety_store {t : term.Terms} {ev : env.Environment} {ctx : synthetic.Context}

@@ -1206,6 +1206,5 @@ theorem store_new_local_context_spec {s s' : nbe.Store} (hcl : StoreClearable s)
     fun _ _ hx => hx, fun _ _ hx => hx, fun _ _ hx => hx, fun _ _ hx => hx,
     fun _ _ hx => hx, fun _ _ hx => hx⟩
 
-#print axioms store_new_local_context_spec
 
 end Layered.Nbe

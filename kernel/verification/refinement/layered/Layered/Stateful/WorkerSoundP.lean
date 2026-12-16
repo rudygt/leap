@@ -333,32 +333,6 @@ private theorem workerRowCoupled {s : parse.Input} {ev : env.Environment}
     unfold quotKindOfStr? at kind
     split at kind <;> cases kind <;> simp
 
-private theorem workerRawNoFree {N : Nat → Option expr_ast.Node} {e : U32} {raw : RawTerm}
-    (den : RawTermDenotes N e raw) (closed : ∀ i, ¬ CTermFrees (fun u => N u.val) e i) :
-    Layered.Nbe.NoFree (fun u => N u.val) e := by
-  induction den with
-  | bound cell => exact .bound cell
-  | free cell => exact (closed _ (.free cell)).elim
-  | sort cell => exact .sort cell
-  | const cell => exact .const cell
-  | app cell _ _ ihF ihA =>
-    exact .app cell (ihF fun i h => closed i (.appL cell h)) (ihA fun i h => closed i (.appR cell h))
-  | lam cell _ _ ihD ihB =>
-    exact .lam cell (ihD fun i h => closed i (.lamDom cell h)) (ihB fun i h => closed i (.lamBody cell h))
-  | pi cell _ _ ihD ihB =>
-    exact .pi cell (ihD fun i h => closed i (.piDom cell h)) (ihB fun i h => closed i (.piBody cell h))
-  | letE cell _ _ _ ihT ihV ihB =>
-    exact .letE cell (ihT fun i h => closed i (.letTy cell h)) (ihV fun i h => closed i (.letVal cell h))
-      (ihB fun i h => closed i (.letBody cell h))
-  | proj cell _ ih => exact .proj cell (ih fun i h => closed i (.projRecv cell h))
-  | natLit cell => exact .nat cell
-  | strLit cell => exact .str cell
-
-private theorem workerClosed_noFree {t : term.Terms} {e : U32} (closed : TermClosed t e) :
-    Layered.Nbe.NoFree (fun u => termCell t.scope u.val) e := by
-  obtain ⟨raw, den, bound⟩ := closed
-  exact workerRawNoFree den ((freeBound_zero_iff_noFrees (fun _ => rfl) den).mp bound)
-
 private theorem workerLevelsAgree {t : term.Terms} {ev : env.Environment}
     {ctx : synthetic.Context} {kn : nbe.Known} {l : U32} {u : Layered.Nbe.Lvl}
     (read : (staticWorld t ev ctx kn).level l = some u) :
@@ -425,6 +399,14 @@ private theorem term_levelsIn_of_rename {ν : Model.Renaming} {ps : List Model.N
     rintro ⟨h1, h2, h3⟩; exact ⟨ih1 h1, ih2 h2, ih3 h3⟩
   | proj _ _ _ ih => intro h; exact ih h
 
+/-- Reading a renamed term bounds the universe parameters of its source. -/
+theorem workerReadLevelsOfRename {ζ : Sigs} {E : Env ζ} {pre : Metalean.Checker.Value.punitEnv.as ⟶ E.as}
+    {R : HeadRuleSet ζ} {ρ : Model.Roles E pre} {ps : List Lean.Name} {hnd : ps.Nodup} {n m : Nat}
+    {Ξ : LocalTele ζ ps.length n m} {φ : Nat → Option (Var n)}
+    {ν : Model.Renaming} {t : Model.Term} {e : Expr ζ ps.length n}
+    (read : Model.Reads E R ρ ps hnd Ξ φ (t.rename ν) e) : t.LevelsIn ps :=
+  term_levelsIn_of_rename _ (workerReadLevels read)
+
 /-- A hosted row uses only its declared universe parameters. -/
 theorem workerRowLevels {P : Model.Pred} {ν : Model.Renaming} {r : Model.Row}
     (row : r.rename ν ∈ P.rows) :
@@ -433,22 +415,22 @@ theorem workerRowLevels {P : Model.Pred} {ν : Model.Renaming} {r : Model.Row}
       (∀ np ni nm nmin rules k ind, r.kind = .recursor np ni nm nmin rules k ind →
         ∀ rl ∈ rules, rl.rhs.LevelsIn r.params) := by
   obtain ⟨_, _, _, _, _, ty, _, _, _, defn, _, _, recur, _⟩ := P.denotes.reads (r.rename ν) row
-  refine ⟨term_levelsIn_of_rename _ (workerReadLevels ty), ?_, ?_⟩
+  refine ⟨workerReadLevelsOfRename ty, ?_, ?_⟩
   · intro v hs kind
     obtain ⟨hu, hp⟩ := P.denotes.safe (r.rename ν) row
     obtain ⟨_, read, _⟩ := defn (v.rename ν) hs (by simp [Model.Row.rename, Model.Kind.rename, kind]) hu hp
-    exact term_levelsIn_of_rename _ (workerReadLevels read)
+    exact workerReadLevelsOfRename read
   · intro np ni nm nmin rules k ind kind rule mem
     obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, reads⟩ :=
       recur np ni nm nmin (rules.map (·.rename ν)) k (ν.f ind)
         (by simp [Model.Row.rename, Model.Kind.rename, kind])
     obtain ⟨_, _, _, _, read, _⟩ := reads (rule.rename ν) (List.mem_map.mpr ⟨rule, mem, rfl⟩)
-    exact term_levelsIn_of_rename _ (workerReadLevels read)
+    exact workerReadLevelsOfRename read
 
-private theorem workerTree_hasStr {nodes : Nat → Option expr_ast.Node}
+theorem workerTree_hasStr {nodes : Nat → Option expr_ast.Node}
     {srcLevels : Nat → Option level_ast.Univ} {decodeName : U32 → Option Model.Name}
     {e : U32} {t : Model.Term} (ht : PhysTermTree nodes srcLevels decodeName e t) :
-    TermHasStr (fun u => nodes u.val) e → Model.TermHasStrTree t := by
+    Layered.Check.CTermHasStr (fun u => nodes u.val) e → Model.TermHasStrTree t := by
   have eqNode {u : U32} {a b : expr_ast.Node} (h1 : nodes u.val = some a) (h2 : nodes u.val = some b) : a = b :=
     Option.some.inj (h1.symm.trans h2)
   induction ht with
@@ -619,27 +601,6 @@ private theorem snapshot_knownResolutions {ev ev₀ : env.Environment}
     (snap : EnvSnapshotOf ev ev₀) (h : KnownResolutions ev₀ ctx kn) :
     KnownResolutions ev ctx kn :=
   fun i text o ht ho => (snapshot_resolve_eq snap ctx text).trans (h i text o ht ho)
-
-private theorem snapshot_declsClosed {t : term.Terms} {ev ev₀ : env.Environment}
-    (hw₀ : ArenaWF ev₀.name_keys) (hw : ArenaWF ev.name_keys)
-    (snap : EnvSnapshotOf ev ev₀) (h : DeclsClosed t ev₀) : DeclsClosed t ev where
-  partialShape := fun n d hd => h.partialShape n d (snap.1 ▸ hd)
-  consts := fun m d hd root hr n hcr => by
-    rw [snap.1] at hd ⊢; exact h.consts m d hd root hr n hcr
-  blockMeta := fun m d hd n hm => by
-    rw [snap.1] at hd ⊢; exact h.blockMeta m d hd n hm
-  nat := fun m d hd root hr e k hb hc nm hnm => by
-    rw [snap.1] at hd
-    obtain ⟨i, hi, hcell, hinst⟩ := h.nat m d hd root hr e k hb hc nm hnm
-    have hkc : arenaCell ev.name_keys = arenaCell ev₀.name_keys := arenaCell_agree hw₀ hw snap.2.2.2
-    refine ⟨i, hi, ?_, hkc.symm ▸ hinst.1, snap.1.symm ▸ hinst.2⟩
-    unfold nameGet; rw [snap.2.1]; exact hcell
-  str := fun m d hd root hr e x hb hc nm hnm => by
-    rw [snap.1] at hd
-    obtain ⟨i, hi, hcell, hinst⟩ := h.str m d hd root hr e x hb hc nm hnm
-    have hkc : arenaCell ev.name_keys = arenaCell ev₀.name_keys := arenaCell_agree hw₀ hw snap.2.2.2
-    refine ⟨i, hi, ?_, hkc.symm ▸ hinst.1, snap.1.symm ▸ hinst.2⟩
-    unfold nameGet; rw [snap.2.1]; exact hcell
 
 private theorem workerNatFreeEq {t : term.Terms} {ev : env.Environment}
     {ctx : synthetic.Context} {kn : nbe.Known} {rows : U32 → Option env.Decl}
@@ -1164,17 +1125,50 @@ theorem worker_keep_closed {W : Layered.Nbe.World} {gen : GenContextC}
       obtain ⟨rlM, hrlM, _, _, hpt⟩ := memLeft hfa hrl
       exact .inr (by simp [hrk]; exact ⟨rlM, hrlM, workerTree_hasStr hpt (hNodesEq.symm ▸ hrhs)⟩)
   have hS : StrLitInCone W gen C decodeName := hStrInConeOf ⟨r, hrC, hRowStr⟩
-  have key : ∀ sp ∈ strLitNames, ∀ n, gen.resolve sp = some n → keepOfCone C decodeName n = true :=
-    fun sp hsp n hn => by
-      obtain ⟨h', _, hr', -, -, hk'⟩ := hS sp hsp
-      rw [hn] at hr'; cases hr'; exact hk'
-  exact ⟨fun n hn => key `String (by decide) n (by rw [← hc.knownMatch.string]; exact hn),
-    fun n hn => key `String.ofList (by decide) n (by rw [← hc.knownMatch.string_of_list]; exact hn),
-    fun n hn => key `Char (by decide) n (by rw [← hc.knownMatch.char_]; exact hn),
-    fun n hn => key `Char.ofNat (by decide) n (by rw [← hc.knownMatch.char_of_nat]; exact hn),
-    fun n hn => key `List (by decide) n (by rw [← hc.knownMatch.list]; exact hn),
-    fun n hn => key `List.nil (by decide) n (by rw [← hc.knownMatch.list_nil]; exact hn),
-    fun n hn => key `List.cons (by decide) n (by rw [← hc.knownMatch.list_cons]; exact hn)⟩
+  exact stringKnownKept_of_cone hc hS
+
+private theorem workerMaskKeep {W : Layered.Nbe.World} {H keep : U32 → Bool}
+    (off : ∀ n, keep n = true → H n = false)
+    (closed : KeepClosed (maskWorld W H) keep) : KeepClosed W keep := by
+  have same {n : U32} {d : DeclInfo} (hk : keep n = true) (hd : W.decl n = some d) :
+      (maskWorld W H).decl n = some d := by simp only [maskWorld, off n hk, Bool.false_eq_true, ↓reduceIte, hd]
+  refine ⟨fun n d m hk hd edge => closed.rowClosed n d m hk (same hk hd) ?_,
+    fun n d hk hd => closed.declSafe n d hk (same hk hd),
+    fun n d hk hd => closed.declNoFree n d hk (same hk hd),
+    fun n d hk hd => closed.declStrClean n d hk (same hk hd)⟩
+  cases edge with
+  | ty h hc => exact .ty (same hk h) hc
+  | defVal h hs he hc => exact .defVal (same hk h) hs he hc
+  | recRuleCtor h he hr => exact .recRuleCtor (same hk h) he hr
+  | recRuleRhs h he hr hc => exact .recRuleRhs (same hk h) he hr hc
+  | ctorInduct h he => exact .ctorInduct (same hk h) he
+  | recInduct h he => exact .recInduct (same hk h) he
+  | indCtor h he hm => exact .indCtor (same hk h) he hm
+  | indAll h he hm => exact .indAll (same hk h) he hm
+
+private theorem workerMaskKnown {W : Layered.Nbe.World} {H keep : U32 → Bool}
+    (off : KnownKept W (fun n => !H n))
+    (known : KnownKept (maskWorld W H) (fun n => keep n || ((maskWorld W H).decl n).isNone)) :
+    KnownKept W (fun n => keep n || (W.decl n).isNone) := by
+  have same {n} (h : (!H n) = true) (hk : (keep n || ((maskWorld W H).decl n).isNone) = true) :
+      (keep n || (W.decl n).isNone) = true := by
+    have off : H n = false := by simpa using h
+    simpa [maskWorld, off] using hk
+  exact ⟨fun n e => same (off.1 n e) (known.1 n e),
+    fun n e => same (off.2.1 n e) (known.2.1 n e),
+    fun n e => same (off.2.2.1 n e) (known.2.2.1 n e),
+    fun n e => same (off.2.2.2.1 n e) (known.2.2.2.1 n e),
+    fun n e => same (off.2.2.2.2 n e) (known.2.2.2.2 n e)⟩
+
+private theorem workerMaskRestrict {W : Layered.Nbe.World} {H keep : U32 → Bool}
+    (off : ∀ n, keep n = true → H n = false) :
+    restrictWorld (maskWorld W H) keep = restrictWorld W keep := by
+  unfold restrictWorld maskWorld
+  congr 1
+  funext n
+  cases hk : keep n with
+  | false => rfl
+  | true => simp [off n hk]
 
 start_proof worker_cone_native_proof
     {s : parse.Input} {k : Model.K} {rows : U32 → Option env.Decl} {ev : env.Environment}
@@ -1183,26 +1177,35 @@ start_proof worker_cone_native_proof
     (hphysTerms : TermsPhysOK s.t) (hkeysS : NameKeysOK s.env)
     (hsnapE : EnvRows ev rows ∧ EnvSnapshotOf ev s.env ∧ FlushNameKeysOK ev)
     (hEnvOK : EnvOK s.t ev ctx rows) (hKnownRes : KnownResolutions ev ctx ctx.known)
-    (hKnownNew : nbe.Known.new ev ctx = .ok ctx.known) (hDeclsClosed : DeclsClosed s.t ev)
+    (hKnownNew : nbe.Known.new ev ctx = .ok ctx.known)
     (hinv : Model.Inv k) (hsub : C ⊆ Model.logical k.entries)
     (hdecode : ∀ {h n}, DenotesName s h n → decodeName h = some n)
     (hHosts : Model.Hosts P ν C) (hClosed : Model.RowRefsClosed C)
-    (hc : PhysWorldCoupled (staticWorld s.t ev ctx ctx.known) gen decodeName C)
-    (hKeepClosed : KeepClosed (staticWorld s.t ev ctx ctx.known) (keepOfCone C decodeName)) :
-    ConeNativeVerified P ν (staticWorld s.t ev ctx ctx.known) gen decodeName C hc := by
-  let W := staticWorld s.t ev ctx ctx.known
+    {H : U32 → Bool} (visible : KnownKept (staticWorld s.t ev ctx ctx.known) (fun n => !H n))
+    (hc : PhysWorldCoupled (maskWorld (staticWorld s.t ev ctx ctx.known) H) gen decodeName C)
+    (hKeepClosed : KeepClosed (maskWorld (staticWorld s.t ev ctx ctx.known) H) (keepOfCone C decodeName)) :
+    ConeNativeVerified P ν (maskWorld (staticWorld s.t ev ctx ctx.known) H) gen decodeName C hc := by
+  let base := staticWorld s.t ev ctx ctx.known
+  let W := maskWorld base H
+  have off (n : U32) (hk : keepOfCone C decodeName n = true) : H n = false := by
+    obtain ⟨r, hr, dec⟩ := keepOfCone_eq_true_iff.mp hk
+    obtain ⟨d, row, -⟩ := hc.coneRow n r hr dec
+    cases hv : H n with
+    | false => rfl
+    | true => simp [maskWorld, hv] at row
+  have hKeepBase := workerMaskKeep off hKeepClosed
   have hDecodeInj := hc.decodeInj
   have hKnownMatch := hc.knownMatch
   have hSpellsDecode := hc.spellingsDecode
   have hSpellsInCone := hc.spellingsInCone
   let W₀ := natFreeWorld s.t ev ctx.known
-  have hW₀Eq : W₀ = { W with authorized := fun _ => False } :=
+  have hW₀Eq : W₀ = { base with authorized := fun _ => False } :=
     workerNatFreeEq hsnapE.1
   let L := predLogicalWorld P ν W gen decodeName C hDecodeInj List.nil List.nodup_nil false false
   let N := { L with srcLevels := arenaCell s.t.u.levels }
   let keep (m : U32) : Bool := keepOfCone C decodeName m || (W₀.decl m).isNone
   let S_drop (m : U32) : Bool := !keep m
-  have hc₀ : PhysWorldCoupled W₀ gen decodeName C := by
+  have hc₀ : PhysWorldCoupled (maskWorld W₀ H) gen decodeName C := by
     rw [hW₀Eq]
     obtain ⟨a, b, d, f, km, g1, g2, g3, g4, g5, g6, g7, g8, g9⟩ := hc
     rcases km with ⟨k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, k11, k12, k13, k14⟩
@@ -1210,8 +1213,8 @@ start_proof worker_cone_native_proof
       g1, g2, g3, g4, g5, g6, g7, g8, g9⟩
   have hKeepClosed₀ : KeepClosed W₀ (keepOfCone C decodeName) := by
     rw [hW₀Eq]
-    refine ⟨fun n d m hk hd he => hKeepClosed.rowClosed n d m hk hd ?_,
-      hKeepClosed.declSafe, hKeepClosed.declNoFree, hKeepClosed.declStrClean⟩
+    refine ⟨fun n d m hk hd he => hKeepBase.rowClosed n d m hk hd ?_,
+      hKeepBase.declSafe, hKeepBase.declNoFree, hKeepBase.declStrClean⟩
     cases he with
     | ty hd' hc => exact .ty hd' hc
     | defVal hd' hs hk' hc => exact .defVal hd' hs hk' hc
@@ -1233,23 +1236,23 @@ start_proof worker_cone_native_proof
     rw [h1]
     exact worldSubClosed_restrict hKeepClosed₀.or_isNone
   have hcleanW : KnownClean W₀ S_drop :=
-    knownClean_restrict (knownKept_of_coupled hc₀)
+    knownClean_restrict (workerMaskKnown (by rw [hW₀Eq]; exact visible) (knownKept_of_coupled hc₀))
   have hAgreeMasked : WorldAgreesC (maskWorld W₀ S_drop) gen (fun m => keepOfCone C decodeName m = true) (withTerms N s.t) := by
     rw [hMaskEq]
-    have h0 : WorldAgreesC (restrictWorld W₀ (keepOfCone C decodeName)) gen
+    have h0 : WorldAgreesC (restrictWorld (maskWorld W₀ H) (keepOfCone C decodeName)) gen
         (fun m => keepOfCone C decodeName m = true)
-        (predLogicalWorld P ν W₀ gen decodeName C hc₀.decodeInj List.nil List.nodup_nil false false) :=
+        (predLogicalWorld P ν (maskWorld W₀ H) gen decodeName C hc₀.decodeInj List.nil List.nodup_nil false false) :=
       worldAgreesC_of_hosts hc₀ hHosts hClosed (by rintro ⟨_, _, _, _, auth⟩; exact auth.elim)
-    have hL0 : predLogicalWorld P ν W₀ gen decodeName C hc₀.decodeInj List.nil List.nodup_nil false false = L := by
-      have hn : nodesOfWorld W₀ = nodesOfWorld W := by
-        funext i; unfold nodesOfWorld; split <;> simp [hW₀Eq]
-      have hs : srcLevelsOfWorld W₀ = srcLevelsOfWorld W := by
-        funext i; unfold srcLevelsOfWorld; split <;> simp [hW₀Eq]
-      change predLogicalWorld P ν W₀ gen decodeName C hc₀.decodeInj List.nil List.nodup_nil false false =
+    have hL0 : predLogicalWorld P ν (maskWorld W₀ H) gen decodeName C hc₀.decodeInj List.nil List.nodup_nil false false = L := by
+      have hn : nodesOfWorld (maskWorld W₀ H) = nodesOfWorld W := by
+        funext i; unfold nodesOfWorld; split <;> simp [hW₀Eq, W, maskWorld]
+      have hs : srcLevelsOfWorld (maskWorld W₀ H) = srcLevelsOfWorld W := by
+        funext i; unfold srcLevelsOfWorld; split <;> simp [hW₀Eq, W, maskWorld]
+      change predLogicalWorld P ν (maskWorld W₀ H) gen decodeName C hc₀.decodeInj List.nil List.nodup_nil false false =
         predLogicalWorld P ν W gen decodeName C hDecodeInj List.nil List.nodup_nil false false
       unfold predLogicalWorld
       simp only [hn, hs]
-    rw [hL0] at h0
+    rw [hL0, workerMaskRestrict off] at h0
     exact workerAgreeWithCells (L := L) (nodes := termCell s.t.scope) (src := arenaCell s.t.u.levels) h0
       (fun e => (nodesOfWorld_u32 W e).symm)
       (fun i nd read => by
@@ -1265,7 +1268,7 @@ start_proof worker_cone_native_proof
       (fun u => (srcLevelsOfWorld_u32 W u).symm)
   have vf : VerifyPhysOK s.t ev ctx ctx.known :=
     ⟨hphysTerms.store, hphysTerms.levels, hphysTerms.inst,
-      ⟨rows, hEnvOK⟩, hsnapE.2.2.tables.2.1.base, hKnownRes, hDeclsClosed, Layered.Stateful.Native.declsMapAgree_of_envRows hsnapE.1⟩
+      ⟨rows, hEnvOK⟩, hsnapE.2.2.tables.2.1.base, hKnownRes, Layered.Stateful.Native.declsMapAgree_of_envRows hsnapE.1⟩
   rintro ⟨witness, op, _, _, auth⟩
   obtain ⟨⟨hN, rN⟩, ⟨hZ, rZ⟩, ⟨hS, rS⟩⟩ := nativeMatch_knownNat auth.2
   have hknN : ctx.known.nat = some hN :=
@@ -1277,6 +1280,10 @@ start_proof worker_cone_native_proof
   have natSafe := auth.2.natReservedOK hEnvOK hKnownRes.knownOK
   obtain ⟨_, dZ, rdZ, sfZ⟩ := natSafe.1 hZ hknZ
   obtain ⟨_, dS, rdS, sfS⟩ := natSafe.2 hS hknS
+  have rdZ : W.decl hZ = some dZ := by
+    simpa [W, maskWorld, show H hZ = false by simpa using visible.2.1 hZ hknZ] using rdZ
+  have rdS : W.decl hS = some dS := by
+    simpa [W, maskWorld, show H hS = false by simpa using visible.2.2.1 hS hknS] using rdS
   have hrZ : gen.resolve `Nat.zero = some hZ := hKnownMatch.nat_zero.symm.trans hknZ
   have hrS : gen.resolve `Nat.succ = some hS := hKnownMatch.nat_succ.symm.trans hknS
   have hrN : gen.resolve `Nat = some hN := hKnownMatch.nat.symm.trans hknN
@@ -1340,6 +1347,7 @@ start_proof worker_cone_native_proof
     intro b ff tt hrun
     obtain ⟨eqF, eqT, ⟨d, np, nf, hget, hkind⟩, _⟩ := workerBooleanSlots (Layered.Stateful.Native.declsMapAgree_of_envRows hsnapE.1) hrun
     have hread : W.decl tt = some (declInfo d) := by
+      simp only [W, maskWorld, show H tt = false by simpa using visible.2.2.2.1 tt eqT, Bool.false_eq_true, ↓reduceIte]
       rw [staticWorld_decl_rows hsnapE.1 tt, (env_get_rows hsnapE.1 _ _).mp hget]; rfl
     have hsf := hc.knownReservedSafe.2.2.2.1 tt _ eqT hread
     obtain ⟨hBC, parent, np', nf', hshape, hdec⟩ :=
@@ -1392,7 +1400,7 @@ start_proof worker_cone_native_proof
           exact hDecodeInj m₁ m₂ sp (hdecode hden)
             (hSpellsDecode sp (Layered.Session.strLit_fixed sp hsp) m₂ hres))
         rfl rfl rfl hsubW hcleanW hSdropC hAgreeMasked
-        (staticWorld_natOp_to_opOfSpelling hkeysS hsnapE.2.1 hsnapE.2.2 opReadC)
+        (staticWorld_natOp_to_opOfSpelling (t := s.t) (ctx := ctx) (kn := ctx.known) hkeysS hsnapE.2.1 hsnapE.2.2 opReadC)
         (.ofKey hKeepC) ?_ atHead ?_ ?_⟩
       · intro d' hread'
         rw [hReadM] at hread'; cases hread'; exact hsafeC
@@ -1432,6 +1440,7 @@ finish_proof worker_cone_native_proof := by
       obtain ⟨dT, hrdT, hsfT⟩ : ∃ dT, W.decl tt = some dT ∧ dT.Safe := by
         obtain ⟨_, _, ⟨d, _, _, hget, _⟩, _⟩ := workerBooleanSlots (Layered.Stateful.Native.declsMapAgree_of_envRows hsnapE.1) hrun
         have hr : W.decl tt = some (declInfo d) := by
+          simp only [W, maskWorld, show H tt = false by simpa using visible.2.2.2.1 tt eqT, Bool.false_eq_true, ↓reduceIte]
           rw [staticWorld_decl_rows hsnapE.1 tt, (env_get_rows hsnapE.1 _ _).mp hget]; rfl
         exact ⟨declInfo d, hr, hc.knownReservedSafe.2.2.2.1 tt _ eqT hr⟩
       obtain ⟨rT, hrTC, hrTName⟩ :=
@@ -1445,6 +1454,7 @@ finish_proof worker_cone_native_proof := by
         obtain ⟨_, _, _, d, getDecl⟩ :=
           workerBooleanSlots (Layered.Stateful.Native.declsMapAgree_of_envRows hsnapE.1) hrun
         have read : W.decl ff = some (declInfo d) := by
+          simp only [W, maskWorld, show H ff = false by simpa using visible.2.2.2.2 ff eqF, Bool.false_eq_true, ↓reduceIte]
           rw [staticWorld_decl_rows hsnapE.1 ff, (env_get_rows hsnapE.1 _ _).mp getDecl]
           rfl
         exact ⟨declInfo d, read, hc.knownReservedSafe.2.2.2.2 ff _ eqF read⟩
@@ -1466,6 +1476,26 @@ finish_proof worker_cone_native_proof := by
     · intro _ _ _ hrun
       exact (hBoolIn (hBoolWitness hrun).1).elim
 
+/-- The receipt runs in the physical environment. Its cone may hide fresh declarations
+provided the five builtin slots used for native arithmetic remain visible. -/
+theorem worker_cone_native_masked
+    {s : parse.Input} {k : Model.K} {rows : U32 → Option env.Decl} {ev : env.Environment}
+    {ctx : synthetic.Context} {gen : GenContextC} {decodeName : U32 → Option Model.Name}
+    {C : List Model.Row} {P : Model.Pred} {ν : Model.Renaming}
+    (hphysTerms : TermsPhysOK s.t) (hkeysS : NameKeysOK s.env)
+    (hsnapE : EnvRows ev rows ∧ EnvSnapshotOf ev s.env ∧ FlushNameKeysOK ev)
+    (hEnvOK : EnvOK s.t ev ctx rows) (hKnownRes : KnownResolutions ev ctx ctx.known)
+    (hKnownNew : nbe.Known.new ev ctx = .ok ctx.known)
+    (hinv : Model.Inv k) (hsub : C ⊆ Model.logical k.entries)
+    (hdecode : ∀ {h n}, DenotesName s h n → decodeName h = some n)
+    (hHosts : Model.Hosts P ν C) (hClosed : Model.RowRefsClosed C)
+    {H : U32 → Bool} (visible : KnownKept (staticWorld s.t ev ctx ctx.known) (fun n => !H n))
+    (hc : PhysWorldCoupled (maskWorld (staticWorld s.t ev ctx ctx.known) H) gen decodeName C)
+    (hKeepClosed : KeepClosed (maskWorld (staticWorld s.t ev ctx ctx.known) H) (keepOfCone C decodeName)) :
+    ConeNativeVerified P ν (maskWorld (staticWorld s.t ev ctx ctx.known) H) gen decodeName C hc :=
+  worker_cone_native_proof hphysTerms hkeysS hsnapE hEnvOK hKnownRes hKnownNew hinv
+    hsub hdecode hHosts hClosed visible hc hKeepClosed
+
 /-- A cached checker verifies native operations in every host of its closed logical cone. -/
 theorem worker_cone_native
     {s : parse.Input} {k : Model.K} {rows : U32 → Option env.Decl} {ev : env.Environment}
@@ -1474,15 +1504,19 @@ theorem worker_cone_native
     (hphysTerms : TermsPhysOK s.t) (hkeysS : NameKeysOK s.env)
     (hsnapE : EnvRows ev rows ∧ EnvSnapshotOf ev s.env ∧ FlushNameKeysOK ev)
     (hEnvOK : EnvOK s.t ev ctx rows) (hKnownRes : KnownResolutions ev ctx ctx.known)
-    (hKnownNew : nbe.Known.new ev ctx = .ok ctx.known) (hDeclsClosed : DeclsClosed s.t ev)
+    (hKnownNew : nbe.Known.new ev ctx = .ok ctx.known)
     (hinv : Model.Inv k) (hsub : C ⊆ Model.logical k.entries)
     (hdecode : ∀ {h n}, DenotesName s h n → decodeName h = some n)
     (hHosts : Model.Hosts P ν C) (hClosed : Model.RowRefsClosed C)
     (hc : PhysWorldCoupled (staticWorld s.t ev ctx ctx.known) gen decodeName C)
     (hKeepClosed : KeepClosed (staticWorld s.t ev ctx ctx.known) (keepOfCone C decodeName)) :
-    ConeNativeVerified P ν (staticWorld s.t ev ctx ctx.known) gen decodeName C hc :=
-  worker_cone_native_proof hphysTerms hkeysS hsnapE hEnvOK hKnownRes hKnownNew hDeclsClosed hinv
-    hsub hdecode hHosts hClosed hc hKeepClosed
+    ConeNativeVerified P ν (staticWorld s.t ev ctx ctx.known) gen decodeName C hc := by
+  have visible : KnownKept (staticWorld s.t ev ctx ctx.known) (fun _ => !false) :=
+    ⟨fun _ _ => rfl, fun _ _ => rfl, fun _ _ => rfl, fun _ _ => rfl, fun _ _ => rfl⟩
+  have step := worker_cone_native_masked (s := s) (gen := gen) (H := fun _ => false) hphysTerms hkeysS hsnapE
+    hEnvOK hKnownRes hKnownNew hinv hsub hdecode hHosts hClosed visible
+  rw [maskWorld_false] at step
+  exact step hc hKeepClosed
 
 /-! ### 4. Headline worker certificate soundness -/
 
@@ -1490,7 +1524,7 @@ start_proof worker_declDerivesCert_sound_proof
     {s : parse.Input} {k : Model.K} {g : RepGhost} {ev : env.Environment}
     {j idx : Nat} {job : parse.Job} {e : Model.Entry}
     (hphysTerms : TermsPhysOK s.t) (hkeysS : NameKeysOK s.env) (henvRowsS : EnvRows s.env g.rows)
-    (hdeclsClosedS : DeclsClosed s.t s.env) (hjobs : RepJobs s k g)
+    (hjobs : RepJobs s k g)
     (hsafeSound : ∀ h d, g.rows h = some d → d.unsafe_ = false → d.«partial» = false →
       ∃ r ∈ Model.logical k.entries, DenotesRow s d r)
     (hsafePrefix : ∀ r ∈ Model.logical (k.entries.take idx), ∃ n d, g.rows n = some d ∧ DenotesRow s d r)
@@ -1534,8 +1568,6 @@ start_proof worker_declDerivesCert_sound_proof
     snapshot_knownResolutions hsnapE.2.1 jobOK.known
   have hKnownNew : nbe.Known.new ev job.context = .ok job.context.known :=
     known_new_nonlive jobOK.dead.1
-  have hDeclsClosed : DeclsClosed s.t ev :=
-    snapshot_declsClosed hkeysS.tables.2.1 hsnapE.2.2.tables.2.1 hsnapE.2.1 hdeclsClosedS
   have hDecodeInj := workerDecodeName_inj hkeysS
   have hKnownMatch : GenKnownMatch W gen := workerGen_known hkeysS hspecShort jobOK.known
   have hSpellsDecode : ∀ sp ∈ fixedSpellings, ∀ h, gen.resolve sp = some h → decodeName h = some sp := by
@@ -1601,10 +1633,10 @@ start_proof worker_declDerivesCert_sound_proof
         r' ∈ rules.val → NoFree W.node r'.rhs) := by
     intro h _ d _ _ hd
     obtain ⟨raw, hraw, rfl⟩ := staticWorld_decl_some hsnapE.1 hd
-    exact ⟨workerClosed_noFree (hEnvOK.tyClosed h raw hraw),
-      fun v hs hk => workerClosed_noFree (hEnvOK.valueClosed h raw v hs hraw hk),
+    exact ⟨Layered.Check.TermClosed.noFree (hEnvOK.tyClosed h raw hraw),
+      fun v hs hk => Layered.Check.TermClosed.noFree (hEnvOK.valueClosed h raw v hs hraw hk),
       fun np ni nm nmin rules k ind rl hk hr =>
-        workerClosed_noFree (hEnvOK.rhsClosed h raw np ni nm nmin rules k ind rl hraw hk hr)⟩
+        Layered.Check.TermClosed.noFree (hEnvOK.rhsClosed h raw np ni nm nmin rules k ind rl hraw hk hr)⟩
   have hConeRow : ∀ h r, r ∈ C → decodeName h = some r.name →
       ∃ d, W.decl h = some d ∧ PhysRowCoupled (nodesOfWorld W) (srcLevelsOfWorld W) decodeName d r := by
     intro h r hrC hdec
@@ -1624,7 +1656,7 @@ start_proof worker_declDerivesCert_sound_proof
   intro hClosed P ν hHosts _
 
   clear * - hphysTerms hkeysS henvRowsS hsafeSound hinv he hsnapE hcert jobOK row hrowsEq hdenRow
-    hbody hmentions hspelled hnatC hboolC hnatL hstrL hEnvOK hKnownRes hKnownNew hDeclsClosed hDecodeInj
+    hbody hmentions hspelled hnatC hboolC hnatL hstrL hEnvOK hKnownRes hKnownNew hDecodeInj
     hKnownMatch hSpellsDecode hSpellsInCone hReserved hConeNoFree hConeRow hNatInConeOf hStrInConeOf
     P ν hClosed hHosts hReadyInCone hspecShort
 
@@ -1698,7 +1730,7 @@ resume_proof worker_declDerivesCert_sound_proof := by
       hdenRow.params.imp fun _ _ h => workerDecodeName_of h
     have hty : PhysTermTree (nodesOfWorld W) (srcLevelsOfWorld W) decodeName job.decl.ty row.type :=
       workerTermTree hdenRow.type
-    have hnoFreeTy : NoFree W.node job.decl.ty := workerClosed_noFree jobOK.closed.1
+    have hnoFreeTy : NoFree W.node job.decl.ty := Layered.Check.TermClosed.noFree jobOK.closed.1
     -- Dispatch the 4 safe declaration kinds of `JobBodyMatches`
     cases hdecl : e.decl <;> rw [hdecl] at hbody hRowOf hmentions hnatL hstrL
     all_goals try exact hbody.elim
@@ -1740,7 +1772,7 @@ resume_proof worker_declDerivesCert_sound_proof := by
         have hvTree : PhysTermTree (nodesOfWorld W) (srcLevelsOfWorld W) decodeName vh v :=
           workerTermTree hdenV
         have hnoFreeV : NoFree W.node vh :=
-          workerClosed_noFree (jobOK.closed.2 vh (by simp [hvalSome]))
+          Layered.Check.TermClosed.noFree (jobOK.closed.2 vh (by simp [hvalSome]))
         have hcert' : DeclDerivesCert W job.decl (some vh) false := by
           simpa only [hvalSome, hthmFalse] using hcert
         exact constCheckEv_of_derives (val := some v) hc hHosts hClosed hKeepClosed hNatVer hcert'
@@ -1771,7 +1803,7 @@ resume_proof worker_declDerivesCert_sound_proof := by
       have hvTree : PhysTermTree (nodesOfWorld W) (srcLevelsOfWorld W) decodeName vh v :=
         workerTermTree hdenV
       have hnoFreeV : NoFree W.node vh :=
-        workerClosed_noFree (jobOK.closed.2 vh (by simp [hvalSome]))
+        Layered.Check.TermClosed.noFree (jobOK.closed.2 vh (by simp [hvalSome]))
       have hcert' : DeclDerivesCert W job.decl (some vh) true := by
         simpa only [hvalSome, hthmTrue] using hcert
       exact constCheckEv_of_derives (val := some v) hc hHosts hClosed hKeepClosed hNatVer hcert'
@@ -1801,7 +1833,7 @@ resume_proof worker_declDerivesCert_sound_proof := by
         have hvTree : PhysTermTree (nodesOfWorld W) (srcLevelsOfWorld W) decodeName vh v :=
           workerTermTree hdenV
         have hnoFreeV : NoFree W.node vh :=
-          workerClosed_noFree (jobOK.closed.2 vh (by simp [hvalSome]))
+          Layered.Check.TermClosed.noFree (jobOK.closed.2 vh (by simp [hvalSome]))
         have hcert' : DeclDerivesCert W job.decl (some vh) false := by
           simpa only [hvalSome, hthmFalse] using hcert
         exact constCheckEv_of_derives (val := some v) hc hHosts hClosed hKeepClosed hNatVer hcert'
@@ -1820,7 +1852,7 @@ resume_proof worker_declDerivesCert_sound_proof := by
       · exact hbody.elim
 
 finish_proof worker_declDerivesCert_sound_proof := by
-  apply worker_cone_native hphysTerms hkeysS hsnapE hEnvOK hKnownRes hKnownNew hDeclsClosed hinv
+  apply worker_cone_native hphysTerms hkeysS hsnapE hEnvOK hKnownRes hKnownNew hinv
     _ (fun h => workerDecodeName_of h) hHosts hClosed hc hKeepClosed
   intro r hr
   have h1 := (Model.cone_sublist _ _ _ _).subset hr
@@ -1832,7 +1864,7 @@ theorem worker_declDerivesCert_sound
     {s : parse.Input} {k : Model.K} {g : RepGhost} {ev : env.Environment}
     {j idx : Nat} {job : parse.Job} {e : Model.Entry}
     (hphysTerms : TermsPhysOK s.t) (hkeysS : NameKeysOK s.env) (henvRowsS : EnvRows s.env g.rows)
-    (hdeclsClosedS : DeclsClosed s.t s.env) (hjobs : RepJobs s k g)
+    (hjobs : RepJobs s k g)
     (hsafeSound : ∀ h d, g.rows h = some d → d.unsafe_ = false → d.«partial» = false →
       ∃ r ∈ Model.logical k.entries, DenotesRow s d r)
     (hsafePrefix : ∀ r ∈ Model.logical (k.entries.take idx), ∃ n d, g.rows n = some d ∧ DenotesRow s d r)
@@ -1846,7 +1878,7 @@ theorem worker_declDerivesCert_sound
     (hcert : DeclDerivesCert (staticWorld s.t ev job.context job.context.known)
       job.decl job.value job.theorem) :
     Model.Checks e.spelled (k.entries.take idx) e.decl e.rows :=
-  worker_declDerivesCert_sound_proof hphysTerms hkeysS henvRowsS hdeclsClosedS hjobs
+  worker_declDerivesCert_sound_proof hphysTerms hkeysS henvRowsS hjobs
     hsafeSound hsafePrefix hsafeCone hinv hj hidx he hsnapE hcert
 
 end Layered.Stateful.WorkerSoundP

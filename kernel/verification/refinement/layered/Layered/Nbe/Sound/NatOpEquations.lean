@@ -1291,14 +1291,5 @@ theorem nativeSound_of_all_natOpEq {W : World} {L : LogicalWorld}
       exact op2_congr_litN (bool_typed0 ηBool) (wk_bool0 ηBool) (wk_bool0 ηBool) hBoolSub2 hBoolSub1
         hOpSpec.1 haxEq hbyEq (heq ▸ hOpSpec.2 .nil x y)
 
-#print axioms natDiv_eq
-#print axioms natMod_eq
-#print axioms natShiftRight_eq
-#print axioms natGcd_eq
-#print axioms natBitwise_eq
-#print axioms natLand_eq_of_bitwise
-#print axioms natLor_eq_of_bitwise
-#print axioms natXor_eq_of_bitwise
-#print axioms nativeSound_of_all_natOpEq
 
 end Layered.Nbe.Sound

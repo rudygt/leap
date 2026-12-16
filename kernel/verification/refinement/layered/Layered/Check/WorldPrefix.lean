@@ -227,7 +227,6 @@ theorem engineWorld_extends {M F : nbe.Engine}
     simp only [engineWorld, hname] at h ⊢
     exact ⟨h.1, hauth n h.2⟩
 
-#print axioms engineWorld_extends
 
 /-- The world of a later engine `F` matches an earlier engine `M` whose term arenas it extends. -/
 theorem engineWorld_matches_prefix_with_authorization {M F : nbe.Engine} {rows : U32 → Option env.Decl}
@@ -332,7 +331,6 @@ theorem engineWorld_matches_prefix {M F : nbe.Engine} {rows : U32 → Option env
   engineWorld_matches_prefix_with_authorization _ _ hwF hok hlw hnb hdm hE hxN hxL henv hctx hkn
     (engineWorld_extends hxN hxL henv hkn hauth)
 
-#print axioms engineWorld_matches_prefix
 
 
 end Layered.Check

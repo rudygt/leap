@@ -759,9 +759,6 @@ theorem env_rollback_journaled {ev ev' e0 : env.Environment} {n : Usize}
   · rw [hfn', hfn e0 (List.mem_append_right _ (List.mem_singleton_self e0))]
   · rw [hfi', hfi e0 (List.mem_append_right _ (List.mem_singleton_self e0))]
 
-#print axioms env_begin_journaled
-#print axioms env_commit_journaled
-#print axioms env_rollback_journaled
 
 /-! ### The environment's writers keep the checkpoints -/
 
@@ -875,8 +872,6 @@ theorem arenaVals_prefix_of_extends {α : Type} [Leap.EndStatement.ArenaRecord �
   · rename_i hi
     exact List.getElem?_eq_none (by omega)
 
-#print axioms env_new_journaled
-#print axioms arenaVals_prefix_of_extends
 
 theorem EnvJournaled.congr {ev ev' : env.Environment} {snaps : List env.Environment} (hj : EnvJournaled ev snaps)
     (hd : ev'.decls = ev.decls) (hm : ev'.name_map = ev.name_map) (hi : ev'.name_intern = ev.name_intern)
@@ -1214,7 +1209,6 @@ theorem num_name_journaled {ev ev' : env.Environment} {pre n : U32} {num : num_b
     exact compact_num_journaled _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ snaps run hwN hwK
       (hj.congr rfl rfl rfl rfl rfl)
 
-#print axioms intern_name_journaled
 
 /-! ### The declaration paths' other writers -/
 
@@ -1503,29 +1497,7 @@ theorem reserve_for_export_journaled {ev ev' : env.Environment} {nodes : Usize}
     cases Result.ok_injective h
     exact decls_reserve_kept hmutD hresD (enable_compact_journaled hj hcompact)
 
-#print axioms env_insert_journaled
-#print axioms inductive_replace_journaled
-#print axioms replace_view_declaration_journaled
-#print axioms verify_recs_loop1_journaled
-#print axioms reserve_for_export_journaled
 
-#print axioms str_name_journaled
-#print axioms num_name_journaled
-#print axioms EnvJournaled.nil
-#print axioms EnvJournaled.congr
-#print axioms EnvJournaled.decls_write
-#print axioms arena_truncate_vals
-#print axioms arena_freeze_vals
-#print axioms arc_exclusive_mut_ok
-#print axioms lawfulKey_nameKey
-#print axioms map_default_undo
-#print axioms env_default_undo
-#print axioms name_map_mut_cache
-#print axioms env_new_cache
-#print axioms vec_reserve_eq
-#print axioms map_reserve_eq
-#print axioms base_reserve_eq
-#print axioms arena_reserve_eq
 
 /-- Releasing the sole reference to a ledger holder removes its entry. -/
 theorem mapLedger_release_singleton {ledger ledger' : env.MapLedger} {label : U64}

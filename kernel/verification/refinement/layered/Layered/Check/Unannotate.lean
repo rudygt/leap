@@ -213,7 +213,6 @@ theorem unannotated_ok {ck ck' : check.Checker} {ty e : U32} (hw : TermStoreWF c
   exact ⟨gadgets, rfl, hsome, hnone, fun raw hraw =>
     unannotated_loop_ok _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hr hw raw hraw⟩
 
-#print axioms unannotated_ok
 
 private theorem gadget_view_grow {a b : scope_backend.Storage} {e : U32} {view : scope_backend.NodeView}
     (grow : TermArenasExtend a b) (read : scope_backend.Storage.view_node a e = .ok view) :
@@ -484,7 +483,6 @@ theorem gadget_find_call_ok {e : env.Environment} {ctx : synthetic.Context} {t :
     · simp [hu] at h2
   | _ => rw [hk] at h2; simp at h2
 
-#print axioms gadget_find_call_ok
 
 /-- `Gadgets::find` (`inductive.rs:363-395`) finds only gadgets with Lean's canonical definitions. -/
 theorem gadgets_find_ok {e : env.Environment} {ctx : synthetic.Context} {t : term.Terms}
@@ -506,7 +504,6 @@ theorem gadgets_find_ok {e : env.Environment} {ctx : synthetic.Context} {t : ter
     · rw [← hm] at ho2; exact gadget_find_call_ok hrows ho2
     · rw [← hm] at ho3; exact gadget_find_call_ok hrows ho3
 
-#print axioms gadgets_find_ok
 
 /-- The gadgets a checker caches have Lean's canonical definitions over the rows `rows` and the terms `t`. -/
 def GadgetsInv (t : term.Terms) (rows : U32 → Option env.Decl) (gs : Option inductive.Gadgets) : Prop :=
@@ -555,6 +552,5 @@ theorem unannotated_gadgets {ck ck' : check.Checker} {ty e : U32} {rows : U32 �
   obtain ⟨g, rfl, hsome, hnone, hun⟩ := unannotated_ok hwn h
   exact ⟨g, rfl, hsome, gadgets_after hrows hg hsome hnone, hun⟩
 
-#print axioms unannotated_gadgets
 
 end Layered.Check

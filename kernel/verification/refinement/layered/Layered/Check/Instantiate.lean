@@ -1503,6 +1503,5 @@ theorem LevelSteps.ok {t t' : term.Terms} (h : LevelSteps t t') (hok : StoreOK t
     obtain ⟨ht2, hok2, hw2, hi2, hx2, -⟩ := terms_level_ok hok1 hw1 hi1 hl
     exact ⟨by rw [ht2]; exact hs, hok2, hw2, hi2, hx1.trans hx2⟩
 
-#print axioms instantiate_levels_ok
 
 end Layered.Check

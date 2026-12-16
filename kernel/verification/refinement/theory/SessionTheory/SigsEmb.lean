@@ -1860,10 +1860,5 @@ theorem entryWF_mapHead {sig : Sig} {e : Entry ζ₁ sig}
 
 end TypingMapHead
 
-#print axioms EnvSub.toEnvMap
-#print axioms SigsEmb.toHeadRen_inj
-#print axioms defeqR_mapHead
-#print axioms inductiveBlockWF_mapHead
-#print axioms entryWF_mapHead
 
 end Layered.Check

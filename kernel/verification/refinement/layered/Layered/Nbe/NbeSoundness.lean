@@ -1323,24 +1323,5 @@ theorem localsOK_of_openLocals {W : World} {g : GenContextC} {G' : Ghost} {Δ : 
     obtain ⟨hav, kv, mvv, Ξv, φv, subv, v', Tv, hetv, hfmv, hdenv, hptv, hxeq⟩ := hval eVal hlv
     exact ⟨hav, kv, mvv, Ξv, φv, subv, v', Tv, hetv, hfmv.mono_loc hmonoP, hdenv, hptv, hxeq⟩
 
-#print axioms nbe_eval_sound
-#print axioms nbe_whnf_sound
-#print axioms nbe_infer_full_sound
-#print axioms nbe_infer_io_sound
-#print axioms nbe_conv_sound
-#print axioms nbe_conv_types_sound
-#print axioms nbe_check_telescope_sound
-#print axioms nbe_check_value_sound
-#print axioms engine_new_infer_full_sound
-#print axioms engine_new_check_telescope_sound
-#print axioms engine_new_for_context_infer_full_sound
-#print axioms engine_new_for_context_check_telescope_sound
-#print axioms nbe_eval_locals_sound
-#print axioms nbe_whnf_locals_sound
-#print axioms nbe_infer_full_locals_sound
-#print axioms nbe_infer_io_locals_sound
-#print axioms nbe_conv_locals_sound
-#print axioms nbe_conv_types_locals_sound
-#print axioms localsOK_of_openLocals
 
 end Layered.Nbe

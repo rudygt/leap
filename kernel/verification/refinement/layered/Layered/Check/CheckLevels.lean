@@ -334,6 +334,5 @@ theorem check_levels_sound {ck : check.Checker} {root : U32}
   obtain ⟨raw, hraw⟩ := hok.terms.decodes root (termCell_some_lt hok.terms.store.packed hc)
   exact closedClean_termLevelsIn close' hraw hr
 
-#print axioms check_levels_sound
 
 end Layered.Check

@@ -508,6 +508,5 @@ theorem ctorFreeSpec_take {n np : Nat} {sh : List (Option (U32 × Usize))} {qs :
   have hj' : j < qs.length := by simp at hj; omega
   simpa [List.getElem_take] using h j hj' hcond
 
-#print axioms recField_read
 
 end Layered.Check

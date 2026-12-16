@@ -203,7 +203,6 @@ theorem terms_rewind_restores {t0 t t' : term.Terms} {cp : term.TermsCheckpoint}
   · rw [← Result.ok_injective hhm] at hlk
     simp [KernelModel.FiniteMap.lookup, KernelModel.FiniteMap.empty] at hlk
 
-#print axioms terms_rewind_restores
 
 theorem arenaVals_eq_of_cells {α : Type} [Leap.EndStatement.ArenaRecord α] {a b : verified_arena.Arena α} (hwa : ArenaWF a)
     (hwb : ArenaWF b) (hc : ∀ k, arenaCell b k = arenaCell a k) : arenaVals b = arenaVals a :=
@@ -246,7 +245,6 @@ theorem flush_idle
   obtain ⟨-, rfl⟩ := Prod.mk.inj (Result.ok_injective hchk)
   exact ⟨rfl, rfl, hj, rfl, rfl, htf⟩
 
-#print axioms flush_idle
 
 private theorem terms_freeze_arenas_base {t t' : term.Terms}
     (hok : StoreOK t.u.levels t.scope) (hlw : LevelArenaWF t.u.levels)
@@ -476,7 +474,6 @@ theorem input_rollback_restores {inp inp' : parse.Input}
     · simpa [hsj] using hvNil
     · simpa [hst, hse, hsv, hvw2Eq, ht2Eq] using hmv
 
-#print axioms input_rollback_restores
 
 theorem EnvAgrees.refl (ev : env.Environment) : EnvAgrees ev ev :=
   ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
@@ -591,7 +588,6 @@ theorem views_rollback_current {v v' : parse.views.ModuleViews} {t : term.Terms}
   cases Result.ok_injective h2
   exact hc1
 
-#print axioms views_rollback_current
 
 /-- Allocation records the observed owner, the settled input's enclosing
 transaction and the marks at the journal begins. -/
@@ -748,8 +744,6 @@ theorem input_commit_frame {inp inp' : parse.Input} {cp : parse.transaction.Chec
           hfin.2.1 ▸ h3.2.1 ▸ he, hfin.2.2.1 ▸ h3.2.2.1 ▸ hmv,
           hfin.1.trans h3.1, hfin.2.2.2.1.trans h3.2.2.2, hfin.2.2.2.2.1, hfin.2.2.2.2.2⟩
 
-#print axioms input_checkpoint_frame
-#print axioms input_commit_frame
 
 /-! ### Agreeing inputs read the same world -/
 
@@ -993,7 +987,6 @@ theorem authorizedAgrees : AuthorizedAgrees := by
   intro t t' ev ev' ctx n hok hok' _ _ terms levels agree _ _ names names' keys keys'
   exact nativeMatchArenaAgreement hok.terms.store hok'.terms.store terms levels agree names names' keys keys'
 
-#print axioms authorizedAgrees
 
 theorem declRead_iff (x : Result (core.result.Result env.Decl (error_ast.Error error.Diagnostic))) (d : env.Decl) :
     (do
@@ -1094,9 +1087,6 @@ theorem staticWorld_agree {t t' : term.Terms} {ev ev' : env.Environment}
       ((∃ op s, staticWorldName ev n = .ok s ∧ native.Op.of s = .ok (some op)) ∧ _)
     rw [names n, receipt n]
 
-#print axioms staticWorld_agree
-#print axioms EnvOK.agree
-#print axioms NameTablesOK.agree
 
 private theorem known_new_agree {ev ev' : env.Environment} (hE : EnvAgrees ev' ev)
     (ctx : synthetic.Context) : nbe.Known.new ev' ctx = nbe.Known.new ev ctx := by
@@ -1163,14 +1153,7 @@ theorem input_rollback_world
     hNC.agree hagC hwfN' hwfK',
     hok', hlw', hinst', hj', hcc', htx', htf'⟩
 
-#print axioms input_rollback_world
 
-#print axioms terms_checkpoint_spec
-#print axioms EnvRows.agree
-#print axioms arena_drain_from_vals
-#print axioms clear_view_current
-#print axioms views_begin_current
-#print axioms views_commit_current
 
 /-! ### A nested transaction from a fresh input -/
 
@@ -1371,7 +1354,6 @@ theorem builderRun_inv {rows : U32 → Option env.Decl} {inp inp' : parse.Input}
     refine ⟨hok', hlw', hinst', hE', hnt', hc', hj', hpre1.trans hpre', ?_⟩
     rw [hfr', hfr]
 
-#print axioms builderRun_inv
 
 theorem input_new_env {threads : core.num.nonzero.NonZero Usize core.num.niche_types.NonZeroUsizeInner}
     {inp : parse.Input} (h : parse.Input.new threads = Result.ok inp) : env.Environment.new = Result.ok inp.env := by
@@ -1684,7 +1666,5 @@ theorem nested_transaction_trace
       hpre16 hbl6 htc1 hJ6 hag1 hcpn1' hkn hrb
   exact ⟨hsw7, hkn7, hE7, hN7, hok7, hlw7, hinst7, hJ7, htx7.trans hpar1None, htf7, hj7Nil⟩
 
-#print axioms nested_transaction_trace
-#print axioms input_new_env
 
 end Layered.Check

@@ -558,6 +558,5 @@ theorem Derives.mono_world {W : World} {Δ : Ctx} {f : Form} (h : Derives W Δ f
   | checkValueLamDiff h1 h2 h3 _ _ _ _ _ _ h10 h11 _ ih1 ih2 ih3 ih4 ih5 ih6 ih7 =>
     intro _ hX; exact .checkValueLamDiff (by wm hX h1) (by wm hX h2) (by wm hX h3) (ih1 hX) (ih2 hX) (ih3 hX) (ih4 hX) (fun hd => ih5 hd hX) (fun hd => ih6 hd hX) (by wm hX h10) (by wm hX h11) (ih7 hX)
 
-#print axioms Derives.mono_world
 
 end Layered.Nbe

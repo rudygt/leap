@@ -86,7 +86,6 @@ theorem whnf_under_zero_frame {inp inp' : parse.Input} {params : alloc.vec.Vec U
   obtain ⟨hop, hlv⟩ := answer_whnf_zero hn hans
   exact ⟨ready, store, t, s, ck, ck', start, passes, hqc, hop, hlv, hw, hout⟩
 
-#print axioms whnf_under_zero_frame
 
 /-- A checker over a fresh engine starts at binder depth `0`. -/
 theorem with_safety_d {t : term.Terms} {ev : env.Environment} {s : nbe.Store} {params : alloc.vec.Vec U32}
@@ -227,7 +226,6 @@ theorem infer_under_zero_frame {inp inp' : parse.Input} {params : alloc.vec.Vec 
   obtain ⟨hop, hlv⟩ := answer_infer_zero hn hans
   exact ⟨ready, store, t, s, ck, ck', start, passes, hqc, hop, hlv, hw, hout⟩
 
-#print axioms infer_under_zero_frame
 
 open Metalean Metalean.Checker.Value Layered.Nbe Layered.Nbe.Physical Layered.Nbe.Sound Leap.Refinement.Levels in
 /-- Soundness of a zero-binder `infer` pass given `QuotePost` and `InferMotive` for the `infer` step. -/

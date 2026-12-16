@@ -1476,10 +1476,5 @@ theorem check_ctors_ok {ck ck' : check.Checker} {ctors : Slice inductive.Ctor}
   have hs : shapes.val = shs := by simpa using hshv
   rw [hs]
   simpa [sliceRest] using hfor
-#print axioms check_ctor_loop_ok
-#print axioms ctor_step_ok
-#print axioms ctor_tele_loop_ok
-#print axioms check_ctor_ok
-#print axioms check_ctors_ok
 
 end Layered.Check

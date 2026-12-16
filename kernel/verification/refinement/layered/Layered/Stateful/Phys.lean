@@ -485,14 +485,6 @@ theorem denotesLevel_restrict {s₀ s : parse.Input} {rows₀ : U32 → Option e
   rw [DenotesLevel.functional h (DenotesLevel.mono hext h₀)]
   exact h₀
 
-theorem denotesTerm_restrict {s₀ s : parse.Input} {rows₀ : U32 → Option env.Decl}
-    (hp₀ : RepPhysFailed s₀ rows₀) (hext : ArenasExtend s₀ s)
-    {e : U32} (he : e.val < termLen s₀.t.scope) {t : Model.Term}
-    (h : DenotesTerm s e t) : DenotesTerm s₀ e t := by
-  obtain ⟨t₀, h₀⟩ := denotesTerm_total_of_wf hp₀ he
-  rw [DenotesTerm.functional h (DenotesTerm.mono hext h₀)]
-  exact h₀
-
 /-! ### Exhaustive term-store mutator physical frame lemmas (`stateful-layer-frame.md` §2) -/
 
 section Frames

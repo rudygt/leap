@@ -44,11 +44,6 @@ private theorem slice_get_val {α : Type} {s : Slice α} {i : Usize} {o : Option
   unfold core.slice.index.Usize.get at h
   exact (Result.ok_injective h).symm
 
-private theorem err_ne_ok {α : Type} {x : Result α} {d : env.Decl}
-    (h : (do let e ← x; Result.ok (core.result.Result.Err (T := env.Decl) e)) = Result.ok (.Ok d)) : False := by
-  obtain ⟨_, _, h⟩ := bind_eq_ok h
-  cases Result.ok_injective h
-
 theorem env_get_opt_rows (h : EnvRows ev rows) (n : U32) :
     env.Environment.get_opt ev n = Result.ok (rows n) := by
   have hm := h.map n

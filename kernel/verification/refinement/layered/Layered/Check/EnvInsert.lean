@@ -432,8 +432,5 @@ theorem env_insert_err {ev ev' : env.Environment} {d : env.Decl} {e : error_ast.
     cases Result.ok_injective h
     exact keep ⟨e, rfl⟩
 
-#print axioms env_insert_rows
-#print axioms env_insert_err
-#print axioms decls_mut_back
 
 end Layered.Check

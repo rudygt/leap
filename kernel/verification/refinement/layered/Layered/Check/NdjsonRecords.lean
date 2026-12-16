@@ -95,7 +95,6 @@ theorem base_decl_ok {inp : parse.Input} {v : json.Value} {kind : env.Kind} {d :
       parse.has_duplicates (alloc.vec.Vec.deref d.params) = Result.ok false :=
   (base_decl_fields h).1
 
-#print axioms base_decl_ok
 
 /-- The quotient entry admits only the four required fields, so the declaration
 it hands to `quotient::declare` has clear safety flags and no identity. -/
@@ -143,6 +142,5 @@ theorem quotient_add_frame {inp inp' : parse.Input} {v : json.Value}
   obtain ⟨kind, s, d, spelling, base, declared, _⟩ := quotient_add_safe_frame h
   exact ⟨kind, s, d, spelling, base, declared⟩
 
-#print axioms quotient_add_frame
 
 end Layered.Check

@@ -471,6 +471,5 @@ theorem abstract_range_ok {t t' : term.Terms} {e lo hi r : U32} (hok : StoreOK t
   obtain ⟨hok', hx, hu, hn, _, hr⟩ := abstract_range_go_ok (lo, hi) t e 0#u32 hm _ hgo hok hc
   exact ⟨hok', hx, hu, hn, hr⟩
 
-#print axioms abstract_range_ok
 
 end Layered.Terms

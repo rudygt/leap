@@ -3342,19 +3342,5 @@ def famTargetExtended {ζ₀ : Sigs} {ι : IndSig} {E₀ : Env ζ₀} {I : Induc
       rw [ht, hpi]
       exact famAuxTerm_noRec_typed auxIndices hp a (hauxIdx a) (hauxParams a) (hauxIdxEq a) (hlevelEq a) Γ ls
 
-#print axioms famAxEnv_envWF
-#print axioms famAxTarget_to_noRec
-#print axioms famAxTarget_to_typeEqNoRec
-#print axioms famAxTarget_to_teleWFNoRec
-#print axioms famAx_to_noRec
-#print axioms famAx_to_typeEqNoRec
-#print axioms famAx_to_teleWFNoRec
-#print axioms famIndTerm_apps_defeqNoRec
-#print axioms famAuxTerm_noRec_typed
-#print axioms famAuxTerm_apps_defeqNoRec
-#print axioms defeqNoRec_ctxEquiv
-#print axioms typeEqNoRec_ctxEquiv
-#print axioms typeEqNoRec_pi_congr
-#print axioms teleWFNoRec_of_teleEquiv
 
 end Layered.Check

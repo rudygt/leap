@@ -21,7 +21,7 @@ def checkTheoremAxioms (name : Name) : CoreM Unit := do
 /-- Report axiom dependencies throughout the refinement libraries, including private helpers. -/
 elab "#audit_library_axioms" : command => do
   let env ← getEnv
-  let proofRoots := #[`SessionTheory, `Model, `ImageTheory, `ModuleTheory, `LeapRefinement, `Layered]
+  let proofRoots := #[`SessionTheory, `Model, `ModuleTheory, `LeapRefinement, `Layered]
   let auditedRoots := proofRoots ++ #[`Kernel, `KernelModel]
   let allowed := libraryAxioms.foldl (fun (names : NameSet) ax => names.insert ax) {}
   let mut violations : Array MessageData := #[]

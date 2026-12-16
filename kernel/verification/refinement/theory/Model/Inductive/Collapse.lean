@@ -88,7 +88,8 @@ private theorem teleSplit_castEnd_eq {T : Nat → Type} {a b : Nat} (h : a ≤ b
     (Tele.split h k₁ (Φ.castEnd h1)).1 = (Tele.split h k₂ (Φ.castEnd h2)).1 := by
   subst hk; rfl
 
-private theorem teleTake_snoc_lt {ζ : Sigs} {ℓ a n : Nat} (Φ : Ctx ζ ℓ a (a + n))
+/-- Appending a binder preserves every prefix of the original telescope. -/
+theorem teleTake_snoc_le {ζ : Sigs} {ℓ a n : Nat} (Φ : Ctx ζ ℓ a (a + n))
     (t : Expr ζ ℓ (a + n)) (g : Nat) (hg : g ≤ n) :
     teleTake (Φ.snoc t) g (Nat.le_succ_of_le hg) = teleTake Φ g hg := by
   unfold teleTake
@@ -130,7 +131,7 @@ theorem teleTake_succ {ζ : Sigs} {ℓ a n : Nat} (Φ : Ctx ζ ℓ a (a + n)) (g
     | last =>
       have hfull : teleTake (Φ₀.snoc t) (m + 1) (Nat.le_refl _) = Φ₀.snoc t := teleTake_full _
       have hprev : teleTake (Φ₀.snoc t) m (Nat.le_succ m) = Φ₀ := by
-        rw [teleTake_snoc_lt Φ₀ t m (Nat.le_refl m), teleTake_full]
+        rw [teleTake_snoc_le Φ₀ t m (Nat.le_refl m), teleTake_full]
       have hat : teleAt (Φ₀.snoc t) (Fin.last m) = t := by
         unfold teleAt
         have : teleTake (Φ₀.snoc t) ((Fin.last m).val + 1) (Fin.last m).isLt = Φ₀.snoc t := hfull
@@ -143,10 +144,10 @@ theorem teleTake_succ {ζ : Sigs} {ℓ a n : Nat} (Φ : Ctx ζ ℓ a (a + n)) (g
     | cast g =>
       have h1 : teleTake (Φ₀.snoc t) (g.val + 1) (Nat.le_succ_of_le g.isLt) =
           teleTake Φ₀ (g.val + 1) g.isLt :=
-        teleTake_snoc_lt Φ₀ t (g.val + 1) g.isLt
+        teleTake_snoc_le Φ₀ t (g.val + 1) g.isLt
       have h2 : teleTake (Φ₀.snoc t) g.val (Nat.le_succ_of_le g.isLt.le) =
           teleTake Φ₀ g.val g.isLt.le :=
-        teleTake_snoc_lt Φ₀ t g.val g.isLt.le
+        teleTake_snoc_le Φ₀ t g.val g.isLt.le
       have hat : teleAt (Φ₀.snoc t) g.castSucc = teleAt Φ₀ g :=
         teleAt_of_take_eq (g₁ := g.castSucc) (g₂ := g) rfl h1
       rw [hat]
@@ -173,7 +174,7 @@ theorem teleTake_entry {ζ : Sigs} {ℓ a n : Nat} (Φ : Ctx ζ ℓ a (a + n)) (
     | cast g =>
       have h1 : teleTake (Φ₀.snoc t) (g.val + 1) (Nat.le_succ_of_le g.isLt) =
           teleTake Φ₀ (g.val + 1) g.isLt :=
-        teleTake_snoc_lt Φ₀ t (g.val + 1) g.isLt
+        teleTake_snoc_le Φ₀ t (g.val + 1) g.isLt
       have hat : teleAt (Φ₀.snoc t) g.castSucc = teleAt Φ₀ g :=
         teleAt_of_take_eq (g₁ := g.castSucc) (g₂ := g) rfl h1
       rw [hat, ih g]

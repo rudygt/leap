@@ -311,7 +311,7 @@ theorem gadgetsSound_of_rows {L : LogicalWorld}
       d.«partial» = false → L.B.resolve n = some occ → RowReadsAsC L (declInfo d) occ)
     (hOK : GadgetsOK t rows gad)
     (hndm : ∀ e nd, termCell t.scope e = some nd → L.nodes e = some nd)
-    (hlvm : ∀ k u, arenaCell t.u.levels k = some u → L.srcLevels k = some u) :
+    (hlvm : ∀ (k : U32) u, arenaCell t.u.levels k.val = some u → L.srcLevels k.val = some u) :
     GadgetsSound L gad.unary.val gad.binary.val := by
   refine ⟨?_, ?_⟩
   · -- Unary gadgets (`outParam`, `semiOutParam`)
@@ -334,7 +334,7 @@ theorem gadgetsSound_of_rows {L : LogicalWorld}
       omega
     have hDelta := hdelta ls hlsLen t₀ hdt
     have hvEq := unary_gadget_inst hdps (hndm _ _ hvalC) (hndm _ _ hsortC)
-      (hlvm _ _ hlvlC) (hndm _ _ (hbodyC rfl)) hvD hlsLen
+      (hlvm l _ hlvlC) (hndm _ _ (hbodyC rfl)) hvD hlsLen
     rw [hvEq] at hDelta
     have hsort0 : L.E[.nil] ⊢ .sort (ls[0]'(by omega)) : .sort (.succ (ls[0]'(by omega))) := .sortDF
     have hsort1 : L.E[(.nil : Metalean.Ctx L.ζ ℓ 0 0).snoc (.sort (ls[0]'(by omega)))] ⊢
@@ -372,7 +372,7 @@ theorem gadgetsSound_of_rows {L : LogicalWorld}
       omega
     have hDelta := hdelta ls hlsLen t₀ hdt
     obtain ⟨B, hvEq⟩ := binary_gadget_inst hdps (hndm _ _ hvalC) (hndm _ _ hsortC)
-      (hlvm _ _ hlvlC) (hndm _ _ hlamC) (hndm _ _ hbndC) hvD hlsLen
+      (hlvm l _ hlvlC) (hndm _ _ hlamC) (hndm _ _ hbndC) hvD hlsLen
     rw [hvEq] at hDelta
     have hsort0 : L.E[.nil] ⊢ .sort (ls[0]'(by omega)) : .sort (.succ (ls[0]'(by omega))) := .sortDF
     have hsort1 : L.E[(.nil : Metalean.Ctx L.ζ ℓ 0 0).snoc (.sort (ls[0]'(by omega)))] ⊢
@@ -663,13 +663,15 @@ private theorem former_index_reads {W : World} {T : LocalTable} {ctx : Ctx} {S :
       (by rw [varTele_toCtx]; exact wfPre)
       ⟨.sort u, by rw [varTele_toCtx, varTele_letSubst, Expr.subst_id]; exact typed⟩
 
-private theorem former_domain_schema {en : nbe.Engine} {T : LocalTable} {Δ : Ctx}
+private theorem former_domain_schema {gate : LitGate} {en : nbe.Engine} {T : LocalTable} {Δ : Ctx}
     {w ef : U32} {xs : List (U32 × U32)}
     (steps : TeleStepsClean (engineWorld en) T Δ (termCell en.t.scope) w xs ef)
-    (start : TermHasLit (engineWorld en).node strGate w → ∃ i, (engineWorld en).StringTypeSchema i)
+    (start : TermHasLit (engineWorld en).node gate w → (gate.nat = true ∧ ∃ n, (engineWorld en).ReservedSafe (engineWorld en).known.nat n) ∨
+      (gate.str = true ∧ ∃ i, (engineWorld en).StringTypeSchema i))
     (cells : ∀ k (hk : k < xs.length), ∃ i, termCell en.t.scope (xs[k]'hk).1.val = some (.Free i)) :
-    ∀ k (hk : k < xs.length), TermHasLit (engineWorld en).node strGate (xs[k]'hk).2 →
-      ∃ i, (engineWorld en).StringTypeSchema i := by
+    ∀ k (hk : k < xs.length), TermHasLit (engineWorld en).node gate (xs[k]'hk).2 →
+      (gate.nat = true ∧ ∃ n, (engineWorld en).ReservedSafe (engineWorld en).known.nat n) ∨
+      (gate.str = true ∧ ∃ i, (engineWorld en).StringTypeSchema i) := by
   induction steps with
   | stop => intro k hk; cases hk
   | @pi e a b x e2 e3 ef xs rb rx cell body arg inst step _ ih =>
@@ -682,11 +684,30 @@ private theorem former_domain_schema {en : nbe.Engine} {T : LocalTable} {Δ : Ct
       rcases step with rfl | ⟨cert, -⟩
       · obtain ⟨i, free⟩ := cells 0 (Nat.zero_lt_succ _)
         have eq : rx = .free i := arg.functional (.free free)
-        have raw := Layered.Nbe.RawTermDenotes.hasLit (g := strGate) inst reached
+        have raw := Layered.Nbe.RawTermDenotes.hasLit (g := gate) inst reached
         exact start (.piBody cell (Layered.Nbe.RawTermDenotes.termHasLit body (RawHasLit.substBlock
           (fun y hy => by simp only [List.mem_singleton] at hy; subst y; rw [eq]; exact id) raw)))
       · obtain ⟨_, _, _, _, _, _, _, _, inf, -⟩ := cert
-        exact Replays.inferFull_stringSchema inf reached
+        exact Derives.inferFullLit (g := gate) inf.derives_current reached
+
+/-- A literal in a selected former domain has the support required by full inference,
+including domains exposed by reduction along the telescope. -/
+theorem former_binder_lit {gate : LitGate} {en : nbe.Engine} {T : LocalTable} {Δ : Ctx}
+    {gs : Option inductive.Gadgets} {params : alloc.vec.Vec U32}
+    {ty : U32} {np : Nat} {xs : List (U32 × U32)} {ul : Lvl}
+    {l : U32} (cert : FormerCertCleanAt (engineWorld en) T Δ en gs params ty np xs ul l) :
+    ∀ k (hk : k < xs.length), TermHasLit (engineWorld en).node gate (xs[k]'hk).2 →
+      (gate.nat = true ∧ ∃ n, (engineWorld en).ReservedSafe (engineWorld en).known.nat n) ∨
+      (gate.str = true ∧ ∃ i, (engineWorld en).StringTypeSchema i) := by
+  have cells := cert.binder_cells
+  obtain ⟨_, _, _, _, _, inf, _, first, steps, -⟩ := cert
+  refine former_domain_schema steps ?_ (fun k hk => by
+    obtain ⟨i, cell, -⟩ := cells k hk
+    exact ⟨i, cell⟩)
+  rcases first with rfl | ⟨changed, -⟩
+  · exact Derives.inferFullLit (g := gate) inf.derives_current
+  · obtain ⟨_, _, _, _, _, _, _, _, inf', -⟩ := changed
+    exact Derives.inferFullLit (g := gate) inf'.derives_current
 
 private theorem former_binder_schema {en : nbe.Engine} {T : LocalTable} {Δ : Ctx}
     {gs : Option inductive.Gadgets} {params : alloc.vec.Vec U32}
@@ -694,15 +715,10 @@ private theorem former_binder_schema {en : nbe.Engine} {T : LocalTable} {Δ : Ct
     {l : U32} (cert : FormerCertCleanAt (engineWorld en) T Δ en gs params ty np xs ul l) :
     ∀ k (hk : k < xs.length), TermHasLit (engineWorld en).node strGate (xs[k]'hk).2 →
       ∃ i, (engineWorld en).StringTypeSchema i := by
-  have cells := cert.binder_cells
-  obtain ⟨_, _, _, _, _, inf, _, first, steps, -⟩ := cert
-  refine former_domain_schema steps ?_ (fun k hk => by
-    obtain ⟨i, cell, -⟩ := cells k hk
-    exact ⟨i, cell⟩)
-  rcases first with rfl | ⟨changed, -⟩
-  · exact Replays.inferFull_stringSchema inf
-  · obtain ⟨_, _, _, _, _, _, _, _, inf', -⟩ := changed
-    exact Replays.inferFull_stringSchema inf'
+  intro k hk lit
+  rcases former_binder_lit (gate := strGate) cert k hk lit with ⟨eq, -⟩ | ⟨-, schema⟩
+  · cases eq
+  · exact schema
 
 private theorem former_slot_schema {en : nbe.Engine} {xa : U32 × U32}
     {idx pt : U32} {o : Option U32}
@@ -1572,6 +1588,9 @@ theorem ctorCert_to_ctorTele_and_pos {ζ : Sigs} {E : Env ζ} (hE : EnvWF E) {pr
   obtain ⟨i0, xs, qsF, rfF, bodyF, _, hi0, _, hrunF, _, hct, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hle, hsub, _⟩ := hcert
   obtain ⟨doms, hdoms, states, hst, Δ_ctor, ef', uf, hst0, hstEnd, hWF, hBind, hDf, hPf, hTyf, hEq⟩ :=
     ctorTele_to_fields hct .nil (fun _ => none) cTy' u .nil hD hP hTy
+  have hConv : E[.nil] ⊢ cTy' ≡ Δ_ctor.pi ef' typ := by
+    rw [← hEq]
+    exact TypeEq.ofDefEq hTy
   -- Show `(states[k]).1` has length `k` and is a prefix of `qsF` (hence strictly increasing).
   have hStLen : ∀ k (hk : k ≤ xs.length), (states[k]'(by omega)).1.length = k := by
     intro k hk
@@ -1650,7 +1669,7 @@ theorem ctorCert_to_ctorTele_and_pos {ζ : Sigs} {E : Env ζ} (hE : EnvWF E) {pr
         ExprProjTeleOK E B (termCell ck3.en.t.scope) bodyF ef0 ∧
         (E[Δ_c] ⊢ ef0 : .sort uf0) ∧
         (E[.nil] ⊢ cTy' ≡ Δ_c.pi ef0 typ) := by
-    refine ⟨Δ_ctor, ef', uf, hWF, fun k hk => ?_, ?_, hPf, ?_, hEq⟩
+    refine ⟨Δ_ctor, ef', uf, hWF, fun k hk => ?_, ?_, hPf, ?_, hConv⟩
     · have hk' : k < xs.length := by omega
       obtain ⟨hStep, hDk, hPk⟩ := hBind k hk'
       have hNilApp : (.nil : Metalean.Ctx ζ ps.length 0 0) ++ Δ_ctor = Δ_ctor := Tele.nil_append _
@@ -1885,16 +1904,6 @@ theorem RecDeclCerts.ck5Out
   exact ⟨hxN5, hxL5⟩
 
 end RecDeclCertsLemmas
-
-private theorem cast_ctx_teleWF {ζ : Sigs} {E : Env ζ} {ℓ₁ ℓ₂ n₁ n₂ m₁ m₂ : Nat}
-    {P : Level ℓ₁ → Prop} {Q : Level ℓ₂ → Prop}
-    (hℓ : ℓ₁ = ℓ₂) (hn : n₁ = n₂) (hm : m₁ = m₂)
-    {Γ : Metalean.Ctx ζ ℓ₁ 0 n₁} {Δ : Metalean.Ctx ζ ℓ₁ n₁ m₁}
-    (hPQ : ∀ u, P u → Q (hℓ ▸ u))
-    (h : TeleWF E P Γ Δ) :
-    TeleWF E Q (hℓ ▸ hn ▸ Γ) (hℓ ▸ hn ▸ hm ▸ Δ) := by
-  subst hℓ; subst hn; subst hm
-  exact h.mono (fun {u} hu => hPQ u hu)
 
 private theorem staticWorld_decl_of_envOK {t : term.Terms} {ev : env.Environment}
     {ctx : synthetic.Context} {kn : nbe.Known} {rows : U32 → Option env.Decl}
@@ -2299,7 +2308,6 @@ theorem ordinaryFields_of_phase2
     (by rw [hdIty]; exact hty'P) hty'Eq hPI (hXI _) hlvD hul
   exact ⟨hres.1, idx₀, hidxR, hres.2⟩
 
-#print axioms ordinaryFields_of_phase2
 
 /-- With distinct names, folding the rows `ds` into a table finds each row under its name. -/
 theorem foldl_update_getElem_of_nodup :
@@ -2312,8 +2320,12 @@ theorem foldl_update_getElem_of_nodup :
     rw [List.foldl_cons]
     simp only [List.map_cons, List.nodup_cons, List.mem_map, not_exists, not_and] at hnd
     simp only [List.getElem_cons_zero]
-    rw [foldl_update_eq_of_forall_ne (fun d : env.Decl => d.name) (fun d => d) ds _ d.name
-      (fun x hx h => hnd.1 x hx h)]
+    have hfold : List.foldl (fun (r : U32 → Option env.Decl) (d : env.Decl) =>
+        Function.update r d.name (some d)) (Function.update r d.name (some d)) ds d.name =
+        (Function.update r d.name (some d)) d.name :=
+      foldl_update_eq_of_forall_ne (fun d : env.Decl => d.name) (fun d => d) ds _ d.name
+        (fun x hx h => hnd.1 x hx h)
+    rw [hfold]
     simp
   | d :: ds, r, k + 1, hk, hnd => by
     rw [List.foldl_cons]
@@ -2464,7 +2476,6 @@ theorem targetIndices_of_phase2
   · rw [hdIty]
     exact cleanTerm_of_exprDenotes hnd₀ hty'D (fun _ _ h => by simp at h) hRes3 (fun _ => hStr3)
 
-#print axioms targetIndices_of_phase2
 
 /-- The parameter telescope, levels and indices read from the former certificates agree with the logical block. -/
 def FormerTelescopeMatch
@@ -3379,7 +3390,7 @@ resume_proof generateRows := by
       (arenaCell out.t.u.levels) recps.val hnd') g.unary.val g.binary.val := by
     intro g hg
     refine gadgetsSound_of_rows (fun n0 d0 _ _ occ0 hr0 _ _ _ hres0 => ?_) (gadgetsOK_restrict (hgI8 g hg) hback)
-      (fun e nd h => hxN8O.cells _ _ h) (fun k u h => hxL8O _ _ h)
+      (fun e nd h => hxN8O.cells _ _ h) (fun k u h => hxL8O k.val _ h)
     exact rowReadsAsC_lift_step (L₀ := L_ck1) (L₁ := recWorld hE₁ B₁ (termCell out.t.scope)
       (arenaCell out.t.u.levels) recps.val hnd') (.step .refl) hext hxN1Out.cells hxL1Out hdecInj
       (hL_ck1.declSound n0 (declInfo d0) occ0 (hRowW1 n0 d0 hr0) (hOldResolve n0 d0 occ0 hr0 hres0))
@@ -3738,7 +3749,6 @@ theorem inductive_generate_inner_to_metalean_rows
     hdecSome hDecOnlyProp hext hdecInj hIndRows hCtorRowBind hRecrRows hOldResolve hResolveSafe
     hResolvesFoot hSpellings hKnown hCtorNew hNatNew hNatZeroNew hNatSuccNew hBoolNew hNativeSplit
     hReflect hPropNew
-#print axioms inductive_generate_inner_to_metalean_rows
 
 start_proof generateInner
     {rows : U32 → Option env.Decl} {input out : parse.Input}
@@ -4236,23 +4246,5 @@ theorem inductive_generate_inner_to_metalean
     hdecInj hIndRows hCtorRowBind hRecrRows hOldResolve hResolveSafe hResolvesFoot hSpellings hKnown
     hCtorNew hNatNew hNatZeroNew hNatSuccNew hBoolNew hNativeSplit hReflect hPropNew
 
-#print axioms denoteCoord_level_arity_unique
-#print axioms unary_gadget_exprDenotes
-#print axioms binary_gadget_exprDenotes
-#print axioms gadgetsSound_of_gadgetsOK
-#print axioms gadgetsSound_of_gadgetsInv
-#print axioms former_binders_distinct_of_pairwise
-#print axioms level_eq_zero_of_terms_level_eq
-#print axioms one_le_of_terms_positive
-#print axioms kLike_of_generate_inner
-#print axioms recAllowed_of_generate_phase3
-#print axioms formers_of_generate_inner
-#print axioms ordinary_block_admit_and_setSupported
-#print axioms nat_block_admit_and_setSupported
-#print axioms bool_block_admit_and_setSupported
-#print axioms ctorCert_to_ctorTele_and_pos
-#print axioms rowReadsAsC_new_recursor_primary_iota
-#print axioms storeInv_of_meta_replace
-#print axioms inductive_generate_inner_to_metalean
 
 end Layered.Check

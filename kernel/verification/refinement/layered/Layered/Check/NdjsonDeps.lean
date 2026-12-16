@@ -91,7 +91,6 @@ theorem ClosedB.reach {declared : U32 → Prop} {nodes : Nat → Option expr_ast
     · cases hm'
     · exact ih (hm'.2 _ hc)
 
-#print axioms ClosedB.reach
 
 /-- A marking step keeps every reached node reached and pushes each newly reached node onto the
 worklist. -/
@@ -190,8 +189,6 @@ theorem closedB_step {inp inp' : parse.Input} {nodes : Nat → Option expr_ast.N
     · exact .inr ⟨fun n hn => (hdecl n).mpr (h1 n hn), fun c hc => hms.1 c (h2 c hc)⟩
   · exact .inl ht
 
-#print axioms mark_tail
-#print axioms closedB_step
 
 /-- The literal check made when the plain dependency walk pops a node. Checking a string can also set the package cache. -/
 def WalkLiteral (a b : parse.Input) : expr_ast.Node → Prop
@@ -464,7 +461,6 @@ theorem depB_loop_ok :
       · exact .inr (htd2 u hm)
     · exact .inr hm
 
-#print axioms depB_loop_ok
 
 theorem mark_dependency_ok {self self1 : parse.Input} {e : U32} {b : Bool}
     (h : parse.Input.mark_dependency self e = Result.ok (b, self1)) :
@@ -1299,7 +1295,6 @@ theorem dep_ok {self self' : parse.Input} {root : U32} (hwf : TermStoreWF self.t
           · exact .inl hm
         · exact .inr hp
 
-#print axioms dep_ok
 
 end Layered.Check
 

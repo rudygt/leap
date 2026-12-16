@@ -1398,13 +1398,7 @@ theorem idxWF_of_piApps {ζ : Sigs} {E : Env ζ} (hE : EnvWF E) {ι : IndSig} (I
   simp only [Inductive.indexType, Metalean.Ctx.proj_eq_entry, Expr.instL_param]
   exact h
 
-#print axioms idxWF_of_piApps
 
-#print axioms ctorRigid_walk
 
-#print axioms ordinaryField_step
-#print axioms ctorFields_walk
-#print axioms fieldCert_sound
-#print axioms ctorOrdinary_wf
 
 end Layered.Check

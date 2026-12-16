@@ -412,24 +412,6 @@ theorem check_block_recorded_holderP {inp out : parse.Input}
   exact ⟨store, recorded, cursor, taken, allReplies_suffix (cut ▸ legal),
     take_package_store_frameP hs hl hi envOK keysBase cached closed package base legal taken⟩
 
-/-- `take_package_store` (`parse.rs`): it reads the context, moves the package verdicts out of the input into a
-store, selects that store for the context, and records the receipts of the visible operations into it. The input
-keeps everything but its terms and the emptied package verdicts. -/
-theorem take_package_store_fields {inp out : parse.Input} {store : nbe.Store}
-    (h : parse.Input.take_package_store inp = Result.ok (store, out)) :
-    ∃ ctx empty withV staged rest ops,
-      parse.views.Input.context inp = Result.ok ctx ∧
-      std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default U32 Bool
-        rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault = Result.ok empty ∧
-      nbe.Store.with_verdicts inp.package_verdicts.1 inp.package_verdicts.2 = Result.ok withV ∧
-      parse.Input.stage_store { inp with package_verdicts := (nbe.Known.NONE, empty) } withV ctx =
-        Result.ok (staged, rest) ∧
-      parse.Input.visible_operations { inp with package_verdicts := (nbe.Known.NONE, empty) } = Result.ok ops ∧
-      native.record inp.t inp.env ctx staged.native (alloc.vec.Vec.deref ops) = Result.ok (out.t, store.native) ∧
-      store = { staged with native := store.native } ∧
-      out = { inp with t := out.t, package_verdicts := (nbe.Known.NONE, empty) } := by
-  sorry
-
 /-- Every engine at the context `ctx` over the terms `t`, the environment `ev` and the known names `kn` has a ghost under
 which the store `s` satisfies the store invariant in the engine's world. -/
 def StoreInvAt (ctx : synthetic.Context) (t : term.Terms) (ev : env.Environment) (kn : nbe.Known) (s : nbe.Store) : Prop :=
@@ -455,15 +437,5 @@ theorem reset_keeping_verdicts_spec {before after : nbe.Store}
   exact hs0.transport (hnat := hn) (by cases hs0.clearable; constructor <;> assumption)
     (fun _ _ h => h) rfl rfl (fun _ _ h => h) hs0.cache.scopes hs0.scopesValid hs0.scopesBound hs0.lastScopeValid
 
-/-- Finishing a package counts an accepted package and changes nothing else. -/
-theorem finish_package_ok {inp inp' : parse.Input}
-    {r : core.result.Result Unit (error_ast.Error error.Diagnostic)}
-    (h : parse.Input.finish_package inp r = Result.ok (.Ok (), inp')) :
-    r = .Ok () ∧ inp'.t = inp.t ∧ inp'.env = inp.env ∧ inp'.jobs = inp.jobs ∧
-      inp' = { inp with count := inp'.count } := by
-  sorry
-
-#print axioms stage_store_from
-#print axioms stage_store_fields
 
 end Layered.Check

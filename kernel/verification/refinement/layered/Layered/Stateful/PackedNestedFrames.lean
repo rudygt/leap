@@ -1861,4 +1861,13 @@ theorem checkFormersAndDomainsPackedBacking {ck : check.Checker} {inds : Slice i
   ⟨(checkFormersAndDomainsFrame checkerPackedBases call).1,
     (checkFormersAndDomainsFrame checkerUtf8Frame call).1⟩
 
+/-- Checking constructors in either field mode preserves the packed bases and
+the validity of string cells on both verdicts. -/
+theorem checkCtorsPackedBacking {ck : check.Checker} {ctors : Slice inductive.Ctor} {inds : Slice inductive.Ind}
+    {params levels names : Slice U32} {res : U32} {fields : inductive.Fields} {out}
+    (call : inductive.check_ctors ck ctors inds params levels res names fields = .ok out) :
+    Layered.Session.TermsFlatBasesKept ck.en.t out.2.en.t ∧ (StrsUtf8 ck.en.t → StrsUtf8 out.2.en.t) :=
+  ⟨(checkCtorsFrame checkerPackedBases checkerBindPackedBases call).1,
+    (checkCtorsFrame checkerUtf8Frame checkerBindUtf8 call).1⟩
+
 end Layered.Stateful

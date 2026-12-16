@@ -467,7 +467,7 @@ private theorem rep_string_flag {s : parse.Input} {k : Model.K} {g : RepGhost} {
 
 private theorem closedClean_no_string {N : Nat → Option expr_ast.Node} {F : U32 → Prop}
     (closed : ClosedClean N (NodeClean [] True False) F) {e : U32}
-    (hasStr : TermHasStr (fun u => N u.val) e) : ¬ F e := by
+    (hasStr : Layered.Check.CTermHasStr (fun u => N u.val) e) : ¬ F e := by
   have atNode {u : U32} {nd : expr_ast.Node} (found : N u.val = some nd) (hu : F u) :
       NodeClean [] True False nd ∧ ∀ c ∈ nodeChildren nd, F c := by
     obtain ⟨other, cell, clean, children⟩ := closed u hu
@@ -589,7 +589,7 @@ theorem check_string_literals_rep_frame {s s' : parse.Input} {k : Model.K} {g : 
     (hrep : Rep s k g ctr)
     (hcall : parse.Input.check_string_literals s e = .ok (r, s')) :
     Rep s' k g ctr ∧ s'.t = s.t ∧ s'.env = s.env ∧
-    (r = .Ok () → HostBridge.TermHasStr (fun u => termCell s.t.scope u.val) e →
+    (r = .Ok () → Layered.Check.CTermHasStr (fun u => termCell s.t.scope u.val) e →
       s'.string_package = true) := by
   have ⟨_, _, phys, _, _, caches, _⟩ := hrep
   unfold parse.Input.check_string_literals at hcall
@@ -639,7 +639,7 @@ theorem check_string_literals_flag {s s' : parse.Input} {e : U32}
     (s'.string_package = true → ∀ nm ∈ strLitNames, Spelled s.env nm) ∧
     (s'.string_package = true → StringPackageAdmitted s) ∧
     (s.string_package = true → s'.string_package = true) ∧
-    (r = .Ok () → HostBridge.TermHasStr (fun u => termCell s.t.scope u.val) e →
+    (r = .Ok () → Layered.Check.CTermHasStr (fun u => termCell s.t.scope u.val) e →
       s'.string_package = true) := by
   unfold parse.Input.check_string_literals at hcall
   by_cases hs : s.string_package = true
@@ -1442,32 +1442,6 @@ private theorem queryConeRow {s : parse.Input} {k : Model.K} {g : RepGhost} {en 
     rfl
   · exact queryRowCoupled (s := { s with t := en.t }) (en := en) rfl (denotes.mono grow)
 
-private theorem queryRawNoFree {N : Nat → Option expr_ast.Node} {e : U32} {raw : RawTerm}
-    (den : RawTermDenotes N e raw) (closed : ∀ i, ¬ CTermFrees (fun u => N u.val) e i) :
-    Layered.Nbe.NoFree (fun u => N u.val) e := by
-  induction den with
-  | bound cell => exact .bound cell
-  | free cell => exact (closed _ (.free cell)).elim
-  | sort cell => exact .sort cell
-  | const cell => exact .const cell
-  | app cell _ _ ihF ihA =>
-    exact .app cell (ihF fun i h => closed i (.appL cell h)) (ihA fun i h => closed i (.appR cell h))
-  | lam cell _ _ ihD ihB =>
-    exact .lam cell (ihD fun i h => closed i (.lamDom cell h)) (ihB fun i h => closed i (.lamBody cell h))
-  | pi cell _ _ ihD ihB =>
-    exact .pi cell (ihD fun i h => closed i (.piDom cell h)) (ihB fun i h => closed i (.piBody cell h))
-  | letE cell _ _ _ ihT ihV ihB =>
-    exact .letE cell (ihT fun i h => closed i (.letTy cell h)) (ihV fun i h => closed i (.letVal cell h))
-      (ihB fun i h => closed i (.letBody cell h))
-  | proj cell _ ih => exact .proj cell (ih fun i h => closed i (.projRecv cell h))
-  | natLit cell => exact .nat cell
-  | strLit cell => exact .str cell
-
-private theorem queryClosed_noFree {t : term.Terms} {e : U32} (closed : TermClosed t e) :
-    Layered.Nbe.NoFree (fun u => termCell t.scope u.val) e := by
-  obtain ⟨raw, den, bound⟩ := closed
-  exact queryRawNoFree den ((freeBound_zero_iff_noFrees (fun _ => rfl) den).mp bound)
-
 /-- A declaration in a well-formed engine has closed type, value and rule bodies. -/
 theorem queryRowsNoFree {en : nbe.Engine} {rows : U32 → Option env.Decl}
     (hEnv : EnvOK en.t en.env en.context rows) {h : U32} {d : Layered.Nbe.DeclInfo}
@@ -1477,10 +1451,10 @@ theorem queryRowsNoFree {en : nbe.Engine} {rows : U32 → Option env.Decl}
       (∀ np ni nm nmin rules k ind r', d.kind = .Recursor np ni nm nmin rules k ind →
         r' ∈ rules.val → Layered.Nbe.NoFree (engineWorld en).node r'.rhs) := by
   obtain ⟨raw, hraw, rfl⟩ := engineWorld_decl_some hEnv.table hit
-  exact ⟨queryClosed_noFree (hEnv.tyClosed h raw hraw),
-    fun v hs hk => queryClosed_noFree (hEnv.valueClosed h raw v hs hraw hk),
+  exact ⟨Layered.Check.TermClosed.noFree (hEnv.tyClosed h raw hraw),
+    fun v hs hk => Layered.Check.TermClosed.noFree (hEnv.valueClosed h raw v hs hraw hk),
     fun np ni nm nmin rules k ind r hk hr =>
-      queryClosed_noFree (hEnv.rhsClosed h raw np ni nm nmin rules k ind r hraw hk hr)⟩
+      Layered.Check.TermClosed.noFree (hEnv.rhsClosed h raw np ni nm nmin rules k ind r hraw hk hr)⟩
 
 /-- An engine level read agrees with evaluation over its source arena. -/
 theorem queryLevelsAgree {en : nbe.Engine} {l : U32} {u : Layered.Nbe.Lvl}
@@ -2613,7 +2587,7 @@ private theorem queryConeNative {s : parse.Input} {k : Model.K} {g : RepGhost}
     (keys : NameKeysOK s.env) (rows : QuerySafeRows s k g) (envEq : en.env = s.env)
     (ctx : en.context = synthetic.Context.LIVE) (known : nbe.Known.new en.env en.context = .ok en.known)
     (store : StoreOK en.t.u.levels en.t.scope) (levels : LevelArenaWF en.t.u.levels) (inst : InstOK en.t)
-    (envOK : EnvOK en.t en.env en.context g.rows) (closed : DeclsClosed en.t en.env)
+    (envOK : EnvOK en.t en.env en.context g.rows)
     (hc : PhysWorldCoupled (engineWorld en) (queryGen s keys) (queryDecodeName s) (Model.logical k.entries))
     (pred : P.rows = Model.logical k.entries) (inv : Model.Inv k)
     (spell : ∀ n op, (engineWorld en).natOp n = some op →
@@ -2648,7 +2622,7 @@ private theorem queryConeNative {s : parse.Input} {k : Model.K} {g : RepGhost}
     rw [ctx]
     exact knownResolutions_of_live_known (inp := { s with env := en.env }) liveKnown
   have vf : VerifyPhysOK en.t en.env en.context en.known :=
-    ⟨store, levels, inst, ⟨g.rows, envOK⟩, envEq ▸ keys.tables.2.1.base, kres, closed, declsMapAgree_of_envRows envOK.table⟩
+    ⟨store, levels, inst, ⟨g.rows, envOK⟩, envEq ▸ keys.tables.2.1.base, kres, declsMapAgree_of_envRows envOK.table⟩
   rintro ⟨witness, op, cls, opRead, auth⟩
   obtain ⟨z, resolve⟩ := auth.2.natZero
   have zKnown : en.known.nat_zero = some z :=
@@ -2993,11 +2967,10 @@ theorem _root_.Layered.Check.QueryState.nat {rows : U32 → Option env.Decl} {ev
   exact auth.2.natReservedOK st.env (knownOK_live hK)
 
 private theorem queryPassNative {s : parse.Input} {k : Model.K} {g : RepGhost}
-    {en : nbe.Engine} {P : Model.Pred} {kn : nbe.Known} {t : term.Terms} {st : nbe.Store}
+    {en : nbe.Engine} {P : Model.Pred} {kn : nbe.Known}
     (keys : NameKeysOK s.env) (rows : QuerySafeRows s k g)
     (envEq : en.env = s.env) (ctx : en.context = synthetic.Context.LIVE) (knownEq : en.known = kn)
     (hkn : nbe.Known.new s.env synthetic.Context.LIVE = .ok kn)
-    (state : QueryState g.rows s.env kn t st) (nodes : TermArenasExtend t.scope en.t.scope)
     (store : StoreOK en.t.u.levels en.t.scope) (levels : LevelArenaWF en.t.u.levels) (inst : InstOK en.t)
     (envOK : EnvOK en.t en.env en.context g.rows)
     (coupled : PhysWorldCoupled (engineWorld en) (queryGen s keys) (queryDecodeName s) (Model.logical k.entries))
@@ -3005,9 +2978,8 @@ private theorem queryPassNative {s : parse.Input} {k : Model.K} {g : RepGhost}
     ConeNativeVerified P .id (engineWorld en) (queryGen s keys) (queryDecodeName s)
       (Model.logical k.entries) coupled := by
   have known : nbe.Known.new en.env en.context = .ok en.known := by simpa only [envEq, ctx, knownEq] using hkn
-  have closed : DeclsClosed en.t en.env := envEq.symm ▸ state.closed.grow state.env nodes
   have nameKeys : NameKeysOK en.env := envEq.symm ▸ keys
-  exact queryConeNative keys rows envEq ctx known store levels inst envOK closed coupled pred inv
+  exact queryConeNative keys rows envEq ctx known store levels inst envOK coupled pred inv
     (fun _ _ read _ => engineWorld_natOp_to_opOfSpelling nameKeys read)
 
 /-- Zero-binder `whnf` model soundness from `Check.whnf_zero_of_reduce` semantics. -/
@@ -3058,7 +3030,7 @@ theorem query_answer_whnf_zero_of_sem {s : parse.Input} {k : Model.K} {g : RepGh
     (Model.logical k.entries) coupled.decodeInj params.val ndH false false
   have agrees : Layered.Nbe.WorldAgreesC (engineWorld ck'.en) (queryGen s keys) (fun _ => True) L :=
     queryAgree rows envEq coupled pred hinv
-      (queryPassNative keys rows envEq ctx known hkn hstate nodes store levelWF inst envOK coupled pred hinv)
+      (queryPassNative keys rows envEq ctx known hkn store levelWF inst envOK coupled pred hinv)
   have tree := queryTermTree (en := ck'.en) rfl (hdenE.mono grow)
   have den := queryReadWithProj (ndH := ndH) keys rows envEq coupled pred hinv aligned tree
     (Ξ := .nil) (x := eq.symm ▸ x) (by rwa [tele_nil_cast, expr_cast_cancel eq])
@@ -3131,7 +3103,7 @@ theorem query_answer_whnf_pos_of_sem {s : parse.Input} {k : Model.K} {g : RepGho
     (Model.logical k.entries) coupled.decodeInj params.val ndH false false
   have agrees : Layered.Nbe.WorldAgreesC (engineWorld ck'.en) (queryGen s keys) (fun _ => True) L :=
     queryAgree rows envEq coupled pred hinv
-      (queryPassNative keys rows envEq ctx known hkn hstate nodes store levelWF inst envOK coupled pred hinv)
+      (queryPassNative keys rows envEq ctx known hkn store levelWF inst envOK coupled pred hinv)
   have tree := queryTermTree (en := ck'.en) rfl (hdenE.mono grow)
   obtain ⟨rawBs, rawBody, rawPeel, binderTrees, bodyTree⟩ := queryPeelBinders n.val tree peel
   let ΞH : LocalTele P.ζ params.val.length n.val m := eq.symm ▸ Ξ
@@ -3204,7 +3176,7 @@ theorem query_answer_infer_zero_of_sem {s : parse.Input} {k : Model.K} {g : RepG
     (Model.logical k.entries) coupled.decodeInj params.val ndH false false
   have agrees : Layered.Nbe.WorldAgreesC (engineWorld ck'.en) (queryGen s keys) (fun _ => True) L :=
     queryAgree rows envEq coupled pred hinv
-      (queryPassNative keys rows envEq ctx known hkn hstate nodes store levelWF inst envOK coupled pred hinv)
+      (queryPassNative keys rows envEq ctx known hkn store levelWF inst envOK coupled pred hinv)
   obtain ⟨x, T, u, dx, px, dt, pt, tx, tT, ux, uT⟩ := sound L (agrees.of_sub (fun _ _ => trivial)) rfl rfl
   dsimp only [L, predLogicalWorld] at x T u
   have tree := queryTermTree (en := ck'.en) rfl (hdenE.mono grow)
@@ -3277,7 +3249,7 @@ theorem query_answer_infer_pos_of_sem {s : parse.Input} {k : Model.K} {g : RepGh
     (Model.logical k.entries) coupled.decodeInj params.val ndH false false
   have agrees : Layered.Nbe.WorldAgreesC (engineWorld ck'.en) (queryGen s keys) (fun _ => True) L :=
     queryAgree rows envEq coupled pred hinv
-      (queryPassNative keys rows envEq ctx known hkn hstate nodes store levelWF inst envOK coupled pred hinv)
+      (queryPassNative keys rows envEq ctx known hkn store levelWF inst envOK coupled pred hinv)
   have tree := queryTermTree (en := ck'.en) rfl (hdenE.mono grow)
   obtain ⟨rawBs, rawBody, rawPeel, binderTrees, bodyTree⟩ := queryPeelBinders n.val tree peel
   let ΞH : LocalTele P.ζ params.val.length n.val m := eq.symm ▸ Ξ
@@ -3353,7 +3325,7 @@ theorem query_answer_defeq_true_of_sem {s : parse.Input} {k : Model.K} {g : RepG
     (Model.logical k.entries) coupled.decodeInj params.val ndH false false
   have agrees : Layered.Nbe.WorldAgreesC (engineWorld opened.en) (queryGen s keys) (fun _ => True) L :=
     queryAgree rows envEq coupled pred hinv
-      (queryPassNative keys rows envEq ctx known hkn hstate nodes store levelWF inst envOK coupled pred hinv)
+      (queryPassNative keys rows envEq ctx known hkn store levelWF inst envOK coupled pred hinv)
   have aligned : List.Forall₂ (fun h nm => queryDecodeName s h = some nm) params.val ps :=
     hps.imp (fun _ _ h => queryDecodeName_of h)
   let eq := aligned.length_eq
@@ -6510,6 +6482,510 @@ theorem recursorDeclarationsFrame {ck : check.Checker} {inds : Slice inductive.I
   all_goals rec_terms_return h keeps laws
 
 end RecursorFrames
+
+/-- Both tail exits keep the checker. The early exit carries an error. -/
+theorem checkCtorTailChecker (inds : Slice inductive.Ind) :
+    ∀ (ck : check.Checker) (c : inductive.Ctor) (result : U32) (fields : inductive.Fields) (np : Usize)
+      (reflexive : Bool) (rf opened : alloc.vec.Vec U32) (shapes : alloc.vec.Vec (Option (U32 × Usize)))
+      (values : alloc.vec.Vec U32) (ty : U32) (count idx : Usize) (indices : alloc.vec.Vec U32)
+      (iter : core.slice.iter.Iter U32) (i : inductive.Ind) (s : Slice scope_backend.PackedNode)
+      (s1 : Slice (Array U32 2#usize)) (s2 : Slice env.DeclMeta) (e : env.Environment) (c1 : synthetic.Context)
+      (s3 : Slice scope_backend.PackedNode) (s4 : Slice (Array U32 2#usize)) (s5 : Slice env.DeclMeta)
+      (e1 : env.Environment) (c2 : synthetic.Context) (out : (core.result.Result (Bool × alloc.vec.Vec (Option (U32 × Usize)))
+        (error_ast.Error error.Diagnostic) × check.Checker) ⊕ (Bool × check.Checker)),
+      inductive.check_ctor_loop inds ck c result fields np reflexive rf opened shapes values ty count idx
+        indices iter i s s1 s2 e c1 s3 s4 s5 e1 c2 = .ok out →
+        match out with
+        | .inl (r, ck') => ck' = ck ∧ ∃ err, r = .Err err
+        | .inr (_, ck') => ck' = ck := by
+  partial_induct inductive.check_ctor_loop
+  intro loop ih ck c result fields np reflexive rf opened shapes values ty count idx indices iter i s s1 s2 e c1
+    s3 s4 s5 e1 c2 out call
+  obtain ⟨⟨next, nextIt⟩, _, call⟩ := Leap.Refinement.Fixpoint.bind_eq_ok call
+  obtain ⟨branch, branchCall, call⟩ := Leap.Refinement.Fixpoint.bind_eq_ok call
+  cases branch with
+  | inl result =>
+    cases Result.ok_injective call
+    unwind branchCall
+    all_goals cases Result.ok_injective branchCall
+    all_goals exact ⟨rfl, _, rfl⟩
+  | inr sum =>
+    cases sum with
+    | inl args =>
+      have same : args.1 = ck := by
+        unwind branchCall
+        all_goals cases Result.ok_injective branchCall
+        rfl
+      obtain ⟨nextCk, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _⟩ := args
+      dsimp only at same
+      subst nextCk
+      exact ih _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ call
+    | inr pair =>
+      cases Result.ok_injective call
+      unwind branchCall
+      all_goals cases Result.ok_injective branchCall
+      rfl
+
+/-- Discard the intermediate values of three successful binds, retaining the final call. -/
+theorem bind_drop3 {α₁ α₂ α₃ β : Type} {a : Result α₁}
+    {f₂ : α₁ → Result α₂} {f₃ : α₁ → α₂ → Result α₃}
+    {k : α₁ → α₂ → α₃ → Result β} {v : β}
+    (h : (a >>= fun x₁ => f₂ x₁ >>= fun x₂ => f₃ x₁ x₂ >>= fun x₃ => k x₁ x₂ x₃) = .ok v) :
+    ∃ x₁ x₂ x₃, k x₁ x₂ x₃ = .ok v := by
+  obtain ⟨x₁, -, h⟩ := Leap.Refinement.Fixpoint.bind_eq_ok h
+  obtain ⟨x₂, -, h⟩ := Leap.Refinement.Fixpoint.bind_eq_ok h
+  obtain ⟨x₃, -, h⟩ := Leap.Refinement.Fixpoint.bind_eq_ok h
+  exact ⟨x₁, x₂, x₃, h⟩
+
+private theorem positiveExposeHeadFrame {keeps : term.Terms → term.Terms → Prop}
+    (laws : CheckerTermFrame keeps) {ck ck' : check.Checker} {e : U32} {res : Option U32}
+    (hcall : inductive.expose_head ck e = .ok (res, ck')) :
+    ck' = { ck with en := { ck.en with t := ck'.en.t } } ∧ keeps ck.en.t ck'.en.t := by
+  have noExp : (none, ck) = (res, ck') →
+      ck' = { ck with en := { ck.en with t := ck'.en.t } } ∧ keeps ck.en.t ck'.en.t := by
+    intro h
+    cases (Prod.mk.inj h).2
+    exact ⟨rfl, laws.sameStores rfl rfl⟩
+  unfold inductive.expose_head at hcall
+  obtain ⟨⟨head, args⟩, _, hcall⟩ := bind_eq_ok hcall
+  obtain ⟨store, _, hcall⟩ := bind_eq_ok hcall
+  obtain ⟨view, _, hcall⟩ := bind_eq_ok hcall
+  cases view with
+  | Const nm empty =>
+    obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨o, _, hcall⟩ := bind_eq_ok hcall
+    cases o with
+    | none => exact noExp (Result.ok_injective hcall)
+    | some val =>
+      obtain ⟨d0, _, hcall⟩ := bind_eq_ok hcall
+      cases hkd : d0.kind with
+      | Definition _ _ =>
+        rw [hkd] at hcall
+        obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+        obtain ⟨d1, _, hcall⟩ := bind_eq_ok hcall
+        by_cases h1 : d1.unsafe_ = true
+        · simp only [h1, ↓reduceIte] at hcall
+          exact noExp (Result.ok_injective hcall)
+        · simp only [h1, Bool.false_eq_true, ↓reduceIte] at hcall
+          obtain ⟨d2, _, hcall⟩ := bind_eq_ok hcall
+          by_cases h2 : d2.«partial» = true
+          · simp only [h2, ↓reduceIte] at hcall
+            exact noExp (Result.ok_injective hcall)
+          · simp only [h2, Bool.false_eq_true, ↓reduceIte] at hcall
+            obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+            obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+            split at hcall
+            · exact noExp (Result.ok_injective hcall)
+            · obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+              obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+              obtain ⟨⟨_, mid⟩, hinst, hcall⟩ := bind_eq_ok hcall
+              obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+              obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+              obtain ⟨⟨_, t2⟩, happs, hcall⟩ := bind_eq_ok hcall
+              cases (Prod.mk.inj (Result.ok_injective hcall)).2
+              exact ⟨rfl, laws.trans (laws.instantiate hinst) (recursorAppsFrame laws happs)⟩
+      | _ =>
+        rw [hkd] at hcall
+        exact noExp (Result.ok_injective hcall)
+  | Lam _ _ =>
+    obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨first, _, hcall⟩ := bind_eq_ok hcall
+    cases first with
+    | none => exact noExp (Result.ok_injective hcall)
+    | some _ =>
+      obtain ⟨⟨_, _⟩, hsub, hcall⟩ := bind_eq_ok hcall
+      obtain ⟨⟨_, _⟩, happs, hcall⟩ := bind_eq_ok hcall
+      cases (Prod.mk.inj (Result.ok_injective hcall)).2
+      exact ⟨rfl, laws.trans (termsSubstFrame laws hsub) (recursorAppsFrame laws happs)⟩
+  | Let _ _ _ =>
+    obtain ⟨⟨_, _⟩, hsub, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨⟨_, _⟩, happs, hcall⟩ := bind_eq_ok hcall
+    cases (Prod.mk.inj (Result.ok_injective hcall)).2
+    exact ⟨rfl, laws.trans (termsSubstFrame laws hsub) (recursorAppsFrame laws happs)⟩
+  | _ => exact noExp (Result.ok_injective hcall)
+
+private theorem positiveExposeHeadCtx {keeps : term.Terms → term.Terms → Prop}
+    (laws : CheckerTermFrame keeps) {ck ck' : check.Checker} {e : U32} {res : Option U32}
+    (hcall : inductive.expose_head ck e = .ok (res, ck')) :
+    ck'.en.context = ck.en.context := by
+  have eq := (positiveExposeHeadFrame laws hcall).1
+  rw [eq]
+
+private theorem positiveCheckedCtx {ck ck' : check.Checker} {e : U32} {binder : Option U32}
+    {r : core.result.Result U32 (error_ast.Error error.Diagnostic)}
+    (run : check.Checker.checked_local ck e binder = .ok (r, ck')) :
+    ck'.en.context = ck.en.context := by
+  have h := congrArg NamesKey.context (formerCheckedKey run)
+  simpa [NamesKey.of] using h
+
+private theorem positiveLoopFrame {keeps : term.Terms → term.Terms → Prop}
+    (laws : CheckerTermFrame keeps)
+    (inds : Slice inductive.Ind) (params levels earlier : Slice U32)
+    (arg : U32 × Usize) (names : alloc.vec.Vec U32) :
+    ∀ (ck : check.Checker) (e : U32) (xs : alloc.vec.Vec U32) out,
+      inductive.positive_loop inds params levels earlier ck e xs arg names = .ok out →
+      keeps ck.en.t out.2.en.t ∧ out.2.en.context = ck.en.context := by
+  partial_induct inductive.positive_loop
+  intro loop ih ck e xs out call
+  obtain ⟨occurs, _, call⟩ := bind_eq_ok call
+  obtain ⟨first, select, call⟩ := bind_eq_ok call
+  have firstShape : match first with
+      | .inl _ => True
+      | .inr p => p.2 = ck ∧ p.1 = .Ok none := by
+    split at select
+    · cases Result.ok_injective select; trivial
+    · iterate 2 obtain ⟨_, _, select⟩ := bind_eq_ok select
+      split at select <;> cases Result.ok_injective select <;> first | exact ⟨rfl, rfl⟩ | trivial
+  cases first with
+  | inr out' =>
+    cases Result.ok_injective call
+    obtain ⟨same, _⟩ := firstShape
+    rw [same]
+    exact ⟨laws.refl _, rfl⟩
+  | inl u =>
+    obtain ⟨⟨contractum, mid⟩, expose, call⟩ := bind_eq_ok call
+    have hmidKeep : keeps ck.en.t mid.en.t := (positiveExposeHeadFrame laws expose).2
+    have hmidCtx : mid.en.context = ck.en.context := positiveExposeHeadCtx laws expose
+    obtain ⟨branch, choose, call⟩ := bind_eq_ok call
+    have frame : match branch with
+        | .inl p => keeps mid.en.t p.1.en.t ∧ p.1.en.context = mid.en.context
+        | .inr p => keeps mid.en.t p.2.en.t ∧ p.2.en.context = mid.en.context := by
+      cases contractum with
+      | some head =>
+        obtain ⟨⟨r, budget⟩, _, choose⟩ := bind_eq_ok choose
+        cases r with
+        | Err error =>
+          cases Result.ok_injective choose
+          exact ⟨laws.sameStores rfl rfl, rfl⟩
+        | Ok value =>
+          cases Result.ok_injective choose
+          exact ⟨laws.sameStores rfl rfl, rfl⟩
+      | none =>
+        obtain ⟨store, deref, choose⟩ := bind_eq_ok choose
+        unfold term.Terms.Insts.CoreOpsDerefDerefStorage.deref at deref
+        cases Result.ok_injective deref
+        obtain ⟨view, read, choose⟩ := bind_eq_ok choose
+        by_cases hpi : ∃ a b, view = .Pi a b
+        · obtain ⟨a, b, rfl⟩ := hpi
+          obtain ⟨_, _, choose⟩ := bind_eq_ok choose
+          split at choose
+          · simp only [lift, bind_ok] at choose
+            obtain ⟨_, _, _, choose⟩ := bind_drop3 choose
+            obtain ⟨_, _, _, choose⟩ := bind_drop3 choose
+            obtain ⟨_, _, choose⟩ := bind_eq_ok choose
+            obtain ⟨_, _, choose⟩ := bind_eq_ok choose
+            cases Result.ok_injective choose
+            exact ⟨laws.refl _, rfl⟩
+          · obtain ⟨r, _, choose⟩ := bind_eq_ok choose
+            cases r with
+            | Err error =>
+              cases Result.ok_injective choose
+              exact ⟨laws.refl _, rfl⟩
+            | Ok done =>
+              obtain ⟨⟨domain, ck1⟩, unannotated, choose⟩ := bind_eq_ok choose
+              obtain ⟨⟨localR, ck2⟩, create, choose⟩ := bind_eq_ok choose
+              have kept12 : keeps mid.en.t ck2.en.t :=
+                laws.trans (unannotatedFrame laws unannotated) (checkedLocalFrame laws create)
+              have ctx12 : ck2.en.context = mid.en.context :=
+                (positiveCheckedCtx create).trans (formerStripKey unannotated)
+              cases localR with
+              | Err error =>
+                cases Result.ok_injective choose
+                exact ⟨kept12, ctx12⟩
+              | Ok value =>
+                obtain ⟨_, push, choose⟩ := bind_eq_ok choose
+                obtain ⟨⟨term, store⟩, substitute, choose⟩ := bind_eq_ok choose
+                cases Result.ok_injective choose
+                refine ⟨laws.trans kept12 (termsSubstFrame laws substitute), ?_⟩
+                simpa using ctx12
+        · split at choose
+          · exact (hpi ⟨_, _, rfl⟩).elim
+          obtain ⟨⟨app, after⟩, indApp, choose⟩ := bind_eq_ok choose
+          have hck1 : after = mid := Layered.Check.ind_app_checker (o := app) indApp
+          subst after
+          dsimp! only at choose
+          split at choose
+          · obtain ⟨r, _, choose⟩ := bind_eq_ok choose
+            cases r with
+            | Err error => cases Result.ok_injective choose; exact ⟨laws.refl _, rfl⟩
+            | Ok done => cases Result.ok_injective choose; exact ⟨laws.refl _, rfl⟩
+          · obtain ⟨_, _, choose⟩ := bind_eq_ok choose
+            split at choose
+            · simp only [lift, bind_ok] at choose
+              obtain ⟨_, _, _, choose⟩ := bind_drop3 choose
+              obtain ⟨_, _, _, choose⟩ := bind_drop3 choose
+              obtain ⟨_, _, _, choose⟩ := bind_drop3 choose
+              cases Result.ok_injective choose
+              exact ⟨laws.refl _, rfl⟩
+            · split at choose
+              · simp only [lift, bind_ok] at choose
+                obtain ⟨_, _, _, choose⟩ := bind_drop3 choose
+                obtain ⟨_, _, _, choose⟩ := bind_drop3 choose
+                obtain ⟨_, _, choose⟩ := bind_eq_ok choose
+                obtain ⟨_, _, choose⟩ := bind_eq_ok choose
+                cases Result.ok_injective choose
+                exact ⟨laws.refl _, rfl⟩
+              · obtain ⟨r, _, choose⟩ := bind_eq_ok choose
+                cases r with
+                | Err error =>
+                  cases Result.ok_injective choose
+                  exact ⟨laws.refl _, rfl⟩
+                | Ok done =>
+                  simp only [lift, bind_ok] at choose
+                  obtain ⟨_, _, _, choose⟩ := bind_drop3 choose
+                  obtain ⟨_, _, _, choose⟩ := bind_drop3 choose
+                  obtain ⟨_, _, choose⟩ := bind_eq_ok choose
+                  obtain ⟨_, _, choose⟩ := bind_eq_ok choose
+                  cases Result.ok_injective choose
+                  exact ⟨laws.refl _, rfl⟩
+    cases branch with
+    | inr out' =>
+      cases Result.ok_injective call
+      exact ⟨laws.trans hmidKeep frame.1, frame.2.trans hmidCtx⟩
+    | inl p =>
+      obtain ⟨next, nextExpr, values⟩ := p
+      have total : keeps ck.en.t next.en.t := laws.trans hmidKeep frame.1
+      have totalCtx : next.en.context = ck.en.context := frame.2.trans hmidCtx
+      obtain ⟨tail, tailCtx⟩ := ih next nextExpr values out call
+      exact ⟨laws.trans total tail, tailCtx.trans totalCtx⟩
+
+private theorem positiveFrame {keeps : term.Terms → term.Terms → Prop} (laws : CheckerTermFrame keeps)
+    {ck : check.Checker} {e : U32} {inds : Slice inductive.Ind} {params levels earlier : Slice U32}
+    {xs : alloc.vec.Vec U32} {arg : U32 × Usize} {out}
+    (h : inductive.positive ck e inds params levels earlier xs arg = .ok out) :
+    keeps ck.en.t out.2.en.t ∧ out.2.en.context = ck.en.context := by
+  unfold inductive.positive at h
+  iterate 3 obtain ⟨_, _, h⟩ := bind_eq_ok h
+  exact positiveLoopFrame laws inds params levels earlier arg _ ck e xs out h
+
+section CtorFrames
+variable {keeps : term.Terms → term.Terms → Prop} (laws : CheckerTermFrame keeps)
+
+private theorem ctorIndAppContext {ck : check.Checker} {e : U32} {inds : Slice inductive.Ind}
+    {params levels : Slice U32} {out} (h : inductive.ind_app ck e inds params levels = .ok out) :
+    out.2.en.context = ck.en.context :=
+  congrArg (fun c : check.Checker => c.en.context) (Layered.Check.ind_app_checker (o := out.1) h)
+
+include laws in
+private theorem ctorRecursiveLoop (inds : Slice inductive.Ind) (params levels : Slice U32) :
+    ∀ ck e xs ev ctx out, inductive.recursive_argument_loop inds params levels ck e xs ev ctx = .ok out →
+      keeps ck.en.t out.2.en.t ∧ out.2.en.context = ck.en.context := by
+  partial_induct inductive.recursive_argument_loop
+  intro loop ih ck e xs ev ctx out h
+  let whnf := @ruleWhnfFrame keeps laws
+  let strip := @unannotatedFrame keeps laws
+  let checked := @checkedLocalFrame keeps laws
+  let subst := @termsSubstFrame keeps laws
+  let app := @indAppFrame keeps laws
+  unwind h using [whnf, strip, checked, subst, app, formerWhnfKey, formerStripKey, formerCheckedKey, ctorIndAppContext]
+  all_goals first
+    | (have := ih _ _ _ _ _ _ h; former_finish keeps laws)
+    | (cases Result.ok_injective h; former_finish keeps laws)
+
+include laws in
+private theorem ctorRecursiveFrame {ck : check.Checker} {e : U32} {inds : Slice inductive.Ind}
+    {params levels : Slice U32} {out} (h : inductive.recursive_argument ck e inds params levels = .ok out) :
+    keeps ck.en.t out.2.en.t ∧ out.2.en.context = ck.en.context :=
+  ctorRecursiveLoop laws inds params levels _ _ _ _ _ _ h
+
+variable (binds : CheckerBindFrame keeps)
+
+include laws in
+private theorem ctorParamFrame :
+    ∀ c i s c1 v i1 f s1 s2 v1 s3 b v2 ck count a out,
+      CtorStep.parameter c i s c1 v i1 f s1 s2 v1 s3 b v2 ck count a = .ok out →
+        keeps ck.en.t out.2.1.en.t ∧ out.2.1.en.context = ck.en.context := by
+  intro c i s c1 v i1 f s1 s2 v1 s3 b v2 ck count a out h
+  unfold CtorStep.parameter at h
+  let inferSort := @ruleInferSortFrame keeps laws
+  let defeq := @recursorCheckerDefeqFrame keeps laws
+  unwind h using [inferSort, defeq, formerInferKey, queryDefEqKey]
+  all_goals (cases Result.ok_injective h; former_finish keeps laws)
+
+include laws in
+private theorem ctorShapeFrame :
+    ∀ c i s c1 v i1 f s1 s2 v1 s3 b v2 count a ck out,
+      CtorStep.fieldShape c i s c1 v i1 f s1 s2 v1 s3 b v2 count a ck = .ok out →
+        match out with
+        | .inl (_, _, mid, _) => keeps ck.en.t mid.en.t ∧ mid.en.context = ck.en.context
+        | .inr (_, mid, _) => keeps ck.en.t mid.en.t ∧ mid.en.context = ck.en.context := by
+  intro c i s c1 v i1 f s1 s2 v1 s3 b v2 count a ck out h
+  unfold CtorStep.fieldShape at h
+  let recursive := @ctorRecursiveFrame keeps laws
+  let positive := @positiveFrame keeps laws
+  unwind h using [recursive, positive]
+  all_goals (cases Result.ok_injective h; dsimp only; former_finish keeps laws)
+
+include laws binds in
+private theorem ctorFieldFrame :
+    ∀ c i s c1 v i1 f s1 s2 v1 s3 b v2 ck count a binder out,
+      CtorStep.field c i s c1 v i1 f s1 s2 v1 s3 b v2 ck count a binder = .ok out →
+        keeps ck.en.t out.2.1.en.t ∧ out.2.1.en.context = ck.en.context := by
+  intro c i s c1 v i1 f s1 s2 v1 s3 b v2 ck count a binder out h
+  rw [CtorStep.fieldSplit] at h
+  obtain ⟨⟨r, mid⟩, infer, h⟩ := bind_eq_ok h
+  have pre := ruleInferSortFrame laws infer
+  have key := formerInferKey infer
+  cases r with
+  | Err _ => cases Result.ok_injective h; former_finish keeps laws
+  | Ok _ =>
+    obtain ⟨_, _, h⟩ := bind_eq_ok h
+    obtain ⟨branch, chose, h⟩ := bind_eq_ok h
+    cases branch with
+    | inr _ =>
+      cases Result.ok_injective h
+      unwind chose
+      all_goals cases Result.ok_injective chose
+      former_finish keeps laws
+    | inl _ =>
+      obtain ⟨status, select, h⟩ := bind_eq_ok h
+      have step := ctorShapeFrame laws _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ select
+      cases status with
+      | inr failure =>
+        obtain ⟨_, _, _⟩ := failure
+        cases Result.ok_injective h
+        dsimp only at step
+        former_finish keeps laws
+      | inl success =>
+        obtain ⟨_, _, _, _⟩ := success
+        dsimp only at step
+        iterate 4 obtain ⟨_, _, h⟩ := bind_eq_ok h
+        obtain ⟨⟨_, _⟩, strip, h⟩ := bind_eq_ok h
+        obtain ⟨⟨_, _⟩, localRun, h⟩ := bind_eq_ok h
+        have clean := unannotatedFrame laws strip
+        have ctx := formerStripKey strip
+        have loc := checkerLocalFrame laws localRun
+        have lk := queryCheckerLocalKey localRun
+        let bindStep := @CheckerBindFrame.step keeps binds
+        unwind h using [bindStep, queryBindKey]
+        all_goals (cases Result.ok_injective h; former_finish keeps laws)
+
+include laws binds in
+private theorem ctorCallbackTerms {cap : inductive.check_ctor.closure} {ck : check.Checker}
+    {i : Usize} {a b : U32} {out}
+    (h : inductive.check_ctor.closure.Insts.CoreOpsFunctionFnMutTupleMut13CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic.call_mut
+      cap (ck, i, a, b) = .ok out) :
+    keeps ck.en.t out.2.1.en.t ∧ out.2.1.en.context = ck.en.context := by
+  rw [CtorStep.split] at h
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _⟩ := cap
+  dsimp! only at h
+  split at h
+  · exact ctorParamFrame laws _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h
+  · exact ctorFieldFrame laws binds _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h
+
+include laws binds in
+private theorem ctorTeleTerms :
+    ∀ k0 k1 k2 k3 ck cap xs body out,
+      check.Checker.telescope01check_ctorclosure_loop k0 k1 k2 k3 ck cap xs body = .ok out →
+        keeps ck.en.t out.2.1.en.t ∧ out.2.1.en.context = ck.en.context := by
+  partial_induct check.Checker.telescope01check_ctorclosure_loop
+  intro loop ih k0 k1 k2 k3 ck cap xs body out h
+  obtain ⟨_, _, h⟩ := bind_eq_ok h
+  obtain ⟨view, _, h⟩ := bind_eq_ok h
+  cases view
+  case Pi =>
+    obtain ⟨⟨_, _⟩, sub, h⟩ := bind_eq_ok h
+    obtain ⟨⟨r, mid, _⟩, call, h⟩ := bind_eq_ok h
+    obtain ⟨step, same⟩ := ctorCallbackTerms laws binds call
+    have grow := laws.trans (laws.substMany sub) step
+    cases r with
+    | Err _ => cases Result.ok_injective h; exact ⟨grow, same⟩
+    | Ok value =>
+      cases value with
+      | none =>
+        obtain ⟨⟨_, _⟩, tail, h⟩ := bind_eq_ok h
+        cases Result.ok_injective h
+        exact ⟨laws.trans grow (laws.substMany tail), same⟩
+      | some _ =>
+        obtain ⟨_, _, h⟩ := bind_eq_ok h
+        obtain ⟨rest, ctx⟩ := ih _ _ _ _ _ _ _ _ _ h
+        exact ⟨laws.trans grow rest, ctx.trans same⟩
+  all_goals
+    obtain ⟨⟨_, _⟩, sub, h⟩ := bind_eq_ok h
+    cases Result.ok_injective h
+    exact ⟨laws.substMany sub, rfl⟩
+
+include laws binds in
+private theorem ctorSingleTerms {ck : check.Checker} {c : inductive.Ctor} {inds : Slice inductive.Ind}
+    {params levels names : Slice U32} {res : U32} {fields : inductive.Fields} {out}
+    (h : inductive.check_ctor ck c inds params levels res names fields = .ok out) :
+    keeps ck.en.t out.2.en.t ∧ out.2.en.context = ck.en.context := by
+  unfold inductive.check_ctor at h
+  obtain ⟨_, _, h⟩ := bind_eq_ok h
+  obtain ⟨⟨init, mid⟩, infer, h⟩ := bind_eq_ok h
+  have pre := ruleInferSortFrame laws infer
+  have key := formerInferKey infer
+  cases init with
+  | Err _ => cases Result.ok_injective h; former_finish keeps laws
+  | Ok _ =>
+    obtain ⟨⟨r, opened, _⟩, tele, h⟩ := bind_eq_ok h
+    erw [check.Checker.telescope01check_ctorclosure.eq_def] at tele
+    dsimp! only at tele
+    obtain ⟨⟨_, _, _⟩, body, tele⟩ := bind_eq_ok tele
+    have same := congrArg (fun p => p.2.1) (Result.ok_injective tele)
+    dsimp only at same
+    subst opened
+    obtain ⟨keep, ctx⟩ := ctorTeleTerms laws binds _ _ _ _ _ _ _ _ _ body
+    have frame := laws.trans pre keep
+    have eq := ctx.trans (congrArg NamesKey.context key)
+    cases r with
+    | Err _ => cases Result.ok_injective h; exact ⟨frame, eq⟩
+    | Ok value =>
+      obtain ⟨_, _⟩ := value
+      dsimp! only at h
+      obtain ⟨⟨app, after⟩, read, h⟩ := bind_eq_ok h
+      cases Layered.Check.ind_app_checker read
+      cases app with
+      | none =>
+        simp only [lift, bind_ok] at h
+        iterate 7 obtain ⟨_, _, h⟩ := bind_eq_ok h
+        cases Result.ok_injective h
+        exact ⟨frame, eq⟩
+      | some found =>
+        obtain ⟨_, _⟩ := found
+        dsimp! only at h
+        obtain ⟨_, _, h⟩ := bind_eq_ok h
+        obtain ⟨exit, run, h⟩ := bind_eq_ok h
+        have tail := checkCtorTailChecker inds _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ run
+        cases exit with
+        | inl pair =>
+          obtain ⟨_, _⟩ := pair
+          obtain ⟨rfl, _, rfl⟩ := tail
+          cases Result.ok_injective h
+          exact ⟨frame, eq⟩
+        | inr pair =>
+          obtain ⟨_, _⟩ := pair
+          cases tail
+          cases Result.ok_injective h
+          exact ⟨frame, eq⟩
+
+include laws binds in
+private theorem ctorListTerms (inds : Slice inductive.Ind) (params levels names : Slice U32) (res : U32) (fields : inductive.Fields) :
+    ∀ it ck refl shapes out,
+      inductive.check_ctors_loop inds params levels names it ck res fields refl shapes = .ok out →
+        keeps ck.en.t out.2.en.t ∧ out.2.en.context = ck.en.context := by
+  partial_induct inductive.check_ctors_loop
+  intro loop ih it ck refl shapes out h
+  let single := @ctorSingleTerms keeps laws binds
+  unwind h using [single]
+  all_goals first
+    | (have := ih _ _ _ _ _ h; former_finish keeps laws)
+    | (cases Result.ok_injective h; former_finish keeps laws)
+
+include laws binds in
+/-- Checking constructors in positive or restored mode preserves the term frame and
+the checker context on both verdicts. -/
+theorem checkCtorsFrame {ck : check.Checker} {ctors : Slice inductive.Ctor} {inds : Slice inductive.Ind}
+    {params levels names : Slice U32} {res : U32} {fields : inductive.Fields} {out}
+    (h : inductive.check_ctors ck ctors inds params levels res names fields = .ok out) :
+    keeps ck.en.t out.2.en.t ∧ out.2.en.context = ck.en.context := by
+  unfold inductive.check_ctors at h
+  obtain ⟨_, _, h⟩ := bind_eq_ok h
+  exact ctorListTerms laws binds inds params levels names res fields _ _ _ _ _ h
+
+end CtorFrames
 
 /-- Recursor generation preserves the leases and backing of the checker term store. -/
 theorem recursorDeclarationsBacking {ck : check.Checker} {inds : Slice inductive.Ind}

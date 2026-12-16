@@ -571,8 +571,8 @@ def opOfSpelling (ev : env.Environment) (n : U32) (op : native.Op) : Prop :=
   ∃ s : String, native.spelling ev n = Result.ok s ∧ native.Op.of (toStr s) = Result.ok (some op)
 
 /-- Physical preconditions on `(t, ev, ctx, kn)` for `native.verify` and `Engine.without_native`:
-the exact physical invariants already carried by `NativeMatch.run` (`StoreOK`, `LevelArenaWF`,
-`InstOK`, `EnvOK`, `FlatBaseOK` on `ev.name_keys.base`, `KnownResolutions`, `DeclsClosed`). -/
+the physical invariants carried by `NativeMatch.run` (`StoreOK`, `LevelArenaWF`,
+`InstOK`, `EnvOK`, `FlatBaseOK` on `ev.name_keys.base`, `KnownResolutions`, `DeclsMapAgree`). -/
 structure VerifyPhysOK (t : term.Terms) (ev : env.Environment)
     (ctx : synthetic.Context) (kn : nbe.Known) : Prop where
   storeOK : Layered.Terms.StoreOK t.u.levels t.scope
@@ -581,7 +581,6 @@ structure VerifyPhysOK (t : term.Terms) (ev : env.Environment)
   envOK : ∃ rows, Layered.Check.EnvOK t ev ctx rows
   nameKeysFlat : FlatBaseOK env.NameKey.Insts.Leap_kernelStoragePageRecord ev.name_keys.base
   knownRes : Layered.Check.KnownResolutions ev ctx kn
-  declsClosed : Layered.Check.DeclsClosed t ev
   declsMap : DeclsMapAgree ev
 
 private theorem native_spelling_srcP {ev : env.Environment} {n : U32} {out : String}
@@ -2522,7 +2521,6 @@ finish_proof native_verify_rank := by
       envOK := ⟨rowsEnd, henv'⟩
       nameKeysFlat := hpEnd.nameKeysFlat
       knownRes := hpEnd.knownRes
-      declsClosed := hpEnd.declsClosed.of_cells hnTail
       declsMap := hpEnd.declsMap }
   have hnFinal : termCell t'.scope = termCell t.scope := hnTail.trans hnEnd
   have hlFinal : arenaCell t'.u.levels = arenaCell t.u.levels := hlTail.trans hlEnd
@@ -4212,7 +4210,7 @@ private theorem nativeMatch_verifiedClosed_aux {t₀ : term.Terms} {ev₀ : env.
     let M_c := Layered.Check.maskWorld W_c S_drop
     have hmap₀ : DeclsMapAgree ev₀ := declsMapAgree_of_envRows he₀.table
     have hphys₀ : VerifyPhysOK t₀ ev₀ ctx₀ kn₀ :=
-      ⟨hs₀, hl₀, hi₀, ⟨rows₀, he₀⟩, hk₀, hres₀, hcl₀, hmap₀⟩
+      ⟨hs₀, hl₀, hi₀, ⟨rows₀, he₀⟩, hk₀, hres₀, hmap₀⟩
     obtain ⟨kn₀', nat₀, zero₀, succ₀, hkn₀', hnat₀, hzero₀, hsucc₀⟩ :=
       Layered.Check.nativeVerify_knownNatP he₀.nameMapFlat hrun₀.legal hrun₀.returns
     have hkn₀Eq : kn₀' = kn₀ := Result.ok_injective (hkn₀'.symm.trans hkn₀)

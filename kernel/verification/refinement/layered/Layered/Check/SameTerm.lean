@@ -104,21 +104,4 @@ theorem seen_contains {seen : std.collections.hash.set.HashSet (U32 × U32) rust
   simp only [id_eq, decide_eq_true_eq] at hpe
   exact List.mem_map.mpr ⟨p, hp, hpe⟩
 
-/-- Every pair of the seen set reads to the same raw term on both sides. -/
-def SameSeen (N : Nat → Option expr_ast.Node)
-    (seen : std.collections.hash.set.HashSet (U32 × U32) rustc_hash.FxBuildHasher alloc.alloc.Global) : Prop :=
-  ∀ k, SetMem seen k → ∀ ra rb, RawTermDenotes N k.1 ra → RawTermDenotes N k.2 rb → ra = rb
-
-/-- `inductive::same_term` (`inductive.rs:120-145`): `true` means the two handles read to the same raw
-term, and the seen set keeps only such pairs. -/
-theorem same_term_ok (t : term.Terms) :
-    ∀ (a b : U32) seen out, inductive.same_term t a b seen = Result.ok out →
-      TermStoreWF t.scope → SameSeen (termCell t.scope) seen →
-      SameSeen (termCell t.scope) out.2 ∧
-        (out.1 = true → ∀ ra rb, RawTermDenotes (termCell t.scope) a ra →
-          RawTermDenotes (termCell t.scope) b rb → ra = rb) := by
-  sorry
-
-#print axioms same_term_ok
-
 end Layered.Check

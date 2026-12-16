@@ -27,11 +27,8 @@ public import SessionTheory.ArmKinds
 public import SessionTheory.QuotSig
 public import SessionTheory.ArmQuot
 public import SessionTheory.Arms
-public import SessionTheory.Inversion
 public import SessionTheory.Inductive.FamAxBridge
 public import SessionTheory.Inductive.Evidence
-public import SessionTheory.Inductive.Syntax
-public import SessionTheory.Inductive.Generate
 
 public import SessionTheory.Inductive.Presentation
 public import SessionTheory.Inductive.PresentedRule
@@ -39,10 +36,6 @@ public import SessionTheory.Inductive.Certified
 public import SessionTheory.Inductive.SubmittedAt
 public import SessionTheory.Inductive.GeneratedAt
 public import SessionTheory.Inductive.StepC
-public import SessionTheory.Inductive.TreeReads
-public import SessionTheory.Inductive.BlockSyntax
-public import SessionTheory.Inductive.Tables
-public import SessionTheory.Inductive.Checked
 public import SessionTheory.Inductive.Coherence
 public import SessionTheory.Decoded
 public import SessionTheory.RawTrees

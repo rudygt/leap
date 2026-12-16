@@ -905,10 +905,5 @@ theorem minor_premises_ok {G : Ghost} {Δ : Ctx} {ck ck' : check.Checker} {ctors
   simp [alloc.vec.Vec.new] at hms has
   exact ⟨G', hq, hgR, hstR, by rw [hms, has, hl], opens, by rw [hms, hlo], by rw [hms, has]; exact hc, hopw, hopf, Mq,
     by rw [hms]; exact hMq, hMqo, hMqf⟩
-#print axioms minor_premise_loop_ok
-#print axioms minor_premise_ok
-#print axioms minor_premises_ok
-#print axioms app_post
-#print axioms minor_premise_loop_err
 
 end Layered.Check

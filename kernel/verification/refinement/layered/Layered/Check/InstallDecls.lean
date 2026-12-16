@@ -3,7 +3,6 @@ import Layered.Check.Instantiate
 import Layered.Check.DeclInsertDeps
 import Layered.Check.DepForLiterals
 import Layered.Check.InstallUninterpreted
-import Layered.Check.NdjsonInductive
 import Layered.Session.Declare
 import LeapRefinement.Models.Host
 import LeapRefinement.Host.DiagnosticMapErr

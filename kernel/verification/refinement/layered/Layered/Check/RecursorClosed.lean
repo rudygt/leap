@@ -466,6 +466,5 @@ theorem recursor_rows_closed {W : World} {T : LocalTable} {Δ : Ctx} {en : nbe.E
     obtain ⟨q, hq, rfl⟩ := freeIn_frees hy hj
     exact ⟨q, hq, rfl⟩
 
-#print axioms recursor_rows_closed
 
 end Layered.Check

@@ -64,6 +64,5 @@ theorem terms_import_node_store_ok {t t' : term.Terms} {n : expr_ast.Node} {i : 
   rw [hu]
   exact (storage_node_store_ok hok (fun hfl => parameters_false (hfl ▸ hleaf)) hin hc).1
 
-#print axioms terms_import_node_store_ok
 
 end Layered.Terms

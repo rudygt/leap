@@ -6933,7 +6933,8 @@ private theorem sortType_eq_nestedTarget_sortExpr_cv {P : Pred} {b : BlockDecl} 
     change Expr.ind _ _ _ _ _ = Expr.ind _ _ _ _ _
     congr 1
 
-private theorem localMapT_liftN_cv {m₁ m₂ d : Nat} {xs₁ xs₂ extra : List Nat} {r : Ren m₁ m₂}
+/-- Appending the same fresh identifiers lifts a renaming of local maps. -/
+theorem localMapT_liftN {m₁ m₂ d : Nat} {xs₁ xs₂ extra : List Nat} {r : Ren m₁ m₂}
     (h1 : xs₁.length = m₁) (h2 : xs₂.length = m₂) (hex : extra.length = d)
     (hnd₁ : (xs₁ ++ extra).Nodup) (hnd₂ : (xs₂ ++ extra).Nodup)
     (hbase : ∀ y v, localMapT xs₁ m₁ y = some v → localMapT xs₂ m₂ y = some (r v)) :
@@ -7877,7 +7878,7 @@ resume_proof aux_ordChild_parts := by
       rw [htake_eq]
       exact ctx_renameN_wf_cv hΓ_def_wf hι_wf
         ((teleWF_take_cv hΔ_col_wf d hd).map (baseToDefAux P b syn bev))
-    have hmap_lift := localMapT_liftN_cv
+    have hmap_lift := localMapT_liftN
       (m₁ := bev.fe.np + (ev.ordBefore (ordCut bev a c f.val (Nat.le_of_lt f.isLt))).length)
       (m₂ := bev.fe.np + f.val) (d := d)
       (xs₁ := syn.P.map Prod.fst ++ ordIdsBefore bev j c_aux (ordCut bev a c f.val (Nat.le_of_lt f.isLt)))
@@ -12826,7 +12827,7 @@ resume_proof aux_recField_lift_b_cv := by
   revert padIds_b hE_def hwf_src hwf_d hr2 hty2 hfrLen hex hnd_ex hnd_src ht_cl
 
 finish_proof aux_recField_lift_b_cv := by
-  have hmap_lift := localMapT_liftN_cv
+  have hmap_lift := localMapT_liftN
     (m₁ := bev.fe.np + (ev.ordBefore (ordCut bev a c k_K hk_K)).length)
     (m₂ := bev.fe.np + nOrd) (d := d)
     (xs₁ := syn.P.map Prod.fst ++ ordIdsBefore bev j c_aux (ordCut bev a c k_K hk_K))

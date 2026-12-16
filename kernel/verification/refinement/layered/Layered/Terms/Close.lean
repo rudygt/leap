@@ -444,6 +444,5 @@ theorem close_atom_ok (target v : U32) :
           rw [hc3, hraw'.functional hraw]
           exact hr2
 
-#print axioms close_atom_ok
 
 end Layered.Terms

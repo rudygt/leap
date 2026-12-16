@@ -584,5 +584,3 @@ theorem engine_whnf_terms_frame {input output : nbe.Engine} {value : nbe.V}
 
 end Layered.Check
 
-#print axioms Layered.Check.engine_infer_terms_frame
-#print axioms Layered.Check.engine_whnf_terms_frame

@@ -1102,6 +1102,5 @@ theorem restore_recursors_ok {nst : inductive.Nested} {inp inp' : parse.Input}
   refine ⟨he, hg.termsGrow, fun d hd => ?_⟩
   exact hv _ rfl d hd
 
-#print axioms restore_recursors_ok
 
 end Layered.Check

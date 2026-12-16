@@ -105,6 +105,5 @@ theorem abstract_free_ok {t t' : term.Terms} {e var depth r : U32} (hok : StoreO
       cases Result.ok_injective hi
       exact ⟨hst, hx1.trans hxs, hu1, fun raw hraw => hres _ rfl raw (hraw.mono hx1.cells)⟩
 
-#print axioms abstract_free_ok
 
 end Layered.Terms

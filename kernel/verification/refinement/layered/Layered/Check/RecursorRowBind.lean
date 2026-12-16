@@ -72,7 +72,6 @@ theorem recr_allLevels {ζ : Sigs} {E : Env ζ} {ι : IndSig} {η : Head ζ (.in
   rw [HeadSpec.type_instL]
   exact TypeEqR.instLevel lsFun hTE
 
-#print axioms recr_allLevels
 
 /-- A recursor row type's facts: the row type reads as a closed type, and at every level instance the public recursor
 head is well formed with its type convertible to the instantiated reading. -/
@@ -180,7 +179,6 @@ theorem recrRowType_core {L : LogicalWorld} {gs : Option inductive.Gadgets}
   obtain ⟨u, hu₀⟩ := hTE.right
   exact ⟨ty₀, u, hD, hP, hu₀, recr_allLevels (.inl s) dec hpsLen hwf hTE⟩
 
-#print axioms recrRowType_core
 
 /-- **No minor premises.** A block without constructors has an empty minor premise group: its stack and telescope
 are unchanged and the public case binders are empty. -/
@@ -218,7 +216,6 @@ theorem minors_nil {L : LogicalWorld} {ι : IndSig} {η : Head L.ζ (.inductive 
   rw [ctxRecast_append_ofTypes_zero hnc _ _ hm2]
   exact hctx
 
-#print axioms minors_nil
 
 /-- **A family's row facts from its motive certificate.** The `MotiveCert` walk of a family, its `InfoIn` locals
 `iq`, and the family former's facts in `L` (whose nodes extend the certificate's arena) give `FamilyRowFacts`. -/
@@ -266,7 +263,6 @@ theorem familyRowFacts_of_cert {L : LogicalWorld} {gs : Option inductive.Gadgets
   · rw [← hmajq]
   · rw [← hmotq, ← hmajq]
 
-#print axioms familyRowFacts_of_cert
 
 /-- `ExprProjTeleOK` survives instantiating the levels of the reading. -/
 theorem exprProjTeleOK_instL {ζ : Sigs} {E : Env ζ} {pre : punitEnv.as ⟶ E.as} {B : BindingTable E pre}
@@ -292,7 +288,6 @@ theorem exprProjTeleOK_instL {ζ : Sigs} {E : Env ζ} {pre : punitEnv.as ⟶ E.a
       obtain ⟨vj, hg⟩ := hpp j hjf hjt hused
       exact ⟨vj{σ}, hg.instL σ⟩)
 
-#print axioms exprProjTeleOK_instL
 
 /-- Every level a read raw term mentions denotes a universe. -/
 theorem levelsOK_of_exprDenotes {ζ : Sigs} {E : Env ζ} {K : HeadRuleSet ζ} {pre : punitEnv.as ⟶ E.as}
@@ -359,7 +354,6 @@ theorem levelsOK_of_exprDenotes {ζ : Sigs} {E : Env ζ} {K : HeadRuleSet ζ} {p
       exact this
     | _ => simp_all
 
-#print axioms levelsOK_of_exprDenotes
 
 theorem cast_map_instL {ζ₀ ζ₁ : Sigs} {ℓa ℓb ℓ : Nat} (h : ℓa = ℓb) (X : Expr ζ₀ ℓa 0) (pre : ζ₀ ⟶ ζ₁)
     (σ : Param ℓb → Level ℓ) :
@@ -431,7 +425,6 @@ theorem formerFacts_L1 {ζ₀ : Sigs} {E₀ : Env ζ₀} {ι : IndSig} {I : Indu
     rw [hc] at hinst
     exact hinst.symm
 
-#print axioms formerFacts_L1
 
 /-- The block's level parameters read, over the recursor's universe parameters, as the recursor's own levels. -/
 theorem levels_univDenotes {ι : IndSig} {LvOut : Nat → Option level_ast.Univ} {ps0 ps1 : List U32}
@@ -455,7 +448,6 @@ theorem levels_univDenotes {ι : IndSig} {LvOut : Nat → Option level_ast.Univ}
   · refine ⟨_, .param (i := ⟨j + 1, by simp; omega⟩) hc (by simp), ?_⟩
     simp [recLsGen, hop]; rfl
 
-#print axioms levels_univDenotes
 
 /-- The elimination level reads as the recursor's own elimination level. -/
 theorem elim_univDenotes {LvOut : Nat → Option level_ast.Univ} {ps0 ps1 : List U32} (hnd1 : ps1.Nodup)
@@ -470,7 +462,6 @@ theorem elim_univDenotes {LvOut : Nat → Option level_ast.Univ} {ps0 ps1 : List
   · refine ⟨_, .param (i := ⟨0, by simp⟩) hp rfl, ?_⟩
     simp [recLGen, hop]; rfl
 
-#print axioms elim_univDenotes
 
 /-- The minor premise group obligation: the minor premise locals read stacked on the parameters and motives as a
 telescope entrywise convertible to the public case binders. -/
@@ -656,7 +647,6 @@ theorem recrRowBind_parts {ζ₀ : Sigs} {E₀ : Env ζ₀} {ι : IndSig} {I : I
     ps0 ps1 hnd0 hnd1 hnl hcase hpsLen gs hG hAllow hsrc hmatch inds hnsorts hni hFam0 pqs hlenP hLit hres
     W T Δ en hxN levels elim infos hinfos Is hIs hMC hII hpw h0s e0 hpeel0 params hVarP hlv helim Miv hndAll hMinors e he
 
-#print axioms recrRowBind_parts
 
 theorem subperm_nodup {α : Type} {l₁ l₂ : List α} (h : l₁.Subperm l₂) (h₂ : l₂.Nodup) : l₁.Nodup := by
   obtain ⟨l, hp, hsl⟩ := h
@@ -699,7 +689,6 @@ theorem hndAll_of_pairwise (Pv Miv : List (U32 × RawTerm))
       (List.Sublist.append (List.Sublist.refl _) (map_motive_sublist_flatMap C))
   exact (hperm.map _).nodup_iff.mpr (hB.sublist (hsl.map _))
 
-#print axioms hndAll_of_pairwise
 
 /-- The minor premise locals are the last locals each minor premise opens. -/
 theorem miv_sublist_opens {N : scope_backend.Storage} {locals : alloc.vec.Vec (U32 × Option U32)}
@@ -731,7 +720,6 @@ theorem miv_sublist_opens {N : scope_backend.Storage} {locals : alloc.vec.Vec (U
           rw [hop', hzq]
           simp [minorOpened]
 
-#print axioms miv_sublist_opens
 
 /-- A family's own locals come after the parameters, among the locals the recursor declarations open in order. -/
 theorem family_sublist_flatMap (iq : List (U32 × RawTerm) × (U32 × RawTerm) × (U32 × RawTerm)) :

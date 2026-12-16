@@ -5552,15 +5552,5 @@ theorem quot_footprint_witness :
 
 end QuotWitness
 
-#print axioms model_of_preModeledOn
-#print axioms preModeledOn_of_entriesCovered
-#print axioms footprint_relative_soundness_and_consistency
-#print axioms footprint_relative_soundness_from_empty
-#print axioms SorryAxWitness.witness_preErasureClosed
-#print axioms SorryAxWitness.sorryAx_footprint_witness
-#print axioms StringOfListWitness.str_preErasureClosed
-#print axioms StringOfListWitness.stringOfList_footprint_witness
-#print axioms QuotWitness.quot_preErasureClosed
-#print axioms QuotWitness.quot_footprint_witness
 
 end Layered.Check

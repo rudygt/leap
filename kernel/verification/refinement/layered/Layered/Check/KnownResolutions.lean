@@ -168,9 +168,6 @@ theorem refresh_context_fields {inp out : parse.Input} {force : Bool}
   obtain ⟨fields, key, progress⟩ := refresh_context_progress h
   exact ⟨fields, key cached, progress⟩
 
-#print axioms refresh_context_fields
-#print axioms knownResolutions_of_captured_key
-#print axioms knownResolutions_of_live_known
 
 theorem KnownResolutions.knownOK {ev : env.Environment} {ctx : synthetic.Context} {kn : nbe.Known}
     (h : KnownResolutions ev ctx kn) : KnownOK ev ctx kn := by

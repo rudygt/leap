@@ -876,21 +876,5 @@ theorem declStream_consistent {S₀ S₁ : CheckedWorld} (tr : DeclStream S₀ S
   have hms := Metalean.model_sound S₁.L.hE m
   exact ⟨hW₁, hms.1, hms.2.1⟩
 
-#print axioms propProjMotiveOK_init
-#print axioms propProjMotiveOK_empty
-#print axioms initWorld_worldAgreesC
-#print axioms emptyWorld_worldAgreesC
-#print axioms punit_model_sound
-#print axioms const_decl_step_axiom_sound
-#print axioms const_decl_step_opaque_sound
-#print axioms const_decl_step_def_sound
-#print axioms quot_decl_step_type_sound
-#print axioms quot_decl_step_member_sound
-#print axioms inductive_block_step_sound
-#print axioms DeclStream.prefix_eq
-#print axioms DeclStream.forallEnv_of_allStepOK
-#print axioms declStream_worldAgreesC
-#print axioms declStream_classical_model_exists
-#print axioms declStream_consistent
 
 end Layered.Check

@@ -631,6 +631,5 @@ theorem generate_nested_nested_ok
     hd0, hc0, hn0, hm0, hk0, hi0env, hentry, hgenerate, scope7, growL7, _, subOut, envOut, growOut, resOut,
     namesOut, tablesOut, compactOut, storeOut⟩
 
-#print axioms generate_nested_nested_ok
 
 end Layered.Check

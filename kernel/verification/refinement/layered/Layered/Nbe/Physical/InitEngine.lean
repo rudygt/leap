@@ -1269,7 +1269,6 @@ theorem Inv.toStoreInv {W : World} {G : Ghost} {Δ : Ctx} {en : nbe.Engine} (h :
   lastScopeValid := h.extra.scopeStore.lastScopeValid
   localsContextBound := h.extra.scopeStore.localsContextBound
 
-#print axioms Inv.toStoreInv
 
 /-- `nbe.Engine.new` preserves the underlying store's `generation` tag verbatim. -/
 theorem engine_new_same_generation
@@ -1423,13 +1422,5 @@ theorem engine_new_for_context_inv {W : World} {G : Ghost}
     (engine_new_same_generation hnew).trans hgen2
   exact ⟨G', _, hinv, hsinv', hcur, hgenEn, rfl, rfl, rfl, rfl, rfl, hlocNone, hd0⟩
 
-#print axioms universes_default_wf
-#print axioms store_default_inv
-#print axioms store_for_context_inv
-#print axioms store_new_local_context_inv
-#print axioms engine_new_same_generation
-#print axioms engine_new_of_store_inv
-#print axioms engine_new_default_inv
-#print axioms engine_new_for_context_inv
 
 end Layered.Nbe.Physical

@@ -245,6 +245,5 @@ theorem fingerprint_of_preInput {inp inp' : parse.Input} {k : Nat} (hv : ViewsId
     ∀ fp, r = .Ok fp → preInputFingerprint inp e fp := fun fp hr =>
   exprFp_spec hv (((fingerprint_of_valid h).2 hwfN valid).2 fp hr).2
 
-#print axioms fingerprint_of_preInput
 
 end Layered.Session

@@ -516,6 +516,5 @@ theorem positive_ok {rows : U32 → Option env.Decl}
     params levels earlier argument names hnv ck e xs r ck' h o hro rfl rfl hok hlw hinst hE (TermArenasExtend.refl _)
     G Δ hinv ho raw hr
   exact ⟨hInv, hst, names, hnv, hout⟩
-#print axioms positive_ok
 
 end Layered.Check

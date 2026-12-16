@@ -526,7 +526,6 @@ theorem validate_all_dep_marks {inp inp' : parse.Input} {rows : U32 → Option e
   exact ⟨hdc', fun a hwa hxa hroots hm => hmk a hwa hxa
     (fun n hn => hroots n ((KernelModel.setOrder_perm used).mem_iff.mp hn)) hm⟩
 
-#print axioms validate_all_dep_marks
 
 
 /-- `inductive::validate_all` (`inductive.rs:820-836`) keeps the dependency table in use closed, the recording mode,
@@ -544,7 +543,6 @@ theorem validate_all_frame {inp inp' : parse.Input} {rows : U32 → Option env.D
   obtain ⟨⟨hr, hg⟩, hdc', -⟩ := validate_all_loop_deps _ _ _ h rfl hrows hok hlw hinst hdc
   exact ⟨hdc', hr, hg⟩
 
-#print axioms validate_all_frame
 
 theorem foldl_update_isSome {α : Type} (key : α → U32) (val : α → env.Decl) {R : U32 → Option env.Decl}
     (ds : List α) {n : U32} (h : ∃ d, R n = some d) :
@@ -601,11 +599,5 @@ theorem DepFields.marksBelow {a b : parse.Input} {N : Nat} (hd : DepFields a b) 
   rw [hd.2.1, hd.2.2.1, hd.2.2.2] at hu
   exact hu)
 
-#print axioms declared_of_rows
-#print axioms validate_all_deps
-#print axioms validate_all_loop_deps
-#print axioms DepClosed.grow
-#print axioms constReach_of_constIn
-#print axioms validate_rules_deps
 
 end Layered.Check

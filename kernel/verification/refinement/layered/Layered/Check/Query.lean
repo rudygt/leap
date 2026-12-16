@@ -105,7 +105,6 @@ theorem open_zero {ck ck' : check.Checker} {es : Slice U32} {n : Usize}
   obtain ⟨hr, rfl⟩ := Prod.mk.inj hout
   exact ⟨bodies', hr, by simpa [alloc.vec.Vec.new] using hval, rfl⟩
 
-#print axioms open_zero
 
 theorem vec_index_usize_val {α : Type} {v : alloc.vec.Vec α} {i : Usize} {x : α}
     (h : alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice α) v i = Result.ok x) :
@@ -186,7 +185,6 @@ theorem query_checker_ok {rows : U32 → Option env.Decl} {ev : env.Environment}
     by rw [heenv, hectx, hkn]; exact hKO, fun n hn => by rw [hWo] at hn ⊢; exact hNat n hn⟩,
     hWo, hsinv', het, heenv, hectx, hkn, hloc, hvv, rfl, rfl, rfl⟩
 
-#print axioms query_checker_ok
 
 /-! ### Opening binders -/
 
@@ -302,7 +300,6 @@ theorem open_loop0_loop0_ok (n q : Usize) :
     rw [this]
     exact .done
 
-#print axioms open_loop0_loop0_ok
 
 /-- `open` over the operands from the `q`-th on (`parse/query.rs:105-135`): each operand's binders are
 peeled, its body has the opened locals substituted for its bound variables and is collected. -/
@@ -361,7 +358,6 @@ theorem open_ok {ck ck' : check.Checker} {es : Slice U32} {n : Usize} {ls bs : a
   cases Result.ok_injective hen
   simpa using open_loop0_ok n _ _ _ _ _ h2 _ _ _ rfl
 
-#print axioms open_ok
 
 theorem rtd_lam_of_cell {nodes : Nat → Option expr_ast.Node} {e t b : U32} {te : RawTerm}
     (hc : nodes e.val = some (.Lam t b)) (h : RawTermDenotes nodes e te) :
@@ -443,7 +439,6 @@ theorem openSteps_post {rows : U32 → Option env.Decl} {G : Ghost} {Δ : Ctx} {
     obtain ⟨rt, rv, rb, rfl, -, -, hb⟩ := rtd_let_of_cell hcell hte
     exact ih hinv ho hb hls hlne
 
-#print axioms openSteps_post
 
 open Layered.Nbe Layered.Nbe.Physical in
 /-- `open` over the operands keeps the checker invariants and gives every collected body and every
@@ -478,7 +473,6 @@ theorem openRun_post {rows : U32 → Option env.Decl} {G : Ghost} {Δ : Ctx}
       (by rw [hbs1]; exact forall2_snoc (hbs.imp fun _ _ h => h.mono hx.cells) hr) hl1
     exact ⟨hp1.trans (hq.trans hpost), by rw [hg, ← hg1], fs', gs', hfs', hgs'⟩
 
-#print axioms openRun_post
 
 /-- One binder opened by `open`'s first operand: the local's recorded type, and value for a let, is
 the binder's type, and value, with the arguments `args` substituted for its bound variables. -/
@@ -573,7 +567,6 @@ theorem openSteps_later {q : Usize} {c c' : check.Checker} {ls ls' : alloc.vec.V
     obtain ⟨rfl, rfl, bs, hb⟩ := ih hwf
     exact ⟨rfl, rfl, _, peelWrittenBinders_let hc hb⟩
 
-#print axioms openSteps_later
 
 open Layered.Nbe Layered.Nbe.Physical in
 /-- On the first operand `open` peels the written binders and opens one local per binder, in order,
@@ -810,7 +803,6 @@ theorem OpenRun.count_lt {rows : U32 → Option env.Decl} {G : Ghost} {Δ : Ctx}
     have := chain_length_lt hden hpw
     omega
 
-#print axioms openSteps_first
 
 /-! ### Reading opened bodies -/
 
@@ -1275,7 +1267,6 @@ theorem openedTele_sound {W : Nbe.World} {g : GenContextC} {T : LocalTable} {Δ 
           (by simpa using maxBound_substBlock_free ids' rv 0 (by have := exprDenotes_maxBound hdenV hrv; omega))
           (Nat.zero_le j), k, m, Ξ, _, Ξ.letSubst, V, A.subst Ξ.letSubst, hEnv, hFree, hdenV', hptV', hV⟩
 
-#print axioms openedTele_sound
 
 
 end

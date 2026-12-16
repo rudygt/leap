@@ -111,7 +111,6 @@ theorem exprProjTeleOK_rename {ζ : Sigs} {E : Env ζ} {pre : Metalean.Checker.V
       cases hr₁ with
       | proj hc₁ hs₁ => exact .proj hc₁ hres hco hdec huniq hlt hfi (ihs _ _ _ hs₁ hs hms) hpt
 
-#print axioms exprProjTeleOK_rename
 
 /-- The positional renaming between two parameter lists of the same length. -/
 def posRename {n m : Nat} (h : n = m) : Param n → Level m := fun j => Level.param (Fin.cast h j)
@@ -180,6 +179,5 @@ theorem rowReadsAsC_supplied {L : LogicalWorld} {d_g d_s : DeclInfo} {occ : Occu
         | (funext i; split <;> simp [posRename])
         | (split <;> simp [posRename])
 
-#print axioms rowReadsAsC_supplied
 
 end Layered.Check

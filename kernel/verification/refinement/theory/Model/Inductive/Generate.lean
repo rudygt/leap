@@ -8,7 +8,7 @@ public import Model.Inductive.Syntax
 `ExposeStepT`, `OpenTermH.Simple`, `OpenTermH.isWhnfShape`, `FormerOpensT`, `memberHeadT`,
 `totalCtorsT`, `GenerateViewsT`, `ScopedG`, `BinderScopeG`, `genBinderIdsG`, `GenInputWFT`,
 `instLamsT`, `restoreExprT`, `openBindersT`, `restoreBindersT`, `RestoreViewsT`, `auxTemplate`,
-`RestoreMaps`, `restoreMaps`, `GenSortOfT`, `recShapeT`, `GenCtorOfT`, `Term.HasConst`,
+`RestoreMaps`, `restoreMaps`, `GenSortOfT`, `recShapeT`, `GenCtorOfT`, `Term.HasConst`, `GenTerm.HasConst`,
 `InstalledPackageT`, `famHead`, `recHead`, `ctorHead`, and `GenRestoreOK`.
 -/
 
@@ -340,6 +340,37 @@ def Term.HasConst (n : Name) (ls : List ULevel) : Term → Prop
   | .letE t v b => t.HasConst n ls ∨ v.HasConst n ls ∨ b.HasConst n ls
   | .proj _ _ s => s.HasConst n ls
   | .bound _ | .free _ | .natLit _ | .strLit _ | .sort _ => False
+
+/-- A constant occurrence retains its generated head until restoration assigns names. -/
+def GenTerm.HasConst (h : GenHead) (ls : List ULevel) : GenTerm → Prop
+  | .const h' ls' => h' = h ∧ ls' = ls
+  | .app f a => GenTerm.HasConst h ls f ∨ GenTerm.HasConst h ls a
+  | .lam t b | .pi t b => GenTerm.HasConst h ls t ∨ GenTerm.HasConst h ls b
+  | .letE t v b => GenTerm.HasConst h ls t ∨ GenTerm.HasConst h ls v ∨ GenTerm.HasConst h ls b
+  | .proj _ _ s => GenTerm.HasConst h ls s
+  | .bound _ | .free _ | .natLit _ | .strLit _ | .sort _ => False
+
+/-- Conversion to a term preserves each named constant occurrence and its universe arguments. -/
+theorem GenTerm.hasConst_of_toTerm? {g : GenTerm} {t : Term} (hconv : g.toTerm? = some t)
+    (n : Name) (ls : List ULevel) : t.HasConst n ls → g.HasConst (.name n) ls := by
+  induction g generalizing t with
+  | const h us =>
+    cases h <;> simp [GenTerm.toTerm?] at hconv
+    subst t
+    simp [Term.HasConst, GenTerm.HasConst]
+  | proj h i s ih =>
+    cases h <;> simp [GenTerm.toTerm?, Bind.bind, Option.bind_eq_some_iff, pure] at hconv
+    obtain ⟨a, read, rfl⟩ := hconv
+    simpa only [Term.HasConst, GenTerm.HasConst] using ih read
+  | app _ _ ih₁ ih₂ | lam _ _ ih₁ ih₂ | pi _ _ ih₁ ih₂ =>
+    simp [GenTerm.toTerm?, Bind.bind, Option.bind_eq_some_iff, pure] at hconv
+    obtain ⟨a, ha, b, hb, rfl⟩ := hconv
+    exact Or.imp (ih₁ ha) (ih₂ hb)
+  | letE _ _ _ ih₁ ih₂ ih₃ =>
+    simp [GenTerm.toTerm?, Bind.bind, Option.bind_eq_some_iff, pure] at hconv
+    obtain ⟨a, ha, b, hb, c, hc, rfl⟩ := hconv
+    exact Or.imp (ih₁ ha) (Or.imp (ih₂ hb) (ih₃ hc))
+  | _ => simp [GenTerm.toTerm?] at hconv; subst t; simp [Term.HasConst]
 
 def InstalledPackageT (rs : List Row) (p totalCtors : Nat) (G : GeneratedPackageT) : Prop :=
   rs.length = p + totalCtors + G.length ∧

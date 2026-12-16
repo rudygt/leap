@@ -475,9 +475,5 @@ theorem memo_truncate_len {memo memo' : node_memo.NodeMemo Bool} {len : Usize}
     · cases Result.ok_injective h
       rw [Nat.min_eq_right (le_of_lt hlt)]
 
-#print axioms memo_truncate_len
-#print axioms memo_cover_tail
-#print axioms memo_get_flag
-#print axioms memo_replace_tail
 
 end Layered.Check

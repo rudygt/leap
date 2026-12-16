@@ -763,6 +763,5 @@ theorem inductive_generate_inner_of_front
     generate_inner_front_certs Tail hnames hi0 hrecLen ht3 hxNm3 hE3 cached3 hnames3 hroute3 base3 hnt3 hc3 hrecR hlw3 hxN3 hxL3 hgen hinp2 hxN2 hxL2 hok2 hlw2 hinst2 holder2 hst2 hfs hcfs hflags hTail
       hpl hws hfd hrec hdci hc2 hcc hdc hc4 heo hk hbr hws7 hrd hdep hwr hdcl hcr hir⟩
 
-#print axioms inductive_generate_inner_of_front
 
 end Layered.Check

@@ -84,9 +84,5 @@ theorem batch_b_sort_prop_steps {W : World} {fs : Proof.Core.Functions}
    is_prop_type_closure_step hc,
    is_prop_type_inner_closure_step hc⟩
 
-#print axioms CoreContract_admissible
-#print axioms batch_b_domains_steps
-#print axioms batch_b_value_type_steps
-#print axioms batch_b_sort_prop_steps
 
 end Layered.Nbe.Physical
