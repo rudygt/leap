@@ -79,7 +79,6 @@ theorem motive_base_typeEq {ζ : Sigs} {E : Env ζ} (hE : EnvWF E) {ℓ n np a n
     exact .snoc hok ⟨u, hu⟩
   exact relPi_congr hE (ΔI.snoc Amaj) (Idx.snoc C) hrel hokM (TypeEq.ofDefEq .sortDF)
 
-#print axioms motive_base_typeEq
 
 /-- **A major premise's type.** The family's head applied to arguments listing the parameters and indices of a typed
 family is convertible to the family at them. -/
@@ -100,7 +99,6 @@ theorem major_typeEq {ζ : Sigs} {E : Env ζ} (hE : EnvWF E) {ℓ n : Nat} {Γ :
   rw [happ]
   exact h
 
-#print axioms major_typeEq
 
 theorem subst_emb_eq_wkN {ζ : Sigs} {ℓ n k : Nat} (B : Expr ζ ℓ n) :
     B.subst (fun v : Var n => (Expr.var ⟨v.val, by omega⟩ : Expr ζ ℓ (n + k))) = B.wkN k := by
@@ -142,7 +140,6 @@ theorem embTele_ctxEquiv {ζ : Sigs} {E : Env ζ} {ℓ n : Nat} {Γ P : Metalean
     rw [subst_emb_eq_rename (Tele.le Δ), subst_emb_eq_wkN] at hsub
     exact .snoc ih hsub
 
-#print axioms embTele_ctxEquiv
 
 theorem teleRecast_trans {ζ : Sigs} {ℓ a a' a'' b b' b'' : Nat} (ha : a = a') (hb : b = b') (ha' : a' = a'')
     (hb' : b' = b'') (Δ : Metalean.Ctx ζ ℓ a b) :
@@ -194,7 +191,6 @@ theorem family_indices_canon {L : LogicalWorld} {W : World} {T : LocalTable} {Δ
   rw [teleRecast_trans] at hctx
   exact ⟨cI, ΔI, hb'.trans hcl.symm, hcI, hbind, hok, hmb, hctx⟩
 
-#print axioms family_indices_canon
 
 theorem extendFreeStack_reverse_getElem {k : Nat} (φ₀ : U32 → Option (Var k)) (xs : List U32) (hnd : xs.Nodup)
     (i : Nat) (hi : i < xs.length) :
@@ -298,7 +294,6 @@ theorem major_canon_typeEq {ζ : Sigs} {E : Env ζ} (hE : EnvWF E) {ℓ a : Nat}
     simp only [Fin.val_cast]
     omega
 
-#print axioms major_canon_typeEq
 
 theorem typing_recast' {ζ : Sigs} {E : Env ζ} {ℓ n n' : Nat} (h : n = n') {Γ : Metalean.Ctx ζ ℓ 0 n}
     {e T : Expr ζ ℓ n} (he : E[Γ] ⊢ e : T) : E[ctxRecast rfl h Γ] ⊢ exprRecast rfl h e : exprRecast rfl h T := by
@@ -384,7 +379,6 @@ theorem familyMotive_read {L : LogicalWorld} {W : World} {T : LocalTable} {Δ₀
   exact maxBound_bindRaw false _ _ hmb (maxBound_bindRaw false _ _ (fun q hq => by
     simp only [List.mem_singleton] at hq; subst hq; exact hmbM) rfl)
 
-#print axioms familyMotive_read
 
 theorem ofTypes_recast {ζ : Sigs} {ℓ n n' K : Nat} (hn : n = n') (Bs : Fin K → Expr ζ ℓ n) :
     Metalean.Ctx.ofTypes (fun t => exprRecast rfl hn (Bs t)) = teleRecast hn (by omega) (Metalean.Ctx.ofTypes Bs) := by
@@ -438,7 +432,6 @@ theorem stackedGroup_canon {L : LogicalWorld} {c1 : List U32} {Γ1 : Metalean.Ct
   rw [ofTypes_recast hn, ← ctxRecast_append hn (by omega), ctxRecast_ctxRecast] at heq
   exact heq
 
-#print axioms stackedGroup_canon
 
 /-- Entrywise convertible relative telescopes stay so under a well-typed substitution of their base. -/
 theorem ctxEquiv_substN {ζ : Sigs} {E : Env ζ} {ℓ n n' : Nat} {Γ : Metalean.Ctx ζ ℓ 0 n}
@@ -454,7 +447,6 @@ theorem ctxEquiv_substN {ζ : Sigs} {E : Env ζ} {ℓ n n' : Nat} {Γ : Metalean
         have ih := ctxEquiv_substN hσ hΓ' hpre hok0
         exact .snoc ih (TypeEq.substitution (SubstWF.liftN (teleWF_of_ok hok0) hσ) hA)
 
-#print axioms ctxEquiv_substN
 
 theorem substN_teleRecast {ζ : Sigs} {ℓ np n ce N ni k : Nat} (hn : np = n) (hN : ce = N) (hk : ni = k)
     (hb : np + ni = n + k) (hb' : ce + ni = N + k) (hle : np ≤ ce) (Idx : Metalean.Ctx ζ ℓ np (np + ni)) :
@@ -509,7 +501,6 @@ theorem ownIndices_canon {L : LogicalWorld} {c1 S3 c3 : List U32} (hc3 : c3 = S3
     rw [ctxRecast_ctxRecast] at this
     exact this
 
-#print axioms ownIndices_canon
 
 /-- The public major premise type of a recursor whose parameters and indices sit at `0..np` and `ce..ce + ni`. -/
 def majC {ζ : Sigs} {ℓ : Nat} {ι : IndSig} (η : Head ζ (.inductive ι)) (s : Fin ι.nsorts)
@@ -542,7 +533,6 @@ theorem major_tail_typeEq {ζ : Sigs} {E : Env ζ} (hE : EnvWF E) {ℓ : Nat} {�
     simp only [hi, ↓reduceIte] at hv
     congr 1; exact Fin.ext hv
 
-#print axioms major_tail_typeEq
 
 theorem body_tail_eq {ζ : Sigs} {ℓ : Nat} {ι : IndSig} {s : Fin ι.nsorts} {ce a : Nat}
     (hle : ι.nparams + ι.nsorts ≤ ce) (hb : ce + ι.nindices s + 1 = a) (vs : List (Var a)) {vM vMaj : Var a}
@@ -564,7 +554,6 @@ theorem body_tail_eq {ζ : Sigs} {ℓ : Nat} {ι : IndSig} {s : Fin ι.nsorts} {
   congr 1
   exact Fin.ext (hvs i.val (by omega))
 
-#print axioms body_tail_eq
 
 theorem extendFreeStack_cons_self {k : Nat} (φ : U32 → Option (Var k)) (x : U32) (xs : List U32) :
     extendFreeStack φ (x :: xs) x = some ⟨k + xs.length, by simp⟩ := by
@@ -724,7 +713,6 @@ theorem tail_canon {L : LogicalWorld} {ι : IndSig} {η : Head L.ζ (.inductive 
       (fun i h => by simp [vI]) rfl rfl] at hb
     exact hb
 
-#print axioms tail_canon
 
 /-! ### The public recursor telescope in the chain's form -/
 
@@ -764,7 +752,6 @@ theorem recrBody_eq_bodyC {ζ : Sigs} {ℓ : Nat} {ι : IndSig} (s : Fin ι.nsor
   simp only [IndSig.RecrBinder.resolve]
   congr 2
 
-#print axioms recrBody_eq_bodyC
 
 theorem fin_sum_eq_zero {n : Nat} (f : Fin n → Nat) (hn : n = 0) : Fin.sum f = 0 := by
   subst hn; rfl
@@ -797,7 +784,6 @@ theorem publicRecrTele_inl_eq {ζ : Sigs} (E : Env ζ) {ℓ : Nat} {ι : IndSig}
   rw [Expr.wkN_eq_rename]
   rfl
 
-#print axioms publicRecrTele_inl_eq
 
 theorem exprRecast_sort {ζ : Sigs} {ℓ n n' : Nat} (h : n = n') (u : Level ℓ) :
     exprRecast rfl h (.sort u : Expr ζ ℓ n) = .sort u := by
@@ -854,6 +840,5 @@ theorem recrType_assemble {L : LogicalWorld} {ι : IndSig} {η : Head L.ζ (.ind
   rw [pi_ctxRecast] at h
   exact h.symm
 
-#print axioms recrType_assemble
 
 end Layered.Check

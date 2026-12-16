@@ -432,6 +432,5 @@ theorem check_quotient_type_sound (W : World)
     infer_sort_closed_sound W (hgrown t6 lv lb hw) hnf hinf
   exact ⟨τ, u', Δ0, hD⟩
 
-#print axioms check_quotient_type_sound
 
 end Layered.Check

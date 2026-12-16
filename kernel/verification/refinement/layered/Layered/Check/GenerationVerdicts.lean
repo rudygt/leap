@@ -951,8 +951,3 @@ theorem recursor_rules_preserve_types_verdict_fields {ck ck' : check.Checker}
   exact ⟨congrArg Prod.fst kept, congrArg (·.2.1) kept, congrArg (·.2.2) kept⟩
 
 end Layered.Check
-#print axioms Layered.Check.check_formers_and_domains_verdict_fields
-#print axioms Layered.Check.check_ctors_verdict_fields
-#print axioms Layered.Check.eliminates_only_into_prop_verdict_fields
-#print axioms Layered.Check.recursor_declarations_verdict_fields
-#print axioms Layered.Check.recursor_rules_preserve_types_verdict_fields

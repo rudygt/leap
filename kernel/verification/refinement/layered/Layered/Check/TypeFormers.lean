@@ -2179,8 +2179,6 @@ theorem check_type_formers_ok {G : Ghost} {Δ : Ctx} {ck : check.Checker} {inds 
     fun s hs => by
       simpa using hallC (fun h => by simp at h) s
         (by simpa using hs)⟩
-#print axioms check_type_formers_ok
 
-#print axioms ensure_sort_ok
 
 end Layered.Check

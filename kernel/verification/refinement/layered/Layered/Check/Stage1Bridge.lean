@@ -1751,21 +1751,5 @@ theorem bool_setSmall {ζ₀ : Sigs} (E₀ : Env ζ₀) :
       | 0, _, f => exact Fin.elim0 f
       | 1, _, f => exact Fin.elim0 f⟩
 
-#print axioms derives_rekind_stage1
-#print axioms replays_infer_rekind_stage1
-#print axioms whnfCert_rekind_stage1
-#print axioms derives_strengthen_stage1
-#print axioms replays_strengthen_stage1
-#print axioms whnfCert_strengthen_stage1
-#print axioms derives_inferFull_pi_inv
-#print axioms derives_inferFull_app_inv
-#print axioms derives_inferFull_let_inv
-#print axioms derives_constType_inv
-#print axioms derives_inferFull_const_inv
-#print axioms vec_cons_htgt_strengthen_smoke
-#print axioms nat_inductiveBlockWF
-#print axioms nat_setSmall
-#print axioms bool_inductiveBlockWF
-#print axioms bool_setSmall
 
 end Layered.Check

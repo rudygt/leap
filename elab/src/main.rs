@@ -294,10 +294,10 @@ pub fn load_with_artifacts(env_dir: &str, artifacts_dir: &std::path::Path) -> me
 fn load_from(dir: &std::path::Path, artifacts_dir: Option<&std::path::Path>) -> meta::Meta {
     let (st, env, stamp) = env::load_in(dir, artifacts_dir);
     let mut info = info::Info::read(dir, stamp);
-    // Deserialized maps are at their exact capacity, where the misses most lookups are probe far: room for as
-    // many entries again.
+    // Deserialized maps are at their exact capacity, where the misses most lookups are probe far: leave 25%
+    // headroom for O(1) misses without doubling every imported table.
     macro_rules! reserve {
-        ($($field:ident),*) => { $(let map = &mut *info.$field; map.reserve(map.len());)* };
+        ($($field:ident),*) => { $(let map = &mut *info.$field; map.reserve(map.len() / 4);)* };
     }
     reserve!(big_lits);
     info.aux_recursors.reserve_imported();

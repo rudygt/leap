@@ -245,6 +245,28 @@ pub(super) fn info_of(i: Ref<'_, lean::SourceInfo>) -> R<Info> {
     })
 }
 
+fn syntax_eq(a: &Stx, b: &Stx) -> bool {
+    if a.1 != b.1 { return false; }
+    if std::rc::Rc::ptr_eq(&a.0, &b.0) { return true; }
+    match (&*a.0, &*b.0) {
+        (Node::Missing, Node::Missing) => true,
+        (Node::Atom(x), Node::Atom(y)) => x == y,
+        (Node::Ident(nx, px), Node::Ident(ny, py)) => nx == ny && px == py,
+        (Node::Node(kx, ax), Node::Node(ky, ay)) => kx == ky && ax.len() == ay.len() && ax.iter().zip(ay).all(|(x, y)| syntax_eq(x, y)),
+        _ => false,
+    }
+}
+
+/// Convert `s` to Lean syntax, reusing the last cached top-level command conversion when `s` is the same tree.
+pub(super) fn to_lean_cached<C: Core>(h: &mut MetaHost<C>, s: &Stx) -> Obj<lean::Syntax> {
+    if let Some((cached_stx, lean_stx)) = &h.last_cmd_stx && syntax_eq(cached_stx, s) {
+        return lean_stx.clone();
+    }
+    let lean_stx = to_lean_owned(h, s);
+    h.last_cmd_stx = Some((s.clone(), lean_stx.clone()));
+    lean_stx
+}
+
 /// A native syntax tree owned by the Lean caller.
 pub(super) fn to_lean_owned<C: Core>(h: &mut MetaHost<C>, s: &Stx) -> Obj<lean::Syntax> {
     match &*s.0 {

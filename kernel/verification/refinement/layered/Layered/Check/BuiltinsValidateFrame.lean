@@ -2864,10 +2864,5 @@ theorem store_release_values_restrict_arenas {t₀ t₁ : term.Terms} {ev : env.
       (signaturesOK_init_restrict_arenas hok0 hlw0 hE0 hxN hxL hinv1.signatures),
     hctx, hsig, hnat, hgen⟩
 
-#print axioms builtins_validate_priv_ext
-#print axioms staticWorld_extends_of_priv_ext
-#print axioms derives_restrict_arenas
-#print axioms store_clear_restrict_arenas
-#print axioms store_release_values_restrict_arenas
 
 end Layered.Check

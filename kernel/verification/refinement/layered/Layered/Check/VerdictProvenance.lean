@@ -96,5 +96,4 @@ theorem VerdictsOK.holder {t ev ctx k vs} (h : VerdictsOK t ev ctx vs) (res : Kn
   fun _ target => h.grow (TermArenasExtend.refl _) (.refl _) (.refl _) (.refl _) (res.headsKept target)
     (fun _ d hd => ⟨d, hd, RowKept.refl d⟩)
 
-#print axioms VerdictsOK.holder
 end Layered.Check

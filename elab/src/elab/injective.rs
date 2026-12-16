@@ -370,30 +370,51 @@ impl<C: Core> Elab<C> {
     /// premise is the next substitution directly, keeping proof depth linear in the constructor arity.
     fn inj_converse(&mut self, s: &InjShape, conj: Expr) -> R<Expr> {
         let h = self.m.n("h");
-        let hc = self.m.push_local(h, conj, None, BI::Default, false);
         let and = self.m.n("And");
         let heq = self.m.n("HEq");
+        let helper = self.m.n("Lean.injEq_helper");
+        let use_helper = s.eqs.len() >= 2 && self.m.find(helper).is_some();
+        let mut eq_locals = Vec::new();
         let mut args = Vec::new();
-        let mut tail = hc;
-        let mut remaining = s.eqs.len();
-        for (i, &b) in s.args2.iter().enumerate() {
-            if s.args1[i] == b { continue }
-            args.push(b);
-            if s.field_eq[i].is_some() {
-                remaining -= 1;
-                if remaining == 0 {
-                    args.push(tail);
-                } else {
-                    args.push(self.m.st().proj(and, 0, tail));
-                    tail = self.m.st().proj(and, 1, tail);
+        let hc = if use_helper {
+            for &eq in &s.eqs {
+                eq_locals.push(self.m.push_local(h, eq, None, BI::Default, false));
+            }
+            let mut k = 0;
+            for (i, &b) in s.args2.iter().enumerate() {
+                if s.args1[i] == b { continue }
+                args.push(b);
+                if s.field_eq[i].is_some() {
+                    args.push(eq_locals[k]);
+                    k += 1;
                 }
             }
-        }
+            None
+        } else {
+            let hc = self.m.push_local(h, conj, None, BI::Default, false);
+            let mut tail = hc;
+            let mut remaining = s.eqs.len();
+            for (i, &b) in s.args2.iter().enumerate() {
+                if s.args1[i] == b { continue }
+                args.push(b);
+                if s.field_eq[i].is_some() {
+                    remaining -= 1;
+                    if remaining == 0 {
+                        args.push(tail);
+                    } else {
+                        args.push(self.m.st().proj(and, 0, tail));
+                        tail = self.m.st().proj(and, 1, tail);
+                    }
+                }
+            }
+            Some(hc)
+        };
 
         let ty = self.m.infer(s.lhs)?;
         let u = self.m.get_level(ty)?;
         let mut proof = self.mk_const_app("Eq.refl", &[u], &[ty, s.lhs]);
-        let mut goal = self.mk_eq(s.lhs, s.rhs)?;
+        let target = self.mk_eq(s.lhs, s.rhs)?;
+        let mut goal = target;
         let ids: Vec<_> = s.args2.iter().map(|&b| self.m.fvar_id(b)).collect();
         for (i, &b) in s.args2.iter().enumerate().rev() {
             let a = s.args1[i];
@@ -417,6 +438,18 @@ impl<C: Core> Elab<C> {
             goal = self.m.mk_forall(&[b], goal)?;
         }
         let result = self.m.st().apps(proof, &args);
-        self.m.mk_lambda(&[hc], result)
+        if let Some(hc) = hc {
+            self.m.mk_lambda(&[hc], result)
+        } else {
+            let last = eq_locals.len() - 1;
+            let mut cur = self.m.mk_lambda(&[eq_locals[last]], result)?;
+            let mut rhs_ty = s.eqs[last];
+            for j in (0..last).rev() {
+                let fn_j = self.m.mk_lambda(&[eq_locals[j]], cur)?;
+                cur = self.mk_const_app("Lean.injEq_helper", &[], &[s.eqs[j], rhs_ty, target, fn_j]);
+                rhs_ty = self.mk_const_app("And", &[], &[s.eqs[j], rhs_ty]);
+            }
+            Ok(cur)
+        }
     }
 }

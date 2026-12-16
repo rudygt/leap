@@ -292,10 +292,6 @@ private theorem axMapCtx_entry_zc {ζ₀ ζ₁ : Sigs} {ℓ₀ k ℓ a b : Nat} 
       simp only [Ctx.entry, h, ↓reduceDIte]
       exact ih hlt
 
-private theorem teleAt_eq_entry_zc {ζ : Sigs} {ℓ a n : Nat} (Δ : Ctx ζ ℓ a (a + n)) (k : Fin n) :
-    teleAt Δ k = Δ.entry (Nat.le_add_right a k.val) (by omega) :=
-  teleTake_entry Δ k
-
 private theorem axMapCtx_teleTake_zc {ζ₀ ζ₁ : Sigs} {ℓ₀ k ℓ a n : Nat} (pre : ζ₀ ⟶ ζ₁)
     (target : Fin k → {ℓ' : Nat} → (Fin ℓ₀ → Level ℓ') → Expr ζ₁ ℓ' 0)
     (Δ : Ctx (famAxSigs ζ₀ ℓ₀ k) ℓ a (a + n)) (m : Nat) (hm : m ≤ n) :
@@ -314,42 +310,11 @@ private theorem axMapCtx_teleTake_zc {ζ₀ ζ₁ : Sigs} {ℓ₀ k ℓ a n : Na
   unfold teleTake
   rw [hsplit (n - m) (Nat.le_add_right a m), hcast]
 
-private theorem teleAt_substN_zc {ζ : Sigs} {ℓ a b n : Nat} (σ : Subst ζ ℓ a b)
-    (Δ : Ctx ζ ℓ a (a + n)) (i : Fin n) :
-    teleAt (Ctx.substN σ n Δ) i = (teleAt Δ i).subst (σ.liftN i.val) := by
-  rw [teleAt_eq_entry_zc, teleAt_eq_entry_zc]
-  have hgo : ∀ (k : Nat) (Φ : Ctx ζ ℓ a (a + k)) (j : Fin k),
-      (Ctx.substN σ k Φ).entry (Nat.le_add_right b j.val) (Nat.add_lt_add_left j.isLt b) =
-        (Φ.entry (Nat.le_add_right a j.val) (Nat.add_lt_add_left j.isLt a)).subst (σ.liftN j.val) := by
-    intro k; induction k with
-    | zero => intro _ j; exact j.elim0
-    | succ k ihk =>
-      intro Φ j
-      cases Φ with | snoc Φ₀ A =>
-      cases j using Fin.lastCases with
-      | last =>
-        simp only [Ctx.substN, Ctx.entry, Fin.val_last,
-          show b + k = b.add k from rfl, show a + k = a.add k from rfl, ↓reduceDIte]
-      | cast j' =>
-        simp only [Ctx.substN, Ctx.entry, Fin.val_castSucc,
-          show ¬ (b + j'.val = b.add k) by change ¬ (b + j'.val = b + k); omega,
-          show ¬ (a + j'.val = a.add k) by change ¬ (a + j'.val = a + k); omega, ↓reduceDIte]
-        exact ihk Φ₀ j'
-  exact hgo n Δ i
-
-private theorem teleTake_substN_zc {ζ : Sigs} {ℓ a b n : Nat} (σ : Subst ζ ℓ a b)
-    (Δ : Ctx ζ ℓ a (a + n)) (k : Nat) (hk : k ≤ n) :
-    teleTake (Ctx.substN σ n Δ) k hk = Ctx.substN σ k (teleTake Δ k hk) := by
-  induction k with
-  | zero => simp [teleTake_zero, Ctx.substN]
-  | succ k ih =>
-    rw [teleTake_succ _ ⟨k, hk⟩, teleTake_succ _ ⟨k, hk⟩, Ctx.substN, ih (Nat.le_of_succ_le hk), teleAt_substN_zc]
-
 private theorem axMapCtx_teleAt_zc {ζ₀ ζ₁ : Sigs} {ℓ₀ k ℓ a n : Nat} (pre : ζ₀ ⟶ ζ₁)
     (target : Fin k → {ℓ' : Nat} → (Fin ℓ₀ → Level ℓ') → Expr ζ₁ ℓ' 0)
     (Δ : Ctx (famAxSigs ζ₀ ℓ₀ k) ℓ a (a + n)) (i : Fin n) :
     teleAt (axMapCtx pre target Δ) i = axMap pre target (teleAt Δ i) := by
-  rw [teleAt_eq_entry_zc, teleAt_eq_entry_zc, axMapCtx_entry_zc]
+  rw [teleTake_entry, teleTake_entry, axMapCtx_entry_zc]
 
 private theorem ctx_map_teleTake_zc {ζ₁ ζ₂ : Sigs} {ℓ a n : Nat} (pre : ζ₁ ⟶ ζ₂)
     (Φ : Ctx ζ₁ ℓ a (a + n)) (m : Nat) (hm : m ≤ n) :
@@ -380,39 +345,6 @@ private theorem teleAt_map_zc {ζ₁ ζ₂ : Sigs} {ℓ a n : Nat} (pre : ζ₁ 
   exact congrArg (fun (Ψ : Ctx ζ₂ ℓ a (a + g.val + 1)) => match Ψ with | .snoc _ A => A) h3.symm
 
 /-! ### more helpers -/
-
-private theorem teleWF_teleTake_zc {ζ : Sigs} {E : Env ζ} {ℓ a n : Nat}
-    {Γ : Ctx ζ ℓ 0 a} {Δ : Ctx ζ ℓ a (a + n)}
-    (hΔ : TeleWF E (fun _ => True) Γ Δ) :
-    ∀ (m : Nat) (hm : m ≤ n), TeleWF E (fun _ => True) Γ (teleTake Δ m hm) := by
-  have hgo : ∀ (d : Nat) {c : Nat} {Ψ : Ctx ζ ℓ a (c + d)} (hac : a ≤ c),
-      TeleWF E (fun _ => True) Γ Ψ → TeleWF E (fun _ => True) Γ (Tele.split hac d Ψ).1 := by
-    intro d; induction d with
-    | zero => intro _ _ _ h; exact h
-    | succ d ihd =>
-      intro _ Ψ hac h; cases Ψ with
-      | nil => omega
-      | snoc Ψ' _ => cases h with | snoc h' _ => exact ihd hac h'
-  have hcast : ∀ {n₁ n₂ : Nat} (hn : n₁ = n₂) {Ψ : Ctx ζ ℓ a n₁},
-      TeleWF E (fun _ => True) Γ Ψ → TeleWF E (fun _ => True) Γ (Ψ.castEnd hn) := by
-    intro _ _ hn _ h; subst hn; exact h
-  intro m hm; exact hgo (n - m) (Nat.le_add_right a m) (hcast (by omega) hΔ)
-
-private theorem teleWF_teleAt_zc {ζ : Sigs} {E : Env ζ} {ℓ a n : Nat}
-    {Γ : Ctx ζ ℓ 0 a} {Δ : Ctx ζ ℓ a (a + n)}
-    (hΔ : TeleWF E (fun _ => True) Γ Δ) (i : Fin n) :
-    ∃ uA, E[Γ ++ teleTake Δ i.val i.isLt.le] ⊢ teleAt Δ i : .sort uA := by
-  have h1 := teleWF_teleTake_zc hΔ (i.val + 1) i.isLt
-  have h2 := teleTake_succ Δ i
-  have hgo : ∀ {b : Nat} (Ψ₁ : Ctx ζ ℓ a (b + 1)) (Ψ₂ : Ctx ζ ℓ a b) (A : Expr ζ ℓ b),
-      TeleWF E (fun _ => True) Γ Ψ₁ → Ψ₁ = Ψ₂.snoc A →
-      ∃ uA, E[Γ ++ Ψ₂] ⊢ A : .sort uA := by
-    intro b Ψ₁ Ψ₂ A hΨ hEq
-    cases hΨ with
-    | nil => exact absurd hEq (by intro h; cases h)
-    | snoc _ hty =>
-      cases hEq; obtain ⟨uA, _, huA⟩ := hty; exact ⟨uA, huA⟩
-  exact hgo _ _ _ h1 h2
 
 private theorem ctx_substN_toSubst_eq_renameN_zc {ζ : Sigs} {ℓ a b : Nat} (ρ : Ren a b)
     {k : Nat} (Δ : Ctx ζ ℓ a (a + k)) :
@@ -635,7 +567,7 @@ theorem aux_exit_teleEquiv_zc (P : Pred) (b : BlockDecl) (syn : BlockSyn b) (bev
     intro k hk
     rw [← ctx_map_teleTake_zc]
     unfold collapseTele
-    rw [teleTake_substN_zc, ← axMapCtx_teleTake_zc]
+    rw [teleTake_substN, ← axMapCtx_teleTake_zc]
   have hTakeExt : ∀ (k : Nat) (hk : k ≤ arity),
       teleTake (extMapCtx P b syn bev Δ) k hk = extMapCtx P b syn bev (teleTake Δ k hk) := by
     intro k hk
@@ -660,7 +592,7 @@ theorem aux_exit_teleEquiv_zc (P : Pred) (b : BlockDecl) (syn : BlockSyn b) (bev
             ((collapseSubst P ev g.val g.isLt.le).liftN k)).map stepSig := by
         rw [← teleAt_map_zc]
         unfold collapseTele
-        rw [teleAt_substN_zc, axMapCtx_teleAt_zc]
+        rw [teleAt_substN, axMapCtx_teleAt_zc]
       have hAt₂ : teleAt (extMapCtx P b syn bev Δ) i = extMap P b syn bev (teleAt Δ i) := by
         unfold extMapCtx
         rw [axMapCtx_teleAt_zc]; rfl
@@ -685,8 +617,8 @@ theorem aux_exit_teleEquiv_zc (P : Pred) (b : BlockDecl) (syn : BlockSyn b) (bev
       have ⟨hFrCol, hPhiEq⟩ := ordLocalMap_spec P b syn bev hlay (j := j) (cExp := cExp) g.val g.isLt.le k
         (((syn.args j cExp ⟨g.val, by rw [← bev.dims_ctor]; exact g.isLt⟩).take k).map Prod.fst)
         tA hNdK htA_indep
-      have hΔK_wf := teleWF_teleTake_zc hΔ k (Nat.le_of_succ_le hk)
-      obtain ⟨uA, huA⟩ := teleWF_teleAt_zc hΔ i
+      have hΔK_wf := teleWF_teleTake hΔ k (Nat.le_of_succ_le hk)
+      obtain ⟨uA, huA⟩ := teleWF_teleAt hΔ i
       -- contexts
       have hcolWF := collapse_teleWF P ev g.val g.isLt.le hΔK_wf
       have hcolMap : TeleWFR E₁ .noRec (fun _ => True) ((ordCtx P ev g.val g.isLt.le).map stepSig)

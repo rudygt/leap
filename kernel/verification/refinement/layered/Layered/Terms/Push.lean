@@ -2308,7 +2308,5 @@ theorem terms_node_spec {t t' : term.Terms} {node : expr_ast.Node} {i : U32}
       exact ⟨rfl, storage_node_spec hwf hc⟩
     · cases Result.ok_injective hc
 
-#print axioms storage_node_spec
-#print axioms terms_node_spec
 
 end Layered.Terms

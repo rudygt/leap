@@ -229,6 +229,5 @@ theorem derives_sound {W : World} {g : GenContextC} {Δ : Ctx} {f : Form}
   | checkValueLamSame h1 h2 _ h4 h5 _ ih1 ih2 => exact sound_checkValueLamSame h1 h2 ih1 h4 h5 ih2
   | checkValueLamDiff h1 h2 _ _ _ _ _ _ _ h10 h11 _ ih1 ih2 ih3 ih4 ih5 ih6 ih7 => exact sound_checkValueLamDiff h1 h2 ih1 ih2 ih3 ih4 ih5 ih6 h10 h11 ih7
 
-#print axioms derives_sound
 
 end Layered.Nbe.Sound

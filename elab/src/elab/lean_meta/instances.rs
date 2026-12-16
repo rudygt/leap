@@ -1,9 +1,9 @@
 //! The instances Lean code's environment adds to the module's, skipping the maps' shared branches.
 #![forbid(unsafe_code)]
-use super::{MetaHost, env::State};
+use super::MetaHost;
 use crate::core::Core;
-use lean_rt::{calls, interp::{R, Rt}, obj::*, typed::Erased, view::{Array, Nat, Prod}};
-use lean_rt::views::{self as lean, PhmNode};
+use lean_rt::{calls, interp::{R, Rt}, obj::*, view::{Array, Nat, Prod}};
+use lean_rt::views::{self as lean, DiscrKey, DiscrKeyView, DiscrTrie, LiteralView, PhmNode, TreeImpl, TreeImplView};
 
 type H<C> = MetaHost<C>;
 pub(super) const EXTENSION: &str = "Lean.Meta.instanceExtension";
@@ -18,12 +18,17 @@ fn added_names(top: Ref<'_, PhmNode<Any, Any>>, below: Ref<'_, PhmNode<Any, Any>
     Obj::array_of(pairs.into_iter())
 }
 
-/// The instance map of the innermost scope of the instance extension's state in `env`, when `env` has a scope.
-fn top_instances<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>) -> R<Option<Obj<PhmNode<Any, Any>>>> {
+/// The `ScopedEnvExtension.StateStack Instances` of `instanceExtension` in `env`.
+fn instance_state_stack<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>) -> R<Obj> {
     let extension = calls::instance_extension(rt)?;
     let persistent = extension.borrow().ext().erase().downcast::<lean::PersistentEnvExtension<Any, Any, Any>>().map_err(lean_rt::interp::Trap)?;
     let mode = persistent.to_env_extension().async_mode();
-    let state = calls::pext_get_state(rt, Obj::scalar(0), persistent, env.to_owned(), mode, Obj::<lean::Name>::anonymous_impl(), false)?;
+    calls::pext_get_state(rt, Obj::scalar(0), persistent, env.to_owned(), mode, Obj::<lean::Name>::anonymous_impl(), false)
+}
+
+/// The instance map of the innermost scope of the instance extension's state in `env`, when `env` has a scope.
+fn top_instances<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>) -> R<Option<Obj<PhmNode<Any, Any>>>> {
+    let state = instance_state_stack(rt, env)?;
     let stack = state.borrow().field(0);
     if stack.is_scalar() { return Ok(None); }
     let map = stack.field(0).field(0).field(1).downcast::<PhmNode<Any, Any>>().map_err(lean_rt::interp::Trap)?;
@@ -40,45 +45,349 @@ fn added_instances_of<C: Core>(rt: &mut Rt<H<C>>, env0: Ref<'_>, env: Ref<'_>) -
 
 /// The changed instance leaves and scope sets of Lean's caller environment `env` over `env0` (both borrowed).
 pub(super) fn view_change<C: Core>(rt: &mut Rt<H<C>>, env0: Ref<'_>, env: Ref<'_>) -> R<Option<crate::info::InstanceViewChange>> {
-    let change = calls::instance_view_change(rt, env0.to_owned(), env.to_owned())?;
-    change.borrow().get().map(|c| decode_view_change(rt, c)).transpose()
+    let state0 = instance_state_stack(rt, env0)?;
+    let state1 = instance_state_stack(rt, env)?;
+    let stack0 = state0.borrow().field(0);
+    let stack1 = state1.borrow().field(0);
+    if stack0.is_scalar() || stack1.is_scalar() {
+        return Ok(None);
+    }
+    changed_instance_view(rt, stack0.field(0), stack1.field(0))
 }
 
 /// Changes to the enclosing scopes a forwarded command returned, outermost first.
 pub(super) fn scope_changes<C: Core>(rt: &mut Rt<H<C>>, env0: Ref<'_>, env: Ref<'_>) -> R<Vec<(usize, crate::info::InstanceViewChange)>> {
-    let changes = calls::instance_scope_changes(rt, env0.to_owned(), env.to_owned())?;
-    changes.borrow().iter().map(|change| {
-        let depth = small(change.fst(), "instance scope depth out of range")?;
-        Ok((depth, decode_view_change(rt, change.snd())?))
-    }).collect()
+    let state0 = instance_state_stack(rt, env0)?;
+    let state1 = instance_state_stack(rt, env)?;
+    fn collect_stack(mut list: Ref<'_>) -> Vec<Ref<'_>> {
+        let mut out = Vec::new();
+        while !list.is_scalar() {
+            out.push(list.field(0));
+            list = list.field(1);
+        }
+        out.reverse();
+        out
+    }
+    let before = collect_stack(state0.borrow().field(0));
+    let after = collect_stack(state1.borrow().field(0));
+    let mut changes = Vec::new();
+    for (i, &frame) in after.iter().enumerate() {
+        let old = before.get(i).copied().or_else(|| (i > 0).then(|| after[i - 1]));
+        let Some(old) = old else { continue };
+        if let Some(change) = changed_instance_view(rt, old, frame)? {
+            changes.push((i, change));
+        }
+    }
+    Ok(changes)
 }
 
 fn small<T: TryFrom<u64>>(n: Ref<'_, Nat>, what: &str) -> R<T> {
     n.to_machine().ok_or_else(|| lean_rt::interp::Trap(what.into()))
 }
 
-fn decode_names<C: Core>(rt: &mut Rt<H<C>>, names: Ref<'_, Array<lean::Name>>) -> Vec<crate::name::Name> {
-    names.iter().map(|n| super::syntax::native_name_ref(&mut rt.host, n)).collect()
+fn format_nat(n: Ref<'_, Nat>) -> String {
+    match n.small() {
+        Some(v) => v.to_string(),
+        None => n.big().to_string(),
+    }
 }
 
-fn decode_view_change<C: Core>(rt: &mut Rt<H<C>>, change: Ref<'_, lean::LeapInstanceViewChange>) -> R<crate::info::InstanceViewChange> {
-    use crate::info::{InstanceLeafChange, InstanceViewChange};
-    let opened = decode_names(rt, change.opened());
-    let closed = decode_names(rt, change.closed());
-    let erased = decode_names(rt, change.erased());
-    let restored = decode_names(rt, change.restored());
-    let leaves = change.leaves().iter().map(|leaf| {
-        let keys = leaf.fst().iter().map(|k| k.as_str().to_owned()).collect();
-        let values = leaf.snd().iter().map(|value| {
-            let name = super::syntax::native_name_ref(&mut rt.host, value.fst());
-            let data = value.snd();
-            let priority = small(data.fst(), "instance priority out of range")?;
-            let order = data.snd().iter().map(|i| small(i, "instance argument index out of range")).collect::<R<_>>()?;
-            Ok((name, priority, order))
-        }).collect::<R<_>>()?;
-        Ok(InstanceLeafChange { keys, values })
-    }).collect::<R<_>>()?;
-    Ok(InstanceViewChange { leaves, opened, closed, erased, restored })
+fn format_name_escaped(n: Ref<'_, lean::Name>) -> String {
+    let comps = lean_rt::name::name_components(n);
+    if comps.is_empty() {
+        return "[anonymous]".into();
+    }
+    let mut out = String::new();
+    for (i, comp) in comps.iter().enumerate() {
+        if i > 0 {
+            out.push('.');
+        }
+        match comp {
+            lean_rt::name::Comp::Num(k) => {
+                use std::fmt::Write;
+                let _ = write!(out, "{k}");
+            }
+            lean_rt::name::Comp::Str(s) => {
+                let needs_escape = s.is_empty()
+                    || s.bytes().all(|b| b.is_ascii_digit())
+                    || s.contains('.')
+                    || s.contains('«')
+                    || s.contains('»')
+                    || s.chars().any(|c| c.is_whitespace());
+                if needs_escape {
+                    out.push('«');
+                    out.push_str(s);
+                    out.push('»');
+                } else {
+                    out.push_str(s);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn quote_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\x{:02x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn key_to_string(key: Ref<'_, DiscrKey>) -> String {
+    match key.view() {
+        DiscrKeyView::Const(c) => format!("const:{}:{}", format_name_escaped(c.field0()), format_nat(c.field1())),
+        DiscrKeyView::Fvar(_) => "fvar".into(),
+        DiscrKeyView::Lit(l) => match l.field0().view() {
+            LiteralView::NatVal(v) => format!("lit:{}", format_nat(v.val())),
+            LiteralView::StrVal(v) => format!("lit:{}", quote_string(v.val().as_str())),
+        },
+        DiscrKeyView::Star => "*".into(),
+        DiscrKeyView::Other => "other".into(),
+        DiscrKeyView::Arrow => "arrow".into(),
+        DiscrKeyView::Proj(p) => format!("proj:{}:{}:{}", format_name_escaped(p.field0()), format_nat(p.field1()), format_nat(p.field2())),
+    }
+}
+
+fn decode_entry_values<'a, C: Core>(
+    rt: &mut Rt<H<C>>,
+    entries: impl IntoIterator<Item = Ref<'a, lean::MetaInstanceEntry>>,
+) -> R<Vec<(crate::name::Name, u32, Vec<u32>)>> {
+    let mut out = Vec::new();
+    for entry in entries {
+        let Some(name) = entry.global_name().get() else { continue };
+        let name = super::syntax::native_name_ref(&mut rt.host, name);
+        let priority = small(entry.priority(), "instance priority out of range")?;
+        let order = entry.synth_order().iter().map(|i| small(i, "instance argument index out of range")).collect::<R<_>>()?;
+        out.push((name, priority, order));
+    }
+    Ok(out)
+}
+
+type InstanceTrie = DiscrTrie<lean::MetaInstanceEntry>;
+
+fn find_child<'a>(
+    children: Ref<'a, Array<Prod<DiscrKey, InstanceTrie>>>,
+    key: Ref<'_, DiscrKey>,
+) -> Option<Ref<'a, InstanceTrie>> {
+    let n = children.len();
+    if n == 0 {
+        return None;
+    }
+    let found = children.bin_search(0, n - 1, |entry| {
+        super::simp::trie::key_cmp_typed(entry.fst(), key)
+    })?;
+    Some(found.snd())
+}
+
+fn instance_leaf_changes_concrete<'a, C: Core>(
+    rt: &mut Rt<H<C>>,
+    keys: &mut Vec<Ref<'a, DiscrKey>>,
+    before: Option<Ref<'a, InstanceTrie>>,
+    after: Option<Ref<'a, InstanceTrie>>,
+    leaves: &mut Vec<crate::info::InstanceLeafChange>,
+) -> R<()> {
+    if let (Some(b), Some(a)) = (before, after) && b.same(a) {
+        return Ok(());
+    }
+    let before = match before {
+        Some(b) => Some(super::simp::trie::lazy::resolved_instance(rt, b)?),
+        None => None,
+    };
+    let after = match after {
+        Some(a) => Some(super::simp::trie::lazy::resolved_instance(rt, a)?),
+        None => None,
+    };
+    enum Children<'a> {
+        Empty,
+        Chain(Ref<'a, DiscrKey>, Ref<'a, InstanceTrie>),
+        Many(Ref<'a, Array<Prod<DiscrKey, InstanceTrie>>>),
+    }
+    fn unpack<'a>(t: Option<Ref<'a, InstanceTrie>>) -> (Option<Ref<'a, Array<lean::MetaInstanceEntry>>>, Children<'a>) {
+        match t.and_then(|t| t.try_concrete()) {
+            None => (None, Children::Empty),
+            Some(lean_rt::containers::ConcreteDiscrTrie::Chain { key, child }) => (None, Children::Chain(key, child)),
+            Some(lean_rt::containers::ConcreteDiscrTrie::Node { vs, children }) => (Some(vs), Children::Many(children)),
+        }
+    }
+    let (old_vs, old_cs) = unpack(before);
+    let (new_vs, new_cs) = unpack(after);
+    let old_empty = old_vs.is_none_or(|v| v.is_empty());
+    let new_empty = new_vs.is_none_or(|v| v.is_empty());
+    let same_vs = match (old_vs, new_vs) {
+        (Some(a), Some(b)) => a.same(b),
+        (None, None) => true,
+        _ => false,
+    };
+    if (!old_empty || !new_empty) && !same_vs {
+        let key_strs = keys.iter().map(|&k| key_to_string(k)).collect();
+        let values = match new_vs {
+            Some(vs) => decode_entry_values(rt, vs.iter())?,
+            None => Vec::new(),
+        };
+        leaves.push(crate::info::InstanceLeafChange { keys: key_strs, values });
+    }
+    fn lookup_in<'a>(cs: &Children<'a>, key: Ref<'_, DiscrKey>) -> Option<Ref<'a, InstanceTrie>> {
+        match *cs {
+            Children::Empty => None,
+            Children::Chain(k, c) => super::simp::trie::map::same_key(k, key).then_some(c),
+            Children::Many(arr) => find_child(arr, key),
+        }
+    }
+    match new_cs {
+        Children::Empty => {}
+        Children::Chain(k, c) => {
+            keys.push(k);
+            instance_leaf_changes_concrete(rt, keys, lookup_in(&old_cs, k), Some(c), leaves)?;
+            keys.pop();
+        }
+        Children::Many(arr) => {
+            for pair in arr.iter() {
+                let (k, c) = (pair.fst(), pair.snd());
+                keys.push(k);
+                instance_leaf_changes_concrete(rt, keys, lookup_in(&old_cs, k), Some(c), leaves)?;
+                keys.pop();
+            }
+        }
+    }
+    match old_cs {
+        Children::Empty => {}
+        Children::Chain(k, c) => {
+            if lookup_in(&new_cs, k).is_none() {
+                keys.push(k);
+                instance_leaf_changes_concrete(rt, keys, Some(c), None, leaves)?;
+                keys.pop();
+            }
+        }
+        Children::Many(arr) => {
+            for pair in arr.iter() {
+                let (k, c) = (pair.fst(), pair.snd());
+                if lookup_in(&new_cs, k).is_none() {
+                    keys.push(k);
+                    instance_leaf_changes_concrete(rt, keys, Some(c), None, leaves)?;
+                    keys.pop();
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Collect keys present in `tree` and absent from `other`, skipping pointer-equal subtrees.
+fn name_tree_added<C: Core>(
+    rt: &mut Rt<H<C>>,
+    tree: Ref<'_, TreeImpl<lean::Name, Any>>,
+    other: Ref<'_, TreeImpl<lean::Name, Any>>,
+    out: &mut Vec<crate::name::Name>,
+) {
+    if tree.same(other) {
+        return;
+    }
+    if let TreeImplView::Inner(n) = tree.view() {
+        name_tree_added(rt, n.l(), other, out);
+        if super::terms::queries::name_tree_value(other, n.k()).is_none() {
+            out.push(super::syntax::native_name_ref(&mut rt.host, n.k()));
+        }
+        name_tree_added(rt, n.r(), other, out);
+    }
+}
+
+/// Diff two `ScopedEnvExtension.State Instances` frames directly in Rust without full-tree Lean scans
+/// or forcing lazy instance subtrees.
+fn changed_instance_view<C: Core>(
+    rt: &mut Rt<H<C>>,
+    before: Ref<'_>,
+    after: Ref<'_>,
+) -> R<Option<crate::info::InstanceViewChange>> {
+    if before.same(after) {
+        return Ok(None);
+    }
+    let before_inst = before.field(0);
+    let after_inst = after.field(0);
+    let mut leaves = Vec::new();
+    let old_root = before_inst.field(0).downcast::<PhmNode<DiscrKey, InstanceTrie>>().map_err(lean_rt::interp::Trap)?;
+    let new_root = after_inst.field(0).downcast::<PhmNode<DiscrKey, InstanceTrie>>().map_err(lean_rt::interp::Trap)?;
+    if !old_root.same(new_root) {
+        let mut ch = Vec::new();
+        let mut removed = false;
+        super::phm::phm_diff(Some(old_root), new_root, &super::simp::trie::map::same_key, &mut ch, &mut removed);
+        for (key, new_trie, old_trie) in ch {
+            if let Some(lazy_leaves) = super::simp::trie::lazy::instance_leaf_changes_lazy(rt, old_trie, new_trie)? {
+                let root_str = key_to_string(key);
+                for (subpath, entries) in lazy_leaves {
+                    let mut key_strs = Vec::with_capacity(1 + subpath.len());
+                    key_strs.push(root_str.clone());
+                    key_strs.extend(subpath.iter().map(|&k| key_to_string(k)));
+                    let values = decode_entry_values(rt, entries)?;
+                    leaves.push(crate::info::InstanceLeafChange { keys: key_strs, values });
+                }
+            } else {
+                let mut path = vec![key];
+                instance_leaf_changes_concrete(rt, &mut path, old_trie, Some(new_trie), &mut leaves)?;
+            }
+        }
+        if removed {
+            let mut rem_ch = Vec::new();
+            let mut dummy = false;
+            super::phm::phm_diff(Some(new_root), old_root, &super::simp::trie::map::same_key, &mut rem_ch, &mut dummy);
+            for (key, old_trie, in_new) in rem_ch {
+                if in_new.is_none() {
+                    let mut path = vec![key];
+                    instance_leaf_changes_concrete(rt, &mut path, Some(old_trie), None, &mut leaves)?;
+                }
+            }
+        }
+    }
+    let mut opened = Vec::new();
+    let mut closed = Vec::new();
+    let old_scopes = before.field(1).downcast::<TreeImpl<lean::Name, Any>>().map_err(lean_rt::interp::Trap)?;
+    let new_scopes = after.field(1).downcast::<TreeImpl<lean::Name, Any>>().map_err(lean_rt::interp::Trap)?;
+    if !old_scopes.same(new_scopes) {
+        name_tree_added(rt, new_scopes, old_scopes, &mut opened);
+        name_tree_added(rt, old_scopes, new_scopes, &mut closed);
+    }
+    let mut erased = Vec::new();
+    let mut restored = Vec::new();
+    let old_erased = before_inst.field(2).downcast::<PhmNode<lean::Name, Any>>().map_err(lean_rt::interp::Trap)?;
+    let new_erased = after_inst.field(2).downcast::<PhmNode<lean::Name, Any>>().map_err(lean_rt::interp::Trap)?;
+    if !old_erased.same(new_erased) {
+        let mut ch = Vec::new();
+        let mut removed = false;
+        super::phm::phm_diff(Some(old_erased), new_erased, &lean_rt::name::eq, &mut ch, &mut removed);
+        for (name, _, old) in ch {
+            if old.is_none() {
+                erased.push(super::syntax::native_name_ref(&mut rt.host, name));
+            }
+        }
+        if removed {
+            let mut rem_ch = Vec::new();
+            let mut dummy = false;
+            super::phm::phm_diff(Some(new_erased), old_erased, &lean_rt::name::eq, &mut rem_ch, &mut dummy);
+            for (name, _, in_new) in rem_ch {
+                if in_new.is_none() {
+                    restored.push(super::syntax::native_name_ref(&mut rt.host, name));
+                }
+            }
+        }
+    }
+    if leaves.is_empty() && opened.is_empty() && closed.is_empty() && erased.is_empty() && restored.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(crate::info::InstanceViewChange { leaves, opened, closed, erased, restored }))
 }
 
 lean_rt::prim! {
@@ -96,7 +405,7 @@ pub(super) fn register<C: Core>(rt: &mut Rt<H<C>>) {
 mod tests {
     use crate::elab::lean_meta::lend::Lend as _;
     use super::*;
-    use lean_rt::typed::Value;
+    use lean_rt::typed::{Erased, Value};
 
     struct NameKeys;
     impl super::super::phm::Keys<Any> for NameKeys {

@@ -246,9 +246,10 @@ theorem digit_table : (toStr "0123456789").val.map (·.val) = [48, 49, 50, 51, 5
   rw [toStr_ascii hfit hascii, hlist]
   rfl
 
-/-- The decimal digit writer (`env.rs:707-710`) appends one decimal digit. -/
-theorem push_digit_digit {text out : String} {digit : Usize} (bound : digit.val < 10)
-    (run : env.push_digit text digit = Result.ok out) : ∃ D, out = text ++ D ∧ DigitText D := by
+/-- The digit writer (`env.rs:707-710`) appends `Nat.digitChar digit.val`. -/
+private theorem push_digit_eq_char {text out : String} {digit : Usize} (bound : digit.val < 10)
+    (run : env.push_digit text digit = Result.ok out) :
+    out = text ++ String.singleton (Nat.digitChar digit.val) := by
   unfold env.push_digit at run
   obtain ⟨i, hi, run⟩ := bind_eq_ok run
   have hiv : i.val = digit.val + 1 := by
@@ -263,11 +264,10 @@ theorem push_digit_digit {text out : String} {digit : Usize} (bound : digit.val 
     unfold alloc.string.String.push_str at run
     obtain ⟨R, hR, run⟩ := bind_eq_ok run
     cases Result.ok_injective run
-    refine ⟨R, rfl, ?_⟩
     have hRs := strOfString_stringOfStr hR
-    -- the appended text is the digit's character
     have hdig : ∀ d, d < 10 → ∀ (L : List U8) (hL : L.map (·.val) = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57])
-        (x : Str), x.val = (L.take (d + 1)).drop d → ∀ R : String, StdModel.strOfString R = Result.ok x → DigitText R := by
+        (x : Str), x.val = (L.take (d + 1)).drop d → ∀ R : String, StdModel.strOfString R = Result.ok x →
+        R = String.singleton (Nat.digitChar d) := by
       intro d hd L hL x hx R hR
       have hcases : d = 0 ∨ d = 1 ∨ d = 2 ∨ d = 3 ∨ d = 4 ∨ d = 5 ∨ d = 6 ∨ d = 7 ∨ d = 8 ∨ d = 9 := by omega
       have hmap : x.val.map (·.val) = [48 + d] := by
@@ -279,13 +279,109 @@ theorem push_digit_digit {text out : String} {digit : Usize} (bound : digit.val 
         refine (strOfString_eq_toStr hR hS).mp (Slice.ext _ _ ?_)
         apply List.map_injective_iff.mpr (fun a b h => UScalar.eq_of_val_eq h)
         rw [hmap, toStr_ascii hS hSa, hSl]
-      have hS := hval (String.singleton (Char.ofNat (48 + d)))
+      have hS := hval (String.singleton (Nat.digitChar d))
       rcases hcases with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
-        (rw [hS (lit_fits _ (by change 1 ≤ 1000; omega)) (by simp) (by rfl)]
-         simp [DigitText])
-    exact hdig digit.val bound _ digit_table _
-      (by simp only [Slice.from_val]; rw [hiv]) R hRs
+        exact hS (lit_fits _ (by change 1 ≤ 1000; omega)) (by simp [Nat.digitChar]) (by decide)
+    rw [hdig digit.val bound _ digit_table _ (by simp only [Slice.from_val]; rw [hiv]) R hRs]
   · simp at hsd
+
+theorem push_digit_digit {text out : String} {digit : Usize} (bound : digit.val < 10)
+    (run : env.push_digit text digit = Result.ok out) : ∃ D, out = text ++ D ∧ DigitText D := by
+  refine ⟨String.singleton (Nat.digitChar digit.val), push_digit_eq_char bound run, ?_⟩
+  have hcases : digit.val = 0 ∨ digit.val = 1 ∨ digit.val = 2 ∨ digit.val = 3 ∨ digit.val = 4 ∨
+      digit.val = 5 ∨ digit.val = 6 ∨ digit.val = 7 ∨ digit.val = 8 ∨ digit.val = 9 := by omega
+  rcases hcases with h | h | h | h | h | h | h | h | h | h <;> rw [h] <;> simp [DigitText, Nat.digitChar]
+
+private theorem toDigitsCore_append (fuel n : Nat) (ds : List Char) :
+    Nat.toDigitsCore 10 fuel n ds = Nat.toDigitsCore 10 fuel n List.nil ++ ds := by
+  induction fuel generalizing n ds with
+  | zero => rfl
+  | succ f ih =>
+    rw [Nat.toDigitsCore, Nat.toDigitsCore]
+    by_cases h0 : n / 10 = 0
+    · simp [h0]
+    · simp only [h0, ↓reduceIte]
+      rw [ih (n / 10) (Nat.digitChar (n % 10) :: ds), ih (n / 10) ([Nat.digitChar (n % 10)] : List Char),
+        List.append_assoc, List.singleton_append]
+
+private theorem toString_nat_ge10 {n : Nat} (hge : 10 ≤ n) :
+    toString n = toString (n / 10) ++ String.singleton (Nat.digitChar (n % 10)) := by
+  have h1 : ∀ m, toString m = String.ofList (Nat.toDigits 10 m) := fun _ => rfl
+  rw [h1 n, h1 (n / 10)]
+  unfold Nat.toDigits
+  have hstep : Nat.toDigitsCore 10 (n + 1) n List.nil =
+      Nat.toDigitsCore 10 n (n / 10) ([Nat.digitChar (n % 10)] : List Char) := by
+    rw [Nat.toDigitsCore, ite_eq_right (by omega)]
+  rw [hstep, toDigitsCore_append]
+  have hfuel : Nat.toDigitsCore 10 n (n / 10) List.nil = Nat.toDigitsCore 10 (n / 10 + 1) (n / 10) List.nil := by
+    have hgen : ∀ (f₁ f₂ m : Nat), m < f₁ → m < f₂ →
+        Nat.toDigitsCore 10 f₁ m List.nil = Nat.toDigitsCore 10 f₂ m List.nil := by
+      intro f₁
+      induction f₁ with
+      | zero => intro _ m hm; omega
+      | succ f₁ ih =>
+        intro f₂ m hm₁ hm₂
+        cases f₂ with
+        | zero => omega
+        | succ f₂ =>
+          rw [Nat.toDigitsCore, Nat.toDigitsCore]
+          by_cases h0 : m / 10 = 0
+          · simp [h0]
+          · simp only [h0, ↓reduceIte]
+            rw [toDigitsCore_append f₁, toDigitsCore_append f₂, ih f₂ (m / 10) (by omega) (by omega)]
+    exact hgen n (n / 10 + 1) (n / 10) (by omega) (Nat.lt_succ_self _)
+  rw [hfuel, String.ofList_append]
+  rfl
+
+private theorem toString_nat_lt10 {n : Nat} (hlt : n < 10) :
+    toString n = String.singleton (Nat.digitChar n) := by
+  change String.ofList (Nat.toDigits 10 n) = String.singleton (Nat.digitChar n)
+  unfold Nat.toDigits Nat.toDigitsCore
+  rw [ite_eq_left (by omega), Nat.mod_eq_of_lt hlt]
+  rfl
+
+/-- `env.push_decimal` appends the exact Lean decimal representation `toString n.val`. -/
+theorem push_decimal_eq_toString :
+    ∀ (text : String) (n : U64) (out : String),
+      env.push_decimal text n = Result.ok out → out = text ++ toString n.val := by
+  intro text
+  partial_induct env.push_decimal
+  intro decimal ih n out run
+  dsimp! (config := {zeta := true, iota := true, proj := true}) only at run
+  have hcast : ∀ r : U64, r.val < 10 → (UScalar.cast .Usize r).val = r.val := fun r hr => by
+    rw [UScalar.cast_val_mod_pow_of_inBounds_eq]
+    cases System.Platform.numBits_eq <;> simp_all [UScalarTy.numBits] <;> omega
+  split at run
+  · rename_i hge
+    have hgeNat : 10 ≤ n.val := hge
+    obtain ⟨q, hq, run⟩ := bind_eq_ok run
+    obtain ⟨wp, hp, run⟩ := bind_eq_ok run
+    obtain ⟨r, hr, run⟩ := bind_eq_ok run
+    simp only [lift, bind_ok] at run
+    have hvq : q.val = n.val / 10 := by
+      obtain ⟨z, hz, hvz⟩ := UScalar.div_spec (x := n) (y := 10#u64) (by decide)
+      cases Result.ok_injective (hq.symm.trans hz); exact hvz
+    have hvr : r.val = n.val % 10 := by
+      have hsp := UScalar.rem_spec (x := n) (y := 10#u64) (by decide)
+      rw [hr, WP.spec_ok] at hsp; exact hsp
+    have hwp := ih q wp hp
+    have hrLt : r.val < 10 := by omega
+    have hcr := hcast r hrLt
+    have hout := push_digit_eq_char (by omega) run
+    rw [hout, hwp, hvq, hcr, hvr, String.append_assoc, ← toString_nat_ge10 hgeNat]
+  · rename_i hlt
+    have hltNat : n.val < 10 := by
+      have : ¬ 10 ≤ n.val := hlt
+      omega
+    obtain ⟨r, hr, run⟩ := bind_eq_ok run
+    simp only [lift, bind_ok] at run
+    have hvr : r.val = n.val % 10 := by
+      have hsp := UScalar.rem_spec (x := n) (y := 10#u64) (by decide)
+      rw [hr, WP.spec_ok] at hsp; exact hsp
+    have hrLt : r.val < 10 := by omega
+    have hcr := hcast r hrLt
+    have hout := push_digit_eq_char (by omega) run
+    rw [hout, hcr, hvr, Nat.mod_eq_of_lt hltNat, ← toString_nat_lt10 hltNat]
 
 /-- The decimal writer (`env.rs:712-722`) appends decimal digits. -/
 theorem push_decimal_digits : ∀ text n out, env.push_decimal text n = Result.ok out → ∃ D, out = text ++ D ∧ DigitText D := by
@@ -489,6 +585,5 @@ theorem fresh_universe_ok {ctx : synthetic.Context} {ev ev' : env.Environment} {
       rw [hdisp _ _ hd, hxN' _ _ ha] at hcd
       exact hae (Option.some.inj hcd)
 
-#print axioms fresh_universe_ok
 
 end Layered.Check

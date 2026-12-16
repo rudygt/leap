@@ -277,7 +277,11 @@ impl<C: Core> Elab<C> {
             return Exported::AsIs;
         }
         let private = self.m.st_ref().names.is_private(c.name);
-        let original_view = private || self.async_proof;
+        let fun_principle = reserved && (matches!(action, Some(Reserved::FunInd(..) | Reserved::FunCases(..))) || wf_induct);
+        // Under `Elab.async = false`, theorem proofs run synchronously (`self.async_proof == false`),
+        // so non-exporting functional induction/cases realizations would weaken to `Axiom` whose
+        // motive-returning conclusion fails `subsumesInfo`'s `isPropCheap` across diamond imports.
+        let original_view = private || self.async_proof || (fun_principle && !self.m.opts().elab_async && !self.exporting());
         if proof_local {
             Exported::Absent
         } else if private && self.m.module_of(for_const).is_none() && self.m.contains_public(for_const) {
@@ -285,18 +289,15 @@ impl<C: Core> Elab<C> {
             // realization context keeps (`enableRealizationsForConst`'s options): `addDeclCore` exports the
             // realization as is.
             Exported::AsIs
-        } else if original_view && reserved {
+        } else if fun_principle && !self.has_exposed_body(self.m.st_ref().names.prefix(c.name)) {
             // The public environment consults allRealizations only for names reserved
             // in that view. isFunInductName and isFunCasesName require a definition.
-            let fun_principle = matches!(action, Some(Reserved::FunInd(..) | Reserved::FunCases(..))) || wf_induct;
-            if fun_principle && !self.has_exposed_body(self.m.st_ref().names.prefix(c.name)) {
-                Exported::Absent
-            } else {
-                if private {
-                    self.private_realizations.insert(c.name);
-                }
-                Exported::AsIs
+            Exported::Absent
+        } else if original_view && reserved {
+            if private {
+                self.private_realizations.insert(c.name);
             }
+            Exported::AsIs
         } else if private {
             Exported::Absent
         } else if matches!(c.kind, Kind::Thm { .. }) {
@@ -817,6 +818,12 @@ impl<C: Core> Elab<C> {
         }
         if self.m.find(n).is_some() {
             self.replay_realization_of(n);
+            if let Some(made) = self.realization_of(n) {
+                for &c in made.iter() {
+                    self.note_realized(c);
+                    self.replayed.push(c);
+                }
+            }
             self.note_realized(n);
             self.aux_name_idx += 1;
             return Ok(());

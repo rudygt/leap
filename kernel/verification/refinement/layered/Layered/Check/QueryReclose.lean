@@ -67,7 +67,6 @@ theorem bindRaw_reclosed (lam : Bool) {nodes : Nat → Option expr_ast.Node} {rb
       simp only [binderRaw] at h
       cases h with | pi hc hd hb => exact key (by simpa using hc) hd hb
 
-#print axioms bindRaw_reclosed
 
 /-- An opened local's type has a raw denotation. -/
 theorem OpenedBinder.raw {nodes : Nat → Option expr_ast.Node} {args : List RawTerm}
@@ -133,7 +132,6 @@ theorem u32_nodup_length_le {l : List U32} (h : l.Nodup) : l.length ≤ 2 ^ 32 :
   have := Finset.card_le_card hsub
   rwa [List.toFinset_card_of_nodup hm, Finset.card_range, List.length_map] at this
 
-#print axioms opened_varOK
 
 theorem ReclosedBinders.peelLams {nodes : Nat → Option expr_ast.Node} {e body : U32} {ds : List U32}
     (h : ReclosedBinders nodes true e ds body) : peelWrittenLams nodes ds.length e = some (ds, body) := by
@@ -226,7 +224,6 @@ theorem exprDenotes_reclose {L : LogicalWorld} {n m : Nat} {Ξ : LocalTele L.ζ 
     rfl
   rwa [hl] at h
 
-#print axioms exprDenotes_reclose
 
 /-- Depth-zero specialization of `exprDenotes_openFree_aux`: opening a written term's `n`
 outermost bound variables to distinct free variables `ids` preserves its reading and projection
@@ -290,7 +287,6 @@ theorem reclosedDomain_reads {L : LogicalWorld} {k m : Nat} {Ξ : LocalTele L.ζ
     0 (by omega) (fun fv => by simp [liftFreeN, liftFreeN_apply]) hrt (by omega) hz
   exact exprDenotes_reclose hlen hnd hdz hpz hz hd
 
-#print axioms reclosedDomain_reads
 
 /-- The reclosed domains of the locals opened from a read telescope read as its entries' types. -/
 theorem domainsRead_of_opened {L : LogicalWorld} {bs : List (U32 ⊕ (U32 × U32))} {k m : Nat}
@@ -372,7 +368,6 @@ theorem domainsRead_of_opened {L : LogicalWorld} {bs : List (U32 ⊕ (U32 × U32
     · exact (reclosedDomain_reads hk hnd' hden hpt hrt hz1 h1 h2).1
     · exact (reclosedDomain_reads hk hnd' hden hpt hrt hz1 h1 h2).2
 
-#print axioms domainsRead_of_opened
 
 /-- The opened frame's free map agrees with the telescope's let substitution, and every opened local
 has a reading. -/
@@ -434,7 +429,6 @@ theorem returnedDomainsMatch_of_domainsRead {L : LogicalWorld} {ds : List U32} {
     exact .snocLet (hR _ rfl rfl) ⟨hd, hA, fun r' h' =>
       exprDenotes_unique_defeq hΓ (CtxEquiv.refl hΓ) (fun _ => .inl rfl) hd h' hA⟩ hA
 
-#print axioms returnedDomainsMatch_of_domainsRead
 
 end
 

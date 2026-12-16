@@ -331,6 +331,17 @@ pub(in crate::elab::lean_meta) fn resolved<'a, C: Core>(rt: &mut Rt<H<C>>, t: Re
     }
 }
 
+/// An instance trie's root value as Leap's typed readers take it: the subtree a lazy one stands for, built.
+pub(in crate::elab::lean_meta) fn resolved_instance<'a, C: Core>(
+    rt: &mut Rt<H<C>>,
+    t: Ref<'a, DiscrTrie<lean::MetaInstanceEntry>>,
+) -> R<Ref<'a, DiscrTrie<lean::MetaInstanceEntry>>> {
+    match t.external::<LazyTrie<InstanceEntry>>() {
+        Some(l) => Ok(force::<C, InstanceEntry>(rt, l)?),
+        None => Ok(t),
+    }
+}
+
 /// [`resolved`] for a root value read with its values as any values (`getMatchCore`'s override).
 pub(in crate::elab::lean_meta) fn resolved_any<'a, C: Core>(rt: &mut Rt<H<C>>, t: Ref<'a, DiscrTrie<Any>>) -> R<Ref<'a, DiscrTrie<Any>>> {
     if let Some(l) = t.external::<LazyTrie<SimpTheorem>>() {
@@ -390,39 +401,44 @@ pub(in crate::elab::lean_meta) fn field<'a, C: Core>(rt: &mut Rt<H<C>>, o: Ref<'
 
 /// A lazy subtree that continues another root value under the same key: its base, its entries, and how many of them
 /// the other stands for (with the same base).
-struct Continuation {
-    base: Option<Ref<'static, SimpTrie>>,
-    entries: Vec<Entry<lean::MetaSimpTheorem>>,
+struct Continuation<V: LazyValue> {
+    base: Option<Ref<'static, DiscrTrie<V::Lean>>>,
+    entries: Vec<Entry<V::Lean>>,
     old_len: usize,
 }
 
-/// How lazy subtree `new` continues `old`: `old` a lazy subtree of a prefix of its entries over its base, or its base
-/// itself. None when it does not (or `old` is absent: the whole subtree is new).
-fn continuation(old: Option<Ref<SimpTrie>>, new: Ref<SimpTrie>) -> Option<Continuation> {
-    let n = new.external::<LazyTrie<SimpTheorem>>()?.get();
+/// How lazy subtree `new` continues `old`: `old` a lazy subtree of a prefix of its entries over its base, its base
+/// itself, or absent when `new` has no base. None when it does not.
+fn continuation<V: LazyValue>(old: Option<Ref<DiscrTrie<V::Lean>>>, new: Ref<DiscrTrie<V::Lean>>) -> Option<Continuation<V>> {
+    let n = new.external::<LazyTrie<V>>()?.get();
     let pending = n.pending.borrow().clone();
     let p = pending.borrow();
     let new_len = n.len.get();
-    let same_base = |b: Option<Ref<'static, SimpTrie>>| match (b, n.base) {
+    let same_base = |b: Option<Ref<'static, DiscrTrie<V::Lean>>>| match (b, n.base) {
         (None, None) => true,
         (Some(a), Some(b)) => a.same(b),
         _ => false,
     };
-    let old = old?;
-    let old_len = match old.external::<LazyTrie<SimpTheorem>>() {
-        Some(o) => {
-            let o = o.get();
-            let len = o.len.get();
-            if !same_base(o.base) || len > new_len { return None; }
-            let op = o.pending.borrow().clone();
-            if !Rc::ptr_eq(&op, &pending) {
-                let q = op.borrow();
-                if !q.entries[..len].iter().zip(&p.entries[..len]).all(|(a, b)| a.0.same(b.0) && a.1.same(b.1)) { return None; }
-            }
-            len
+    let old_len = match old {
+        None => {
+            if n.base.is_some() { return None; }
+            0
         }
-        None if n.base.is_some_and(|b| b.same(old)) => 0,
-        None => return None,
+        Some(old) => match old.external::<LazyTrie<V>>() {
+            Some(o) => {
+                let o = o.get();
+                let len = o.len.get();
+                if !same_base(o.base) || len > new_len { return None; }
+                let op = o.pending.borrow().clone();
+                if !Rc::ptr_eq(&op, &pending) {
+                    let q = op.borrow();
+                    if !q.entries[..len].iter().zip(&p.entries[..len]).all(|(a, b)| a.0.same(b.0) && a.1.same(b.1)) { return None; }
+                }
+                len
+            }
+            None if n.base.is_some_and(|b| b.same(old)) => 0,
+            None => return None,
+        },
     };
     Some(Continuation { base: n.base, entries: p.entries[..new_len].to_vec(), old_len })
 }
@@ -446,7 +462,7 @@ fn path_order(a: &[Ref<DiscrKey>], b: &[Ref<DiscrKey>]) -> std::cmp::Ordering {
 }
 
 /// The node at `path` below `t`, if it has one.
-fn descend(mut t: Ref<'static, SimpTrie>, path: &[Ref<DiscrKey>]) -> Option<Ref<'static, SimpTrie>> {
+fn descend<T: 'static>(mut t: Ref<'static, DiscrTrie<T>>, path: &[Ref<DiscrKey>]) -> Option<Ref<'static, DiscrTrie<T>>> {
     for k in path {
         t = match t.try_concrete()? {
             lean_rt::containers::ConcreteDiscrTrie::Chain { key, child } => {
@@ -462,8 +478,8 @@ fn descend(mut t: Ref<'static, SimpTrie>, path: &[Ref<DiscrKey>]) -> Option<Ref<
 
 /// The values of the node at `path` of the subtree `entries` make over `base`, as insertion leaves them: each entry
 /// whose keys below the root are `path` replaces the first equal value or is appended.
-fn node_values<C: Core>(rt: &mut Rt<H<C>>, base: Option<Ref<'static, SimpTrie>>, entries: &[Entry<lean::MetaSimpTheorem>], at: &[Ref<DiscrKey>]) -> R<Vec<Ref<'static, lean::MetaSimpTheorem>>> {
-    let mut vs: Vec<Ref<'static, lean::MetaSimpTheorem>> = base.and_then(|b| descend(b, at)).and_then(|n| n.try_concrete()).map(|n| match n {
+fn node_values<C: Core, V: LazyValue>(rt: &mut Rt<H<C>>, base: Option<Ref<'static, DiscrTrie<V::Lean>>>, entries: &[Entry<V::Lean>], at: &[Ref<DiscrKey>]) -> R<Vec<Ref<'static, V::Lean>>> {
+    let mut vs: Vec<Ref<'static, V::Lean>> = base.and_then(|b| descend(b, at)).and_then(|n| n.try_concrete()).map(|n| match n {
         lean_rt::containers::ConcreteDiscrTrie::Node { vs, .. } => vs.iter().collect(),
         lean_rt::containers::ConcreteDiscrTrie::Chain { .. } => Vec::new(),
     }).unwrap_or_default();
@@ -471,18 +487,40 @@ fn node_values<C: Core>(rt: &mut Rt<H<C>>, base: Option<Ref<'static, SimpTrie>>,
         if !same_path(&path(keys), at) { continue; }
         let mut found = None;
         for (j, &old) in vs.iter().enumerate() {
-            if <SimpTheorem as super::Value>::eq(rt, value, old)? { found = Some(j); break; }
+            if <V as super::Value>::eq(rt, value, old)? { found = Some(j); break; }
         }
         match found { Some(j) => vs[j] = value, None => vs.push(value) }
     }
     Ok(vs)
 }
 
+/// The changed leaf paths (below the root key) and their new entries when `new` is a lazy instance subtree continuing
+/// `old`, without forcing either subtree. None when `new` does not continue `old`.
+pub(in crate::elab::lean_meta) fn instance_leaf_changes_lazy<C: Core>(
+    rt: &mut Rt<H<C>>,
+    old: Option<Ref<DiscrTrie<lean::MetaInstanceEntry>>>,
+    new: Ref<DiscrTrie<lean::MetaInstanceEntry>>,
+) -> R<Option<Vec<(Vec<Ref<'static, DiscrKey>>, Vec<Ref<'static, lean::MetaInstanceEntry>>)>>> {
+    let Some(c) = continuation::<InstanceEntry>(old, new) else { return Ok(None) };
+    let mut paths: Vec<Vec<Ref<'static, DiscrKey>>> = Vec::new();
+    for &(keys, _) in &c.entries[c.old_len..] {
+        let p = path(keys);
+        if !paths.iter().any(|q| same_path(q, &p)) { paths.push(p); }
+    }
+    paths.sort_by(|a, b| path_order(a, b));
+    let mut out = Vec::with_capacity(paths.len());
+    for p in paths {
+        let after = node_values::<C, InstanceEntry>(rt, c.base, &c.entries, &p)?;
+        out.push((p, after));
+    }
+    Ok(Some(out))
+}
+
 /// The theorems the root value `new` has that `old` lacks (by identity), in the tree's order, when `new` is a lazy
 /// subtree continuing `old` ([`continuation`]): only the nodes at the added entries' key paths differ, and their values
 /// follow from the entries with those paths, so neither subtree is built. None when `new` does not continue `old`.
 pub(in crate::elab::lean_meta) fn added_by<C: Core>(rt: &mut Rt<H<C>>, old: Option<Ref<SimpTrie>>, new: Ref<SimpTrie>) -> R<Option<Vec<Ref<'static, lean::MetaSimpTheorem>>>> {
-    let Some(c) = continuation(old, new) else { return Ok(None) };
+    let Some(c) = continuation::<SimpTheorem>(old, new) else { return Ok(None) };
     let mut paths: Vec<Vec<Ref<'static, DiscrKey>>> = Vec::new();
     for &(keys, _) in &c.entries[c.old_len..] {
         let p = path(keys);
@@ -491,8 +529,8 @@ pub(in crate::elab::lean_meta) fn added_by<C: Core>(rt: &mut Rt<H<C>>, old: Opti
     paths.sort_by(|a, b| path_order(a, b));
     let mut out = Vec::new();
     for p in &paths {
-        let before = node_values(rt, c.base, &c.entries[..c.old_len], p)?;
-        let after = node_values(rt, c.base, &c.entries, p)?;
+        let before = node_values::<C, SimpTheorem>(rt, c.base, &c.entries[..c.old_len], p)?;
+        let after = node_values::<C, SimpTheorem>(rt, c.base, &c.entries, p)?;
         out.extend(after.into_iter().filter(|v| !before.iter().any(|w| w.same(*v))));
     }
     Ok(Some(out))
@@ -506,7 +544,7 @@ pub(in crate::elab::lean_meta) fn check_mode<C: Core>(rt: &mut Rt<H<C>>) -> bool
 /// added entries' key paths and every node above them, whose values follow from the entries with those paths. None
 /// when `new` does not continue `old`.
 fn origins_added<C: Core>(rt: &mut Rt<H<C>>, old: Ref<SimpTrie>, new: Ref<SimpTrie>, names: Ref<lean::PersistentHashMap<lean::SimpOrigin, Any>>) -> R<Option<Vec<Ref<'static, lean::MetaSimpTheorem>>>> {
-    let Some(c) = continuation(Some(old), new) else { return Ok(None) };
+    let Some(c) = continuation::<SimpTheorem>(Some(old), new) else { return Ok(None) };
     let mut nodes: Vec<Vec<Ref<'static, DiscrKey>>> = Vec::new();
     for &(keys, _) in &c.entries[c.old_len..] {
         let p = path(keys);
@@ -517,27 +555,115 @@ fn origins_added<C: Core>(rt: &mut Rt<H<C>>, old: Ref<SimpTrie>, new: Ref<SimpTr
     nodes.sort_by(|a, b| path_order(a, b));
     let mut out = Vec::new();
     for p in &nodes {
-        let vs = node_values(rt, c.base, &c.entries, p)?;
+        let vs = node_values::<C, SimpTheorem>(rt, c.base, &c.entries, p)?;
         out.extend(vs.into_iter().filter(|v| !super::map::origin_in(names, v.origin())));
     }
     Ok(Some(out))
 }
 
-lean_rt::prim! {
-    /// `Leap.simpTrieAdded (names₀) (t₀ t) (out)`: from the entries when `t` is a lazy subtree continuing `t₀`, else
-    /// Lean's.
-    fn simp_trie_added[C: Core](rt: H<C>) for lean_rt::overrides::LeapSimpTrieAdded => (names, old, new, out) -> Obj<Array<lean::MetaSimpTheorem>> {
-        let fast = origins_added(rt, old.borrow(), new.borrow(), names)?;
-        let Some(added) = fast else { return rt.fallback_fn((names, old, new, out)) };
-        if checking(rt) {
-            let from = out.borrow().len();
-            let slow: Obj<Array<lean::MetaSimpTheorem>> = rt.fallback_fn((names, old.clone(), new.clone(), out.clone()))?;
-            let tail: Vec<_> = slow.borrow().iter().skip(from).collect();
-            if tail.len() != added.len() || tail.iter().zip(&added).any(|(a, b)| !a.same(*b)) {
-                return lean_rt::interp::trap(format!("the lazy subtree diff found {} theorems where Leap.simpTrieAdded gives {}", added.len(), tail.len()));
+fn simp_trie_values_concrete<'a>(
+    names: Ref<'_, lean::PersistentHashMap<lean::SimpOrigin, Any>>,
+    t: Ref<'a, SimpTrie>,
+    out: &mut Vec<Ref<'a, lean::MetaSimpTheorem>>,
+) {
+    match t.try_concrete().expect("resolved simp trie") {
+        lean_rt::containers::ConcreteDiscrTrie::Chain { child, .. } => {
+            simp_trie_values_concrete(names, child, out);
+        }
+        lean_rt::containers::ConcreteDiscrTrie::Node { vs, children } => {
+            for v in vs.iter() {
+                if !super::map::origin_in(names, v.origin()) {
+                    out.push(v);
+                }
+            }
+            for pair in children.iter() {
+                simp_trie_values_concrete(names, pair.snd(), out);
             }
         }
-        Ok(added.into_iter().fold(out, |out, v| out.push(v.to_owned())))
+    }
+}
+
+fn simp_trie_added_concrete<'a>(
+    names: Ref<'_, lean::PersistentHashMap<lean::SimpOrigin, Any>>,
+    old: Ref<'_, SimpTrie>,
+    new: Ref<'a, SimpTrie>,
+    out: &mut Vec<Ref<'a, lean::MetaSimpTheorem>>,
+) {
+    if old.same(new) {
+        return;
+    }
+    enum OldChildren<'b> {
+        Chain(Ref<'b, DiscrKey>, Ref<'b, SimpTrie>),
+        Many(Ref<'b, Array<lean_rt::view::Prod<DiscrKey, SimpTrie>>>),
+    }
+    let old_cs = match old.try_concrete().expect("resolved old simp trie") {
+        lean_rt::containers::ConcreteDiscrTrie::Chain { key, child } => OldChildren::Chain(key, child),
+        lean_rt::containers::ConcreteDiscrTrie::Node { children, .. } => OldChildren::Many(children),
+    };
+    let find_old = |k: Ref<'_, DiscrKey>| -> Option<Ref<'_, SimpTrie>> {
+        match old_cs {
+            OldChildren::Chain(ok, oc) => super::map::same_key(ok, k).then_some(oc),
+            OldChildren::Many(arr) => {
+                let n = arr.len();
+                if n == 0 {
+                    return None;
+                }
+                let found = arr.bin_search(0, n - 1, |entry| super::key_cmp_typed(entry.fst(), k))?;
+                Some(found.snd())
+            }
+        }
+    };
+    match new.try_concrete().expect("resolved new simp trie") {
+        lean_rt::containers::ConcreteDiscrTrie::Chain { key, child } => match find_old(key) {
+            Some(oc) => simp_trie_added_concrete(names, oc, child, out),
+            None => simp_trie_values_concrete(names, child, out),
+        },
+        lean_rt::containers::ConcreteDiscrTrie::Node { vs, children } => {
+            for v in vs.iter() {
+                if !super::map::origin_in(names, v.origin()) {
+                    out.push(v);
+                }
+            }
+            for pair in children.iter() {
+                let (k, c) = (pair.fst(), pair.snd());
+                match find_old(k) {
+                    Some(oc) => simp_trie_added_concrete(names, oc, c, out),
+                    None => simp_trie_values_concrete(names, c, out),
+                }
+            }
+        }
+    }
+}
+
+lean_rt::prim! {
+    /// `Leap.simpTrieAdded (names₀) (t₀ t) (out)`: from the lazy entries when `t` continues `t₀`, else a direct
+    /// concrete trie walk in Rust without Lean allocations.
+    fn simp_trie_added[C: Core](rt: H<C>) for lean_rt::overrides::LeapSimpTrieAdded => (names, old, new, out) -> Obj<Array<lean::MetaSimpTheorem>> {
+        if old.borrow().same(new.borrow()) {
+            return Ok(out);
+        }
+        let fast = origins_added(rt, old.borrow(), new.borrow(), names)?;
+        let added = match fast {
+            Some(added) => {
+                if checking(rt) {
+                    let from = out.borrow().len();
+                    let slow: Obj<Array<lean::MetaSimpTheorem>> = rt.fallback_fn((names, old.clone(), new.clone(), out.clone()))?;
+                    let tail: Vec<_> = slow.borrow().iter().skip(from).collect();
+                    if tail.len() != added.len() || tail.iter().zip(&added).any(|(a, b)| !a.same(*b)) {
+                        return lean_rt::interp::trap(format!("the lazy subtree diff found {} theorems where Leap.simpTrieAdded gives {}", added.len(), tail.len()));
+                    }
+                }
+                added.into_iter().map(|v| v.to_owned()).collect::<Vec<_>>()
+            }
+            None => {
+                let old_r = resolved(rt, old.borrow())?;
+                let new_r = resolved(rt, new.borrow())?;
+                let mut found = Vec::new();
+                simp_trie_added_concrete(names, old_r, new_r, &mut found);
+                found.into_iter().map(|v| v.to_owned()).collect::<Vec<_>>()
+            }
+        };
+        Ok(added.into_iter().fold(out, |out, v| out.push(v)))
     }
 }
 

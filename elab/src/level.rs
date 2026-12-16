@@ -952,6 +952,39 @@ pub fn name_lt(names: &Names, a: Name, b: Name) -> bool {
     name_cmp(names, a, b) == std::cmp::Ordering::Less
 }
 
+/// C++ `name::cmp` (`Expr.lt` / `Level.lt`): component-wise from the root, a numeral before a string, a prefix first.
+pub fn name_cmp_root(names: &Names, a: Name, b: Name) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if a == b {
+        return Ordering::Equal;
+    }
+    let collect = |mut n: Name| -> smallvec::SmallVec<[Part; 8]> {
+        let mut out = smallvec::SmallVec::new();
+        while !n.is_anon() {
+            out.push(names.part(n));
+            n = names.prefix(n);
+        }
+        out
+    };
+    let (x, y) = (collect(a), collect(b));
+    for (p, q) in x.iter().rev().zip(y.iter().rev()) {
+        let ord = match (*p, *q) {
+            (Part::Num(i), Part::Num(j)) => i.cmp(&j),
+            (Part::Num(_), Part::Str(_)) => Ordering::Less,
+            (Part::Str(_), Part::Num(_)) => Ordering::Greater,
+            (Part::Str(i), Part::Str(j)) => names.sym_str(i).cmp(names.sym_str(j)),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    x.len().cmp(&y.len())
+}
+
+pub fn name_lt_root(names: &Names, a: Name, b: Name) -> bool {
+    name_cmp_root(names, a, b) == std::cmp::Ordering::Less
+}
+
 /// Lean's `Name.cmp`: a numeric last component before a string one; otherwise the prefixes first (a shorter name
 /// is smaller), then the last components.
 pub fn name_cmp(names: &Names, a: Name, b: Name) -> std::cmp::Ordering {
@@ -997,5 +1030,18 @@ mod publication_tests {
             assert!(view.level(scratch).is_none());
             assert!(view.level(later).is_none());
         }).join().unwrap();
+    }
+
+    #[test]
+    fn name_cmp_root_matches_cpp_component_order() {
+        use std::cmp::Ordering;
+        let mut names = crate::name::Names::new();
+        let a_b_val = names.of("A.B.val");
+        let l_len = names.of("L.len");
+        let a_b = names.of("A.B");
+        assert_eq!(name_cmp_root(&names, a_b_val, l_len), Ordering::Less);
+        assert_eq!(name_cmp_root(&names, l_len, a_b_val), Ordering::Greater);
+        assert_eq!(name_cmp_root(&names, a_b, a_b_val), Ordering::Less);
+        assert_eq!(name_cmp_root(&names, a_b_val, a_b_val), Ordering::Equal);
     }
 }

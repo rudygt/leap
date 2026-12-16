@@ -407,7 +407,11 @@ pub(super) fn commit_command_aux<C: Core>(rt: &mut Rt<H<C>>, core_ctx: Ref<'_, l
     let impls: Vec<_> = impls_idx.into_iter().map(|(_, x)| x).collect();
     let (inlines, impls, groups) = super::compile_arguments(rt, &groups, &inlines, &impls);
     // The compiler opens its own MetaM while the command may still be elaborating a term.
-    let result = state::isolated(rt, |rt| lean_rt::calls::compile_declarations(rt, inlines.borrow(), impls.borrow(), groups.borrow(), core_ctx, core_ref, Erased))?;
+    // `fork_on_add` already advanced `auxDeclNGen` for compiling these auxiliary declarations.
+    let saved_ngen = core_ref.with_value(rt, |st| st.aux_decl_n_gen().to_owned());
+    let result = state::isolated(rt, |rt| lean_rt::calls::compile_declarations(rt, inlines.borrow(), impls.borrow(), groups.borrow(), core_ctx, core_ref, Erased));
+    set_core_decl_ngen(rt, core_ref, saved_ngen)?;
+    let result = result?;
     match result.into_result() {
         Ok(_) => Ok(Ok(())),
         Err(ex) => Ok(Err(super::frame::exception(rt, ex.borrow())?)),
@@ -4513,7 +4517,7 @@ mod expression_tests {
                 nodes.push(lean_rt::calls::expr_fvar(rt, Obj::<lean::Name>::of_str("unknown")).unwrap());
                 for (extended, handler) in [(false, predicate::<false>()), (true, predicate::<true>())] {
                     let f = rt.fun_id_of(Obj::<lean::Name>::of_str(if extended { "testFindExt" } else { "testFind" }).borrow());
-                    rt.fns[f as usize].kind = lean_rt::interp::Kind::Prim(handler.imp, lean_rt::interp::Own::Typed(handler.sig));
+                    rt.fns[f as usize].kind = lean_rt::interp::Kind::prim(handler.imp, lean_rt::interp::Own::Typed(handler.sig));
                     let p = lean_rt::obj::Obj::closure_of(f, 1, Vec::new());
                     for e in &nodes {
                         let expected = terms::find(rt, e.borrow(), p.borrow(), extended).unwrap();
@@ -4596,7 +4600,7 @@ mod expression_tests {
                 }
                 for (name, handler) in [("search_yes", yes::<H<Native>>()), ("search_found", found::<H<Native>>())] {
                     let f = rt.fun_id_of(Obj::<lean::Name>::of_str(name).borrow());
-                    rt.fns[f as usize].kind = lean_rt::interp::Kind::Prim(handler.imp, lean_rt::interp::Own::Typed(handler.sig));
+                    rt.fns[f as usize].kind = lean_rt::interp::Kind::prim(handler.imp, lean_rt::interp::Own::Typed(handler.sig));
                 }
                 let term = rt.elab().m.st.prop();
                 let input = handles::term(&mut rt.host, term);

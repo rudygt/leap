@@ -78,21 +78,6 @@ theorem srcLevelsOfWorld_u32 (W : Layered.Nbe.World) (l : U32) :
   cases l with | mk bv =>
   simp [UScalar.val]
 
-/-- Whether a string literal `.Str` occurs in a term DAG `e` (mirrors `Strengthen.CTermHasStr`). -/
-inductive TermHasStr (node : U32 → Option expr_ast.Node) : U32 → Prop where
-  | str {e s} : node e = some (.Str s) → TermHasStr node e
-  | projRecv {e owner idx recv} : node e = some (.Proj owner idx recv) →
-      TermHasStr node recv → TermHasStr node e
-  | appL {e f a} : node e = some (.App f a) → TermHasStr node f → TermHasStr node e
-  | appR {e f a} : node e = some (.App f a) → TermHasStr node a → TermHasStr node e
-  | lamDom {e d b} : node e = some (.Lam d b) → TermHasStr node d → TermHasStr node e
-  | lamBody {e d b} : node e = some (.Lam d b) → TermHasStr node b → TermHasStr node e
-  | piDom {e d b} : node e = some (.Pi d b) → TermHasStr node d → TermHasStr node e
-  | piBody {e d b} : node e = some (.Pi d b) → TermHasStr node b → TermHasStr node e
-  | letTy {e t v b} : node e = some (.Let t v b) → TermHasStr node t → TermHasStr node e
-  | letVal {e t v b} : node e = some (.Let t v b) → TermHasStr node v → TermHasStr node e
-  | letBody {e t v b} : node e = some (.Let t v b) → TermHasStr node b → TermHasStr node e
-
 /-- `Nat`/`Bool` builtin slots resolved in `W.known` are kept (`Strengthen.KnownClean`). -/
 def KnownKept (W : Layered.Nbe.World) (keep : U32 → Bool) : Prop :=
   (∀ n, W.known.nat = some n → keep n = true) ∧
@@ -122,10 +107,10 @@ structure KeepClosed (W : Layered.Nbe.World) (keep : U32 → Bool) : Prop where
     (∀ np ni nm nmin rules k ind r, d.kind = .Recursor np ni nm nmin rules k ind →
       r ∈ rules.val → NoFree W.node r.rhs)
   declStrClean : ∀ n d, keep n = true → W.decl n = some d →
-    (TermHasStr W.node d.ty → StringKnownKept W keep) ∧
-    (∀ val hints, d.kind = .Definition val hints → TermHasStr W.node val → StringKnownKept W keep) ∧
+    (Layered.Check.CTermHasStr W.node d.ty → StringKnownKept W keep) ∧
+    (∀ val hints, d.kind = .Definition val hints → Layered.Check.CTermHasStr W.node val → StringKnownKept W keep) ∧
     (∀ np ni nm nmin rules k ind r, d.kind = .Recursor np ni nm nmin rules k ind →
-      r ∈ rules.val → TermHasStr W.node r.rhs → StringKnownKept W keep)
+      r ∈ rules.val → Layered.Check.CTermHasStr W.node r.rhs → StringKnownKept W keep)
 
 /-- The ten string-literal support slots resolved in `W.known` (`String`, `String.ofList`, `Char`,
 `Char.ofNat`, `List`, `List.nil`, `List.cons`, `Nat`, `Nat.zero`, `Nat.succ`) are safe declarations
@@ -155,7 +140,7 @@ slots resolved to safe declarations, and a numeral in `e` has `Nat` resolved to 
 def SafeTerm (W : Layered.Nbe.World) (ps : List U32) (e : U32) : Prop :=
   (∀ c, CTermNames W.node e c → ∃ d, W.decl c = some d ∧ d.Safe) ∧
   Layered.Check.TermLevelsIn W ps e ∧
-  (TermHasStr W.node e → StringSupportResolved W) ∧
+  (Layered.Check.CTermHasStr W.node e → StringSupportResolved W) ∧
   (Layered.Check.CTermHasNat W.node e → NatSupportResolved W)
 
 /-- Motive of `derives_safeCheck`: a full inference under a substitution-free environment in a safe
@@ -461,21 +446,6 @@ theorem noFree_frees_false {node : U32 → Option expr_ast.Node} {e : U32} (h : 
     | projRecv h' hf => cases nd_eq h h'; exact ihs hf
     | _ => exact absurd (nd_eq h ‹_›) (by simp)
 
-theorem termHasStr_of_c {node : U32 → Option expr_ast.Node} {e : U32}
-    (h : Layered.Check.CTermHasStr node e) : TermHasStr node e := by
-  induction h with
-  | str h => exact .str h
-  | projRecv h _ ih => exact .projRecv h ih
-  | appL h _ ih => exact .appL h ih
-  | appR h _ ih => exact .appR h ih
-  | lamDom h _ ih => exact .lamDom h ih
-  | lamBody h _ ih => exact .lamBody h ih
-  | piDom h _ ih => exact .piDom h ih
-  | piBody h _ ih => exact .piBody h ih
-  | letTy h _ ih => exact .letTy h ih
-  | letVal h _ ih => exact .letVal h ih
-  | letBody h _ ih => exact .letBody h ih
-
 theorem restrict_decl_some {W : Layered.Nbe.World} {keep : U32 → Bool} {n : U32} {d : DeclInfo}
     (h : (restrictWorld W keep).decl n = some d) : keep n = true ∧ W.decl n = some d := by
   simp only [restrictWorld] at h
@@ -498,10 +468,10 @@ theorem crowEdge_of_restrict {W : Layered.Nbe.World} {keep : U32 → Bool} {n m 
 private theorem cleanTerm_of_keep {W : Layered.Nbe.World} {keep : U32 → Bool} {e : U32}
     (hnoFree : NoFree W.node e)
     (hnames : ∀ c, CTermNames W.node e c → keep c = true)
-    (hstr : TermHasStr W.node e → StringKnownKept W keep) :
+    (hstr : Layered.Check.CTermHasStr W.node e → StringKnownKept W keep) :
     Layered.Check.CleanTerm (restrictWorld W keep) (fun n => !keep n) (fun _ => False) e := by
   refine ⟨fun c hc => by simp [hnames c hc], fun i hi => noFree_frees_false hnoFree hi, fun hs => ?_⟩
-  obtain ⟨h1, h2, h3, h4, h5, h6, h7⟩ := hstr (termHasStr_of_c hs)
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7⟩ := hstr hs
   exact ⟨fun n hn => by simp [h1 n hn], fun n hn => by simp [h2 n hn], fun n hn => by simp [h3 n hn],
     fun n hn => by simp [h4 n hn], fun n hn => by simp [h5 n hn], fun n hn => by simp [h6 n hn],
     fun n hn => by simp [h7 n hn]⟩
@@ -551,7 +521,7 @@ theorem knownClean_restrict {W : Layered.Nbe.World} {keep : U32 → Bool}
 theorem cleanTerm_restrict {W : Layered.Nbe.World} {keep : U32 → Bool} {e : U32}
     (hnoFree : NoFree W.node e)
     (hnames : ∀ c, CTermNames W.node e c → keep c = true)
-    (hstr : TermHasStr W.node e → StringKnownKept W keep) :
+    (hstr : Layered.Check.CTermHasStr W.node e → StringKnownKept W keep) :
     Layered.Check.CleanTerm (restrictWorld W keep) (fun n => !keep n) (fun _ => False) e := by
   exact cleanTerm_of_keep hnoFree hnames hstr
 
@@ -563,10 +533,10 @@ theorem declDerivesCert_restrict {W : Layered.Nbe.World} {keep : U32 → Bool}
     (hcert : Layered.Check.DeclDerivesCert W d value thm)
     (hnoFreeTy : NoFree W.node d.ty)
     (hnamesTy : ∀ c, CTermNames W.node d.ty c → keep c = true)
-    (hstrTy : TermHasStr W.node d.ty → StringKnownKept W keep)
+    (hstrTy : Layered.Check.CTermHasStr W.node d.ty → StringKnownKept W keep)
     (hval : ∀ v, value = some v →
       NoFree W.node v ∧ (∀ c, CTermNames W.node v c → keep c = true) ∧
-      (TermHasStr W.node v → StringKnownKept W keep)) :
+      (Layered.Check.CTermHasStr W.node v → StringKnownKept W keep)) :
     Layered.Check.DeclDerivesCert (restrictWorld W keep) d value thm := by
   exact Layered.Check.declDerivesCert_strengthen (worldSubClosed_restrict hclosed)
     (knownClean_restrict hknown) hcert (cleanTerm_restrict hnoFreeTy hnamesTy hstrTy)
@@ -1102,10 +1072,10 @@ theorem keepClosed_of_coneRefsClosed_of_keep {W : Layered.Nbe.World} {g : GenCon
     (hkeep : ∀ n, keepOfCone C decodeName n = true → keep n = true)
     (hrows : ∀ n d, keep n = true → W.decl n = some d → keepOfCone C decodeName n = true)
     (hstrC : ∀ h r d, r ∈ C → decodeName h = some r.name → W.decl h = some d →
-      (TermHasStr W.node d.ty ∨
-       (∃ val hints, d.kind = .Definition val hints ∧ TermHasStr W.node val) ∨
+      (Layered.Check.CTermHasStr W.node d.ty ∨
+       (∃ val hints, d.kind = .Definition val hints ∧ Layered.Check.CTermHasStr W.node val) ∨
        (∃ np ni nm nmin rules k ind rl, d.kind = .Recursor np ni nm nmin rules k ind ∧
-         rl ∈ rules.val ∧ TermHasStr W.node rl.rhs)) →
+         rl ∈ rules.val ∧ Layered.Check.CTermHasStr W.node rl.rhs)) →
       StringKnownKept W keep) :
     KeepClosed W keep := by
   have hnodes : (fun x : U32 => nodesOfWorld W x.val) = W.node := funext (nodesOfWorld_u32 W)
@@ -1212,10 +1182,10 @@ theorem keepClosed_of_coneRefsClosed {W : Layered.Nbe.World} {g : GenContextC}
     {decodeName : U32 → Option Model.Name} {C : List Model.Row}
     (hc : PhysWorldCoupled W g decodeName C) (hclosed : ConeRefsClosed C)
     (hstrC : ∀ h r d, r ∈ C → decodeName h = some r.name → W.decl h = some d →
-      (TermHasStr W.node d.ty ∨
-       (∃ val hints, d.kind = .Definition val hints ∧ TermHasStr W.node val) ∨
+      (Layered.Check.CTermHasStr W.node d.ty ∨
+       (∃ val hints, d.kind = .Definition val hints ∧ Layered.Check.CTermHasStr W.node val) ∨
        (∃ np ni nm nmin rules k ind rl, d.kind = .Recursor np ni nm nmin rules k ind ∧
-         rl ∈ rules.val ∧ TermHasStr W.node rl.rhs)) →
+         rl ∈ rules.val ∧ Layered.Check.CTermHasStr W.node rl.rhs)) →
       StringKnownKept W (keepOfCone C decodeName)) :
     KeepClosed W (keepOfCone C decodeName) :=
   keepClosed_of_coneRefsClosed_of_keep hc hclosed (fun _ h => h) (fun _ _ h _ => h) hstrC
@@ -1624,78 +1594,82 @@ theorem forall₂_levels {srcLevels : Nat → Option level_ast.Univ}
     obtain ⟨r, hr, rfl⟩ := h2
     exact .cons (physLevel_ulevel_denotes hps h1 hr) (forall₂_levels hps t1 t2)
 
-/-! #### Literal expansions under `predBindingTable` -/
+/-! #### Literal expansions at fixed spellings -/
 
-theorem litC_to_head {P : Model.Pred} {ν : Model.Renaming} {W : Layered.Nbe.World}
-    {g : GenContextC} {decodeName : U32 → Option Model.Name} {C : List Model.Row}
-    (hc : PhysWorldCoupled W g decodeName C) {sp : Lean.Name} (hsp : sp ∈ fixedSpellings)
-    (hfix : sp ∈ Model.fixedNames) {ℓ : Nat} {us : List (Level ℓ)} {x : Expr P.ζ ℓ 0}
-    (h : litC P.E (predBindingTable P ν g decodeName C hc.decodeInj) sp us = some x) :
-    P.ρ.head sp us = some x := by
+private theorem stage_denote {ζ : Sigs} {E : Env ζ} {pre : punitEnv.as ⟶ E.as}
+    {B : BindingTable E pre} {ρ : Model.Roles E pre}
+    (decor : ∀ {ι} (η : Head ζ (.inductive ι)), B.indDecor η = ρ.indDecor η)
+    {ℓ : Nat} (rc : RoleCoord (ζ := ζ)) (us : List (Level ℓ)) :
+    denoteCoord E B rc us = ρ.denote rc us := by
+  cases rc <;> simp only [denoteCoord, Model.Roles.denote, decor]; rfl
+
+private theorem litC_to_head {ζ : Sigs} {E : Env ζ} {pre : punitEnv.as ⟶ E.as}
+    {B : BindingTable E pre} {ρ : Model.Roles E pre}
+    (decor : ∀ {ι} (η : Head ζ (.inductive ι)), B.indDecor η = ρ.indDecor η)
+    (support : ∀ sp ∈ fixedSpellings, sp ∈ Model.fixedNames → ∀ occ, B.support sp = some occ → B.coord occ = ρ.coord sp)
+    {sp : Lean.Name} (hsp : sp ∈ fixedSpellings)
+    (hfix : sp ∈ Model.fixedNames) {ℓ : Nat} {us : List (Level ℓ)} {x : Expr ζ ℓ 0}
+    (h : litC E B sp us = some x) :
+    ρ.head sp us = some x := by
   unfold litC at h
   simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at h
   obtain ⟨rc, ⟨occ, hsup, hco⟩, hden⟩ := h
-  simp only [predBindingTable] at hsup
-  cases hres : g.resolve sp with
-  | none => simp [hres] at hsup
-  | some hh =>
-    simp only [hres] at hsup
-    split at hsup
-    · rename_i hk
-      cases hsup
-      obtain ⟨r, hrC, hdec⟩ := keepOfCone_eq_true_iff.mp hk
-      have hrn : r.name = sp := Option.some.inj (hdec.symm.trans (hc.spellingsDecode sp hsp hh hres))
-      rw [predBindingTable_coord_eq hrC hdec, hrn, ν.fixed sp hfix] at hco
-      rw [predBindingTable_denoteCoord_eq] at hden
-      simp [Model.Roles.head, hco, hden]
-    · cases hsup
+  rw [support sp hsp hfix occ hsup] at hco
+  rw [stage_denote decor] at hden
+  simp [Model.Roles.head, hco, hden]
 
-theorem litN_to_rho {P : Model.Pred} {ν : Model.Renaming} {W : Layered.Nbe.World}
-    {g : GenContextC} {decodeName : U32 → Option Model.Name} {C : List Model.Row}
-    (hc : PhysWorldCoupled W g decodeName C) {ℓ : Nat} :
-    ∀ (k : Nat) {x : Expr P.ζ ℓ 0},
-      litN P.E (predBindingTable P ν g decodeName C hc.decodeInj) k = some x → P.ρ.litN k = some x
-  | 0, x, h => litC_to_head hc (by decide) (by decide) h
+private theorem litN_to_rho {ζ : Sigs} {E : Env ζ} {pre : punitEnv.as ⟶ E.as}
+    {B : BindingTable E pre} {ρ : Model.Roles E pre}
+    (decor : ∀ {ι} (η : Head ζ (.inductive ι)), B.indDecor η = ρ.indDecor η)
+    (support : ∀ sp ∈ fixedSpellings, sp ∈ Model.fixedNames → ∀ occ, B.support sp = some occ → B.coord occ = ρ.coord sp)
+    {ℓ : Nat} :
+    ∀ (k : Nat) {x : Expr ζ ℓ 0},
+      litN E B k = some x → ρ.litN k = some x
+  | 0, x, h => litC_to_head decor support (by decide) (by decide) h
   | k + 1, x, h => by
     simp only [litN, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
     obtain ⟨s, hs, n, hn, hx⟩ := h
-    have hs' := litC_to_head hc (by decide) (by decide) hs
-    have hn' := litN_to_rho hc k hn
+    have hs' := litC_to_head decor support (by decide) (by decide) hs
+    have hn' := litN_to_rho decor support k hn
     simp only [Model.Roles.litN, hs', hn', Option.bind_eq_bind, Option.bind_some]
     exact hx
 
-theorem litL_to_rho {P : Model.Pred} {ν : Model.Renaming} {W : Layered.Nbe.World}
-    {g : GenContextC} {decodeName : U32 → Option Model.Name} {C : List Model.Row}
-    (hc : PhysWorldCoupled W g decodeName C) {ℓ : Nat} :
-    ∀ (cs : List Char) {x : Expr P.ζ ℓ 0},
-      litL P.E (predBindingTable P ν g decodeName C hc.decodeInj) cs = some x → P.ρ.litL cs = some x
+private theorem litL_to_rho {ζ : Sigs} {E : Env ζ} {pre : punitEnv.as ⟶ E.as}
+    {B : BindingTable E pre} {ρ : Model.Roles E pre}
+    (decor : ∀ {ι} (η : Head ζ (.inductive ι)), B.indDecor η = ρ.indDecor η)
+    (support : ∀ sp ∈ fixedSpellings, sp ∈ Model.fixedNames → ∀ occ, B.support sp = some occ → B.coord occ = ρ.coord sp)
+    {ℓ : Nat} :
+    ∀ (cs : List Char) {x : Expr ζ ℓ 0},
+      litL E B cs = some x → ρ.litL cs = some x
   | [], x, h => by
     simp only [litL, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
     obtain ⟨a, ha, b, hb, hx⟩ := h
-    have ha' := litC_to_head hc (by decide) (by decide) ha
-    have hb' := litC_to_head hc (by decide) (by decide) hb
+    have ha' := litC_to_head decor support (by decide) (by decide) ha
+    have hb' := litC_to_head decor support (by decide) (by decide) hb
     simp only [Model.Roles.litL, ha', hb', Option.bind_eq_bind, Option.bind_some]
     exact hx
   | c :: cs, x, h => by
     simp only [litL, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
     obtain ⟨a, ha, b, hb, o, ho, n, hn, tl, htl, hx⟩ := h
-    have ha' := litC_to_head hc (by decide) (by decide) ha
-    have hb' := litC_to_head hc (by decide) (by decide) hb
-    have ho' := litC_to_head hc (by decide) (by decide) ho
-    have hn' := litN_to_rho hc _ hn
-    have htl' := litL_to_rho hc cs htl
+    have ha' := litC_to_head decor support (by decide) (by decide) ha
+    have hb' := litC_to_head decor support (by decide) (by decide) hb
+    have ho' := litC_to_head decor support (by decide) (by decide) ho
+    have hn' := litN_to_rho decor support _ hn
+    have htl' := litL_to_rho decor support cs htl
     simp only [Model.Roles.litL, ha', hb', ho', hn', htl', Option.bind_eq_bind, Option.bind_some]
     exact hx
 
-theorem litS_to_rho {P : Model.Pred} {ν : Model.Renaming} {W : Layered.Nbe.World}
-    {g : GenContextC} {decodeName : U32 → Option Model.Name} {C : List Model.Row}
-    (hc : PhysWorldCoupled W g decodeName C) {ℓ : Nat} {text : String} {x : Expr P.ζ ℓ 0}
-    (h : litS P.E (predBindingTable P ν g decodeName C hc.decodeInj) text = some x) :
-    P.ρ.litS text = some x := by
+private theorem litS_to_rho {ζ : Sigs} {E : Env ζ} {pre : punitEnv.as ⟶ E.as}
+    {B : BindingTable E pre} {ρ : Model.Roles E pre}
+    (decor : ∀ {ι} (η : Head ζ (.inductive ι)), B.indDecor η = ρ.indDecor η)
+    (support : ∀ sp ∈ fixedSpellings, sp ∈ Model.fixedNames → ∀ occ, B.support sp = some occ → B.coord occ = ρ.coord sp)
+    {ℓ : Nat} {text : String} {x : Expr ζ ℓ 0}
+    (h : litS E B text = some x) :
+    ρ.litS text = some x := by
   simp only [litS, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
   obtain ⟨a, ha, l, hl, hx⟩ := h
-  have ha' := litC_to_head hc (by decide) (by decide) ha
-  have hl' := litL_to_rho hc _ hl
+  have ha' := litC_to_head decor support (by decide) (by decide) ha
+  have hl' := litL_to_rho decor support _ hl
   simp only [Model.Roles.litS, ha', hl', Option.bind_eq_bind, Option.bind_some]
   exact hx
 
@@ -1704,10 +1678,6 @@ theorem litS_to_rho {P : Model.Pred} {ν : Model.Renaming} {W : Layered.Nbe.Worl
 section Casts
 variable {ζ : Sigs} {E : Env ζ} {R : HeadRuleSet ζ} {pre : punitEnv.as ⟶ E.as}
   {ρ : Model.Roles E pre} {ps : List Model.Name} {hnd : ps.Nodup}
-
-theorem model_liftFree_none {n : Nat} :
-    Model.liftFree (fun _ => none : Nat → Option (Var n)) = fun _ => none := by
-  funext f; rfl
 
 private theorem reads_cast_bound {a n m : Nat} (h : a = ps.length) {Ξ : LocalTele ζ a n m} {ψ : Nat → Option (Var n)} {i : Nat}
     (hi : i < n) :
@@ -1800,6 +1770,141 @@ private theorem node_eq {nodes : Nat → Option expr_ast.Node} {e : U32} {a b : 
     (h : nodes e.val = some a) (h' : nodes e.val = some b) : a = b :=
   Option.some.inj (h.symm.trans h')
 
+/-- Read a physical term at the host by matching its explicit heads and fixed literal support. -/
+theorem exprDenotes_to_reads_stage {ζ : Sigs} {E : Env ζ} {pre : punitEnv.as ⟶ E.as}
+    {B : BindingTable E pre} {ρ : Model.Roles E pre}
+    {ν : Model.Renaming} {priv privHost : Nat → Model.Name}
+    {nodes : Nat → Option expr_ast.Node} {levels : Nat → Option level_ast.Univ}
+    {decodeName : U32 → Option Model.Name}
+    (decor : ∀ {ι} (η : Head ζ (.inductive ι)), B.indDecor η = ρ.indDecor η)
+    {psH : List U32} {psN : List Model.Name} {hndH : psH.Nodup} {hndN : psN.Nodup}
+    (hps : List.Forall₂ (fun h nm => decodeName h = some nm) psH psN)
+    (support : ∀ sp ∈ fixedSpellings, sp ∈ Model.fixedNames → ∀ occ, B.support sp = some occ → B.coord occ = ρ.coord sp)
+    {n m : Nat} (Ξ : LocalTele ζ psH.length n m)
+    {φ : U32 → Option (Var n)} {ψ : Nat → Option (Var n)}
+    (agree : ∀ i, φ i = ψ i.val)
+    {e : U32} {t : Model.OpenTerm} {e' : Expr ζ psH.length n}
+    (ht : PhysTermTree nodes levels decodeName e (t.close priv))
+    (coord : ∀ hd, t.MentionsHd hd → ∀ h occ, decodeName h = some (Model.SessionHead.close priv hd) →
+      B.resolve h = some occ → B.coord occ = ρ.coord (Model.SessionHead.close privHost (Model.SessionHead.rename ν hd)))
+    (hden : ExprDenotes E .all B nodes levels psH hndH Ξ φ e e') :
+    Model.Reads E .all ρ psN hndN (hps.length_eq ▸ Ξ) ψ ((t.rename ν).close privHost)
+      (hps.length_eq ▸ e') := by
+  induction t generalizing n m e with
+  | bound i =>
+    simp only [Model.OpenTerm.close] at ht
+    cases ht with
+    | bound hn' =>
+      cases hden with
+      | bound hlt hn =>
+        cases node_eq hn hn'
+        exact reads_cast_bound hps.length_eq hlt
+      | _ => exact absurd (node_eq hn' ‹_›) (by simp)
+  | free i =>
+    simp only [Model.OpenTerm.close] at ht
+    cases ht with
+    | free hn' =>
+      cases hden with
+      | free hn hφv =>
+        cases node_eq hn hn'
+        exact reads_cast_free hps.length_eq ((agree _).symm.trans hφv)
+      | _ => exact absurd (node_eq hn' ‹_›) (by simp)
+  | sort l =>
+    simp only [Model.OpenTerm.close] at ht
+    cases ht with
+    | sort hn' hl =>
+      cases hden with
+      | sort hn hu =>
+        cases node_eq hn hn'
+        obtain ⟨r, hr, rfl⟩ := hu
+        exact reads_cast_sort hps.length_eq (physLevel_ulevel_denotes hps hl hr)
+      | _ => exact absurd (node_eq hn' ‹_›) (by simp)
+  | const hd us =>
+    simp only [Model.OpenTerm.close] at ht
+    cases ht with
+    | const hn' hdec hlsM =>
+      cases hden with
+      | const hn hres hco hls hden =>
+        cases node_eq hn hn'
+        rw [coord hd rfl _ _ hdec hres] at hco
+        rw [stage_denote decor] at hden
+        exact reads_cast_const hps.length_eq (forall₂_levels hps hlsM hls) hco hden
+      | _ => exact absurd (node_eq hn' ‹_›) (by simp)
+  | app f x ihf iha =>
+    simp only [Model.OpenTerm.close] at ht
+    cases ht with
+    | app hn' hf ha =>
+      cases hden with
+      | app hn hd hx =>
+        cases node_eq hn hn'
+        exact reads_cast_app hps.length_eq (ihf Ξ agree hf (fun h m => coord h (.inl m)) hd)
+          (iha Ξ agree ha (fun h m => coord h (.inr m)) hx)
+      | _ => exact absurd (node_eq hn' ‹_›) (by simp)
+  | lam d b ihd ihb =>
+    simp only [Model.OpenTerm.close] at ht
+    cases ht with
+    | lam hn' hd hb =>
+      cases hden with
+      | lam hn hD hB =>
+        cases node_eq hn hn'
+        exact reads_cast_lam hps.length_eq (ihd Ξ agree hd (fun h m => coord h (.inl m)) hD)
+          (ihb _ (ψ := Model.liftFree ψ) (fun x => by simp [Leap.EndStatement.liftFree, Model.liftFree, agree x])
+            hb (fun h m => coord h (.inr m)) hB)
+      | _ => exact absurd (node_eq hn' ‹_›) (by simp)
+  | pi d b ihd ihb =>
+    simp only [Model.OpenTerm.close] at ht
+    cases ht with
+    | pi hn' hd hb =>
+      cases hden with
+      | pi hn hD hB =>
+        cases node_eq hn hn'
+        exact reads_cast_pi hps.length_eq (ihd Ξ agree hd (fun h m => coord h (.inl m)) hD)
+          (ihb _ (ψ := Model.liftFree ψ) (fun x => by simp [Leap.EndStatement.liftFree, Model.liftFree, agree x])
+            hb (fun h m => coord h (.inr m)) hB)
+      | _ => exact absurd (node_eq hn' ‹_›) (by simp)
+  | letE ty v b iht ihv ihb =>
+    simp only [Model.OpenTerm.close] at ht
+    cases ht with
+    | letE hn' htt hv hb =>
+      cases hden with
+      | letE hn hT hV hB =>
+        cases node_eq hn hn'
+        exact reads_cast_letE hps.length_eq (iht Ξ agree htt (fun h m => coord h (.inl m)) hT)
+          (ihv Ξ agree hv (fun h m => coord h (.inr (.inl m))) hV)
+          (ihb _ (ψ := Model.liftFree ψ) (fun x => by simp [Leap.EndStatement.liftFree, Model.liftFree, agree x])
+            hb (fun h m => coord h (.inr (.inr m))) hB)
+      | _ => exact absurd (node_eq hn' ‹_›) (by simp)
+  | natLit k =>
+    simp only [Model.OpenTerm.close] at ht
+    cases ht with
+    | natLit hn' =>
+      cases hden with
+      | natLit hn hl =>
+        cases node_eq hn hn'
+        exact reads_cast_natLit hps.length_eq (litN_to_rho decor support _ hl)
+      | _ => exact absurd (node_eq hn' ‹_›) (by simp)
+  | strLit s =>
+    simp only [Model.OpenTerm.close] at ht
+    cases ht with
+    | strLit hn' =>
+      cases hden with
+      | strLit hn hl =>
+        cases node_eq hn hn'
+        exact reads_cast_strLit hps.length_eq (litS_to_rho decor support hl)
+      | _ => exact absurd (node_eq hn' ‹_›) (by simp)
+  | proj hd i s ihs =>
+    simp only [Model.OpenTerm.close] at ht
+    cases ht with
+    | proj hn' hdecN hsT =>
+      cases hden with
+      | proj hn hres hco hdec huniq hlt hf hS hty hst htp =>
+        cases node_eq hn hn'
+        rw [coord hd (.inl rfl) _ _ hdecN hres] at hco
+        rw [decor] at hdec
+        exact reads_cast_proj hps.length_eq hco hdec huniq hlt hf
+          (ihs Ξ agree hsT (fun h m => coord h (.inr m)) hS) hty hst htp
+      | _ => exact absurd (node_eq hn' ‹_›) (by simp)
+
 /-- Transfer a term reading under free maps that agree on every physical local index. -/
 theorem exprDenotes_to_reads_open {P : Model.Pred} {ν : Model.Renaming} {W : Layered.Nbe.World}
     {g : GenContextC} {decodeName : U32 → Option Model.Name} {C : List Model.Row}
@@ -1816,104 +1921,38 @@ theorem exprDenotes_to_reads_open {P : Model.Pred} {ν : Model.Renaming} {W : La
       psH hndH Ξ φ e e') :
     Model.Reads P.E .all P.ρ psN hndN (hps.length_eq ▸ Ξ) ψ (t.rename ν)
       (hps.length_eq ▸ e') := by
-  revert agree ht
-  induction hden generalizing t with
-  | bound hlt hn =>
-    intro _ ht
-    cases ht with
-    | bound hn' => cases node_eq hn hn'; exact reads_cast_bound hps.length_eq hlt
-    | _ => exact absurd (node_eq hn ‹_›) (by simp)
-  | free hn hφv =>
-    intro hφ ht
-    cases ht with
-    | free hn' =>
-      cases node_eq hn hn'
-      exact reads_cast_free hps.length_eq ((hφ _).symm.trans hφv)
-    | _ => exact absurd (node_eq hn ‹_›) (by simp)
-  | sort hn hu =>
-    intro _ ht
-    cases ht with
-    | sort hn' hl =>
-      cases node_eq hn hn'
-      obtain ⟨r, hr, rfl⟩ := hu
-      exact reads_cast_sort hps.length_eq (physLevel_ulevel_denotes hps hl hr)
-    | _ => exact absurd (node_eq hn ‹_›) (by simp)
-  | const hn hres hco hls hden =>
-    intro _ ht
-    cases ht with
-    | const hn' hdec hlsM =>
-      cases node_eq hn hn'
-      simp only [predBindingTable] at hres
-      split at hres
+  let priv := fun _ : Nat => Lean.Name.anonymous
+  have tree : PhysTermTree (nodesOfWorld W) (srcLevelsOfWorld W) decodeName e
+      (t.toOpen.close priv) := by rw [Model.OpenTerm.close_toOpen]; exact ht
+  rw [← Model.OpenTerm.close_toOpen priv (t.rename ν), ← Model.openTerm_rename_toOpen]
+  refine exprDenotes_to_reads_stage (B := predBindingTable P ν g decodeName C hc.decodeInj)
+    (fun _ => rfl) hps ?_ Ξ agree tree ?_ hden
+  · intro sp hsp fixed occ hsup
+    simp only [predBindingTable] at hsup
+    cases hres : g.resolve sp with
+    | none => simp [hres] at hsup
+    | some hh =>
+      simp only [hres] at hsup
+      split at hsup
       · rename_i hk
-        cases hres
-        obtain ⟨r, hrC, hdr⟩ := keepOfCone_eq_true_iff.mp hk
-        have hrn := Option.some.inj (hdr.symm.trans hdec)
-        rw [predBindingTable_coord_eq hrC hdr, hrn] at hco
-        rw [predBindingTable_denoteCoord_eq] at hden
-        exact reads_cast_const hps.length_eq (forall₂_levels hps hlsM hls) hco hden
-      · cases hres
-    | _ => exact absurd (node_eq hn ‹_›) (by simp)
-  | app hn _ _ ihf iha =>
-    intro hφ ht
-    cases ht with
-    | app hn' hf ha =>
-      cases node_eq hn hn'
-      exact reads_cast_app hps.length_eq (ihf hφ hf) (iha hφ ha)
-    | _ => exact absurd (node_eq hn ‹_›) (by simp)
-  | lam hn _ _ ihd ihb =>
-    intro hφ ht
-    cases ht with
-    | lam hn' hd hb =>
-      cases node_eq hn hn'
-      exact reads_cast_lam hps.length_eq (ihd hφ hd)
-        (ihb (ψ := Model.liftFree ψ) (fun x => by simp [Leap.EndStatement.liftFree, Model.liftFree, hφ x]) hb)
-    | _ => exact absurd (node_eq hn ‹_›) (by simp)
-  | pi hn _ _ ihd ihb =>
-    intro hφ ht
-    cases ht with
-    | pi hn' hd hb =>
-      cases node_eq hn hn'
-      exact reads_cast_pi hps.length_eq (ihd hφ hd)
-        (ihb (ψ := Model.liftFree ψ) (fun x => by simp [Leap.EndStatement.liftFree, Model.liftFree, hφ x]) hb)
-    | _ => exact absurd (node_eq hn ‹_›) (by simp)
-  | letE hn _ _ _ iht ihv ihb =>
-    intro hφ ht
-    cases ht with
-    | letE hn' htt hv hb =>
-      cases node_eq hn hn'
-      exact reads_cast_letE hps.length_eq (iht hφ htt) (ihv hφ hv)
-        (ihb (ψ := Model.liftFree ψ) (fun x => by simp [Leap.EndStatement.liftFree, Model.liftFree, hφ x]) hb)
-    | _ => exact absurd (node_eq hn ‹_›) (by simp)
-  | natLit hn hl =>
-    intro _ ht
-    cases ht with
-    | natLit hn' =>
-      cases node_eq hn hn'
-      exact reads_cast_natLit hps.length_eq (litN_to_rho hc _ hl)
-    | _ => exact absurd (node_eq hn ‹_›) (by simp)
-  | strLit hn hl =>
-    intro _ ht
-    cases ht with
-    | strLit hn' =>
-      cases node_eq hn hn'
-      exact reads_cast_strLit hps.length_eq (litS_to_rho hc hl)
-    | _ => exact absurd (node_eq hn ‹_›) (by simp)
-  | proj hn hres hco hdec huniq hlt hf _ hty hst htp ihs =>
-    intro hφ ht
-    cases ht with
-    | proj hn' hdecN hsT =>
-      cases node_eq hn hn'
-      simp only [predBindingTable] at hres
-      split at hres
-      · rename_i hk
-        cases hres
-        obtain ⟨r, hrC, hdr⟩ := keepOfCone_eq_true_iff.mp hk
-        have hrn := Option.some.inj (hdr.symm.trans hdecN)
-        rw [predBindingTable_coord_eq hrC hdr, hrn] at hco
-        exact reads_cast_proj hps.length_eq hco hdec huniq hlt hf (ihs hφ hsT) hty hst htp
-      · cases hres
-    | _ => exact absurd (node_eq hn ‹_›) (by simp)
+        cases hsup
+        obtain ⟨r, hrC, hdec⟩ := keepOfCone_eq_true_iff.mp hk
+        have hrn := Option.some.inj (hdec.symm.trans (hc.spellingsDecode sp hsp hh hres))
+        rw [predBindingTable_coord_eq hrC hdec, hrn, ν.fixed sp fixed]
+      · cases hsup
+  intro hd mem h occ dec res
+  cases hd with
+  | priv a => exact (Model.Term.toOpen_not_mentions_priv a t mem).elim
+  | «name» nm =>
+    simp only [predBindingTable] at res
+    split at res
+    · rename_i hk
+      cases res
+      obtain ⟨r, hrC, hdr⟩ := keepOfCone_eq_true_iff.mp hk
+      have hrn : r.name = nm := Option.some.inj (hdr.symm.trans dec)
+      rw [predBindingTable_coord_eq hrC hdr, hrn]
+      rfl
+    · cases res
 
 /-- Forward term reading transfer (`ExprDenotes` → `Model.Reads`, requiring no extra literal
 support hypotheses). -/
@@ -2034,81 +2073,82 @@ section Inv
 variable {ζ : Sigs} {E : Env ζ} {R : HeadRuleSet ζ} {pre : punitEnv.as ⟶ E.as}
   {ρ : Model.Roles E pre} {ps : List Model.Name} {hnd : ps.Nodup}
 
-theorem reads_inv_bound {a n m : Nat} (h : a = ps.length) {Ξ : LocalTele ζ a n m} {i : Nat}
+private theorem reads_inv_bound {a n m : Nat} (h : a = ps.length) {Ξ : LocalTele ζ a n m} {ψ : Nat → Option (Var n)} {i : Nat}
     {e' : Expr ζ a n}
-    (hr : Model.Reads E R ρ ps hnd (h ▸ Ξ) (fun _ => none) (.bound i) (h ▸ e')) :
+    (hr : Model.Reads E R ρ ps hnd (h ▸ Ξ) ψ (.bound i) (h ▸ e')) :
     ∃ hi : i < n, e' = .var ⟨n - 1 - i, by omega⟩ := by
   subst h; cases hr with | bound hi => exact ⟨hi, rfl⟩
 
-theorem reads_inv_free {a n m : Nat} (h : a = ps.length) {Ξ : LocalTele ζ a n m} {i : Nat}
+private theorem reads_inv_free {a n m : Nat} (h : a = ps.length) {Ξ : LocalTele ζ a n m} {ψ : Nat → Option (Var n)} {i : Nat}
     {e' : Expr ζ a n}
-    (hr : Model.Reads E R ρ ps hnd (h ▸ Ξ) (fun _ => none) (.free i) (h ▸ e')) : False := by
-  subst h; cases hr with | free hv => cases hv
+    (hr : Model.Reads E R ρ ps hnd (h ▸ Ξ) ψ (.free i) (h ▸ e')) :
+    ∃ v, ψ i = some v ∧ e' = .var v := by
+  subst h; cases hr with | free hv => exact ⟨_, hv, rfl⟩
 
-theorem reads_inv_sort {a n m : Nat} (h : a = ps.length) {Ξ : LocalTele ζ a n m}
+private theorem reads_inv_sort {a n m : Nat} (h : a = ps.length) {Ξ : LocalTele ζ a n m} {ψ : Nat → Option (Var n)}
     {l : Model.ULevel} {e' : Expr ζ a n}
-    (hr : Model.Reads E R ρ ps hnd (h ▸ Ξ) (fun _ => none) (.sort l) (h ▸ e')) :
+    (hr : Model.Reads E R ρ ps hnd (h ▸ Ξ) ψ (.sort l) (h ▸ e')) :
     ∃ u : Level a, e' = .sort u ∧ Model.ULevel.Denotes ps l (h ▸ u) := by
   subst h; cases hr with | sort hd => exact ⟨_, rfl, hd⟩
 
-theorem reads_inv_const {a n m : Nat} (h : a = ps.length) {Ξ : LocalTele ζ a n m}
+private theorem reads_inv_const {a n m : Nat} (h : a = ps.length) {Ξ : LocalTele ζ a n m} {ψ : Nat → Option (Var n)}
     {c : Model.Name} {us : List Model.ULevel} {e' : Expr ζ a n}
-    (hr : Model.Reads E R ρ ps hnd (h ▸ Ξ) (fun _ => none) (.const c us) (h ▸ e')) :
+    (hr : Model.Reads E R ρ ps hnd (h ▸ Ξ) ψ (.const c us) (h ▸ e')) :
     ∃ (ls : List (Level a)) (t : Expr ζ a 0), e' = t.wkClosed ∧
       List.Forall₂ (fun u (x : Level a) => Model.ULevel.Denotes ps u (h ▸ x)) us ls ∧
       ρ.head c ls = some t := by
   subst h; cases hr with | const hls hhead => exact ⟨_, _, rfl, hls, hhead⟩
 
-theorem reads_inv_app {a n m : Nat} (h : a = ps.length) {Ξ : LocalTele ζ a n m}
+private theorem reads_inv_app {a n m : Nat} (h : a = ps.length) {Ξ : LocalTele ζ a n m} {ψ : Nat → Option (Var n)}
     {f x : Model.Term} {e' : Expr ζ a n}
-    (hr : Model.Reads E R ρ ps hnd (h ▸ Ξ) (fun _ => none) (.app f x) (h ▸ e')) :
-    ∃ f' x', e' = .app f' x' ∧ Model.Reads E R ρ ps hnd (h ▸ Ξ) (fun _ => none) f (h ▸ f') ∧
-      Model.Reads E R ρ ps hnd (h ▸ Ξ) (fun _ => none) x (h ▸ x') := by
+    (hr : Model.Reads E R ρ ps hnd (h ▸ Ξ) ψ (.app f x) (h ▸ e')) :
+    ∃ f' x', e' = .app f' x' ∧ Model.Reads E R ρ ps hnd (h ▸ Ξ) ψ f (h ▸ f') ∧
+      Model.Reads E R ρ ps hnd (h ▸ Ξ) ψ x (h ▸ x') := by
   subst h; cases hr with | app hf hx => exact ⟨_, _, rfl, hf, hx⟩
 
-theorem reads_inv_lam {a n m : Nat} (h : a = ps.length) {Ξ : LocalTele ζ a n m}
+private theorem reads_inv_lam {a n m : Nat} (h : a = ps.length) {Ξ : LocalTele ζ a n m} {ψ : Nat → Option (Var n)}
     {d b : Model.Term} {e' : Expr ζ a n}
-    (hr : Model.Reads E R ρ ps hnd (h ▸ Ξ) (fun _ => none) (.lam d b) (h ▸ e')) :
-    ∃ d' b', e' = .lam d' b' ∧ Model.Reads E R ρ ps hnd (h ▸ Ξ) (fun _ => none) d (h ▸ d') ∧
-      Model.Reads E R ρ ps hnd (h ▸ Ξ.snocVar d') (fun _ => none) b (h ▸ b') := by
+    (hr : Model.Reads E R ρ ps hnd (h ▸ Ξ) ψ (.lam d b) (h ▸ e')) :
+    ∃ d' b', e' = .lam d' b' ∧ Model.Reads E R ρ ps hnd (h ▸ Ξ) ψ d (h ▸ d') ∧
+      Model.Reads E R ρ ps hnd (h ▸ Ξ.snocVar d') (Model.liftFree ψ) b (h ▸ b') := by
   subst h
   cases hr with
-  | lam hd hb => exact ⟨_, _, rfl, hd, by rw [model_liftFree_none] at hb; exact hb⟩
+  | lam hd hb => exact ⟨_, _, rfl, hd, hb⟩
 
-theorem reads_inv_pi {a n m : Nat} (h : a = ps.length) {Ξ : LocalTele ζ a n m}
+private theorem reads_inv_pi {a n m : Nat} (h : a = ps.length) {Ξ : LocalTele ζ a n m} {ψ : Nat → Option (Var n)}
     {d b : Model.Term} {e' : Expr ζ a n}
-    (hr : Model.Reads E R ρ ps hnd (h ▸ Ξ) (fun _ => none) (.pi d b) (h ▸ e')) :
-    ∃ d' b', e' = .forallE d' b' ∧ Model.Reads E R ρ ps hnd (h ▸ Ξ) (fun _ => none) d (h ▸ d') ∧
-      Model.Reads E R ρ ps hnd (h ▸ Ξ.snocVar d') (fun _ => none) b (h ▸ b') := by
+    (hr : Model.Reads E R ρ ps hnd (h ▸ Ξ) ψ (.pi d b) (h ▸ e')) :
+    ∃ d' b', e' = .forallE d' b' ∧ Model.Reads E R ρ ps hnd (h ▸ Ξ) ψ d (h ▸ d') ∧
+      Model.Reads E R ρ ps hnd (h ▸ Ξ.snocVar d') (Model.liftFree ψ) b (h ▸ b') := by
   subst h
   cases hr with
-  | pi hd hb => exact ⟨_, _, rfl, hd, by rw [model_liftFree_none] at hb; exact hb⟩
+  | pi hd hb => exact ⟨_, _, rfl, hd, hb⟩
 
-theorem reads_inv_letE {a n m : Nat} (h : a = ps.length) {Ξ : LocalTele ζ a n m}
+private theorem reads_inv_letE {a n m : Nat} (h : a = ps.length) {Ξ : LocalTele ζ a n m} {ψ : Nat → Option (Var n)}
     {t v b : Model.Term} {e' : Expr ζ a n}
-    (hr : Model.Reads E R ρ ps hnd (h ▸ Ξ) (fun _ => none) (.letE t v b) (h ▸ e')) :
-    ∃ t' v' b', e' = .letE t' v' b' ∧ Model.Reads E R ρ ps hnd (h ▸ Ξ) (fun _ => none) t (h ▸ t') ∧
-      Model.Reads E R ρ ps hnd (h ▸ Ξ) (fun _ => none) v (h ▸ v') ∧
-      Model.Reads E R ρ ps hnd (h ▸ Ξ.snocLet t' v') (fun _ => none) b (h ▸ b') := by
+    (hr : Model.Reads E R ρ ps hnd (h ▸ Ξ) ψ (.letE t v b) (h ▸ e')) :
+    ∃ t' v' b', e' = .letE t' v' b' ∧ Model.Reads E R ρ ps hnd (h ▸ Ξ) ψ t (h ▸ t') ∧
+      Model.Reads E R ρ ps hnd (h ▸ Ξ) ψ v (h ▸ v') ∧
+      Model.Reads E R ρ ps hnd (h ▸ Ξ.snocLet t' v') (Model.liftFree ψ) b (h ▸ b') := by
   subst h
   cases hr with
-  | letE ht hv hb => exact ⟨_, _, _, rfl, ht, hv, by rw [model_liftFree_none] at hb; exact hb⟩
+  | letE ht hv hb => exact ⟨_, _, _, rfl, ht, hv, hb⟩
 
-theorem reads_inv_natLit {a n m : Nat} (h : a = ps.length) {Ξ : LocalTele ζ a n m}
+private theorem reads_inv_natLit {a n m : Nat} (h : a = ps.length) {Ξ : LocalTele ζ a n m} {ψ : Nat → Option (Var n)}
     {k : Nat} {e' : Expr ζ a n}
-    (hr : Model.Reads E R ρ ps hnd (h ▸ Ξ) (fun _ => none) (.natLit k) (h ▸ e')) :
+    (hr : Model.Reads E R ρ ps hnd (h ▸ Ξ) ψ (.natLit k) (h ▸ e')) :
     ∃ t : Expr ζ a 0, e' = t.wkClosed ∧ ρ.litN k = some t := by
   subst h; cases hr with | natLit hl => exact ⟨_, rfl, hl⟩
 
-theorem reads_inv_strLit {a n m : Nat} (h : a = ps.length) {Ξ : LocalTele ζ a n m}
+private theorem reads_inv_strLit {a n m : Nat} (h : a = ps.length) {Ξ : LocalTele ζ a n m} {ψ : Nat → Option (Var n)}
     {text : String} {e' : Expr ζ a n}
-    (hr : Model.Reads E R ρ ps hnd (h ▸ Ξ) (fun _ => none) (.strLit text) (h ▸ e')) :
+    (hr : Model.Reads E R ρ ps hnd (h ▸ Ξ) ψ (.strLit text) (h ▸ e')) :
     ∃ t : Expr ζ a 0, e' = t.wkClosed ∧ ρ.litS text = some t := by
   subst h; cases hr with | strLit hl => exact ⟨_, rfl, hl⟩
 
-theorem reads_inv_proj {a n m : Nat} (h : a = ps.length) {Ξ : LocalTele ζ a n m}
+private theorem reads_inv_proj {a n m : Nat} (h : a = ps.length) {Ξ : LocalTele ζ a n m} {ψ : Nat → Option (Var n)}
     {owner : Model.Name} {idx : Nat} {s : Model.Term} {e' : Expr ζ a n}
-    (hr : Model.Reads E R ρ ps hnd (h ▸ Ξ) (fun _ => none) (.proj owner idx s) (h ▸ e')) :
+    (hr : Model.Reads E R ρ ps hnd (h ▸ Ξ) ψ (.proj owner idx s) (h ▸ e')) :
     ∃ (ι : IndSig) (η : Head ζ (.inductive ι)) (sSort : Fin ι.nsorts) (c : Fin (ι.nctors sSort))
       (hi : IsEmpty (Fin (ι.nindices sSort))) (ls : Fin ι.nlevels → Level a) (v : Level a)
       (ps_raw : Fin ι.nparams → Expr ζ a n)
@@ -2119,7 +2159,7 @@ theorem reads_inv_proj {a n m : Nat} (h : a = ps.length) {Ξ : LocalTele ζ a n 
       ρ.coord owner = some (.ind η sSort) ∧ ρ.indDecor η = some d ∧
       (∀ c' : Fin (ι.nctors sSort), c' = c) ∧
       fieldIdx = splitFields ((d.ctorPerm (.inl sSort) c).toMeta ⟨idx, hlt⟩) ∧
-      Model.Reads E R ρ ps hnd (h ▸ Ξ) (fun _ => none) s (h ▸ s') ∧
+      Model.Reads E R ρ ps hnd (h ▸ Ξ) ψ s (h ▸ s') ∧
       (E[Ξ.toCtx] ⊢[R] s'.subst Ξ.letSubst :
         .ind η sSort ls (fun p => (ps_raw p).subst Ξ.letSubst) hi.elim) ∧
       StageOwnerOK R η ∧
@@ -2131,10 +2171,6 @@ theorem reads_inv_proj {a n m : Nat} (h : a = ps.length) {Ξ : LocalTele ζ a n 
     exact ⟨_, _, _, _, _, _, _, _, _, _, _, hlt, rfl, hco, hdec, huniq, hf, hs, hty, hst, htp⟩
 
 end Inv
-
-theorem es_liftFree_none {n : Nat} :
-    Leap.EndStatement.liftFree (fun _ => none : U32 → Option (Var n)) = fun _ => none := by
-  funext f; rfl
 
 /-- A model level reading of a physical level tree is its raw reading. -/
 theorem univ_of_ulevel {srcLevels : Nat → Option level_ast.Univ}
@@ -2166,28 +2202,32 @@ theorem forall₂_univ_of {srcLevels : Nat → Option level_ast.Univ}
 /-- Reverse term reading transfer (`Model.Reads` → `ExprDenotes`): requires every mentioned
 constant to lie in `C`, every universe parameter of `t` to be among `psN`, and any
 `.natLit`/`.strLit` in `t` to have its literal support resolved in `g` and kept in `C`. -/
-theorem reads_to_exprDenotes {P : Model.Pred} {ν : Model.Renaming} {W : Layered.Nbe.World}
+theorem reads_to_exprDenotes_open {P : Model.Pred} {ν : Model.Renaming} {W : Layered.Nbe.World}
     {g : GenContextC} {decodeName : U32 → Option Model.Name} {C : List Model.Row}
     (hc : PhysWorldCoupled W g decodeName C)
     {psH : List U32} {psN : List Model.Name} {hndH : psH.Nodup} {hndN : psN.Nodup}
     (hps : List.Forall₂ (fun h nm => decodeName h = some nm) psH psN)
     {n m : Nat} (Ξ : LocalTele P.ζ psH.length n m)
+    {φ : U32 → Option (Var n)} {ψ : Nat → Option (Var n)}
+    (agree : ∀ i, φ i = ψ i.val)
     {e : U32} {t : Model.Term} {e' : Expr P.ζ psH.length n}
     (ht : PhysTermTree (nodesOfWorld W) (srcLevelsOfWorld W) decodeName e t)
     (hmentions : ∀ nm ∈ t.mentions, ∃ r ∈ C, r.name = nm)
     (hlv : t.LevelsIn psN)
     (hnat : TermHasNatTree t → NatLitInCone W g C decodeName)
     (hstr : ∀ text, TermHasString text t → StrLitHeadsInCone W g C decodeName text)
-    (hreads : Model.Reads P.E .all P.ρ psN hndN (hps.length_eq ▸ Ξ) (fun _ => none) (t.rename ν)
+    (hreads : Model.Reads P.E .all P.ρ psN hndN (hps.length_eq ▸ Ξ) ψ (t.rename ν)
       (hps.length_eq ▸ e')) :
     ExprDenotes P.E .all (predBindingTable P ν g decodeName C hc.decodeInj)
       (nodesOfWorld W) (srcLevelsOfWorld W)
-      psH hndH Ξ (fun _ => none) e e' := by
+      psH hndH Ξ φ e e' := by
   induction ht generalizing n m Ξ e' with
   | bound hn =>
     obtain ⟨hi, rfl⟩ := reads_inv_bound hps.length_eq hreads
     exact .bound hi hn
-  | free hn => exact (reads_inv_free hps.length_eq hreads).elim
+  | free hn =>
+    obtain ⟨v, hv, rfl⟩ := reads_inv_free hps.length_eq hreads
+    exact .free hn ((agree _).trans hv)
   | sort hn hl =>
     obtain ⟨u, rfl, hu⟩ := reads_inv_sort hps.length_eq hreads
     exact .sort hn (univ_of_ulevel (hndN := hndN) hc.decodeInj hps hl hlv hu)
@@ -2206,35 +2246,35 @@ theorem reads_to_exprDenotes {P : Model.Pred} {ν : Model.Renaming} {W : Layered
   | app hn _ _ ihf iha =>
     obtain ⟨f', x', rfl, hrf, hrx⟩ := reads_inv_app hps.length_eq hreads
     exact .app hn
-      (ihf Ξ (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm])) hlv.1
+      (ihf Ξ agree (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm])) hlv.1
         (fun h => hnat (.inl h)) (fun text h => hstr text (.inl h)) hrf)
-      (iha Ξ (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm])) hlv.2
+      (iha Ξ agree (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm])) hlv.2
         (fun h => hnat (.inr h)) (fun text h => hstr text (.inr h)) hrx)
   | lam hn _ _ ihd ihb =>
     obtain ⟨d', b', rfl, hrd, hrb⟩ := reads_inv_lam hps.length_eq hreads
     refine .lam hn
-      (ihd Ξ (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm])) hlv.1
+      (ihd Ξ agree (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm])) hlv.1
         (fun h => hnat (.inl h)) (fun text h => hstr text (.inl h)) hrd) ?_
-    rw [es_liftFree_none]
-    exact ihb (Ξ.snocVar d') (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm])) hlv.2
+    exact ihb (Ξ.snocVar d') (fun i => by simp [Leap.EndStatement.liftFree, Model.liftFree, agree i])
+      (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm])) hlv.2
       (fun h => hnat (.inr h)) (fun text h => hstr text (.inr h)) hrb
   | pi hn _ _ ihd ihb =>
     obtain ⟨d', b', rfl, hrd, hrb⟩ := reads_inv_pi hps.length_eq hreads
     refine .pi hn
-      (ihd Ξ (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm])) hlv.1
+      (ihd Ξ agree (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm])) hlv.1
         (fun h => hnat (.inl h)) (fun text h => hstr text (.inl h)) hrd) ?_
-    rw [es_liftFree_none]
-    exact ihb (Ξ.snocVar d') (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm])) hlv.2
+    exact ihb (Ξ.snocVar d') (fun i => by simp [Leap.EndStatement.liftFree, Model.liftFree, agree i])
+      (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm])) hlv.2
       (fun h => hnat (.inr h)) (fun text h => hstr text (.inr h)) hrb
   | letE hn _ _ _ iht ihv ihb =>
     obtain ⟨t', v', b', rfl, hrt, hrv, hrb⟩ := reads_inv_letE hps.length_eq hreads
     refine .letE hn
-      (iht Ξ (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm])) hlv.1
+      (iht Ξ agree (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm])) hlv.1
         (fun h => hnat (.inl h)) (fun text h => hstr text (.inl h)) hrt)
-      (ihv Ξ (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm])) hlv.2.1
+      (ihv Ξ agree (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm])) hlv.2.1
         (fun h => hnat (.inr (.inl h))) (fun text h => hstr text (.inr (.inl h))) hrv) ?_
-    rw [es_liftFree_none]
-    exact ihb (Ξ.snocLet t' v') (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm])) hlv.2.2
+    exact ihb (Ξ.snocLet t' v') (fun i => by simp [Leap.EndStatement.liftFree, Model.liftFree, agree i])
+      (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm])) hlv.2.2
       (fun h => hnat (.inr (.inr h))) (fun text h => hstr text (.inr (.inr h))) hrb
   | natLit hn =>
     obtain ⟨t0, rfl, hl⟩ := reads_inv_natLit hps.length_eq hreads
@@ -2252,8 +2292,179 @@ theorem reads_to_exprDenotes {P : Model.Pred} {ν : Model.Renaming} {W : Layered
     have hco0 := predBindingTable_coord_eq (P := P) (ν := ν) (g := g) (hdecodeInj := hc.decodeInj) hrC hdr
     rw [hrn] at hco0
     exact .proj hn (by simp [predBindingTable, hk]) (hco0.trans hco) hdec huniq hlt hf
-      (ihs Ξ (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm])) hlv
+      (ihs Ξ agree (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm])) hlv
         (fun h => hnat h) (fun text h => hstr text h) hrs) hty hst htp
+
+/-- Transfer a predecessor reading with no free variables to the physical binding table. -/
+theorem reads_to_exprDenotes {P : Model.Pred} {ν : Model.Renaming} {W : Layered.Nbe.World}
+    {g : GenContextC} {decodeName : U32 → Option Model.Name} {C : List Model.Row}
+    (hc : PhysWorldCoupled W g decodeName C)
+    {psH : List U32} {psN : List Model.Name} {hndH : psH.Nodup} {hndN : psN.Nodup}
+    (hps : List.Forall₂ (fun h nm => decodeName h = some nm) psH psN)
+    {n m : Nat} (Ξ : LocalTele P.ζ psH.length n m)
+    {e : U32} {t : Model.Term} {e' : Expr P.ζ psH.length n}
+    (ht : PhysTermTree (nodesOfWorld W) (srcLevelsOfWorld W) decodeName e t)
+    (hmentions : ∀ nm ∈ t.mentions, ∃ r ∈ C, r.name = nm)
+    (hlv : t.LevelsIn psN)
+    (hnat : TermHasNatTree t → NatLitInCone W g C decodeName)
+    (hstr : ∀ text, TermHasString text t → StrLitHeadsInCone W g C decodeName text)
+    (hreads : Model.Reads P.E .all P.ρ psN hndN (hps.length_eq ▸ Ξ) (fun _ => none) (t.rename ν)
+      (hps.length_eq ▸ e')) :
+    ExprDenotes P.E .all (predBindingTable P ν g decodeName C hc.decodeInj)
+      (nodesOfWorld W) (srcLevelsOfWorld W)
+      psH hndH Ξ (fun _ => none) e e' := by
+  exact reads_to_exprDenotes_open hc hps Ξ (φ := fun _ => none) (ψ := fun _ => none)
+    (fun _ => rfl) ht hmentions hlv hnat hstr hreads
+
+/-- Transfer projection witnesses by matching inductive coordinates of the open term’s heads. -/
+theorem exprProjTeleOK_iff_projTeleOK_stage {ζ : Sigs} {E : Env ζ} {pre : punitEnv.as ⟶ E.as}
+    {B : BindingTable E pre} {ρ : Model.Roles E pre}
+    {ν : Model.Renaming} {priv privHost : Nat → Model.Name}
+    {nodes : Nat → Option expr_ast.Node} {levels : Nat → Option level_ast.Univ}
+    {decodeName : U32 → Option Model.Name}
+    (decor : ∀ {ι} (η : Head ζ (.inductive ι)), B.indDecor η = ρ.indDecor η)
+    {ℓ n : Nat} {e : U32} {t : Model.OpenTerm} {e' : Expr ζ ℓ n}
+    (ht : PhysTermTree nodes levels decodeName e (t.close priv))
+    (coord : ∀ hd, t.MentionsHd hd → ∀ h, decodeName h = some (Model.SessionHead.close priv hd) →
+      ∀ {ι} (η : Head ζ (.inductive ι)) s,
+        (B.resolve h).bind B.coord = some (.ind η s) ↔
+          ρ.coord (Model.SessionHead.close privHost (Model.SessionHead.rename ν hd)) = some (.ind η s)) :
+    ExprProjTeleOK E B nodes e e' ↔ Model.ProjTeleOK E ρ ((t.rename ν).close privHost) e' := by
+  induction t generalizing n e with
+  | bound i =>
+    simp only [Model.OpenTerm.close] at ht
+    cases ht with
+    | bound h =>
+      constructor
+      · intro hp
+        cases hp with
+        | bound _ => exact .bound
+        | _ => exact absurd (node_eq h ‹_›) (by simp)
+      · intro hq; cases hq; exact .bound h
+  | free i =>
+    simp only [Model.OpenTerm.close] at ht
+    cases ht with
+    | free h =>
+      constructor
+      · intro hp
+        cases hp with
+        | free _ => exact .free
+        | _ => exact absurd (node_eq h ‹_›) (by simp)
+      · intro hq; cases hq; exact .free h
+  | sort l =>
+    simp only [Model.OpenTerm.close] at ht
+    cases ht with
+    | sort h _ =>
+      constructor
+      · intro hp
+        cases hp with
+        | sort _ => exact .sort
+        | _ => exact absurd (node_eq h ‹_›) (by simp)
+      · intro hq; cases hq; exact .sort h
+  | const hd us =>
+    simp only [Model.OpenTerm.close] at ht
+    cases ht with
+    | const h _ _ =>
+      constructor
+      · intro hp
+        cases hp with
+        | const _ => exact .const
+        | _ => exact absurd (node_eq h ‹_›) (by simp)
+      · intro _; exact .const h
+  | natLit k =>
+    simp only [Model.OpenTerm.close] at ht
+    cases ht with
+    | natLit h =>
+      constructor
+      · intro hp
+        cases hp with
+        | natLit _ => exact .natLit
+        | _ => exact absurd (node_eq h ‹_›) (by simp)
+      · intro _; exact .natLit h
+  | strLit s =>
+    simp only [Model.OpenTerm.close] at ht
+    cases ht with
+    | strLit h =>
+      constructor
+      · intro hp
+        cases hp with
+        | strLit _ => exact .strLit
+        | _ => exact absurd (node_eq h ‹_›) (by simp)
+      · intro _; exact .strLit h
+  | app f x ihf iha =>
+    simp only [Model.OpenTerm.close] at ht
+    cases ht with
+    | app h tf ta =>
+      constructor
+      · intro hp
+        cases hp with
+        | app h' hf ha => cases node_eq h h'; exact .app ((ihf tf (fun h m => coord h (.inl m))).mp hf) ((iha ta (fun h m => coord h (.inr m))).mp ha)
+        | _ => exact absurd (node_eq h ‹_›) (by simp)
+      · intro hq
+        cases hq with
+        | app hf ha => exact .app h ((ihf tf (fun h m => coord h (.inl m))).mpr hf) ((iha ta (fun h m => coord h (.inr m))).mpr ha)
+  | lam d b ihd ihb =>
+    simp only [Model.OpenTerm.close] at ht
+    cases ht with
+    | lam h td tb =>
+      constructor
+      · intro hp
+        cases hp with
+        | lam h' hd hb => cases node_eq h h'; exact .lam ((ihd td (fun h m => coord h (.inl m))).mp hd) ((ihb tb (fun h m => coord h (.inr m))).mp hb)
+        | _ => exact absurd (node_eq h ‹_›) (by simp)
+      · intro hq
+        cases hq with
+        | lam hd hb => exact .lam h ((ihd td (fun h m => coord h (.inl m))).mpr hd) ((ihb tb (fun h m => coord h (.inr m))).mpr hb)
+  | pi d b ihd ihb =>
+    simp only [Model.OpenTerm.close] at ht
+    cases ht with
+    | pi h td tb =>
+      constructor
+      · intro hp
+        cases hp with
+        | pi h' hd hb => cases node_eq h h'; exact .pi ((ihd td (fun h m => coord h (.inl m))).mp hd) ((ihb tb (fun h m => coord h (.inr m))).mp hb)
+        | _ => exact absurd (node_eq h ‹_›) (by simp)
+      · intro hq
+        cases hq with
+        | pi hd hb => exact .pi h ((ihd td (fun h m => coord h (.inl m))).mpr hd) ((ihb tb (fun h m => coord h (.inr m))).mpr hb)
+  | letE ty v b iht ihv ihb =>
+    simp only [Model.OpenTerm.close] at ht
+    cases ht with
+    | letE h tt tv tb =>
+      constructor
+      · intro hp
+        cases hp with
+        | letE h' htt hv hb =>
+          cases node_eq h h'
+          exact .letE ((iht tt (fun h m => coord h (.inl m))).mp htt) ((ihv tv (fun h m => coord h (.inr (.inl m)))).mp hv) ((ihb tb (fun h m => coord h (.inr (.inr m)))).mp hb)
+        | _ => exact absurd (node_eq h ‹_›) (by simp)
+      · intro hq
+        cases hq with
+        | letE htt hv hb => exact .letE h ((iht tt (fun h m => coord h (.inl m))).mpr htt) ((ihv tv (fun h m => coord h (.inr (.inl m)))).mpr hv) ((ihb tb (fun h m => coord h (.inr (.inr m)))).mpr hb)
+  | proj hd i s ihs =>
+    simp only [Model.OpenTerm.close] at ht
+    cases ht with
+    | proj h hdecN tree =>
+      constructor
+      · intro hp
+        cases hp with
+        | proj h' hres hco hdec huniq hlt hf hs hprop =>
+          cases node_eq h h'
+          rw [decor] at hdec
+          exact .proj ((coord hd (.inl rfl) _ hdecN _ _).mp (by rw [hres]; exact hco)) hdec huniq hlt hf
+            ((ihs tree (fun h m => coord h (.inr m))).mp hs) hprop
+        | _ => exact absurd (node_eq h ‹_›) (by simp)
+      · intro hq
+        cases hq with
+        | proj hco hdec huniq hlt hf hs hprop =>
+          obtain ⟨occ, hres, row⟩ := Option.bind_eq_some_iff.mp ((coord hd (.inl rfl) _ hdecN _ _).mpr hco)
+          exact .proj h hres row (by rw [decor]; exact hdec) huniq hlt hf
+            ((ihs tree (fun h m => coord h (.inr m))).mpr hs) hprop
+
+private theorem toOpen_mentions_name {t : Model.Term} {n : Model.Name}
+    (mem : t.toOpen.MentionsHd (.name n)) : n ∈ t.mentions := by
+  induction t <;> simp_all [Model.Term.toOpen, Model.OpenTermH.MentionsHd, Model.Term.mentions]
+  all_goals grind
 
 /-- Projection-telescope reading equivalence (`ExprProjTeleOK` ↔ `Model.ProjTeleOK`). -/
 theorem exprProjTeleOK_iff_projTeleOK {P : Model.Pred} {ν : Model.Renaming} {W : Layered.Nbe.World}
@@ -2265,109 +2476,22 @@ theorem exprProjTeleOK_iff_projTeleOK {P : Model.Pred} {ν : Model.Renaming} {W 
     ExprProjTeleOK P.E (predBindingTable P ν g decodeName C hc.decodeInj)
       (nodesOfWorld W) e e' ↔
     Model.ProjTeleOK P.E P.ρ (t.rename ν) e' := by
-  induction ht generalizing n with
-  | bound h =>
-    constructor
-    · intro hp
-      cases hp with
-      | bound _ => exact .bound
-      | _ => exact absurd (node_eq h ‹_›) (by simp)
-    · intro hq; cases hq; exact .bound h
-  | free h =>
-    constructor
-    · intro hp
-      cases hp with
-      | free _ => exact .free
-      | _ => exact absurd (node_eq h ‹_›) (by simp)
-    · intro hq; cases hq; exact .free h
-  | sort h _ =>
-    constructor
-    · intro hp
-      cases hp with
-      | sort _ => exact .sort
-      | _ => exact absurd (node_eq h ‹_›) (by simp)
-    · intro hq; cases hq; exact .sort h
-  | const h _ _ =>
-    constructor
-    · intro hp
-      cases hp with
-      | const _ => exact .const
-      | _ => exact absurd (node_eq h ‹_›) (by simp)
-    · intro _; exact .const h
-  | natLit h =>
-    constructor
-    · intro hp
-      cases hp with
-      | natLit _ => exact .natLit
-      | _ => exact absurd (node_eq h ‹_›) (by simp)
-    · intro _; exact .natLit h
-  | strLit h =>
-    constructor
-    · intro hp
-      cases hp with
-      | strLit _ => exact .strLit
-      | _ => exact absurd (node_eq h ‹_›) (by simp)
-    · intro _; exact .strLit h
-  | app h _ _ ihf iha =>
-    constructor
-    · intro hp
-      cases hp with
-      | app h' hf ha => cases node_eq h h'; exact .app ((ihf (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm]))).mp hf) ((iha (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm]))).mp ha)
-      | _ => exact absurd (node_eq h ‹_›) (by simp)
-    · intro hq
-      cases hq with
-      | app hf ha => exact .app h ((ihf (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm]))).mpr hf) ((iha (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm]))).mpr ha)
-  | lam h _ _ ihd ihb =>
-    constructor
-    · intro hp
-      cases hp with
-      | lam h' hd hb => cases node_eq h h'; exact .lam ((ihd (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm]))).mp hd) ((ihb (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm]))).mp hb)
-      | _ => exact absurd (node_eq h ‹_›) (by simp)
-    · intro hq
-      cases hq with
-      | lam hd hb => exact .lam h ((ihd (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm]))).mpr hd) ((ihb (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm]))).mpr hb)
-  | pi h _ _ ihd ihb =>
-    constructor
-    · intro hp
-      cases hp with
-      | pi h' hd hb => cases node_eq h h'; exact .pi ((ihd (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm]))).mp hd) ((ihb (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm]))).mp hb)
-      | _ => exact absurd (node_eq h ‹_›) (by simp)
-    · intro hq
-      cases hq with
-      | pi hd hb => exact .pi h ((ihd (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm]))).mpr hd) ((ihb (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm]))).mpr hb)
-  | letE h _ _ _ iht ihv ihb =>
-    constructor
-    · intro hp
-      cases hp with
-      | letE h' htt hv hb =>
-        cases node_eq h h'
-        exact .letE ((iht (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm]))).mp htt) ((ihv (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm]))).mp hv) ((ihb (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm]))).mp hb)
-      | _ => exact absurd (node_eq h ‹_›) (by simp)
-    · intro hq
-      cases hq with
-      | letE htt hv hb => exact .letE h ((iht (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm]))).mpr htt) ((ihv (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm]))).mpr hv) ((ihb (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm]))).mpr hb)
-  | proj h hdecN _ ihs =>
-    rename_i e0 owner nm idx s sT hsT
-    obtain ⟨r, hrC, hrn⟩ := hmentions nm (by simp [Model.Term.mentions])
-    have hdr : decodeName owner = some r.name := hrn ▸ hdecN
-    have hk : keepOfCone C decodeName _ = true := keepOfCone_eq_true_iff.mpr ⟨r, hrC, hdr⟩
-    have hco0 := predBindingTable_coord_eq (P := P) (ν := ν) (g := g) (hdecodeInj := hc.decodeInj) hrC hdr
-    rw [hrn] at hco0
-    constructor
-    · intro hp
-      cases hp with
-      | proj h' hres hco hdec huniq hlt hf hs hprop =>
-        cases node_eq h h'
-        simp only [predBindingTable, hk, ↓reduceIte] at hres
-        cases hres
-        rw [hco0] at hco
-        exact .proj hco hdec huniq hlt hf ((ihs (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm]))).mp hs) hprop
-      | _ => exact absurd (node_eq h ‹_›) (by simp)
-    · intro hq
-      cases hq with
-      | proj hco hdec huniq hlt hf hs hprop =>
-        refine .proj h (by simp [predBindingTable, hk]) (hco0.trans hco) hdec huniq hlt hf
-          ((ihs (fun nm hm => hmentions nm (by simp [Model.Term.mentions, hm]))).mpr hs) hprop
+  let priv := fun _ : Nat => Lean.Name.anonymous
+  have tree : PhysTermTree (nodesOfWorld W) (srcLevelsOfWorld W) decodeName e
+      (t.toOpen.close priv) := by rw [Model.OpenTerm.close_toOpen]; exact ht
+  rw [← Model.OpenTerm.close_toOpen priv (t.rename ν), ← Model.openTerm_rename_toOpen]
+  apply exprProjTeleOK_iff_projTeleOK_stage (fun _ => rfl) tree
+  intro hd mem h dec ι η s
+  cases hd with
+  | priv a => exact (Model.Term.toOpen_not_mentions_priv a t mem).elim
+  | «name» nm =>
+    obtain ⟨r, hrC, hrn⟩ := hmentions nm (toOpen_mentions_name mem)
+    have hdr : decodeName h = some r.name := hrn.symm ▸ dec
+    have hk := keepOfCone_eq_true_iff.mpr ⟨r, hrC, hdr⟩
+    have res : (predBindingTable P ν g decodeName C hc.decodeInj).resolve h = some (handleOcc h) := by
+      simp [predBindingTable, hk]
+    rw [res, Option.bind_some, predBindingTable_coord_eq hrC hdr, hrn]
+    rfl
 
 /-! #### Row-clause bridges for `rowReadsT_to_rowReadsAsC`
 
@@ -3270,7 +3394,7 @@ private theorem tree_mentions_names {W : Layered.Nbe.World} {decodeName : U32 �
     · obtain ⟨c, hc, hn⟩ := ihs nm hm; exact ⟨c, hc, .projRecv h hn⟩
 
 /-- A decoded model term with a `Nat` literal comes from a physical term with one. -/
-private theorem tree_hasNat {W : Layered.Nbe.World} {decodeName : U32 → Option Model.Name}
+theorem tree_hasNat {W : Layered.Nbe.World} {decodeName : U32 → Option Model.Name}
     {e : U32} {t : Model.Term} (ht : PhysTermTree (nodesOfWorld W) (srcLevelsOfWorld W) decodeName e t) :
     TermHasNatTree t → Layered.Check.CTermHasNat W.node e := by
   induction ht with
@@ -3302,9 +3426,9 @@ private theorem tree_hasNat {W : Layered.Nbe.World} {decodeName : U32 → Option
   | _ => intro hn; simp [TermHasNatTree, Model.TermHasNatTree] at hn
 
 /-- A decoded model term with a `String` literal comes from a physical term with one. -/
-private theorem tree_hasStr {W : Layered.Nbe.World} {decodeName : U32 → Option Model.Name}
+theorem tree_hasStr {W : Layered.Nbe.World} {decodeName : U32 → Option Model.Name}
     {e : U32} {t : Model.Term} (ht : PhysTermTree (nodesOfWorld W) (srcLevelsOfWorld W) decodeName e t) :
-    TermHasStrTree t → TermHasStr W.node e := by
+    TermHasStrTree t → Layered.Check.CTermHasStr W.node e := by
   induction ht with
   | strLit h => intro _; rw [nodesOfWorld_u32] at h; exact .str h
   | app h _ _ ihf iha =>
@@ -3346,7 +3470,7 @@ private theorem nodup_decoded {decodeName : U32 → Option Model.Name}
     exact hnd.1 (by rw [hinj _ _ _ hab hda]; exact ha)
 
 /-- The `String` literal support kept in the cone keeps the string builtins `W.known` resolves. -/
-private theorem stringKnownKept_of_cone {W : Layered.Nbe.World} {g : GenContextC}
+theorem stringKnownKept_of_cone {W : Layered.Nbe.World} {g : GenContextC}
     {decodeName : U32 → Option Model.Name} {C : List Model.Row}
     (hc : PhysWorldCoupled W g decodeName C) (hS : StrLitInCone W g C decodeName) :
     StringKnownKept W (keepOfCone C decodeName) := by
@@ -3405,7 +3529,7 @@ theorem constCheckEv_of_derives {P : Model.Pred} {ν : Model.Renaming} {W : Laye
     (hmentionsTy : ∀ c dc, CTermNames W.node d.ty c → W.decl c = some dc → dc.Safe →
       ∃ r ∈ C, decodeName c = some r.name)
     (hnatTy : Layered.Check.CTermHasNat W.node d.ty → NatLitInCone W g C decodeName)
-    (hstrTy : TermHasStr W.node d.ty → StrLitInCone W g C decodeName)
+    (hstrTy : Layered.Check.CTermHasStr W.node d.ty → StrLitInCone W g C decodeName)
     (hvalMatch : match valH, val with
       | none, none => True
       | some vh, some vt =>
@@ -3414,7 +3538,7 @@ theorem constCheckEv_of_derives {P : Model.Pred} {ν : Model.Renaming} {W : Laye
           (∀ c dc, CTermNames W.node vh c → W.decl c = some dc → dc.Safe →
             ∃ r ∈ C, decodeName c = some r.name) ∧
           (Layered.Check.CTermHasNat W.node vh → NatLitInCone W g C decodeName) ∧
-          (TermHasStr W.node vh → StrLitInCone W g C decodeName)
+          (Layered.Check.CTermHasStr W.node vh → StrLitInCone W g C decodeName)
       | _, _ => False) :
     Nonempty (Model.ConstCheckEv P (sig.rename ν) (val.map (·.rename ν)) isThm) := by
   obtain ⟨Δ, τ, u, -, hunsafe, hΔps, hinf, -, -, hvalD⟩ := id hcert
@@ -3442,7 +3566,7 @@ theorem constCheckEv_of_derives {P : Model.Pred} {ν : Model.Renaming} {W : Laye
       (∀ c dc, CTermNames W.node vh c → W.decl c = some dc → dc.Safe →
         ∃ r ∈ C, decodeName c = some r.name) ∧
       (Layered.Check.CTermHasNat W.node vh → NatLitInCone W g C decodeName) ∧
-      (TermHasStr W.node vh → StrLitInCone W g C decodeName) := by
+      (Layered.Check.CTermHasStr W.node vh → StrLitInCone W g C decodeName) := by
     intro vh hv
     subst hv
     cases val with

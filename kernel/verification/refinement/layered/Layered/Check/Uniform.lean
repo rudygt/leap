@@ -812,7 +812,5 @@ theorem check_ctor_params_sound {inp : parse.Input} {ctors : Slice inductive.Cto
   intro c hc
   exact check_ctor_params_loop_ok hw hnp _ _ _ h rfl hempty (by simpa using hdec) c (by simpa using hc)
 
-#print axioms uniform_sound
-#print axioms check_ctor_params_sound
 
 end Layered.Check

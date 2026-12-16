@@ -1258,16 +1258,39 @@ impl BuildKernel {
 
     /// Take the dependencies' kernel image at `path`, of their bootstrap sections in replay order, as the kernel.
     pub fn load_bootstrap_image(&mut self, path: &std::path::Path, sections: Vec<(u32, crate::artifact::Hash)>) -> Result<(), String> {
+        self.load_bootstrap_image_async(path, sections)?;
+        self.await_bootstrap_image()
+    }
+
+    /// Start loading the dependencies' kernel image at `path` asynchronously in the background kernel worker so
+    /// image verification/thawing overlaps with elaborator and runtime startup. Must be paired with
+    /// [`Self::await_bootstrap_image`] (or drained automatically by the next synchronous barrier).
+    pub fn load_bootstrap_image_async(&mut self, path: &std::path::Path, sections: Vec<(u32, crate::artifact::Hash)>) -> Result<(), String> {
         match self {
             Self::Background(w) => {
                 w.finish()?;
                 w.request(&Request::LoadBootstrapImage(path.to_path_buf(), sections.clone()));
-                w.answer()??;
-                w.installed = sections;
-                w.replayed = 0;
-                w.registered.clear();
+                w.pending_bootstrap = Some(sections);
                 Ok(())
             }
+            #[cfg(test)]
+            Self::Local(_) => unreachable!("file builds use the kernel process"),
+        }
+    }
+
+    /// Whether a [`Self::load_bootstrap_image_async`] request is currently in flight.
+    pub fn has_pending_bootstrap(&self) -> bool {
+        match self {
+            Self::Background(w) => w.pending_bootstrap.is_some(),
+            #[cfg(test)]
+            Self::Local(_) => false,
+        }
+    }
+
+    /// Wait for an in-flight [`Self::load_bootstrap_image_async`] request to finish.
+    pub fn await_bootstrap_image(&mut self) -> Result<(), String> {
+        match self {
+            Self::Background(w) => w.finish_bootstrap(),
             #[cfg(test)]
             Self::Local(_) => unreachable!("file builds use the kernel process"),
         }
@@ -1603,6 +1626,8 @@ pub struct Worker {
     pending: Option<PendingBatch>,
     /// Pipelined `Request::ImportSection` / `Request::ImportCachedSection` requests awaiting their `Ok(())` replies.
     pending_imports: usize,
+    /// In-flight `Request::LoadBootstrapImage` awaiting its `Ok(())` reply, carrying the sections to record on success.
+    pending_bootstrap: Option<Vec<(u32, crate::artifact::Hash)>>,
     /// First error returned by a pipelined import reply; never cleared on module rollback so a failed async import
     /// can never be dropped and leave `installed` / `replayed_count` out of sync with the worker.
     import_failure: Option<String>,
@@ -1924,7 +1949,7 @@ impl Worker {
     /// The worker on these pipes, once it reports that it is ready.
     fn ready(child: Option<Child>, input: Box<dyn Write + Send>, output: Box<dyn Read + Send>, fd: std::os::fd::RawFd) -> Result<BuildKernel, String> {
         let mut worker = Worker {
-            output: BufReader::new(output), input: BufWriter::new(input), fd, endpoint: EndpointId { pid: 0, slot: 0, serial: 0 }, child, pending: None, pending_imports: 0, import_failure: None, deferred_failure: None, lost: None,
+            output: BufReader::new(output), input: BufWriter::new(input), fd, endpoint: EndpointId { pid: 0, slot: 0, serial: 0 }, child, pending: None, pending_imports: 0, pending_bootstrap: None, import_failure: None, deferred_failure: None, lost: None,
             kept: Kept::default(), absent: FxHashSet::default(), branch: None, revision: None, own_from: 0, report: None, refused: Vec::new(), refused_before: Default::default(), limits: Default::default(),
             installed: Vec::new(), replayed: 0, active_module: None, registered: Vec::new(), retired: Vec::new(),
             trust_log: None, owns_trust_log: false, ended: false,
@@ -2032,7 +2057,16 @@ impl Worker {
         }
         Ok(())
     }
+    fn finish_bootstrap(&mut self) -> Result<(), String> {
+        let Some(sections) = self.pending_bootstrap.take() else { return Ok(()) };
+        self.answer()??;
+        self.installed = sections;
+        self.replayed = 0;
+        self.registered.clear();
+        Ok(())
+    }
     fn finish(&mut self) -> Result<(), String> {
+        self.finish_bootstrap()?;
         self.drain_imports()?;
         if let Some(error) = &self.deferred_failure { return Err(error.clone()); }
         let Some(PendingBatch { names, preliminary }) = self.pending.take() else { return Ok(()) };
@@ -4168,13 +4202,18 @@ fn load_bootstrap_image(path: &std::path::Path, sections: &[(u32, crate::artifac
     load_bootstrap_image_with(path, sections, memmap2::Advice::Random)
 }
 
+fn bootstrap_threads() -> std::num::NonZeroUsize {
+    let n = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get).clamp(1, 4);
+    std::num::NonZeroUsize::new(n).unwrap()
+}
+
 fn load_bootstrap_image_with(
     path: &std::path::Path,
     sections: &[(u32, crate::artifact::Hash)],
     advice: memmap2::Advice,
 ) -> Result<(leap_kernel::parse::Input, std::sync::Arc<memmap2::Mmap>), String> {
     let map = map_image_with(path, advice)?;
-    let input = leap_kernel::snapshot::load_bootstrap_mapped(map.clone(), sections, crate::artifact::toolchain(), std::num::NonZeroUsize::MIN)
+    let input = leap_kernel::snapshot::load_bootstrap_mapped(map.clone(), sections, crate::artifact::toolchain(), bootstrap_threads())
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok((input, map))
 }

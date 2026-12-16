@@ -779,7 +779,7 @@ pub fn lean_lctx<C: Core>(rt: &mut Rt<MetaHost<C>>, c: Ctx) -> R<Obj<lean::Local
     let mut prev = rt.host.sync.converted_ctx.get(&prefix.0).copied().flatten();
     let mut l = match prev {
         Some(e) => rt.host.sync.converted[e].lctx.clone(),
-        None => lctx_empty_obj(),
+        None => rt.host.empty_lctx.get_or_insert_with(lctx_empty_obj).clone(),
     };
     for (ctx, x) in suffix.into_iter().rev() {
         // The variable's user name in this context (`LocalDecl.userName`).

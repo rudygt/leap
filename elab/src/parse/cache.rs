@@ -49,12 +49,13 @@ struct SavedExport {
 
 /// Restore the parser export's interned names before restoring tables that refer to them.
 pub fn load_export(path: &Path, names: &mut Names) -> Option<super::state::Export> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => panic!("{}: {e}", path.display()),
     };
-    let export: SavedExport = bincode::deserialize(&bytes).expect("cached parser export");
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let export: SavedExport = bincode::deserialize_from(&mut reader).expect("cached parser export");
     export.names.restore(names);
     Some(super::state::Export::from_modules(serde_json::from_str(&export.builtin).expect("builtin parsers"), export.modules))
 }
@@ -169,12 +170,13 @@ pub fn save(path: &Path, st: &Store, first_name: usize, mut ps: Parsers) -> Pars
 }
 
 pub fn load(path: &Path, st: &mut Store) -> Option<Parsers> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => panic!("{}: {e}", path.display()),
     };
-    let saved: Saved = bincode::deserialize(&bytes).expect("dependency parsers");
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let saved: Saved = bincode::deserialize_from(&mut reader).expect("dependency parsers");
     saved.names.restore(&mut st.names);
     let exprs: Vec<Expr> = if saved.exprs.is_empty() {
         Vec::new()

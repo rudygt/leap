@@ -23,7 +23,8 @@ const CACHED: usize = 16;
 
 /// Environment records and scoped extension views in force for a callback.
 pub(super) struct Additions {
-    simp_records: Rc<[crate::record::Record]>,
+    /// `None` when computed for a mode (`Synth` / `DefEq`) that does not use simp sets.
+    simp_records: Option<Rc<[crate::record::Record]>>,
     defeq_tags: Rc<[(bool, Name)]>,
     defeq_records: Vec<crate::record::Record>,
     synth_records: Vec<crate::record::Record>,
@@ -36,7 +37,7 @@ pub(super) struct Additions {
 impl Default for Additions {
     fn default() -> Self {
         Self {
-            simp_records: Rc::from([]),
+            simp_records: None,
             defeq_tags: Rc::from([]),
             defeq_records: Vec::new(),
             synth_records: Vec::new(),
@@ -48,7 +49,7 @@ impl Default for Additions {
     }
 }
 
-type StateKey = (Vec<(usize, Option<State>)>, Vec<(usize, Option<State>)>, usize, usize);
+type StateKey = (Vec<(usize, Option<State>)>, Vec<(usize, Option<State>)>, usize, usize, bool);
 
 #[derive(Clone, Copy)]
 struct ActiveOverlay {
@@ -134,10 +135,11 @@ fn enter_mode<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, mode: Mode) -> R<Entered
     {
         return Ok(Entered(None));
     }
-    let additions = additions(rt, env0, env, checked, has_retired)?;
+    let need_simp = mode == Mode::All;
+    let additions = additions(rt, env0, env, checked, has_retired, need_simp)?;
     let empty_simp: Rc<[crate::record::Record]> = Rc::from([]);
     let empty_defeq_tags: Rc<[(bool, Name)]> = Rc::from([]);
-    let simp = if mode == Mode::All { &additions.simp_records } else { &empty_simp };
+    let simp = if need_simp { additions.simp_records.as_ref().unwrap_or(&empty_simp) } else { &empty_simp };
     let defeq_tags = if mode == Mode::All { &additions.defeq_tags } else { &empty_defeq_tags };
     let other = match mode {
         Mode::DefEq => &additions.defeq_records,
@@ -328,7 +330,8 @@ fn simp_record_set(r: &crate::record::Record) -> Option<Name> {
 }
 
 /// The additions of `env` (borrowed) to `env0`, the module environment: cached while the module environment stays.
-fn additions<C: Core>(rt: &mut Rt<H<C>>, env0: State, env: Ref<'_>, checked: super::env::Env<'_>, has_retired: bool) -> R<Rc<Additions>> {
+/// When `need_simp` is false (`Mode::Synth` / `Mode::DefEq`), skips diffing simp sets.
+fn additions<C: Core>(rt: &mut Rt<H<C>>, env0: State, env: Ref<'_>, checked: super::env::Env<'_>, has_retired: bool, need_simp: bool) -> R<Rc<Additions>> {
     let exts_ref = checked.exts();
     let epoch = if has_retired { checked.epoch() } else { 0 };
     let cache = &mut rt.host.overlays;
@@ -338,14 +341,20 @@ fn additions<C: Core>(rt: &mut Rt<H<C>>, env0: State, env: Ref<'_>, checked: sup
         cache.by_states.clear();
         cache.module_env = Some(env0.clone());
     }
-    if let Some((_, _, a)) = cache.entries.iter().find(|(ex, ep, _)| *ep == epoch && ex.ref_handle().same(exts_ref)) {
+    if let Some((_, _, a)) = cache.entries.iter().find(|(ex, ep, a)| {
+        *ep == epoch && ex.ref_handle().same(exts_ref) && (!need_simp || a.simp_records.is_some())
+    }) {
         return Ok(a.clone());
     }
     sync_catalog(rt)?;
-    let simp_indices = std::mem::take(&mut rt.host.overlays.simp_set_indices);
-    let diff = super::env::overlay_diff(rt, env0.ref_handle(), checked, &simp_indices);
-    rt.host.overlays.simp_set_indices = simp_indices;
-    let diff = diff?;
+    let diff = if need_simp {
+        let simp_indices = std::mem::take(&mut rt.host.overlays.simp_set_indices);
+        let diff = super::env::overlay_diff(rt, env0.ref_handle(), checked, &simp_indices);
+        rt.host.overlays.simp_set_indices = simp_indices;
+        diff?
+    } else {
+        super::env::overlay_diff(rt, env0.ref_handle(), checked, &[])?
+    };
     let is_file_build = super::file_build();
     let mut changed_non_simp = Vec::new();
     let mut changed_states: Vec<(usize, Option<State>)> = Vec::new();
@@ -380,7 +389,7 @@ fn additions<C: Core>(rt: &mut Rt<H<C>>, env0: State, env: Ref<'_>, checked: sup
     let can_cache_by_states = diff.ordinary && (changed_states.is_empty() || !diff.has_retired);
     let state_key = if can_cache_by_states {
         changed_states.sort_unstable_by_key(|&(idx, _)| idx);
-        let key = (changed_states, diff.compare.clone(), since_key, rec_rev);
+        let key = (changed_states, diff.compare.clone(), since_key, rec_rev, need_simp);
         if let Some(cached) = rt.host.overlays.by_states.get(&key) {
             let a = cached.clone();
             let exts_state = State::of(exts_ref);
@@ -397,30 +406,37 @@ fn additions<C: Core>(rt: &mut Rt<H<C>>, env0: State, env: Ref<'_>, checked: sup
     };
     let mut cached_simp: Vec<Rc<[crate::record::Record]>> = Vec::new();
     let mut uncached_compare: Vec<(usize, Option<State>)> = Vec::new();
-    if diff.ordinary {
-        let cache = &rt.host.overlays;
-        for (idx, state) in diff.compare {
-            if let Some(recs) = cache.simp_diffs.get(&(idx, state.clone())) {
-                if !recs.is_empty() {
-                    cached_simp.push(recs.clone());
+    if need_simp {
+        if diff.ordinary {
+            let cache = &rt.host.overlays;
+            for (idx, state) in diff.compare {
+                if let Some(recs) = cache.simp_diffs.get(&(idx, state.clone())) {
+                    if !recs.is_empty() {
+                        cached_simp.push(recs.clone());
+                    }
+                } else {
+                    uncached_compare.push((idx, state));
                 }
-            } else {
-                uncached_compare.push((idx, state));
             }
+        } else {
+            uncached_compare = diff.compare;
         }
-    } else {
-        uncached_compare = diff.compare;
     }
     let env = State::of(env);
     let (simp_records, defeq_tags, other_records) = if changed_non_simp.is_empty() && uncached_compare.is_empty() {
-        let simp_records = match cached_simp.len() {
-            0 => Rc::from([]),
-            1 => cached_simp.pop().unwrap(),
-            _ => {
-                let mut all = Vec::with_capacity(cached_simp.iter().map(|s| s.len()).sum());
-                for s in cached_simp { all.extend_from_slice(&s); }
-                Rc::from(all)
-            }
+        let simp_records = if need_simp {
+            let recs = match cached_simp.len() {
+                0 => Rc::from([]),
+                1 => cached_simp.pop().unwrap(),
+                _ => {
+                    let mut all = Vec::with_capacity(cached_simp.iter().map(|s| s.len()).sum());
+                    for s in cached_simp { all.extend_from_slice(&s); }
+                    Rc::from(all)
+                }
+            };
+            Some(recs)
+        } else {
+            None
         };
         (simp_records, Rc::from([]), Vec::new())
     } else {
@@ -489,14 +505,19 @@ fn additions<C: Core>(rt: &mut Rt<H<C>>, env0: State, env: Ref<'_>, checked: sup
         } else if !new_simp.is_empty() {
             cached_simp.push(Rc::from(new_simp));
         }
-        let simp_records = match cached_simp.len() {
-            0 => Rc::from([]),
-            1 => cached_simp.pop().unwrap(),
-            _ => {
-                let mut all = Vec::with_capacity(cached_simp.iter().map(|s| s.len()).sum());
-                for s in cached_simp { all.extend_from_slice(&s); }
-                Rc::from(all)
-            }
+        let simp_records = if need_simp {
+            let recs = match cached_simp.len() {
+                0 => Rc::from([]),
+                1 => cached_simp.pop().unwrap(),
+                _ => {
+                    let mut all = Vec::with_capacity(cached_simp.iter().map(|s| s.len()).sum());
+                    for s in cached_simp { all.extend_from_slice(&s); }
+                    Rc::from(all)
+                }
+            };
+            Some(recs)
+        } else {
+            None
         };
         (simp_records, Rc::from(defeq_tags), other_records)
     };

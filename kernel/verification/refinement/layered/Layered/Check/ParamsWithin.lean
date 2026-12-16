@@ -412,6 +412,5 @@ theorem params_within_levelsOK {t : term.Terms} {e : U32} {ps : Slice U32} {raw 
     cases Result.ok_injective hy
     simp [alloc.slice.Slice.into_vec, Std.Array.to_slice, Slice.from_val, alloc.vec.Vec.val]
 
-#print axioms params_within_levelsOK
 
 end Layered.Check

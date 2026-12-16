@@ -5185,6 +5185,8 @@ TOML
 
   cat > "$ws/Parity/Base.lean" <<'LEAN'
 module
+-- Importing Grind.PP before Lean.Elab would register AC before Cutsat if startup roots were not loaded first.
+meta import Lean.Meta.Tactic.Grind.PP
 public section
 inductive Tag | a | b | c | d | e | f | g | h | i | j
 @[expose] public def tagVal : Tag → Tag → Nat
@@ -5199,6 +5201,13 @@ public def assembleLike (a : ByteArray) (i : Nat) (h : i + 1 < a.size) : Nat :=
   b0.toNat + b1.toNat
 where finally
   omega
+
+-- Multi-field constructor: injEq must use Lean.injEq_helper matching stock.
+inductive TwoField | mk (a b : Nat)
+
+-- Public module function with a get_elem_tactic mvar unified by outParam synthesis.
+@[expose] public def getElemOutParam (xs : Array Nat) (i : Nat) (h : i < xs.size) : Nat :=
+  xs[i]
 LEAN
 
   cat > "$ws/Parity/Checks.lean" <<'LEAN'
@@ -5240,6 +5249,38 @@ theorem tag_thm1 (x y : Tag) (ha : x ≠ .a) (hb : x ≠ .b) : tagVal x y = 3 :=
 theorem tag_thm2 (x y : Tag) (ha : x ≠ .a) (hb : x ≠ .b) : tagVal x y = 3 := by
   unfold tagVal
   split <;> simp_all
+
+-- 3b. local elab containing let rec (must not leak extra auxDeclNGen increment)
+local elab "id_rec" x:term : term => do
+  let rec go (e : Expr) : Elab.Term.TermElabM Expr := pure e
+  go (← Elab.Term.elabTerm x none)
+#eval showCmdIdx "6_local_elab_letrec"
+theorem id_rec_ok : id_rec (1 : Nat) = 1 := rfl
+
+-- 3c. theorem ... where ... with inner match + split
+theorem where_match_thm (x : Option Nat) : (match x with | none => 0 | some n => n + 1) ≥ 0 :=
+  helper x
+where
+  helper : (x : Option Nat) → (match x with | none => 0 | some n => n + 1) ≥ 0
+  | none => Nat.zero_le _
+  | some _ => Nat.zero_le _
+
+-- 3d. simp dischargeDefault? restores caller zeta for let-bound discriminants
+def optFlag (b : Bool) : Nat := match b with | true => 1 | false => 2
+theorem let_discr_simp (b : Bool) (h : b = true) :
+    (let k := b; optFlag k) = 1 := by
+  simp only [optFlag, h]
+
+-- 3e. Grind solver registration order matches stock (Cutsat before AC even though Parity.Base imports Grind.PP)
+#eval show IO Unit from do
+  IO.println s!"GRIND_SOLVERS ring={Meta.Grind.Arith.CommRing.ringExt.id} cutsat={Meta.Grind.Arith.Cutsat.cutsatExt.id} linear={Meta.Grind.Arith.Linear.linearExt.id} ac={Meta.Grind.AC.acExt.id} bv={Meta.Grind.BVDecide.bvExt.id} order={Meta.Grind.Order.orderExt.id}"
+
+-- 3f. TwoField.mk.injEq uses Lean.injEq_helper matching stock
+#eval show MetaM Unit from do
+  let env ← getEnv
+  let some ci := env.find? ``TwoField.mk.injEq | throwError "missing TwoField.mk.injEq"
+  let hasHelper := ci.getUsedConstantsAsSet.contains ``Lean.injEq_helper
+  IO.println s!"INJEQ_HELPER={hasHelper}"
 
 -- 4. Dump every non-_eval declaration name from both Parity.Base and Parity.Checks
 #eval show MetaM Unit from do

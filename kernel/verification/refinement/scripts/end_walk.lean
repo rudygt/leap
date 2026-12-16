@@ -18,7 +18,7 @@ open Lean
 
 def roots : List Name := [`Layered.Stateful.kernel_sound_assembled, `Layered.Stateful.kernel_sound_dag]
 
-def projectRoots : List Name := [`Kernel, `KernelModel, `SessionTheory, `ImageTheory, `LeapRefinement, `Layered]
+def projectRoots : List Name := [`Kernel, `KernelModel, `SessionTheory, `LeapRefinement, `Layered]
 
 def ownConstants (ci : ConstantInfo) : Array Name :=
   let v := (ci.value? (allowOpaque := true)).map Expr.getUsedConstants |>.getD #[]

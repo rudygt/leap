@@ -68,20 +68,5 @@ theorem physical_gate_six_steps {W : World} {fs : Proof.Core.Functions}
    whnf_walk_loop0_step hc,
    scoped_whnf_step hc⟩
 
-#print axioms CoreContract_admissible
-#print axioms physical_gate_six_steps
-#print axioms eval_leaf_step
-#print axioms eval_memo_step
-#print axioms apply_step
-#print axioms project_step
-#print axioms step_step
-#print axioms step_closure_step
-#print axioms whnf_step
-#print axioms scoped_whnf_step
-#print axioms CacheOK.setProps_true
-#print axioms CacheOK.setProps_false
-#print axioms Inv.setProps
-#print axioms checkpoint_restore_spec
-#print axioms scoped_whnf_loop_spec
 
 end Layered.Nbe.Physical

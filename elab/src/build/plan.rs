@@ -200,6 +200,159 @@ impl Module {
     }
 }
 
+const PLAN_BIN_MAGIC: &[u8; 8] = b"LPBN0001";
+
+#[derive(Deserialize, Serialize)]
+struct NativeFileBin {
+    package: String,
+    library: String,
+    modules: Vec<String>,
+    file: Option<PathBuf>,
+    hash: String,
+    inputs: Vec<NativeInput>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct PlanBin {
+    root: Option<String>,
+    targets: Vec<Target>,
+    modules: Vec<ModuleBin>,
+    env: Vec<(String, Option<String>)>,
+    natives: Vec<Natives>,
+    leap_only: bool,
+    olean_only: bool,
+    custom_targets: Vec<CustomTarget>,
+    native_files: Option<Vec<NativeFileBin>>,
+    root_lean_options: Option<String>,
+    root_lean_args: Vec<String>,
+    more_global_server_args: Vec<String>,
+    root_server_options: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ModuleBin {
+    name: String,
+    file: PathBuf,
+    package: Option<String>,
+    module: bool,
+    imports: Vec<Import>,
+    settings: String,
+    precompile: bool,
+    warnings: Vec<String>,
+    olean: Option<PathBuf>,
+    lean_args: Vec<String>,
+    weak_lean_args: Vec<String>,
+    server_options: Option<String>,
+    skip_stock_olean: bool,
+    cli_defines: Vec<(String, String)>,
+    raw_lean: bool,
+    by_src_owner: bool,
+}
+
+impl PlanBin {
+    pub(crate) fn from_plan(plan: &Plan) -> Self {
+        PlanBin {
+            root: plan.root.clone(),
+            targets: plan.targets.clone(),
+            modules: plan
+                .modules
+                .iter()
+                .map(|m| ModuleBin {
+                    name: m.name.clone(),
+                    file: m.file.clone(),
+                    package: m.package.clone(),
+                    module: m.module,
+                    imports: m.imports.clone(),
+                    settings: m.settings.get().to_owned(),
+                    precompile: m.precompile,
+                    warnings: m.warnings.clone(),
+                    olean: m.olean.clone(),
+                    lean_args: m.lean_args.clone(),
+                    weak_lean_args: m.weak_lean_args.clone(),
+                    server_options: m.server_options.as_ref().map(|r| r.get().to_owned()),
+                    skip_stock_olean: m.skip_stock_olean,
+                    cli_defines: m.cli_defines.clone(),
+                    raw_lean: m.raw_lean,
+                    by_src_owner: m.by_src_owner,
+                })
+                .collect(),
+            env: plan.env.clone(),
+            natives: plan.natives.clone(),
+            leap_only: plan.leap_only,
+            olean_only: plan.olean_only,
+            custom_targets: plan.custom_targets.clone(),
+            native_files: plan.native_files.as_ref().map(|rows| {
+                rows.iter()
+                    .map(|r| NativeFileBin {
+                        package: r.package.clone(),
+                        library: r.library.clone(),
+                        modules: r.modules.clone(),
+                        file: r.file.clone(),
+                        hash: r.hash.clone(),
+                        inputs: r.inputs.clone(),
+                    })
+                    .collect()
+            }),
+            root_lean_options: plan.root_lean_options.as_ref().map(|r| r.get().to_owned()),
+            root_lean_args: plan.root_lean_args.clone(),
+            more_global_server_args: plan.more_global_server_args.clone(),
+            root_server_options: plan.root_server_options.as_ref().map(|r| r.get().to_owned()),
+        }
+    }
+
+    pub(crate) fn into_plan(self) -> Result<Plan, serde_json::Error> {
+        let mut modules = Vec::with_capacity(self.modules.len());
+        for m in self.modules {
+            let settings = RawValue::from_string(m.settings)?;
+            let server_options = m.server_options.map(RawValue::from_string).transpose()?;
+            modules.push(Module {
+                name: m.name,
+                file: m.file,
+                package: m.package,
+                module: m.module,
+                imports: m.imports,
+                settings,
+                precompile: m.precompile,
+                warnings: m.warnings,
+                olean: m.olean,
+                lean_args: m.lean_args,
+                weak_lean_args: m.weak_lean_args,
+                server_options,
+                skip_stock_olean: m.skip_stock_olean,
+                cli_defines: m.cli_defines,
+                raw_lean: m.raw_lean,
+                by_src_owner: m.by_src_owner,
+            });
+        }
+        Ok(Plan {
+            root: self.root,
+            targets: self.targets,
+            modules,
+            env: self.env,
+            natives: self.natives,
+            leap_only: self.leap_only,
+            olean_only: self.olean_only,
+            custom_targets: self.custom_targets,
+            native_files: self.native_files.map(|rows| {
+                rows.into_iter()
+                    .map(|r| NativeFile {
+                        package: r.package,
+                        library: r.library,
+                        modules: r.modules,
+                        file: r.file,
+                        hash: r.hash,
+                        inputs: r.inputs,
+                    })
+                    .collect()
+            }),
+            root_lean_options: self.root_lean_options.map(RawValue::from_string).transpose()?,
+            root_lean_args: self.root_lean_args,
+            more_global_server_args: self.more_global_server_args,
+            root_server_options: self.root_server_options.map(RawValue::from_string).transpose()?,
+        })
+    }
+}
+
 /// Lean's `Import`.
 #[derive(Deserialize, Serialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -449,26 +602,63 @@ impl Plan {
 
     pub fn load(path: &Path) -> Plan {
         let text = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        if let Some(plan) = Self::from_bin(&text) {
+            return plan;
+        }
         serde_json::from_slice(&text).unwrap_or_else(|e| panic!("{}: a Lake build plan: {e}", path.display()))
     }
 
-    /// The modules of the workspace's other packages, in the plan's order, excluding any module with
+    /// Encode this plan in a compact binary format (`LPBN0001`) for fast internal cache and daemon IPC reads.
+    pub fn to_bin(&self) -> Vec<u8> {
+        let bin = PlanBin::from_plan(self);
+        let body = bincode::serialize(&bin).expect("serialize binary build plan");
+        let mut out = Vec::with_capacity(PLAN_BIN_MAGIC.len() + body.len());
+        out.extend_from_slice(PLAN_BIN_MAGIC);
+        out.extend_from_slice(&body);
+        out
+    }
+
+    /// Decode a plan previously encoded by [`Plan::to_bin`], returning `None` if `bytes` is not in that format.
+    pub fn from_bin(bytes: &[u8]) -> Option<Plan> {
+        let body = bytes.strip_prefix(PLAN_BIN_MAGIC)?;
+        let bin: PlanBin = bincode::deserialize(body).ok()?;
+        bin.into_plan().ok()
+    }
+
+    /// The modules of the workspace's other packages in canonical topological order, excluding any module with
     /// ad-hoc CLI overrides (`rawLean` or `-D`) and anything transitively importing one, so overridden
-    /// targets under `.lake/packages` never enter or pollute the shared dependency set.
+    /// targets under `.lake/packages` never enter or pollute the shared dependency set and sibling targets
+    /// sharing the same dependency closure produce identical `dependency-set.json` memos.
     pub fn dependencies(&self) -> Vec<&Module> {
-        if !self.modules.iter().any(|m| m.is_ad_hoc_override()) {
-            return self.modules.iter().filter(|m| m.package != self.root).collect();
-        }
-        let mut tainted: rustc_hash::FxHashSet<&str> = rustc_hash::FxHashSet::default();
-        for m in &self.modules {
-            if m.is_ad_hoc_override() || m.imports.iter().any(|i| tainted.contains(i.module.as_str())) {
-                tainted.insert(m.name.as_str());
+        let deps: Vec<&Module> = if !self.modules.iter().any(|m| m.is_ad_hoc_override()) {
+            self.modules.iter().filter(|m| m.package != self.root).collect()
+        } else {
+            let mut tainted: rustc_hash::FxHashSet<&str> = rustc_hash::FxHashSet::default();
+            for m in &self.modules {
+                if m.is_ad_hoc_override() || m.imports.iter().any(|i| tainted.contains(i.module.as_str())) {
+                    tainted.insert(m.name.as_str());
+                }
             }
+            self.modules
+                .iter()
+                .filter(|m| m.package != self.root && !tainted.contains(m.name.as_str()))
+                .collect()
+        };
+        if deps.len() <= 1 {
+            return deps;
         }
-        self.modules
+        let index: rustc_hash::FxHashMap<&str, usize> = deps
             .iter()
-            .filter(|m| m.package != self.root && !tainted.contains(m.name.as_str()))
-            .collect()
+            .enumerate()
+            .map(|(k, m)| (m.name.as_str(), k))
+            .collect();
+        let ids: Vec<usize> = (0..deps.len()).collect();
+        let order = crate::artifact::canonical_order(
+            &ids,
+            &|k| deps[k].imports.iter().filter_map(|i| index.get(i.module.as_str()).copied()).collect(),
+            &|k| deps[k].name.clone(),
+        );
+        order.into_iter().map(|k| deps[k]).collect()
     }
 
     /// Each module's Lake settings, as the meta layer reads a module's (`lean_meta::begin_module`): its options, its
@@ -3416,5 +3606,71 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dependencies_order_is_canonical_across_input_orders() {
+        use super::Plan;
+        let mk_mod = |name: &str, pkg: &str, imps: &[&str]| {
+            serde_json::json!({
+                "name": name,
+                "file": format!("{name}.lean"),
+                "package": pkg,
+                "module": false,
+                "imports": imps.iter().map(|&m| serde_json::json!({
+                    "module": m,
+                    "isExported": false,
+                    "importAll": false,
+                    "isMeta": false,
+                })).collect::<Vec<_>>(),
+                "settings": [],
+                "precompile": false,
+            })
+        };
+        let make_plan = |mods: Vec<serde_json::Value>| -> Plan {
+            serde_json::from_value(serde_json::json!({
+                "root": "root",
+                "targets": [],
+                "modules": mods,
+                "env": [],
+                "natives": [],
+            }))
+            .expect("valid test plan")
+        };
+        let p1 = make_plan(vec![
+            mk_mod("Dep.Z", "dep", &[]),
+            mk_mod("Dep.A", "dep", &[]),
+            mk_mod("Dep.M", "dep", &["Dep.Z"]),
+            mk_mod("Root.One", "root", &["Dep.M", "Dep.A"]),
+        ]);
+        let p2 = make_plan(vec![
+            mk_mod("Dep.A", "dep", &[]),
+            mk_mod("Dep.Z", "dep", &[]),
+            mk_mod("Dep.M", "dep", &["Dep.Z"]),
+            mk_mod("Root.Two", "root", &["Dep.A", "Dep.M"]),
+        ]);
+        let d1: Vec<&str> = p1.dependencies().into_iter().map(|m| m.name.as_str()).collect();
+        let d2: Vec<&str> = p2.dependencies().into_iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(d1, vec!["Dep.A", "Dep.Z", "Dep.M"]);
+        assert_eq!(d1, d2);
+
+        // Verify compact binary Plan round-trip preserves JSON equivalence, including NativeFiles
+        // with empty hash/inputs (which serde `skip_serializing_if` would omit under positional bincode).
+        let mut p1_with_natives = p1.clone();
+        p1_with_natives.native_files = Some(vec![super::NativeFile {
+            package: "pkg".into(),
+            library: "lib".into(),
+            modules: vec!["Dep.A".into()],
+            file: None,
+            hash: String::new(),
+            inputs: Vec::new(),
+        }]);
+        let bin = p1_with_natives.to_bin();
+        let rt = Plan::from_bin(&bin).expect("decode binary plan with empty native file fields");
+        assert_eq!(
+            serde_json::to_vec(&p1_with_natives).unwrap(),
+            serde_json::to_vec(&rt).unwrap(),
+            "binary plan round-trip must preserve all fields"
+        );
     }
 }

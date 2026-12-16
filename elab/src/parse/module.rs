@@ -214,6 +214,12 @@ impl Frontend {
         self.delimits_local = vec![true];
     }
 
+    /// Like [`Frontend::start`], for a single-module build that does not reuse prefix scopes.
+    pub fn start_once(&mut self, ps: &mut Parsers, src: &mut Src, export: &Export) {
+        self.scopes = vec![Rc::new(ps.scope_once(src, export, &self.imports, self.is_module))];
+        self.delimits_local = vec![true];
+    }
+
     /// The parser state in force.
     pub fn scope(&self) -> &Rc<Scope> {
         self.scopes.last().expect("parser state")

@@ -6,6 +6,7 @@
 # reason: native work units (rules 3–4 of ideas/heartbeats.md) counted beside the count as a diagnostic, with G4's growth tests; import work spends no command's count (rules 5–6): Meta::import_work_begin/end take allocations, term nodes, charges and units back out; runtime cache objects and module-crossing instance answers no longer make a count depend on lane history
 # reason: a command's count no longer depends on the modules its lane process ran before (rule 6 of ideas/heartbeats.md): a declaration's first use of a persisted term it did not make counts as making it (note_persisted_use), the instantiation memo is exact, and a discrimination-tree match counts one unit and one per visible candidate while tries hold other modules' entries (uncounted_match); computing a compiled module's constant is its import's work (rule 5: initialized_constant); the bridge's objects for engine terms are leap's mechanism, not Lean code's allocations (rule 2: uncounted, kvmap)
 # reason: native work units at pinned measured path costs (units::PATH_COST; rules 2-4 of ideas/heartbeats.md) replace legacy engine charges (WHNF/DEFEQ/AC_LT/charge_recomputed) and add State/Eqv paths; IO.getNumHeartbeats, IO.setNumHeartbeats, fiber swap_context, and check_system_of synchronize host work units with the runtime counter and Rt::code restores heartbeats around lazy IR decoding so command counts are lane-independent (rules 5-6 of ideas/heartbeats.md)
+# reason: realizations (realizeConst, equation generation, and compiling realized definitions) run in their own heartbeat budget and restore the caller's counter on exit, matching stock Lean's Environment.realizeValue and Meta.realizeConst (rule 5 of ideas/heartbeats.md): enter_realization_heartbeats and leave_realization_heartbeats
 elab/lean-native/src/emit.rs	alloc_ctor	native	58c1844ae1764170	1
 elab/lean-rt/src/externs.rs	table	read		1
 elab/lean-rt/src/externs.rs	table	set		1
@@ -67,12 +68,14 @@ elab/src/meta/synth.rs	tc_main	unit	crate::units::Path::Synth	1
 elab/src/meta/synth.rs	tc_main_budgeted	read		1
 elab/src/meta/trace.rs	trace_action	read		1
 elab/src/meta/whnf.rs	begin_heartbeats	read		1
+elab/src/meta/whnf.rs	enter_realization_heartbeats	read		1
 elab/src/meta/whnf.rs	enter_task_heartbeats	read		1
 elab/src/meta/whnf.rs	heartbeats	add	n / 1000	1
 elab/src/meta/whnf.rs	heartbeats	read		1
 elab/src/meta/whnf.rs	import_work_begin	read		1
 elab/src/meta/whnf.rs	import_work_end	restore	mark.units	1
 elab/src/meta/whnf.rs	import_work_end	set	mark.beats	1
+elab/src/meta/whnf.rs	leave_realization_heartbeats	set	mark.beats	1
 elab/src/meta/whnf.rs	leave_task_heartbeats	read		1
 elab/src/meta/whnf.rs	over_heartbeats	read		1
 elab/src/meta/whnf.rs	over_synth_budget	read		1

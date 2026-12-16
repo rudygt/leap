@@ -43,18 +43,26 @@ impl SelfDigests {
 
 impl Serialize for SelfDigests {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let arr = [
-            crate::artifact::hex(&self.pub_hash),
-            crate::artifact::hex(&self.meta_hash),
-            crate::artifact::hex(&self.all_hash),
-            crate::artifact::hex(&self.kernel_pub_hash),
-        ];
-        arr.serialize(s)
+        if s.is_human_readable() {
+            let arr = [
+                crate::artifact::hex(&self.pub_hash),
+                crate::artifact::hex(&self.meta_hash),
+                crate::artifact::hex(&self.all_hash),
+                crate::artifact::hex(&self.kernel_pub_hash),
+            ];
+            arr.as_slice().serialize(s)
+        } else {
+            [self.pub_hash, self.meta_hash, self.all_hash, self.kernel_pub_hash].serialize(s)
+        }
     }
 }
 
 impl<'de> Deserialize<'de> for SelfDigests {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        if !d.is_human_readable() {
+            let [pub_hash, meta_hash, all_hash, kernel_pub_hash]: [Hash; 4] = Deserialize::deserialize(d)?;
+            return Ok(Self { pub_hash, meta_hash, all_hash, kernel_pub_hash });
+        }
         let arr: Vec<String> = Deserialize::deserialize(d)?;
         let parse = |s: &str| crate::artifact::of_hex(s).map_err(serde::de::Error::custom);
         match arr.as_slice() {
@@ -165,10 +173,21 @@ pub(crate) fn compute_import_and_trans<'a>(
 /// Compute [`ModuleDigests`] for every module of a [`crate::build::deps::DependencySet`] in topological order.
 /// Dependency-set modules without stored `self_digests` safely fall back to their full artifact hashes.
 pub(crate) fn dep_set_digests(set: &crate::build::deps::DependencySet) -> Vec<ModuleDigests> {
+    let ws_self: FxHashMap<String, SelfDigests> = crate::build::deps::WsSetMeta::read(&set.dir)
+        .map(|meta| {
+            meta.modules
+                .into_iter()
+                .filter_map(|m| m.self_digests.map(|d| (m.name, d)))
+                .collect()
+        })
+        .unwrap_or_default();
     let mut by_name: FxHashMap<&str, ModuleDigests> = FxHashMap::with_capacity_and_hasher(set.modules.len(), Default::default());
     let mut out = Vec::with_capacity(set.modules.len());
     for m in &set.modules {
-        let self_d = SelfDigests::opaque(m.hash);
+        let self_d = ws_self
+            .get(&m.header.module)
+            .copied()
+            .unwrap_or_else(|| SelfDigests::opaque(m.hash));
         // Dependency sets are immutable during a workspace build; whether a set module is `module` or legacy does not
         // matter when `self_d` is opaque, and its direct imports' `public`/`all`/`meta` flags are in `m.header.direct`.
         let (_, trans_d) = compute_import_and_trans(
@@ -1426,6 +1445,24 @@ mod tests {
         assert_eq!(compute_import_and_trans(true, [(edge_b_all, b_v1)]).0, compute_import_and_trans(true, [(edge_b_all, b_after_priv)]).0);
         // Non-`module` C importing B DOES see A's private part (legacyTransTrace).
         assert_ne!(compute_import_and_trans(false, [(edge_b, b_v1)]).0, compute_import_and_trans(false, [(edge_b, b_after_priv)]).0);
+    }
+
+    #[test]
+    fn self_digests_roundtrip_json_and_bincode() {
+        let d = SelfDigests { pub_hash: [1; 32], meta_hash: [2; 32], all_hash: [3; 32], kernel_pub_hash: [4; 32] };
+        let json = serde_json::to_string(&d).unwrap();
+        assert_eq!(serde_json::from_str::<SelfDigests>(&json).unwrap(), d);
+        let legacy_json = serde_json::to_string(&[
+            crate::artifact::hex(&d.pub_hash),
+            crate::artifact::hex(&d.meta_hash),
+            crate::artifact::hex(&d.all_hash),
+        ]).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SelfDigests>(&legacy_json).unwrap(),
+            SelfDigests { pub_hash: [1; 32], meta_hash: [2; 32], all_hash: [3; 32], kernel_pub_hash: [3; 32] }
+        );
+        let bin = bincode::serialize(&d).unwrap();
+        assert_eq!(bincode::deserialize::<SelfDigests>(&bin).unwrap(), d);
     }
 
     #[test]

@@ -70,8 +70,5 @@ theorem batch_c2_iota_quot_steps {W : World} {fs : Proof.Core.Functions}
   ⟨iota_step hc,
    quot_step hc⟩
 
-#print axioms CoreContract_admissible
-#print axioms batch_c2_iota_helpers_steps
-#print axioms batch_c2_iota_quot_steps
 
 end Layered.Nbe.Physical

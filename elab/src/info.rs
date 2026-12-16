@@ -1954,13 +1954,17 @@ impl Info {
     }
     /// The data `save` wrote to `dir`, for the snapshot with `stamp`.
     pub fn read(dir: &std::path::Path, stamp: u64) -> Info {
+        use std::io::Read;
         let path = &dir.join("elab.bin");
-        let data = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let saved = u64::from_le_bytes(data[..8].try_into().expect("elaboration data stamp"));
+        let file = std::fs::File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+        let mut header = [0u8; 16];
+        reader.read_exact(&mut header).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let saved = u64::from_le_bytes(header[..8].try_into().expect("elaboration data stamp"));
         assert_eq!(saved, stamp, "{} was built against another name table; rebuild the snapshot with build-env", path.display());
-        let schema = u64::from_le_bytes(data[8..16].try_into().expect("elaboration data schema"));
+        let schema = u64::from_le_bytes(header[8..16].try_into().expect("elaboration data schema"));
         assert_eq!(schema, SCHEMA, "{} was written by an elaborator with other data types; rebuild it with build-meta", path.display());
-        let mut info: Info = bincode::deserialize(&data[16..]).expect("elaboration data");
+        let mut info: Info = bincode::deserialize_from(&mut reader).expect("elaboration data");
         info.simp_sets = SimpSets::map(&dir.join("simp.bin"), stamp).into();
         info.inst_trie = crate::meta::discr::InstTrie::map(&dir.join("inst.bin"), stamp, SCHEMA);
         info

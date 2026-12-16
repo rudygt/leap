@@ -75,15 +75,25 @@ const USER: Retention = Retention { keep: 8, idle: None };
 /// Workspace-prefix kernel images (`~/.cache/leap/ws-kernels`): keep the four most recently used images without
 /// competing with dependency snapshot retention.
 const WS_KERNEL: Retention = Retention { keep: 4, idle: None };
+/// Workspace-prefix snapshots and kernel images (`~/.cache/leap/ws-snapshots`): keep sixteen entries (eight
+/// workspace-prefix snapshots + kernel images) without competing with external dependency snapshot retention.
+const WS_SNAPSHOT: Retention = Retention { keep: 16, idle: None };
 
 /// The cache of the project whose stock export or dependency set is `source`, and how long it keeps sets: for a set of
 /// the user's cache (`leap build`'s, content-addressed), the user's snapshot cache; a run's own cache,
 /// `LEAP_BUILD_CACHE`, for every project when it is set (a test run's, which the run removes).
 fn project_cache(source: &Path) -> (PathBuf, Retention) {
+    let is_ws_snap = source.file_name() == Some(std::ffi::OsStr::new("ws-snapshots"));
     if let Some(run) = std::env::var_os(RUN_CACHE) {
+        if is_ws_snap {
+            return (PathBuf::from(run).join("ws-snapshots"), WS_SNAPSHOT);
+        }
         return (PathBuf::from(run), PROJECT);
     }
     let user = crate::elab::lean_meta::cache_dir();
+    if is_ws_snap && source.starts_with(&user) {
+        return (user.join("ws-snapshots"), WS_SNAPSHOT);
+    }
     if source.starts_with(&user) {
         return (user.join("snapshots"), USER);
     }
@@ -97,6 +107,15 @@ impl Lease {
     pub fn acquire(source: &Path, key: &str) -> Self {
         let (root, retention) = project_cache(source);
         Self::in_project(&root, key, retention)
+    }
+
+    /// Take a non-blocking shared lease on an already-published snapshot for `key` under `source`'s cache
+    /// without blocking on writers, touching its lease timestamp so LRU retention keeps it warm.
+    pub fn try_acquire_existing(source: &Path, key: &str) -> Option<Self> {
+        let (root, _) = project_cache(source);
+        let (path, file) = try_lease_existing(&root, key)?;
+        touch_lease(&root, key);
+        Some(Lease { path, file, writer: None })
     }
 
     pub fn acquire_ws_kernel(source: &Path, key: &str) -> Self {

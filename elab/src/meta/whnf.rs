@@ -2089,6 +2089,26 @@ impl Meta {
         self.hb = saved;
     }
 
+    /// A realization begins (`Lean.Environment.realizeValue` and `Lean.Meta.realizeConst`,
+    /// ideas/heartbeats.md, rule 5): save the caller's counter and budgets and give the
+    /// realization its own `maxHeartbeats` origin from the current count.
+    pub fn enter_realization_heartbeats(&mut self) -> super::RealizationHeartbeats {
+        let beats = self.heartbeats();
+        let saved = std::mem::replace(
+            &mut self.hb,
+            super::Heartbeats { core_init: beats, units: crate::units::cost(), remainder: 0, ..Default::default() },
+        );
+        super::RealizationHeartbeats { beats, saved }
+    }
+
+    /// A realization ends: restore the caller's heartbeat counter (`IO.setNumHeartbeats`) and
+    /// budgets so the realization's work does not spend the caller's count.
+    pub fn leave_realization_heartbeats(&mut self, mut mark: super::RealizationHeartbeats) {
+        self.set_heartbeats(mark.beats);
+        mark.saved.units = self.hb.units;
+        self.hb = mark.saved;
+    }
+
     /// Whether a heartbeat budget is spent, recording which.
     /// `checkMaxHeartbeats`: the core budget, which nested checks (`checkSystem` in whnf, isDefEq, …) read.
     fn over_heartbeats(&mut self) -> bool {
@@ -2466,6 +2486,28 @@ mod tests {
         assert!(m.heartbeats() > 0);
         m.leave_task_heartbeats(saved);
         lean_rt::obj::set_heartbeats(start);
+        assert_eq!(m.heartbeats(), start);
+        assert_eq!(m.hb.core_init, start);
+        assert_eq!(m.hb.synth_init, Some(start));
+        lean_rt::obj::set_heartbeats(original);
+    }
+
+    #[test]
+    fn realization_work_does_not_spend_the_caller_heartbeat_budget() {
+        let original = lean_rt::obj::heartbeats();
+        let (mut m, _) = nat_variable();
+        m.begin_heartbeats();
+        let start = m.heartbeats();
+        m.hb.synth_init = Some(start);
+        let mark = m.enter_realization_heartbeats();
+        assert_eq!(m.hb.core_init, start);
+        assert!(m.hb.synth_init.is_none());
+        for n in 0..10 {
+            m.st.nat_lit(n);
+        }
+        lean_rt::obj::add_heartbeats(500);
+        assert!(m.heartbeats() > start);
+        m.leave_realization_heartbeats(mark);
         assert_eq!(m.heartbeats(), start);
         assert_eq!(m.hb.core_init, start);
         assert_eq!(m.hb.synth_init, Some(start));

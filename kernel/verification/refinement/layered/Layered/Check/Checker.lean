@@ -305,8 +305,5 @@ theorem infer_sort_closed_sound (W : World)
     ⟨fun i => (hc i).symm, rfl, rfl, rfl, rfl, by rw [hor]; trivial⟩
   exact ⟨G', en1, t', hp, hls, hck, τ, u, Δ0, fun _ => rfl, rfl, rfl, rfl, rfl, rfl, hd Δ0 hf⟩
 
-#print axioms checker_with_safety_inv
-#print axioms infer_sort_sound
-#print axioms infer_sort_closed_sound
 
 end Layered.Check

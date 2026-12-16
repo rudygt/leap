@@ -326,10 +326,5 @@ theorem exprDenotes_mapHead {r : HeadRen ζ₁ ζ₂} (hE : EnvMap E₁ E₂ r)
 
 end DenoteMapHead
 
-#print axioms genericProjOK_mapHead
-#print axioms telescopeProjOK_mapHead
-#print axioms denoteCoord_mapHead
-#print axioms exprDenotes_mapHead_placed
-#print axioms exprDenotes_mapHead
 
 end Layered.Check

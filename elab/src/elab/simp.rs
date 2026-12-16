@@ -3651,10 +3651,15 @@ impl<C: Core> Elab<C> {
         // to `True` finds through `of_eq_true`.
         let e = self.cleanup_annotations(ty);
         if self.is_eqn_thm_hypothesis(e)? {
-            if let Some(h) = self.discharge_using_assumption(ctx, e)? {
-                return Ok(Some(h));
-            }
-            if let Some(h) = self.discharge_eqn_thm_hypothesis(e)? {
+            let (on, set) = self.caller_zeta(ctx);
+            let zeta = self.m.enter_zeta_delta(on, set);
+            let h = match self.discharge_using_assumption(ctx, e) {
+                Ok(Some(h)) => Ok(Some(h)),
+                Ok(None) => self.discharge_eqn_thm_hypothesis(e),
+                Err(err) => Err(err),
+            };
+            self.m.exit_zeta_delta(zeta);
+            if let Some(h) = h? {
                 return Ok(Some(h));
             }
         }

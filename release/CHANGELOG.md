@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Incremental `leap build` and `leap lean` cache workspace prefix dependency sets and `mmap`ped snapshots (`ws-sets`/`ws-snapshots`) with async kernel image loading, lazy `mmap`ped IR function rows, compact `lean-rt` function metadata, lazy native binding, one-shot initializer bytecode execution, single-module parser scratch release, and binary plan caching, cutting warm edit latency and peak anonymous memory well below `main` (and below stock Lean on `DagSim` and no-op builds) with zero idle resident memory.
+- Fresh worktrees with prebuilt stock `.olean` files reuse content-verified stand-in cache entries in `~/.cache/leap` across distinct checkout paths (verifying local `.olean*`/`.ir*` payload bytes and path-normalized trace messages) without re-converting unchanged modules.
+
+## 4.36-0.8
+
 - Switching to a sibling target in the same workspace reuses the cached kernel state of shared modules instead of replaying every upstream module from scratch.
 - First-use builds over existing stock `.olean` files batch small modules per lane, compile precompiled dependency modules in parallel, skip redundant initializer and elaboration-view setup when not needed, and check stock `.olean` freshness inside the initial workspace resolver pass.
 - Incremental interface-cache repacking resets the kernel worker's name memo across forked sessions so repacked modules resolve constant names cleanly, and withdrawing a stale checkpoint no longer resurrects from queued directory events or loops re-publishing the same cached entry.
@@ -15,6 +20,7 @@
 - Parallel builds wake the zygote installer whenever `publish_cached` marks a ready module uncached, a stale checkpoint is withdrawn, or a deferred import settles synchronously, preventing `no lane running and no module ready while some are unpublished` panics on partial-cache worktree builds.
 - Auxiliary declaration naming matches stock Lean 4.36's `auxDeclNGen` semantics across `where finally`, `realizeConst` and memoized cross-branch realization replays, `autoParam`, `unsafe` elaboration, `fun_induction`/`fun_cases`, structure/elaborator command-level forks, and MData-preserving `auxLemmasExt` caching, eliminating stock `.olean` conversion mismatches such as `ByteArray.utf8DecodeChar?.assemble₁._proof_3`.
 - A program that walks every declaration of a project built from source by Leap can find a few more declarations than with stock Lean: 87 more of about 182,600 on one large verification project. Commands still exit normally; only the declaration count differs.
+- Removing an installed release while a build that uses it is running makes that build stop with a panic naming a missing `.oleap` file under the removed release's directory. Run the build again: it resolves the installed release afresh.
 
 ## 4.36-0.7
 

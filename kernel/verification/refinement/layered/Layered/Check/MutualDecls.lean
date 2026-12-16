@@ -1,4 +1,5 @@
 import Layered.Check.BlockDecls
+import Layered.Check.Bind
 import Layered.Check.MetaStore
 
 /-!

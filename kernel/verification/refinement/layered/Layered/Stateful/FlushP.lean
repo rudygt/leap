@@ -1727,7 +1727,7 @@ theorem check_declaration_soundP
   have hcertS := Layered.Check.DeclDerivesCert.restrict src.store src.levels reader
     hNodesExt hLevelsExt dTyBoundS dValBoundS hcertT
   exact WorkerSoundP.worker_declDerivesCert_sound src hrep.phys.keys hrep.live.table
-    hrep.caches.declsClosed hrep.jobs hsafe.sound (hsafe.prefix idx) (hsafe.cone idx e)
+    hrep.jobs hsafe.sound (hsafe.prefix idx) (hsafe.cone idx e)
     hinv hj hidx he hsnapE hcertS
 
 /-- rep §4, plan §4 row 5: A legal run of a queued check job establishes its model checks. -/

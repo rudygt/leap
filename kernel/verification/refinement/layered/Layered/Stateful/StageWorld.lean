@@ -14,8 +14,6 @@ reads each former (a stage head) as an axiom (`Layered.Check.rekindWorld`).
 
 * `keepOfStage`, `stageWorld`: the predecessor cone, the stage heads and the undeclared names of `W`,
   with the heads re-kinded to axioms.
-* `derives_stage_world`: a derivation of `W` whose inputs and locals are clean for `keepOfStage`
-  replays in `stageWorld` (restriction by `derives_strengthen_stage1`, then `derives_rekind_stage1`).
 * `keepClosed_stage`, `knownKept_stage`: the restriction is a closed subworld that keeps the
   resolved `Nat`/`Bool` builtins.
 * `stage_world_agrees`, `stage_world_agrees_pub`: the stage world agrees with the family-axiom
@@ -50,28 +48,6 @@ noncomputable def stageWorld (W : World) (C : List Model.Row)
     (decodeName : U32 → Option Model.Name) (heads : List U32) : World :=
   rekindWorld (headSet heads) (restrictWorld W (keepOfStage W C decodeName heads))
 
-/-- **Restricted-world transfer of a stage derivation.** A derivation of the stage's physical world
-whose inputs and locals are clean for `keepOfStage` replays in `stageWorld`, on the retagged context
-and form. The heads are bare formers (`Stage1World`): their constructors are undeclared and no declared
-constructor points to them. -/
-theorem derives_stage_world {W : World} {C : List Model.Row}
-    {decodeName : U32 → Option Model.Name} {heads : List U32} {F_ok : Nat → Prop}
-    {Δ Δ₀ : Ctx} {f : Form}
-    (hclosed : KeepClosed W (keepOfStage W C decodeName heads))
-    (hknown : KnownKept W (keepOfStage W C decodeName heads))
-    (hbare : Stage1World (restrictWorld W (keepOfStage W C decodeName heads)) (headSet heads))
-    (h : Derives W Δ f)
-    (hLoc : LocalsSubClosed (restrictWorld W (keepOfStage W C decodeName heads))
-      (fun n => !keepOfStage W C decodeName heads n) F_ok Δ₀ Δ)
-    (hin : CleanInputs (restrictWorld W (keepOfStage W C decodeName heads))
-      (fun n => !keepOfStage W C decodeName heads n) F_ok f) :
-    RekindMotive (headSet heads) (restrictWorld W (keepOfStage W C decodeName heads)) Δ₀
-      (maskForm (restrictWorld W (keepOfStage W C decodeName heads))
-        (fun n => !keepOfStage W C decodeName heads n) F_ok f) :=
-  derives_rekind_stage1 hbare
-    (derives_strengthen_stage1 (worldSubClosed_restrict hclosed) (knownClean_restrict hknown)
-      h hLoc hin).2
-
 /-- The stage heads' own rows: safe, closed terms whose names are kept, and whose `all` lists name
 heads only. A head's listed constructor names are undeclared in `W` itself, hence kept. -/
 structure StageHeadsClosed (W : World) (C : List Model.Row)
@@ -80,7 +56,7 @@ structure StageHeadsClosed (W : World) (C : List Model.Row)
   noFree : ∀ h ∈ heads, ∀ d, W.decl h = some d → NoFree W.node d.ty
   typeNames : ∀ h ∈ heads, ∀ d, W.decl h = some d → ∀ c, CTermNames W.node d.ty c →
     keepOfStage W C decodeName heads c = true
-  strClean : ∀ h ∈ heads, ∀ d, W.decl h = some d → TermHasStr W.node d.ty →
+  strClean : ∀ h ∈ heads, ∀ d, W.decl h = some d → Layered.Check.CTermHasStr W.node d.ty →
     StringKnownKept W (keepOfStage W C decodeName heads)
   allHeads : ∀ h ∈ heads, ∀ d np ni ctors rec refl nst all res idx, W.decl h = some d →
     d.kind = .Inductive np ni ctors rec refl nst all res idx → ∀ m ∈ all.val, m ∈ heads
@@ -94,10 +70,10 @@ theorem keepClosed_stage {W : World} {g : GenContextC} {decodeName : U32 → Opt
     (hc : PhysWorldCoupled (maskWorld W (headSet heads)) g decodeName C)
     (hclosed : ConeRefsClosed C)
     (hstrC : ∀ h r d, r ∈ C → decodeName h = some r.name → W.decl h = some d →
-      (TermHasStr W.node d.ty ∨
-       (∃ val hints, d.kind = .Definition val hints ∧ TermHasStr W.node val) ∨
+      (Layered.Check.CTermHasStr W.node d.ty ∨
+       (∃ val hints, d.kind = .Definition val hints ∧ Layered.Check.CTermHasStr W.node val) ∨
        (∃ np ni nm nmin rules k ind rl, d.kind = .Recursor np ni nm nmin rules k ind ∧
-         rl ∈ rules.val ∧ TermHasStr W.node rl.rhs)) →
+         rl ∈ rules.val ∧ Layered.Check.CTermHasStr W.node rl.rhs)) →
       StringKnownKept W (keepOfStage W C decodeName heads))
     (hheads : StageHeadsClosed W C decodeName heads)
     (hbare : Stage1World (restrictWorld W (keepOfStage W C decodeName heads)) (headSet heads)) :
@@ -476,35 +452,6 @@ private theorem stage_spells {W : World} {g : GenContextC} {resolve : U32 → Op
       simp only [row, good.1, good.2, and_self, ↓reduceIte]
       exact ⟨o, rfl⟩
 
-private theorem stage_axiom_row {L : LogicalWorld} {d : DeclInfo} {occ : Occurrence}
-    {hnd : d.params.Nodup} {ℓ : Nat} (eq : ℓ = d.params.length)
-    {η : Head L.ζ (.const .axiom ℓ)} {u : Level ℓ} {A : Expr L.ζ ℓ 0}
-    (kind : d.kind = .Axiom) (coord : L.B.coord occ = some (.const .axiom ℓ η))
-    (ty : (L.E.get η).constType = A)
-    (read : ExprDenotes L.E .all L.B L.nodes L.srcLevels d.params hnd .nil (fun _ => none)
-      d.ty (eq ▸ A))
-    (proj : ExprProjTeleOK L.E L.B L.nodes d.ty (eq ▸ A : Expr L.ζ d.params.length 0))
-    (typed : L.E[.nil] ⊢ A : .sort u) : RowReadsAsC L d occ := by
-  subst ℓ
-  refine ⟨.const .axiom d.params.length η, hnd, A, u,
-    coord, read, proj, typed, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · intro ℓ ls hlen
-    dsimp only
-    let lsFun : Param d.params.length → Level ℓ := fun i => ls[i.val]'(by have := i.isLt; omega)
-    refine ⟨.const η lsFun, ?_, ?_⟩
-    · simp [denoteCoord, Leap.EndStatement.listToFinFun, hlen, lsFun]
-    · have hinst := Defeq.instLevel lsFun typed
-      have hconst := Defeq.constDF (E := L.E) (Γ := .nil) (η := η)
-        (ls := lsFun) (l := u{lsFun})
-        (by simpa [ty, Expr.wkClosed] using hinst)
-      rw [← ty]
-      simpa [Expr.wkClosed] using hconst
-  · intro _ _ hk; rw [kind] at hk; cases hk
-  · intro _ _ _ _ _ _ _ _ _ hk; rw [kind] at hk; cases hk
-  · intro _ _ _ hk; rw [kind] at hk; cases hk
-  · intro _ _ _ _ _ _ _ hk; rw [kind] at hk; cases hk
-  · intro _ hk; rw [kind] at hk; cases hk
-
 private theorem stage_cast_map {ζ ζ' : Sigs} {m n : Nat} (e : m = n)
     (x : Expr ζ m 0) (f : Sigs.Prefix ζ ζ') :
     (e ▸ x.map f : Expr ζ' n 0) = (e ▸ x : Expr ζ n 0).map f := by
@@ -537,7 +484,7 @@ private theorem stage_read {P : Model.Pred} {ν : Model.Renaming} {W : World} {g
     exact params
   have nd := nodup_of_decode pair hnd
   let pre := axEnvPrefix P.E fe.A k (Nat.le_refl k)
-  refine stage_axiom_row (hnd := nd) (A := (fe.A j).map pre.sigs) (u := fe.uA j)
+  refine rowReadsAsC_axiom (hnd := nd) (A := (fe.A j).map pre.sigs) (u := fe.uA j)
     pair.length_eq.symm kind coord ?_ ?_ ?_ ?_
   · unfold pre
     rw [axEnvPrefix_sigs]
@@ -599,6 +546,8 @@ theorem stage_world_agrees {P : Model.Pred} {ν : Model.Renaming} {W : World} {g
       (∀ sp, B.support sp = (g.resolve sp).bind fun h => B.resolve h) ∧
       (∀ {ι} (η : Head _ (.inductive ι)), B.indDecor η =
         (Model.axRoles P.ρ fe.A family hi hf k (Nat.le_refl _)).indDecor η) ∧
+      BindingTableExtends (predBindingTable P ν g decodeName C hc.decodeInj) B
+        (axEnvPrefix P.E fe.A k (Nat.le_refl k)) ∧
       WorldAgreesC (stageWorld W C decodeName (List.ofFn headOf)) g K
         { ζ := _
           E := Leap.SessionTheory.axEnv P.E fe.A
@@ -618,7 +567,7 @@ theorem stage_world_agrees {P : Model.Pred} {ν : Model.Renaming} {W : World} {g
   let pre := axEnvPrefix P.E fe.A k (Nat.le_refl k)
   obtain ⟨B, resolve, cone, head, slot, decor, ext⟩ :=
     stage_table fe g hc.decodeInj hHosts hi hf hheadInj hheadsOut
-  refine ⟨B, resolve, cone, head, slot, decor, ?_⟩
+  refine ⟨B, resolve, cone, head, slot, decor, ext, ?_⟩
   let old := predBindingTable P ν g decodeName C hc.decodeInj
   have base := worldAgreesC_of_hosts (K := K) (ps := ps) (hnd := hpsnd) (u := u) (p := p)
     hc hHosts hClosed hNatVer
@@ -768,6 +717,8 @@ theorem stage_world_agrees_pub {P : Model.Pred} {ν : Model.Renaming} {W : World
       (∀ sp, B.support sp = (g.resolve sp).bind fun h => B.resolve h) ∧
       (∀ {ι} (η : Head _ (.inductive ι)), B.indDecor η =
         (Model.pubAxRoles P fe hprimNd hnamesFresh).indDecor η) ∧
+      Layered.Check.BindingTableExtends (predBindingTable P ν g decodeName C hc.decodeInj) B
+        (Leap.SessionTheory.axEnvPrefix P.E fe.pub.A b.types.length (Nat.le_refl b.types.length)) ∧
       WorldAgreesC (stageWorld W C decodeName (List.ofFn headOf)) g K
         { ζ := _
           E := fe.pubEnv

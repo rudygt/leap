@@ -78,7 +78,7 @@ fn spec_with<C: Core>(rt: &mut Rt<H<C>>, input: FrameIn, mctx_of: fn(&mut Rt<H<C
     let ns = rt.elab().scope.ns;
     let ns = syntax::lean_name_owned(&mut rt.host, ns);
     let opens = rt.elab().scope.opens.clone();
-    let opens = super::scopes::open_decls(&mut rt.host, &opens);
+    let opens = super::scopes::open_decls_cached(&mut rt.host, &opens);
     let (curr, next) = scope.current_and_next();
     rt.host.runs += 1;
     let lmvars = rt.elab().m.num_lmvars() as u32;
@@ -173,19 +173,42 @@ pub(super) fn decode_levels<C: Core>(rt: &mut Rt<H<C>>, list: Ref<'_, List<lean:
 }
 
 /// `Scope.varDecls` and `varUIds`, owned: the scope's `variable` binders as written and their unique names, which
-/// Lean's `runTermElabM` elaborates. Frames of one scope share them.
+/// Lean's `runTermElabM` elaborates. Frames of one scope share them, and extending a scope's variables reuses the
+/// already-converted prefix.
 fn section_variables<C: Core>(rt: &mut Rt<MetaHost<C>>) -> (Obj<Array<lean::Syntax>>, Obj<Array<lean::Name>>) {
     let (decls, uids) = { let s = &rt.elab().scope; (s.var_decls.clone(), s.var_uids.clone()) };
-    if let Some(((k, u), (ds, us))) = &rt.host.section_vars
-        && *u == uids && k.len() == decls.len() && k.iter().zip(&decls).all(|(a, b)| std::rc::Rc::ptr_eq(&a.0, &b.0) && a.1 == b.1)
-    {
-        return (ds.clone(), us.clone());
-    }
-    let ds: Vec<Obj<lean::Syntax>> = decls.iter().map(|d| super::syntax::to_lean_owned(&mut rt.host, d)).collect();
-    let us: Vec<_> = uids.iter().map(|&u| syntax::lean_name_owned(&mut rt.host, u)).collect();
-    let arrays = (Obj::array_of(ds.into_iter()), Obj::array_of(us.into_iter()));
+    let arrays = section_variables_of(rt, &decls, &uids);
     rt.host.section_vars = Some(((decls, uids), arrays.clone()));
     arrays
+}
+
+pub(super) fn section_variables_of<C: Core>(
+    rt: &mut Rt<MetaHost<C>>,
+    decls: &[crate::syntax::Syntax],
+    uids: &[crate::name::Name],
+) -> (Obj<Array<lean::Syntax>>, Obj<Array<lean::Name>>) {
+    let mut ds: Vec<Obj<lean::Syntax>> = Vec::with_capacity(decls.len());
+    let mut us: Vec<Obj<lean::Name>> = Vec::with_capacity(uids.len());
+    let mut prefix = 0;
+    if let Some(((k, u), (cached_ds, cached_us))) = &rt.host.section_vars {
+        if u.as_slice() == uids && k.len() == decls.len() && k.iter().zip(decls).all(|(a, b)| std::rc::Rc::ptr_eq(&a.0, &b.0) && a.1 == b.1) {
+            return (cached_ds.clone(), cached_us.clone());
+        }
+        prefix = k.iter().zip(decls).zip(u.iter().zip(uids))
+            .take_while(|((a, b), (ua, ub))| std::rc::Rc::ptr_eq(&a.0, &b.0) && a.1 == b.1 && ua == ub)
+            .count();
+        for i in 0..prefix {
+            ds.push(cached_ds.borrow().get(i).expect("cached section var decl").to_owned());
+            us.push(cached_us.borrow().get(i).expect("cached section var uid").to_owned());
+        }
+    }
+    for d in &decls[prefix..] {
+        ds.push(super::syntax::to_lean_owned(&mut rt.host, d));
+    }
+    for &u in &uids[prefix..] {
+        us.push(syntax::lean_name_owned(&mut rt.host, u));
+    }
+    (Obj::array_of(ds.into_iter()), Obj::array_of(us.into_iter()))
 }
 
 /// What a run left, taken up by the native elaborator: its macro scope, metavariable context and trace messages; the

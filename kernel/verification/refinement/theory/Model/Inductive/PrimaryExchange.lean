@@ -92,7 +92,8 @@ private theorem teleWFR_mono {ζ : Sigs} {E : Env ζ} {K₁ K₂ : HeadRuleSet �
   | _, .nil, .nil => .nil
   | _, .snoc _ _, .snoc hΔ ⟨u, hPu, hA⟩ => .snoc (teleWFR_mono hK hΔ) ⟨u, hPu, hA.mono hK⟩
 
-private theorem teleWF_teleTake {ζ : Sigs} {E : Env ζ} {ℓ a n : Nat}
+/-- Every prefix of a well-formed telescope is well formed. -/
+theorem teleWF_teleTake {ζ : Sigs} {E : Env ζ} {ℓ a n : Nat}
     {Γ : Ctx ζ ℓ 0 a} {Δ : Ctx ζ ℓ a (a + n)}
     (hΔ : TeleWF E (fun _ => True) Γ Δ) :
     ∀ (m : Nat) (hm : m ≤ n), TeleWF E (fun _ => True) Γ (teleTake Δ m hm) := by
@@ -109,7 +110,8 @@ private theorem teleWF_teleTake {ζ : Sigs} {E : Env ζ} {ℓ a n : Nat}
     intro _ _ hn _ h; subst hn; exact h
   intro m hm; exact hgo (n - m) (Nat.le_add_right a m) (hcast (by omega) hΔ)
 
-private theorem teleWF_teleAt {ζ : Sigs} {E : Env ζ} {ℓ a n : Nat}
+/-- Each entry of a well-formed telescope is typed in its prefix. -/
+theorem teleWF_teleAt {ζ : Sigs} {E : Env ζ} {ℓ a n : Nat}
     {Γ : Ctx ζ ℓ 0 a} {Δ : Ctx ζ ℓ a (a + n)}
     (hΔ : TeleWF E (fun _ => True) Γ Δ) (i : Fin n) :
     ∃ uA, E[Γ ++ teleTake Δ i.val i.isLt.le] ⊢ teleAt Δ i : .sort uA := by
@@ -2138,7 +2140,8 @@ private def primRecPosExpr (P : Pred) (b : BlockDecl) (syn : BlockSyn b) (bev : 
   Δpos.pi ((E₁.get .here).block.sortType .here (toSortIdx b.types.length syn.registry.length t')
     Level.param psPos κpos)
 
-private theorem teleAt_substN {ζ : Sigs} {ℓ a b n : Nat} (σ : Subst ζ ℓ a b)
+/-- Substitution into a telescope acts on each entry under its preceding binders. -/
+theorem teleAt_substN {ζ : Sigs} {ℓ a b n : Nat} (σ : Subst ζ ℓ a b)
     (Δ : Ctx ζ ℓ a (a + n)) (i : Fin n) :
     teleAt (Ctx.substN σ n Δ) i = (teleAt Δ i).subst (σ.liftN i.val) := by
   rw [teleTake_entry, teleTake_entry]
@@ -2161,7 +2164,8 @@ private theorem teleAt_substN {ζ : Sigs} {ℓ a b n : Nat} (σ : Subst ζ ℓ a
         exact ihk Φ₀ j'
   exact hgo n Δ i
 
-private theorem teleTake_substN {ζ : Sigs} {ℓ a b n : Nat} (σ : Subst ζ ℓ a b)
+/-- Taking a telescope prefix commutes with substitution. -/
+theorem teleTake_substN {ζ : Sigs} {ℓ a b n : Nat} (σ : Subst ζ ℓ a b)
     (Δ : Ctx ζ ℓ a (a + n)) (k : Nat) (hk : k ≤ n) :
     teleTake (Ctx.substN σ n Δ) k hk = Ctx.substN σ k (teleTake Δ k hk) := by
   induction k with

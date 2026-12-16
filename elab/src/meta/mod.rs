@@ -1117,6 +1117,14 @@ pub struct ImportMark {
     units: [u64; crate::units::PATHS.len()],
 }
 
+/// Caller's heartbeat counter and budgets saved across a realization (`Lean.Environment.realizeValue`
+/// restores `IO.getNumHeartbeats` and `Lean.Meta.realizeConst` resets `initHeartbeats`;
+/// ideas/heartbeats.md, rule 5).
+pub struct RealizationHeartbeats {
+    beats: u64,
+    saved: Heartbeats,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Timeout {
     Core,

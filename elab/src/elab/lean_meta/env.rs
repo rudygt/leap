@@ -8608,6 +8608,22 @@ fn forget_states<C: Core>(rt: &mut Rt<H<C>>) {
     rt.host.exts.public_axioms.clear();
 }
 
+/// Whether the current module may have any `Lean.versoModuleDocExt` entries in its environment state.
+/// Since `versoModuleDocExt` ignores imports (`addImportedFn := fun _ => {}`), it is guaranteed empty
+/// unless modified in the current module (or inside a forwarded Lean command's state).
+pub(in crate::elab) fn may_have_verso_module_docs<C: Core>(rt: &mut Rt<H<C>>) -> R<bool> {
+    if rt.host.exts.forwarded_exts.is_some() {
+        return Ok(true);
+    }
+    let carried: Vec<usize> = rt.host.exts.carried.iter().copied().collect();
+    for idx in carried {
+        if persistent_ext_name(rt, idx)?.is_some_and(|name| name.contains("versoModuleDocExt")) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Carry the changed states of extensions `idxs` into the enclosing Lean command or the module.
 pub fn carry<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, idxs: &[usize]) -> R<()> {
     if idxs.is_empty() { return Ok(()); }
@@ -12336,7 +12352,7 @@ fn add_decl_in<C: Core>(rt: &mut Rt<H<C>>, call: AddDecl<'_>) -> R<Obj> {
         }
         _ => false,
     };
-    let key = Obj::<lean::Name>::of_str("Elab.async");
+    let key = lean_rt::name::mk_str(Obj::<lean::Name>::of_str("Elab"), "async");
     let nested_frontend = call.state.with_value(rt, |st| realize::in_import_root(rt, Env::lean(st.env()).scope()));
     let default = !nested_frontend && rt.elab().m.opts().elab_async;
     let async_check = can_fork && super::options::bool_in(opts.borrow(), key.borrow(), default);
@@ -12874,7 +12890,17 @@ fn realize_const_body<C: Core>(rt: &mut Rt<H<C>>, call: RealizeConst<'_>, realiz
     let nil = Obj::<lean_rt::view::List<lean_rt::view::Nat>>::list_of(std::iter::empty());
     super::boundary::set_core_decl_ngen(rt, core_state, Obj::<lean_rt::views::DeclNameGenerator>::new(prefix, Obj::<lean_rt::view::Nat>::small(1), nil))?;
     rt.host.realizing.push(older.then_some(for_const));
-    let args = [meta_ctx.erase(), call.meta_state.to_owned().erase(), call.core_context.to_owned().erase(), core_state.to_owned().erase(), Obj::scalar(0)];
+    let info_enabled = std::mem::replace(&mut rt.elab().info.enabled, false);
+    let hb = rt.elab().m.enter_realization_heartbeats();
+    let init_hb = rt.elab().m.hb_core_init();
+    let mut realize_ctx = call.core_context.to_owned().into_mut();
+    realize_ctx.update_to_cold(|cold| {
+        let mut cold = cold.into_mut();
+        cold.set_init_heartbeats(Obj::<lean_rt::view::Nat>::of_u64(init_hb));
+        cold.into_obj()
+    });
+    let realize_ctx = realize_ctx.into_obj();
+    let args = [meta_ctx.erase(), call.meta_state.to_owned().erase(), realize_ctx.erase(), core_state.to_owned().erase(), Obj::scalar(0)];
     let start = rt.elab().realization_start();
     let layer = super::layers::enter(rt);
     let start_env_len = rt.elab().m.env().len();
@@ -12884,19 +12910,23 @@ fn realize_const_body<C: Core>(rt: &mut Rt<H<C>>, call: RealizeConst<'_>, realiz
     rt.elab().realizing_env_len.pop();
     rt.elab().realizing.pop();
     let ended = lean_rt::calls::end_realization_state(rt, outer.clone(), core_state.get_owned(), call.core_context.to_owned(), Erased);
-    let r = match ended {
-        Ok(s) => {
-            core_state.update_in_place(rt, |_, _| Ok((s.clone(), ())))?;
-            update_state_environment(rt, core_state, |_, env| replace_field(env, 4, outer_async_ctx))?;
-            lean_rt::calls::realization_snapshot(rt, outer.borrow(), s.borrow()).and_then(|task| {
-                if let Some(t) = task.borrow().get() {
-                    rt.host.realization_snapshots.insert(n, t.to_owned());
-                }
-                r
-            })
+    let r = (|| {
+        match ended {
+            Ok(s) => {
+                core_state.update_in_place(rt, |_, _| Ok((s.clone(), ())))?;
+                update_state_environment(rt, core_state, |_, env| replace_field(env, 4, outer_async_ctx))?;
+                lean_rt::calls::realization_snapshot(rt, outer.borrow(), s.borrow()).and_then(|task| {
+                    if let Some(t) = task.borrow().get() {
+                        rt.host.realization_snapshots.insert(n, t.to_owned());
+                    }
+                    r
+                })
+            }
+            Err(e) => Err(e),
         }
-        Err(e) => Err(e),
-    };
+    })();
+    rt.elab().m.leave_realization_heartbeats(hb);
+    rt.elab().info.enabled = info_enabled;
     rt.host.realizing.pop();
     let realized = r.as_ref().is_ok_and(|o| o.borrow().obj_tag() == 0);
     let advanced = super::boundary::set_core_decl_ngen(rt, core_state, caller_gen).and_then(|()| advance_decl_ngen(rt, core_state));
@@ -13418,7 +13448,7 @@ mod import_tests {
                                     rt.fns[f as usize].kind = lean_rt::interp::Kind::Ir;
                                     rt.fns[f as usize].host = false;
                                     let expected = rt.call_values_scalar(f, mk_args(level)).unwrap();
-                                    rt.fns[f as usize].kind = lean_rt::interp::Kind::Prim(native.imp, Own::Typed(native.sig));
+                                    rt.fns[f as usize].kind = lean_rt::interp::Kind::prim(native.imp, Own::Typed(native.sig));
                                     rt.fns[f as usize].host = true;
                                     let actual = rt.call_values_scalar(f, mk_args(level)).unwrap();
                                     assert_eq!(actual, expected, "{ext_name} {query}");
@@ -13426,7 +13456,7 @@ mod import_tests {
                                     rt.fns[f as usize].kind = lean_rt::interp::Kind::Ir;
                                     rt.fns[f as usize].host = false;
                                     let expected = rt.call_values(f, mk_args(level)).unwrap();
-                                    rt.fns[f as usize].kind = lean_rt::interp::Kind::Prim(native.imp, Own::Typed(native.sig));
+                                    rt.fns[f as usize].kind = lean_rt::interp::Kind::prim(native.imp, Own::Typed(native.sig));
                                     rt.fns[f as usize].host = true;
                                     let actual = rt.call_values(f, mk_args(level)).unwrap();
                                     assert!(same(actual.borrow(), expected.borrow()), "{ext_name} {query}");

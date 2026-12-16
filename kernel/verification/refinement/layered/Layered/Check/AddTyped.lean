@@ -52,7 +52,6 @@ theorem block_header_ok {input input1 : parse.Input} {inds : Slice inductive.Ind
   have := collect_map_slice (g := fun i : inductive.Ind => i.d.name) (fun _ x => ⟨(), rfl⟩) hnames
   simpa [sliceRest] using this
 
-#print axioms block_header_ok
 
 theorem insertByKey_perm {T K : Type} (cmp : K → K → Result Ordering) (item : T × K) :
     ∀ (l r : List (T × K)), StdModel.insertByKey cmp item l = Result.ok r → r.Perm (item :: l)
@@ -300,7 +299,5 @@ theorem add_typed_ctors_err (input : parse.Input) (i : U32) (names : alloc.vec.V
     | (cases Result.ok_injective h)
     | exact ih _ _ _ h
 
-#print axioms collect_map_slice
-#print axioms StoreInvAt.terms_grow
 
 end Layered.Check

@@ -7475,13 +7475,6 @@ theorem footprint_target_entry_and_body {S₀ S₁ : RawState} {seed : SeedData 
 
 end MainRestriction
 
-#print axioms exprProjTeleOK_mapHead
-#print axioms rowReadsAsC_mapHead
-#print axioms stage1_strengthen_infer_full_cond
-#print axioms stage1_strengthen_infer_term_cond
-#print axioms footprint_structural_restriction
-#print axioms footprint_exact_coverage
-#print axioms footprint_target_entry_and_body
 
 end Layered.Check
 

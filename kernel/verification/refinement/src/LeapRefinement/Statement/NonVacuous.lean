@@ -212,7 +212,7 @@ theorem BodyPrefix.split_leave {α : Type} {b : Body Generated.signature α} {g 
   | leave atBind tail => exact ⟨_, .leave atBind (.stop _), tail⟩
 
 /-- Equal entry codes evaluate alike. -/
-theorem entryEval_congr {e : Entry sessionABI} {E E' : EntryCode e} (h : E = E')
+theorem entryEval_congr {A : ABI} {e : Entry A} {E E' : EntryCode e} (h : E = E')
     {q : Cursor Generated.signature} {r : e.Return}
     (run : E'.body.eval E'.body.entry q = .ok (E'.pack r, List.nil)) :
     E.body.eval E.body.entry q = .ok (E.pack r, List.nil) := by
@@ -243,7 +243,7 @@ theorem boundaryReplay_atom_congr {A : ABI} {p : Nat} {code : CodeTable A} {ops 
     exact heq pos (by omega) (by simp; omega)
 
 /-- Every site admitted by `QuietCursorOK` is an immediate (non-body) site. -/
-private theorem quietCursorOK_bodySite_false {p : Nat} {tls : ThreadLocal p}
+theorem quietCursorOK_bodySite_false {p : Nat} {tls : ThreadLocal p}
     {k : Generated.Site} {a : Generated.Arg k} {v : Generated.Reply k} {t : Nat}
     (hok : QuietCursorOK tls (List.cons ⟨k, a, v, t⟩ List.nil)) :
     bodySite k = false := by
@@ -251,7 +251,7 @@ private theorem quietCursorOK_bodySite_false {p : Nat} {tls : ThreadLocal p}
   cases k <;> simp [bodySite] at hr ⊢
 
 /-- Every site admitted by `QuietCursorOK` leaves the pending destructor token list unchanged. -/
-private theorem quietCursorOK_updateDrops {p : Nat} {tls : ThreadLocal p}
+theorem quietCursorOK_updateDrops {p : Nat} {tls : ThreadLocal p}
     {k : Generated.Site} {a : Generated.Arg k} {v : Generated.Reply k} {t t' : Nat}
     (hok : QuietCursorOK tls (List.cons ⟨k, a, v, t⟩ List.nil)) (drops : List DropItem) :
     UpdateDrops drops ⟨k, a, v, t'⟩ drops := by
@@ -259,13 +259,13 @@ private theorem quietCursorOK_updateDrops {p : Nat} {tls : ThreadLocal p}
   cases k <;> simp [UpdateDrops] at hr ⊢
 
 /-- `siteAction` ignores the reply ticket. -/
-private theorem siteAction_ticket_irrel {p : Nat} {k : Generated.Site} {a : Generated.Arg k}
+theorem siteAction_ticket_irrel {p : Nat} {k : Generated.Site} {a : Generated.Arg k}
     {v : Generated.Reply k} (t₁ t₂ : Nat) :
     siteAction (p := p) ⟨k, a, v, t₁⟩ = siteAction (p := p) ⟨k, a, v, t₂⟩ := by
   cases k <;> rfl
 
 /-- Transport `FinishedFrom` across an `EntryCode` equality. -/
-private theorem finishedFrom_entry_congr {A : ABI} {e : Entry A} {E₁ E₂ : EntryCode e}
+theorem finishedFrom_entry_congr {A : ABI} {e : Entry A} {E₁ E₂ : EntryCode e}
     (h : E₁ = E₂) {evs : List BindEvent} {r : e.Return}
     (hfin : FinishedFrom E₂.body (.running E₂.body.entry) evs (E₂.pack r)) :
     FinishedFrom E₁.body (.running E₁.body.entry) evs (E₁.pack r) := by
@@ -274,12 +274,12 @@ private theorem finishedFrom_entry_congr {A : ABI} {e : Entry A} {E₁ E₂ : En
 /-- A single reply in `QuietCursorOK` satisfies `CellEffect` leaving the entire 5-field `CellState`
 unchanged, with `preds = []`, `drawEvent = none`, `isOnceLockGetOrInit = false`, and
 `isCatchErr = false`. -/
-theorem quietCursorOK_cellEffect {p : Nat} {cells : CellState p} {tls : ThreadLocal p}
+theorem quietCursorOK_cellEffect {A : ABI} {p : Nat} {cells : CellState p} {tls : ThreadLocal p}
     {owner : Activation p} (hreg : cells.heap.read ⟨.lane, owner.lane, .threadLocal⟩ = some tls)
     {k : Generated.Site} {a : Generated.Arg k} {v : Generated.Reply k} {t t' : Nat}
     (hok : QuietCursorOK tls (List.cons ⟨k, a, v, t⟩ List.nil)) (pos : Nat) :
-    CellEffect (A := sessionABI) cells ⟨owner, .returnSite ⟨k, a, v, t'⟩⟩ pos cells List.nil ∧
-    (⟨owner, .returnSite ⟨k, a, v, t'⟩⟩ : Label sessionABI p).drawEvent = none ∧
+    CellEffect (A := A) cells ⟨owner, .returnSite ⟨k, a, v, t'⟩⟩ pos cells List.nil ∧
+    (⟨owner, .returnSite ⟨k, a, v, t'⟩⟩ : Label A p).drawEvent = none ∧
     isOnceLockGetOrInit k = false ∧
     isCatchErr ⟨k, a, v, t'⟩ = false := by
   have hr := hok _ List.mem_cons_self
@@ -372,7 +372,7 @@ theorem quiet_pairs_replay {p : Nat} {code : CodeTable sessionABI}
         · intro l hl
           change Function.update R.stack owner.lane _ l = Function.update R.stack owner.lane _ l
           rw [Function.update_of_ne hl, Function.update_of_ne hl]
-    have hce := quietCursorOK_cellEffect (owner := owner) (t' := j) (hreg) hcurHead (hist.length + 1)
+    have hce := quietCursorOK_cellEffect (A := sessionABI) (owner := owner) (t' := j) (hreg) hcurHead (hist.length + 1)
     have hstep2 : BoundaryStep (sessionPublicOps p) atom (hist ++ [l₁]) R₁ l₂ R₂ := by
       refine ⟨rfl, ?_, ?_⟩
       · refine ⟨?_, ⟨[], by simpa [List.length_append] using hce.1, ?_⟩, ?_⟩
@@ -650,7 +650,7 @@ private theorem sessionLeaveState_live {p : Nat} {st post : HostState}
     | _ =>
       cases hleave; exact live_append_call (hTk t ht) hlabels (by simp [sessionUses])
 
-private theorem prefix_append_cases {α : Type} {xs ys pre : List α} {l : α}
+theorem prefix_append_cases {α : Type _} {xs ys pre : List α} {l : α}
     (h : pre ++ [l] <+: xs ++ ys) :
     (pre ++ [l] <+: xs) ∨ ∃ mid, pre = xs ++ mid ∧ mid ++ [l] <+: ys := by
   obtain ⟨rest, hEq⟩ := h

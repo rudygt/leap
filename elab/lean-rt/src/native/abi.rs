@@ -4,7 +4,7 @@
 #![allow(unsafe_code)]
 
 use super::Module;
-use crate::interp::{Host, Kind, Rt, Trap};
+use crate::interp::{Host, Rt, Trap};
 use crate::name::Comp;
 use crate::obj::*;
 use crate::views::Name;
@@ -632,8 +632,8 @@ pub(super) unsafe extern "C" fn n_first<H: Host>(ctx: *mut NativeCtx, slot: *mut
         (rt, f)
     };
     let fun = &rt.fns[f as usize];
-    if matches!(fun.kind, Kind::Prim(..)) {
-        if fun.head.as_ref().is_some_and(|h| h.ext.is_some()) {
+    if fun.kind.is_prim() {
+        if fun.head.as_ref().is_some_and(|h| h.is_extern()) {
             rt.externs_reached.insert(f);
         }
         rt.mark_prim_slot(slot as usize);

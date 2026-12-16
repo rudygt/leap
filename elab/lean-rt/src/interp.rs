@@ -76,6 +76,110 @@ enum Entry<H: Host> {
     Native(crate::native::NativeFn),
 }
 
+const ENTRY_CHUNK: usize = 256;
+
+/// Two-level chunked entry dispatch table so untouched imported functions default to `Entry::Slow` without
+/// allocating dense per-function storage.
+struct Entries<H: Host> {
+    len: usize,
+    slow: Entry<H>,
+    chunks: Vec<Option<Box<[Entry<H>; ENTRY_CHUNK]>>>,
+}
+
+impl<H: Host> Entries<H> {
+    fn new() -> Self {
+        Self { len: 0, slow: Entry::Slow, chunks: Vec::new() }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn resize_slow(&mut self, len: usize) {
+        self.len = len;
+        let nchunks = len.div_ceil(ENTRY_CHUNK);
+        if self.chunks.len() < nchunks {
+            self.chunks.resize_with(nchunks, || None);
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, value: Entry<H>) {
+        let id = self.len;
+        self.len += 1;
+        let c = id / ENTRY_CHUNK;
+        if c >= self.chunks.len() {
+            self.chunks.push(None);
+        }
+        if !matches!(value, Entry::Slow) {
+            self[id] = value;
+        }
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.chunks.shrink_to_fit();
+    }
+
+    #[inline]
+    fn set_slow(&mut self, id: usize) {
+        if let Some(Some(chunk)) = self.chunks.get_mut(id / ENTRY_CHUNK) {
+            chunk[id % ENTRY_CHUNK] = Entry::Slow;
+        }
+    }
+
+    #[inline(always)]
+    fn get_copy(&self, id: usize) -> Entry<H> {
+        match self.chunks.get(id / ENTRY_CHUNK) {
+            Some(Some(chunk)) => chunk[id % ENTRY_CHUNK],
+            _ => Entry::Slow,
+        }
+    }
+
+    #[inline]
+    fn get(&self, id: usize) -> Option<&Entry<H>> {
+        if id >= self.len {
+            return None;
+        }
+        match self.chunks.get(id / ENTRY_CHUNK) {
+            Some(Some(chunk)) => Some(&chunk[id % ENTRY_CHUNK]),
+            _ => Some(&self.slow),
+        }
+    }
+
+    fn iter_non_slow(&self, limit: usize) -> impl Iterator<Item = (usize, Entry<H>)> + '_ {
+        let max_chunks = limit.div_ceil(ENTRY_CHUNK).min(self.chunks.len());
+        self.chunks[..max_chunks].iter().enumerate().flat_map(move |(ci, slot)| {
+            let base = ci * ENTRY_CHUNK;
+            let count = (limit - base).min(ENTRY_CHUNK);
+            slot.as_deref()
+                .into_iter()
+                .flat_map(move |chunk| chunk[..count].iter().enumerate().map(move |(o, &e)| (base + o, e)))
+        })
+    }
+}
+
+impl<H: Host> std::ops::Index<usize> for Entries<H> {
+    type Output = Entry<H>;
+    #[inline(always)]
+    fn index(&self, id: usize) -> &Entry<H> {
+        debug_assert!(id < self.len);
+        match &self.chunks[id / ENTRY_CHUNK] {
+            Some(chunk) => &chunk[id % ENTRY_CHUNK],
+            None => &self.slow,
+        }
+    }
+}
+
+impl<H: Host> std::ops::IndexMut<usize> for Entries<H> {
+    #[inline(always)]
+    fn index_mut(&mut self, id: usize) -> &mut Entry<H> {
+        debug_assert!(id < self.len);
+        let chunk = self.chunks[id / ENTRY_CHUNK].get_or_insert_with(|| Box::new([Entry::Slow; ENTRY_CHUNK]));
+        &mut chunk[id % ENTRY_CHUNK]
+    }
+}
+
 /// Imported constant values after their initializers have run in the owner runtime.
 /// Object values are persistent or shared with a permanent reference in the owner runtime.
 pub struct InitializedConstants {
@@ -392,7 +496,12 @@ enum ConstSym {
 
 pub enum Kind<H: Host> {
     Ir,
-    Prim(Prim<H>, Own),
+    /// A primitive whose arguments are borrowed (`Own::Borrow`).
+    PrimBorrow(Prim<H>),
+    /// A primitive whose arguments match its declaration (`Own::Decl`).
+    PrimDecl(Prim<H>),
+    /// A primitive with a typed signature (`Own::Typed`), boxed so `Kind` stays 16 bytes.
+    PrimTyped(std::sync::Arc<(Prim<H>, &'static crate::typed::Sig)>),
     /// An extern implemented in Lean under `@[export]`: the implementing function.
     Alias(u32),
     /// The `_redArg` variant of a replaced function: that function, with its erased arguments put back.
@@ -403,15 +512,43 @@ pub enum Kind<H: Host> {
     Foreign(usize),
 }
 
+impl<H: Host> Kind<H> {
+    #[inline]
+    pub fn prim(p: Prim<H>, own: Own) -> Self {
+        match own {
+            Own::Borrow => Self::PrimBorrow(p),
+            Own::Decl => Self::PrimDecl(p),
+            Own::Typed(sig) => Self::PrimTyped(std::sync::Arc::new((p, sig))),
+        }
+    }
+
+    #[inline]
+    pub fn as_prim(&self) -> Option<(Prim<H>, Own)> {
+        match self {
+            Self::PrimBorrow(p) => Some((*p, Own::Borrow)),
+            Self::PrimDecl(p) => Some((*p, Own::Decl)),
+            Self::PrimTyped(b) => Some((b.0, Own::Typed(b.1))),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn is_prim(&self) -> bool {
+        matches!(self, Self::PrimBorrow(_) | Self::PrimDecl(_) | Self::PrimTyped(_))
+    }
+}
+
 impl<H: Host> Clone for Kind<H> {
     fn clone(&self) -> Self {
-        match *self {
+        match self {
             Self::Ir => Self::Ir,
-            Self::Prim(f, own) => Self::Prim(f, own),
-            Self::Alias(id) => Self::Alias(id),
-            Self::Expand(id) => Self::Expand(id),
+            Self::PrimBorrow(f) => Self::PrimBorrow(*f),
+            Self::PrimDecl(f) => Self::PrimDecl(*f),
+            Self::PrimTyped(b) => Self::PrimTyped(b.clone()),
+            Self::Alias(id) => Self::Alias(*id),
+            Self::Expand(id) => Self::Expand(*id),
             Self::Missing => Self::Missing,
-            Self::Foreign(p) => Self::Foreign(p),
+            Self::Foreign(p) => Self::Foreign(*p),
         }
     }
 }
@@ -468,10 +605,167 @@ impl<H: Host> Clone for Fun<H> {
     }
 }
 
+const FN_CHUNK: usize = 256;
+
+enum ImportedStorage<H: Host> {
+    Eager(Box<[Fun<H>]>),
+    Mapped {
+        src: crate::load::MappedRows,
+        registered: FxHashMap<u32, (Kind<H>, bool)>,
+        chunks: Box<[std::sync::OnceLock<Box<[Fun<H>]>>]>,
+        /// Native pointers for unmaterialized imported functions so `load_native` does not
+        /// materialize every toolchain `Fun<H>` chunk up front.
+        native: Vec<Option<crate::native::NativeFn>>,
+        /// Bitset of imported functions whose native code takes parameters (`params == true`).
+        native_params: Vec<u64>,
+    },
+}
+
+fn decode_mapped_chunk<H: Host>(
+    src: &crate::load::MappedRows,
+    registered: &FxHashMap<u32, (Kind<H>, bool)>,
+    native: &[Option<crate::native::NativeFn>],
+    chunk_idx: usize,
+) -> Box<[Fun<H>]> {
+    let start = chunk_idx * FN_CHUNK;
+    let end = (start + FN_CHUNK).min(src.len());
+    (start..end)
+        .map(|id| {
+            let mut fun = src.decode_fun(id, registered);
+            if let Some(n) = native.get(id).copied().flatten() {
+                fun.native = Some(n);
+            }
+            fun
+        })
+        .collect()
+}
+
 struct ImportedFunctions<H: Host> {
-    fns: Box<[Fun<H>]>,
+    storage: ImportedStorage<H>,
     /// Heads backed by heap declarations or directly decoded signatures.
     shared_heads: Vec<u32>,
+}
+
+impl<H: Host> ImportedFunctions<H> {
+    fn empty() -> Self {
+        Self { storage: ImportedStorage::Eager(Box::default()), shared_heads: Vec::new() }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match &self.storage {
+            ImportedStorage::Eager(fns) => fns.len(),
+            ImportedStorage::Mapped { src, .. } => src.len(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn get(&self, id: usize) -> &Fun<H> {
+        match &self.storage {
+            ImportedStorage::Eager(fns) => &fns[id],
+            ImportedStorage::Mapped { src, registered, chunks, native, .. } => {
+                let chunk_idx = id / FN_CHUNK;
+                let chunk = chunks[chunk_idx].get_or_init(|| decode_mapped_chunk(src, registered, native, chunk_idx));
+                &chunk[id % FN_CHUNK]
+            }
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, id: usize) -> &mut Fun<H> {
+        match &mut self.storage {
+            ImportedStorage::Eager(fns) => &mut fns[id],
+            ImportedStorage::Mapped { src, registered, chunks, native, .. } => {
+                let chunk_idx = id / FN_CHUNK;
+                if chunks[chunk_idx].get().is_none() {
+                    let _ = chunks[chunk_idx].set(decode_mapped_chunk(src, registered, native, chunk_idx));
+                }
+                &mut chunks[chunk_idx].get_mut().expect("decoded imported chunk")[id % FN_CHUNK]
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn name_at(&self, id: usize) -> Ref<'static, crate::views::Name> {
+        match &self.storage {
+            ImportedStorage::Eager(fns) => fns[id].name(),
+            ImportedStorage::Mapped { src, .. } => src.name_at(id),
+        }
+    }
+
+    #[inline(always)]
+    fn quick_decl_addr(&self, id: usize) -> Option<usize> {
+        match &self.storage {
+            ImportedStorage::Eager(fns) => fns[id].head.as_ref().map(Head::source_addr),
+            ImportedStorage::Mapped { src, .. } => Some(src.decl_addr_at(id)),
+        }
+    }
+
+    #[inline(always)]
+    fn quick_is_pure_ir(&self, id: usize) -> Option<bool> {
+        match &self.storage {
+            ImportedStorage::Eager(_) => None,
+            ImportedStorage::Mapped { src, .. } => Some(src.is_pure_ir_at(id)),
+        }
+    }
+
+    #[inline(always)]
+    fn quick_native(&self, id: usize) -> Option<crate::native::NativeFn> {
+        match &self.storage {
+            ImportedStorage::Eager(fns) => fns[id].native,
+            ImportedStorage::Mapped { chunks, native, .. } => {
+                if let Some(chunk) = chunks[id / FN_CHUNK].get() {
+                    chunk[id % FN_CHUNK].native
+                } else {
+                    native.get(id).copied().flatten()
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn quick_native_with_params(&self, id: usize) -> Option<crate::native::NativeFn> {
+        match &self.storage {
+            ImportedStorage::Eager(_) => None,
+            ImportedStorage::Mapped { chunks, native, native_params, .. } => {
+                if (native_params.get(id >> 6).copied().unwrap_or(0) & (1u64 << (id & 63))) == 0 {
+                    return None;
+                }
+                if let Some(chunk) = chunks[id / FN_CHUNK].get() {
+                    chunk[id % FN_CHUNK].native
+                } else {
+                    native.get(id).copied().flatten()
+                }
+            }
+        }
+    }
+
+    fn set_native_lazy(&mut self, id: usize, n: crate::native::NativeFn, params: bool) -> bool {
+        let ImportedStorage::Mapped { chunks, native, native_params, .. } = &mut self.storage else {
+            return false;
+        };
+        if let Some(chunk) = chunks[id / FN_CHUNK].get_mut() {
+            chunk[id % FN_CHUNK].native = Some(n);
+        } else {
+            if native.len() <= id {
+                native.resize(id + 1, None);
+            }
+            native[id] = Some(n);
+        }
+        if params {
+            let word = id >> 6;
+            if native_params.len() <= word {
+                native_params.resize(word + 1, 0);
+            }
+            native_params[word] |= 1u64 << (id & 63);
+        }
+        true
+    }
 }
 
 /// An imported function directory whose reachable Lean objects have shared reference counts.
@@ -526,30 +820,118 @@ pub struct Functions<H: Host> {
 }
 
 impl<H: Host> Functions<H> {
-    fn new() -> Self { Self { imported: std::sync::Arc::new(ImportedFunctions { fns: Box::default(), shared_heads: Vec::new() }),
+    fn new() -> Self { Self { imported: std::sync::Arc::new(ImportedFunctions::empty()),
         changed_bits: Box::default(), changed: FxHashMap::default(), added: Vec::new() } }
 
     /// End the imports: the functions added so far become the imported directory.
     pub(crate) fn finish_imports(&mut self) {
-        debug_assert!(self.imported.fns.is_empty());
+        if !self.imported.is_empty() && self.added.is_empty() {
+            return;
+        }
+        debug_assert!(self.imported.is_empty());
         let fns = std::mem::take(&mut self.added).into_boxed_slice();
         let shared_heads = fns.iter().enumerate().filter(|(_, fun)| fun.head.as_ref().is_some_and(Head::needs_sharing)).map(|(id, _)| id as u32).collect();
         self.changed.clear();
         self.changed_bits = vec![0u64; fns.len().div_ceil(64)].into_boxed_slice();
-        self.imported = std::sync::Arc::new(ImportedFunctions { fns, shared_heads });
+        self.imported = std::sync::Arc::new(ImportedFunctions { storage: ImportedStorage::Eager(fns), shared_heads });
     }
 
-    pub fn len(&self) -> usize { self.imported.fns.len() + self.added.len() }
+    fn install_mapped(&mut self, src: crate::load::MappedRows, registered: FxHashMap<u32, (Kind<H>, bool)>) {
+        debug_assert!(self.imported.is_empty() && self.added.is_empty());
+        let n = src.len();
+        let chunks = (0..n.div_ceil(FN_CHUNK)).map(|_| std::sync::OnceLock::new()).collect();
+        self.changed.clear();
+        self.changed_bits = vec![0u64; n.div_ceil(64)].into_boxed_slice();
+        self.imported = std::sync::Arc::new(ImportedFunctions {
+            storage: ImportedStorage::Mapped {
+                src,
+                registered,
+                chunks,
+                native: Vec::new(),
+                native_params: Vec::new(),
+            },
+            shared_heads: Vec::new(),
+        });
+    }
+
+    pub fn len(&self) -> usize { self.imported.len() + self.added.len() }
     /// The imported functions are the first this many.
-    pub(crate) fn imported_len(&self) -> usize { self.imported.fns.len() }
+    pub(crate) fn imported_len(&self) -> usize { self.imported.len() }
     /// The name of function `id` of the imported directory. While the rest of the imports load over a restored prefix
     /// directory, before [`Functions::finish_imports`], the directory's functions are still added ones.
     #[inline(always)]
     pub(crate) fn imported_name(&self, id: usize) -> Ref<'static, crate::views::Name> {
-        match self.imported.fns.get(id) {
-            Some(fun) => fun.name(),
-            None => self.added[id - self.imported.fns.len()].name(),
+        let n = self.imported.len();
+        if id < n {
+            self.imported.name_at(id)
+        } else {
+            self.added[id - n].name()
         }
+    }
+
+    /// Declaration address of function `id` without materializing lazy `Mapped` chunks when unchanged.
+    #[inline(always)]
+    pub(crate) fn quick_decl_addr(&self, id: usize) -> Option<usize> {
+        let n = self.imported.len();
+        if id < n {
+            if !self.is_changed(id) {
+                self.imported.quick_decl_addr(id)
+            } else {
+                self.changed[&(id as u32)].head.as_ref().map(Head::source_addr)
+            }
+        } else {
+            self.added[id - n].head.as_ref().map(Head::source_addr)
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn quick_is_pure_ir(&self, id: usize) -> Option<bool> {
+        if id < self.imported.len() && !self.is_changed(id) {
+            self.imported.quick_is_pure_ir(id)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn quick_native(&self, id: usize) -> Option<crate::native::NativeFn> {
+        let n = self.imported.len();
+        if id < n {
+            if !self.is_changed(id) {
+                self.imported.quick_native(id)
+            } else {
+                self.changed[&(id as u32)].native
+            }
+        } else {
+            self.added[id - n].native
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn quick_native_with_params(&self, id: usize) -> Option<crate::native::NativeFn> {
+        if id < self.imported.len() && !self.is_changed(id) {
+            self.imported.quick_native_with_params(id)
+        } else {
+            None
+        }
+    }
+
+    /// Candidate primitive IDs when the imported table is `Mapped`, avoiding scanning untouched chunks.
+    fn mapped_primitive_candidates(&self) -> Option<Vec<u32>> {
+        let ImportedStorage::Mapped { registered, .. } = &self.imported.storage else { return None };
+        let mut ids: Vec<u32> = Vec::with_capacity(registered.len() + self.changed.len() + self.added.len());
+        ids.extend(registered.keys().copied());
+        for &id in self.changed.keys() {
+            if !registered.contains_key(&id) {
+                ids.push(id);
+            }
+        }
+        let base = self.imported.len();
+        for offset in 0..self.added.len() {
+            ids.push((base + offset) as u32);
+        }
+        ids.sort_unstable();
+        Some(ids)
     }
 
     #[inline(always)]
@@ -561,11 +943,20 @@ impl<H: Host> Functions<H> {
     /// the directory itself: loading a library's code then changes no function, and its processes' forks share one
     /// dense array instead of a copy of each function. A shared directory's function takes it as a change of this
     /// runtime's.
+    fn set_native_lazy(&mut self, id: usize, n: crate::native::NativeFn, params: bool) -> bool {
+        if id < self.imported_len() && !self.is_changed(id)
+            && let Some(imported) = std::sync::Arc::get_mut(&mut self.imported)
+        {
+            return imported.set_native_lazy(id, n, params);
+        }
+        false
+    }
+
     fn set_native(&mut self, id: usize, n: crate::native::NativeFn) {
         if id < self.imported_len() && !self.is_changed(id)
             && let Some(imported) = std::sync::Arc::get_mut(&mut self.imported)
         {
-            imported.fns[id].native = Some(n);
+            imported.get_mut(id).native = Some(n);
             return;
         }
         self[id].native = Some(n);
@@ -577,35 +968,35 @@ impl<H: Host> Functions<H> {
         if id < self.imported_len() && !self.is_changed(id)
             && let Some(imported) = std::sync::Arc::get_mut(&mut self.imported)
         {
-            imported.fns[id].code = Some(c);
+            imported.get_mut(id).code = Some(c);
             return;
         }
         self[id].code = Some(c);
     }
-    pub fn is_empty(&self) -> bool { self.imported.fns.is_empty() && self.added.is_empty() }
+    pub fn is_empty(&self) -> bool { self.imported.is_empty() && self.added.is_empty() }
     pub fn iter(&self) -> impl Iterator<Item = &Fun<H>> {
         (0..self.imported_len()).map(|id| &self[id]).chain(self.added.iter())
     }
 
     fn share_imported(&self) -> SharedFunctions<H> {
         for &id in &self.imported.shared_heads {
-            self.imported.fns[id as usize].head.as_ref().unwrap().mark_shared();
+            self.imported.get(id as usize).head.as_ref().unwrap().mark_shared();
         }
         SharedFunctions(self.imported.clone())
     }
 
     fn install_shared(&mut self, shared: SharedFunctions<H>) {
-        assert_eq!(self.imported_len(), shared.0.fns.len(), "shared function directories differ");
-        for (mine, theirs) in self.imported.fns.iter().zip(shared.0.fns.iter()) {
-            assert!(crate::name::eq(mine.name(), theirs.name()), "shared function names differ");
+        assert_eq!(self.imported_len(), shared.0.len(), "shared function directories differ");
+        for id in 0..self.imported_len() {
+            assert!(crate::name::eq(self.imported.name_at(id), shared.0.name_at(id)), "shared function names differ");
         }
         self.imported = shared.0;
     }
 
     fn install_shared_empty(&mut self, shared: SharedFunctions<H>) {
-        assert!(self.imported.fns.is_empty() && self.added.is_empty(), "shared imports require a fresh runtime");
+        assert!(self.imported.is_empty() && self.added.is_empty(), "shared imports require a fresh runtime");
         self.changed.clear();
-        self.changed_bits = vec![0u64; shared.0.fns.len().div_ceil(64)].into_boxed_slice();
+        self.changed_bits = vec![0u64; shared.0.len().div_ceil(64)].into_boxed_slice();
         self.imported = shared.0;
     }
 }
@@ -617,7 +1008,7 @@ impl<H: Host> std::ops::Index<usize> for Functions<H> {
         let n = self.imported_len();
         if id < n {
             if !self.is_changed(id) {
-                &self.imported.fns[id]
+                self.imported.get(id)
             } else {
                 self.changed[&(id as u32)].as_ref()
             }
@@ -633,9 +1024,10 @@ impl<H: Host> std::ops::IndexMut<usize> for Functions<H> {
         let n = self.imported_len();
         if id < n {
             self.changed_bits[id >> 6] |= 1u64 << (id & 63);
+            let imported = &self.imported;
             self.changed
                 .entry(id as u32)
-                .or_insert_with(|| Box::new(self.imported.fns[id].clone()))
+                .or_insert_with(|| Box::new(imported.get(id).clone()))
                 .as_mut()
         } else {
             &mut self.added[id - n]
@@ -936,7 +1328,7 @@ pub struct Rt<H: Host> {
     pub uninitialized: FxHashMap<u32, u32>,
     pub(crate) stack: Stack,
     /// By function id, how a call from IR runs it, once known.
-    entry: Vec<Entry<H>>,
+    entry: Entries<H>,
     pub host: H,
     /// The externs a primitive implements that the functions run so far call (Lean's `@[extern]` declarations, by
     /// function id), as a compiled program's code references them.
@@ -1010,7 +1402,7 @@ pub(crate) fn observe_str_capi(addr: usize) {
 
 impl<H: Host> Rt<H> {
     pub fn new(host: H) -> Self {
-        Rt { registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: Vec::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, fallback_native: FxHashMap::default(), prepared: None, taken: Default::default(), learning: None, directory_key: None, file_name_ptr: 0, file_name_observed: false }
+        Rt { registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: Entries::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, fallback_native: FxHashMap::default(), prepared: None, taken: Default::default(), learning: None, directory_key: None, file_name_ptr: 0, file_name_observed: false }
     }
 
     /// Track observations of the current module's `fileName` string object at `addr`.
@@ -1090,7 +1482,7 @@ impl<H: Host> Rt<H> {
             if id < imported {
                 let Some(changed) = self.fns.changed.get(&(id as u32)).map(Box::as_ref) else { continue };
                 let source = |f: &Fun<H>| f.head.as_ref().map(Head::source_addr);
-                if source(changed) == source(&self.fns.imported.fns[id]) { continue; }
+                if source(changed) == self.fns.imported.quick_decl_addr(id) { continue; }
             }
             match f.head.as_ref().and_then(Head::source) {
                 Some(decl) => {
@@ -1098,7 +1490,7 @@ impl<H: Host> Rt<H> {
                     decl.mark_mt();
                     local.decls.push((id as u32, f.name(), decl.to_owned()));
                 }
-                _ if matches!(f.kind, Kind::Prim(..)) => local.registered.push((id as u32, f.name())),
+                _ if f.kind.is_prim() => local.registered.push((id as u32, f.name())),
                 _ => local.refused.push((id as u32, f.name())),
             }
         }
@@ -1141,7 +1533,7 @@ impl<H: Host> Rt<H> {
     /// Install a linked directory without decoding its image declarations again.
     pub(crate) fn install_shared_imports(&mut self, shared: SharedImports<H>) {
         assert!(self.entry.is_empty(), "shared imports require a fresh runtime");
-        self.entry.resize_with(shared.functions.0.fns.len(), || Entry::Slow);
+        self.entry.resize_slow(shared.functions.0.len());
         self.fns.install_shared_empty(shared.functions);
         self.imported_names = shared.names;
         self.reduced_original = shared.reduced;
@@ -1159,8 +1551,8 @@ impl<H: Host> Rt<H> {
     /// Take the imported constants' process-wide initialized values for another runtime.
     pub fn initialized_constants(&self) -> InitializedConstants {
         let imported = self.fns.imported_len();
-        let values = self.entry[..imported].iter().enumerate().filter_map(|(id, entry)| {
-            let value = match *entry {
+        let values = self.entry.iter_non_slow(imported).filter_map(|(id, entry)| {
+            let value = match entry {
                 Entry::Const(value) => {
                     let head = self.fns[id].head.as_ref().expect("an initialized constant's declaration");
                     if head.ret.is_obj() && value & 1 == 0 {
@@ -1393,16 +1785,16 @@ impl<H: Host> Rt<H> {
     /// Send the `_redArg` variants of replaced functions to the replacements (after the IR is added).
     pub fn link_reduced(&mut self) {
         for f in 0..self.fns.len() {
-            if !matches!(self.fns[f].kind, Kind::Prim(..)) || self.fns[f].head.is_none() {
+            if !self.fns[f].kind.is_prim() || self.fns[f].head.is_none() {
                 continue;
             }
             let red = crate::name::mk_str(self.fns[f].name().to_owned(), "_redArg");
             if let Some(r) = self.find_name(red.borrow())
                 && self.fns[r as usize].head.is_some()
-                && !matches!(self.fns[r as usize].kind, Kind::Prim(..))
+                && !self.fns[r as usize].kind.is_prim()
             {
                 self.fns[r as usize].kind = Kind::Expand(f as u32);
-                self.entry[r as usize] = Entry::Slow;
+                self.entry.set_slow(r as usize);
                 self.reduced_original.insert(f as u32, r);
             }
         }
@@ -1432,8 +1824,8 @@ impl<H: Host> Rt<H> {
         // Runtime primitives apply to externs; host replacements apply to both externs and IR.
         if !f.host && d.erase().tag() == 0 { f.kind = Kind::Ir; }
         f.head = Some(if d.erase().is_persistent() { Head::from_image(d.lasting()) } else { Head::new(d.to_owned()) });
-        if let Kind::Prim(_, Own::Typed(sig)) = f.kind
-            && let Err(e) = sig.check(f.head.as_ref().unwrap())
+        if let Kind::PrimTyped(b) = &f.kind
+            && let Err(e) = b.1.check(f.head.as_ref().unwrap())
         {
             self.signature_errors.push(format!("primitive {}: {e}", name.to_string()));
         }
@@ -1454,7 +1846,7 @@ impl<H: Host> Rt<H> {
         f.code = None;
         let native = f.native.take().is_some();
         self.fallback_native.remove(&id);
-        self.entry[id as usize] = Entry::Slow;
+        self.entry.set_slow(id as usize);
         self.inline_bodies.remove(&id);
         self.primitive_builtins.borrow_mut().remove(&id);
         self.add_ir_decl(d);
@@ -1464,12 +1856,16 @@ impl<H: Host> Rt<H> {
 
     /// Run `f` from native code `n` (compiled from its declaration), which takes parameters or not.
     pub(crate) fn set_native(&mut self, f: u32, n: crate::native::NativeFn, params: bool) {
-        let fun = &self.fns[f as usize];
+        let id = f as usize;
+        if self.fns.quick_is_pure_ir(id) == Some(true) && self.fns.set_native_lazy(id, n, params) {
+            return;
+        }
+        let fun = &self.fns[id];
         // A function the host replaces is reached through its replacement, never its compiled body.
         assert!(matches!(fun.kind, Kind::Ir) && !fun.host, "native code for {}, which the host replaces", fun.name().to_string());
-        self.fns.set_native(f as usize, n);
+        self.fns.set_native(id, n);
         if params {
-            self.entry[f as usize] = Entry::Native(n);
+            self.entry[id] = Entry::Native(n);
         }
     }
 
@@ -1518,8 +1914,13 @@ impl<H: Host> Rt<H> {
     #[inline(always)]
     pub(crate) fn native_entry(&self, f: u32) -> Option<crate::native::NativeFn> {
         #[cfg(not(feature = "rc-check"))]
-        if let Some(&Entry::Native(n)) = self.entry.get(f as usize) {
-            return Some(n);
+        {
+            if let Some(&Entry::Native(n)) = self.entry.get(f as usize) {
+                return Some(n);
+            }
+            if let Some(n) = self.fns.quick_native_with_params(f as usize) {
+                return Some(n);
+            }
         }
         None
     }
@@ -1603,7 +2004,7 @@ impl<H: Host> Rt<H> {
         let h = text_hashes(name, &mut prefixes);
         let over = self.override_of(name, h, &prefixes);
         let kind = match over.or_else(|| self.prims.get(h, name)) {
-            Some((p, o)) => Kind::Prim(p, o),
+            Some((p, o)) => Kind::prim(p, o),
             None => Kind::Missing,
         };
         (kind, over.is_some())
@@ -1617,8 +2018,19 @@ impl<H: Host> Rt<H> {
     /// Install a complete directory of validated function heads.
     pub(crate) fn install_imports(&mut self, functions: Vec<Fun<H>>) {
         debug_assert!(self.fns.is_empty() && self.entry.is_empty());
-        self.entry.resize_with(functions.len(), || Entry::Slow);
+        self.entry.resize_slow(functions.len());
         self.fns.added = functions;
+    }
+
+    /// Install a lazy `mmap`ped function directory backed by `ir-rows-*.bin`.
+    pub(crate) fn install_mapped_imports(
+        &mut self,
+        rows: crate::load::MappedRows,
+        registered: FxHashMap<u32, (Kind<H>, bool)>,
+    ) {
+        debug_assert!(self.fns.is_empty() && self.entry.is_empty());
+        self.entry.resize_slow(rows.len());
+        self.fns.install_mapped(rows, registered);
     }
 
     /// Keep the names registered so far as the inherited ones, which a forked process reads but does not write: its
@@ -1692,12 +2104,9 @@ impl<H: Host> Rt<H> {
     }
 
     /// Prepare `f`'s code now ([`crate::learned`]).
-    pub(crate) fn code_of(&mut self, f: u32) { self.code(f); }
+    pub(crate) fn code_of(&mut self, f: u32) { self.cached_code(f); }
 
-    fn code(&mut self, f: u32) -> &'static Prog {
-        if let Some(c) = self.fns[f as usize].code {
-            return c;
-        }
+    fn code(&mut self, f: u32) -> Prog {
         // Preparing an IR function body on first call (decoding literals / interning names) is runtime setup, not
         // command work (ideas/heartbeats.md, rule 6): restore the heartbeat counter on every exit from the slow path.
         struct RestoreBeats(u64);
@@ -1711,14 +2120,7 @@ impl<H: Host> Rt<H> {
         if self.prepared.is_some()
             && let Some(p) = self.prepared_code(f)
         {
-            let c: &'static Prog = Box::leak(Box::new(p));
-            self.fns.set_code(f as usize, c);
-            let fun = &self.fns[f as usize];
-            if matches!(fun.kind, Kind::Ir) && c.np > 0 && fun.native.is_none() {
-                self.entry[f as usize] = Entry::Ir(c);
-            }
-            self.learn_code(f);
-            return c;
+            return p;
         }
         struct Res<'a, H: Host>(&'a mut Rt<H>, Vec<u32>);
         impl<H: Host> Resolve for Res<'_, H> {
@@ -1738,7 +2140,7 @@ impl<H: Host> Rt<H> {
         let decoded = std::mem::take(&mut res.1);
         for &g in &decoded {
             let callee = &self.fns[g as usize];
-            if matches!(callee.kind, Kind::Prim(..)) && callee.head.as_ref().is_some_and(|h| h.ext.is_some()) {
+            if callee.kind.is_prim() && callee.head.as_ref().is_some_and(|h| h.is_extern()) {
                 self.externs_reached.insert(g);
             }
         }
@@ -1764,14 +2166,22 @@ impl<H: Host> Rt<H> {
         });
         let lits = if self.prepared.is_some() { crate::prepared::literals(&tree) } else { Vec::new() };
         let bi = |g: u32| self.builtin(g);
-        let c: &'static Prog = Box::leak(Box::new(flatten(f, tree, &bi)));
+        let p = flatten(f, tree, &bi);
+        if self.prepared.is_some() {
+            self.record_prepared(f, &p, &decoded, &inlined, &lits);
+        }
+        p
+    }
+
+    fn cached_code(&mut self, f: u32) -> &'static Prog {
+        if let Some(c) = self.fns[f as usize].code {
+            return c;
+        }
+        let c: &'static Prog = Box::leak(Box::new(self.code(f)));
         self.fns.set_code(f as usize, c);
         let fun = &self.fns[f as usize];
         if matches!(fun.kind, Kind::Ir) && c.np > 0 && fun.native.is_none() {
             self.entry[f as usize] = Entry::Ir(c);
-        }
-        if self.prepared.is_some() {
-            self.record_prepared(f, c, &decoded, &inlined, &lits);
         }
         self.learn_code(f);
         c
@@ -1975,7 +2385,7 @@ impl<H: Host> Rt<H> {
             };
             return abi.then_some(bi);
         }
-        let Kind::Prim(_, own) = fun.kind else { return None };
+        let Some((_, own)) = fun.kind.as_prim() else { return None };
         if h.params.len() > INLINE_ARGS {
             return None;
         }
@@ -1998,8 +2408,8 @@ impl<H: Host> Rt<H> {
 
     /// The typed signature of primitive `f`, when it has one.
     pub fn signature(&self, f: u32) -> Option<&'static crate::typed::Sig> {
-        match self.fns[f as usize].kind {
-            Kind::Prim(_, Own::Typed(sig)) => Some(sig),
+        match &self.fns[f as usize].kind {
+            Kind::PrimTyped(b) => Some(b.1),
             _ => None,
         }
     }
@@ -2032,14 +2442,14 @@ impl<H: Host> Rt<H> {
     }
 
     pub fn arity(&self, f: u32) -> Option<usize> {
-        self.fns[f as usize].head.as_ref().map(|h| h.params.len())
+        self.fns[f as usize].head.as_ref().map(|h| h.params_len())
     }
 
     /// Call function `f` with arguments the caller keeps: those `f` takes owned are retained for it.
     pub fn call_borrowing(&mut self, f: u32, args: &[u64]) -> R<u64> {
         #[cfg(not(feature = "rc-check"))]
         if !self.trace && self.profile.is_none()
-            && let Kind::Prim(p, Own::Borrow) = self.fns[f as usize].kind
+            && let Kind::PrimBorrow(p) = self.fns[f as usize].kind
         {
             // The primitive borrows every argument. No owned IR argument crosses this boundary.
             let base = self.frames.len();
@@ -2063,7 +2473,7 @@ impl<H: Host> Rt<H> {
 
     /// Call function `f` with arguments as its declaration takes them (owned or borrowed).
     pub fn call(&mut self, f: u32, args: &[u64]) -> R<u64> {
-        let native = self.fns[f as usize].host && matches!(self.fns[f as usize].kind, Kind::Prim(..));
+        let native = self.fns[f as usize].host && self.fns[f as usize].kind.is_prim();
         let metered = self.meter_switch(if native { 2 } else { 1 });
         let base = self.frames.len();
         if base == 0 && let Some(p) = &mut self.profile { p.reset(); }
@@ -2102,7 +2512,7 @@ impl<H: Host> Rt<H> {
     /// Primitive `f`'s entry, once its arguments' ownership is known: the arguments it receives owned.
     fn resolve_primitive_entry(&mut self, f: u32) {
         let fun = &self.fns[f as usize];
-        let Kind::Prim(p, own) = fun.kind else { return };
+        let Some((p, own)) = fun.kind.as_prim() else { return };
         if !matches!(self.entry[f as usize], Entry::Slow) { return; }
         let Some(h) = &fun.head else { return };
         if h.params.len() > 64 { return; }
@@ -2120,12 +2530,22 @@ impl<H: Host> Rt<H> {
     /// Resolve what the first call of each primitive would: its entry and its inline form. A process forks its lanes
     /// after this, so that their first calls read these instead of writing pages they share with it.
     pub fn resolve_primitives(&mut self) {
-        for f in 0..self.fns.len() as u32 {
-            let fun = &self.fns[f as usize];
-            if !matches!(fun.kind, Kind::Prim(..)) { continue; }
-            let name = fun.name();
-            self.primitive_builtins.borrow_mut().entry(f).or_insert_with(|| builtin(&name.to_string()));
-            self.resolve_primitive_entry(f);
+        if let Some(ids) = self.fns.mapped_primitive_candidates() {
+            for f in ids {
+                let fun = &self.fns[f as usize];
+                if !fun.kind.is_prim() { continue; }
+                let name = fun.name();
+                self.primitive_builtins.borrow_mut().entry(f).or_insert_with(|| builtin(&name.to_string()));
+                self.resolve_primitive_entry(f);
+            }
+        } else {
+            for f in 0..self.fns.len() as u32 {
+                let fun = &self.fns[f as usize];
+                if !fun.kind.is_prim() { continue; }
+                let name = fun.name();
+                self.primitive_builtins.borrow_mut().entry(f).or_insert_with(|| builtin(&name.to_string()));
+                self.resolve_primitive_entry(f);
+            }
         }
         self.primitive_builtins.borrow_mut().shrink_to_fit();
     }
@@ -2133,44 +2553,46 @@ impl<H: Host> Rt<H> {
     fn call_checked(&mut self, f: u32, args: &[u64]) -> R<u64> {
         if let Some(p) = &mut self.profile { p.call(&self.frames); }
         let fun = &self.fns[f as usize];
-        match fun.kind {
-            Kind::Prim(p, own) => {
-                if self.trace {
-                    eprintln!("[prim] {}", fun.name().to_string());
-                }
-                // A host function may run long without calls: charge what ran before it on entry, and it on return.
-                if self.fns[f as usize].host
-                    && let Some(p) = &mut self.profile
-                {
-                    p.enter_host(&self.frames, f);
-                }
-                self.resolve_primitive_entry(f);
-                self.frames.push(f);
-                let metered = self.meter_switch(if self.fns[f as usize].host { 2 } else { 1 });
-                let result = p(self, args);
-                self.meter_switch(metered);
-                if own == Own::Borrow {
-                    if let Entry::Prim(_, mut owned) = self.entry[f as usize] {
-                        while owned != 0 {
-                            let i = owned.trailing_zeros() as usize;
-                            // SAFETY: `owned` marks parameters passed owned to an `Own::Borrow` primitive.
-                            if let Some(&a) = args.get(i) { drop(unsafe { Obj::from_word(a) }); }
-                            owned &= owned - 1;
-                        }
-                    } else {
-                        self.release_owned(f, args);
-                    }
-                }
-                let r = result?;
-                if self.fns[f as usize].host
-                    && let Some(p) = &mut self.profile
-                {
-                    p.sample(&self.frames);
-                }
-                self.frames.pop();
-                Ok(r)
+        if let Some((p, own)) = fun.kind.as_prim() {
+            if self.trace {
+                eprintln!("[prim] {}", fun.name().to_string());
             }
+            // A host function may run long without calls: charge what ran before it on entry, and it on return.
+            if self.fns[f as usize].host
+                && let Some(p) = &mut self.profile
+            {
+                p.enter_host(&self.frames, f);
+            }
+            self.resolve_primitive_entry(f);
+            self.frames.push(f);
+            let metered = self.meter_switch(if self.fns[f as usize].host { 2 } else { 1 });
+            let result = p(self, args);
+            self.meter_switch(metered);
+            if own == Own::Borrow {
+                if let Entry::Prim(_, mut owned) = self.entry[f as usize] {
+                    while owned != 0 {
+                        let i = owned.trailing_zeros() as usize;
+                        // SAFETY: `owned` marks parameters passed owned to an `Own::Borrow` primitive.
+                        if let Some(&a) = args.get(i) { drop(unsafe { Obj::from_word(a) }); }
+                        owned &= owned - 1;
+                    }
+                } else {
+                    self.release_owned(f, args);
+                }
+            }
+            let r = result?;
+            if self.fns[f as usize].host
+                && let Some(p) = &mut self.profile
+            {
+                p.sample(&self.frames);
+            }
+            self.frames.pop();
+            return Ok(r);
+        }
+        match &fun.kind {
+            Kind::PrimBorrow(_) | Kind::PrimDecl(_) | Kind::PrimTyped(_) => unreachable!(),
             Kind::Alias(imp) => {
+                let imp = *imp;
                 // The caller passed arguments as the extern declares them. The implementation takes the relevant ones
                 // (stock's `emitSimpleExternalCall` drops the erased ones), each owned or borrowed as it declares.
                 let (ext, own) = (&self.fns[f as usize].head, &self.fns[imp as usize].head);
@@ -2201,6 +2623,7 @@ impl<H: Host> Rt<H> {
                 r
             }
             Kind::Expand(full) => {
+                let full = *full;
                 let (red, fh) = (self.fns[f as usize].head.as_ref().unwrap(), self.fns[full as usize].head.as_ref().unwrap());
                 let mut all = Vec::with_capacity(fh.params.len());
                 let mut after = Vec::new();
@@ -2228,7 +2651,10 @@ impl<H: Host> Rt<H> {
                 }
                 r
             }
-            Kind::Foreign(p) => self.call_foreign(f, p, args),
+            Kind::Foreign(p) => {
+                let p = *p;
+                self.call_foreign(f, p, args)
+            }
             Kind::Missing => {
                 // A declaration with an initializer (`[init]`, as `initialize` makes) is its initializer's value,
                 // whatever its IR: the compiler makes it an `extern` without entries.
@@ -2243,20 +2669,23 @@ impl<H: Host> Rt<H> {
                     return self.call_checked(f, args);
                 }
                 let fun = &self.fns[f as usize];
-                let what = if fun.head.as_ref().is_some_and(|h| h.ext.is_some()) { "primitive" } else { "function" };
+                let what = if fun.head.as_ref().is_some_and(|h| h.is_extern()) { "primitive" } else { "function" };
                 trap(format!("missing {what} {}", fun.name().to_string()))
             }
             Kind::Ir => {
-                if args.is_empty() && fun.head.as_ref().is_some_and(|h| h.params.is_empty()) {
+                if args.is_empty() && fun.head.as_ref().is_some_and(|h| h.params_is_empty()) {
                     return self.constant(f);
                 }
                 if let Some(n) = fun.native && !self.trace {
+                    if !args.is_empty() {
+                        self.entry[f as usize] = Entry::Native(n);
+                    }
                     return self.call_native(n, args);
                 }
                 if self.trace {
                     eprintln!("[ir] {} {:x?}", fun.name().to_string(), args);
                 }
-                let code = self.code(f);
+                let code = self.cached_code(f);
                 self.enter(f, code, args)
             }
         }
@@ -2267,7 +2696,7 @@ impl<H: Host> Rt<H> {
         if self.fns[f as usize].head.is_none() {
             H::resolve(self, f)?;
         }
-        if self.fns[f as usize].head.as_ref().is_none_or(|h| h.ext.is_some()) {
+        if self.fns[f as usize].head.as_ref().is_none_or(|h| h.is_extern()) {
             return trap(format!("no IR for {}", self.name_of(f)));
         }
         let metered = self.meter_switch(1);
@@ -2276,11 +2705,11 @@ impl<H: Host> Rt<H> {
         let r = if let Some(&n) = self.fallback_native.get(&f)
             && !self.trace
             && !self.check_ownership
-            && self.fns[f as usize].head.as_ref().is_some_and(|h| h.params.len() == args.len())
+            && self.fns[f as usize].head.as_ref().is_some_and(|h| h.params_len() == args.len())
         {
             self.call_native(n, args)
         } else {
-            let code = self.code(f);
+            let code = self.cached_code(f);
             self.enter(f, code, args)
         };
         if outer && let Some(p) = &mut self.profile { p.sample(&[f]); }
@@ -2289,7 +2718,7 @@ impl<H: Host> Rt<H> {
     }
 
     /// Run `f`'s flattened body on arguments `args`, in a new frame.
-    fn enter(&mut self, f: u32, code: &'static Prog, args: &[u64]) -> R<u64> {
+    fn enter(&mut self, f: u32, code: &Prog, args: &[u64]) -> R<u64> {
         let base = self.frames.len();
         let fp = self.stack.frame(code, 0)?;
         for (i, &a) in args.iter().enumerate() {
@@ -2301,6 +2730,27 @@ impl<H: Host> Rt<H> {
         self.stack.pop(fp);
         self.unwind_frames(base, r.is_err());
         r
+    }
+
+    /// Call one-shot initializer `f`: when it runs interpreted from IR with no cached code yet, execute its
+    /// decoded/loaded `Prog` on the stack and drop it right away instead of leaking it permanently.
+    fn call_oneshot_init(&mut self, f: u32, args: &[u64]) -> R<u64> {
+        #[cfg(not(feature = "rc-check"))]
+        if !self.trace && self.profile.is_none() && self.learning.is_none() {
+            let fun = &self.fns[f as usize];
+            if matches!(fun.kind, Kind::Ir)
+                && fun.code.is_none()
+                && fun.native.is_none()
+                && !fun.head.as_ref().is_some_and(|h| args.is_empty() && h.params_is_empty())
+            {
+                let metered = self.meter_switch(1);
+                let prog = self.code(f);
+                let r = self.enter(f, &prog, args);
+                self.meter_switch(metered);
+                return r;
+            }
+        }
+        self.call(f, args)
     }
 
     /// The function currently running a primitive (the innermost frame).
@@ -2345,14 +2795,14 @@ impl<H: Host> Rt<H> {
         if self.inits.contains_key(&f) {
             return Ok(self.initialized_constant(f)?.map(|v| {
                 // The constant table keeps its own lifetime; initialization returns an owned token.
-                if self.fns[f as usize].head.as_ref().unwrap().ret.is_obj() {
+                if self.fns[f as usize].head.as_ref().unwrap().ret_is_obj() {
                     // SAFETY: the initialized constant's owned return reference.
                     drop(unsafe { Obj::from_word(v) });
                 }
             }));
         }
         self.initializing += 1;
-        let r = self.call(f, &[bx(0) as u64]);
+        let r = self.call_oneshot_init(f, &[bx(0) as u64]);
         self.initializing -= 1;
         // SAFETY: the initializer's owned result, `EST.Out.ok ()` or `EST.Out.error e`.
         let out = unsafe { Obj::from_word(r?) };
@@ -2374,7 +2824,7 @@ impl<H: Host> Rt<H> {
     pub(crate) fn computable(&self, f: u32) -> bool {
         let fun = &self.fns[f as usize];
         matches!(fun.kind, Kind::Ir) && !fun.host && !self.is_constant(f) && !self.inits.contains_key(&f) && !self.uninitialized.contains_key(&f)
-            && fun.head.as_ref().is_some_and(|h| h.params.is_empty() && (fun.native.is_some() || !h.is_extern()))
+            && fun.head.as_ref().is_some_and(|h| h.params_is_empty() && (fun.native.is_some() || !h.is_extern()))
     }
 
     /// Release the use of constant `f`'s value `v` that [`Rt::constant`] gave.
@@ -2414,7 +2864,7 @@ impl<H: Host> Rt<H> {
         let impure_before = crate::obj::impure_epoch();
         let mut v = if let Some(&init) = self.inits.get(&f) {
             self.initializing += 1;
-            let r = self.call(init, &[bx(0) as u64]);
+            let r = self.call_oneshot_init(init, &[bx(0) as u64]);
             self.initializing -= 1;
             // SAFETY: the initializer's owned result, `EST.Out.ok a` or `EST.Out.error e`.
             let out = unsafe { Obj::from_word(r?) };
@@ -2429,9 +2879,11 @@ impl<H: Host> Rt<H> {
             if ret.is_obj() { a.into_raw() as u64 } else { unbox_scalar_ref(ret, a.borrow()) }
         } else if let Some(n) = self.fns[f as usize].native && !self.trace {
             self.call_native(n, &[])?
-        } else {
-            let code = self.code(f);
+        } else if let Some(code) = self.fns[f as usize].code {
             self.enter(f, code, &[])?
+        } else {
+            let prog = self.code(f);
+            self.enter(f, &prog, &[])?
         };
         let ret_obj = self.fns[f as usize].head.as_ref().unwrap().ret.is_obj();
         let mut shared = false;
@@ -2470,8 +2922,7 @@ impl<H: Host> Rt<H> {
     #[inline(always)]
     fn invoke(&mut self, g: u32, fp: *mut u64, a: &[u32]) -> R<u64> {
         #[cfg(not(feature = "rc-check"))]
-        // SAFETY: `g` is a registered function id in `self.entry`.
-        match unsafe { *self.entry.get_unchecked(g as usize) } {
+        match self.entry.get_copy(g as usize) {
             Entry::Ir(p) if !self.trace => {
                 if let Some(pr) = &mut self.profile { pr.call(&self.frames); }
                 let nfp = self.stack.frame(p, 0)?;
@@ -2658,7 +3109,7 @@ impl<H: Host> Rt<H> {
     /// Run body `p` in the frame at `fp`. Calls to functions that run from IR continue in this loop: the
     /// callee's frame follows the words of its return ([`RET`]: the caller's body, its frame, the operation after
     /// the call, and the result variable), and `depth` counts the calls the loop is in.
-    fn run(&mut self, mut p: &'static Prog, mut fp: *mut u64) -> R<u64> {
+    fn run<'a>(&mut self, mut p: &'a Prog, mut fp: *mut u64) -> R<u64> {
         let mut depth = 0usize;
         let (mut ops, mut args, mut tables) = (p.ops.as_ptr(), p.args.as_ptr(), p.tables.as_ptr());
         // Sampling charges inline primitives to their caller, as it does inlined IR bodies.
@@ -2722,8 +3173,7 @@ impl<H: Host> Rt<H> {
         }
         macro_rules! entry_of {
             ($g:expr) => {{
-                // SAFETY: function ids emitted by `flatten` are registered in `self.entry`.
-                unsafe { *self.entry.get_unchecked($g as usize) }
+                self.entry.get_copy($g as usize)
             }};
         }
         macro_rules! return_value {
@@ -3166,8 +3616,7 @@ impl<H: Host> Rt<H> {
     fn call_applied(&mut self, f: u32, args: &[u64]) -> R<u64> {
         #[cfg(not(feature = "rc-check"))]
         if !self.trace && self.profile.is_none() {
-            // SAFETY: `f` is a registered function id in `self.entry`.
-            match unsafe { *self.entry.get_unchecked(f as usize) } {
+            match self.entry.get_copy(f as usize) {
                 Entry::Ir(code) => {
                     let metered = self.meter_switch(1);
                     let result = self.enter(f, code, args);
@@ -4045,7 +4494,7 @@ mod tests {
                 let mut rt = Rt::new(TestHost);
                 rt.trace = trace;
                 let native = ir(&mut rt, "tail_identity", 1, vec![Op::Ret { y: 0 }], vec![]);
-                rt.fns[native as usize].kind = Kind::Prim(identity, Own::Decl);
+                rt.fns[native as usize].kind = Kind::prim(identity, Own::Decl);
                 rt.entry[native as usize] = Entry::Slow;
                 let tail = ir(&mut rt, "primitive_tail", 1, vec![
                     Op::Tail { x: 1, f: native, a: 0, n: 1 }, Op::Unreachable], vec![0]);
@@ -4270,7 +4719,7 @@ mod tests {
             for p in &mut h.params { p.ty = Ty::Object; p.borrow = true; }
         }
         rt.fns[full as usize].head.as_mut().unwrap().params[0].ty = Ty::Erased;
-        rt.fns[full as usize].kind = Kind::Prim(fallback, Own::Borrow);
+        rt.fns[full as usize].kind = Kind::prim(fallback, Own::Borrow);
         rt.entry[full as usize] = Entry::Slow;
         rt.link_reduced();
         let value = Obj::string("retained");
@@ -4319,7 +4768,7 @@ mod tests {
             let f = ir(&mut rt, "borrowed_project", 1, vec![], vec![]);
             let param = &mut rt.fns[f as usize].head.as_mut().unwrap().params[0];
             param.ty = Ty::Object; param.borrow = false;
-            rt.fns[f as usize].kind = Kind::Prim(project, Own::Borrow);
+            rt.fns[f as usize].kind = Kind::prim(project, Own::Borrow);
             rt.fns[f as usize].host = true;
             let child = Obj::string("child");
             let child_addr = child.borrow().addr();
@@ -4332,7 +4781,7 @@ mod tests {
                 drop(out);
                 assert!(rt.frames.is_empty());
             }
-            rt.fns[f as usize].kind = Kind::Prim(fail, Own::Borrow);
+            rt.fns[f as usize].kind = Kind::prim(fail, Own::Borrow);
             rt.entry[f as usize] = Entry::Slow;
             for _ in 0..3 {
                 assert_eq!(rt.call(f, &[parent.clone().into_raw() as u64]).unwrap_err().0, "borrowed failure");
@@ -4353,7 +4802,7 @@ mod tests {
                 let mut rt = Rt::new(TestHost);
                 if profiled { rt.profile = Some(Profile::new(1, clock)); }
                 let target = ir(&mut rt, "failed_native", 1, vec![], vec![]);
-                rt.fns[target as usize].kind = Kind::Prim(fail, Own::Borrow);
+                rt.fns[target as usize].kind = Kind::prim(fail, Own::Borrow);
                 rt.fns[target as usize].host = true;
                 rt.entry[target as usize] = Entry::Slow;
                 let param = &mut rt.fns[target as usize].head.as_mut().unwrap().params[0];
@@ -4709,13 +5158,13 @@ mod tests {
         }
         let mut rt = Rt::new(TestHost);
         let prim = ir(&mut rt, "meter_step", 0, vec![Op::Ret { y: 0 }], vec![]);
-        rt.fns[prim as usize].kind = Kind::Prim(step, Own::Borrow);
+        rt.fns[prim as usize].kind = Kind::prim(step, Own::Borrow);
         let native = ir(&mut rt, "meter_native_step", 0, vec![Op::Ret { y: 0 }], vec![]);
-        rt.fns[native as usize].kind = Kind::Prim(step, Own::Borrow);
+        rt.fns[native as usize].kind = Kind::prim(step, Own::Borrow);
         rt.fns[native as usize].host = true;
         ir(&mut rt, "meter_worker", 1, vec![Op::Fap { x: 0, f: prim, a: 0, n: 0 }, Op::Ret { y: 0 }], vec![]);
         let host = ir(&mut rt, "meter_callback", 0, vec![Op::Ret { y: 0 }], vec![]);
-        rt.fns[host as usize].kind = Kind::Prim(callback, Own::Borrow);
+        rt.fns[host as usize].kind = Kind::prim(callback, Own::Borrow);
         rt.fns[host as usize].host = true;
         let root = ir(&mut rt, "meter_root", 1, vec![Op::Fap { x: 0, f: host, a: 0, n: 0 }, Op::Ret { y: 0 }], vec![]);
         rt.meter = Some(RunMeter::new(clock));
@@ -4744,7 +5193,7 @@ mod tests {
         rt.prim("category", profileit.imp, Own::Typed(profileit.sig));
         let profile = named(&mut rt, "category");
         let work_id = named(&mut rt, "work");
-        rt.fns[work_id as usize].kind = Kind::Prim(work, Own::Decl);
+        rt.fns[work_id as usize].kind = Kind::prim(work, Own::Decl);
         rt.fns[work_id as usize].host = true;
         rt.categories = Some(CategoryProfile::new(clock));
         rt.meter = Some(RunMeter::new(clock));
@@ -4873,7 +5322,7 @@ mod tests {
                     let head = rt.fns[target as usize].head.as_mut().unwrap();
                     head.ret = Ty::Object;
                     for param in &mut head.params { param.ty = Ty::Object; param.borrow = false; }
-                    rt.fns[target as usize].kind = Kind::Prim(if borrowed { collect_borrowed } else { collect }, if borrowed { Own::Borrow } else { Own::Decl });
+                    rt.fns[target as usize].kind = Kind::prim(if borrowed { collect_borrowed } else { collect }, if borrowed { Own::Borrow } else { Own::Decl });
                     rt.entry[target as usize] = Entry::Slow;
                     let caller = ir(&mut rt, "apply_native_closure", count + 1, vec![], vec![]);
                     let caller_head = rt.fns[caller as usize].head.as_mut().unwrap();
@@ -4963,7 +5412,7 @@ mod tests {
             Ok(42)
         }
         let leaf = ir(&mut rt, "tail_leaf", 0, vec![Op::Ret { y: 0 }], vec![]);
-        rt.fns[leaf as usize].kind = Kind::Prim(check, Own::Borrow);
+        rt.fns[leaf as usize].kind = Kind::prim(check, Own::Borrow);
         let a = named(&mut rt, "tail_a");
         let b = named(&mut rt, "tail_b");
         for (name, other) in [("tail_a", b), ("tail_b", a)] {
@@ -5007,7 +5456,7 @@ mod tests {
             Ok(42)
         }
         let leaf = ir(&mut rt, "tail_owned_check", 3, vec![], vec![]);
-        rt.fns[leaf as usize].kind = Kind::Prim(check, Own::Borrow);
+        rt.fns[leaf as usize].kind = Kind::prim(check, Own::Borrow);
         rt.entry[leaf as usize] = Entry::Slow;
         let b = ir(&mut rt, "tail_owned_b", 3, vec![
             Op::Fap { x: 6, f: leaf, a: 0, n: 3 },
@@ -5195,7 +5644,7 @@ mod tests {
             if profiled { rt.profile = Some(Profile::new(1, || 0)); }
             let constant = ir(&mut rt, "lazy_value", 0, vec![Op::ValRet { v: 42 }], vec![]);
             let native_id = named(&mut rt, "native_nullary");
-            rt.fns[native_id as usize].kind = Kind::Prim(native, Own::Decl);
+            rt.fns[native_id as usize].kind = Kind::prim(native, Own::Decl);
             for (callee, expected) in [(constant, [42, 42]), (native_id, [1, 2])] {
                 let caller = ir(&mut rt, "nullary_caller", 1, vec![Op::Constant { x: 1, f: callee }, Op::Ret { y: 1 }], vec![]);
                 for value in expected { assert_eq!(rt.call(caller, &[0]).unwrap(), value); }
@@ -5222,7 +5671,7 @@ mod tests {
         }
         let mut rt = Rt::new(TestHost);
         let recover_id = named(&mut rt, "recover");
-        rt.fns[recover_id as usize].kind = Kind::Prim(recover, Own::Borrow);
+        rt.fns[recover_id as usize].kind = Kind::prim(recover, Own::Borrow);
         let root = ir(&mut rt, "root", 0, vec![Op::Fap { x: 0, f: recover_id, a: 0, n: 0 }, Op::Ret { y: 0 }], vec![]);
         assert_eq!(rt.call(root, &[]).unwrap(), 42);
         assert!(rt.frames.is_empty());
@@ -5529,7 +5978,7 @@ mod tests {
         let mut rt = Rt::new(TestHost);
         rt.prim("sparse_sum", sum, Own::Borrow);
         let add = ir(&mut rt, "sparse_sum", 3, vec![], vec![]);
-        rt.fns[add as usize].kind = Kind::Prim(sum, Own::Borrow);
+        rt.fns[add as usize].kind = Kind::prim(sum, Own::Borrow);
         rt.entry[add as usize] = Entry::Slow;
         let f = ir(&mut rt, "sparse_arguments", 2, vec![], vec![]);
         let code = Code {
@@ -5612,6 +6061,14 @@ mod tests {
         assert_eq!(rt.call(f, &[99]).unwrap(), 99);
         assert_eq!(rt.host.resolved, 1);
         assert!(rt.fns[f as usize].head.is_some());
+    }
+
+    #[test]
+    fn compact_fun_and_head_sizes() {
+        assert!(std::mem::size_of::<Head>() <= 16);
+        assert!(std::mem::size_of::<Option<Head>>() <= 16);
+        assert!(std::mem::size_of::<Kind<TestHost>>() <= 16);
+        assert!(std::mem::size_of::<Fun<TestHost>>() <= 72);
     }
 
     #[test]

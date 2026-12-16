@@ -119,7 +119,7 @@ mod tests {
                 let visitor: Fun<VisitArgs<'static>, Obj<IoResult<lean::Expr>>> = { let f = fun(rt, VISIT); rt.typed_fn(f) };
                 let callback = rt.fun_id_of(Obj::<lean::Name>::of_str("transformFixturePre").borrow());
                 let primitive = pre::<Native>();
-                rt.fns[callback as usize].kind = Kind::Prim(primitive.imp, Own::Typed(primitive.sig));
+                rt.fns[callback as usize].kind = Kind::prim(primitive.imp, Own::Typed(primitive.sig));
                 rt.fns[callback as usize].host = true;
                 let pre = Obj::closure(callback, 6);
                 let initial = Obj::<lean::HashMapRaw<lean::Expr, lean::Expr>>::new(Obj::small(0), Obj::array_of((0..16).map(|_| Obj::<lean::AssocList<lean::Expr, lean::Expr>>::nil())));

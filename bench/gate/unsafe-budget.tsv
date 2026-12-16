@@ -1,7 +1,7 @@
 elab/lean-rt/src/capi.rs	96	0
 elab/lean-rt/src/containers.rs	9	0
 elab/lean-rt/src/images.rs	3	0
-elab/lean-rt/src/interp.rs	91	0
+elab/lean-rt/src/interp.rs	87	0
 elab/lean-rt/src/learned.rs	1	0
 elab/lean-rt/src/load/directory.rs	1	0
 elab/lean-rt/src/native/abi.rs	59	0

@@ -68,7 +68,6 @@ theorem shape_reopen_read {L : LogicalWorld} {gs : Option inductive.Gadgets}
   refine ⟨ΔA, tF, hA, hbind, hokA, hctx, htF, hmbq, cEnd, hcR, ?_, hcP'⟩
   rw [liftFreeN_none'] at hcD'; exact hcD'
 
-#print axioms shape_reopen_read
 
 /-- Stacked locals over `S` read as locals stacked over a base that stacks `S`. -/
 theorem extendFreeStack_unstack_cast {k : Nat} (φ₀ : U32 → Option (Var k)) (S clos : List U32)
@@ -127,7 +126,6 @@ theorem BindRawDenotes.unstack {L : LogicalWorld} {k : Nat} {φ₀ : U32 → Opt
       rw [he, hsn]
       exact Tele.append_assoc (ctxRecast rfl h₁ Γ) (Tele.nil.snoc (exprRecast rfl h₁ A)) Δ'r
 
-#print axioms BindRawDenotes.unstack
 
 /-- **Renaming a reading's base.** A reading over `Γ₁ ++ Δ` of a term without loose bound variables reads over
 `Γ₂` extended by `Δ` substituted along a typed renaming `ρ` of the base, as its renaming, under any free map that
@@ -155,7 +153,6 @@ theorem exprDenotes_rename_base {L : LogicalWorld} {n₁ n₂ k : Nat} {Γ₁ : 
   · rw [varTele_toCtx]; exact hΓΔ
   · rw [varTele_toCtx, varTele_letSubst, Expr.subst_id]; exact hty
 
-#print axioms exprDenotes_rename_base
 
 theorem ren_liftN_val {a n : Nat} (ρ : Ren a n) :
     ∀ (k : Nat) (v : Fin (a + k)),
@@ -244,7 +241,6 @@ theorem bindRaw_rename_base {L : LogicalWorld} {n₁ n₂ : Nat} {Γ₁ : Metale
     rw [hΔeq]
     exact .cons (hfr _ List.mem_cons_self) hxiNot hTyR hA' hpA' hbindR
 
-#print axioms bindRaw_rename_base
 
 /-- **A typed family application.** The head of a family applied to a list of its parameters and indices,
 when typed, is convertible at its type to the family at those arguments. -/
@@ -265,7 +261,6 @@ theorem indHead_foldl_defeq {ζ : Sigs} {E : Env ζ} (hE : EnvWF E) {ℓ n : Nat
     rfl
   exact hbody ▸ hsat
 
-#print axioms indHead_foldl_defeq
 
 /-- **A family application's indices.** A reading of a family constant applied to arguments, convertible to the
 family `t` at indices `idx'`, reads its arguments past the parameters as terms convertible to `idx'`. -/
@@ -312,7 +307,6 @@ theorem family_spine_indices {L : LogicalWorld} {n : Nat} {Γ : Metalean.Ctx L.�
   obtain ⟨-, hidx⟩ := typeEq_ind_inj L.hE hΓ hind
   exact ⟨argHs, args', hargsLen, hfr, hfd, hfp, hidx⟩
 
-#print axioms family_spine_indices
 
 /-- **A reopened shape over its reopening locals.** `shape_reopen_read` with the reopening locals read through the base
 map rather than stacked: the arguments bind over the frame as a telescope convertible over it to `Xq`. -/
@@ -371,7 +365,6 @@ theorem shape_reopen_read_base {L : LogicalWorld} {gs : Option inductive.Gadgets
     exprProjTeleOK_recast h₂ hcP⟩
   simpa using hcD'
 
-#print axioms shape_reopen_read_base
 
 /-- A binder list read over a variable frame ends at the frame extended by its telescope. -/
 theorem BindRawDenotes.final_eq {ζ : Sigs} {E : Env ζ} {K : HeadRuleSet ζ}
@@ -445,7 +438,6 @@ theorem args_into_frame {L : LogicalWorld} {M K : Nat} {Δq : Metalean.Ctx L.ζ 
   subst hΔ'
   exact ⟨hb, (TeleWF.substitution hρ (teleWF_of_ok hokA)).appendCtxWF hΓm, ctxEquiv_substN hρ hΓm hctx hokA⟩
 
-#print axioms args_into_frame
 
 /-- A local found by `freeMapOfList` is the list's local at the found position. -/
 theorem freeMapOfList_spec {k : Nat} {qs : List (U32 × RawTerm)} (hlen : qs.length = k) {fv : U32} {v : Var k}
@@ -614,7 +606,6 @@ theorem idx_into_frame {L : LogicalWorld} {M K : Nat} {Δq : Metalean.Ctx L.ζ L
   · simp only [List.getElem_ofFn]
     exact (hone i).2.2
 
-#print axioms idx_into_frame
 
 theorem closeStack_free_not_mem {x : U32} : ∀ (cs : List U32) (d : Nat), x ∉ cs → closeStack (.free x) cs d = .free x
   | [], _, _ => rfl
@@ -683,7 +674,6 @@ theorem substWF_of_ctxEquiv {ζ : Sigs} {E : Env ζ} {ℓ n m : Nat} {Δ P : Met
   have hs := TypeEq.substitution hσ hg
   exact hs.symm.conv (hσ v)
 
-#print axioms substWF_of_ctxEquiv
 
 theorem foldl_app_rename {ζ : Sigs} {ℓ m n : Nat} (ρ : Ren m n) :
     ∀ (args : List (Expr ζ ℓ m)) (h : Expr ζ ℓ m),
@@ -716,7 +706,6 @@ theorem applyBound_eq_foldl {ζ : Sigs} {ℓ n : Nat} (e : Expr ζ ℓ n) :
     rfl
 
 
-#print axioms applyBound_eq_foldl
 
 /-- An induction hypothesis's return type over its field's arguments: the motive `vM` at the indices `idxs`, applied
 to the field `vF` at the arguments. -/
@@ -935,6 +924,5 @@ theorem ih_read_gen {L : LogicalWorld} {gs : Option inductive.Gadgets}
         exact defeq_at_every_type L.hE hok₂ h₀.symm hT) hl'
   exact TypeEq.ofDefEq hcong.symm
 
-#print axioms ih_read_gen
 
 end Layered.Check

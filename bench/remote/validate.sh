@@ -286,7 +286,7 @@ fetch_results() {
   local id=$1
   vm_rsync "$id" -am --include='*/' --include='*.log' \
     --include='/performance/files/*/status.jsonl' --include='/performance/files/*/memory*.json*' --include='/files/*/status.jsonl' --include='/files/*/memory-samples.jsonl' --include='/files/*/memory.json' --include='/files/*/trace.jsonl' --include='/files/*/wall.json' --include='/files/*.stock-wall.json' --include='/performance/files/*/trace.jsonl' --include='/rc-check/*/status.jsonl' --include='/rc-check/*/memory*.json*' --include='/rc-check/*.report' \
-    --include='/rc-check-interp/*/status.jsonl' --include='/rc-check-interp/*/memory*.json*' --include='/rc-check-interp/*.report' --include='/heap-check/*/status.jsonl' --include='/heap-check/*/memory*.json*' --include='/heap-check/*.report' --include='/interp/*.report' --include='/leap-build/log' --include='/leap-build/*.report' --include='/leap-build/regressions.tsv' --include='/fixtures/results.jsonl' --include='/fixtures/tests.txt' --include='/fixtures/*.report' --include='/fixture-stock/***' --include='/selfhost/report' --include='/selfhost/tests/ours-0.jsonl' --include='/selfhost/core/summary.json' --include='/selfhost/core/build/status.jsonl' --exclude='*' "$id:$out/" "$out/"
+    --include='/rc-check-interp/*/status.jsonl' --include='/rc-check-interp/*/memory*.json*' --include='/rc-check-interp/*.report' --include='/heap-check/*/status.jsonl' --include='/heap-check/*/memory*.json*' --include='/heap-check/*.report' --include='/interp/*.report' --include='/leap-build/log' --include='/leap-build/early-cutoff.log' --include='/leap-build/*.report' --include='/leap-build/regressions.tsv' --include='/fixtures/results.jsonl' --include='/fixtures/tests.txt' --include='/fixtures/*.report' --include='/fixture-stock/***' --include='/selfhost/report' --include='/selfhost/tests/ours-0.jsonl' --include='/selfhost/core/summary.json' --include='/selfhost/core/build/status.jsonl' --exclude='*' "$id:$out/" "$out/"
 }
 
 # next_part QUEUE: take the first line of QUEUE (a file the lanes share), or nothing when it is empty.
@@ -370,6 +370,7 @@ part_incomplete() {
     fixtures) vm_ssh "$id" "[ -e $out/fixtures/build.report ] || grep -q '^test result: ' $out/fixtures.log 2>/dev/null || echo 'no test result'" ;;
     selfhost) vm_ssh "$id" "[ -e $out/selfhost/report ] || { [ -s $out/selfhost/tests/ours-0.jsonl ] || echo 'no Lean-test results'; [ -s $out/selfhost/core/summary.json ] || echo 'no core summary'; }" ;;
     leap-build) vm_ssh "$id" "[ -e $out/leap-build/smoke.report ] || grep -qx 'leap-build smoke: pass' $out/leap-build/log 2>/dev/null || echo 'no smoke result'
+      [ ! -f $tree/bench/leap-build/early-cutoff.sh ] || [ -e $out/leap-build/early-cutoff.report ] || grep -qx 'leap-build early-cutoff: pass' $out/leap-build/early-cutoff.log 2>/dev/null || echo 'no early-cutoff result'
       [ ! -d $tree/bench/leap-build/regressions ] || [ -s $out/leap-build/regressions.tsv ] || echo 'no Lean regression results'" ;;
     interp) vm_ssh "$id" "for x in native off; do grep -q '^file build: ' $out/interp/\$x/files.log 2>/dev/null || echo \"\$x: no final summary\"; done" ;;
   esac | tr '\n' ';' | sed 's/;$//; s/;/; /g'

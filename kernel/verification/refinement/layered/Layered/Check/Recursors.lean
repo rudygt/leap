@@ -70,36 +70,32 @@ theorem is_whnf_pi {ck : check.Checker} {e a b : U32}
     all_goals simp [Option.bind_eq_some_iff] at hc
   simp only [check.Checker.is_whnf, term.Terms.Insts.CoreOpsDerefDerefStorage.deref, bind_ok, hview]
 
-/-- `Checker::whnf` keeps a Π node: `Checker::reduce` returns a term `is_whnf` accepts unchanged. -/
+/-- `Checker::whnf` returns a literal Π and its input checker unchanged. -/
 theorem checker_whnf_pi {ck ck' : check.Checker} {e w a b : U32}
     (hc : termCell ck.en.t.scope e.val = some (.Pi a b))
-    (h : check.Checker.whnf ck e = Result.ok (.Ok w, ck')) : w = e := by
-  simp only [check.Checker.whnf, check.Checker.reduce, is_whnf_pi hc, bind_ok, ↓reduceIte] at h
-  obtain ⟨⟨r1, ck2⟩, -, h⟩ := bind_eq_ok h
-  cases r1 with
-  | Err _ => cases (Prod.mk.inj (Result.ok_injective h)).1
-  | Ok _ =>
-    have h' := (Prod.mk.inj (Result.ok_injective h)).1
-    simp only [core.result.Result.Ok.injEq] at h'
-    exact h'.symm
+    (h : check.Checker.whnf ck e = Result.ok (.Ok w, ck')) : w = e ∧ ck' = ck := by
+  simp only [check.Checker.whnf, check.Checker.reduce, is_whnf_pi hc, bind_ok, ↓reduceIte,
+    check.Checker.certify, Aeneas.Std.uncurry_apply_pair, Result.ok.injEq, Prod.mk.injEq, core.result.Result.Ok.injEq] at h
+  exact ⟨h.1.symm, h.2.symm⟩
 
-/-- `Checker::pi` keeps a Π node. -/
+/-- `Checker::pi` inspects a literal Π without changing the node or checker. -/
 theorem checker_pi_literal {ck ck' : check.Checker} {e w a b a' b' : U32}
     (hc : termCell ck.en.t.scope e.val = some (.Pi a' b'))
-    (h : check.Checker.pi ck e = Result.ok (.Ok (w, a, b), ck')) : w = e := by
+    (h : check.Checker.pi ck e = Result.ok (.Ok (w, a, b), ck')) : w = e ∧ ck' = ck := by
   unfold check.Checker.pi at h
   obtain ⟨⟨r, ck1⟩, hwh, h⟩ := bind_eq_ok h
   cases r with
   | Err _ => cases (Prod.mk.inj (Result.ok_injective h)).1
   | Ok val =>
-    rw [← checker_whnf_pi hc hwh]
+    obtain ⟨he, heq⟩ := checker_whnf_pi hc hwh
+    rw [← he]
     simp only [term.Terms.Insts.CoreOpsDerefDerefStorage.deref, bind_ok] at h
     peel h as ⟨n, hn⟩
     cases n with
     | Pi a0 b0 =>
       have h' := Result.ok_injective h
       simp only [Prod.mk.injEq, core.result.Result.Ok.injEq] at h'
-      exact h'.1.1.symm
+      exact ⟨h'.1.1.symm, h'.2.symm.trans heq⟩
     | _ =>
       unwind h
       cases (Prod.mk.inj (Result.ok_injective h)).1
@@ -123,6 +119,12 @@ theorem PiStep.of_cert {W : World} {T : LocalTable} {Δ : Ctx} {nodes : Nat → 
   · obtain ⟨a, b, rfl⟩ := hP
     exact .inl (hlit a b hn)
   · exact hwc.imp id fun hc => ⟨hc, n, hn, fun a b h => hP ⟨a, b, h⟩⟩
+
+/-- Local numbers along the literal product prefix, up to the first step requiring reduction. -/
+def LiteralBinderIds : RawTerm → Nat → List (U32 × RawTerm) → Prop
+  | .pi _ body, k, q :: qs =>
+      q.1.val = k ∧ LiteralBinderIds (body.substOne (.free q.1) 0) (k + 1) qs
+  | _, _, _ => True
 
 /-- How a walk peels Π binders, opening a local for each: each step reduces the current term to a Π
 node (`PiStep`), opens the local `q` at the domain stripped of the annotations of the gadgets `gs` the checker
@@ -170,7 +172,7 @@ theorem InstPis.mono {W W' : World} {T T' : LocalTable} {Δ : Ctx} {a b : scope_
 
 /-- `inductive::binder_locals` loop (`inductive.rs:1461-1469`): an accepted walk opens one checked
 local per peeled Π binder, at the binder's domain stripped of gadget annotations, and instantiates the
-body at it. The new handles are fresh locals with increasing indices. -/
+body at it. The new handles increase strictly and are consecutive along the literal Π prefix. -/
 theorem binder_locals_loop_ok :
     ∀ (iter : core.ops.range.Range Usize) (c : check.Checker) (ty : U32) (locals : alloc.vec.Vec U32)
       (out : (core.result.Result (alloc.vec.Vec U32) (error_ast.Error error.Diagnostic)) × check.Checker),
@@ -186,7 +188,8 @@ theorem binder_locals_loop_ok :
             RawScoped c.en.t.scope ty F → TeleScoped F qs' ∧
               RawScoped ck'.en.t.scope e' (addQs F qs') ∧
               LocalsScoped ck'.en.t.scope ck'.en.locals.val (addQs F qs')) ∧
-        qs'.length = iter.«end».val - iter.start.val := by
+        qs'.length = iter.«end».val - iter.start.val ∧
+        ∀ r, RawTermDenotes (termCell c.en.t.scope) ty r → LiteralBinderIds r c.en.locals.val.length qs' := by
   partial_induct inductive.binder_locals_loop
   intro loop ih iter c ty locals out h vs ck' hout G Δ hinv ho hty hgI qs hopen
   subst hout
@@ -202,7 +205,7 @@ theorem binder_locals_loop_ok :
     · exact ⟨G, [], QuotePost.refl hinv ho, hgI, fun _ h => h, by simpa using hopen,
         fun _ hq => (by cases hq),
         ⟨ty, .nil, fun F _ hL hR => ⟨trivial, by rw [addQs_nil]; exact hR, by rw [addQs_nil]; exact hL⟩⟩,
-        (by simp; omega)⟩
+        (by simp; omega), fun r _ => by cases r <;> trivial⟩
     · cases hso
   | some _ =>
     obtain ⟨hlt, hs1, he1⟩ : iter.start.val < iter.«end».val ∧ iter1.start.val = iter.start.val + 1 ∧
@@ -219,7 +222,7 @@ theorem binder_locals_loop_ok :
       obtain ⟨G1, hq1, hck, hcell, hwc, hsc1⟩ := checker_pi_ok hinv ho hty hpi
       have hstep : PiStep (engineWorld ck.en) G1.locals Δ (termCell c.en.t.scope) ty binder :=
         PiStep.of_cert (ho.cell hty) hwc
-          fun _ _ hc => checker_pi_literal hc hpi
+          fun _ _ hc => (checker_pi_literal hc hpi).1
       obtain ⟨rbd, hrbd⟩ := hq1.outer.decodes (termCell_some_lt hq1.outer.store.terms.store.packed hcell)
       obtain ⟨ra, rb, rfl, hra, hrb⟩ := raw_inv hcell hrbd
       obtain ⟨⟨a1, ckU⟩, hun, h⟩ := bind_eq_ok h
@@ -262,7 +265,7 @@ theorem binder_locals_loop_ok :
           omega
         obtain ⟨n1, hn1⟩ := rtd_cell hr3
         have hq23 := hq2'.trans hq3
-        obtain ⟨G', qs', hqR, hgR, hstabR, hrunR, hfresh, ⟨e', hpeel, hscR⟩, hlenR⟩ :=
+        obtain ⟨G', qs', hqR, hgR, hstabR, hrunR, hfresh, ⟨e', hpeel, hscR⟩, hlenR, litR⟩ :=
           ih _ _ _ _ _ h vs ck' rfl G2 Δ hq3.inv hq3.outer (termCell_some_lt hq3.outer.store.terms.store.packed hn1)
             (hgg.of_eq hg2' hq23.xN hq23.xL) _ hrun1
         have hqK := hq23.trans hqR
@@ -270,7 +273,7 @@ theorem binder_locals_loop_ok :
         refine ⟨G', (x, ra1) :: qs', hq13.trans hqR, hgR, fun g0 hg0 => ?_, by simpa using hrunR,
           fun q hq => ?_,
           ⟨e', .cons (hstep.mono hqK.wx hqK.ghost.locals (hq1.xN.trans hqK.xN)) (hqK.xN.cells _ _ hcell)
-            (hra.mono hqK.xN.cells) ⟨g, hgK, hUn⟩ (hrb.mono hqK.xN.cells) (hr3.mono hqR.xN.cells) hpeel, fun F nativeAuthorizedFrame hL hR => ?_⟩, ?_⟩
+            (hra.mono hqK.xN.cells) ⟨g, hgK, hUn⟩ (hrb.mono hqK.xN.cells) (hr3.mono hqR.xN.cells) hpeel, fun F nativeAuthorizedFrame hL hR => ?_⟩, ?_, ?_⟩
         rotate_left 2
         · -- the opened domain mentions the allowed locals, the instantiated body also the new local
           have hpi := (hsc1 F nativeAuthorizedFrame hL hR).of_raw hrbd
@@ -298,6 +301,17 @@ theorem binder_locals_loop_ok :
           exact hLe
         · rw [List.length_cons, hlenR, hs1, he1]
           omega
+        · intro r hr
+          cases r <;> try trivial
+          cases hr with
+          | pi node hA hB =>
+            obtain ⟨he, heq⟩ := checker_pi_literal node hpi
+            subst binder ck
+            cases Option.some.inj (hcell.symm.trans node)
+            cases hrb.functional hB
+            refine ⟨hxlen', ?_⟩
+            have rest := litR _ hr3
+            simpa only [hloc2', List.length_append, List.length_singleton] using rest
         · rw [hsome g0 (by rw [hck]; exact hg0)] at hgK
           exact hgK
         rcases List.mem_cons.mp hq with rfl | hq
@@ -432,7 +446,7 @@ theorem instantiate_pis_loop_ok :
       have hq12 := hq1.trans hq2
       have hstep : PiStep (engineWorld ck.en) G1.locals Δ (termCell c.en.t.scope) ty binder :=
         PiStep.of_cert (ho.cell hty) hwc
-          fun _ _ hc => checker_pi_literal hc hpi
+          fun _ _ hc => (checker_pi_literal hc hpi).1
       refine ⟨G', hq12.trans hqR, by rw [hgR]; change ck.gadgets = c.gadgets; rw [hck], htyR,
         .cons (hstep.mono hqK.wx hqK.ghost.locals (hq1.xN.trans hqK.xN)) (hqK.xN.cells _ _ hcell) (hrb.mono hqK.xN.cells)
           (hr2.mono hqR.xN.cells) hinst, fun F nativeAuthorizedFrame hL hR hps => ?_⟩
@@ -492,7 +506,7 @@ theorem index_locals_loop_ok :
       subst n
       have hstep : PiStep (engineWorld ck.en) G1.locals Δ (termCell c.en.t.scope) ty w :=
         PiStep.of_cert (ho.cell hty) hwc
-          fun _ _ hc => checker_whnf_pi hc hw
+          fun _ _ hc => (checker_whnf_pi hc hw).1
       obtain ⟨ra, rb, rfl, hra, hrb⟩ := raw_inv hcell hrbd
       obtain ⟨⟨a1, ckU⟩, hun, hs⟩ := bind_eq_ok hs
       simp only [Aeneas.Std.uncurry_apply_pair] at hs
@@ -1491,19 +1505,5 @@ theorem ctor_fields_ok {G : Ghost} {Δ : Ctx} {ck ck' : check.Checker} {c : indu
       obtain ⟨added, hadd⟩ := this
       have : ck.en.locals.val.length ≤ ck1.en.locals.val.length := by rw [hadd]; simp
       omega
-#print axioms checker_pi_ok
-#print axioms binder_locals_loop_ok
-#print axioms scope_write_post
-#print axioms apps_post
-#print axioms constant_post
-#print axioms instantiate_pis_loop_ok
-#print axioms index_locals_loop_ok
-#print axioms motive_info_ok
-#print axioms motive_infos_loop_ok
-#print axioms tele_params_loop_ok
-#print axioms tele_fields_loop_ok
-#print axioms ctor_fields_ok
-#print axioms rec_tail_loop_ok
-#print axioms rec_field_tele_loop_ok
 
 end Layered.Check

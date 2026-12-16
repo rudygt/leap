@@ -14,6 +14,5 @@ theorem kernel_consistent : Leap.EndStatement.KernelConsistentStmt := by
   have hms := Metalean.model_sound (hD.2.1 h hh).2.1 m
   exact ⟨hms.1, hms.2.1⟩
 
-#print axioms kernel_consistent
 
 end Layered.Check

@@ -36,7 +36,6 @@ import Layered.Check.GenerateInnerOk
 import Layered.Check.GenerateNested
 import Layered.Check.InductiveBridge
 import Layered.Check.InductiveClosed
-import Layered.Check.InductiveDeclareEntry
 import Layered.Check.InductiveObligations
 import Layered.Check.InductiveEndToEnd
 import Layered.Check.InductiveSoundness
@@ -52,7 +51,6 @@ import Layered.Check.NativeMatches
 import Layered.Check.NativeVerdicts
 import Layered.Check.NdjsonBuilders
 import Layered.Check.NdjsonDeps
-import Layered.Check.NdjsonInductive
 import Layered.Check.NdjsonRecords
 import Layered.Check.NdjsonTables
 import Layered.Check.NestedRestoreBasics

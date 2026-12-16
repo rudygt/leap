@@ -96,6 +96,7 @@ pub(crate) fn supervise(args: &[String]) -> i32 {
         lanes::run(inputs, targets, set, layout, out, lanes)
     } else {
         drop((set, layout));
+        crate::elab::return_freed_memory();
         supervise_worker(args, out)
     }
 }

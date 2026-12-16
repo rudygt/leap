@@ -188,7 +188,6 @@ theorem generate_phase1 {inp : parse.Input} {inds : Slice inductive.Ind} {ctors 
   · rw [hrf] at hrec
     exact has_recursive_ctor_false hq1.outer.store.terms.store
       (fun c hc => (hokI.terms.decodes c.d.ty (hctys c hc)).imp fun raw hr => hr.mono hxN1.cells) hrec
-#print axioms generate_phase1
 
 /-- Transport a store's invariant along a world extension while replacing its verdict map, given that
 map's authorization in the target world. The transport passes through the cleared map, which every

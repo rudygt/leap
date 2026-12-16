@@ -108,7 +108,6 @@ theorem ctor_base_read {L : LogicalWorld} {np : Nat} {Pc : Metalean.Ctx L.ζ L.p
   rw [subst_emb_eq_rename (Tele.le ΔM), subst_emb_eq_rename (Tele.le ΔM)] at hs
   exact hs
 
-#print axioms ctor_base_read
 
 theorem exprRecast_trans {ζ : Sigs} {ℓ n n' n'' : Nat} (h : n = n') (h' : n' = n'') (e : Expr ζ ℓ n) :
     exprRecast rfl h' (exprRecast rfl h e) = exprRecast rfl (h.trans h') e := by
@@ -173,7 +172,6 @@ theorem minor_fields_read {L : LogicalWorld} {gs : Option inductive.Gadgets}
   rw [exprRecast_trans] at ht'
   exact ⟨ΔF, t', hbF, hbind, hok, hmbq, hctx, ht', cEnd, hcR, hcD, hcP⟩
 
-#print axioms minor_fields_read
 
 /-- Convertible family types of the same family have convertible indices. -/
 theorem typeEq_ind_inj {ζ : Sigs} {E : Env ζ} (hE : EnvWF E) {ℓ n : Nat} {Γ : Metalean.Ctx ζ ℓ 0 n}
@@ -187,6 +185,5 @@ theorem typeEq_ind_inj {ζ : Sigs} {E : Env ζ} (hE : EnvWF E) {ℓ n : Nat} {Γ
   obtain ⟨hls, -, his⟩ := Defeq.ind_inj hE hΓ hd'
   exact ⟨hls, his⟩
 
-#print axioms typeEq_ind_inj
 
 end Layered.Check

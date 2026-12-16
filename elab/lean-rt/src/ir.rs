@@ -331,133 +331,244 @@ fn packed_slice(table: u16, offset: u32) -> &'static [u8] {
     &PACKED_TABLES[table as usize].get().expect("packed signatures table")[offset as usize..]
 }
 
+type PackedKey = (u16, u32, usize);
+
+thread_local! {
+    static LOCAL_PACKED_DECODED: std::cell::RefCell<rustc_hash::FxHashMap<PackedKey, &'static DeclHead>> =
+        std::cell::RefCell::new(Default::default());
+}
+
+fn decode_packed_head(decl: Ref<'static>, table: u16, offset: u32) -> &'static DeclHead {
+    let key = (table, offset, decl.addr());
+    if let Some(hit) = LOCAL_PACKED_DECODED.with(|m| m.borrow().get(&key).copied()) {
+        return hit;
+    }
+    let d: Ref<'static, lean::IrDecl> = decl.downcast().expect("IR decl");
+    crate::learned::note_decoded(d);
+    let hit: &'static DeclHead = Box::leak(Box::new(DeclHead::unpack(packed_slice(table, offset), decl)));
+    LOCAL_PACKED_DECODED.with(|m| { m.borrow_mut().insert(key, hit); });
+    hit
+}
+
 #[derive(Clone)]
-enum HeadSource {
+enum BoxedHeadSource {
     Given,
     Held(Obj<lean::IrDecl>),
     Image(Ref<'static, lean::IrDecl>),
+}
+
+#[derive(Clone)]
+struct BoxedHead {
+    source: BoxedHeadSource,
+    decoded: std::sync::OnceLock<std::sync::Arc<DeclHead>>,
+}
+
+impl BoxedHead {
+    fn decode_uncached(&self) -> DeclHead {
+        match &self.source {
+            BoxedHeadSource::Image(d) => decode_lasting(*d),
+            BoxedHeadSource::Held(d) => decode_head(d.borrow()),
+            BoxedHeadSource::Given => unreachable!("a given head is always decoded"),
+        }
+    }
+
+    fn source(&self) -> Option<Ref<'_, lean::IrDecl>> {
+        match &self.source {
+            BoxedHeadSource::Given => None,
+            BoxedHeadSource::Held(d) => Some(d.borrow()),
+            BoxedHeadSource::Image(d) => Some(*d),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum HeadRepr {
+    /// Packed image signature stored inline in 16 bytes; decoded lazily into `PACKED_DECODED`.
     Packed { decl: Ref<'static>, offset: u32, table: u16 },
+    /// Heap-backed signature for non-packed declarations or ones modified through `DerefMut`.
+    Boxed(Box<BoxedHead>),
 }
 
 /// A declaration signature decoded on first use. Imported declarations stay in their image;
 /// generated declarations retain their source object while the interpreter can call them.
 #[derive(Clone)]
 pub struct Head {
-    source: HeadSource,
-    decoded: std::sync::OnceLock<std::sync::Arc<DeclHead>>,
+    repr: HeadRepr,
 }
+
+const _: () = assert!(std::mem::size_of::<Head>() <= 16);
+const _: () = assert!(std::mem::size_of::<Option<Head>>() <= 16);
 
 impl Head {
     pub fn new(source: Obj<lean::IrDecl>) -> Self {
-        Self { source: HeadSource::Held(source), decoded: Default::default() }
+        Self { repr: HeadRepr::Boxed(Box::new(BoxedHead { source: BoxedHeadSource::Held(source), decoded: Default::default() })) }
     }
 
     /// A validated declaration in a compacted image, which owns it for the process lifetime.
     pub(crate) fn from_image(source: Ref<'static, lean::IrDecl>) -> Self {
-        Self { source: HeadSource::Image(source), decoded: Default::default() }
+        Self { repr: HeadRepr::Boxed(Box::new(BoxedHead { source: BoxedHeadSource::Image(source), decoded: Default::default() })) }
     }
 
     /// [`Head::from_image`] with the declaration's signature packed in `table` at `offset`, so
     /// that restoring and decoding its signature reads no page of the image.
     pub(crate) fn from_image_packed(source: Ref<'static>, table: u16, offset: u32) -> Self {
-        Self { source: HeadSource::Packed { decl: source, offset, table }, decoded: Default::default() }
+        Self { repr: HeadRepr::Packed { decl: source, offset, table } }
     }
 
+    #[inline]
     pub fn is_extern(&self) -> bool {
-        if let Some(h) = self.decoded.get() {
-            return h.ext.is_some();
+        match &self.repr {
+            HeadRepr::Packed { table, offset, .. } => packed_slice(*table, *offset)[0] != 0,
+            HeadRepr::Boxed(b) => {
+                if let Some(h) = b.decoded.get() {
+                    return h.ext.is_some();
+                }
+                match &b.source {
+                    BoxedHeadSource::Given => false,
+                    BoxedHeadSource::Held(d) => d.borrow().tag() != 0,
+                    BoxedHeadSource::Image(d) => d.tag() != 0,
+                }
+            }
         }
-        match &self.source {
-            HeadSource::Given => false,
-            HeadSource::Held(d) => d.borrow().tag() != 0,
-            HeadSource::Packed { table, offset, .. } => packed_slice(*table, *offset)[0] != 0,
-            HeadSource::Image(d) => d.tag() != 0,
+    }
+
+    #[inline]
+    pub fn params_len(&self) -> usize {
+        match &self.repr {
+            HeadRepr::Packed { table, offset, .. } => {
+                let s = packed_slice(*table, *offset);
+                u16::from_le_bytes([s[2], s[3]]) as usize
+            }
+            HeadRepr::Boxed(_) => self.params.len(),
+        }
+    }
+
+    #[inline]
+    pub fn params_is_empty(&self) -> bool {
+        self.params_len() == 0
+    }
+
+    #[inline]
+    pub fn ret_is_obj(&self) -> bool {
+        match &self.repr {
+            HeadRepr::Packed { table, offset, .. } => ty_of_code(packed_slice(*table, *offset)[1]).is_obj(),
+            HeadRepr::Boxed(_) => self.ret.is_obj(),
         }
     }
 
     /// The declaration object the signature is decoded from, or `None` for one given decoded.
     pub fn source(&self) -> Option<Ref<'_, lean::IrDecl>> {
-        match &self.source {
-            HeadSource::Given => None,
-            HeadSource::Held(d) => Some(d.borrow()),
-            HeadSource::Image(d) => Some(*d),
-            HeadSource::Packed { decl, .. } => Some(decl.downcast().expect("IR decl")),
+        match &self.repr {
+            HeadRepr::Packed { decl, .. } => Some(decl.downcast().expect("IR decl")),
+            HeadRepr::Boxed(b) => b.source(),
         }
     }
 
     /// The address of [`Head::source`], or `0` for one given decoded (without faulting packed image pages).
     pub fn source_addr(&self) -> usize {
-        match &self.source {
-            HeadSource::Given => 0,
-            HeadSource::Held(d) => d.borrow().addr(),
-            HeadSource::Image(d) => d.addr(),
-            HeadSource::Packed { decl, .. } => decl.addr(),
+        match &self.repr {
+            HeadRepr::Packed { decl, .. } => decl.addr(),
+            HeadRepr::Boxed(b) => match &b.source {
+                BoxedHeadSource::Given => 0,
+                BoxedHeadSource::Held(d) => d.borrow().addr(),
+                BoxedHeadSource::Image(d) => d.addr(),
+            },
         }
     }
 
     /// Make the declaration backing this signature safe to decode from another runtime.
     pub(crate) fn mark_shared(&self) {
-        match &self.source {
-            HeadSource::Held(d) => d.mark_mt(),
-            HeadSource::Given => {
-                let decoded = self.decoded.get().expect("a decoded signature");
-                decoded.name().mark_mt();
-                if let Some(body) = decoded.body() { body.mark_mt(); }
+        if let HeadRepr::Boxed(b) = &self.repr {
+            match &b.source {
+                BoxedHeadSource::Held(d) => d.mark_mt(),
+                BoxedHeadSource::Given => {
+                    let decoded = b.decoded.get().expect("a decoded signature");
+                    decoded.name().mark_mt();
+                    if let Some(body) = decoded.body() { body.mark_mt(); }
+                }
+                BoxedHeadSource::Image(_) => {}
             }
-            HeadSource::Image(_) | HeadSource::Packed { .. } => {}
         }
     }
 
     pub(crate) fn needs_sharing(&self) -> bool {
-        matches!(self.source, HeadSource::Held(_) | HeadSource::Given)
-    }
-
-    /// Decode the signature without storing it in `self.decoded`.
-    fn decode_uncached(&self) -> DeclHead {
-        match &self.source {
-            HeadSource::Packed { decl, offset, table } => DeclHead::unpack(packed_slice(*table, *offset), *decl),
-            HeadSource::Image(d) => decode_lasting(*d),
-            HeadSource::Held(d) => decode_head(d.borrow()),
-            HeadSource::Given => unreachable!("a given head is always decoded"),
-        }
+        matches!(&self.repr, HeadRepr::Boxed(b) if matches!(b.source, BoxedHeadSource::Held(_) | BoxedHeadSource::Given))
     }
 
     /// Pack this signature into `out` without retaining a decoded `DeclHead` on `self`.
     pub(crate) fn pack_uncached(&self, out: &mut Vec<u8>) {
-        if let Some(h) = self.decoded.get() {
-            h.pack(out);
-        } else {
-            self.decode_uncached().pack(out);
+        match &self.repr {
+            HeadRepr::Packed { decl, offset, table } => {
+                DeclHead::unpack(packed_slice(*table, *offset), *decl).pack(out);
+            }
+            HeadRepr::Boxed(b) => {
+                if let Some(h) = b.decoded.get() {
+                    h.pack(out);
+                } else {
+                    b.decode_uncached().pack(out);
+                }
+            }
         }
     }
 
     pub fn extern_symbols(&self) -> Option<&[String]> {
         if self.is_extern() { self.ext.as_deref() } else { None }
     }
+
+    #[cfg(test)]
+    fn cached_decoded(&self) -> Option<&DeclHead> {
+        match &self.repr {
+            HeadRepr::Packed { decl, offset, table } => {
+                LOCAL_PACKED_DECODED.with(|m| m.borrow().get(&(*table, *offset, decl.addr())).copied())
+            }
+            HeadRepr::Boxed(b) => b.decoded.get().map(|h| &**h),
+        }
+    }
 }
 
 impl From<DeclHead> for Head {
     fn from(head: DeclHead) -> Self {
-        Self { source: HeadSource::Given, decoded: std::sync::OnceLock::from(std::sync::Arc::new(head)) }
+        Self {
+            repr: HeadRepr::Boxed(Box::new(BoxedHead {
+                source: BoxedHeadSource::Given,
+                decoded: std::sync::OnceLock::from(std::sync::Arc::new(head)),
+            })),
+        }
     }
 }
 
 impl std::ops::Deref for Head {
     type Target = DeclHead;
     fn deref(&self) -> &DeclHead {
-        self.decoded.get_or_init(|| {
-            if let Some(d) = self.source() {
-                crate::learned::note_decoded(d);
-            }
-            std::sync::Arc::new(self.decode_uncached())
-        })
+        match &self.repr {
+            HeadRepr::Packed { decl, offset, table } => decode_packed_head(*decl, *table, *offset),
+            HeadRepr::Boxed(b) => b.decoded.get_or_init(|| {
+                if let Some(d) = b.source() {
+                    crate::learned::note_decoded(d);
+                }
+                std::sync::Arc::new(b.decode_uncached())
+            }),
+        }
     }
 }
 
 impl std::ops::DerefMut for Head {
     fn deref_mut(&mut self) -> &mut DeclHead {
-        let _ = std::ops::Deref::deref(self);
-        std::sync::Arc::make_mut(self.decoded.get_mut().expect("decoded signature"))
+        if let HeadRepr::Packed { decl, offset, table } = self.repr {
+            let decoded = decode_packed_head(decl, table, offset).clone();
+            self.repr = HeadRepr::Boxed(Box::new(BoxedHead {
+                source: BoxedHeadSource::Given,
+                decoded: std::sync::OnceLock::from(std::sync::Arc::new(decoded)),
+            }));
+        }
+        let HeadRepr::Boxed(b) = &mut self.repr else { unreachable!() };
+        if b.decoded.get().is_none() {
+            if let Some(d) = b.source() {
+                crate::learned::note_decoded(d);
+            }
+            let _ = b.decoded.set(std::sync::Arc::new(b.decode_uncached()));
+        }
+        std::sync::Arc::make_mut(b.decoded.get_mut().expect("decoded signature"))
     }
 }
 
@@ -784,6 +895,10 @@ mod tests {
             let head = Head::from_image_packed(dummy.erase(), table, 0);
             assert_eq!(head.source_addr(), dummy.addr());
             assert_eq!(head.is_extern(), ext.is_some());
+            assert_eq!(head.params_len(), params.len());
+            assert_eq!(head.params_is_empty(), params.is_empty());
+            assert_eq!(head.ret_is_obj(), ret.is_obj());
+            assert!(head.cached_decoded().is_none(), "fast packed accessors must not decode");
         }
     }
 
@@ -797,20 +912,20 @@ mod tests {
             Obj::<lean::IrDeclInfo>::new(Obj::none(), Obj::small(0), Obj::small(0)),
         );
         let mut head = Head::new(declaration);
-        assert!(head.decoded.get().is_none());
+        assert!(head.cached_decoded().is_none());
         assert!(!head.is_extern());
         assert!(head.extern_symbols().is_none());
-        assert!(head.decoded.get().is_none());
+        assert!(head.cached_decoded().is_none());
         let mut packed_uncached = Vec::new();
         head.pack_uncached(&mut packed_uncached);
-        assert!(head.decoded.get().is_none(), "pack_uncached must not populate decoded cache");
+        assert!(head.cached_decoded().is_none(), "pack_uncached must not populate decoded cache");
         assert!(head.params.is_empty());
         let mut packed_cached = Vec::new();
         head.pack(&mut packed_cached);
         assert_eq!(packed_uncached, packed_cached);
         assert_eq!(crate::name::to_string(head.name()), "Deferred.signature");
         assert!(head.ret.is_obj());
-        let decoded = &**head.decoded.get().unwrap() as *const DeclHead;
+        let decoded = head.cached_decoded().unwrap() as *const DeclHead;
         head.ret = Ty::Erased;
         assert_eq!(decoded, &*head as *const DeclHead);
         assert!(!head.ret.is_obj());

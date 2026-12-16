@@ -1398,34 +1398,5 @@ theorem admitted_auxIota_sound {ζ₀ : Sigs} {ι : IndSig} {E₀ : Env ζ₀} {
     (hB.auxIotaLhs_hasType a c hallow hΓ hps hms hmins hfds hrecFds)
     (hB.auxIotaRhs_hasType a c hallow hΓ hps hms hmins hfds hrecFds)
 
-#print axioms replays_infer_sort_sound
-#print axioms checker_defeq_sound
-#print axioms whnfCert_sound
-#print axioms whnf_or_cert_sound
-#print axioms stage1_rekind_infer_sort_sound
-#print axioms stage1_rekind_defeq_sound
-#print axioms stage1_rekind_whnfCert_sound
-#print axioms openTermNames_rekind_iff
-#print axioms openPairNames_rekind_iff
-#print axioms stage1_strengthen_infer_sort_sound
-#print axioms stage1_strengthen_defeq_sound
-#print axioms stage1_strengthen_whnfCert_sound
-#print axioms stage1_strengthen_infer_full_sound
-#print axioms stage1_strengthen_infer_term_sound
-#print axioms inductiveBlockWF_of_famAx
-#print axioms inductiveBlockWF_ordinary
-#print axioms envWF_snoc_inductive_of_famAx
-#print axioms famAxTarget_whnfCert_to_typeEqNoRec
-#print axioms famAx_whnfCert_to_typeEqNoRec
-#print axioms stage1_rekind_whnfCert_to_typeEqNoRec
-#print axioms subsingleton_of_checks
-#print axioms isStructure_of_checks
-#print axioms model_extend_inductive
-#print axioms admitted_ind_hasType
-#print axioms admitted_canonCtor_hasType
-#print axioms admitted_ctor_hasType
-#print axioms admitted_recr_hasType
-#print axioms admitted_iota_sound
-#print axioms admitted_auxIota_sound
 
 end Layered.Check

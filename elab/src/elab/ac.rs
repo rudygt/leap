@@ -372,7 +372,7 @@ impl<C: Core> Elab<C> {
             return kind(na) < kind(nb);
         }
         match (na, nb) {
-            (LNode::Param(x), LNode::Param(y)) => crate::level::name_lt(&st.names, x, y),
+            (LNode::Param(x), LNode::Param(y)) => crate::level::name_lt_root(&st.names, x, y),
             (LNode::MVar(x), LNode::MVar(y)) => x < y,
             (LNode::Succ(x), LNode::Succ(y)) => self.ac_level_lt(x, y),
             (LNode::Max(x1, y1), LNode::Max(x2, y2)) | (LNode::IMax(x1, y1), LNode::IMax(x2, y2)) => {
@@ -405,7 +405,7 @@ impl<C: Core> Elab<C> {
         if ka != kb {
             return ka < kb;
         }
-        let names = |me: &Self, x: Name, y: Name| crate::level::name_lt(&me.m.st_ref().names, x, y);
+        let names = |me: &Self, x: Name, y: Name| crate::level::name_lt_root(&me.m.st_ref().names, x, y);
         match (ea, eb) {
             (E::BVar(i), E::BVar(j)) => i < j,
             (E::FVar(i), E::FVar(j)) | (E::MVar(i), E::MVar(j)) => i < j,

@@ -21,9 +21,17 @@ export RUSTUP_TOOLCHAIN
 for tree in "$tmp/base" "$PWD"; do
   ln -sf leap-elab "$tree/elab/target/release/leap"
 done
-# Record the smoke result independently so a failure still gives the contributor measurements.
+# Record CLI smoke and early-cutoff results independently so a failure still gives the contributor measurements.
+smoke_ok=0
 if bash bench/leap-build/smoke.sh; then
-  touch "$out/smoke-passed"
+  smoke_ok=1
 fi
 python3 -B bench/gate/pr-performance.py "$tmp" "$out"
+cutoff_ok=0
+if bash bench/leap-build/early-cutoff.sh; then
+  cutoff_ok=1
+fi
+if [ "$smoke_ok" = 1 ] && [ "$cutoff_ok" = 1 ]; then
+  touch "$out/smoke-passed"
+fi
 test -f "$out/smoke-passed"

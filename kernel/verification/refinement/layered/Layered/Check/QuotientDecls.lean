@@ -289,47 +289,4 @@ theorem LiteralAdmission.grow_cells {a b : parse.Input} (hok : StoreOK a.t.u.lev
     · exact mem
   exact hsp nm hnm (hlit.memo u nm hma ⟨e, below', needs'⟩)
 
-/-! ### `quotient.declare` -/
-
-/-- `quotient::declare` (`quotient.rs:44-77`) keeps the declarations closed, the dependency marks closed and their
-literal support: the primitive's type is the canonical signature, which names only the declared prerequisites and has
-no literal; the interned prerequisite names keep every spelling; and the checks only grow the store. -/
-theorem quotient_declsClosed {inp out : parse.Input} {d : env.Decl} {kind : Str} {k : String}
-    {ctx : synthetic.Context} {rows : U32 → Option env.Decl}
-    (hnt : NameTablesOK inp.env) (hok : StoreOK inp.t.u.levels inp.t.scope) (hlw : LevelArenaWF inp.t.u.levels)
-    (hinst : InstOK inp.t) (henv : EnvOK inp.t inp.env ctx rows)
-    (hdc : DeclsClosed inp.t inp.env) (hdep : DepClosed inp) (hlit : LiteralAdmission inp)
-    (hroot : inp.root = false) (hk : d.kind = .Quot k) (hks : ∃ x, StdModel.strOfString k = Result.ok x)
-    (h : quotient.declare inp d kind = Result.ok (.Ok (), out)) :
-    DeclsClosed out.t out.env ∧ DepClosed out ∧ LiteralAdmission out := by
-  sorry
-
-/-! ### The unpacked name map -/
-
-theorem env_str_name_flat {ev ev' : env.Environment} {pre n : U32} {part : Str}
-    (h : env.Environment.str_name ev pre part = Result.ok (n, ev')) : ev'.name_map.flat = ev.name_map.flat := by
-  exact (str_name_flat h).2
-
-theorem name_loop_flat (s : Str) (bytes : Slice U8) :
-    ∀ (ev : env.Environment) (n : U32) (start i : Usize) (out : U32 × env.Environment),
-      NameTablesOK ev → ev.compact_name_intern = none → env.Environment.name_loop s ev bytes n start i = Result.ok out →
-      out.2.name_map.flat = ev.name_map.flat := by
-  partial_induct env.Environment.name_loop
-  intro loop ih ev n start i out hnt hc h
-  unwind h
-  all_goals first
-    | (cases Result.ok_injective h; rfl)
-    | exact ih _ _ _ _ _ hnt hc h
-    | exact (ih _ _ _ _ _ (NameStep.of_str hnt hc ‹env.Environment.str_name _ _ _ = Result.ok _›).2.2.1
-          (str_name_compact hc ‹env.Environment.str_name _ _ _ = Result.ok _›) h).trans
-        (env_str_name_flat ‹env.Environment.str_name _ _ _ = Result.ok _›)
-
-theorem env_name_flat {ev ev' : env.Environment} {s : Str} {n : U32} (hnt : NameTablesOK ev)
-    (hc : ev.compact_name_intern = none)
-    (h : env.Environment.name ev s = Result.ok (n, ev')) : ev'.name_map.flat = ev.name_map.flat := by
-  unfold env.Environment.name at h
-  unwind h
-  · exact name_loop_flat s _ ev 0#u32 0#usize 0#usize (n, ev') hnt hc h
-  · cases Result.ok_injective h; rfl
-
 end Layered.Check

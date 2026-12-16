@@ -302,8 +302,5 @@ theorem check_ind_metadata_sound {inds : Slice inductive.Ind} {np : Usize} {ps n
   intro i hi
   exact loop _ _ h rfl i (by simpa [sliceRest] using hi)
 
-#print axioms reserve_names_sound
-#print axioms check_recursor_names_sound
-#print axioms check_ind_metadata_sound
 
 end Layered.Check

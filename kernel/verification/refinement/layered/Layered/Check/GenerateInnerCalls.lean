@@ -375,6 +375,5 @@ theorem check_computation_rules_frame {inp out : parse.Input} {checks checks' : 
   obtain ⟨it, _, run⟩ := bind_eq_ok run
   exact check_computation_rules_loop_frame it inp checks _ run
 
-#print axioms check_computation_rules_frame
 
 end Layered.Check

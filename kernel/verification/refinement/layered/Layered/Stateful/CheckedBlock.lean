@@ -485,7 +485,7 @@ private theorem LoweredBlock.ctors_identity {s₀ s : parse.Input} {block : decl
     (lowered : LoweredBlock s₀ block inds ctors0 ctors header s) : ∀ c ∈ ctors.val, c.d.identity = none := by
   intro c hc
   have hc0 : c ∈ ctors0.val := ordered_ctors_mem lowered.ordered c hc
-  obtain ⟨p, -, hsub⟩ := forall₂_exists_left lowered.submitted c hc0
+  obtain ⟨p, -, hsub⟩ := forall₂_mem_right_mem lowered.submitted c hc0
   exact (signature_into_decl_ok hsub.1).2.2.2.2.2.2.1
 
 /-- m3-inductive §1.8: every lowered constructor's field count fits in `U32` (so `≤ 2 ^ 32`), from
@@ -495,7 +495,7 @@ private theorem LoweredBlock.ctors_fields {s₀ s : parse.Input} {block : declar
     (lowered : LoweredBlock s₀ block inds ctors0 ctors header s) : ∀ c ∈ ctors.val, c.fields.val ≤ 2 ^ 32 := by
   intro c hc
   have hc0 : c ∈ ctors0.val := ordered_ctors_mem lowered.ordered c hc
-  obtain ⟨p, -, hsub⟩ := forall₂_exists_left lowered.submitted c hc0
+  obtain ⟨p, -, hsub⟩ := forall₂_mem_right_mem lowered.submitted c hc0
   rw [hsub.2.2.2.2]
   exact Nat.le_of_lt p.2.2.fields.hBounds
 

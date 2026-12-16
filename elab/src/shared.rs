@@ -290,7 +290,7 @@ impl<K: Clone + Eq + std::hash::Hash, V: Clone> LayeredMap<K, V> {
     pub fn reserve_imported(&mut self) {
         assert!(self.changes.is_empty());
         let base = Rc::get_mut(&mut self.base).expect("unshared imported metadata");
-        base.reserve(base.len());
+        base.reserve(base.len() / 4);
     }
 
     /// Freeze `base` for a forked lane so writes go into `changes` without touching inherited zygote pages.

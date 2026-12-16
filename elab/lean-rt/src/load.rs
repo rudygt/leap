@@ -5,7 +5,7 @@ use crate::images::Images;
 use crate::interp::{Host, Rt, SharedImports};
 use crate::name::to_string as name_to_string;
 mod directory;
-pub(crate) use directory::FunctionIndex;
+pub(crate) use directory::{FunctionIndex, MappedRows};
 use crate::obj::*;
 use crate::region;
 use crate::views as lean;

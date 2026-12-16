@@ -2251,7 +2251,6 @@ theorem rollback_fields {s s' : parse.Input} {cp : parse.transaction.Checkpoint}
     refine ⟨_, self3, hrc, ?_⟩
     rw [(refresh_context_progress hrc).1]
 
-#print axioms rollback_fields
 
 /-- A prefix of `b`'s arenas is a prefix of any store with `b`'s arena values. Each field rewrites with `he`'s or
 `hl`'s equation. -/
@@ -2261,7 +2260,6 @@ theorem TermsPrefix.of_arenasEq {a b c : term.Terms} (h : TermsPrefix a b) (he :
     by rw [he.level_args]; exact h.level_args, by rw [he.wide_masks]; exact h.wide_masks,
     by rw [he.nats]; exact h.nats, by rw [he.strs]; exact h.strs, by rw [hl]; exact h.levels⟩
 
-#print axioms TermsPrefix.of_arenasEq
 
 /-- After `rollback` to the innermost mark `m`, the terms are `m.inpC`'s: well formed, naming only `m.inpC`'s
 names, with `m.inpC`'s arena values.

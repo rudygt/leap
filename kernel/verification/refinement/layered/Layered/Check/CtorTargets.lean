@@ -540,6 +540,5 @@ theorem ctorTarget_idxWF {rows : U32 → Option env.Decl} {W : World} {g : GenCo
     rw [← hti i (by omega)]
     exact hT
 
-#print axioms ctorTarget_idxWF
 
 end Layered.Check

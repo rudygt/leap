@@ -62,7 +62,16 @@ mkdir -p "$home/toolchains/$lean" "$home/bin"
 rm -rf "$dir.tmp"
 mkdir "$dir.tmp"
 tar -C "$dir.tmp" -xzf "$tmp/$name.tar.gz"
-rm -rf "$dir"
+# Reinstalling a tag replaces the executable and the artifacts its commands open lazily.
+if [ -d "$dir" ]; then
+  (
+    if ! flock -xn 9; then
+      rm -rf "$dir.tmp"
+      fail "$dir is in use; retry after its commands finish"
+    fi
+    rm -rf "$dir"
+  ) 9< "$dir"
+fi
 mv "$dir.tmp/$name" "$dir"
 rmdir "$dir.tmp"
 # current is the newest line installed: it moves to this release unless that is of an older Lean version.

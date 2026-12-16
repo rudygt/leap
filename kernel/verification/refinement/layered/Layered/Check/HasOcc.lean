@@ -317,6 +317,5 @@ theorem has_occ_false {t : term.Terms} {ev : env.Environment} {e : U32}
     obtain rfl := List.mem_singleton.mp hx
     exact ⟨raw, hr⟩) (List.mem_singleton_self e) hr
 
-#print axioms has_occ_false
 
 end Layered.Check

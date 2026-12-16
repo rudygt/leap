@@ -493,4 +493,8 @@ theorem checker_bind_ok {ck ck' : check.Checker} {vars : Slice U32} {body r : U3
     obtain ⟨hok1, hx1, hu1, hr1⟩ := bind_loop1_ok _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hl1 rfl hok xs hfor rb hrb
     exact ⟨t, rfl, hok1, hx1, hu1, hr1⟩
 
+/-- An error result is not an ok result. -/
+theorem err_ne_ok {α β : Type} {e : β} {x : α} : (core.result.Result.Err e : core.result.Result α β) ≠ .Ok x :=
+  fun h => by cases h
+
 end Layered.Check

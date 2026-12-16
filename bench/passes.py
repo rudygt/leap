@@ -64,6 +64,10 @@ def passes(out):
         ok = not (smoke / 'smoke.report').exists()
         items |= {'leap-build smoke'} if ok else set()
         heads.append(f'leap-build: the smoke {"passes" if ok else "fails"}')
+        if (smoke / 'early-cutoff.log').exists() or (smoke / 'early-cutoff.report').exists():
+            ec_ok = not (smoke / 'early-cutoff.report').exists()
+            items |= {'leap-build early-cutoff'} if ec_ok else set()
+            heads.append(f'leap-build early-cutoff: {"passes" if ec_ok else "fails"}')
     regressions = lean_regressions(out)
     if regressions:
         passed = {f'leap-build {name}' for name, code in regressions.items() if code == 0}

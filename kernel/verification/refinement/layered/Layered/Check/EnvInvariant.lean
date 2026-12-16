@@ -220,15 +220,6 @@ structure DeclsClosed (t : term.Terms) (ev : env.Environment) : Prop where
     NodeBelow (termCell t.scope) root e → termCell t.scope e.val = some (.Str x) →
     ∀ nm ∈ strLitNames, Spelled ev nm
 
-/-- The declarations have the same term and literal dependencies after a verifier restores the cells. -/
-theorem DeclsClosed.of_cells {t t' : term.Terms} {ev : env.Environment}
-    (h : DeclsClosed t ev) (hn : termCell t'.scope = termCell t.scope) : DeclsClosed t' ev where
-  partialShape := h.partialShape
-  consts := by simpa only [hn] using h.consts
-  blockMeta := h.blockMeta
-  nat := by simpa only [hn] using h.nat
-  str := by simpa only [hn] using h.str
-
 /-- The cached context is the earlier one or has a generation above the earlier counter, and the counter only
 grows. -/
 def ContextProgress (a b : parse.Input) : Prop :=

@@ -140,8 +140,5 @@ theorem rawTermDenotes_shrink (hagree : ∀ i, i < N → nodes₁ i = nodes₀ i
 
 end
 
-#print axioms exprDenotes_shrink
-#print axioms exprProjTeleOK_shrink
-#print axioms rawTermDenotes_shrink
 
 end Layered.Check

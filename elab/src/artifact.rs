@@ -312,7 +312,7 @@ pub struct Artifact {
 
 /// Where an artifact's manifest begins, where its header and directory end, and its directory: read once, so that a
 /// reader that keeps it maps the artifact again without reading its header ([`Artifact::remap`]).
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Directory {
     manifest_at: usize,
     header_len: usize,

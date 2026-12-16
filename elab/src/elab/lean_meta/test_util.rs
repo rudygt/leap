@@ -18,7 +18,7 @@ pub(super) fn force_ir<H: Host>(rt: &mut Rt<H>, f: u32) {
 
 /// Call `native` as the implementation of `f` on `args`, returning an owned object, restoring `f`'s kind afterwards.
 pub(super) fn call_prim_obj<H: Host>(rt: &mut Rt<H>, f: u32, native: Typed<H>, args: Vec<Value>) -> Obj {
-    let prev_kind = std::mem::replace(&mut rt.fns[f as usize].kind, Kind::Prim(native.imp, Own::Typed(native.sig)));
+    let prev_kind = std::mem::replace(&mut rt.fns[f as usize].kind, Kind::prim(native.imp, Own::Typed(native.sig)));
     let prev_host = std::mem::replace(&mut rt.fns[f as usize].host, true);
     let out = rt.call_values(f, args).unwrap();
     rt.fns[f as usize].kind = prev_kind;
@@ -28,7 +28,7 @@ pub(super) fn call_prim_obj<H: Host>(rt: &mut Rt<H>, f: u32, native: Typed<H>, a
 
 /// Call `native` as the implementation of `f` on `args`, returning a scalar word, restoring `f`'s kind afterwards.
 pub(super) fn call_prim_scalar<H: Host>(rt: &mut Rt<H>, f: u32, native: Typed<H>, args: Vec<Value>) -> u64 {
-    let prev_kind = std::mem::replace(&mut rt.fns[f as usize].kind, Kind::Prim(native.imp, Own::Typed(native.sig)));
+    let prev_kind = std::mem::replace(&mut rt.fns[f as usize].kind, Kind::prim(native.imp, Own::Typed(native.sig)));
     let prev_host = std::mem::replace(&mut rt.fns[f as usize].host, true);
     let out = rt.call_values_scalar(f, args).unwrap();
     rt.fns[f as usize].kind = prev_kind;

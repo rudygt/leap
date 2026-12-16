@@ -94,7 +94,6 @@ theorem engineWorld_matches {en : nbe.Engine} {rows : U32 → Option env.Decl}
     WorldMatches (engineWorld en) en :=
   engineWorld_matches_with_authorization hok hlw hnb hdm hE hK _ hNat
 
-#print axioms engineWorld_matches
 
 /-- Engine construction reads its packed and extra overlays from the frozen store it is given and its
 declaration metadata from the environment's checking cache, and keeps native entries exactly on a

@@ -1038,7 +1038,6 @@ world and local frame, given that its universe levels use only the frame's param
 theorem quote_sound : QuoteSoundSpec rows nbe.Engine.quote := by
   exact Proof.Quote.quote.eq_functions ▸ (quote_sound_contract).quote
 
-#print axioms quote_sound
 
 /-! ### Reduction -/
 
@@ -1163,7 +1162,6 @@ theorem reduce_sound {G : Ghost} {Δ : Ctx} {ck ck' : check.Checker} {e w : U32}
               (by rw [hp2.sameD, hp1.sameD]; exact hfr0) B hRepB ⟨_, (hEqB _ (hEqA' _ hT0).right).right⟩
             exact readsBack_trans hRB fun T' h => (hEqA' T' h).trans (hEqB T' (hEqA' T' h).right)
 
-#print axioms reduce_sound
 
 /-! ### Inference -/
 
@@ -1259,6 +1257,5 @@ theorem infer_sound {G : Ghost} {Δ : Ctx} {ck ck' : check.Checker} {e w : U32}
       exact ⟨e', T', hd, hp, hty, halt, hm3 g w rfl W T Δ' L hX hT hO hLq hps hu hlev Γ ρ Ξ φ sub
         (by rw [hp1.sameD]; exact hfr0) T' hRepT ⟨_, hTs⟩⟩
 
-#print axioms infer_sound
 
 end Layered.Check

@@ -16,7 +16,11 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 home=$work/home
 mkdir -p "$home/.cache/leap/toolchains" "$work/shims" "$work/ws"
-ln -s "$root/toolchain" "$home/.cache/leap/toolchains/$toolchain"
+# Two installation paths with identical content. The first is disposable, including its
+# toolchain directory, while the workspace and every user cache survive the upgrade.
+old=$work/old
+cp -al "$root" "$old"
+ln -s "$old/toolchain" "$home/.cache/leap/toolchains/$toolchain"
 # Ambient Rust and LLVM tools: each records its call and fails, so that the build uses the release's own or fails.
 for tool in rustc cargo rustup opt llc rust-lld ld.lld lld llvm-config; do
   printf '#!/bin/sh\necho "%s $*" >> %q\nexit 127\n' "$tool" "$work/ambient" > "$work/shims/$tool"
@@ -52,7 +56,7 @@ import Tiny
 EOF
 status=0
 (cd "$work/ws" && env -i HOME="$home" PATH="$work/shims:/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 \
-  "$root/bin/leap" build) > "$work/build.log" 2>&1 || status=$?
+  "$old/bin/leap" build) > "$work/build.log" 2>&1 || status=$?
 fail() {
   echo "release/smoke.sh: $1; the build's output:" >&2
   tail -40 "$work/build.log" >&2
@@ -67,3 +71,16 @@ libs=("$home"/.cache/leap/native/precompiled/*.so)
 [ "$(head -c 4 "${libs[0]}" | od -An -c | tr -d ' ')" = '177ELF' ] || fail "${libs[0]} is not an ELF file"
 grep -q '"smoke 111"' "$work/build.log" || fail "Consumer did not print its result"
 echo "release/smoke.sh: $(basename "$root") compiled and loaded Tiny's native code with its own tools"
+# The release stays locked for a command's children. Only a conflicting lock returns 42.
+status=0
+(cd "$work/ws" && env -i HOME="$home" PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
+  "$old/bin/leap" env flock -xn -E 42 "$old" true) > "$work/build.log" 2>&1 || status=$?
+[ "$status" = 42 ] || fail "expected an active release lock, got exit $status"
+flock -xn "$old" true || fail "release still locked after command exit"
+ln -sfn "$root/toolchain" "$home/.cache/leap/toolchains/$toolchain"
+rm -rf "$old"
+echo '#eval s!"upgrade {Tiny.collatz 27}"' >> "$work/ws/Consumer.lean"
+(cd "$work/ws" && env -i HOME="$home" PATH="$work/shims:/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 \
+  "$root/bin/leap" build) > "$work/build.log" 2>&1 || fail "build after deleting the old release failed"
+grep -q '"upgrade 111"' "$work/build.log" || fail "the edited consumer did not run after the upgrade"
+[ ! -s "$work/ambient" ] || fail "the upgrade build ran ambient tools"

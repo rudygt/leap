@@ -12,7 +12,7 @@
 //! names resolved once per process; an entry is decoded when its function first runs. A function whose code is not in
 //! the store is prepared as before, and its entry is written by [`Rt::save_prepared`].
 #![forbid(unsafe_code)]
-use crate::interp::{Host, Kind, Rt};
+use crate::interp::{Host, Rt};
 use crate::ir::*;
 use crate::native::encode_name;
 use crate::prog::*;
@@ -202,14 +202,18 @@ struct Pending {
     entry: Entry,
 }
 
+const MAX_OPEN_PREP_FILES: usize = 16;
+
 pub(crate) struct Store {
     dir: std::path::PathBuf,
     fingerprint: [u8; 32],
     /// The loaded images, by address.
     images: Vec<PreparedImage>,
     by_name: FxHashMap<String, u32>,
-    /// Each image's file, once read.
+    /// Each image's file, once read (bounded to [`MAX_OPEN_PREP_FILES`] live buffers).
     files: Vec<Option<Loaded>>,
+    /// FIFO eviction queue of image indices currently populated in `files`.
+    loaded_order: std::collections::VecDeque<u32>,
     /// The functions prepared in this run, by image.
     pending: FxHashMap<u32, Vec<Pending>>,
     /// Functions whose code came from the store, and functions prepared and recorded.
@@ -243,10 +247,16 @@ impl Store {
 
     fn loaded(&mut self, i: u32) -> &mut Loaded {
         if self.files[i as usize].is_none() {
+            while self.loaded_order.len() >= MAX_OPEN_PREP_FILES {
+                if let Some(evict) = self.loaded_order.pop_front() {
+                    self.files[evict as usize] = None;
+                }
+            }
             let loaded = std::fs::read(self.path(i)).ok()
                 .and_then(|raw| Loaded::parse(raw, &self.by_name, &self.images))
                 .unwrap_or_else(Loaded::empty);
             self.files[i as usize] = Some(loaded);
+            self.loaded_order.push_back(i);
         }
         self.files[i as usize].as_mut().unwrap()
     }
@@ -327,6 +337,7 @@ impl<H: Host> Rt<H> {
         let n = images.len();
         self.prepared = Some(Box::new(Store {
             dir, fingerprint: *h.finalize().as_bytes(), images, by_name, files: (0..n).map(|_| None).collect(),
+            loaded_order: std::collections::VecDeque::with_capacity(MAX_OPEN_PREP_FILES),
             pending: FxHashMap::default(), hits: 0, recorded: 0,
         }));
     }
@@ -366,7 +377,7 @@ impl<H: Host> Rt<H> {
         for &k in &e.decoded {
             let g = self.prepared_fid(i, k);
             let callee = &self.fns[g as usize];
-            if matches!(callee.kind, Kind::Prim(..)) && callee.head.as_ref().is_some_and(|h| h.is_extern()) {
+            if callee.kind.is_prim() && callee.head.as_ref().is_some_and(|h| h.is_extern()) {
                 self.externs_reached.insert(g);
             }
         }
@@ -501,6 +512,15 @@ impl<H: Host> Rt<H> {
             }
             drop(lock);
             self.prepared.as_mut().unwrap().files[i as usize] = None;
+        }
+    }
+
+    /// Drop parsed `.prep` file buffers from memory; any later miss reloads only the needed module file.
+    pub fn release_prepared_cache(&mut self) {
+        if let Some(st) = self.prepared.as_mut() {
+            for idx in st.loaded_order.drain(..) {
+                st.files[idx as usize] = None;
+            }
         }
     }
 

@@ -132,6 +132,5 @@ theorem validate_reserved_safe {t t' : term.Terms} {env1 : env.Environment}
       cases Result.ok_injective h
     | false => exact ⟨rfl, rfl⟩
 
-#print axioms validate_reserved_safe
 
 end Layered.Builtins

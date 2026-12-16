@@ -327,6 +327,9 @@ pub trait Core: 'static {
     /// Suspend the caller's budgets while an eagerly evaluated task runs in its own heartbeat context.
     fn enter_task_heartbeats(&mut self) -> crate::meta::Heartbeats;
     fn leave_task_heartbeats(&mut self, saved: crate::meta::Heartbeats);
+    /// Save and restore the caller's heartbeat count and budgets around a realization.
+    fn enter_realization_heartbeats(&mut self) -> crate::meta::RealizationHeartbeats;
+    fn leave_realization_heartbeats(&mut self, mark: crate::meta::RealizationHeartbeats);
     /// Import work, which no command's count includes, begins and ends.
     fn import_work_begin(&mut self) -> crate::meta::ImportMark;
     fn import_work_end(&mut self, mark: crate::meta::ImportMark);
@@ -1438,6 +1441,12 @@ impl Core for Meta {
     }
     fn leave_task_heartbeats(&mut self, saved: crate::meta::Heartbeats) {
         Meta::leave_task_heartbeats(self, saved)
+    }
+    fn enter_realization_heartbeats(&mut self) -> crate::meta::RealizationHeartbeats {
+        Meta::enter_realization_heartbeats(self)
+    }
+    fn leave_realization_heartbeats(&mut self, mark: crate::meta::RealizationHeartbeats) {
+        Meta::leave_realization_heartbeats(self, mark)
     }
     fn import_work_begin(&mut self) -> crate::meta::ImportMark {
         Meta::import_work_begin(self)

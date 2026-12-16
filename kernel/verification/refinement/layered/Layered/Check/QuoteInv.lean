@@ -1528,7 +1528,6 @@ theorem quote_inv : QuoteSpec rows nbe.Engine.quote := by
   obtain ⟨G', hp, hout, hcl, hli, hfa⟩ := quote_invIn true hinv (ho.toIn true) hr hb ha h
   exact ⟨G', hp.toQuotePost, hout, hcl, hli, hfa, hp.grow⟩
 
-#print axioms quote_inv
 
 theorem eval_term_ok (W : World) {G : Ghost} {Δ : Ctx}
     {en en' : nbe.Engine} {e : U32} {v : nbe.V} (hinv : Inv W G Δ en)
@@ -1776,7 +1775,6 @@ theorem checker_whnf_ok {G : Ghost} {Δ : Ctx} {ck ck' : check.Checker} {e w : U
         hcl1 W T S F (hq2.later hX hT).1 (hq2.later hX hT).2 hW hce, fun W T F hX hT hW hL hle =>
         hli1 W T F (hq2.later hX hT).1 (hq2.later hX hT).2 hW hL hle⟩
 
-#print axioms checker_whnf_ok
 
 /-- A checker step whose result is clean wherever its input is keeps the scoping of raw terms. -/
 theorem QuotePost.scoped {G G' : Ghost} {Δ : Ctx} {en en' : nbe.Engine} (hq : QuotePost rows G Δ en en' G')

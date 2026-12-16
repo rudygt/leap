@@ -4,7 +4,9 @@
 
 2026-12-05 — The signatures cover both arms from one block evidence with the certified step, discovery guards on resolved primary and private roles, the nested level copy that rebuilds every level path through a substituted parameter with Lean 4.35's constructors, rule typing at the public redex type in both arms, source-anchored IH trees compared up to pointwise universe levels, and head exposure by β, ζ and δ. Rust references are at `574a24aeff`. The nested level copy is specified here and its two binds are pinned at Rust `0e0f5ccd8b` (`copy_levels`, `inductive.rs:41-75`, called at `:2752` and `:2841`); the bind at `574a24aeff` is not certified.
 
-It is proved against `inductive-interface.md` and the session interface, and delivers `BlockArm index fullInd h q` (session interface, section 2.2), for both values of `fullInd`, for a safe block record `q` after a cut `h`. Metalean sources are `kernel/verification/metalean/Metalean` and refinement sources `kernel/verification/refinement`, both at `835d327e5a`; MT is `Metalean/Typing`, FR and MO as in the session theory plan. Rust references are to `kernel/src` at `574a24aeff`; a bare `:n` continues the file last named.
+The argument below concerns the [standalone block evidence](https://github.com/zksecurity/leap/blob/row24-two-process-witness/kernel/verification/refinement/theory/SessionTheory/Inductive/Checked.lean) at a cut. The [stateful theory proof](stateful-layer-m1c.md) constructs the inductive step from the model’s block layout and evidence.
+
+The standalone proof uses the [inductive interface](inductive-interface.md) and the [session interface](session-interface.md) to derive `BlockArm index fullInd h q` (session interface, section 2.2), for both values of `fullInd`, for a safe block record `q` after a cut `h`. Metalean sources are `kernel/verification/metalean/Metalean` and refinement sources `kernel/verification/refinement`, both at `835d327e5a`; MT is `Metalean/Typing`, FR and MO as in the session theory plan. Rust references are to `kernel/src` at `574a24aeff`; a bare `:n` continues the file last named.
 
 ## Scope
 

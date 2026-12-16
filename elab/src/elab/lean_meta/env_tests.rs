@@ -113,7 +113,7 @@ fn owned_extension_updates_reuse_unique_versions_and_preserve_shared_branches() 
         }
         let identity_id = rt.fun_id_of(Obj::<lean::Name>::of_str("extensionTestIdentity").borrow());
         let h = identity::<H<Native>>();
-        rt.fns[identity_id as usize].kind = lean_rt::interp::Kind::Prim(h.imp, Own::Typed(h.sig));
+        rt.fns[identity_id as usize].kind = lean_rt::interp::Kind::prim(h.imp, Own::Typed(h.sig));
         let closure = Obj::closure_of(identity_id, 1, Vec::new());
         let unique_addr = unique.borrow().addr();
         let modified = rt.call_objs(modify, vec![Obj::scalar(0), ext.clone(), unique, closure]).unwrap();
@@ -372,7 +372,7 @@ fn parametric_attribute_queries_match_lean_for_both_export_orders() {
                                 force_ir(rt, id);
                             }
                             let expected = rt.call_values(f, mk_args()).unwrap();
-                            rt.fns[f as usize].kind = lean_rt::interp::Kind::Prim(parametric_attribute_get, Own::Borrow);
+                            rt.fns[f as usize].kind = lean_rt::interp::Kind::prim(parametric_attribute_get, Own::Borrow);
                             rt.fns[f as usize].host = true;
                             let actual = rt.call_values(f, mk_args()).unwrap();
                             assert_eq!(actual.borrow().is_scalar(), expected.borrow().is_scalar(), "{attr_name}");

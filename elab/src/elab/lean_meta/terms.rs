@@ -2421,7 +2421,7 @@ mod tests {
         let mut rt = Rt::new(FindHost { target: target.addr(), skip: 0, extended: false, visited: Vec::new() });
         let f = rt.fun_id_of(Obj::<lean::Name>::of_str("findPredicate").borrow());
         let typed = predicate();
-        rt.fns[f as usize].kind = Kind::Prim(typed.imp, Own::Decl);
+        rt.fns[f as usize].kind = Kind::prim(typed.imp, Own::Decl);
         let p = Obj::closure(f, 1);
         (rt, p)
     }

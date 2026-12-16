@@ -188,7 +188,7 @@ mod tests {
         let (reference, go) = (rt.find_str("Lean.Json.compress").unwrap(), go_of(&rt));
         let (public, native_go) = (native_rt.find_str("Lean.Json.compress").unwrap(), go_of(&native_rt));
         assert_eq!(rt.fns[go as usize].head.as_ref().unwrap().params.len(), 2);
-        assert!(matches!(native_rt.fns[native_go as usize].kind, crate::interp::Kind::Prim(..)));
+        assert!(native_rt.fns[native_go as usize].kind.is_prim());
         let mut check = |value: Obj| {
             let native = native_rt.call_values(public, vec![Value::Obj(value.clone())]).unwrap();
             let stock = rt.call_values(reference, vec![Value::Obj(value)]).unwrap();

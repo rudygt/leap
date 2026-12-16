@@ -2024,7 +2024,7 @@ private theorem openedNodup {nodes : scope_backend.Storage} {locals : alloc.vec.
   | @cons v q vs qs first paired ih =>
     rw [List.pairwise_cons] at order
     refine List.nodup_cons.mpr ⟨fun hv => ?_, ih order.2⟩
-    obtain ⟨r, mem, next⟩ := forall₂_exists_left paired.flip v hv
+    obtain ⟨r, mem, next⟩ := forall₂_mem_right_mem paired.flip v hv
     obtain ⟨_, _, cell1, _, _⟩ := first
     obtain ⟨_, _, cell2, _, _⟩ := next
     have eq := expr_ast.Node.Free.inj (Option.some.inj (cell1.symm.trans cell2))
@@ -3286,14 +3286,14 @@ private theorem nestedHitScoped {T : Type} {check : core.ops.function.FnOnce T (
   obtain ⟨argsOK, readHead, readArgs⟩ := terms_spine_spec readTerm spine
   refine ⟨⟨_, readHead, fun j occ => free j (freeIn_spine_head occ)⟩, read, argsOK, ?_⟩
   intro p mem
-  obtain ⟨r, mr, hr⟩ := forall₂_exists_left readArgs.flip p mem
+  obtain ⟨r, mr, hr⟩ := forall₂_mem_right_mem readArgs.flip p mem
   exact ⟨r, hr, fun j occ => free j (freeIn_spine_arg mr occ)⟩
 
 private theorem NestedRestoreAt.paramsScoped {nodes : scope_backend.Storage} {self : inductive.Nested}
     {pqs : List (U32 × RawTerm)} (restore : NestedRestoreAt nodes self pqs) :
     ∀ p ∈ self.params.val, RawScoped nodes p (paramsF pqs) := by
   intro p mem
-  obtain ⟨q, hq, _, _, cell, _, _⟩ := forall₂_exists_left restore.2.1.1.flip p mem
+  obtain ⟨q, hq, _, _, cell, _, _⟩ := forall₂_mem_right_mem restore.2.1.1.flip p mem
   exact ⟨.free q.1, .free cell, fun j occ => .inr ⟨q, hq, congrArg UScalar.val occ⟩⟩
 
 private theorem NestedPrepared.withMemo {rows self inp pqs} {k v : U32} {memo : CopyExprMemo} {old}
@@ -5568,7 +5568,7 @@ private theorem zeroRankArguments {n : inductive.Nested} {inp : parse.Input} {pq
   have defs := sliceCloneFromEq (inst := core.clone.CloneU32) (fun _ _ h => (Result.ok_injective h).symm) copy
   rw [vec_deref_val, defs, args_deref okArgs read]
   intro p member
-  obtain ⟨arg, argMem, decode⟩ := forall₂_exists_left decodedArgs.flip p member
+  obtain ⟨arg, argMem, decode⟩ := forall₂_mem_right_mem decodedArgs.flip p member
   exact ⟨arg, decode, fun i h => inScope i (freeIn_spine_arg argMem h)⟩
 
 private theorem zeroRankLevels {inp : parse.Input} {head nm : U32} {empty : Bool} {vec : alloc.vec.Vec U32}

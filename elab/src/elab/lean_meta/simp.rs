@@ -1199,11 +1199,16 @@ fn main_core_in<C: Core>(rt: &mut Rt<H<C>>, args: &MainCore<'_>) -> R<MainOut> {
         let (_, caches) = rt.host.simp_state_caches.take().expect("the state's caches");
         m.ctx.set_caches(caches);
     }
-    // What the native simp adds for Lean code (`mkAuxLemma`) goes to the caller's environment.
+    // What the native simp adds for Lean code (`mkAuxLemma`, realizations) uses the caller's environment and generator.
     let outer_core = rt.host.replace_core_state(Some(refs.csref.to_owned()));
+    let ngen_in = boundary::decl_ngen_from_core(&mut rt.host, refs.csref);
     // In the caller's options (`diagnostics` decides what the run counts).
-    let r = lean_rt::calls::core_options(rt, refs.cctx)
-        .and_then(|opts| super::options::with_native(rt, opts, |rt| native_simp(rt, &mut m, args.e.borrow())));
+    let r = ngen_in.and_then(|()| {
+        let r = lean_rt::calls::core_options(rt, refs.cctx)
+            .and_then(|opts| super::options::with_native(rt, opts, |rt| native_simp(rt, &mut m, args.e.borrow())));
+        let ngen_out = boundary::decl_ngen_to_core(rt, refs.csref);
+        ngen_out.and(r)
+    });
     rt.host.replace_core_state(outer_core);
     let t_simp = if prof { crate::instr::count() } else { 0 };
     let orig_steps = simp_state.num_steps().to_machine().unwrap_or(u32::MAX);
@@ -1706,11 +1711,13 @@ fn callback_in<C: Core, T>(rt: &mut Rt<H<C>>, f: &Obj, e: &Rc<SimpEnv>, ctx: &mu
             config: sctx_obj.borrow().config().addr(),
             ctx: std::mem::take(ctx),
         });
+        boundary::decl_ngen_to_core(rt, e.cs_ref.borrow())?;
         let args = [arg.erase(), e.methods.clone(), sctx_obj.erase(), e.sref.clone().erase(), meta_ctx_obj.erase(), e.ms_ref.clone().erase(),
             core_ctx.erase(), e.cs_ref.clone().erase(), Obj::scalar(0)];
         let r: R<Obj<lean::EstOut<Any, Any, T>>> = rt.apply_obj(f.clone(), args);
         *ctx = rt.host.simp_runs.pop().expect("the callback's run").ctx;
-        let r = r?;
+        let ngen_back = boundary::decl_ngen_from_core(&mut rt.host, e.cs_ref.borrow());
+        let r = ngen_back.and(r)?;
         // The callback shares the run's `Simp.State`: what Lean code recorded as used in it (a `simp` of its own, run
         // with other methods) is the run's.
         let used_changed = !e.sref.borrow().with_value(rt, |s| s.used_theorems().same(used_before.borrow()));
@@ -2018,8 +2025,18 @@ fn continue_run<C: Core, T>(rt: &mut Rt<H<C>>, e: Ref<'_, lean::Expr>, m: bounda
             Callers::Frames(n, v0, state::continue_caller_in_callbacks(rt))
         }
     };
-    let r = match to_expr(&mut rt.host, e.erase()) {
-        Ok(e) => f(rt.elab(), &mut ctx, e),
+    let r = match boundary::decl_ngen_from_core(&mut rt.host, m.csref) {
+        Ok(()) => {
+            let r = match to_expr(&mut rt.host, e.erase()) {
+                Ok(e) => f(rt.elab(), &mut ctx, e),
+                Err(t) => Err(crate::meta::Ex::error(format!("meta layer: {}", t.0))),
+            };
+            if let Err(t) = boundary::decl_ngen_to_core(rt, m.csref) {
+                Err(crate::meta::Ex::error(format!("meta layer: {}", t.0)))
+            } else {
+                r
+            }
+        }
         Err(t) => Err(crate::meta::Ex::error(format!("meta layer: {}", t.0))),
     };
     rt.host.simp_runs[active].ctx = ctx;

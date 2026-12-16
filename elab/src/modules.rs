@@ -1227,6 +1227,129 @@ fn clear_adopted_bit(bits: &mut Vec<u64>, i: usize) {
     }
 }
 
+/// Per-module constant index: contiguous `[start, end)` ranges for immutable dependency modules plus an
+/// `im::HashMap` overlay for newly built or mutated modules, avoiding per-module heap vectors at startup.
+#[derive(Clone, Default)]
+struct ModuleConstIndex {
+    dep_ranges: crate::shared::Shared<Vec<Option<(u32, u32)>>>,
+    extra: im::HashMap<u32, crate::shared::AppendVec<u32>, rustc_hash::FxBuildHasher>,
+}
+
+enum ModuleConstIter<'a> {
+    Empty,
+    Range(std::ops::Range<usize>),
+    Append { vec: &'a crate::shared::AppendVec<u32>, pos: usize },
+}
+
+impl Iterator for ModuleConstIter<'_> {
+    type Item = usize;
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        match self {
+            Self::Empty => None,
+            Self::Range(r) => r.next(),
+            Self::Append { vec, pos } => {
+                let v = vec.get(*pos).copied()?;
+                *pos += 1;
+                Some(v as usize)
+            }
+        }
+    }
+}
+
+impl ModuleConstIndex {
+    fn from_owners(owners: impl Iterator<Item = u32>, num_modules: usize) -> Self {
+        let mut ranges: Vec<Option<(u32, u32)>> = vec![Some((0, 0)); num_modules];
+        let mut extra = FxHashMap::<u32, Vec<u32>>::default();
+        for (i, m) in owners.enumerate() {
+            if m == crate::info::ALWAYS {
+                continue;
+            }
+            let mi = m as usize;
+            let iu = i as u32;
+            if mi < ranges.len() {
+                match ranges[mi] {
+                    Some((0, 0)) => ranges[mi] = Some((iu, iu + 1)),
+                    Some((s, e)) if e == iu => ranges[mi] = Some((s, iu + 1)),
+                    Some((s, e)) => {
+                        let v = extra.entry(m).or_default();
+                        v.extend(s..e);
+                        v.push(iu);
+                        ranges[mi] = None;
+                    }
+                    None => extra.entry(m).or_default().push(iu),
+                }
+            } else {
+                extra.entry(m).or_default().push(iu);
+            }
+        }
+        Self {
+            dep_ranges: ranges.into(),
+            extra: extra.into_iter().map(|(m, v)| (m, v.into())).collect(),
+        }
+    }
+
+    fn constants(&self, m: u32) -> ModuleConstIter<'_> {
+        if let Some(indices) = self.extra.get(&m) {
+            ModuleConstIter::Append { vec: indices, pos: 0 }
+        } else if let Some(Some((s, e))) = self.dep_ranges.get(m as usize) {
+            if s < e {
+                ModuleConstIter::Range((*s as usize)..(*e as usize))
+            } else {
+                ModuleConstIter::Empty
+            }
+        } else {
+            ModuleConstIter::Empty
+        }
+    }
+
+    fn materialize(&mut self, m: u32) {
+        if let Some(slot) = self.dep_ranges.get(m as usize).copied().flatten() {
+            self.dep_ranges[m as usize] = None;
+            if slot.0 < slot.1 {
+                let mut v = crate::shared::AppendVec::default();
+                for j in slot.0..slot.1 {
+                    v.push(j);
+                }
+                self.extra.insert(m, v);
+            }
+        }
+    }
+
+    fn push(&mut self, m: u32, i: u32) {
+        if (m as usize) < self.dep_ranges.len() {
+            self.materialize(m);
+        }
+        self.extra.entry(m).or_default().push(i);
+    }
+
+    fn remove(&mut self, m: &u32) {
+        if (*m as usize) < self.dep_ranges.len() && self.dep_ranges[*m as usize].is_some() {
+            self.dep_ranges[*m as usize] = None;
+        }
+        self.extra.remove(m);
+    }
+
+    fn remove_const(&mut self, m: u32, old: usize) {
+        if (m as usize) < self.dep_ranges.len() {
+            self.materialize(m);
+        }
+        if let Some(existing) = self.extra.get(&m) {
+            let mut kept = crate::shared::AppendVec::default();
+            for &j in existing.iter().filter(|&&j| j as usize != old) {
+                kept.push(j);
+            }
+            self.extra.insert(m, kept);
+        }
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, m: &u32) -> bool {
+        self.extra.contains_key(m)
+            || self.dep_ranges.get(*m as usize).copied().flatten().is_some_and(|(s, e)| s < e)
+    }
+}
+
 #[derive(Clone)]
 pub struct Modules {
     /// The module the current declarations are of (`Meta::enter_module`).
@@ -1245,7 +1368,7 @@ pub struct Modules {
     /// The module of each constant, in the environment's order.
     of_const: crate::shared::AppendVec<u32>,
     /// Constants by owning module, in environment order, shared across realization branches.
-    by_module: im::HashMap<u32, crate::shared::AppendVec<u32>, rustc_hash::FxBuildHasher>,
+    by_module: ModuleConstIndex,
     form: crate::shared::AppendVec<Exported>,
     /// The axiom form of the constants exported as axioms.
     axioms: Axioms,
@@ -1298,7 +1421,7 @@ impl Modules {
                 saved.added_names.restore(names);
                 let by_name = saved.names.iter().enumerate().map(|(i, &n)| (n, i as u32)).collect();
                 let axioms = Axioms::from_indices(saved.axioms);
-                let by_module = Self::index_constants(saved.of_const.iter().copied());
+                let by_module = ModuleConstIndex::from_owners(saved.of_const.iter().copied(), saved.names.len());
                 let adopted_bits = build_adopted_bits(&saved.adopted);
                 Modules { current: None, closures: Default::default(), headers: Default::default(), server: Default::default(), names: saved.names, by_name, imports: saved.imports,
                     is_module: saved.is_module, of_const: saved.of_const, by_module, form: saved.form, axioms, adopted: saved.adopted, adopted_bits, state_gen: next_module_id() }
@@ -1377,18 +1500,11 @@ impl Modules {
             }
         }
         assert_eq!(is_module.len(), imports.len(), "visibility.jsonl and imports.txt of different exports");
-        let by_module = Self::index_constants(of_const.iter().copied());
+        let by_module = ModuleConstIndex::from_owners(of_const.iter().copied(), module_names.len());
         Modules { current: None, closures: Default::default(), headers: Default::default(), server: Default::default(), names: module_names.into(), by_name, imports: imports.into(), is_module: is_module.into(), of_const: of_const.into(), by_module, form: form.into(), axioms: Axioms::from_indices(deferred_axioms), adopted_bits: build_adopted_bits(&adopted), adopted: adopted.into(), state_gen: next_module_id() }
     }
-    fn index_constants(owners: impl Iterator<Item = u32>) -> im::HashMap<u32, crate::shared::AppendVec<u32>, rustc_hash::FxBuildHasher> {
-        let mut by_module = FxHashMap::<u32, Vec<u32>>::default();
-        for (i, m) in owners.enumerate() {
-            if m != crate::info::ALWAYS { by_module.entry(m).or_default().push(i as u32); }
-        }
-        by_module.into_iter().map(|(m, indices)| (m, indices.into())).collect()
-    }
     pub(crate) fn constants(&self, m: u32) -> impl Iterator<Item = usize> + '_ {
-        self.by_module.get(&m).into_iter().flat_map(|indices| indices.iter().map(|&i| i as usize))
+        self.by_module.constants(m)
     }
     /// The constants module `m` holds, as its `.olean` lists them: those it installed, then in index order those it
     /// adopted, an identical constant another module added that its own realization took up.
@@ -1528,7 +1644,7 @@ impl Modules {
         assert!(i >= self.of_const.len(), "constants noted out of order");
         self.reserve_constants(i);
         self.of_const.push(m);
-        self.by_module.entry(m).or_default().push(i as u32);
+        self.by_module.push(m, i as u32);
         self.form.push(export);
         self.state_gen = next_module_id();
     }
@@ -1538,7 +1654,7 @@ impl Modules {
         assert!(i >= self.of_const.len(), "constants noted out of order");
         self.reserve_constants(i);
         self.of_const.push(m);
-        self.by_module.entry(m).or_default().push(i as u32);
+        self.by_module.push(m, i as u32);
         self.form.push(export);
         self.state_gen = next_module_id();
     }
@@ -1548,11 +1664,7 @@ impl Modules {
         let m = self.of_const[old];
         let export = *self.form.get(old).expect("a noted constant");
         self.push_const(m, i, c, export);
-        let mut kept = crate::shared::AppendVec::default();
-        for &j in self.by_module[&m].iter().filter(|&&j| j as usize != old) {
-            kept.push(j);
-        }
-        self.by_module.insert(m, kept);
+        self.by_module.remove_const(m, old);
     }
     /// Slots allocated on other environment branches have no declaration in this branch.
     pub(crate) fn reserve_constants(&mut self, len: usize) {

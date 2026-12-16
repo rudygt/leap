@@ -607,7 +607,12 @@ impl<C: Core> Elab<C> {
         // A private constant's auxiliary declarations are named under the realizing module, as Lean re-privatizes the
         // prefix: two modules that realize it independently declare distinct auxiliaries, which an importer of both takes.
         let base = if self.m.st_ref().names.is_private(key) { self.mk_private_name(key) } else { key };
+        // `realizeAndReport` runs in a fresh `Core.State`; its info trees never merge into the caller's command.
+        let info_enabled = std::mem::replace(&mut self.info.enabled, false);
+        let hb = self.m.enter_realization_heartbeats();
         let r = self.as_realization_of(owner, |me| me.in_task_log(|me| me.with_realization_quot_context(|me| me.with_fresh_aux_name_base(base, realize))));
+        self.m.leave_realization_heartbeats(hb);
+        self.info.enabled = info_enabled;
         self.in_imported_realization = prev_imp;
         if imported_owner {
             self.realization_local_consts = prev_local;
@@ -635,7 +640,11 @@ impl<C: Core> Elab<C> {
         if fresh {
             self.note_realized(key);
             if let Some(made) = &fresh_made {
-                for &n in made.iter() { self.note_realized(n); }
+                for &n in made.iter() {
+                    if n == key || !self.realized_by.contains_key(&n) {
+                        self.note_realized(n);
+                    }
+                }
             }
             self.aux_name_idx += 1;
         }
@@ -2106,12 +2115,7 @@ impl<C: Core> Elab<C> {
         // The branch's name generator, which its pre-definitions continue (`addPreDefinitions` runs on the branch).
         let (body, branch_idx) = body;
         let branch = fork.then_some(branch_idx);
-        if fork {
-            self.truncate_module_lists(self.aux_decls.len(), aux_lemmas, matchers);
-            if let Some(mark) = lean_aux_lemmas {
-                self.restore_aux_lemma_cache(mark);
-            }
-        }
+        let result = (|| -> R<Elaborated> {
         let outer = self.m.ctx_erase(saved, &header_ids);
         self.m.set_lctx(outer);
         let header = self.m.instantiate_mvars(header);
@@ -2186,6 +2190,14 @@ impl<C: Core> Elab<C> {
             termination,
         };
         self.add_on_branch(branch, |me| me.add_pre_definitions(vec![pd]))
+        })();
+        if fork {
+            self.truncate_module_lists(self.aux_decls.len(), aux_lemmas, matchers);
+            if let Some(mark) = lean_aux_lemmas {
+                self.restore_aux_lemma_cache(mark);
+            }
+        }
+        result
     }
 
     /// `pushMain` checks a theorem's type once its body and section variables have been elaborated.

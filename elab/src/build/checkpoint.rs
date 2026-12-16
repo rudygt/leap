@@ -1174,9 +1174,14 @@ impl<'a> Zygote<'a> {
         {
             let ws_root = super::cache::ws_kernel_root(cache_source);
             let ws_img_path = pre.dir.join("kernel.image");
-            let load_res = self.cx.e.m.kernel.as_mut()
-                .expect("the build's kernel")
-                .load_bootstrap_image(&ws_img_path, pre.sections.clone());
+            let load_res = {
+                let kernel = self.cx.e.m.kernel.as_mut().expect("the build's kernel");
+                if kernel.has_pending_bootstrap() {
+                    kernel.await_bootstrap_image()
+                } else {
+                    kernel.load_bootstrap_image(&ws_img_path, pre.sections.clone())
+                }
+            };
             match load_res {
                 Ok(()) => {
                     super::cache::touch_lease(&ws_root, &pre.cache_key);
@@ -1234,6 +1239,13 @@ impl<'a> Zygote<'a> {
             }
         }
 
+        // If an optimistic async preselected ws-kernel load was started earlier but not consumed above, drain it
+        // cleanly before issuing another bootstrap image load.
+        if let Some(kernel) = self.cx.e.m.kernel.as_mut()
+            && kernel.has_pending_bootstrap()
+        {
+            let _ = kernel.await_bootstrap_image();
+        }
         // 2. Exact-key lookup fallback (e.g. legacy images written without `ws-manifest.bin`).
         if let Some(cache_source) = ws_kernel_source
             && self.dep_kernel_cache.is_none()
@@ -1711,6 +1723,29 @@ impl<'a> Zygote<'a> {
                     super::par::map(&ready.iter().zip(&imports).collect::<Vec<_>>(), |&(&k, imp)| lookup_one(k, imp))
                 }
             };
+            // Pre-link cached artifacts and check stand-in origins in parallel before publishing rows serially.
+            let c = self.cache.as_ref().expect("the user's cache");
+            let stripe_artifacts = self.stripe.artifacts();
+            let hit_items: Vec<(usize, &PrecomputedHit)> = ready
+                .iter()
+                .zip(&entries)
+                .filter_map(|(&k, hit)| hit.as_ref().map(|h| (k, h)))
+                .collect();
+            let stand_in_flags: Vec<bool> = if hit_items.len() >= 8 {
+                super::par::map(&hit_items, |&(_, hit)| {
+                    c.cache.fetch(&hit.entry.artifact, &stripe_artifacts);
+                    super::user_cache::stand_in(c.cache, &hit.entry)
+                })
+            } else {
+                hit_items
+                    .iter()
+                    .map(|&(_, hit)| {
+                        c.cache.fetch(&hit.entry.artifact, &stripe_artifacts);
+                        super::user_cache::stand_in(c.cache, &hit.entry)
+                    })
+                    .collect()
+            };
+            let mut flag_iter = stand_in_flags.into_iter();
             for (k, hit) in ready.into_iter().zip(entries) {
                 changed = true;
                 let Some(PrecomputedHit { entry, from_iface, iface_key, digests }) = hit else {
@@ -1718,9 +1753,8 @@ impl<'a> Zygote<'a> {
                     self.uncached_count += 1;
                     continue;
                 };
+                let is_stand_in = flag_iter.next().expect("stand-in flag for hit");
                 let m = &self.layout.names[k];
-                let c = self.cache.as_ref().expect("the user's cache");
-                c.cache.fetch(&entry.artifact, &self.stripe.artifacts());
                 if !entry.messages.is_empty() {
                     let file = self.cx.out.join(format!("{m}.messages"));
                     fs::write(&file, &entry.messages).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
@@ -1734,7 +1768,7 @@ impl<'a> Zygote<'a> {
                 let mut row = serde_json::json!({"module": m, "status": "built", "artifact": crate::artifact::hex(&entry.artifact),
                     "cached": true, "onStandIns": false, "selfDigests": serde_json::to_value(digests.self_d).expect("selfDigests")});
                 if from_iface { row["ifaceHit"] = serde_json::json!(true); }
-                if super::user_cache::stand_in(c.cache, &entry) { row["olean"] = serde_json::json!(true); }
+                if is_stand_in { row["olean"] = serde_json::json!(true); }
                 self.lane.publish(&self.stripe, k, &row);
                 self.published[k] = Some(Some(entry.artifact));
                 self.published_rows[k] = Some(row);

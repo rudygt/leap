@@ -924,6 +924,28 @@ impl Parsers {
         let layer = self.extend_scope(src, export, layer, &order[split..]);
         self.checkpoint(layer).clone()
     }
+    /// Build one module's starting scope directly without retaining intermediate prefix layers,
+    /// cached scopes, or per-module entry vectors.
+    pub fn scope_once(&mut self, src: &mut Src, export: &Export, imports: &[Import], is_module: bool) -> Scope {
+        let order = export.parser_sources(imports, is_module);
+        let mut scope = self.builtin.clone();
+        for m in &order {
+            self.apply_module_once(src, export, &mut scope, m);
+        }
+        scope
+    }
+    /// Discard parser-prefix caches and eval memos unused once a single-module build's starting
+    /// scope has been constructed.
+    pub fn release_single_module_scratch(&mut self) {
+        self.scopes = FxHashMap::default();
+        self.layers = Vec::new();
+        self.bases = FxHashMap::default();
+        self.base_layers = FxHashMap::default();
+        self.dependencies = FxHashSet::default();
+        self.modules = FxHashMap::default();
+        self.memo = self.memo.fresh();
+        self.g.retain_decl_infos();
+    }
     fn bases_dependency(&self, module: &str) -> bool {
         self.dependencies.contains(module)
     }
@@ -1058,6 +1080,38 @@ impl Parsers {
             }
         }
         complete
+    }
+
+    fn apply_module_once(&mut self, src: &mut Src, export: &Export, scope: &mut Scope, module: &str) {
+        if export.modules[module].entries.is_empty() {
+            return;
+        }
+        if let Some(entries) = self.module_get(module).cloned() {
+            for (ns, entry) in entries.iter() {
+                match ns {
+                    None => scope.apply(entry),
+                    Some(ns) => scope.scoped.entry(*ns).or_default().push_back(entry.clone()),
+                }
+            }
+            return;
+        }
+        let mut cats: FxHashSet<Name> = scope.cats.keys().copied().collect();
+        for (ns, e) in &export.modules[module].entries {
+            match self.read(src, &cats, e) {
+                Ok(x) => {
+                    if let Scoped::Category(c, _) = &x {
+                        cats.insert(*c);
+                    }
+                    match ns {
+                        None => scope.apply(&x),
+                        Some(ns) => scope.scoped.entry(*ns).or_default().push_back(x),
+                    }
+                }
+                Err(err) => {
+                    self.failures.push((Name::ANON, format!("{module}: {err}")));
+                }
+            }
+        }
     }
 
     /// Read module `m`'s entries in this process, a lanes build's zygote, so that the processes it forks next share them

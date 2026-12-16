@@ -501,16 +501,57 @@ struct LazyImportedMeta {
     lparams: u32,
 }
 
+const IMPORTED_DECODED_CHUNK: usize = 256;
+
+struct MappedLazyImported {
+    map: memmap2::Mmap,
+    offset: usize,
+    len: usize,
+}
+
+impl MappedLazyImported {
+    #[inline]
+    fn get(&self, i: usize) -> LazyImportedMeta {
+        let off = self.offset + i * 16;
+        let b = &self.map[off..off + 16];
+        LazyImportedMeta {
+            name: Name(u32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+            mod_idx: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            const_idx: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+            lparams: u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+        }
+    }
+
+    #[inline]
+    fn name_at(&self, i: usize) -> Name {
+        let off = self.offset + i * 16;
+        let b = &self.map[off..off + 4];
+        Name(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    #[inline]
+    fn lparam_count(&self, i: usize) -> usize {
+        let off = self.offset + i * 16 + 12;
+        let b = &self.map[off..off + 4];
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize
+    }
+}
+
 /// Snapshot declarations retain their wire representation (or lazy artifact handle) until a caller needs their kernel data.
 #[derive(Default)]
 struct ImportedConstants {
     bytes: &'static [u8],
     starts: Vec<usize>,
-    lazy: Option<Box<[LazyImportedMeta]>>,
-    decoded: Box<[std::sync::OnceLock<Box<Const>>]>,
+    lazy: Option<MappedLazyImported>,
+    decoded: Box<[std::sync::OnceLock<Box<[std::sync::OnceLock<Box<Const>>]>>]>,
 }
 
 impl ImportedConstants {
+    fn alloc_decoded(len: usize) -> Box<[std::sync::OnceLock<Box<[std::sync::OnceLock<Box<Const>>]>>]> {
+        let chunks = len.div_ceil(IMPORTED_DECODED_CHUNK);
+        (0..chunks).map(|_| std::sync::OnceLock::new()).collect()
+    }
+
     fn read(bytes: &'static [u8]) -> Self {
         let mut starts = Vec::new();
         let mut r = R(bytes, 0);
@@ -518,33 +559,53 @@ impl ImportedConstants {
             starts.push(r.1);
             read_const::<false>(&mut r);
         }
-        let decoded = (0..starts.len()).map(|_| std::sync::OnceLock::new()).collect();
+        let decoded = Self::alloc_decoded(starts.len());
         Self { bytes, starts, lazy: None, decoded }
     }
 
-    fn from_lazy(entries: Vec<LazyImportedMeta>) -> Self {
-        let decoded = (0..entries.len()).map(|_| std::sync::OnceLock::new()).collect();
-        Self { bytes: &[], starts: Vec::new(), lazy: Some(entries.into_boxed_slice()), decoded }
+    fn from_lazy_mmap(map: memmap2::Mmap, offset: usize, len: usize) -> Self {
+        let decoded = Self::alloc_decoded(len);
+        Self { bytes: &[], starts: Vec::new(), lazy: Some(MappedLazyImported { map, offset, len }), decoded }
     }
 
     #[inline]
     fn len(&self) -> usize {
         match &self.lazy {
-            Some(l) => l.len(),
+            Some(l) => l.len,
             None => self.starts.len(),
         }
     }
 
     #[inline]
+    fn decoded_slot(&self, i: usize) -> &std::sync::OnceLock<Box<Const>> {
+        let chunk_idx = i / IMPORTED_DECODED_CHUNK;
+        let chunk = self.decoded[chunk_idx].get_or_init(|| {
+            let remaining = self.len() - chunk_idx * IMPORTED_DECODED_CHUNK;
+            let chunk_len = remaining.min(IMPORTED_DECODED_CHUNK);
+            (0..chunk_len).map(|_| std::sync::OnceLock::new()).collect()
+        });
+        &chunk[i % IMPORTED_DECODED_CHUNK]
+    }
+
+    fn decoded_count(&self) -> usize {
+        self.decoded
+            .iter()
+            .filter_map(|c| c.get())
+            .flat_map(|c| c.iter())
+            .filter(|cell| cell.get().is_some())
+            .count()
+    }
+
+    #[inline]
     fn name_at(&self, i: usize) -> Name {
         match &self.lazy {
-            Some(l) => l[i].name,
+            Some(l) => l.name_at(i),
             None => Name(R(self.bytes, self.starts[i]).u32()),
         }
     }
 
     fn get(&self, i: usize) -> &Const {
-        self.decoded[i].get_or_init(|| {
+        self.decoded_slot(i).get_or_init(|| {
             assert!(self.lazy.is_none(), "eager access to undecoded lazy dependency constant {i}");
             Box::new(read_const::<true>(&mut R(self.bytes, self.starts[i])))
         })
@@ -552,7 +613,10 @@ impl ImportedConstants {
 
     #[inline]
     fn get_if_decoded(&self, i: usize) -> Option<&Const> {
-        self.decoded[i].get().map(|b| &**b)
+        self.decoded[i / IMPORTED_DECODED_CHUNK]
+            .get()
+            .and_then(|c| c[i % IMPORTED_DECODED_CHUNK].get())
+            .map(|b| &**b)
     }
 
     #[cold]
@@ -560,7 +624,7 @@ impl ImportedConstants {
     fn decode_value(&self, i: usize, mapped: &[Rc<MappedModule>], st: &Store, lane_memos: Option<&LaneMemos>) -> Const {
         match &self.lazy {
             Some(l) => {
-                let meta = l[i];
+                let meta = l.get(i);
                 mapped[meta.mod_idx as usize].decode_const(meta.mod_idx, meta.const_idx, st, lane_memos)
             }
             None => read_const::<true>(&mut R(self.bytes, self.starts[i])),
@@ -569,13 +633,13 @@ impl ImportedConstants {
 
     #[inline]
     fn get_with(&self, i: usize, mapped: &[Rc<MappedModule>], st: &Store) -> &Const {
-        self.decoded[i].get_or_init(|| Box::new(self.decode_value(i, mapped, st, None)))
+        self.decoded_slot(i).get_or_init(|| Box::new(self.decode_value(i, mapped, st, None)))
     }
 
     #[inline]
     fn lparam_count(&self, i: usize) -> usize {
         match &self.lazy {
-            Some(l) => l[i].lparams as usize,
+            Some(l) => l.lparam_count(i),
             None => R(self.bytes, self.starts[i] + 4).u32() as usize,
         }
     }
@@ -1254,7 +1318,7 @@ impl Env {
     /// The structure census's decoded constants: in the imported table (the zygote's, which a lane inherits), among
     /// the local constants, and in the lane's own cache; and the bytes of one.
     pub fn census_decoded(&self) -> ([usize; 3], usize) {
-        let imported = self.imported.decoded.iter().filter(|p| p.get().is_some()).count();
+        let imported = self.imported.decoded_count();
         let local = self.consts.prefix.chunks.iter().flat_map(|c| c.get().into_iter().flat_map(|c| c.iter())).take(self.consts.prefix.len)
             .filter(|c| c.get().is_some()).count();
         let lane = self.lane_decoded.as_ref().map_or(0, |l| l.filled.get());
@@ -1661,7 +1725,7 @@ impl Env {
         let count = self.imported.len();
         if i < count {
             if self.imported.get_if_decoded(i).is_some() { return None; }
-            let meta = self.imported.lazy.as_ref()?[i];
+            let meta = self.imported.lazy.as_ref()?.get(i);
             Some((meta.mod_idx, meta.const_idx))
         } else {
             let local = i - count;
@@ -2294,44 +2358,48 @@ fn read_lazy_deps(
     path: &Path,
     artifacts_dir: Option<&Path>,
 ) -> (ImportedConstants, Vec<Rc<MappedModule>>, rustc_hash::FxHashMap<Name, LazyWf>, rustc_hash::FxHashMap<Name, LazyStructural>) {
-    let data = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    assert!(data.len() >= 8 && &data[..8] == LAZY_DEPS_MAGIC, "{}: bad lazy_deps header", path.display());
-    let mut r = R(&data, 8);
-    let fallback = std::path::PathBuf::from(std::str::from_utf8(r.bytes()).expect("UTF-8 artifacts dir"));
-    let store_dir = artifacts_dir.unwrap_or(&fallback);
-    let n_mods = r.u32() as usize;
-    let mut mapped = Vec::with_capacity(n_mods);
-    for _ in 0..n_mods {
-        let mut hash = [0u8; 32];
-        hash.copy_from_slice(&r.0[r.1..r.1 + 32]);
-        r.1 += 32;
-        let offset = u64::from_le_bytes(r.0[r.1..r.1 + 8].try_into().unwrap()) as usize;
-        r.1 += 8;
-        let len = u64::from_le_bytes(r.0[r.1..r.1 + 8].try_into().unwrap()) as usize;
-        r.1 += 8;
-        mapped.push(Rc::new(MappedModule::deferred(crate::artifact::path(store_dir, &hash), offset, len, hash)));
-    }
-    let n_consts = r.u32() as usize;
-    let mut consts = Vec::with_capacity(n_consts);
-    for _ in 0..n_consts {
-        consts.push(LazyImportedMeta { name: Name(r.u32()), mod_idx: r.u32(), const_idx: r.u32(), lparams: r.u32() });
-    }
-    let n_wf = r.u32() as usize;
-    let mut wf_lazy = rustc_hash::FxHashMap::with_capacity_and_hasher(n_wf, Default::default());
-    for _ in 0..n_wf {
-        let name = Name(r.u32());
-        let source = (r.u32(), r.u32(), r.u32());
-        wf_lazy.insert(name, LazyWf { source, decoded: OnceLock::new() });
-    }
-    let n_struct = r.u32() as usize;
-    let mut structural_lazy = rustc_hash::FxHashMap::with_capacity_and_hasher(n_struct, Default::default());
-    for _ in 0..n_struct {
-        let name = Name(r.u32());
-        let source = (r.u32(), r.u32(), r.u32());
-        structural_lazy.insert(name, LazyStructural { source, decoded: OnceLock::new() });
-    }
-    assert!(r.done(), "{}: trailing bytes", path.display());
-    (ImportedConstants::from_lazy(consts), mapped, wf_lazy, structural_lazy)
+    let map = snapshot_mapping(path).unwrap_or_else(|| panic!("{}: empty lazy_deps", path.display()));
+    let (consts_offset, n_consts, mapped, wf_lazy, structural_lazy) = {
+        let data: &[u8] = &map;
+        assert!(data.len() >= 8 && &data[..8] == LAZY_DEPS_MAGIC, "{}: bad lazy_deps header", path.display());
+        let mut r = R(data, 8);
+        let fallback = std::path::PathBuf::from(std::str::from_utf8(r.bytes()).expect("UTF-8 artifacts dir"));
+        let store_dir = artifacts_dir.unwrap_or(&fallback);
+        let n_mods = r.u32() as usize;
+        let mut mapped = Vec::with_capacity(n_mods);
+        for _ in 0..n_mods {
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&r.0[r.1..r.1 + 32]);
+            r.1 += 32;
+            let offset = u64::from_le_bytes(r.0[r.1..r.1 + 8].try_into().unwrap()) as usize;
+            r.1 += 8;
+            let len = u64::from_le_bytes(r.0[r.1..r.1 + 8].try_into().unwrap()) as usize;
+            r.1 += 8;
+            mapped.push(Rc::new(MappedModule::deferred(crate::artifact::path(store_dir, &hash), offset, len, hash)));
+        }
+        let n_consts = r.u32() as usize;
+        let consts_offset = r.1;
+        let consts_bytes = n_consts.checked_mul(16).expect("lazy_deps consts size");
+        assert!(consts_offset + consts_bytes <= r.0.len(), "{}: truncated lazy_deps consts", path.display());
+        r.1 += consts_bytes;
+        let n_wf = r.u32() as usize;
+        let mut wf_lazy = rustc_hash::FxHashMap::with_capacity_and_hasher(n_wf, Default::default());
+        for _ in 0..n_wf {
+            let name = Name(r.u32());
+            let source = (r.u32(), r.u32(), r.u32());
+            wf_lazy.insert(name, LazyWf { source, decoded: OnceLock::new() });
+        }
+        let n_struct = r.u32() as usize;
+        let mut structural_lazy = rustc_hash::FxHashMap::with_capacity_and_hasher(n_struct, Default::default());
+        for _ in 0..n_struct {
+            let name = Name(r.u32());
+            let source = (r.u32(), r.u32(), r.u32());
+            structural_lazy.insert(name, LazyStructural { source, decoded: OnceLock::new() });
+        }
+        assert!(r.done(), "{}: trailing bytes", path.display());
+        (consts_offset, n_consts, mapped, wf_lazy, structural_lazy)
+    };
+    (ImportedConstants::from_lazy_mmap(map, consts_offset, n_consts), mapped, wf_lazy, structural_lazy)
 }
 
 /// The snapshot in `dir` and its stamp.
@@ -2623,9 +2691,9 @@ mod structural_source_tests {
         for decl in &cs { write_const(&mut wire, &env, &st, decl); }
         let base = ImportedConstants::read(wire.0.leak());
         assert_eq!(base.starts.len(), cs.len());
-        assert!(base.decoded.iter().all(|cell| cell.get().is_none()));
+        assert_eq!(base.decoded_count(), 0);
         for i in (0..cs.len()).rev() {
-            assert!(base.decoded[i].get().is_none());
+            assert!(base.get_if_decoded(i).is_none());
             std::thread::scope(|scope| {
                 let reader = scope.spawn(|| base.get(i));
                 let decoded = base.get(i);
@@ -2773,7 +2841,7 @@ mod structural_source_tests {
         env3.layer_for_lane();
         let c_a = env3.get(&st3, a_name).unwrap();
         assert_eq!(c_a.name, a_name);
-        assert!(env3.imported.decoded[0].get().is_none(), "lane decode must not write inherited OnceLock");
+        assert!(env3.imported.get_if_decoded(0).is_none(), "lane decode must not write inherited OnceLock");
         assert!(std::ptr::eq(c_a, env3.get(&st3, a_name).unwrap()));
         let wf3 = env3.wf_get(&st3, a_name).unwrap();
         assert_eq!(wf3.non_rec, wf_name);

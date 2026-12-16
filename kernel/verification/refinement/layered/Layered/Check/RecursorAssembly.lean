@@ -51,7 +51,6 @@ theorem exprDenotes_closeStack_free {ζ : Sigs} {E : Env ζ} {K : HeadRuleSet ζ
   cases he with
   | bound hc => exact ⟨.bound (by omega) hc, .bound hc⟩
 
-#print axioms exprDenotes_closeStack_free
 
 /-- The body of a recursor's type: the motive applied to the index locals, applied to the major premise. -/
 def recBodyRaw (iq : List (U32 × RawTerm) × (U32 × RawTerm) × (U32 × RawTerm)) : RawTerm :=
@@ -124,7 +123,6 @@ theorem recTyRaw_read {L : LogicalWorld} {Pv Mv Miv : List (U32 × RawTerm)}
   simp only [Bool.false_eq_true, ↓reduceIte] at h
   exact h
 
-#print axioms recTyRaw_read
 
 theorem closeStack_foldl_app (clos : List U32) (D : Nat) :
     ∀ (args : List RawTerm) (h : RawTerm),
@@ -177,7 +175,6 @@ theorem recBody_read {L : LogicalWorld} {iq : List (U32 × RawTerm) × (U32 × R
     obtain ⟨hda, hpa⟩ := hfree hMaj _ ha
     exact ⟨.app hc hdf hda, .app hc hpf hpa⟩
 
-#print axioms recBody_read
 
 /-- Locals stacked above a base stack read their base locals at the same variables. -/
 theorem extendFreeStack_append_lift {k : Nat} (φ₀ : U32 → Option (Var k)) (S c : List U32) {fv : U32}
@@ -268,7 +265,6 @@ theorem baseBinders_read {L : LogicalWorld} {c1 : List U32} {Γ1 : Metalean.Ctx 
       rw [h1, h2]; exact hemb
     · rw [hassoc]; exact hokr
 
-#print axioms baseBinders_read
 
 /-- A binder list read over the variables of `Γ` ends over the variables of `Γ` extended by its telescope. -/
 theorem BindRawDenotes.xi_eq {ζ : Sigs} {E : Env ζ} {K : HeadRuleSet ζ}
@@ -327,7 +323,6 @@ theorem ownIndices_read {L : LogicalWorld} {c1 S3 : List U32} {Γ1 : Metalean.Ct
   · rw [hx']
     exact heq.symm
 
-#print axioms ownIndices_read
 
 /-- Binder lists over consecutive stacks concatenate. -/
 theorem BindRawDenotes.append {L : LogicalWorld} {k : Nat} {φ₀ : U32 → Option (Var k)} :
@@ -354,7 +349,6 @@ theorem BindRawDenotes.append {L : LogicalWorld} {k : Nat} {φ₀ : U32 → Opti
     rw [Tele.append_assoc]
     exact .cons hf hn hR hD hP ih
 
-#print axioms BindRawDenotes.append
 
 /-- A binder in the middle of a binder list reads over the binders before it. -/
 theorem BindRawDenotes.mid {L : LogicalWorld} {k : Nat} {φ₀ : U32 → Option (Var k)} (q : U32 × RawTerm)
@@ -394,6 +388,5 @@ theorem BindRawDenotes.mid {L : LogicalWorld} {k : Nat} {φ₀ : U32 → Option 
     · rw [hΔ]
       exact (Tele.append_assoc (Tele.nil.snoc A0) ΔA (Tele.append (Tele.nil.snoc A) ΔB)).symm
 
-#print axioms BindRawDenotes.mid
 
 end Layered.Check

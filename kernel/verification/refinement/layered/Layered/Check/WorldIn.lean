@@ -262,7 +262,6 @@ theorem _root_.Layered.Nbe.Physical.Inv.term_step {rows : U32 → Option env.Dec
   obtain ⟨a, b, c⟩ := Inv.term_stepIn (A := true) (fun _ => nativeAuthorizedFrame) hinv (ho.toIn true) hlv hok hlw hinst hxN hxL
   exact ⟨a, b.toOuter, c⟩
 
-#print axioms Layered.Nbe.Physical.Inv.term_step
 
 /-- `Terms::node` on an engine's terms. -/
 theorem _root_.Layered.Nbe.Physical.Inv.node_step {rows : U32 → Option env.Decl} {G : Ghost} {Δ : Ctx}

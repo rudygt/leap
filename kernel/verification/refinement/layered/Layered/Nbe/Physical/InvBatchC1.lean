@@ -1665,7 +1665,6 @@ theorem string_type_step {W G Δ} {en en' : nbe.Engine} {r : core.result.Result 
       exact ⟨G', frame.trans post, n, _, known, ⟨cls, fits, rfl⟩, read,
         fun _ => .neutral .const (by simp), origin, (schema rfl).1⟩
 
-#print axioms string_type_step
 
 theorem Inv.of_string_parts {W G Δ} {en en' : nbe.Engine}
     {r : core.result.Result (U32 × U32 × U32 × U32 × U32) nbe.Fail}
