@@ -721,3 +721,14 @@ fn outer_tactic_info_resumes_after_nested_commands() {
     let messages = std::fs::read_to_string(project.0.join("out/Aeneas.messages")).unwrap_or_default();
     assert!(!messages.contains("is not explicitly referenced"), "{messages}");
 }
+
+/// Lean starts each liftTermElabM with its own Core budget, including native Meta calls.
+#[test]
+fn lifted_term_uses_its_own_heartbeat_origin() {
+    check_project(&[("Aeneas", include_str!("../fixtures/lift_term_budget.lean"))]);
+}
+
+#[test]
+fn class_test_respects_reducibility_and_draws_the_telescope_names() {
+    check_project(&[("Aeneas", include_str!("../fixtures/class_telescope.lean"))]);
+}

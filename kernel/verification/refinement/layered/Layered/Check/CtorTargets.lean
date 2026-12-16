@@ -195,7 +195,7 @@ theorem ctorStep_field_shape {rows : U32 → Option env.Decl} {W : World} {T : L
     ∃ o, s'.2.2.val = s.2.2.val ++ [o] := by
   obtain ⟨_, _, _, _, _, _, _, _, _, _, _, harg⟩ := h
   obtain ⟨-, -, -, -, -, hpos⟩ := harg.2 hnp
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hcase⟩ := hpos rfl
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hcase⟩ := hpos rfl
   rcases hcase with ⟨-, hsh, -⟩ | ⟨_, _, _, _, _, -, hsh, -, -, -, -⟩
   · exact ⟨_, hsh⟩
   · exact ⟨_, hsh⟩
@@ -327,7 +327,7 @@ theorem ctorTarget_idxWF {rows : U32 → Option env.Decl} {W : World} {g : GenCo
             Γ hctx hsubEq hEqΓ
           exact ⟨e', he'⟩
       obtain ⟨e', he'⟩ := hden
-      exact cleanTerm_of_exprDenotes hnd₀ he' (fun _ _ h => by simp at h) hRes hStr)
+      exact cleanTerm_of_exprDenotes hnd₀ he' (fun _ _ h => by simp at h) hRes (fun _ => hStr))
     (hKeep := by
       intro st st' e' a b x xs' n len Γ Ξ φ sub d' D' lv hc hstep hrest hkeep hQ hctx hsubEq _ hdDen _ hDEq hdAlt
       obtain ⟨hφ, hlen, hfs, ⟨r, hr, hpeel⟩, hpre, hpost⟩ := hQ
@@ -458,7 +458,7 @@ theorem ctorTarget_idxWF {rows : U32 → Option env.Decl} {W : World} {g : GenCo
     obtain ⟨j, hj, rfl⟩ := List.getElem_of_mem ha
     have hj' : j < (RawTerm.spine rbody).2.length := by rw [← hargsR.length_eq]; exact hj
     obtain ⟨e₂, he₂, _⟩ := hTgtArgs j hj' _ (hargsR.get hj hj') ΞF subF hfsF hnF ΓF hctxF hsubEqF hΓI
-    exact cleanTerm_of_exprDenotes hnd₀ he₂ (fun _ _ h => by simp at h) hRes hStr
+    exact cleanTerm_of_exprDenotes hnd₀ he₂ (fun _ _ h => by simp at h) hRes (fun _ => hStr)
   -- the head's type reads as the former's type, the Π over `I`'s parameters and indices
   let Xs := ctxRecast hnl rfl (I.params ++ I.indices s)
   let Ph : Expr L.ζ L.ps.length nF → Prop := fun H =>

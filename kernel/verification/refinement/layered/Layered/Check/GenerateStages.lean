@@ -61,9 +61,8 @@ theorem generate_phase1 {inp : parse.Input} {inds : Slice inductive.Ind} {ctors 
       List.Forall₂ (fun l p => arenaCell ck1.en.t.u.levels l.val = some (.Param p)) levels.val i0.d.params.val ∧
       (∀ ind ∈ inds.val, FormerCert (engineWorld ck1.en) G1.locals Δ1 ck1.en ck1.gadgets params i0.params.val
         ind.d.ty (i0.params.val + ind.indices.val) ul) ∧
-      (∀ S, NamesFresh W S → (∀ ind ∈ inds.val, RawNamed inp.t.scope ind.d.ty S) →
-        ∀ s (hs : s < inds.val.length), ∃ xs, xs.length = i0.params.val + (inds.val[s]'hs).indices.val ∧
-          FormerCertClean (engineWorld ck1.en) G1.locals Δ1 ck1.en ck1.gadgets params (fun c => S c = false)
+      (∀ s (hs : s < inds.val.length), ∃ xs, xs.length = i0.params.val + (inds.val[s]'hs).indices.val ∧
+          FormerCertClean (engineWorld ck1.en) G1.locals Δ1 ck1.en ck1.gadgets params
             (inds.val[s]'hs).d.ty i0.params.val xs ul ∧
           (∀ k (hk : k < xs.length) xi, termCell ck1.en.t.scope (xs[k]'hk).1.val = some (.Free xi) →
             ∀ lid l, G1.locals Δ1.context lid = some l → l.index = xi.val → l.ty.Below 0 ∧ l.value = none) ∧
@@ -177,23 +176,14 @@ theorem generate_phase1 {inp : parse.Input} {inds : Slice inductive.Ind} {ctors 
         exact ⟨⟨raw, hr.mono hxN1.cells, h0⟩, h2, h3⟩)
   simp only at hn1 hm1 hk1 hi1 hres1 hE2
   refine ⟨G1, _, ul, ds, hq1.inv, hq1.outer, hX1, hev1, hctx1, hkn1, hpar0, huns0,
-    hpart0, hxN1, hxL1, hres, hlv, hlvC, hall, fun S hfr hN => ?_, hgI1, ⟨pqs, hrun, hTP, fun hT hR => hlitP (by rw [htc, hsc]; exact hT) (by rw [htc, hsc]; exact hR), hvfP hnil⟩,
+    hpart0, hxN1, hxL1, hres, hlv, hlvC, hall, ?_, hgI1, ⟨pqs, hrun, hTP, fun hT hR => hlitP (by rw [htc, hsc]; exact hT) (by rw [htc, hsc]; exact hR), hvfP hnil⟩,
     hlen hnil, fun hrf => ?_, by rw [hinp1], hn1, hm1, hk1, hi1, hres1, hils,
     by simpa [alloc.vec.Vec.deref] using hcs, by simpa [alloc.vec.Vec.deref] using hds, hsub, hE2,
     hq1.generation.trans (checker_with_safety_generation hws), hq1.native, hq1.verdictKnown,
     by have := hq1.xL; rw [htc] at this; exact this⟩
-  · -- the input's world, read at the checker over the instantiated universe parameters
-    have hEM : EnvOK ({ ck.en with t := inp.t } : nbe.Engine).t ({ ck.en with t := inp.t } : nbe.Engine).env
-        ctx rows := by
-      change EnvOK inp.t ck.en.env _ rows
-      rw [hevc]; exact hEI
-    have hfr0 : NamesFresh (engineWorld ck.en) S :=
-      (show NamesFresh (engineWorld { ck.en with t := inp.t }) S by rw [hWM]; exact hfr).engine hEM rfl rfl
-        (by rw [htc]; exact hxNT)
-    intro s hs
-    obtain ⟨xs, hl, hc, hvf, hpol⟩ :=
-      hallC S hfr0 (fun i hi => (hN i hi).mono (by rw [htc, hsc]; exact TermArenasExtend.refl _)) s hs
-    exact ⟨xs, hl, hc, fun k hk xi hcx lid l hgl hidx => hq1.inv.ghost_local hgl fun ty val h =>
+  · intro s hs
+    obtain ⟨xs, hl, l, _, hc, hvf, hpol⟩ := hallC s hs
+    exact ⟨xs, hl, ⟨l, hc⟩, fun k hk xi hcx lid l hgl hidx => hq1.inv.ghost_local hgl fun ty val h =>
       hvf k hk xi hcx ty val (by rw [hidx] at h; exact h), hpol⟩
   · rw [hrf] at hrec
     exact has_recursive_ctor_false hq1.outer.store.terms.store

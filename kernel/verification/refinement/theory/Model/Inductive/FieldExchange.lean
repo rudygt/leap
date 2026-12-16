@@ -1023,16 +1023,7 @@ theorem reads_primMap (P : Pred) (b : BlockDecl) (syn : BlockSyn b) (bev : Block
           | step _ ih => intro _ _ h; exact ih (Head.there.inj h)
         exact hmapInj _ h1.symm
       subst hηEq
-      let pubFe : FormerEv P.E syn.universes.length b.types.length :=
-        { np := bev.fe.np, params := bev.fe.params, params_wf := bev.fe.params_wf,
-          nidx := fun s => bev.fe.nidx (Fin.castAdd _ s),
-          indices := fun s => bev.fe.indices (Fin.castAdd _ s),
-          indices_wf := fun s => bev.fe.indices_wf (Fin.castAdd _ s),
-          level := bev.fe.level,
-          A := fun s => bev.fe.A (Fin.castAdd _ s),
-          uA := fun s => bev.fe.uA (Fin.castAdd _ s),
-          A_typed := fun s => bev.fe.A_typed (Fin.castAdd _ s),
-          A_conv := fun s => bev.fe.A_conv (Fin.castAdd _ s) }
+      let pubFe : FormerEv P.E syn.universes.length b.types.length := bev.fe.pub
       have hgp' : TelescopeProjOK (Leap.SessionTheory.axEnv P.E pubFe.A)
           (η₁.map (famAxPrefix P.ζ syn.universes.length b.types.length))
           ((Head.here.map P.pre.sigs).map (famAxPrefix P.ζ syn.universes.length b.types.length))

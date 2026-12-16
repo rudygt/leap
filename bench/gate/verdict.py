@@ -218,14 +218,15 @@ def tests(out, failures):
 # of them that exits nonzero is named, not failed; the milestone's measurements are judged (milestone).
 MEASUREMENTS = {'memory-milestone', 'memory-milestone-user', 'heartbeat-lanes'}
 # The memory milestone's shards (bench/memory-milestone/run.sh leap, OUT/NAME/result.json), each measure's name and the
-# increase over the previous night's that fails the nightly, in percent: the peak's anonymous memory and the process
+# increase over the matched reference's that fails the nightly, in percent: the peak's anonymous memory and the process
 # tree's Pss at it by 5%, the cold build's wall time by 10%, in units of the VM's speed at the time (run.sh's
-# calibrationSeconds, their mean): a slower VM or a busier host is not a slower build. A wall time is judged only
-# against a night that has a calibration too, and every measure only against a night on the same Mathlib pin, Lean
-# version and running kernel release (a cutover's or kernel upgrade's first night has none). Above all, the peak's
-# anonymous memory and the Pss at it are at most stock's for the same pin, Lean version, shape and running kernel
-# release (the median of stock's matched runs, memory-milestone/stock/PIN-LEAN[-user]); cached stock runs with a
-# different or unknown kernel are excluded, and fewer than MIN_STOCK_SAMPLES matched samples mark the check incomplete,
+# calibrationSeconds, their mean). The matched reference is an earlier revision measured beside the head on the same
+# VM in the order head, reference, reference, head (bench/gate/shard-milestone.sh), and a measure regresses only when
+# it is over its limit in both orders; without both pairs the measures are incomplete, never passed (one CPU model's or
+# kernel's memory and build speed are not another's, and a host's load varies over the hours). Above all, the peak's
+# anonymous memory and the Pss at it are at most stock's for the same pin, Lean version, shape, CPU model and running
+# kernel release (the median of stock's matched runs, memory-milestone/stock/PIN-LEAN[-user]); cached stock runs on a
+# different or unknown CPU model or kernel are excluded, and fewer than MIN_STOCK_SAMPLES matched samples mark the check incomplete,
 # never pass.
 MILESTONE = ('memory-milestone', 'memory-milestone-user')
 MILESTONE_MEMORY = ('peakCgroup', 'peakPss')
@@ -239,18 +240,34 @@ def kernel_release(result):
     return k.strip() if isinstance(k, str) and k.strip() else None
 
 
-def milestone_regressions(before, after):
-    """{measure name: description} of AFTER's milestone measures (result.json's) over BEFORE's by more than their
-    limits (MILESTONE_LIMITS)."""
+def cpu_model(result):
+    """The CPU model recorded in RESULT (machine.cpu), or None when unknown."""
+    c = (result.get('machine') or {}).get('cpu')
+    return c.strip() if isinstance(c, str) and c.strip() else None
+
+
+def wall_comparable(before, after):
+    """Whether the wall times of two milestone results compare: both measured, with their calibrations, on the same CPU
+    model and running kernel release. A model's 8-core build speed is its own, which the single-core calibration does
+    not measure (one model calibrates faster and builds slower than another)."""
+    return all(r.get('wallSeconds') and r.get('calibrationSeconds') for r in (before, after)) and \
+        cpu_model(after) is not None and cpu_model(before) == cpu_model(after) and \
+        kernel_release(after) is not None and kernel_release(before) == kernel_release(after)
+
+
+def milestone_regressions(before, after, measures):
+    """{measure name: description} of AFTER's milestone MEASURES (result.json's keys) over BEFORE's by more than their
+    limits (MILESTONE_LIMITS). The wall time only between results whose wall times compare (wall_comparable)."""
     found = {}
-    for key, (label, percent) in MILESTONE_LIMITS.items():
+    for key in measures:
+        label, percent = MILESTONE_LIMITS[key]
         a, b = before.get(key), after.get(key)
         if not (a and b):
             continue
         if key == 'wallSeconds':
-            ca, cb = (sum(r['calibrationSeconds']) / 2 if r.get('calibrationSeconds') else None for r in (before, after))
-            if not (ca and cb):
+            if not wall_comparable(before, after):
                 continue
+            ca, cb = (sum(r['calibrationSeconds']) / 2 for r in (before, after))
             if 100 * (b / cb - a / ca) > percent * (a / ca):
                 found[label] = (f'{label} {a} s -> {b} s, at the VM\'s speed (calibration {ca:.2f} s -> {cb:.2f} s, steal '
                                 f'{after.get("stealPercent")}%) +{100 * (b / cb - a / ca) / (a / ca):.0f}%, over its {percent}%')
@@ -266,19 +283,55 @@ def lean_version(revision):
     return toolchain.removeprefix('leanprover/lean4:v')
 
 
-def previous_milestone(out, name, result, lean_of=lean_version):
-    """(directory, result) of the newest nightly before OUT (beside it, by name) whose milestone shard NAME passed on
-    RESULT's Mathlib pin, Lean version and running kernel release (None when RESULT's kernel is unknown or unmatched)."""
-    kernel = kernel_release(result)
-    if kernel is None:
-        return None
-    lean = lean_of(result['revision'])
+def earlier_milestone(out, name, mathlib, lean, matches, lean_of=lean_version):
+    """(directory, result) of the newest nightly before OUT (beside it, by name) whose milestone shard NAME measured
+    successfully on Mathlib pin MATHLIB and Lean version LEAN and `matches` (a predicate on its result), or None."""
     for d in sorted((d for d in out.parent.iterdir() if d.is_dir() and d.name < out.name), reverse=True):
         r = json.loads((d / name / 'result.json').read_text()) if (d / name / 'result.json').is_file() else None
-        if (r and r.get('exit') == 0 and r.get('mathlib') == result['mathlib']
-                and lean_of(r['revision']) == lean and kernel_release(r) == kernel):
+        if (r and r.get('exit') == 0 and r.get('mathlib') == mathlib
+                and lean_of(r['revision']) == lean and matches(r)):
             return d, r
     return None
+
+
+def milestone_reference(out, name, mathlib, lean, lean_of=lean_version):
+    """The revision milestone shard NAME of nightly OUT measures beside its own on the same VM, the reference its wall time
+    is judged against (bench/gate/shard-milestone.sh): the newest earlier nightly's (beside OUT, by name) whose shard NAME
+    measured successfully on Mathlib pin MATHLIB and Lean version LEAN, whatever its verdict and machine; None without one."""
+    found = earlier_milestone(out, name, mathlib, lean, lambda r: True, lean_of=lean_of)
+    return found[1]['revision'] if found else None
+
+
+# A milestone shard's matched measurements (bench/gate/shard-milestone.sh): the head's and the reference's directories of
+# each order, head first and head second.
+ORDERS = (('.', 'reference'), ('repeat', 'reference-2'))
+
+
+def milestone_pairs(d, head, reference):
+    """The two matched pairs shard-milestone.sh measured into D, in ORDERS: [(head's result.json, reference's)] when all
+    four measured successfully, the head's of a revision starting with HEAD and the reference's of REFERENCE, each pair's
+    wall times comparable; or (None, why not)."""
+    pairs = []
+    for h, r in ORDERS:
+        a, b = (json.loads((d / x / 'result.json').read_text()) if (d / x / 'result.json').is_file() else None for x in (h, r))
+        if a is None or b is None:
+            return None, f'the {"head" if a is None else "reference"}\'s measurement {h if a is None else r} is missing'
+        if a.get('exit') != 0 or b.get('exit') != 0:
+            return None, f'a measurement failed ({h}: exit {a.get("exit")}, {r}: exit {b.get("exit")})'
+        if not str(a.get('revision')).startswith(head) or b.get('revision') != reference:
+            return None, (f'the pair measured {str(b.get("revision"))[:12]} beside {str(a.get("revision"))[:12]}, '
+                          f'not {reference[:12]} beside {head[:12]}')
+        if not wall_comparable(b, a):
+            return None, 'a pair has no calibrated wall times on one CPU model and kernel'
+        pairs.append((a, b))
+    return pairs, None
+
+
+def both_orders(pairs, measures):
+    """{measure name: (its description head first, head second)} of MEASURES over their limits in both of PAIRS' orders
+    (milestone_pairs): one order alone is the host's load, not the head's."""
+    first, second = (milestone_regressions(b, a, measures) for a, b in pairs)
+    return {label: (first[label], second[label]) for label in first if label in second}
 
 
 def stock_lean_version(result):
@@ -288,8 +341,9 @@ def stock_lean_version(result):
 
 
 def stock_milestone(result, stock_root=None, lean_of=lean_version):
-    """Stock's matched runs for RESULT's exact Mathlib pin, Lean version, shape and running kernel release. Cached
-    stock runs with a different pin, Lean version, shape, or a different or unknown kernel are excluded."""
+    """Stock's matched runs for RESULT's exact Mathlib pin, Lean version, shape, CPU model and running kernel release.
+    Cached stock runs with a different pin, Lean version, shape, or a different or unknown CPU model or kernel are
+    excluded (nightly.sh builds stock's on a CPU model and kernel that has none yet)."""
     shape = result.get('shape', 'root')
     pin = result.get('mathlib') or ''
     lean = lean_of(result['revision']) if result.get('revision') else ''
@@ -300,13 +354,14 @@ def stock_milestone(result, stock_root=None, lean_of=lean_version):
     d = root / f'{pin[:12]}-{lean}{suffix}' if pin and lean else None
     ok_runs = [r for p in (sorted(d.glob('*/result.json')) if d is not None else [])
                if (r := json.loads(p.read_text())).get('exit') == 0]
-    kernel = kernel_release(result)
+    kernel, cpu = kernel_release(result), cpu_model(result)
     matched = [r for r in ok_runs
-               if kernel is not None
+               if kernel is not None and cpu is not None
                and r.get('mathlib') == pin
                and stock_lean_version(r) == lean
                and r.get('shape', 'root') == shape
-               and kernel_release(r) == kernel]
+               and kernel_release(r) == kernel
+               and cpu_model(r) == cpu]
     excluded = len(ok_runs) - len(matched)
     metrics = {}
     for k in MILESTONE_MEMORY:
@@ -317,27 +372,33 @@ def stock_milestone(result, stock_root=None, lean_of=lean_version):
 
 
 def milestone(out, name, failures, stock_root=None, lean_of=lean_version):
-    """Judge memory milestone shard NAME and return its structured summary (stock + previous comparable Leap for both
-    memory metrics), or None when NAME has no passing result.json."""
+    """Judge memory milestone shard NAME and return its structured summary (each measure against stock and against the
+    matched reference measured beside it), or None when NAME has no passing result.json."""
     path = out / name / 'result.json'
     result = json.loads(path.read_text()) if path.is_file() else None
     if not result or result.get('exit') != 0:
         return None
     kernel = kernel_release(result)
     stock = stock_milestone(result, stock_root=stock_root, lean_of=lean_of)
-    previous = previous_milestone(out, name, result, lean_of=lean_of)
-    regs = milestone_regressions(previous[1], result) if previous else {}
+    planned = (out / f'{name}.reference').read_text().strip() if (out / f'{name}.reference').is_file() else 'none'
+    head = (out / 'revision').read_text().strip() if (out / 'revision').is_file() else ''
+    pairs, unpaired = ((None, 'no earlier successful run on the same pin and Lean version to measure beside it') if planned == 'none'
+                  else milestone_pairs(out / name, head, planned))
+    regs = both_orders(pairs, MILESTONE_LIMITS) if pairs else {}
     report = {
         'shard': name,
         'shape': result.get('shape', 'root' if name == 'memory-milestone' else 'user'),
         'revision': result.get('revision', ''),
         'mathlib': result.get('mathlib', ''),
         'kernel': kernel,
+        'cpu': cpu_model(result),
         'stockMatched': stock['matched'],
         'stockExcluded': stock['excluded'],
-        'previousRun': previous[0].name if previous else None,
+        'reference': ({'status': 'comparable', 'revision': planned} if pairs
+                      else {'status': 'unavailable', 'reason': unpaired}),
         'metrics': {},
     }
+    machine = f'{cpu_model(result) or "an unknown CPU"} with kernel {kernel}'
     for key in MILESTONE_MEMORY:
         label = MILESTONE_LIMITS[key][0]
         val = result.get(key)
@@ -350,10 +411,10 @@ def milestone(out, name, failures, stock_root=None, lean_of=lean_version):
         elif not sm or sm['runs'] < MIN_STOCK_SAMPLES:
             runs = sm['runs'] if sm else 0
             stock_info = {'status': 'incomplete', 'runs': runs, 'excluded': stock['excluded'],
-                          'reason': f'{runs} matched stock sample(s) for kernel {kernel} (need >= {MIN_STOCK_SAMPLES})'}
+                          'reason': f'{runs} matched stock sample(s) for {machine} (need >= {MIN_STOCK_SAMPLES})'}
             failures.append((name, f'{label} stock baseline incomplete',
-                             f'incomplete: {runs} matched stock sample(s) for kernel {kernel} '
-                             f'(need >= {MIN_STOCK_SAMPLES}; excluded {stock["excluded"]} with different or unknown kernel)'))
+                             f'incomplete: {runs} matched stock sample(s) for {machine} '
+                             f'(need >= {MIN_STOCK_SAMPLES}; excluded {stock["excluded"]} on a different or unknown CPU model or kernel)'))
         else:
             median = sm['median']
             over = bool(val and val > median)
@@ -368,38 +429,38 @@ def milestone(out, name, failures, stock_root=None, lean_of=lean_version):
             }
             if over:
                 failures.append((name, f'{label} over stock', f'{label} {val / 2**30:.2f} GiB, over stock\'s '
-                                 f'{median / 2**30:.2f} GiB (median of {sm["runs"]} runs on the same pin, Lean version and kernel {kernel})'))
-        if previous and previous[1].get(key) and val:
-            prev_val = previous[1][key]
-            delta_b = val - prev_val
-            prev_info = {
-                'status': 'comparable',
-                'run': previous[0].name,
-                'revision': previous[1].get('revision', ''),
-                'bytes': prev_val,
-                'deltaBytes': delta_b,
-                'deltaPct': round(100 * delta_b / prev_val, 2),
-                'regression': label in regs,
-            }
-        else:
-            why = 'unknown kernel release' if kernel is None else f'no earlier passing run on same pin, Lean version and kernel {kernel}'
-            prev_info = {'status': 'unavailable', 'reason': why}
-        report['metrics'][label] = {'bytes': val, 'stock': stock_info, 'previousLeap': prev_info}
-    if previous:
-        for label, text in regs.items():
-            failures.append((name, label, f'{text} against {previous[0].name}'))
+                                 f'{median / 2**30:.2f} GiB (median of {sm["runs"]} runs on the same pin, Lean version and {machine})'))
+        report['metrics'][label] = {'bytes': val, 'stock': stock_info, 'pairs': pair_values(pairs, key), 'regression': label in regs}
+    report['metrics']['wall'] = {'seconds': result.get('wallSeconds'), 'pairs': pair_values(pairs, 'wallSeconds'),
+                                 'regression': 'wall' in regs}
+    # Each measure is judged against the reference measured beside it on the same VM, in both orders: over the limit in
+    # both, it fails; without both pairs none is judged, and the milestone is incomplete, never passed.
+    for label, (first, second) in regs.items():
+        failures.append((name, label, f'{first} with the head first, and {second} with it second, against '
+                         f'{planned[:12]} measured beside it on the same VM'))
+    if not pairs:
+        failures.append((name, 'matched reference incomplete',
+                         f'incomplete: {unpaired}: memory and wall time are not judged'))
     return report
 
 
+def pair_values(pairs, key):
+    """[[head's, reference's]] of KEY in each of PAIRS' orders (milestone_pairs), or None without pairs."""
+    return [[a.get(key), b.get(key)] for a, b in pairs] if pairs else None
+
+
 def format_milestone_summary(reports):
-    """Human-readable lines for each milestone shard: both memory metrics vs matched stock and vs previous comparable Leap."""
+    """Human-readable lines for each milestone shard: its CPU model and kernel, each memory metric against matched stock
+    and against the reference measured beside it, and the wall time against that reference."""
     lines = []
     for name in MILESTONE:
         rep = reports.get(name)
         if not rep:
             continue
-        k = rep['kernel'] or 'unknown'
-        lines.append(f'milestone {name} ({rep["shape"]}, kernel {k}):')
+        ref = rep['reference']
+        lines.append(f'milestone {name} ({rep["shape"]}, {rep.get("cpu") or "unknown CPU"}, kernel {rep["kernel"] or "unknown"}, '
+                     + (f'reference {ref["revision"][:12]} beside it on the same VM):' if ref['status'] == 'comparable'
+                        else f'reference INCOMPLETE: {ref["reason"]}):'))
         for label in ('anon', 'pss'):
             m = rep['metrics'].get(label, {})
             val = m.get('bytes')
@@ -410,14 +471,20 @@ def format_milestone_summary(reports):
             else:
                 st_str = (f'stock {st["medianBytes"] / 2**30:.2f} GiB ({st["ratio"]:.2f}x, n={st["runs"]}, '
                           f'excl={st["excluded"]}, {st["status"].upper()})')
-            pv = m.get('previousLeap', {})
-            if pv.get('status') == 'comparable':
-                pv_str = (f'prev {pv["run"]}: {pv["bytes"] / 2**30:.2f} -> {val / 2**30:.2f} GiB '
-                          f'({pv["deltaBytes"] / 2**20:+.1f} MiB, {pv["deltaPct"]:+.1f}%)')
-            else:
-                pv_str = f'prev comparable Leap: unavailable ({pv.get("reason", "unmatched")})'
-            lines.append(f'  {label:4s} {cur} | {st_str} | {pv_str}')
+            lines.append(f'  {label:4s} {cur} | {st_str} | {pair_text(m, 2**30, "GiB")}')
+        w = rep['metrics']['wall']
+        seconds = f'{w["seconds"]:.0f} s' if w.get('seconds') else 'missing'
+        lines.append(f'  wall {seconds} | {pair_text(w, 1, "s")}')
     return lines
+
+
+def pair_text(metric, unit, name):
+    """A measure's head/reference values in both orders and their changes, as the summary prints them."""
+    if not metric.get('pairs'):
+        return 'beside the reference: not judged'
+    return ('head/reference: ' + ', '.join(f'{a / unit:.2f}/{b / unit:.2f} {name} ({100 * (a / b - 1):+.1f}%)'
+                                            for a, b in metric['pairs'])
+            + (', REGRESSION in both orders' if metric['regression'] else ''))
 
 
 # The parts rerun.sh runs again item by item, and the items of a failure that name none of them (a whole part's).

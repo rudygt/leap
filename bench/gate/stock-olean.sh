@@ -2905,11 +2905,12 @@ run_meta do
   logInfo m!"SCRONLY:{Lean.maxHeartbeats.get (← getOptions)}/we={Lean.warningAsError.get (← getOptions)}/ai={Lean.Elab.autoImplicit.get (← getOptions)}/pp={Lean.pp.all.get (← getOptions)}"
 def scrOnlyWarn (x : Nat) : Nat := 0
 LEAN
-  # Cold RawLean on declared dependency target: SDep.Base preserves Lake 50000, SDep.Mid runs raw 200000, no `.lake/leap/set` created
+  # Cold RawLean on declared dependency target: SDep.Base preserves Lake 50000 (cached, silent on stdout), SDep.Mid runs raw 200000, no `.lake/leap/set` created
   txt=$(run_in "$dashd_dir/ws-strict" "$LEAP" env lean .lake/packages/sdep/SDep/Mid.lean)
-  printf '%s\n' "$txt" | grep -qF "SBASE:50000"
   printf '%s\n' "$txt" | grep -qF "SMID:200000/we=false"
+  if printf '%s\n' "$txt" | grep -qF "SBASE:50000"; then echo "RawLean leaked dep logInfo SBASE:50000"; exit 1; fi
   [ ! -d "$dashd_dir/ws-strict/.lake/leap/set" ]
+  expect_ok_has "$dashd_dir/ws-strict" "SBASE:50000" "$LEAP" lean .lake/packages/sdep/SDep/Base.lean
 
   # Prebuild stock `.olean`s and warm default `leap build`
   (cd "$dashd_dir/ws-strict" && "$TC/lake" build App) >/dev/null 2>&1
@@ -5016,3 +5017,271 @@ LEAN
 sqs_rc=$?
 row staged-query-shim-replay $(( sqs_rc == 0 )) "$sqs_detail"
 rm -rf "$sqs_dir" "$sqs_home"
+
+# raw-lean-output-diff: byte-identical stdout, stderr (empty on normal runs), and exit code
+# between stock `lake env lean` and Leap's `leap env lean`, `lake env lean`, and raw `lean` shim
+# across infos (`#eval`, `logInfo` with tabs/whitespace/multiline), warnings, errors, named errors,
+# `-DprintMessageEndPos=true`, `-DwarningAsError=true`, path spellings, scratch files, malformed
+# import headers, cold/warm cache, and warning-producing dependencies.
+rlo_dir="$w/raw-lean-output-diff"
+rlo_home="$w/home-raw-lean-output-diff"
+rm -rf "$rlo_dir" "$rlo_home"
+mkdir -p "$rlo_dir/bin" "$rlo_dir/ws/App" "$rlo_home/.cache/leap/toolchains"
+ln -sfn "$set" "$rlo_home/.cache/leap/toolchains/$LEAN_ELAN"
+for shared_cache in native prepared image-hashes; do
+  [ -e "$HOME/.cache/leap/$shared_cache" ] && ln -sfn "$HOME/.cache/leap/$shared_cache" "$rlo_home/.cache/leap/$shared_cache"
+done
+ln -sfn "$BIN" "$rlo_dir/bin/leap"
+ln -sfn "$BIN" "$rlo_dir/bin/lake"
+ln -sfn "$BIN" "$rlo_dir/bin/lean"
+
+rlo_detail=$(
+  set -euo pipefail
+  LEAP="$rlo_dir/bin/leap"
+  LAKE="$rlo_dir/bin/lake"
+  LEAN="$rlo_dir/bin/lean"
+  ws="$rlo_dir/ws"
+  outd="$rlo_dir/cmp"
+  mkdir -p "$outd"
+
+  printf '%s\n' "$LEAN_TOOLCHAIN" > "$ws/lean-toolchain"
+  cat > "$ws/lakefile.toml" <<'TOML'
+name = "rlo"
+defaultTargets = ["App"]
+[[lean_lib]]
+name = "App"
+TOML
+
+  cat > "$ws/App/WarnDep.lean" <<'LEAN'
+def depWarnFn (unusedDep : Nat) : Nat := 7
+LEAN
+  cat > "$ws/App/Info.lean" <<'LEAN'
+import Lean
+import App.WarnDep
+open Lean
+#eval IO.println "EXPORT\tfoo\tbar"
+#eval IO.println "  leading_and_trailing  "
+#eval IO.println "line1\nline2"
+run_meta do
+  logInfo m!"INFO_ONLY:{depWarnFn 0}"
+#check @Nat.succ
+LEAN
+  cat > "$ws/App/Warn.lean" <<'LEAN'
+import App.WarnDep
+def warnOne (unusedA : Nat) : Nat := depWarnFn 0
+theorem warnTwo : True := by sorry
+#eval IO.println "AFTER_WARN"
+LEAN
+  cat > "$ws/App/Err.lean" <<'LEAN'
+import App.WarnDep
+#eval IO.println "BEFORE_ERR"
+def warnBeforeErr (unusedB : Nat) : Nat := depWarnFn 0
+def badIdent : Nat := noSuchRawLeanIdent
+def badType : Nat := "not_a_nat"
+LEAN
+  cat > "$ws/App/BadHeader.lean" <<'LEAN'
+import
+LEAN
+  cat > "$ws/Scratch.lean" <<'LEAN'
+import App.WarnDep
+#eval IO.println "SCRATCH\tROW"
+def scratchWarn (unusedS : Nat) : Nat := depWarnFn 0
+LEAN
+  cat > "$ws/App.lean" <<'LEAN'
+import App.WarnDep
+LEAN
+
+  # Build stock App.WarnDep so stock `lake env lean` resolves imports cleanly.
+  (cd "$ws" && PATH="$TC:$PATH" "$TC/lake" build App.WarnDep) >/dev/null 2>&1
+
+  # Compare stock `lake env lean <args...>` against a Leap raw entrypoint byte-for-byte.
+  cmp_raw() {
+    local label=$1 entry=$2; shift 2
+    local s_out="$outd/${label}.stock.out" s_err="$outd/${label}.stock.err"
+    local l_out="$outd/${label}.leap.out"  l_err="$outd/${label}.leap.err"
+    local s_rc=0 l_rc=0
+    (cd "$ws" && PATH="$TC:$PATH" "$TC/lake" env "$TC/lean" "$@") >"$s_out" 2>"$s_err" || s_rc=$?
+    case "$entry" in
+      leap_env) (cd "$ws" && HOME="$rlo_home" LEAP_CACHE_URL=http://127.0.0.1:9 PATH="$TC:$PATH" "$LEAP" env lean "$@") >"$l_out" 2>"$l_err" || l_rc=$? ;;
+      lake_env) (cd "$ws" && HOME="$rlo_home" LEAP_CACHE_URL=http://127.0.0.1:9 PATH="$TC:$PATH" "$LAKE" env lean "$@") >"$l_out" 2>"$l_err" || l_rc=$? ;;
+      raw_lean) (cd "$ws" && HOME="$rlo_home" LEAP_CACHE_URL=http://127.0.0.1:9 PATH="$TC:$PATH" "$LEAN" "$@") >"$l_out" 2>"$l_err" || l_rc=$? ;;
+      *) echo "unknown entry $entry"; exit 1 ;;
+    esac
+    if [ "$s_rc" -ne "$l_rc" ]; then
+      echo "$label: exit mismatch stock=$s_rc leap=$l_rc"
+      echo "--- stock stdout ---"; cat "$s_out"; echo "--- leap stdout ---"; cat "$l_out"
+      echo "--- stock stderr ---"; cat "$s_err"; echo "--- leap stderr ---"; cat "$l_err"
+      exit 1
+    fi
+    if ! cmp -s "$s_out" "$l_out"; then
+      echo "$label: stdout mismatch"
+      diff -u "$s_out" "$l_out" || true
+      exit 1
+    fi
+    if ! cmp -s "$s_err" "$l_err"; then
+      echo "$label: stderr mismatch"
+      diff -u "$s_err" "$l_err" || true
+      exit 1
+    fi
+    if [ -s "$l_err" ]; then
+      echo "$label: expected empty stderr, got: $(cat "$l_err")"
+      exit 1
+    fi
+  }
+
+  # Cold and warm info (`#eval` tabs/whitespace/multiline, `logInfo`, `#check`) with warning-producing dep.
+  cmp_raw info-cold-leap      leap_env App/Info.lean
+  cmp_raw info-warm-leap      leap_env App/Info.lean
+  cmp_raw info-warm-lake      lake_env App/Info.lean
+  cmp_raw info-warm-lean      raw_lean App/Info.lean
+
+  # Warnings (`unusedVariables`, `sorry`) + `#eval` in order, plus `-DwarningAsError=true` and `-DprintMessageEndPos=true`.
+  cmp_raw warn-cold-leap      leap_env App/Warn.lean
+  cmp_raw warn-warm-lake      lake_env App/Warn.lean
+  cmp_raw warn-warm-lean      raw_lean App/Warn.lean
+  cmp_raw warn-wae-leap       leap_env -DwarningAsError=true App/Warn.lean
+  cmp_raw warn-endpos-leap    leap_env -DprintMessageEndPos=true App/Warn.lean
+  cmp_raw warn-weakend-lake   lake_env -Dweak.printMessageEndPos=true App/Warn.lean
+
+  # Mixed info + warning + named error + unnamed error, across path spellings (`App/...`, `./App/...`, absolute).
+  cmp_raw err-rel-leap        leap_env App/Err.lean
+  cmp_raw err-dot-lake        lake_env ./App/Err.lean
+  cmp_raw err-abs-lean        raw_lean "$ws/App/Err.lean"
+  cmp_raw err-endpos-leap     leap_env -DprintMessageEndPos=true App/Err.lean
+
+  # Malformed import header and standalone scratch file outside declared libraries.
+  cmp_raw bad-header-leap     leap_env App/BadHeader.lean
+  cmp_raw bad-header-lake     lake_env App/BadHeader.lean
+  cmp_raw scratch-leap        leap_env Scratch.lean
+  cmp_raw scratch-lean        raw_lean ./Scratch.lean
+
+  echo "ok (18 byte-identical stdout/stderr/exit differential checks across leap env lean, lake env lean, raw lean shim)"
+) 2>&1
+rlo_rc=$?
+row raw-lean-output-diff $(( rlo_rc == 0 )) "$rlo_detail"
+rm -rf "$rlo_dir" "$rlo_home"
+
+# Differential parity of generated auxiliary declaration names (`auxDeclNGen` semantics): every non-`_eval` constant
+# name emitted by Leap matches stock Lean 4.36 across `where finally` + `abstractProof` (public `assemble₁._proof_3`),
+# private `auxLemmasExt` reuse across `def`s, `structure` projections/`_default`/`_flat_ctor`, `local elab`,
+# imported matcher splitter `_sparseCasesOn` + `else_eq`, and cross-branch `realizeConst` in async theorems.
+adn_dir=$w/aux-decl-ngen
+adn_home=$w/home-aux-decl-ngen
+mkdir -p "$adn_dir/ws/Parity" "$adn_dir/out" "$adn_dir/bin" "$adn_home/.cache/leap/toolchains"
+ln -sfn "$set" "$adn_home/.cache/leap/toolchains/$LEAN_ELAN"
+ln -sf "$BIN" "$adn_dir/bin/leap"
+adn_detail=$(
+  set -euo pipefail
+  ws="$adn_dir/ws"
+  outd="$adn_dir/out"
+  LEAP="$adn_dir/bin/leap"
+  printf '%s\n' "$LEAN_TOOLCHAIN" > "$ws/lean-toolchain"
+  cat > "$ws/lakefile.toml" <<'TOML'
+name = "auxparity"
+defaultTargets = ["Parity"]
+[[lean_lib]]
+name = "Parity"
+TOML
+
+  cat > "$ws/Parity/Base.lean" <<'LEAN'
+module
+public section
+inductive Tag | a | b | c | d | e | f | g | h | i | j
+@[expose] public def tagVal : Tag → Tag → Nat
+  | .a, .a => 1
+  | .b, .b => 2
+  | _, _ => 3
+
+@[inline, expose, implicit_reducible]
+public def assembleLike (a : ByteArray) (i : Nat) (h : i + 1 < a.size) : Nat :=
+  let b0 := a[i]
+  let b1 := a[i + 1]
+  b0.toNat + b1.toNat
+where finally
+  omega
+LEAN
+
+  cat > "$ws/Parity/Checks.lean" <<'LEAN'
+import Parity.Base
+import Lean
+open Lean
+
+-- 1. Private auxLemmasExt reuse across defs (MData-preserving AuxLemma.ty)
+def reuse1 (n : Nat) (h : n < 5) : Nat :=
+  if h2 : n < 10 then n else by exfalso; omega
+
+def reuse2 (n : Nat) (h : n < 5) : Nat :=
+  if h2 : n < 10 then n + 1 else by exfalso; omega
+
+-- 2. Command-level auxDeclNGen parity across structure, local elab, theorem, def, inductive
+def showCmdIdx (tag : String) : Elab.Command.CommandElabM Unit := do
+  let s ← Elab.Command.liftCoreM do return (← get).auxDeclNGen.idx
+  IO.println s!"CMDIDX {tag}={s}"
+
+#eval showCmdIdx "0_start"
+structure Pair where
+  x : Nat := 1
+  y : Nat := 2
+#eval showCmdIdx "1_struct"
+local elab "id_syn" x:term : term => Elab.Term.elabTerm x none
+#eval showCmdIdx "2_local_elab"
+theorem pair_x : id_syn (Pair.mk 1 2).x = 1 := rfl
+#eval showCmdIdx "3_thm"
+def inc (n : Nat) : Nat := n + 1
+#eval showCmdIdx "4_def"
+inductive Two | a | b
+#eval showCmdIdx "5_ind"
+
+-- 3. Imported matcher splitter realization (_sparseCasesOn_3, _5, _7) + cross-branch replay in sibling theorems
+theorem tag_thm1 (x y : Tag) (ha : x ≠ .a) (hb : x ≠ .b) : tagVal x y = 3 := by
+  unfold tagVal
+  split <;> simp_all
+
+theorem tag_thm2 (x y : Tag) (ha : x ≠ .a) (hb : x ≠ .b) : tagVal x y = 3 := by
+  unfold tagVal
+  split <;> simp_all
+
+-- 4. Dump every non-_eval declaration name from both Parity.Base and Parity.Checks
+#eval show MetaM Unit from do
+  let env ← getEnv
+  let mut ns : Array String := #[]
+  if let some idx := env.getModuleIdx? `Parity.Base then
+    for n in env.header.moduleData[idx.toNat]!.constNames do
+      let s := n.toString
+      if !s.startsWith "_eval" then ns := ns.push s!"BASE\t{s}"
+  for (n, _) in env.constants.map₂.toList do
+    let s := n.toString
+    if !s.startsWith "_eval" then ns := ns.push s!"CHECKS\t{s}"
+  for line in ns.qsort (· < ·) do
+    IO.println line
+LEAN
+
+  cat > "$ws/Parity.lean" <<'LEAN'
+import Parity.Checks
+LEAN
+
+  if ! (cd "$ws" && PATH="$TC:$PATH" "$TC/lake" build Parity.Base) >"$outd/lake-base.log" 2>&1; then
+    echo "lake build Parity.Base failed:"
+    cat "$outd/lake-base.log"
+    exit 1
+  fi
+  (cd "$ws" && PATH="$TC:$PATH" "$TC/lake" env "$TC/lean" Parity/Checks.lean) >"$outd/stock.out" 2>"$outd/stock.err"
+  # Remove stock .lake artifacts so Leap elaborates both Parity.Base and Parity.Checks from source.
+  rm -rf "$ws/.lake"
+  (cd "$ws" && HOME="$adn_home" LEAP_CACHE_URL=http://127.0.0.1:9 PATH="$TC:$PATH" "$LEAP" env lean Parity/Checks.lean) >"$outd/leap.out" 2>"$outd/leap.err"
+  if ! cmp -s "$outd/stock.out" "$outd/leap.out"; then
+    echo "aux-decl-ngen-parity stdout mismatch"
+    diff -u "$outd/stock.out" "$outd/leap.out" || true
+    exit 1
+  fi
+  if [ -s "$outd/leap.err" ]; then
+    echo "aux-decl-ngen-parity unexpected stderr: $(cat "$outd/leap.err")"
+    exit 1
+  fi
+  n_base=$(grep -c '^BASE	' "$outd/leap.out")
+  n_checks=$(grep -c '^CHECKS	' "$outd/leap.out")
+  echo "ok (identical Parity.Base [$n_base decls] + Parity.Checks [$n_checks decls] + 6 command-index probes)"
+) 2>&1
+adn_rc=$?
+row aux-decl-ngen-parity $(( adn_rc == 0 )) "$adn_detail"
+rm -rf "$adn_dir" "$adn_home"

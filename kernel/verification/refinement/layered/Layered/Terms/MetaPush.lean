@@ -98,11 +98,12 @@ theorem cellMeta_of_encoding {L : verified_arena.Arena level_ast.Univ} {s' : sco
         (∃ v1 : U32, v1.val < 2 ^ 31 - 1 ∧ u = 2147483648#u32 ||| v1 ∧
           arenaCell s'.wide_masks v1.val = some mask ∧ 2 ^ 31 ≤ mask.val ∧
           mask ≠ scope_backend.ALL_VARIABLES)))
-    (hunary : (kind = .Bound ∨ kind = .Free ∨ kind = .Sort ∨ kind = .Nat ∨ kind = .Str) → b = 0#u32) :
+    (hunary : (kind = .Bound ∨ kind = .Free ∨ kind = .Sort ∨ kind = .Nat ∨ kind = .Str) → b = 0#u32)
+    (hconst : ∀ n, raw = .const n [] → b = 0#u32) :
     CellMetaOK L s' i ⟨a, b, u, kind, flags, mt.short_bound⟩ raw := by
   obtain ⟨fin, fsat, fpoly⟩ := pack_flags_spec hfl
   refine ⟨fun hlt => ?_, fun hns => ?_, fun hne => hmt.sbound hne, fun hm => ?_, fun hne => ?_,
-    fun hz => hpoly (fpoly.mp hz), hunary⟩
+    fun hz => hpoly (fpoly.mp hz), hunary, hconst⟩
   · by_cases hf : mt.free.val < 127
     · exact (fin hf).2.trans hmt.free
     · exact absurd hlt (fsat (by omega))
@@ -151,6 +152,48 @@ theorem packPlan_unary {sc : scope_backend.Storage} {node : expr_ast.Node} {val 
     first
       | (intro _; rfl)
       | (intro hk; rcases hk with hk | hk | hk | hk | hk <;> cases hk)
+
+/-- The planning step of `pack_and_push` leaves `b = 0` for an empty-argument constant. -/
+private theorem packPlan_constEmpty {sc : scope_backend.Storage} {node : expr_ast.Node} {val index : U32}
+    {kind : scope_backend.PackedKind} {a b : U32} {pe : Option (Array U32 2#usize)}
+    {pl : Option expr_ast.universe_args.UniverseArgs} {pn : Option (alloc.sync.Arc num_bigint.biguint.BigUint)}
+    {ps : Option (alloc.sync.Arc String)} {raw : RawTerm}
+    (hr : RawOfNode (termCell sc) node raw)
+    (hst : packPlan sc node val = ok (.inl (index, kind, a, b, pe, pl, pn, ps))) :
+    ∀ n, raw = .const n [] → b = 0#u32 := by
+  cases node with
+  | Const n us =>
+    simp only [RawOfNode] at hr
+    subst hr
+    intro n' hraw
+    have hnil : UniverseArgs.toList us = [] := (RawTerm.const.inj hraw).2
+    dsimp only [packPlan] at hst
+    obtain ⟨sl, hsl, hst⟩ := bind_eq_ok hst
+    have hslv := as_slice_val hsl
+    obtain ⟨emp, hemp, hst⟩ := bind_eq_ok hst
+    simp only [core.slice.Slice.is_empty] at hemp
+    cases Result.ok_injective hemp
+    obtain ⟨s1, hs1, hst⟩ := bind_eq_ok hst
+    cases s1 with
+    | inr p => cases Result.ok_injective hst
+    | inl t1 =>
+      obtain ⟨n1, b1, o1⟩ := t1
+      dsimp only at hst
+      cases Result.ok_injective hst
+      have hz : sl.length = 0 := by
+        change sl.val.length = 0
+        rw [hslv, hnil]; rfl
+      simp only [hz, decide_true, ↓reduceIte] at hs1
+      cases Result.ok_injective hs1
+      rfl
+  | Bound _ | Free _ | «Sort» _ | Nat _ | Str _ =>
+    simp only [RawOfNode] at hr; subst hr; intro _ h; cases h
+  | App _ _ | Lam _ _ | Pi _ _ =>
+    obtain ⟨_, _, rfl, -, -⟩ := hr; intro _ h; cases h
+  | Let _ _ _ =>
+    obtain ⟨_, _, _, rfl, -, -, -⟩ := hr; intro _ h; cases h
+  | Proj _ _ _ =>
+    obtain ⟨_, rfl, -⟩ := hr; intro _ h; cases h
 
 /-- The range step of `pack_and_push` encodes the mask: a wide slot holds the loose bound, or the mask
 is inline, `U_ALL` or in a fresh wide slot. -/
@@ -254,6 +297,7 @@ theorem packPush_meta {L : verified_arena.Arena level_ast.Univ} {s s' : scope_ba
     (hmt : MetaExact mt raw) (hpoly : mt.polymorphic = false → raw.LevelsOK (LevelClosedA (arenaCell L)))
     (hroom : arenaLen s.packed < U32.max) (hi : i.val = termLen s)
     (hunary : (kind = .Bound ∨ kind = .Free ∨ kind = .Sort ∨ kind = .Nat ∨ kind = .Str) → b = 0#u32)
+    (hconst : ∀ n, raw = .const n [] → b = 0#u32)
     (enc : (mt.short_bound = core.num.U16.MAX → ∃ v1 : U32, v1.val = arenaLen s.wide_masks ∧
       v1.val < 2 ^ 31 - 1 ∧ u = 2147483648#u32 ||| v1 ∧ ∃ lo, scope_backend.Meta.loose mt = ok lo ∧
       pw = some lo) ∧
@@ -325,7 +369,7 @@ theorem packPush_meta {L : verified_arena.Arena level_ast.Univ} {s s' : scope_ba
   refine ⟨hkept, fun p hp => ?_⟩
   rw [hp6, hi, show termLen s = arenaLen s.packed from rfl, hcell6] at hp
   cases hp
-  refine cellMeta_of_encoding hmt hpoly hfl hsat (fun hm => ?_) (fun hne => ?_) hunary
+  refine cellMeta_of_encoding hmt hpoly hfl hsat (fun hm => ?_) (fun hne => ?_) hunary hconst
   · obtain ⟨v1, hv1, hlt, hu1, lo, hlo, hpw⟩ := enc.1 hm
     exact ⟨v1, hlt, hu1, lo, hlo, by rw [hw5, hv1]; exact hwide5.2 _ hpw⟩
   · obtain ⟨mask, hmk, hcase⟩ := enc.2 hne
@@ -339,6 +383,7 @@ theorem packPush_meta {L : verified_arena.Arena level_ast.Univ} {s s' : scope_ba
 theorem pack_and_push_meta {L : verified_arena.Arena level_ast.Univ} {s s' : scope_backend.Storage}
     {node : expr_ast.Node} {mt : scope_backend.Meta} {i : U32} {raw : RawTerm} (hwf : TermStoreWF s)
     (hbase : s.free_tail.val ≠ [] → s.free_tail_base.val ≤ termLen s)
+    (hr : RawOfNode (termCell s) node raw)
     (hmt : MetaExact mt raw) (hpoly : mt.polymorphic = false → raw.LevelsOK (LevelClosedA (arenaCell L)))
     (h : scope_backend.Storage.pack_and_push s node mt = ok (some i, s')) :
     TailKept s s' ∧ ∀ p, arenaCell s'.packed i.val = some p → CellMetaOK L s' i p raw := by
@@ -360,7 +405,8 @@ theorem pack_and_push_meta {L : verified_arena.Arena level_ast.Univ} {s s' : sco
     subst hrngv
     obtain ⟨s1, hs1, h⟩ := bind_eq_ok h
     rcases s1 with ⟨u, pw, i1⟩ | q
-    · exact packPush_meta hwf hbase hmt hpoly hroom hi (packPlan_unary hst) (packRange_enc hwf hs1) h
+    · exact packPush_meta hwf hbase hmt hpoly hroom hi (packPlan_unary hst)
+        (packPlan_constEmpty hr hst) (packRange_enc hwf hs1) h
     · cases packRange_inr hs1
       cases (Prod.mk.inj (Result.ok_injective h)).1
   · cases packPlan_inr hst
@@ -376,13 +422,14 @@ theorem cellMeta_closed {L : verified_arena.Arena level_ast.Univ} {s : scope_bac
     (hsat : ¬ inlineFree ⟨a, b, 0#u32, kind, flags, 0#u16⟩ < scope_backend.FREE_SAT →
       ∃ f : U32, scope_backend.Storage.free_slow s e = ok f ∧ f.val = raw.freeBound ∧ 127 ≤ f.val)
     (hpoly : (flags &&& 1#u8) = 0#u8 → raw.LevelsOK (LevelClosedA (arenaCell L)))
-    (hunary : (kind = .Bound ∨ kind = .Free ∨ kind = .Sort ∨ kind = .Nat ∨ kind = .Str) → b = 0#u32) :
+    (hunary : (kind = .Bound ∨ kind = .Free ∨ kind = .Sort ∨ kind = .Nat ∨ kind = .Str) → b = 0#u32)
+    (hconst : ∀ n, raw = .const n [] → b = 0#u32) :
     CellMetaOK L s e ⟨a, b, 0#u32, kind, flags, 0#u16⟩ raw := by
   have hz : (0#u16 : U16) ≠ core.num.U16.MAX := fun he => by
     have := congrArg UScalar.val he
     rw [u16max_val] at this
     cases this
-  refine ⟨hfree, hsat, fun _ => by rw [hl]; rfl, fun hm => absurd hm hz, fun _ => ?_, hpoly, hunary⟩
+  refine ⟨hfree, hsat, fun _ => by rw [hl]; rfl, fun hm => absurd hm hz, fun _ => ?_, hpoly, hunary, hconst⟩
   refine .inr (.inl ⟨and_wide_zero (by simp), fun _ i => ?_⟩)
   have h0 : (core.convert.num.FromU64U32.from (0#u32 : U32)).val = 0 := by
     rw [core.convert.num.FromU64U32.from_val_eq]; rfl
@@ -440,7 +487,7 @@ theorem free_variable_meta {L : verified_arena.Arena level_ast.Univ} {s s' : sco
         subst hii
         rw [hS, hval1, show arenaLen s.packed = arenaLen s.packed from rfl, hca] at hp
         cases hp
-        refine cellMeta_closed rfl (fun _ h => h) (fun hlt => ?_) (fun hns => ?_) (fun _ => trivial) (fun _ => rfl)
+        refine cellMeta_closed rfl (fun _ h => h) (fun hlt => ?_) (fun hns => ?_) (fun _ => trivial) (fun _ => rfl) (fun _ h => nomatch h)
         · by_cases hf : val.val < 127
           · exact (fin hf).2.trans hraw.symm
           · exact absurd hlt (fsat (by omega))

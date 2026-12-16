@@ -185,18 +185,18 @@ theorem BlockPackedFrame.of_decl_table {inp inp' : parse.Input} (wf : TermStoreW
       grow.2.2.1 grow.2.2.2.1 grow.2.2.2.2.1 grow.2.2.2.2.2
       (by rw [termsEq]) (by rw [names]) declFlat
 
-/-- Updating the declaration table preserves the terms and name storage and keeps the declaration base. -/
-theorem RepStoreCore.of_decl_update {inp inp' : parse.Input}
-    {rows : U32 → Option env.Decl} {d : env.Decl} (phys : RepStoreCore inp rows)
+/-- Updating the declaration table preserves the common reads and keeps the declaration base, whatever the leases. -/
+theorem RepStoreReads.of_decl_update {inp inp' : parse.Input}
+    {rows : U32 → Option env.Decl} {d : env.Decl} (phys : RepStoreReads inp rows)
     (envRows : EnvRows inp'.env (Function.update rows d.name (some d)))
     (terms : inp'.t = inp.t) (names : inp'.env.names = inp.env.names)
     (nameMap : inp'.env.name_map = inp.env.name_map) (nameKeys : inp'.env.name_keys = inp.env.name_keys)
     (intern : inp'.env.name_intern = inp.env.name_intern) (declFlat : inp'.env.decls.flat = inp.env.decls.flat)
     (compact : inp'.env.compact_name_intern = inp.env.compact_name_intern)
-    (deps : inp'.dependencies = inp.dependencies) (unleased : Unleased inp')
+    (deps : inp'.dependencies = inp.dependencies)
     (hd : DeclHandlesIn inp.t d) (hn : DeclNamesIn (arenaLen inp.env.names) d)
     (quotValid : ∀ q, d.kind = .Quot q → (quotKindOfStr? q).isSome) :
-    ArenasExtend inp inp' ∧ RepStoreCore inp' (Function.update rows d.name (some d)) ∧
+    ArenasExtend inp inp' ∧ RepStoreReads inp' (Function.update rows d.name (some d)) ∧
       BlockPackedFrame inp inp' := by
   obtain ⟨grow, packed⟩ :=
     BlockPackedFrame.of_decl_table phys.terms.store.terms.store terms names nameKeys nameMap intern declFlat
@@ -208,7 +208,6 @@ theorem RepStoreCore.of_decl_update {inp inp' : parse.Input}
     envNames := ?_
     envHandles := ?_
     quotValid := ?_
-    unleased := unleased
     compactNone := compact.symm ▸ phys.compactNone
     depsTail := deps.symm ▸ phys.depsTail
     hintBasesUnpacked := terms.symm ▸ phys.hintBasesUnpacked
@@ -243,6 +242,23 @@ theorem RepStoreCore.of_decl_update {inp inp' : parse.Input}
       exact quotValid str kind
     · rw [Function.update_of_ne atNew] at hit
       exact phys.quotValid n raw str hit kind
+
+/-- Updating the declaration table preserves the terms and name storage and keeps the declaration base. -/
+theorem RepStoreCore.of_decl_update {inp inp' : parse.Input}
+    {rows : U32 → Option env.Decl} {d : env.Decl} (phys : RepStoreCore inp rows)
+    (envRows : EnvRows inp'.env (Function.update rows d.name (some d)))
+    (terms : inp'.t = inp.t) (names : inp'.env.names = inp.env.names)
+    (nameMap : inp'.env.name_map = inp.env.name_map) (nameKeys : inp'.env.name_keys = inp.env.name_keys)
+    (intern : inp'.env.name_intern = inp.env.name_intern) (declFlat : inp'.env.decls.flat = inp.env.decls.flat)
+    (compact : inp'.env.compact_name_intern = inp.env.compact_name_intern)
+    (deps : inp'.dependencies = inp.dependencies) (unleased : Unleased inp')
+    (hd : DeclHandlesIn inp.t d) (hn : DeclNamesIn (arenaLen inp.env.names) d)
+    (quotValid : ∀ q, d.kind = .Quot q → (quotKindOfStr? q).isSome) :
+    ArenasExtend inp inp' ∧ RepStoreCore inp' (Function.update rows d.name (some d)) ∧
+      BlockPackedFrame inp inp' := by
+  obtain ⟨grow, reads, packed⟩ := RepStoreReads.of_decl_update phys.reads envRows terms names nameMap nameKeys
+    intern declFlat compact deps hd hn quotValid
+  exact ⟨grow, RepStoreCore.of_reads reads unleased, packed⟩
 
 /-- A scope-only term extension preserves the storage representation and the base image. -/
 theorem BlockPackedFrame.of_scope_growth {s : parse.Input} {sc : scope_backend.Storage}

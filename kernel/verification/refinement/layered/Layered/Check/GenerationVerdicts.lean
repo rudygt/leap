@@ -12,7 +12,7 @@ import Layered.Check.Unwind
 /-! # Verdict-field preservation during inductive checking
 
 The checker bodies used by inductive generation preserve the native verdict
-table and its context key. The evaluator induction tracks these fields in
+table, its context key and the store generation. The evaluator induction tracks these fields in
 engines, bare stores and captured state. The checker frames apply on both
 kernel verdicts.
 -/
@@ -22,8 +22,8 @@ namespace EngineVerdictProof
 open Aeneas Aeneas.Std Result Kernel Leap.Refinement.Fixpoint
 open Lean Elab Meta Command Tactic
 
-/-- The verdict table and the key identifying its context. -/
-abbrev verdictFields (s : nbe.Store) := (s.native, s.verdict_known)
+/-- The native verdict table, its context key and the store generation. -/
+abbrev verdictFields (s : nbe.Store) := (s.native, s.verdict_known, s.generation)
 
 universe u v
 
@@ -885,24 +885,26 @@ namespace Layered.Check
 
 open Aeneas Aeneas.Std Result Kernel EngineVerdictProof
 
-/-- Opening parameter locals keeps the checker store's verdict payload and key. -/
+/-- Opening parameter locals keeps the checker store's verdict payload, key and generation. -/
 theorem param_locals_verdict_fields {ck ck' : check.Checker} {ty : U32} {count : Usize}
     {r : core.result.Result (alloc.vec.Vec U32) (error_ast.Error error.Diagnostic)}
     (run : inductive.param_locals ck ty count = .ok (r, ck')) :
-    ck'.en.s.native = ck.en.s.native ∧ ck'.en.s.verdict_known = ck.en.s.verdict_known := by
+    ck'.en.s.native = ck.en.s.native ∧ ck'.en.s.verdict_known = ck.en.s.verdict_known ∧
+      ck'.en.s.generation = ck.en.s.generation := by
   have kept : verdictFields ck'.en.s = verdictFields ck.en.s :=
     (inductive.param_locals.verdicts_kept ck ty count (r, ck') run).2
-  exact ⟨congrArg Prod.fst kept, congrArg Prod.snd kept⟩
+  exact ⟨congrArg Prod.fst kept, congrArg (·.2.1) kept, congrArg (·.2.2) kept⟩
 
 theorem check_formers_and_domains_verdict_fields {ck ck' : check.Checker}
     {inds : Slice inductive.Ind} {ctors : Slice inductive.Ctor} {np : Usize}
     {params params' : alloc.vec.Vec U32}
     {r : core.result.Result (U32 × alloc.vec.Vec U32) (error_ast.Error error.Diagnostic)}
     (run : inductive.check_formers_and_domains ck inds ctors np params = .ok (r, ck', params')) :
-    ck'.en.s.native = ck.en.s.native ∧ ck'.en.s.verdict_known = ck.en.s.verdict_known := by
+    ck'.en.s.native = ck.en.s.native ∧ ck'.en.s.verdict_known = ck.en.s.verdict_known ∧
+      ck'.en.s.generation = ck.en.s.generation := by
   have kept : verdictFields ck'.en.s = verdictFields ck.en.s :=
     (inductive.check_formers_and_domains.verdicts_kept ck inds ctors np params (r, ck', params') run).2.1
-  exact ⟨congrArg Prod.fst kept, congrArg Prod.snd kept⟩
+  exact ⟨congrArg Prod.fst kept, congrArg (·.2.1) kept, congrArg (·.2.2) kept⟩
 
 theorem check_ctors_verdict_fields {ck ck' : check.Checker}
     {ctors : Slice inductive.Ctor} {inds : Slice inductive.Ind}
@@ -910,20 +912,22 @@ theorem check_ctors_verdict_fields {ck ck' : check.Checker}
     {r : core.result.Result (Bool × alloc.vec.Vec (alloc.vec.Vec (Option (U32 × Usize))))
       (error_ast.Error error.Diagnostic)}
     (run : inductive.check_ctors ck ctors inds params levels res names fields = .ok (r, ck')) :
-    ck'.en.s.native = ck.en.s.native ∧ ck'.en.s.verdict_known = ck.en.s.verdict_known := by
+    ck'.en.s.native = ck.en.s.native ∧ ck'.en.s.verdict_known = ck.en.s.verdict_known ∧
+      ck'.en.s.generation = ck.en.s.generation := by
   have kept : verdictFields ck'.en.s = verdictFields ck.en.s :=
     (inductive.check_ctors.verdicts_kept ck ctors inds params levels res names fields (r, ck') run).2
-  exact ⟨congrArg Prod.fst kept, congrArg Prod.snd kept⟩
+  exact ⟨congrArg Prod.fst kept, congrArg (·.2.1) kept, congrArg (·.2.2) kept⟩
 
 theorem eliminates_only_into_prop_verdict_fields {ck ck' : check.Checker}
     {inds : Slice inductive.Ind} {ctors : Slice inductive.Ctor}
     {params : Slice U32} {res : U32}
     {r : core.result.Result Bool (error_ast.Error error.Diagnostic)}
     (run : inductive.eliminates_only_into_prop ck inds ctors params res = .ok (r, ck')) :
-    ck'.en.s.native = ck.en.s.native ∧ ck'.en.s.verdict_known = ck.en.s.verdict_known := by
+    ck'.en.s.native = ck.en.s.native ∧ ck'.en.s.verdict_known = ck.en.s.verdict_known ∧
+      ck'.en.s.generation = ck.en.s.generation := by
   have kept : verdictFields ck'.en.s = verdictFields ck.en.s :=
     (inductive.eliminates_only_into_prop.verdicts_kept ck inds ctors params res (r, ck') run).2
-  exact ⟨congrArg Prod.fst kept, congrArg Prod.snd kept⟩
+  exact ⟨congrArg Prod.fst kept, congrArg (·.2.1) kept, congrArg (·.2.2) kept⟩
 
 theorem recursor_declarations_verdict_fields {ck ck' : check.Checker}
     {inds : Slice inductive.Ind} {ctors : Slice inductive.Ctor}
@@ -931,18 +935,20 @@ theorem recursor_declarations_verdict_fields {ck ck' : check.Checker}
     {recnames recps levels : Slice U32} {isK : Bool} {elim : U32}
     {r : core.result.Result (alloc.vec.Vec env.Decl) (error_ast.Error error.Diagnostic)}
     (run : inductive.recursor_declarations ck inds ctors shapes recnames recps levels isK elim = .ok (r, ck')) :
-    ck'.en.s.native = ck.en.s.native ∧ ck'.en.s.verdict_known = ck.en.s.verdict_known := by
+    ck'.en.s.native = ck.en.s.native ∧ ck'.en.s.verdict_known = ck.en.s.verdict_known ∧
+      ck'.en.s.generation = ck.en.s.generation := by
   have kept : verdictFields ck'.en.s = verdictFields ck.en.s :=
     (inductive.recursor_declarations.verdicts_kept ck inds ctors shapes recnames recps levels isK elim (r, ck') run).2
-  exact ⟨congrArg Prod.fst kept, congrArg Prod.snd kept⟩
+  exact ⟨congrArg Prod.fst kept, congrArg (·.2.1) kept, congrArg (·.2.2) kept⟩
 
 theorem recursor_rules_preserve_types_verdict_fields {ck ck' : check.Checker}
     {d : env.Decl} {r : core.result.Result Unit (error_ast.Error error.Diagnostic)}
     (run : inductive.recursor_rules_preserve_types ck d = .ok (r, ck')) :
-    ck'.en.s.native = ck.en.s.native ∧ ck'.en.s.verdict_known = ck.en.s.verdict_known := by
+    ck'.en.s.native = ck.en.s.native ∧ ck'.en.s.verdict_known = ck.en.s.verdict_known ∧
+      ck'.en.s.generation = ck.en.s.generation := by
   have kept : verdictFields ck'.en.s = verdictFields ck.en.s :=
     (inductive.recursor_rules_preserve_types.verdicts_kept ck d (r, ck') run).2
-  exact ⟨congrArg Prod.fst kept, congrArg Prod.snd kept⟩
+  exact ⟨congrArg Prod.fst kept, congrArg (·.2.1) kept, congrArg (·.2.2) kept⟩
 
 end Layered.Check
 #print axioms Layered.Check.check_formers_and_domains_verdict_fields

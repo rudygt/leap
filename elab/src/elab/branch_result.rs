@@ -169,7 +169,7 @@ impl BranchNativeLists {
             exprs: matchers.iter().filter_map(|entry| match entry.kind {
                 ModuleMatcherKind::Matcher(key, _) => Some(key),
                 ModuleMatcherKind::SparseCasesOn { .. } | ModuleMatcherKind::Replay => None,
-            }).collect(),
+            }).chain(aux.iter().map(|entry| entry.ty)).collect(),
         };
         Self {
             terms: BranchTerms::capture(st, &roots),
@@ -202,7 +202,9 @@ impl BranchNativeLists {
         }
         for (private, defeq) in self.aux_flags {
             e.module_aux_lemmas.push(super::AuxLemma {
-                name: names.next().expect("auxiliary lemma name"), private, defeq,
+                name: names.next().expect("auxiliary lemma name"),
+                ty: keys.next().expect("auxiliary lemma type"),
+                private, defeq,
             });
         }
         assert!(e.eqn_thm_owner.is_empty(), "proof worker needs fresh equation owners");
@@ -627,7 +629,7 @@ mod tests {
             name: aux_name, kind: super::super::matcher::ModuleMatcherKind::Matcher(value, false),
         });
         main.module_aux_lemmas.push(super::super::AuxLemma {
-            name: aux_name, private: true, defeq: false,
+            name: aux_name, ty, private: true, defeq: false,
         });
         main.eqn_thm_owner.insert(aux_name, name);
         let committed = Record::Tag(Tag::Protected, name);

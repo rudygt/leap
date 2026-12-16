@@ -114,7 +114,7 @@ schema for the string gate. -/
 theorem Replays.inferFull_noLit {W : World} {T : LocalTable} {Δ : Ctx} {e : U32} {τ : CVal} {g : LitGate}
     (h : Replays W T Δ (.infer .full CEnv.empty e τ)) (hnat : g.nat = true → W.known.nat = none)
     (hstr : g.str = true → ∀ e', ¬ W.StringTypeSchema e') : ¬ TermHasLit W.node g e := fun ht => by
-  have hd := h _ (oframe_current T Δ)
+  have hd := h _ (oframe_of_localTable T Δ)
   rcases Derives.inferFullLit (g := g) hd ht with ⟨hg, n, hn⟩ | ⟨hg, e', hs⟩
   · rw [hnat hg] at hn
     cases hn.1

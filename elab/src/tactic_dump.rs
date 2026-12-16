@@ -150,9 +150,13 @@ pub fn enter_command<C: Core>(e: &mut Elab<C>, stx: &Syntax) {
         e.module_matchers.extend(r.state["matchers"].as_array().expect("prefix matchers").iter()
             .map(|n| crate::info::name(&mut e.m.st().names, n).into()));
         e.module_aux_lemmas.clear();
-        e.module_aux_lemmas.extend(r.state["auxLemmas"].as_array().expect("prefix auxiliary lemmas").iter().map(|a| crate::elab::AuxLemma {
-            name: crate::info::name(&mut e.m.st().names, &a["name"]),
-            private: a["private"].as_bool().expect("private flag"), defeq: a["defeq"].as_bool().expect("defeq flag"),
+        e.module_aux_lemmas.extend(r.state["auxLemmas"].as_array().expect("prefix auxiliary lemmas").iter().map(|a| {
+            let name = crate::info::name(&mut e.m.st().names, &a["name"]);
+            let ty = e.m.find(name).map_or(crate::expr::Expr(0), |c| c.ty);
+            crate::elab::AuxLemma {
+                name, ty,
+                private: a["private"].as_bool().expect("private flag"), defeq: a["defeq"].as_bool().expect("defeq flag"),
+            }
         }));
     });
 }

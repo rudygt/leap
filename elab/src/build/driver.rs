@@ -773,14 +773,17 @@ fn build_with(
                     let extra = std::mem::take(&mut cx.e.m.kernel_lane_extra);
                     for (native, at, from_cache) in extra {
                         let res = if from_cache {
-                            kernel.import_cached_section(native, at)
+                            kernel.import_cached_section_async(native, at)
                         } else {
-                            kernel.import_section(native, at)
+                            kernel.import_section_async(native, at)
                         };
                         res.unwrap_or_else(|reason| {
                             panic!("{}: replaying pending kernel import: {reason}", crate::kernel::worker::LOST_IDLE);
                         });
                     }
+                    kernel.flush_imports().unwrap_or_else(|reason| {
+                        panic!("{}: replaying pending kernel import: {reason}", crate::kernel::worker::LOST_IDLE);
+                    });
                     cx.e.m.kernel = Some(kernel);
                 }
                 Err(reason) => panic!("{}: {reason}", crate::kernel::worker::LOST_IDLE),
@@ -1086,10 +1089,24 @@ fn build_with(
                 }
                 if let (Some(cache), Some(module), Some(key), Some(reads), Status::Built { .. }) = (&cache, &module_key, &key, &reads, &s)
                     && let Some(path_dependent) = classify_path_dependence(
-                        file_name_observed, &cx.artifacts.dir, &cx.artifacts.hash(k), &messages, &layout.files[k],
+                        file_name_observed, &cx.artifacts.dir, &cx.artifacts.hash(k), &messages, &layout.files[k], &workspace, m,
                     )
                 {
-                    cache.record_with_interface(module, key, iface_key.as_ref(), cx.artifacts.self_digests(k), &cx.artifacts.hash(k), &messages, reads, &layout.files[k], &workspace, &cx.artifacts.dir, path_dependent);
+                    cache.record_with_interface(
+                        module,
+                        key,
+                        iface_key.as_ref(),
+                        cx.artifacts.self_digests(k),
+                        &cx.artifacts.hash(k),
+                        &messages,
+                        reads,
+                        &layout.files[k],
+                        &workspace,
+                        Some(m),
+                        &cx.artifacts.dir,
+                        path_dependent,
+                        file_name_observed.unwrap_or(false),
+                    );
                 }
                 // `--run-main`: the elaborated module's `main`, before a stand-in replaces the module.
                 if let Some(args) = run_main && only.first().is_some_and(|t| t == m)
@@ -1992,34 +2009,54 @@ pub(super) fn cache_key(layout: &Layout, module: &crate::artifact::Hash, set_has
 
 /// Classify whether a built module is path-dependent for `UserCache` publication.
 /// Fails closed (returns `None`, declining to cache) if `observed` is unknown or the artifact cannot be opened for
-/// scanning, so an unverified module is never published as portable.
+/// scanning, so an unverified module is never published as portable. Modules that inspect `fileName` only to locate
+/// package-relative files or strip their checkout prefix without embedding their source, package-root, or workspace
+/// path remain portable across checkouts.
 fn classify_path_dependence(
     observed: Option<bool>,
     store: &Path,
     hash: &crate::artifact::Hash,
     messages: &str,
     file: &Path,
+    workspace: &Path,
+    module_name: &str,
 ) -> Option<bool> {
-    let observed = observed?;
-    if observed {
-        return Some(true);
-    }
-    embeds_source_path(store, hash, messages, file).ok()
+    let _observed = observed?;
+    embeds_source_path(store, hash, messages, file, workspace, module_name).ok()
 }
 
-/// Whether `messages` or the artifact `hash` in `store` embeds the module's source path (`file` or its canonical path),
-/// catching direct pointer/byte escapes (e.g. persistent lint logs or converted stock `.olean`s).
-fn embeds_source_path(store: &Path, hash: &crate::artifact::Hash, messages: &str, file: &Path) -> Result<bool, String> {
+/// Whether `messages` or the artifact `hash` in `store` embeds the module's source path, package root, or workspace
+/// path (raw or canonical), catching outputs that depend on the local checkout path.
+fn embeds_source_path(
+    store: &Path,
+    hash: &crate::artifact::Hash,
+    messages: &str,
+    file: &Path,
+    workspace: &Path,
+    module_name: &str,
+) -> Result<bool, String> {
+    let mut owned: Vec<String> = Vec::with_capacity(6);
+    let mut push_path = |p: &Path, min_components: usize| {
+        if p.components().count() < min_components {
+            return;
+        }
+        let s = p.to_string_lossy();
+        if !s.is_empty() && !owned.iter().any(|e| e == s.as_ref()) {
+            owned.push(s.into_owned());
+        }
+    };
     let canon = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
-    let canon_str = canon.to_string_lossy();
-    let raw_str = file.to_string_lossy();
-    let mut needles: Vec<&[u8]> = Vec::with_capacity(2);
-    if !canon_str.is_empty() {
-        needles.push(canon_str.as_bytes());
+    push_path(&canon, 1);
+    push_path(file, 1);
+    let canon_ws = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
+    push_path(&canon_ws, 3);
+    push_path(workspace, 3);
+    if let Some(mod_root) = super::user_cache::module_source_root(file, module_name) {
+        let canon_root = mod_root.canonicalize().unwrap_or_else(|_| mod_root.clone());
+        push_path(&canon_root, 3);
+        push_path(&mod_root, 3);
     }
-    if !raw_str.is_empty() && raw_str.as_ref() != canon_str.as_ref() {
-        needles.push(raw_str.as_bytes());
-    }
+    let needles: Vec<&[u8]> = owned.iter().map(|s| s.as_bytes()).collect();
     if needles.iter().any(|n| messages.as_bytes().windows(n.len()).any(|w| w == *n)) {
         return Ok(true);
     }
@@ -2245,8 +2282,15 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
                     return first_error.unwrap_or(Status::Failed { stage: "elaborate", command: Some(k), line: Some(cmd_line), kind, reason: "declined: recursion depth".into() });
                 }
                 let x = lean_exception(e, x);
+                let is_error_ex = x.is_error();
+                let fallback_text = is_error_ex.then(|| x.message().map(|m| e.error_text(m).to_owned())).flatten();
+                let had_own_error = e.own_error_count() > 0;
                 if let Err(x) = e.with_ref(&top_ref, |e| e.log_command_exception(x)) {
                     return first_error.unwrap_or(Status::Failed { stage: "elaborate", command: Some(k), line: Some(cmd_line), kind, reason: message(e, x) });
+                }
+                if is_error_ex && !had_own_error && e.own_error_count() == 0 && first_error.is_none() {
+                    let reason = fallback_text.unwrap_or_else(|| "command failed with suppressed error".into());
+                    first_error = Some(Status::Failed { stage: "elaborate", command: Some(k), line: Some(cmd_line), kind: kind.clone(), reason });
                 }
             }
             let last_handler = todo.is_empty() && e.effects.commands.is_empty();
@@ -4045,22 +4089,26 @@ mod tests {
         let canon = src.canonicalize().unwrap();
 
         let missing_hash = [0xAA; 32];
-        assert_eq!(super::classify_path_dependence(None, &store, &missing_hash, "", &src), None);
-        assert_eq!(super::classify_path_dependence(Some(false), &store, &missing_hash, "", &src), None);
-        assert_eq!(super::classify_path_dependence(Some(true), &store, &missing_hash, "", &src), Some(true));
+        assert_eq!(super::classify_path_dependence(None, &store, &missing_hash, "", &src, &root, "Mod"), None);
+        assert_eq!(super::classify_path_dependence(Some(false), &store, &missing_hash, "", &src, &root, "Mod"), None);
+        assert_eq!(super::classify_path_dependence(Some(true), &store, &missing_hash, "", &src, &root, "Mod"), None);
 
         let hdr = Header { module: "Mod".into(), origin: Origin::Built, base: [1; 32], direct: Vec::new() };
         let pure_hash = crate::artifact::store(&store, &hdr, &[], &[(Section::Constants, b"pure body")]).unwrap();
-        assert_eq!(super::classify_path_dependence(None, &store, &pure_hash, "", &src), None);
-        assert_eq!(super::classify_path_dependence(Some(false), &store, &pure_hash, "", &src), Some(false));
+        assert_eq!(super::classify_path_dependence(None, &store, &pure_hash, "", &src, &root, "Mod"), None);
+        assert_eq!(super::classify_path_dependence(Some(false), &store, &pure_hash, "", &src, &root, "Mod"), Some(false));
+        assert_eq!(super::classify_path_dependence(Some(true), &store, &pure_hash, "", &src, &root, "Mod"), Some(false));
         assert_eq!(
-            super::classify_path_dependence(Some(false), &store, &pure_hash, &format!("1:0: info: {}\n", canon.display()), &src),
+            super::classify_path_dependence(Some(true), &store, &pure_hash, &format!("1:0: info: {}\n", canon.display()), &src, &root, "Mod"),
             Some(true),
         );
 
         let embedded = format!("prefix {} suffix", canon.display());
         let embed_hash = crate::artifact::store(&store, &hdr, &[], &[(Section::Constants, embedded.as_bytes())]).unwrap();
-        assert_eq!(super::classify_path_dependence(Some(false), &store, &embed_hash, "", &src), Some(true));
+        assert_eq!(super::classify_path_dependence(Some(false), &store, &embed_hash, "", &src, &root, "Mod"), Some(true));
+        let ws_embedded = format!("ws {}", root.canonicalize().unwrap().display());
+        let ws_hash = crate::artifact::store(&store, &hdr, &[], &[(Section::Constants, ws_embedded.as_bytes())]).unwrap();
+        assert_eq!(super::classify_path_dependence(Some(true), &store, &ws_hash, "", &src, &root, "Mod"), Some(true));
 
         let _ = std::fs::remove_dir_all(&root);
     }

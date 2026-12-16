@@ -123,6 +123,13 @@ pub struct Observed {
     pub env: std::collections::BTreeSet<String>,
     /// Processes started (`IO.Process.spawn`), in order.
     pub spawned: Vec<Spawn>,
+    /// Unique temporary files created (`IO.FS.createTempFile`, `O_CREAT | O_EXCL`) during this observation window:
+    /// self-created scratch files are not external filesystem inputs.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub created_temps: std::collections::BTreeSet<std::path::PathBuf>,
+    /// Unique temporary directories created (`IO.FS.createTempDir`) during this observation window.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub created_temp_dirs: std::collections::BTreeSet<std::path::PathBuf>,
 }
 
 /// A process Lean code started: its program, arguments, absolute working directory and the variables it set or unset
@@ -181,6 +188,17 @@ impl Observed {
         self.real.extend(other.real);
         self.env.extend(other.env);
         self.spawned.extend(other.spawned);
+        self.created_temps.extend(other.created_temps);
+        self.created_temp_dirs.extend(other.created_temp_dirs);
+    }
+
+    /// Whether `path` refers to a unique temporary file or directory created by this observation window itself.
+    pub fn is_created_temp(&self, path: &std::path::Path) -> bool {
+        if self.created_temps.is_empty() && self.created_temp_dirs.is_empty() {
+            return false;
+        }
+        let norm = lexical_abs(path);
+        self.created_temps.contains(&norm) || self.created_temp_dirs.iter().any(|dir| norm.starts_with(dir))
     }
 }
 
@@ -855,7 +873,11 @@ fn metadata_of<H: Host>(rt: &mut Rt<H>, path: Ref, follow: bool) -> R<Obj> {
                         o.read_details.insert(ObservedRead { raw, abs, source_relative });
                     });
                 } else {
-                    observe(rt, |o| { o.stat_untracked = true; });
+                    observe(rt, |o| {
+                        if !o.is_created_temp(&abs) {
+                            o.stat_untracked = true;
+                        }
+                    });
                 }
             }
             st
@@ -873,7 +895,11 @@ fn metadata_of<H: Host>(rt: &mut Rt<H>, path: Ref, follow: bool) -> R<Obj> {
                         o.read_details.insert(ObservedRead { raw, abs, source_relative });
                     });
                 } else {
-                    observe(rt, |o| { o.stat_untracked = true; });
+                    observe(rt, |o| {
+                        if !o.is_created_temp(&abs) {
+                            o.stat_untracked = true;
+                        }
+                    });
                 }
             }
             let e = os_code(&e);
@@ -968,6 +994,8 @@ crate::prim! {
             Ok(made) => made,
             Err(e) => return fail(uv_error(-e, e, None)),
         };
+        let abs = lexical_abs(std::path::Path::new(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(t.as_bytes())));
+        observe(rt, |o| { o.created_temps.insert(abs); });
         let stream = Stream::of_fd(fd, c"r+");
         ok(Obj::ctor(0, [wrap(file_handle(stream)).erase(), crate::prims::string::string_from_bytes(t.as_bytes()).erase()], 0))
     }
@@ -979,6 +1007,8 @@ crate::prim! {
             Ok(t) => t,
             Err(e) => return fail(uv_error(-e, e, None)),
         };
+        let abs = lexical_abs(std::path::Path::new(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(t.as_bytes())));
+        observe(rt, |o| { o.created_temp_dirs.insert(abs); });
         ok(string_bytes(t.as_bytes()))
     }
 }

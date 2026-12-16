@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# bench/remote/release-tag.sh TAG VM builds a CI and nightly tested commit from origin/main.
+# bench/remote/release-tag.sh TAG VM builds TAG, a commit on origin/main that passed CI, and publishes it. A release is
+# triggered as soon as such a commit is verified to work on the kernel team's Lean project without crashing, without
+# waiting for the nightly (agents/orchestrator.md).
 # The tagged tree supplies the source, build, cache and footprint scripts. The release site uses main's
 # changelog, with the Unreleased heading renamed to TAG before the build.
 set -euo pipefail

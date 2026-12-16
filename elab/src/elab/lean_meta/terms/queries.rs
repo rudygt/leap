@@ -496,7 +496,7 @@ lean_rt::prim! {
 }
 
 /// The children of a term, in Lean's order of fields.
-fn children<'a, C: Core>(rt: &mut Rt<H<C>>, v: ExprView<'a>) -> R<smallvec::SmallVec<[E<'a>; 3]>> {
+pub(in crate::elab::lean_meta) fn children<'a, C: Core>(rt: &mut Rt<H<C>>, v: ExprView<'a>) -> R<smallvec::SmallVec<[E<'a>; 3]>> {
     Ok(match v {
         ExprView::App(a) => [a.fn_(rt)?, a.arg(rt)?].into_iter().collect(),
         ExprView::Lam(b) => [b.binder_type(rt)?, b.body(rt)?].into_iter().collect(),

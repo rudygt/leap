@@ -1,6 +1,7 @@
 import Layered.Check.Transaction
 import Layered.Check.FootprintConsistent
 import Layered.Check.ParseSoundness
+import Layered.Stateful.DagNonVacuous
 import LeapRefinement
 import KernelModel
 import ReleaseAudit.Check
@@ -91,5 +92,16 @@ open Metalean CategoryTheory
       (D.diagram.world h (D.coversReq h hh)).E[.nil] ⊢ e : Expr.falseTy
 
 end Leap.EndStatement
+
+namespace Layered.Stateful
+
+open scoped ReleaseAudit
+open Leap.EndStatement
+
+#audit_export two_process_commit_import_witness :
+  ∀ (b : BuildIdentity), auditArg% host (ExtractionAndHostPremises b) →
+    TwoProcessCommitImportWitness b
+
+end Layered.Stateful
 
 #audit_contracts "audit/contracts/expected.tsv"

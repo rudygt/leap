@@ -846,6 +846,18 @@ impl Meta {
                         if self.transparency < super::Transparency::Default {
                             return Ok(None);
                         }
+                        // The expensive test runs at reducible transparency. Opening a telescope
+                        // substitutes the arguments but cannot change a rigid definition head.
+                        // Keep the full reduction for special head rules and observable callbacks.
+                        if self.st.head_const(e) == Some(c)
+                            && self.st.names.prefix(c) != self.k.nat
+                            && !self.info.matchers.contains_key(&c)
+                            && !self.info.aux_recursors.contains(&c)
+                            && !self.at_matcher && self.can_unfold_custom.is_none()
+                            && !self.opts.diagnostics && self.zeta_tracked.is_none()
+                        {
+                            break None;
+                        }
                         let result = self.is_class_reducing(ty)?;
                         if result.is_some() { return Ok(result); }
                         break None;
@@ -920,6 +932,35 @@ mod tests {
         let expected = m.st.app(id, x);
         assert_eq!(m.instantiate_beta_rev(body, &[motive]), expected);
         assert_eq!(m.instantiate_beta_rev(var, &[motive]), motive);
+    }
+
+    #[test]
+    fn class_test_only_opens_a_telescope_for_an_unfoldable_alias() {
+        let mut m = Meta::new(Store::empty(), Env::new(Vec::new()), Default::default());
+        let class = m.n("C");
+        let ty = m.st.prop();
+        let pred = m.st.pi(Name::ANON, BI::Default, ty, ty);
+        m.env.push(Const { name: class, lparams: vec![], ty: pred, kind: Kind::Axiom, unsafe_: false });
+        m.info.classes.insert(class, ClassInfo::default());
+        let value = m.st.cnst(class, &[]);
+        for (alias, red, expected) in [
+            ("P", crate::info::Red::Semireducible, None),
+            ("Q", crate::info::Red::Reducible, Some(class)),
+        ] {
+            let name = m.n(alias);
+            let kind = Kind::Def { value, hints: crate::env::Hints::Regular(1), all: crate::env::Block::Alone, partial: false };
+            m.env.push(Const { name, lparams: vec![], ty: pred, kind, unsafe_: false });
+            m.info.red.insert(name, red);
+            let head = m.st.cnst(name, &[]);
+            let arg = m.st.bvar(0);
+            let body = m.st.app(head, arg);
+            let telescope = m.st.pi(Name::ANON, BI::Default, ty, body);
+            let before = m.fvars.len();
+            assert_eq!(m.is_class(telescope).unwrap(), expected);
+            if expected.is_none() {
+                assert_eq!(m.fvars.len(), before);
+            }
+        }
     }
 
     #[test]

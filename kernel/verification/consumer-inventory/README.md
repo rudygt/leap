@@ -4,7 +4,7 @@ The elaborator, kernel worker and CLI run in the same `leap-elab` executable. Th
 
 ## Read the data
 
-The compressed compiler data lives in `~/artifacts/kernel-consumers/TAG/`. On a Boat worker, unpack the matching published release into `dist` and its inventory archive into `data`. Check the archive and both deployed executables with the `check-data.py` matching that release record's schema (for a historical release record such as `v0.1.5`, run `check-data.py` from the inventory revision that introduced that release record; current captures produced by this `summarize.py` include `modeSummary`, `processHandoffModes`, and `unresolvedByMode` and are checked with this `check-data.py`). With `tools`, `record`, and `archives` set to absolute paths for the matching inventory directory, release record, and artifact directory for `TAG`, run
+The compressed compiler data lives in `~/artifacts/kernel-consumers/TAG/`. On a Boat worker, unpack the matching published release into `dist` and its inventory archive into `data`. Check the archive and both deployed executables with the `check-data.py` matching that release record's schema. For a historical release record such as `v0.1.5`, run `check-data.py` from the inventory revision that introduced that release record. Current captures produced by this `summarize.py` include `modeSummary`, `processHandoffModes`, and `unresolvedByMode` and are checked with this `check-data.py`. With `tools`, `record`, and `archives` set to absolute paths for the matching inventory directory, release record, and artifact directory for `TAG`, run
 
 ```bash
 (cd "$archives" && sha256sum -c "$record/archive.sha256")

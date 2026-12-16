@@ -6,7 +6,7 @@
 
 Rust references are to `kernel/src` at `3cedaf4a3f`. The conclusions are the physical evidence and the judgments at the selected source predecessors of the [module interface](module-interface.md). A section consists of four interrelated tables. Replaying a section changes the declaration keys, and equal terms can acquire different pool indices. The unit of logical admission is a submission or imported block. A directory row can denote one public role of that block.
 
-The source and codec obligations below are for the selection-based module interface. In the stateful theorem the writer supplies `SectionOf` and `Encodes`, and a successful receiver supplies `RefsInstalled` and `Realized`. A failed replay must recover the flushed pre-open state even on arbitrary bytes. [Source obligations for module import and publication](stateful-layer-m6.md#52-named-simulation-lemmas-uniform-34-shape)
+The source and codec obligations below are for the selection-based module interface. The pseudocode below uses `InstalledTablesAt` for the table lookups and `PhysicalSectionPlacement` for the assignment of addresses to receiver rows. In the stateful theorem the writer supplies `SectionOf` and `Encodes`, and a successful receiver supplies `RefsInstalled` and `Realized`. A failed replay must recover the flushed pre-open state even on arbitrary bytes. [Source obligations for module import and publication](stateful-layer-m6.md#52-named-simulation-lemmas-uniform-34-shape)
 
 ## Captures, ownership and marks
 

@@ -1004,3 +1004,44 @@ fn a_redeclared_universe_name_keeps_its_engine_metavariable() {
         });
     }).unwrap().join().unwrap();
 }
+
+/// Lean's `MVarId.assign` inserts into `eAssignment` without erasing `dAssignment` (for example in `grind` or error
+/// recovery admitting a delayed goal). Synchronizing such a `MetavarContext` (such as from an `InfoTree` during
+/// linting) keeps the direct assignment and ignores the shadowed delayed entry instead of trapping.
+#[test]
+#[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
+fn sync_accepts_metavariable_with_both_direct_and_delayed_assignment() {
+    std::thread::Builder::new().stack_size(crate::stack::STACK_BYTES).spawn(|| {
+        type Native = crate::meta::Meta;
+        super::super::set_imports(&["Lean".into()]);
+        let mut layer = super::super::Meta::<Native>::load().expect("LEAP_LEAN_PATH");
+        let mut elab = Elab::new(Native::new(Store::empty(), Env::new(Vec::new()), Info::default()));
+        let prop = elab.m.st.prop();
+        let one = elab.m.st.lv.succ(crate::level::Level(0));
+        let ty = elab.m.st.sort(one);
+        let mut new_id = || {
+            let e = elab.m.new_mvar(ty, MKind::Natural);
+            let E::MVar(id) = elab.m.st.get(e) else { unreachable!() };
+            id
+        };
+        let (both, pending) = (new_id(), new_id());
+        layer.rt.with_test_elab(&mut elab, |rt| {
+            let base = record_base(rt).unwrap();
+            let both_name = mvar_name(&mut rt.host, both);
+            let pending_name = mvar_name(&mut rt.host, pending);
+            let mc = add_decl(rt, base, both, 0).unwrap();
+            let mc = add_decl(rt, mc, pending, 1).unwrap();
+            let prop_lean = super::super::boundary::lean_expr(&mut rt.host, prop);
+            let mc = assign_expr(mc, both_name.borrow(), prop_lean);
+            let da = Obj::<lean::DelayedMetavarAssignment>::new(Obj::array_of(std::iter::empty()), pending_name.clone());
+            let mc = assign_delayed(mc, both_name.borrow(), da);
+            sync_to(rt, mc.borrow()).unwrap();
+            let id = rt.host.hs.mvar_bindings()[&NameRef(both_name.borrow())];
+            assert_eq!(rt.elab().m.assignment(id), Some(prop));
+            assert!(rt.elab().m.delayed(id).is_none());
+            drop((mc, both_name, pending_name));
+            rt.host.sync.end_declaration();
+            rt.host.hs.end_declaration();
+        });
+    }).unwrap().join().unwrap();
+}

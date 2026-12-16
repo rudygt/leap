@@ -329,7 +329,8 @@ fn install_prefetched_artifact(
     } else {
         super::driver::enter_module(cx, module);
     }
-    if load_entries && !needs_repack {
+    let defer_commit_side_effects = needs_repack || (!is_zygote && from_user_cache);
+    if load_entries && !defer_commit_side_effects {
         crate::elab::lean_meta::install_module_entries(
             &mut cx.e, module, &artifact, output.entries_immutable,
             output.cold_entries_immutable, output.cold_entries_exts.take(),
@@ -365,7 +366,7 @@ fn install_prefetched_artifact(
     }
     let mapped = crate::env::MappedModule::deferred(artifact.path.clone(), const_off, const_len, artifact.hash);
     let mapped_mod = meta.env.add_mapped_module(mapped);
-    if !needs_repack {
+    if !defer_commit_side_effects {
         for (wf_idx, name) in &wf_names {
             meta.env.push_lazy_wf(*name, mapped_mod, *wf_idx, index);
         }
@@ -534,26 +535,55 @@ fn install_prefetched_artifact(
         if is_zygote && defer_kernel {
             meta.kernel_deferred.push((native.clone(), at.clone(), from_user_cache));
         } else {
-            meta.with_live_kernel(|kernel| {
+            let import_res = meta.with_live_kernel(|kernel| {
                 match (is_zygote, from_user_cache) {
                     (true, false) => kernel.import_section_async(native.clone(), at.clone()),
                     (false, false) => kernel.import_section(native.clone(), at.clone()),
                     (true, true) => kernel.import_cached_section_async(native.clone(), at.clone()),
                     (false, true) => kernel.import_cached_section(native.clone(), at.clone()),
                 }
-            }).expect("checkpoint imports use the kernel")
-                .unwrap_or_else(|e| panic!("{module}: installing its kernel section: {e}"));
+            }).expect("checkpoint imports use the kernel");
+            if let Err(err) = import_res {
+                let alive = cx.e.m.kernel.as_mut().is_some_and(|k| k.alive());
+                if !is_zygote && from_user_cache && alive {
+                    eprintln!("{module}: cached kernel import refused, rebuilding: {err}");
+                    cx.artifacts.truncate_partial_axioms(prev_partial_axioms);
+                    super::driver::forget_since(&mut cx.e.m, first_env);
+                    if let Some(modules) = cx.e.m.modules.as_mut() {
+                        modules.rollback_module_consts(index, first_env);
+                    }
+                    cx.e.m.entries_changed();
+                    cx.e.reset();
+                    return None;
+                }
+                panic!("{module}: installing its kernel section: {err}");
+            }
             if is_zygote {
-                meta.kernel_replayed.push((native.clone(), at.clone(), from_user_cache));
+                cx.e.m.kernel_replayed.push((native.clone(), at.clone(), from_user_cache));
             }
         }
-        meta.root_kernels.sources.imported.push((crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..native }, at));
-        if meta.root_kernels.sources.partial_axioms.len() == prev_partial_axioms {
-            meta.root_kernels.sources.partial_axioms.extend_from_slice(&cx.artifacts.partial_axioms()[prev_partial_axioms..]);
+        if defer_commit_side_effects {
+            for (wf_idx, name) in wf_names {
+                cx.e.m.env.push_lazy_wf(name, mapped_mod, wf_idx, index);
+            }
+            for (struct_idx, name) in structural_names {
+                cx.e.m.env.push_lazy_structural(name, mapped_mod, struct_idx, index);
+            }
+        }
+        cx.e.m.root_kernels.sources.imported.push((crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..native }, at));
+        if cx.e.m.root_kernels.sources.partial_axioms.len() == prev_partial_axioms {
+            cx.e.m.root_kernels.sources.partial_axioms.extend_from_slice(&cx.artifacts.partial_axioms()[prev_partial_axioms..]);
         } else {
-            meta.root_kernels.sources.partial_axioms = cx.artifacts.partial_axioms().to_vec();
+            cx.e.m.root_kernels.sources.partial_axioms = cx.artifacts.partial_axioms().to_vec();
         }
         cx.artifacts.set_kernel(k, kernel_hash);
+        if defer_commit_side_effects && load_entries {
+            crate::elab::lean_meta::install_module_entries(
+                &mut cx.e, module, &artifact, output.entries_immutable,
+                output.cold_entries_immutable, output.cold_entries_exts.take(),
+                output.ir_immutable, output.ir_exts.take(), output.ir_decls.take(),
+            ).expect("read module entries");
+        }
     }
     let meta = &mut cx.e.m;
     meta.kernel_pending.clear();
@@ -803,6 +833,31 @@ pub(super) struct Zygote<'a> {
     /// `iface_hit` modules whose `.oleap` manifests match `baseline_overrides` end-to-end (eligible for
     /// `ws_kernel_image` reuse without kernel-only repacking).
     baseline_consistent: Vec<bool>,
+    /// In-flight non-blocking kernel-repack sessions running in parallel inside `kernel-worker`.
+    in_flight_repacks: rustc_hash::FxHashMap<usize, InFlightRepack>,
+    /// Number of currently running source/olean lane processes (for sizing repack concurrency and thread count).
+    active_lanes: usize,
+    /// `kernel_replayed.len()` at the last `publish_frozen` triggered for a repack wave.
+    last_frozen_replayed: usize,
+    /// Cumulative parallel repack stats: `(count, sum_ms, max_ms, dispatch_ms)`.
+    repack_stats: (usize, u64, u64, u64),
+}
+
+struct InFlightRepack {
+    old_hash: crate::artifact::Hash,
+    row: Value,
+    prefetched: PrefetchedArtifact,
+    warm_zygote: bool,
+    started_at: std::time::Instant,
+    session: crate::kernel::worker::RepackSession,
+}
+
+struct PendingRepack {
+    k: usize,
+    old_hash: crate::artifact::Hash,
+    row: Value,
+    prefetched: PrefetchedArtifact,
+    warm_zygote: bool,
 }
 
 pub(super) struct DepKernelCache {
@@ -1026,7 +1081,8 @@ impl<'a> Zygote<'a> {
             deferred_preexisting, ws_kernel_capture: None, ws_kernel_fallback: None, precomputed_hits,
             module_digests, iface_hit: vec![false; n], iface_keys: vec![None; n],
             exact_set: std::env::var_os("LEAP_EXACT_SET").is_some_and(|v| v == "1"),
-            baseline_overrides, baseline_consistent }
+            baseline_overrides, baseline_consistent,
+            in_flight_repacks: Default::default(), active_lanes: 0, last_frozen_replayed: 0, repack_stats: (0, 0, 0, 0) }
     }
 
     /// Close this zygote's file descriptors in a forked lane and leak its inherited heap collections so dropping
@@ -1034,6 +1090,9 @@ impl<'a> Zygote<'a> {
     pub(super) fn forget_in_lane(mut self) {
         // Close this zygote's file descriptors in the forked lane without running `Drop` (which would kill helpers)
         // and leak its inherited heap collections so dropping them does not CoW-dirty inherited zygote pages.
+        for (_, r) in self.in_flight_repacks.drain() {
+            r.session.abandon_in_child();
+        }
         let _ = self.trace.take();
         let _ = self.lane.watch.take();
         if let Some(h) = self.pending_simp_restage.take() {
@@ -1653,12 +1712,12 @@ impl<'a> Zygote<'a> {
                 }
             };
             for (k, hit) in ready.into_iter().zip(entries) {
+                changed = true;
                 let Some(PrecomputedHit { entry, from_iface, iface_key, digests }) = hit else {
                     self.uncached[k] = true;
                     self.uncached_count += 1;
                     continue;
                 };
-                changed = true;
                 let m = &self.layout.names[k];
                 let c = self.cache.as_ref().expect("the user's cache");
                 c.cache.fetch(&entry.artifact, &self.stripe.artifacts());
@@ -1721,10 +1780,338 @@ impl<'a> Zygote<'a> {
         }
     }
 
+    /// Check whether a prefetched `iface_hit` module is stale (`None`), needs async kernel repacking (`Some(true)`),
+    /// or can be installed directly without repacking (`Some(false)`).
+    fn classify_async_repack(&self, k: usize, prefetched: &PrefetchedArtifact) -> Option<bool> {
+        let m = &self.layout.names[k];
+        if let Some(manifest) = &prefetched.manifest {
+            if prefetched.artifact.header != self.cx.artifacts.header(k, prefetched.artifact.header.origin) {
+                return None;
+            }
+            if *manifest != self.cx.artifacts.manifest(k) {
+                if !self.iface_hit[k] || self.baseline_overrides[k].is_some() || self.cx.e.m.kernel.is_none() {
+                    return None;
+                }
+                if prefetched.output.visibility["unknown"].as_array().is_some_and(|names| !names.is_empty()) {
+                    return None;
+                }
+                if self.cx.e.m.ws_kernel_preinstalled.contains(&(k as u32)) {
+                    return None;
+                }
+                let is_stand_in = prefetched.artifact.header.origin == crate::artifact::Origin::StandIn;
+                if is_stand_in && !validate_stand_in_artifact(&self.cx.e.m, m, &prefetched.artifact, &prefetched.output) {
+                    return None;
+                }
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
+    /// Collect transitive kernel imports of `modules` in `kernel_replayed[frozen_count..] ∪ kernel_deferred`,
+    /// preserving topological import order.
+    fn extra_imports_for(&self, modules: &[usize], frozen_count: usize) -> Vec<(crate::kernel::worker::NativeModule, crate::kernel::worker::SectionAt, bool)> {
+        let tail = &self.cx.e.m.kernel_replayed[frozen_count.min(self.cx.e.m.kernel_replayed.len())..];
+        let deferred = &self.cx.e.m.kernel_deferred;
+        if (tail.is_empty() && deferred.is_empty()) || modules.is_empty() {
+            return Vec::new();
+        }
+        let extra_set: rustc_hash::FxHashSet<usize> = tail.iter().chain(deferred.iter())
+            .map(|(n, _, _)| n.index as usize)
+            .collect();
+        let mut needed = rustc_hash::FxHashSet::default();
+        let mut stack: Vec<usize> = modules.iter()
+            .flat_map(|&mk| self.lane.imports[mk].iter().copied())
+            .filter(|j| extra_set.contains(j))
+            .collect();
+        while let Some(j) = stack.pop() {
+            if needed.insert(j as u32) {
+                for &dep in &self.lane.imports[j] {
+                    if extra_set.contains(&dep) && !needed.contains(&(dep as u32)) {
+                        stack.push(dep);
+                    }
+                }
+            }
+        }
+        if needed.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(needed.len());
+        for (native, at, from_cache) in tail.iter().chain(deferred.iter()) {
+            if needed.contains(&native.index) {
+                out.push((native.clone(), at.clone(), *from_cache));
+            }
+        }
+        out
+    }
+
+    /// Launch a wave of independent `needs_repack` modules concurrently on forked kernel-worker sessions.
+    fn dispatch_repacks(&mut self, wave: Vec<PendingRepack>) {
+        if wave.is_empty() {
+            return;
+        }
+        let t0 = std::time::Instant::now();
+        if !self.cx.e.m.kernel_deferred.is_empty() {
+            flush_deferred_kernel_in(&mut self.cx.e.m);
+        }
+        let _ = self.cx.e.m.with_live_kernel(|_| Ok(()));
+        // Amortize a single `publish_frozen` across multi-module waves when new imports were replayed since the last freeze.
+        if wave.len() >= 2 && self.cx.e.m.kernel_replayed.len() != self.last_frozen_replayed {
+            if self.cx.e.m.with_live_kernel(|k| k.publish_frozen()).is_some_and(|r| r.is_ok()) {
+                self.last_frozen_replayed = self.cx.e.m.kernel_replayed.len();
+            }
+        }
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let total_demand = self.active_lanes + self.in_flight_repacks.len() + wave.len();
+        let threads = if total_demand <= 4 {
+            (cores / total_demand.max(1)).clamp(1, 8)
+        } else {
+            1
+        };
+
+        struct Prepared {
+            sock_name: String,
+            extra_imports: Vec<(crate::kernel::worker::NativeModule, crate::kernel::worker::SectionAt, bool)>,
+            native: crate::kernel::worker::NativeModule,
+            provenance: crate::kernel::worker::Provenance,
+            skip_indices: rustc_hash::FxHashSet<u32>,
+        }
+        let mut prepared = Vec::with_capacity(wave.len());
+        for item in &wave {
+            let k = item.k;
+            let module = &self.layout.names[k];
+            let is_stand_in = item.prefetched.artifact.header.origin == crate::artifact::Origin::StandIn;
+            let skip_indices = find_adopted_const_indices(&mut self.cx.e.m, module, &item.prefetched.artifact, is_stand_in);
+            let native = self.cx.artifacts.native(k, self.cx.e.m.modules.as_ref().expect("the build's modules"));
+            let provenance = if is_stand_in {
+                crate::kernel::worker::Provenance::StandIn
+            } else {
+                crate::kernel::worker::Provenance::Source
+            };
+            self.kernels += 1;
+            let sock_name = format!("leap-repack-{}-{k}-{}", std::process::id(), self.kernels);
+            let (_ep, frozen_count) = self.cx.e.m.with_live_kernel(|kernel| kernel.fork_async(&sock_name, threads))
+                .expect("repack uses live kernel")
+                .unwrap_or_else(|e| panic!("{module}: open kernel repack session: {e}"));
+            let extra_imports = self.extra_imports_for(&[k], frozen_count);
+            prepared.push(Prepared { sock_name, extra_imports, native, provenance, skip_indices });
+        }
+
+        let results: Vec<Result<crate::kernel::worker::RepackSession, String>> = if wave.len() == 1 {
+            let p = prepared.into_iter().next().unwrap();
+            let bytes = wave[0].prefetched.artifact.section_lazy(Section::Constants)
+                .unwrap_or_else(|e| panic!("{}: {e}", self.layout.names[wave[0].k]));
+            let packet = encode_repack_packet(bytes, &p.skip_indices);
+            vec![crate::kernel::worker::BuildKernel::start_repack_session(&p.sock_name, &p.extra_imports, p.native, packet, p.provenance)]
+        } else {
+            let workers = cores.min(8).min(wave.len());
+            let mut out: Vec<Option<Result<crate::kernel::worker::RepackSession, String>>> = (0..wave.len()).map(|_| None).collect();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let out_mutex = std::sync::Mutex::new(&mut out);
+            let wave_ref = &wave;
+            let prep_ref = &prepared;
+            let names_ref = &self.layout.names;
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    let next = &next;
+                    let out_mutex = &out_mutex;
+                    s.spawn(move || loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= wave_ref.len() {
+                            return;
+                        }
+                        let p = &prep_ref[i];
+                        let bytes = wave_ref[i].prefetched.artifact.section_lazy(Section::Constants)
+                            .unwrap_or_else(|e| panic!("{}: {e}", names_ref[wave_ref[i].k]));
+                        let packet = encode_repack_packet(bytes, &p.skip_indices);
+                        let res = crate::kernel::worker::BuildKernel::start_repack_session(
+                            &p.sock_name, &p.extra_imports, p.native.clone(), packet, p.provenance,
+                        );
+                        out_mutex.lock().unwrap()[i] = Some(res);
+                    });
+                }
+            });
+            out.into_iter().map(|r| r.expect("repack dispatch slot")).collect()
+        };
+
+        let started_at = std::time::Instant::now();
+        self.repack_stats.3 += t0.elapsed().as_millis() as u64;
+        for (item, res) in wave.into_iter().zip(results) {
+            match res {
+                Ok(session) => {
+                    self.in_flight_repacks.insert(item.k, InFlightRepack {
+                        old_hash: item.old_hash,
+                        row: item.row,
+                        prefetched: item.prefetched,
+                        warm_zygote: item.warm_zygote,
+                        started_at,
+                        session,
+                    });
+                }
+                Err(err) => {
+                    eprintln!("{}: kernel repack failed, rebuilding from source: {err}", self.layout.names[item.k]);
+                    self.withdraw_stale_install(item.k);
+                }
+            }
+        }
+    }
+
+    /// Complete any in-flight parallel kernel repacks whose sessions have finished checking, installing their
+    /// repacked artifacts lazily into the zygote and unlocking downstream modules immediately.
+    pub(super) fn poll_repacks(&mut self) -> bool {
+        if self.in_flight_repacks.is_empty() {
+            return false;
+        }
+        let mut ready_ks: Vec<usize> = self.in_flight_repacks.iter()
+            .filter(|(_, r)| r.session.is_ready())
+            .map(|(&k, _)| k)
+            .collect();
+        if ready_ks.is_empty() {
+            return false;
+        }
+        ready_ks.sort_unstable();
+        let installed_before = self.installed_count;
+        let mut installed = false;
+        for k in ready_ks {
+            let mut item = self.in_flight_repacks.remove(&k).expect("ready repack");
+            let m = self.layout.names[k].clone();
+            let elapsed_ms = item.started_at.elapsed().as_millis() as u64;
+            match item.session.finish() {
+                Ok((new_kernel_hash, new_kernel_bytes)) => {
+                    let header = self.cx.artifacts.header(k, item.prefetched.artifact.header.origin);
+                    let new_manifest = self.cx.artifacts.manifest_refs(k);
+                    let mut sections: Vec<(Section, &[u8])> = vec![
+                        (Section::Constants, item.prefetched.artifact.section(Section::Constants).unwrap_or_else(|e| panic!("{m}: {e}"))),
+                        (Section::Records, &item.prefetched.records),
+                        (Section::Module, item.prefetched.artifact.section(Section::Module).unwrap_or_else(|e| panic!("{m}: {e}"))),
+                        (Section::Kernel, &new_kernel_bytes),
+                    ];
+                    for sec_kind in [Section::Entries, Section::ColdEntries, Section::Ir] {
+                        if let Ok(bytes) = item.prefetched.artifact.section(sec_kind) {
+                            sections.push((sec_kind, bytes));
+                        }
+                    }
+                    let new_hash = crate::artifact::store_refs(&self.cx.artifacts.dir, &header, &new_manifest, &sections)
+                        .unwrap_or_else(|e| panic!("{m}: storing repacked artifact: {e}"));
+                    let new_artifact = Artifact::open(&self.cx.artifacts.dir, &new_hash)
+                        .unwrap_or_else(|e| panic!("{m}: opening repacked artifact: {e}"));
+                    let (_, _, stored_k_hash) = new_artifact.place(Section::Kernel).unwrap_or_else(|e| panic!("{m}: {e}"));
+                    debug_assert_eq!(stored_k_hash, new_kernel_hash);
+                    item.prefetched.artifact = new_artifact;
+                    item.prefetched.manifest = None;
+
+                    let start = (crate::instr::count_with_workers(), crate::instr::cycles_with_workers());
+                    let defer_kernel = self.defer_workspace_kernel() && k >= self.layout.dep_end;
+                    let (install, _) = self.stripe.install_prefetched(
+                        self.cx, self.layout, k, &item.row, &new_hash, item.prefetched, self.held,
+                        false, defer_kernel, item.warm_zygote, false,
+                    );
+                    if install == Install::Stale {
+                        self.withdraw_stale_install(k);
+                        continue;
+                    }
+                    self.on_repacked(k, item.old_hash, new_hash, &item.row);
+                    if install == Install::Installed {
+                        if item.warm_zygote {
+                            let boot = self.cx.parser_boot.as_deref().map(|(ex, env)| (ex, env));
+                            let mut src = crate::parse::parsers::Src::new(&mut self.cx.e, boot);
+                            self.cx.ps.compile_module(&mut src, &self.cx.export, &m);
+                        }
+                        if let Some(trace) = &mut self.trace {
+                            let unit = serde_json::json!({"unit": format!("{m}/restore"), "module": m, "stage": "restore",
+                                "instructions": crate::instr::count_with_workers() - start.0, "cycles": crate::instr::cycles_with_workers() - start.1,
+                                "after": [format!("{m}/write")], "resource": "zygote"});
+                            std::io::Write::write_all(trace, format!("{unit}\n").as_bytes()).expect("write the zygote's trace");
+                        }
+                        installed = true;
+                        self.installed_count += 1;
+                        self.info_dirty = true;
+                    }
+                    self.settled[k] = true;
+                    self.repack_stats.0 += 1;
+                    self.repack_stats.1 += elapsed_ms;
+                    self.repack_stats.2 = self.repack_stats.2.max(elapsed_ms);
+                }
+                Err(err) => {
+                    eprintln!("{m}: kernel repack failed, rebuilding from source: {err}");
+                    self.withdraw_stale_install(k);
+                }
+            }
+        }
+        self.install_stamp = (u64::MAX, 0);
+        let remaining = self.remaining_unpublished();
+        self.finish_install_housekeeping(installed, installed_before, false, remaining);
+        true
+    }
+
+    pub(super) fn has_in_flight_repacks(&self) -> bool {
+        !self.in_flight_repacks.is_empty()
+    }
+
+    pub(super) fn repack_fds(&self) -> Vec<std::os::fd::RawFd> {
+        self.in_flight_repacks.values().map(|r| r.session.fd()).collect()
+    }
+
+    pub(super) fn set_active_lanes(&mut self, active: usize) {
+        self.active_lanes = active;
+    }
+
+    fn finish_install_housekeeping(&mut self, installed: bool, installed_before: usize, paused: bool, remaining: usize) {
+        if self.ws_kernel_fallback.is_some() && self.cx.e.m.ws_kernel_preinstalled.is_empty() {
+            self.ws_kernel_fallback = None;
+        }
+        // The restored terms stay in the file the lanes map; their pages are the page cache's.
+        let mut restaged_heap = self.poll_restages();
+        if !paused && self.in_flight_repacks.is_empty() {
+            self.try_capture_dep_boundary();
+            self.try_capture_ws_kernel_image();
+        }
+        if installed {
+            self.cx.e.m.st.ex.release_file_pages();
+            self.restage_kernel(remaining);
+            if remaining > 1 {
+                restaged_heap |= self.restage_simp();
+                restaged_heap |= self.restage_inst();
+            }
+        }
+        if self.info_dirty {
+            self.cx.e.m.info.prepare_for_fork(&self.cx.e.m.st.names);
+            self.info_dirty = false;
+        }
+        if installed && self.installed_count / 64 > installed_before / 64 {
+            crate::elab::lean_meta::release_image_pages(&mut self.cx.e);
+            self.cx.e.m.st.ex.release_file_pages();
+            self.cx.e.m.env.release_mapped_pages();
+        }
+        if installed && self.installed_count / 200 > installed_before / 200 {
+            if !restaged_heap {
+                crate::elab::return_freed_memory();
+            }
+        }
+        if installed && std::env::var_os("LEAP_ZYGOTE_MEM_STATS").is_some()
+            && self.installed_count / 100 > installed_before / 100
+        {
+            let anon_kib = fs::read_to_string("/proc/self/status").ok()
+                .and_then(|s| s.lines().find_map(|l| l.strip_prefix("RssAnon:")?.split_whitespace().next()?.parse::<u64>().ok()))
+                .unwrap_or(0);
+            let closures = self.cx.e.m.modules.as_ref().map_or(0, |m| m.closures_len());
+            let renamed: usize = self.cx.renamed.values().map(Vec::len).sum();
+            let export_entries: usize = self.cx.export.modules.values().map(|m| m.entries.len()).sum();
+            eprintln!(
+                "[zygote-mem] installed={} RssAnon={} MiB | {} | env_consts={} mapped_mods={} names={} closures={} renamed={} export_mods={}({}) learned={} parsers={}",
+                self.installed_count, anon_kib / 1024, self.cx.e.m.info.mem_stats(),
+                self.cx.e.m.env.len(), self.cx.e.m.env.mapped_count(), self.cx.e.m.st.names.len(),
+                closures, renamed, self.cx.export.modules.len(), export_entries,
+                self.learned.len(), self.parser_reports.len(),
+            );
+        }
+    }
+
     /// Install the modules published since, in build order, that a module still unpublished imports, directly or not.
     /// Once a lane's module is published, its process is about to end and its lane to fork again: install stops after
     /// the module it restored then, and the next pass goes on from there, so that no lane waits for a pass of restores.
     pub(super) fn install(&mut self, leaving_reaped: &mut dyn FnMut() -> bool) -> bool {
+        self.poll_repacks();
         // Nothing turned published, unpublished or missing from the user's cache since the last pass: nothing new to install.
         let exact_repack = self.has_pending_exact_repack();
         let stamp = (self.lane.changes, self.uncached_count);
@@ -1745,6 +2132,14 @@ impl<'a> Zygote<'a> {
         let installed_before = self.installed_count;
         let mut installed = false;
         let mut paused = false;
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let max_repacks = if available_memory() < ADMISSION_MARGIN {
+            2
+        } else {
+            cores.saturating_sub(self.active_lanes / 2).clamp(2, cores.max(2))
+        };
+        let mut repack_slots = max_repacks.saturating_sub(self.in_flight_repacks.len());
+        let mut deferred_repack = false;
         // Collect ready published modules in topological order for this pass so verification and section
         // parsing can be pipelined across a bounded worker pool ahead of the serial install loop.
         let mut planned_in_batch = self.settled.clone();
@@ -1757,8 +2152,9 @@ impl<'a> Zygote<'a> {
             needs_verify: bool,
         }
         let mut batch: Vec<BatchItem> = Vec::new();
+        let mut skipped_published: Vec<usize> = Vec::new();
         for k in self.layout.deps..n {
-            if self.settled[k] || !self.lane.is_published(k) { continue; }
+            if self.settled[k] || !self.lane.is_published(k) || self.in_flight_repacks.contains_key(&k) { continue; }
             let directly_needed = (self.exact_set && self.lane.selected[k] && self.iface_hit[k])
                 || self.lane.importers[k].iter().any(|&d| {
                     self.lane.selected[d] && !self.lane.is_published(d) && (!has_cache || self.uncached[d] || self.unrecorded[d])
@@ -1778,7 +2174,20 @@ impl<'a> Zygote<'a> {
                 if !needed[k] { continue; }
             }
             // An import still to be built decides whether this module's checkpoint is this build's once it is.
-            if self.lane.imports[k].iter().any(|&j| !planned_in_batch[j]) { continue; }
+            if self.lane.imports[k].iter().any(|&j| !planned_in_batch[j]) {
+                if self.lane.imports[k].iter().all(|&j| self.lane.is_published(j)) {
+                    skipped_published.push(k);
+                }
+                continue;
+            }
+            let likely_repack = self.iface_hit[k] && self.baseline_overrides[k].is_none() && self.cx.e.m.kernel.is_some();
+            if likely_repack {
+                if repack_slots == 0 {
+                    deferred_repack = true;
+                    continue;
+                }
+                repack_slots -= 1;
+            }
             let row = self.published_rows[k].take()
                 .unwrap_or_else(|| self.stripe.load(k, false).expect("a published module's checkpoint"));
             let hash = self.baseline_overrides[k].or_else(|| {
@@ -1790,10 +2199,13 @@ impl<'a> Zygote<'a> {
             } else {
                 self.cx.artifacts.dir.clone()
             };
-            planned_in_batch[k] = true;
+            if !likely_repack {
+                planned_in_batch[k] = true;
+            }
             batch.push(BatchItem { k, row, hash, store, from_user_cache, needs_verify: self.needs_verify[k] || self.baseline_overrides[k].is_some() });
         }
 
+        let mut repack_wave: Vec<PendingRepack> = Vec::new();
         if batch.len() < 4 {
             let mut verify_buf: Option<Vec<u8>> = None;
             let mut iter = batch.into_iter();
@@ -1807,13 +2219,72 @@ impl<'a> Zygote<'a> {
                     continue;
                 }
                 let start = (crate::instr::count_with_workers(), crate::instr::cycles_with_workers());
-                let cache_store = item.from_user_cache.then(|| self.cache.as_ref().expect("user cache").cache.store());
                 let defer_kernel = self.defer_workspace_kernel() && k >= self.layout.dep_end;
                 let verify = if item.needs_verify {
                     Verify::WithBuf(verify_buf.get_or_insert_with(|| vec![0u8; crate::artifact::VERIFY_BUF]).as_mut_slice())
                 } else {
                     Verify::Skip
                 };
+                if self.iface_hit[k] && self.baseline_overrides[k].is_none() && self.cx.e.m.kernel.is_some()
+                    && let Some(hash) = item.hash
+                {
+                    let prefetched = prefetch_artifact(&item.store, &self.layout.names[k], &hash, verify);
+                    match self.classify_async_repack(k, &prefetched) {
+                        None => {
+                            self.withdraw_stale_install(k);
+                            continue;
+                        }
+                        Some(true) => {
+                            repack_wave.push(PendingRepack { k, old_hash: hash, row: item.row, prefetched, warm_zygote });
+                            continue;
+                        }
+                        Some(false) => {
+                            let (install, repacked) = self.stripe.install_prefetched(
+                                self.cx, self.layout, k, &item.row, &hash, prefetched, self.held,
+                                item.from_user_cache, defer_kernel, warm_zygote, false,
+                            );
+                            if install == Install::Stale {
+                                self.withdraw_stale_install(k);
+                                continue;
+                            }
+                            if let Some(new_hash) = repacked {
+                                self.on_repacked(k, hash, new_hash, &item.row);
+                            } else if install == Install::Installed {
+                                self.clear_iface_hit_if_exact(k, &item.row);
+                            }
+                            if install == Install::Installed {
+                                let m = &self.layout.names[k];
+                                if warm_zygote {
+                                    let boot = self.cx.parser_boot.as_deref().map(|(ex, env)| (ex, env));
+                                    let mut src = crate::parse::parsers::Src::new(&mut self.cx.e, boot);
+                                    self.cx.ps.compile_module(&mut src, &self.cx.export, m);
+                                }
+                                if let Some(trace) = &mut self.trace {
+                                    let unit = serde_json::json!({"unit": format!("{m}/restore"), "module": m, "stage": "restore",
+                                        "instructions": crate::instr::count_with_workers() - start.0, "cycles": crate::instr::cycles_with_workers() - start.1,
+                                        "after": [format!("{m}/write")], "resource": "zygote"});
+                                    std::io::Write::write_all(trace, format!("{unit}\n").as_bytes()).expect("write the zygote's trace");
+                                }
+                                installed = true;
+                                self.installed_count += 1;
+                                self.info_dirty = true;
+                            }
+                            self.settled[k] = true;
+                            if install == Install::Installed && (leaving_reaped() || self.a_lane_finished()) {
+                                self.install_stamp = (u64::MAX, 0);
+                                paused = true;
+                                for rem in iter {
+                                    if self.lane.is_published(rem.k) {
+                                        self.published_rows[rem.k] = Some(rem.row);
+                                    }
+                                }
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                let cache_store = item.from_user_cache.then(|| self.cache.as_ref().expect("user cache").cache.store());
                 let restore_row;
                 let row_for_install = if let Some(v0) = self.baseline_overrides[k] {
                     let mut r = item.row.clone();
@@ -1944,6 +2415,72 @@ impl<'a> Zygote<'a> {
                     }
                     let start = (crate::instr::count_with_workers(), crate::instr::cycles_with_workers());
                     let defer_kernel = self.defer_workspace_kernel() && k >= self.layout.dep_end;
+                    if self.iface_hit[k] && self.baseline_overrides[k].is_none() && self.cx.e.m.kernel.is_some()
+                        && let Some(hash) = item.hash
+                    {
+                        let Some(prefetched) = prefetched else {
+                            self.withdraw_stale_install(k);
+                            continue;
+                        };
+                        match self.classify_async_repack(k, &prefetched) {
+                            None => {
+                                self.withdraw_stale_install(k);
+                                continue;
+                            }
+                            Some(true) => {
+                                repack_wave.push(PendingRepack { k, old_hash: hash, row: item.row.clone(), prefetched, warm_zygote });
+                                continue;
+                            }
+                            Some(false) => {
+                                let (install, repacked) = self.stripe.install_prefetched(
+                                    self.cx, self.layout, k, &item.row, &hash, prefetched, self.held,
+                                    item.from_user_cache, defer_kernel, warm_zygote, false,
+                                );
+                                if install == Install::Stale {
+                                    self.withdraw_stale_install(k);
+                                    continue;
+                                }
+                                if let Some(new_hash) = repacked {
+                                    self.on_repacked(k, hash, new_hash, &item.row);
+                                } else if install == Install::Installed {
+                                    self.clear_iface_hit_if_exact(k, &item.row);
+                                }
+                                if install == Install::Installed {
+                                    let m = &self.layout.names[k];
+                                    if warm_zygote {
+                                        let boot = self.cx.parser_boot.as_deref().map(|(ex, env)| (ex, env));
+                                        let mut src = crate::parse::parsers::Src::new(&mut self.cx.e, boot);
+                                        self.cx.ps.compile_module(&mut src, &self.cx.export, m);
+                                    }
+                                    if let Some(trace) = &mut self.trace {
+                                        let unit = serde_json::json!({"unit": format!("{m}/restore"), "module": m, "stage": "restore",
+                                            "instructions": crate::instr::count_with_workers() - start.0, "cycles": crate::instr::cycles_with_workers() - start.1,
+                                            "after": [format!("{m}/write")], "resource": "zygote"});
+                                        std::io::Write::write_all(trace, format!("{unit}\n").as_bytes()).expect("write the zygote's trace");
+                                    }
+                                    installed = true;
+                                    self.installed_count += 1;
+                                    self.info_dirty = true;
+                                }
+                                self.settled[k] = true;
+                                if install == Install::Installed && (leaving_reaped() || self.a_lane_finished()) {
+                                    self.install_stamp = (u64::MAX, 0);
+                                    paused = true;
+                                    let mut g = shared.lock().unwrap();
+                                    g.cancel = true;
+                                    for slot in &mut g.slots { *slot = None; }
+                                    cv.notify_all();
+                                    for rem in &batch[idx + 1..] {
+                                        if self.lane.is_published(rem.k) {
+                                            self.published_rows[rem.k] = Some(rem.row.clone());
+                                        }
+                                    }
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     let (install, repacked) = match (item.hash, prefetched) {
                         (Some(hash), Some(prefetched)) => {
                             self.stripe.install_prefetched(self.cx, self.layout, k, &item.row, &hash, prefetched, self.held, item.from_user_cache, defer_kernel, warm_zygote, self.iface_hit[k])
@@ -1997,55 +2534,20 @@ impl<'a> Zygote<'a> {
                 }
             });
         }
-        if self.ws_kernel_fallback.is_some() && self.cx.e.m.ws_kernel_preinstalled.is_empty() {
-            self.ws_kernel_fallback = None;
+        if !repack_wave.is_empty() {
+            self.dispatch_repacks(repack_wave);
         }
-        // The restored terms stay in the file the lanes map; their pages are the page cache's.
-        let mut restaged_heap = self.poll_restages();
-        if !paused {
-            self.try_capture_dep_boundary();
-            self.try_capture_ws_kernel_image();
+        let newly_installable = skipped_published.iter().any(|&k| {
+            self.lane.is_published(k)
+                && !self.settled[k]
+                && self.lane.imports[k].iter().all(|&j| self.settled[j])
+        });
+        let withdrew = (self.lane.changes, self.uncached_count) != stamp;
+        if deferred_repack || newly_installable || withdrew {
+            self.install_stamp = (u64::MAX, 0);
         }
-        if installed {
-            self.cx.e.m.st.ex.release_file_pages();
-            self.restage_kernel(remaining);
-            if remaining > 1 {
-                restaged_heap |= self.restage_simp();
-                restaged_heap |= self.restage_inst();
-            }
-        }
-        if self.info_dirty {
-            self.cx.e.m.info.prepare_for_fork(&self.cx.e.m.st.names);
-            self.info_dirty = false;
-        }
-        if installed && self.installed_count / 64 > installed_before / 64 {
-            crate::elab::lean_meta::release_image_pages(&mut self.cx.e);
-            self.cx.e.m.st.ex.release_file_pages();
-            self.cx.e.m.env.release_mapped_pages();
-        }
-        if installed && self.installed_count / 200 > installed_before / 200 {
-            if !restaged_heap {
-                crate::elab::return_freed_memory();
-            }
-        }
-        if installed && std::env::var_os("LEAP_ZYGOTE_MEM_STATS").is_some()
-            && self.installed_count / 100 > installed_before / 100
-        {
-            let anon_kib = fs::read_to_string("/proc/self/status").ok()
-                .and_then(|s| s.lines().find_map(|l| l.strip_prefix("RssAnon:")?.split_whitespace().next()?.parse::<u64>().ok()))
-                .unwrap_or(0);
-            let closures = self.cx.e.m.modules.as_ref().map_or(0, |m| m.closures_len());
-            let renamed: usize = self.cx.renamed.values().map(Vec::len).sum();
-            let export_entries: usize = self.cx.export.modules.values().map(|m| m.entries.len()).sum();
-            eprintln!(
-                "[zygote-mem] installed={} RssAnon={} MiB | {} | env_consts={} mapped_mods={} names={} closures={} renamed={} export_mods={}({}) learned={} parsers={}",
-                self.installed_count, anon_kib / 1024, self.cx.e.m.info.mem_stats(),
-                self.cx.e.m.env.len(), self.cx.e.m.env.mapped_count(), self.cx.e.m.st.names.len(),
-                closures, renamed, self.cx.export.modules.len(), export_entries,
-                self.learned.len(), self.parser_reports.len(),
-            );
-        }
-        paused
+        self.finish_install_housekeeping(installed, installed_before, paused, remaining);
+        paused || newly_installable || withdrew
     }
 
     /// Whether a retired predecessor kernel worker is still alive (draining lingering sessions).
@@ -2057,8 +2559,8 @@ impl<'a> Zygote<'a> {
     /// without blocking lane dispatch. Returns `true` if `return_freed_memory()` was already called.
     pub(super) fn poll_restages(&mut self) -> bool {
         let mut reclaimed = false;
-        if let Some(kernel) = self.cx.e.m.kernel.as_mut() {
-            let _ = kernel.drain_ready();
+        if let Some(res) = self.cx.e.m.with_live_kernel(|kernel| kernel.drain_ready()) {
+            res.unwrap_or_else(|e| panic!("zygote kernel import failed: {e}"));
         }
         if let Some(pending) = &self.pending_kernel_restage {
             let current_pid = self.cx.e.m.kernel.as_ref().and_then(|k| k.worker_pid());
@@ -3169,7 +3671,8 @@ impl<'a> Zygote<'a> {
 
     /// Whether every module of the build is published (and, under `LEAP_EXACT_SET=1`, repacked to exact manifests).
     pub(super) fn done(&mut self) -> bool {
-        !self.has_pending_exact_repack()
+        self.in_flight_repacks.is_empty()
+            && !self.has_pending_exact_repack()
             && (self.layout.deps..self.layout.names.len()).all(|k| !self.lane.selected[k] || self.lane.is_published(k))
     }
 
@@ -3177,7 +3680,104 @@ impl<'a> Zygote<'a> {
     pub(super) fn watch(&self) -> std::os::fd::RawFd { std::os::fd::AsRawFd::as_raw_fd(&self.lane.watch.as_ref().expect("zygote watch").0) }
 
     pub(super) fn drain(&mut self) { self.lane.drain(&self.stripe) }
-    pub(super) fn report_restores(&self) { self.stripe.report_restores(); }
+    pub(super) fn report_restores(&self) {
+        self.stripe.report_restores();
+        let (n, sum_ms, max_ms, dispatch_ms) = self.repack_stats;
+        if n > 0 {
+            eprintln!(
+                "repacked {n} modules in parallel: sum {:.2}s, max {:.2}s, dispatch {:.2}s",
+                sum_ms as f64 / 1e3, max_ms as f64 / 1e3, dispatch_ms as f64 / 1e3,
+            );
+        }
+    }
+}
+
+fn find_adopted_const_indices(
+    meta: &mut crate::meta::Meta,
+    module: &str,
+    artifact: &Artifact,
+    is_stand_in: bool,
+) -> rustc_hash::FxHashSet<u32> {
+    let sec = super::const_section::ConstSection::parse(
+        artifact.section_lazy(Section::Constants).unwrap_or_else(|e| panic!("{module}: {e}")),
+    ).unwrap_or_else(|e| panic!("{module}: parse constants: {e}"));
+    let mut name_memo = super::const_section::DecodeMemo::default();
+    let mut candidates = Vec::new();
+    {
+        let empty = FxHashMap::default();
+        let mut sink = super::const_section::MutStoreSink { st: &mut meta.st, persist: false, renamed: &empty };
+        for i in 0..sec.const_count() {
+            let (name_id, _) = sec.const_name_and_lparams(i);
+            let name = sec.decode_name(name_id, &mut sink, &mut name_memo);
+            if meta.env.index_of(name).is_some() {
+                candidates.push((i as u32, name));
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Default::default();
+    }
+    let mod_name = crate::meta::discr::parse_name(&mut meta.st.names, module);
+    let (index, loaded, visible) = {
+        let modules = meta.modules.as_mut().expect("the build's modules");
+        let index = modules.index(mod_name).expect("the project module");
+        (index, modules.loaded(index), modules.visible(index))
+    };
+    let mut skip = rustc_hash::FxHashSet::default();
+    let mut decode_memo = super::const_section::DecodeMemo::default();
+    for (const_idx, name) in candidates {
+        let Some(existing) = meta.loaded_copy_in(index, &loaded, &visible, name) else {
+            continue;
+        };
+        if is_stand_in {
+            skip.insert(const_idx);
+        } else {
+            let c = {
+                let empty = FxHashMap::default();
+                let mut sink = super::const_section::MutStoreSink { st: &mut meta.st, persist: false, renamed: &empty };
+                sec.decode_const(const_idx as usize, None, &mut sink, &mut decode_memo)
+            };
+            if meta.can_adopt_const_at(existing, &c) {
+                skip.insert(const_idx);
+            }
+        }
+    }
+    skip
+}
+
+fn encode_repack_packet(const_bytes: &[u8], skip_indices: &rustc_hash::FxHashSet<u32>) -> Option<Vec<u8>> {
+    let sec = super::const_section::ConstSection::parse(const_bytes).expect("parse constants for repack");
+    let count = sec.const_count();
+    if count == 0 || skip_indices.len() == count {
+        return None;
+    }
+    let mut local_st = crate::env::Store::empty();
+    let mut memo = super::const_section::DecodeMemo::default();
+    let empty_renamed = FxHashMap::default();
+    let mut safe = Vec::with_capacity(count.saturating_sub(skip_indices.len()));
+    let mut unsafe_defs = Vec::new();
+    {
+        let mut sink = super::const_section::MutStoreSink { st: &mut local_st, persist: false, renamed: &empty_renamed };
+        for i in 0..count {
+            if skip_indices.contains(&(i as u32)) {
+                continue;
+            }
+            let c = sec.decode_const(i, None, &mut sink, &mut memo);
+            if c.unsafe_ {
+                unsafe_defs.push(c);
+            } else {
+                safe.push(c);
+            }
+        }
+    }
+    safe.extend(unsafe_defs);
+    if safe.is_empty() {
+        return None;
+    }
+    let refs: Vec<&crate::env::Const> = safe.iter().collect();
+    let empty_env = crate::env::Env::new(Vec::new());
+    let (packet, _) = super::write::Writer::transport_ordered_in(&local_st, &empty_env, &refs);
+    Some(packet)
 }
 
 /// Withdraw the checkpoints of the store that are not this build's, before any lane starts, so that the lanes build those
@@ -4737,6 +5337,7 @@ mod tests {
             missing_reads: Vec::new(),
             stock_files: Vec::new(),
             path_dependent: false,
+            has_external_abs: false,
             self_digests: None,
         };
         let mk_hit = |art| PrecomputedHit {

@@ -50,24 +50,6 @@ namespace Layered.Check
 
 /-! ### 1. Open-Context `Replays` & `WhnfCert` → `Metalean` Soundness -/
 
-/-- The frame `{ Δ with locals := T Δ.context }` is always a current `OFrame` of `Δ` under `T`. -/
-theorem oframe_of_localTable (T : LocalTable) (Δ : Ctx) :
-    OFrame T Δ (.dependent Δ.context) { Δ with locals := T Δ.context } :=
-  ⟨fun _ => rfl, rfl, rfl, rfl, rfl, rfl⟩
-
-/-- Any `Replays W T Δ f` yields a concrete `Derives` in the current-locals frame
-`{ Δ with locals := T Δ.context }`. -/
-theorem Replays.derives_current {W : World} {T : LocalTable} {Δ : Ctx} {f : Form}
-    (h : Replays W T Δ f) : Derives W { Δ with locals := T Δ.context } f :=
-  h _ (oframe_of_localTable T Δ)
-
-/-- Any `ConvReplays W T Δ a b` yields `Derives` in either direction in `{ Δ with locals := T Δ.context }`. -/
-theorem ConvReplays.derives_current {W : World} {T : LocalTable} {Δ : Ctx} {a b : CVal}
-    (h : ConvReplays W T Δ a b) :
-    Derives W { Δ with locals := T Δ.context } (.conv a b) ∨
-    Derives W { Δ with locals := T Δ.context } (.conv b a) :=
-  h _ (oframe_of_localTable T Δ)
-
 /-- When `e` has no loose bound variables below `k`, `CEnv.empty` satisfies `CEnvRepOn` at any
 well-typed substitution `sub : Subst L.ζ L.ps.length k n`. -/
 theorem cenvRepOn_empty_of_avoids {W : World} {L : LogicalWorld}

@@ -4406,6 +4406,12 @@ theorem BlockInputNeutral.of_repM {s : parse.Input} {k : Model.KM} {g : RepGhost
       rowsSafe := Model.KM.inv_effectiveRows_safe_eq hinv
       rowNames := fun nm => by
         simp only [Model.KM.effectiveRows, List.map_map, Function.comp_def, maskName]
+      recursorsEq := fun _ hk => Model.KM.inv_effectiveRows_recursor_iff hinv hk
+      predecessorSupport := fun _ sp d rs spelled seeds =>
+        module_predecessor_support hrep hinv spelled (by
+          intro n hn r hr eq
+          obtain ⟨h, den, dec⟩ := seeds n hn r hr eq
+          exact (hrep.views.visibleModelRow hrep.packed.envRows den dec).2)
       safeRefs := hrep.safeRowRefs_logical hinv
       strLitSafe := fun r hrLog hstr nm hnm => by
         obtain ⟨hrAll, hsafe⟩ := List.mem_filter.mp hrLog

@@ -299,6 +299,13 @@ pub struct MetaHost<C: Core> {
     fresh_marks: Vec<(u64, Obj<lean_rt::view::StRef<lean_rt::views::CoreState>>, messages::SavedScope, crate::core::RecursionDepth)>,
     message_scope: Option<messages::Caller>,
     formatting_message: bool,
+    /// Synchronous `addDecl` kernel refusals returned to Lean code during the current command:
+    /// each entry keeps the thrown `Exception.error`'s `MessageData` object and its failure text.
+    sync_kernel_refusals: Vec<(Obj, String)>,
+    /// Active synchronous kernel refusal being processed by `Lean.logAt` / `Lean.Elab.logException`.
+    log_at_kernel_refusal: Option<String>,
+    /// Nesting depth of `Lean.MessageData.hasTag` calls (so only the outermost check records suppression).
+    has_tag_depth: usize,
     /// While native code logs a Lean exception's message: the live environment it was thrown in, which the logged
     /// message is formatted in.
     thrown_environment: Option<std::rc::Rc<LiveEnvironment>>,
@@ -2046,6 +2053,9 @@ fn load_rt<C: Core>(images: Images, shared: Option<lean_rt::interp::SharedImport
         fresh_marks: Vec::new(),
         message_scope: None,
         formatting_message: false,
+        sync_kernel_refusals: Vec::new(),
+        log_at_kernel_refusal: None,
+        has_tag_depth: 0,
         thrown_environment: None,
         forward_depth: 0,
         forwarded_parser_entries: Vec::new(),
@@ -3695,7 +3705,14 @@ pub fn take_file_reads<C: Core>(e: &mut Elab<C>) -> Option<Vec<lean_rt::prims::i
     if !observed.lstat.is_empty() || !observed.listed.is_empty() || observed.stat_untracked {
         return None;
     }
-    Some(observed.read_details.into_iter().collect())
+    Some(
+        observed
+            .read_details
+            .iter()
+            .filter(|r| !observed.is_created_temp(&r.abs))
+            .cloned()
+            .collect(),
+    )
 }
 
 /// Whether Lean code inspected the current module's source `fileName` string during elaboration, clearing the tracker.
@@ -3724,15 +3741,55 @@ pub struct ExportedRegions {
     pub exported_cold_entries_hash: [u8; 32],
 }
 
+/// Stock `.olean` emits this extension in exported entries while Leap resolves `Lean.getOriginalConstKind?` natively
+/// from the private constant table. Original kinds of `Exported::Axiom` declarations are hashed directly into
+/// `pub_hash` by [`crate::build::interface::compute_self_digests`].
+const PRIVATE_CONST_KINDS_EXT: &str = "_private.Lean.OriginalConstKind.0.Lean.privateConstKindsExt";
+
 fn exported_part_hash<C: Core>(rt: &mut Rt<MetaHost<C>>, tag: &str, root: Option<Ref<'_>>) -> Result<[u8; 32], String> {
     let Some(root) = root else {
         return Ok(crate::build::interface::empty_exported_entries_hash());
     };
     let exported = root.field(0);
-    if exported.array_size() == 0 {
+    let n = exported.array_size();
+    if n == 0 {
         return Ok(crate::build::interface::empty_exported_entries_hash());
     }
-    let compacted = compact_entries(rt, tag, exported)?;
+    let ext_name = |pair: Ref<'_>| lean_rt::name::to_string(pair.field(0).downcast().expect("extension name"));
+    let mut needs_canonicalize = false;
+    let mut prev: Option<String> = None;
+    for k in 0..n {
+        let pair = exported.array_get(k);
+        let name = ext_name(pair);
+        if name == PRIVATE_CONST_KINDS_EXT || pair.field(1).array_size() == 0 {
+            needs_canonicalize = true;
+            break;
+        }
+        if prev.as_ref().is_some_and(|p| *p > name) {
+            needs_canonicalize = true;
+            break;
+        }
+        prev = Some(name);
+    }
+    if !needs_canonicalize {
+        let compacted = compact_entries(rt, tag, exported)?;
+        return Ok(*blake3::hash(&compacted.bytes).as_bytes());
+    }
+    let mut pairs: Vec<(String, Obj)> = Vec::with_capacity(n);
+    for k in 0..n {
+        let pair = exported.array_get(k);
+        let name = ext_name(pair);
+        if name == PRIVATE_CONST_KINDS_EXT || pair.field(1).array_size() == 0 {
+            continue;
+        }
+        pairs.push((name, pair.to_owned()));
+    }
+    if pairs.is_empty() {
+        return Ok(crate::build::interface::empty_exported_entries_hash());
+    }
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    let filtered = Obj::array(pairs.into_iter().map(|(_, p)| p));
+    let compacted = compact_entries(rt, tag, filtered.borrow())?;
     Ok(*blake3::hash(&compacted.bytes).as_bytes())
 }
 
@@ -5161,6 +5218,14 @@ impl<C: Core> Elab<C> {
     pub(super) fn restore_frame_selection(&mut self) {
         let Some(mut meta) = Meta::enter(self) else { return };
         layers::restore_frame_selection(&mut meta.rt).expect("the frames' record layers are selected again");
+    }
+
+    /// Drop synchronous `addDecl` kernel-refusal tracking at the end of a top-level command.
+    pub(super) fn clear_sync_kernel_refusals(&mut self) {
+        let Some(mut meta) = Meta::enter(self) else { return };
+        meta.rt.host.sync_kernel_refusals.clear();
+        meta.rt.host.log_at_kernel_refusal = None;
+        meta.rt.host.has_tag_depth = 0;
     }
 
     /// A native realization completed for Lean code adds its constants to the caller's environment together.
@@ -7437,21 +7502,37 @@ impl<C: Core> Elab<C> {
         meta.lean_meta_term_go(name, stx, expected, &[f])
     }
 
+    /// Whether `stx` is a static relative `System.FilePath` expression (a non-empty relative string literal, or a
+    /// parenthesized / `/` join of such literals), which `Lean.Elab.Term.elabIncludeStr` evaluates purely without
+    /// observing `fileName`.
+    fn is_static_rel_file_path(&self, stx: &Stx) -> bool {
+        if stx.kind() == self.k.str {
+            return stx
+                .arg(0)
+                .atom_val()
+                .and_then(crate::elab::syntax_cmds::decode_str)
+                .is_some_and(|p| !p.is_empty() && !std::path::Path::new(&p).is_absolute());
+        }
+        let k = self.m.st_ref().names.display(stx.kind());
+        match k.as_str() {
+            "term_/_" if stx.args().len() == 3 => {
+                self.is_static_rel_file_path(&stx.args()[0]) && self.is_static_rel_file_path(&stx.args()[2])
+            }
+            "Lean.Parser.Term.paren" if stx.args().len() == 3 => self.is_static_rel_file_path(&stx.args()[1]),
+            _ => false,
+        }
+    }
+
     /// The term elaborator's fallback for a syntax kind it does not support: the kind's term elaborators that
     /// dependencies declare (`@[term_elab]`), the latest first, as Lean's `elabUsingElabFns` runs them; `None` when
     /// there are none.
     pub(super) fn lean_meta_term(&mut self, stx: &Stx, expected: Option<crate::expr::Expr>) -> Option<R<crate::expr::Expr>> {
         let kind = self.m.st_ref().names.display(stx.kind());
-        // `include_str "rel/path"` resolves a static relative path against `ctx.fileName`'s directory and returns only
-        // the file's contents; the read is tracked relative to `source.parent()` in `UserCache`, so preserve portability.
+        // `include_str <rel>` (a relative string literal or pure `/` join of relative literals) resolves against
+        // `ctx.fileName`'s directory and returns only the file's contents; track the read relative to `source.parent()`.
         let static_rel_include_str = kind == "Lean.includeStr"
             && stx.args().len() == 2
-            && stx.args()[1].kind() == self.k.str
-            && stx.args()[1]
-                .arg(0)
-                .atom_val()
-                .and_then(crate::elab::syntax_cmds::decode_str)
-                .is_some_and(|p| !std::path::Path::new(&p).is_absolute());
+            && self.is_static_rel_file_path(&stx.args()[1]);
         let mut meta = Meta::enter(self)?;
         let key = NameRef(syntax::lean_name_ref(&mut meta.rt.host, stx.kind()));
         let fs = meta.imported(Table::Terms, key);

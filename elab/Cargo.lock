@@ -350,6 +350,7 @@ dependencies = [
  "libc",
  "libmimalloc-sys",
  "memmap2",
+ "rustix",
 ]
 
 [[package]]

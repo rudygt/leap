@@ -966,3 +966,324 @@ run_meta do
 fn command_aux_survives_speculative_commit_rollback() {
     check_project(&[("CompPoly", include_str!("../fixtures/command_aux_backtrack.lean"))]);
 }
+
+/// Two parallel `leap build` runs in separate worktrees sharing one `~/.cache/leap` at default parallelism both pass
+/// cleanly without kernel import races, duplicate-module errors, or skipped kernel restages.
+#[test]
+fn concurrent_worktree_builds_sharing_user_cache_both_pass() {
+    use std::fs;
+    let fixture = Project::temporary("concurrent-worktrees");
+    let root = &fixture.0;
+    let (leap, leap_home, elan) = leap_install(root);
+    let lakefile = "import Lake\nopen Lake DSL\n\npackage shared\n\n@[default_target]\nlean_lib Shared\n";
+    let toolchain = concat!(env!("LEAN_TOOLCHAIN"), "\n");
+
+    let mut files: Vec<(String, String)> = vec![
+        ("lean-toolchain".into(), toolchain.into()),
+        ("lakefile.lean".into(), lakefile.into()),
+        ("Shared/Base.lean".into(), "def sharedBase : Nat := 7\n".into()),
+    ];
+    for i in 0..6 {
+        files.push((
+            format!("Shared/Mid{i}.lean"),
+            format!("import Shared.Base\ndef sharedMid{i} : Nat := sharedBase + {i}\n"),
+        ));
+    }
+    for i in 0..6 {
+        let j = (i + 1) % 6;
+        files.push((
+            format!("Shared/Hi{i}.lean"),
+            format!("import Shared.Mid{i}\nimport Shared.Mid{j}\ndef sharedHi{i} : Nat := sharedMid{i} + sharedMid{j}\n"),
+        ));
+    }
+    let mut top = String::new();
+    for i in 0..6 {
+        top.push_str(&format!("import Shared.Hi{i}\n"));
+    }
+    top.push_str("theorem sharedTop : sharedHi0 + sharedHi1 + sharedHi2 + sharedHi3 + sharedHi4 + sharedHi5 = 114 := rfl\n");
+    files.push(("Shared.lean".into(), top));
+
+    let ws1 = root.join("wt1");
+    let ws2 = root.join("wt2");
+    for ws in [&ws1, &ws2] {
+        fs::create_dir_all(ws.join("Shared")).unwrap();
+        for (rel, body) in &files {
+            fs::write(ws.join(rel), body).unwrap();
+        }
+    }
+
+    let spawn_build = |ws: &std::path::Path| {
+        let mut command = Command::new(&leap);
+        command.env("HOME", &leap_home)
+            .env("XDG_CACHE_HOME", leap_home.join(".cache"))
+            .env("ELAN_HOME", &elan)
+            .env("LEAP_BUILD_CACHE", run_cache())
+            .env("LAKE_NO_CACHE", "1")
+            .env("LEAP_KERNEL_RESTAGE_BYTES", "1")
+            .env_remove("LEAP_BUILD_LANES")
+            .env_remove("LEAN_PATH")
+            .env_remove("LEAP_LEAN_PATH")
+            .current_dir(ws)
+            .args(["build"]);
+        command
+    };
+
+    // Launch both worktrees simultaneously on the same shared user cache (with a slight stagger on the second so its
+    // lanes encounter mid-build cache hits written by the first worktree).
+    let (out1, out2) = std::thread::scope(|s| {
+        let h1 = s.spawn(|| {
+            let mut c = spawn_build(&ws1);
+            run_fixture_command(&mut c)
+        });
+        let h2 = s.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let mut c = spawn_build(&ws2);
+            run_fixture_command(&mut c)
+        });
+        (h1.join().unwrap(), h2.join().unwrap())
+    });
+
+    for (label, ws, output) in [("wt1", &ws1, out1), ("wt2", &ws2, out2)] {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let log = fs::read_to_string(ws.join(".lake/leap/build.log")).unwrap_or_default();
+        assert!(output.status.success(), "{label} failed:\nstdout:\n{stdout}\nstderr:\n{stderr}\nlog:\n{log}");
+        assert!(!stdout.contains("kernel artifact import is not installed"), "{label} stdout:\n{stdout}");
+        assert!(!stderr.contains("kernel artifact import is not installed"), "{label} stderr:\n{stderr}");
+        assert!(!log.contains("kernel artifact import is not installed"), "{label} log:\n{log}");
+        assert!(!stdout.contains("is entered already"), "{label} stdout:\n{stdout}");
+        assert!(!stderr.contains("is entered already"), "{label} stderr:\n{stderr}");
+        assert!(!log.contains("is entered already"), "{label} log:\n{log}");
+        assert!(!log.contains("must contain exactly the requested modules in replay order"), "{label} log:\n{log}");
+    }
+}
+
+/// A fresh worktree reuses all dependency modules cached by an earlier worktree — including modules whose elaboration
+/// inspects `getFileName` to read package-relative files (like Mathlib's header linter) or extract a local suffix
+/// (like Aeneas), uses multi-segment `include_str ".." / ...` (like ProofWidgets), or creates temp files and reads
+/// external toolchain files (like `bv_decide` + `cadical`) — while still invalidating on package-file edits and
+/// isolating any module whose output genuinely embeds its checkout path.
+#[test]
+fn cross_worktree_dependency_set_reuses_header_linter_and_temp_reads() {
+    use std::fs;
+    let fixture = Project::temporary("cross-wt-deps");
+    let root = &fixture.0;
+    let (leap, leap_home, elan) = leap_install(root);
+    let toolchain = concat!(env!("LEAN_TOOLCHAIN"), "\n");
+    let ext_tool = root.join("ext-tool/cadical.bin");
+    fs::create_dir_all(ext_tool.parent().unwrap()).unwrap();
+    fs::write(&ext_tool, "cadical-v1\n").unwrap();
+
+    let dep_lakefile = "import Lake\nopen Lake DSL\n\npackage dep\n\n@[default_target]\nlean_lib Dep\n";
+    let app_lakefile = "import Lake\nopen Lake DSL\n\npackage app\n\nrequire dep from \"packages/dep\"\n\n@[default_target]\nlean_lib App\n";
+
+    let dep_header_like = r#"import Lean
+open Lean Elab Command
+
+-- Exact Mathlib.Linter.Style.Header + Aeneas.Extract.getLocalFileName pattern:
+-- inspect `getFileName` to locate package-relative files and extract a package-relative suffix without embedding
+-- the checkout prefix.
+#eval show CommandElabM Unit from do
+  let fn ← getFileName
+  let fp : System.FilePath := fn
+  let some depDir := fp.parent.bind (·.parent) | throwError "no dep dir"
+  let rootTxt ← IO.FS.readFile (depDir / "Dep.lean")
+  let rulesTxt ← IO.FS.readFile (depDir / "scripts" / "rules.json")
+  let comps := fn.splitOn "/"
+  let last := comps.getLast?.getD ""
+  if rootTxt.isEmpty || rulesTxt.isEmpty || last != "HeaderLike.lean" then
+    throwError "unexpected package layout"
+
+def headerVal : Nat := 11
+"#;
+
+    let dep_include_str = r#"def assetMsg : String := include_str ".." / "assets" / "msg.txt"
+"#;
+
+    let dep_temp_and_tool = format!(
+        r#"import Lean
+open Lean Elab Command
+
+-- Exact `bv_decide` + `cadical` pattern: self-created `createTempFile` scratch plus a fixed external binary outside
+-- the workspace.
+#eval show CommandElabM Unit from do
+  let toolTxt ← IO.FS.readFile "{}"
+  let tmpOut ← IO.FS.withTempFile fun h p => do
+    h.putStr "scratch"
+    h.flush
+    IO.FS.readFile p
+  if toolTxt.isEmpty || tmpOut != "scratch" then
+    throwError "unexpected temp/tool output"
+
+def tempVal : Nat := 22
+"#,
+        ext_tool.display()
+    );
+
+    let dep_root = "import Dep.HeaderLike\nimport Dep.IncludeStr\nimport Dep.TempAndTool\n";
+    let app_use = "import Dep.HeaderLike\nimport Dep.IncludeStr\nimport Dep.TempAndTool\ndef appSum : Nat := headerVal + tempVal + assetMsg.length\n";
+    let app_embed = r#"import Lean
+open Lean Elab Term
+
+elab "this_file_path%" : term => do
+  return mkStrLit (← getFileName)
+
+def embeddedPath : String := this_file_path%
+"#;
+
+    let ws1 = root.join("wt1");
+    let ws2 = root.join("wt2");
+    for (ws, tag) in [(&ws1, "wt1"), (&ws2, "wt2")] {
+        let dep = ws.join("packages/dep");
+        fs::create_dir_all(dep.join("Dep")).unwrap();
+        fs::create_dir_all(dep.join("scripts")).unwrap();
+        fs::create_dir_all(dep.join("assets")).unwrap();
+        fs::create_dir_all(ws.join("App")).unwrap();
+        fs::write(dep.join("lean-toolchain"), toolchain).unwrap();
+        fs::write(dep.join("lakefile.lean"), dep_lakefile).unwrap();
+        fs::write(dep.join("Dep.lean"), dep_root).unwrap();
+        fs::write(dep.join("scripts/rules.json"), "{\"ok\": true}\n").unwrap();
+        fs::write(dep.join("assets/msg.txt"), "hello-widget").unwrap();
+        fs::write(dep.join("Dep/HeaderLike.lean"), dep_header_like).unwrap();
+        fs::write(dep.join("Dep/IncludeStr.lean"), dep_include_str).unwrap();
+        fs::write(dep.join("Dep/TempAndTool.lean"), &dep_temp_and_tool).unwrap();
+
+        fs::write(ws.join("lean-toolchain"), toolchain).unwrap();
+        fs::write(ws.join("lakefile.lean"), app_lakefile).unwrap();
+        fs::write(ws.join("App/Use.lean"), app_use).unwrap();
+        fs::write(ws.join("App/EmbedPath.lean"), app_embed).unwrap();
+        // Verify that `embeddedPath` actually matches THIS checkout's tag (`wt1` vs `wt2`).
+        fs::write(
+            ws.join("App/CheckEmbed.lean"),
+            format!(
+                "import App.EmbedPath\nimport Lean\nopen Lean Elab Command\n#eval show CommandElabM Unit from do\n  unless (embeddedPath.splitOn \"/\").contains \"{tag}\" do\n    throwError s!\"stale path: {{embeddedPath}}\"\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    let run_build = |ws: &std::path::Path, targets: &[&str]| {
+        let mut command = Command::new(&leap);
+        command
+            .env("HOME", &leap_home)
+            .env("XDG_CACHE_HOME", leap_home.join(".cache"))
+            .env("ELAN_HOME", &elan)
+            .env("LEAP_BUILD_CACHE", run_cache())
+            .env("LAKE_NO_CACHE", "1")
+            .env("LEAP_NATIVE", "off")
+            .env_remove("LEAP_BUILD_LANES")
+            .env_remove("LEAN_PATH")
+            .env_remove("LEAP_LEAN_PATH")
+            .current_dir(ws)
+            .arg("build")
+            .args(targets);
+        run_fixture_command(&mut command)
+    };
+
+    // 1. Build in wt1 populates the shared user cache with Dep and wt1's App.EmbedPath.
+    let out1 = run_build(&ws1, &["App.Use", "App.CheckEmbed"]);
+    let stdout1 = String::from_utf8_lossy(&out1.stdout);
+    let stderr1 = String::from_utf8_lossy(&out1.stderr);
+    assert!(out1.status.success(), "wt1 build failed:\nstdout:\n{stdout1}\nstderr:\n{stderr1}");
+
+    // 2. Fresh worktree wt2 reuses the ENTIRE Dep dependency set with ZERO local rebuild.
+    let out2 = run_build(&ws2, &["App.Use"]);
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(out2.status.success(), "wt2 build failed:\nstdout:\n{stdout2}\nstderr:\n{stderr2}");
+    assert!(
+        !stdout2.contains("Building dependency set") && !stderr2.contains("Building dependency set"),
+        "wt2 must reuse Dep from shared cache without rebuilding dependency set:\nstdout:\n{stdout2}\nstderr:\n{stderr2}",
+    );
+    assert!(
+        !stdout2.contains("Built Dep.") && !stderr2.contains("Built Dep."),
+        "wt2 must not rebuild any Dep module:\nstdout:\n{stdout2}\nstderr:\n{stderr2}",
+    );
+
+    // 3. Soundness: App.EmbedPath embeds its own absolute path, so wt2 MUST rebuild it with wt2's path (not wt1's).
+    let out_embed = run_build(&ws2, &["App.CheckEmbed"]);
+    let stdout_e = String::from_utf8_lossy(&out_embed.stdout);
+    let stderr_e = String::from_utf8_lossy(&out_embed.stderr);
+    assert!(
+        out_embed.status.success(),
+        "wt2 App.CheckEmbed must see wt2's own path (not wt1's):\nstdout:\n{stdout_e}\nstderr:\n{stderr_e}",
+    );
+
+    // 4. Soundness: editing wt2's package-relative `scripts/rules.json` invalidates Dep.HeaderLike in wt2.
+    fs::write(ws2.join("packages/dep/scripts/rules.json"), "{\"ok\": false}\n").unwrap();
+    let out3 = run_build(&ws2, &["App.Use"]);
+    let stdout3 = String::from_utf8_lossy(&out3.stdout);
+    let stderr3 = String::from_utf8_lossy(&out3.stderr);
+    assert!(out3.status.success(), "wt2 rebuild after rules.json edit failed:\nstdout:\n{stdout3}\nstderr:\n{stderr3}");
+    assert!(
+        stdout3.contains("Building dependency set") || stderr3.contains("Building dependency set") || stdout3.contains("Built Dep.HeaderLike"),
+        "editing wt2's scripts/rules.json must invalidate Dep.HeaderLike:\nstdout:\n{stdout3}\nstderr:\n{stderr3}",
+    );
+}
+
+/// When a ready wave of modules whose `module_key`s are already in the user cache (`!unrecorded`) all miss the cache
+/// because a shared import was rebuilt with a new artifact/interface, `publish_cached` must return `true` after marking
+/// them uncached so `install` settles their imports (including cached siblings) before lane claim.
+#[test]
+fn uncached_importer_after_rebuild_settles_cached_sibling_import() {
+    use std::fs;
+    let fixture = Project::temporary("publish-cached-install");
+    let root = &fixture.0;
+    let (leap, leap_home, elan) = leap_install(root);
+    let toolchain = concat!(env!("LEAN_TOOLCHAIN"), "\n");
+    let lakefile = "import Lake\nopen Lake DSL\n\npackage app\n\n@[default_target]\nlean_lib App\n";
+    let cached_src = "def cachedVal : Nat := 10\n";
+
+    let ws1 = root.join("wt1");
+    let ws2 = root.join("wt2");
+    for (ws, dyn_val) in [(&ws1, "1"), (&ws2, "2")] {
+        fs::create_dir_all(ws.join("App")).unwrap();
+        fs::write(ws.join("lean-toolchain"), toolchain).unwrap();
+        fs::write(ws.join("lakefile.lean"), lakefile).unwrap();
+        fs::write(ws.join("App/Dyn.lean"), format!("def dynVal : Nat := {dyn_val}\n")).unwrap();
+        fs::write(ws.join("App/Cached.lean"), cached_src).unwrap();
+        let mut root_imports = String::new();
+        for i in 0..12 {
+            fs::write(
+                ws.join(format!("App/Top{i}.lean")),
+                format!("import App.Dyn\nimport App.Cached\ndef topVal{i} : Nat := dynVal + cachedVal + {i}\n"),
+            )
+            .unwrap();
+            root_imports.push_str(&format!("import App.Top{i}\n"));
+        }
+        fs::write(ws.join("App.lean"), root_imports).unwrap();
+    }
+
+    let run_build = |ws: &std::path::Path| {
+        let mut command = Command::new(&leap);
+        command
+            .env("HOME", &leap_home)
+            .env("XDG_CACHE_HOME", leap_home.join(".cache"))
+            .env("ELAN_HOME", &elan)
+            .env("LEAP_BUILD_CACHE", run_cache())
+            .env("LAKE_NO_CACHE", "1")
+            .env("LEAP_NATIVE", "off")
+            .env("LEAP_BUILD_LANES", "2")
+            .env_remove("LEAN_PATH")
+            .env_remove("LEAP_LEAN_PATH")
+            .current_dir(ws)
+            .args(["build", "App"]);
+        run_fixture_command(&mut command)
+    };
+
+    let out1 = run_build(&ws1);
+    assert!(
+        out1.status.success(),
+        "wt1 build failed:\n{}\n{}",
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out1.stderr),
+    );
+    let out2 = run_build(&ws2);
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    let log2 = fs::read_to_string(ws2.join(".lake/leap/build.log")).unwrap_or_default();
+    assert!(
+        out2.status.success(),
+        "wt2 build failed:\nstdout:\n{stdout2}\nstderr:\n{stderr2}\nlog:\n{log2}",
+    );
+}

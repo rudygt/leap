@@ -478,49 +478,39 @@ private theorem gadgetArg_lvlMapEq {unary binary : List Name} {x₀ x a : OpenTe
     | const ch ls =>
       cases ch with
       | name n =>
-        cases ls with
-        | nil => cases hg
-        | cons u us =>
-          cases us with
-          | cons _ _ => cases hg
-          | nil =>
-            cases hHd with
-            | @const _ ls₀ _ hls =>
-              cases hls with
-              | @cons u₀ _ us₀ _ _ hls' =>
-                cases hls' with
+        cases hHd with
+        | @const _ ls₀ _ _ =>
+          cases args with
+          | nil => cases hg
+          | cons arg1 rest =>
+            cases hArgs with
+            | @cons a₀ _ rest₀ _ ha hrest =>
+              cases rest with
+              | nil =>
+                cases hrest with
                 | nil =>
-                  cases args with
-                  | nil => cases hg
-                  | cons arg1 rest =>
-                    cases hArgs with
-                    | @cons a₀ _ rest₀ _ ha hrest =>
-                      cases rest with
-                      | nil =>
-                        cases hrest with
-                        | nil =>
-                          dsimp only at hg
-                          split at hg
-                          · injection hg with hEq; subst hEq
-                            have hsp0 : x₀.spine = (.const (.name n) ([u₀]), ([a₀])) :=
-                              Prod.ext hhd0 hargs0
-                            rw [hsp0]; simp only [*, ↓reduceIte]; exact ⟨a₀, rfl, ha⟩
-                          · cases hg
-                      | cons arg2 rest2 =>
-                        cases hrest with
-                        | @cons a₁ _ rest₁ _ _ hrest2 =>
-                          cases rest2 with
-                          | nil =>
-                            cases hrest2 with
-                            | nil =>
-                              dsimp only at hg
-                              split at hg
-                              · injection hg with hEq; subst hEq
-                                have hsp0 : x₀.spine = (.const (.name n) ([u₀]), ([a₀, a₁])) :=
-                                  Prod.ext hhd0 hargs0
-                                rw [hsp0]; simp only [*, ↓reduceIte]; exact ⟨a₀, rfl, ha⟩
-                              · cases hg
-                          | cons _ _ => cases hg
+                  dsimp only at hg
+                  split at hg
+                  · injection hg with hEq; subst hEq
+                    have hsp0 : x₀.spine = (.const (.name n) ls₀, ([a₀])) :=
+                      Prod.ext hhd0 hargs0
+                    rw [hsp0]; simp only [*, ↓reduceIte]; exact ⟨a₀, rfl, ha⟩
+                  · cases hg
+              | cons arg2 rest2 =>
+                cases hrest with
+                | @cons a₁ _ rest₁ _ _ hrest2 =>
+                  cases rest2 with
+                  | nil =>
+                    cases hrest2 with
+                    | nil =>
+                      dsimp only at hg
+                      split at hg
+                      · injection hg with hEq; subst hEq
+                        have hsp0 : x₀.spine = (.const (.name n) ls₀, ([a₀, a₁])) :=
+                          Prod.ext hhd0 hargs0
+                        rw [hsp0]; simp only [*, ↓reduceIte]; exact ⟨a₀, rfl, ha⟩
+                      · cases hg
+                  | cons _ _ => cases hg
       | priv _ => cases hg
     | bound _ | free _ | sort _ | app _ _ | lam _ _ | pi _ _ | letE _ _ _
     | proj _ _ _ | natLit _ | strLit _ => cases hg
@@ -558,6 +548,7 @@ def DefRowsRead {ζ : Sigs} (E : Env ζ) {pre : punitEnv.as ⟶ E.as}
       ρ.coord r.name = some rc ∧
       Reads E .all ρ r.params hnd .nil (fun _ => none) val v₀ ∧
       (E[.nil] ⊢ v₀ : ty₀) ∧
+      (∃ (ls : List (Level 0)) (t : Expr ζ 0 0), ls.length = r.params.length ∧ ρ.denote rc ls = some t) ∧
       ∀ {ℓ : Nat} (ls : List (Level ℓ)) (hlen : ls.length = r.params.length)
         (t : Expr ζ ℓ 0),
         let lsFun : Param r.params.length → Level ℓ := fun i => ls[i.val]'(by omega)
@@ -1331,7 +1322,7 @@ theorem reads_exposeStepCanon {ζ : Sigs} {E : Env ζ} (hE : EnvWF E) {pre : pun
     obtain ⟨c', rest', rfl, hc, hrest⟩ := reads_apps_inv hrx
     cases hc with
     | @const _ _ _ _ _ _ ls t_hd hls hhd =>
-      obtain ⟨rc, hnd_r, ty₀, v₀, hrc, hrv₀, hv₀_ty, hdelta⟩ := hdefs r hr v h hk hu hp
+      obtain ⟨rc, hnd_r, ty₀, v₀, hrc, hrv₀, hv₀_ty, _, hdelta⟩ := hdefs r hr v h hk hu hp
       have hv_cl : v.toOpen.ClosedAt 0 := by
         have h := reads_closedAt_exp (x := v.toOpen) (priv := fun _ => .anonymous)
           (by rwa [OpenTerm.close_toOpen])
@@ -1374,6 +1365,104 @@ theorem reads_exposeStepCanon {ζ : Sigs} {E : Env ζ} (hE : EnvWF E) {pre : pun
       rw [foldl_app_subst, foldl_app_subst]
       exact hcongr
 
+private theorem listToFinFun_some_length {α : Type} {xs : List α} {n : Nat} {f : Fin n → α}
+    (h : Leap.EndStatement.listToFinFun xs n = some f) : xs.length = n := by
+  unfold Leap.EndStatement.listToFinFun at h
+  split at h
+  · assumption
+  · cases h
+
+/-- `quotHeadSpec` succeeds only at the fixed universe arity of each `KQuotKind`. -/
+private theorem quotHeadSpec_some_length {ζ : Sigs} {E : Env ζ} {η : Head ζ .quot}
+    {qk : KQuotKind} {ℓ : Nat} {ls : List (Level ℓ)} {H : HeadSpec ζ ℓ}
+    (h : quotHeadSpec E η qk ls = some H) :
+    ls.length = match qk with | .type => 1 | .mk => 1 | .lift => 2 | .ind => 1 := by
+  cases qk <;> cases ls with
+  | nil => simp [quotHeadSpec] at h
+  | cons u rest =>
+    cases rest with
+    | nil => simp [quotHeadSpec] at h ⊢
+    | cons v rest' =>
+      cases rest' with
+      | nil => simp [quotHeadSpec] at h ⊢
+      | cons _ _ => simp [quotHeadSpec] at h
+
+/-- Any `RoleCoord` accepts universe argument lists of a single fixed arity: if `Roles.denote`
+succeeds at both `ls₁` and `ls₂`, then `ls₁.length = ls₂.length`. -/
+private theorem denote_length_unique {ζ : Sigs} {E : Env ζ}
+    {pre : punitEnv.as ⟶ E.as} {ρ : Roles E pre}
+    {rc : RoleCoord (ζ := ζ)} {ℓ₁ ℓ₂ : Nat}
+    {ls₁ : List (Level ℓ₁)} {ls₂ : List (Level ℓ₂)}
+    {t₁ : Expr ζ ℓ₁ 0} {t₂ : Expr ζ ℓ₂ 0}
+    (h₁ : ρ.denote rc ls₁ = some t₁)
+    (h₂ : ρ.denote rc ls₂ = some t₂) :
+    ls₁.length = ls₂.length := by
+  cases rc with
+  | const _ _ _ | ind _ _ =>
+    simp only [Roles.denote, Option.map_eq_some_iff] at h₁ h₂
+    obtain ⟨f₁, hf₁, _⟩ := h₁
+    obtain ⟨f₂, hf₂, _⟩ := h₂
+    exact (listToFinFun_some_length hf₁).trans (listToFinFun_some_length hf₂).symm
+  | ctor η s c =>
+    simp only [Roles.denote, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
+      Option.some.injEq] at h₁ h₂
+    obtain ⟨_, _, f₁, hf₁, _⟩ := h₁
+    obtain ⟨_, _, f₂, hf₂, _⟩ := h₂
+    exact (listToFinFun_some_length hf₁).trans (listToFinFun_some_length hf₂).symm
+  | recr η s =>
+    simp only [Roles.denote, Option.bind_eq_bind, Option.bind_eq_some_iff] at h₁ h₂
+    obtain ⟨d₁, hd₁, h₁⟩ := h₁
+    obtain ⟨d₂, hd₂, h₂⟩ := h₂
+    rw [hd₁] at hd₂
+    cases Option.some.inj hd₂
+    cases hop : d₁.onlyProp with
+    | true =>
+      simp only [hop, ↓reduceIte, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at h₁ h₂
+      obtain ⟨f₁, hf₁, _⟩ := h₁
+      obtain ⟨f₂, hf₂, _⟩ := h₂
+      exact (listToFinFun_some_length hf₁).trans (listToFinFun_some_length hf₂).symm
+    | false =>
+      simp only [hop, Bool.false_eq_true, ↓reduceIte] at h₁ h₂
+      cases ls₁ with
+      | nil => cases h₁
+      | cons _ r₁ =>
+        cases ls₂ with
+        | nil => cases h₂
+        | cons _ r₂ =>
+          simp only [Option.bind_eq_some_iff, Option.pure_def,
+            Option.some.injEq] at h₁ h₂
+          obtain ⟨f₁, hf₁, _⟩ := h₁
+          obtain ⟨f₂, hf₂, _⟩ := h₂
+          simp [listToFinFun_some_length hf₁, listToFinFun_some_length hf₂]
+  | quotTy _ | quotMk _ | quotLift _ | quotInd _ =>
+    simp only [Roles.denote, Option.map_eq_some_iff] at h₁ h₂
+    obtain ⟨_, hx, _⟩ := h₁
+    obtain ⟨_, hy, _⟩ := h₂
+    exact (quotHeadSpec_some_length hx).trans (quotHeadSpec_some_length hy).symm
+
+private theorem gadget_singleton {ζ : Sigs} {E : Env ζ} {pre : punitEnv.as ⟶ E.as}
+    {ρ : Roles E pre} {rows₀ : List Row} (hdefs : DefRowsRead E ρ rows₀)
+    {ps : List Name} {hnd : ps.Nodup} {priv : Nat → Name}
+    {n m : Nat} {Ξ : LocalTele ζ ps.length n m} {φ : Nat → Option (Var n)}
+    {x : OpenTerm} {e : Expr ζ ps.length n} {nm p : Name} {us : List ULevel}
+    {args : List OpenTerm} {r : Row} {v : Term} {h : Hints}
+    (hrx : Reads E .all ρ ps hnd Ξ φ (OpenTerm.close priv x) e)
+    (hsp : x.spine = (.const (.name nm) us, args))
+    (hr : r ∈ rows₀) (hnm : r.name = nm) (hk : r.kind = .definition v h)
+    (hu : r.unsafeFlag = false) (hp : r.partialFlag = false) (hps : r.params = [p]) :
+    ∃ u, us = [u] := by
+  have heq := openTermH_spine_apps_eq x
+  rw [hsp] at heq
+  rw [← heq] at hrx
+  obtain ⟨_, _, _, hc, _⟩ := reads_apps_inv hrx
+  cases hc with
+  | @const _ _ _ _ _ _ ls t hls hhd =>
+    obtain ⟨rc, _, _, _, hrc, _, _, ⟨ls₀, _, hlen, hden⟩, _⟩ := hdefs r hr v h hk hu hp
+    simp only [Roles.head, SessionHead.close, Bind.bind, ← hnm, hrc, Option.bind_some] at hhd
+    have hl := hls.length_eq.trans ((denote_length_unique hhd hden).trans hlen)
+    rw [hps] at hl
+    exact List.length_eq_one_iff.mp hl
+
 /-- Corollary: `UnannotatesT` soundness on `Reads` + `Defeq` (each strip is 1 δ + 1/2 β). -/
 theorem reads_unannotates {ζ : Sigs} {E : Env ζ} (hE : EnvWF E) {pre : punitEnv.as ⟶ E.as}
     {ρ : Roles E pre} {rows₀ : List Row} (hdefs : DefRowsRead E ρ rows₀)
@@ -1400,64 +1489,60 @@ theorem reads_unannotates {ζ : Sigs} {E : Env ζ} (hE : EnvWF E) {pre : punitEn
       | const ch ls =>
         cases ch with
         | name nm =>
-          cases ls with
+          cases args with
           | nil => cases harg
-          | cons u us =>
-            cases us with
-            | cons _ _ => cases harg
+          | cons a1 rest =>
+            cases rest with
             | nil =>
-              cases args with
-              | nil => cases harg
-              | cons a1 rest =>
-                cases rest with
-                | nil =>
-                  dsimp only at harg
-                  split at harg
-                  · rename_i hmem
-                    injection harg with hEq; subst hEq
-                    obtain ⟨r, hr, hrNm, hrU, hrP, p, h, hrPs, hrK⟩ := hg.1 nm (List.contains_iff_mem.mp hmem)
-                    have hstep1 : ExposeStepCanon rows₀ x ((OpenTermH.lam (.sort u) (.bound 0)).app a1) :=
-                      Or.inr (Or.inr ⟨nm, ([u]), ([a1]), r, _, h, hsp, hr, hrNm, hrK, hrU, hrP, by simp [hrPs], by
-                        simp [hrPs, Term.toOpen, OpenTermH.substLevels, ULevel.subst, OpenTermH.apps]⟩)
-                    obtain ⟨hcl1, e₁, hr₁, hdeq₁⟩ := reads_exposeStepCanon hE hdefs hnd hΓ hcl hstep1 hrx hty
-                    have hstep2 : ExposeStepCanon rows₀ ((OpenTermH.lam (.sort u) (.bound 0)).app a1) a1 :=
-                      Or.inl ⟨.sort u, .bound 0, a1, [], by simp [OpenTermH.spine], by
-                        simp [OpenTermH.substOne, OpenTermH.mapVars, OpenTermH.apps,
-                          openTermH_shift_eq_self hcl1.2]⟩
-                    obtain ⟨hcl2, e₂, hr₂, hdeq₂⟩ := reads_exposeStepCanon hE hdefs hnd hΓ hcl1 hstep2 hr₁ hdeq₁.right
-                    obtain ⟨hcly, e₃, hr₃, hdeq₃⟩ := ih hcl2 hr₂ hdeq₂.right
-                    exact ⟨hcly, e₃, hr₃, hdeq₁.trans (hdeq₂.trans hdeq₃)⟩
-                  · cases harg
-                | cons a2 rest2 =>
-                  cases rest2 with
-                  | nil =>
-                    dsimp only at harg
-                    split at harg
-                    · rename_i hmem
-                      injection harg with hEq; subst hEq
-                      obtain ⟨r, hr, hrNm, hrU, hrP, p, A, h, hrPs, hrK⟩ := hg.2 nm (List.contains_iff_mem.mp hmem)
-                      let A' := A.toOpen.substLevels ([p]) ([u])
-                      have hstep1 : ExposeStepCanon rows₀ x
-                          (((OpenTermH.lam (.sort u) (.lam A' (.bound 1))).app a1).app a2) :=
-                        Or.inr (Or.inr ⟨nm, ([u]), ([a1, a2]), r, _, h, hsp, hr, hrNm, hrK, hrU, hrP, by simp [hrPs], by
-                          simp [hrPs, Term.toOpen, OpenTermH.substLevels, ULevel.subst, OpenTermH.apps, A']⟩)
-                      obtain ⟨hcl1, e₁, hr₁, hdeq₁⟩ := reads_exposeStepCanon hE hdefs hnd hΓ hcl hstep1 hrx hty
-                      have ha1_cl : a1.ClosedAt 0 := hcl1.1.2
-                      have hstep2 : ExposeStepCanon rows₀
-                          (((OpenTermH.lam (.sort u) (.lam A' (.bound 1))).app a1).app a2)
-                          ((OpenTermH.lam (A'.substOne a1 0) a1).app a2) :=
-                        Or.inl ⟨.sort u, .lam A' (.bound 1), a1, ([a2]), by simp [OpenTermH.spine], by
-                          simp [OpenTermH.substOne, OpenTermH.mapVars, OpenTermH.apps,
-                            openTermH_shift_eq_self ha1_cl]⟩
-                      obtain ⟨hcl2, e₂, hr₂, hdeq₂⟩ := reads_exposeStepCanon hE hdefs hnd hΓ hcl1 hstep2 hr₁ hdeq₁.right
-                      have hstep3 : ExposeStepCanon rows₀ ((OpenTermH.lam (A'.substOne a1 0) a1).app a2) a1 :=
-                        Or.inl ⟨A'.substOne a1 0, a1, a2, [], by simp [OpenTermH.spine], by
-                          simp [OpenTermH.apps, openTermH_substOne_of_closedAt ha1_cl]⟩
-                      obtain ⟨hcl3, e₃, hr₃, hdeq₃⟩ := reads_exposeStepCanon hE hdefs hnd hΓ hcl2 hstep3 hr₂ hdeq₂.right
-                      obtain ⟨hcly, e₄, hr₄, hdeq₄⟩ := ih hcl3 hr₃ hdeq₃.right
-                      exact ⟨hcly, e₄, hr₄, hdeq₁.trans (hdeq₂.trans (hdeq₃.trans hdeq₄))⟩
-                    · cases harg
-                  | cons _ _ => cases harg
+              dsimp only at harg
+              split at harg
+              · rename_i hmem
+                injection harg with hEq; subst hEq
+                obtain ⟨r, hr, hrNm, hrU, hrP, p, h, hrPs, hrK⟩ := hg.1 nm (List.contains_iff_mem.mp hmem)
+                obtain ⟨u, rfl⟩ := gadget_singleton hdefs hrx hsp hr hrNm hrK hrU hrP hrPs
+                have hstep1 : ExposeStepCanon rows₀ x ((OpenTermH.lam (.sort u) (.bound 0)).app a1) :=
+                  Or.inr (Or.inr ⟨nm, ([u]), ([a1]), r, _, h, hsp, hr, hrNm, hrK, hrU, hrP, by simp [hrPs], by
+                    simp [hrPs, Term.toOpen, OpenTermH.substLevels, ULevel.subst, OpenTermH.apps]⟩)
+                obtain ⟨hcl1, e₁, hr₁, hdeq₁⟩ := reads_exposeStepCanon hE hdefs hnd hΓ hcl hstep1 hrx hty
+                have hstep2 : ExposeStepCanon rows₀ ((OpenTermH.lam (.sort u) (.bound 0)).app a1) a1 :=
+                  Or.inl ⟨.sort u, .bound 0, a1, [], by simp [OpenTermH.spine], by
+                    simp [OpenTermH.substOne, OpenTermH.mapVars, OpenTermH.apps,
+                      openTermH_shift_eq_self hcl1.2]⟩
+                obtain ⟨hcl2, e₂, hr₂, hdeq₂⟩ := reads_exposeStepCanon hE hdefs hnd hΓ hcl1 hstep2 hr₁ hdeq₁.right
+                obtain ⟨hcly, e₃, hr₃, hdeq₃⟩ := ih hcl2 hr₂ hdeq₂.right
+                exact ⟨hcly, e₃, hr₃, hdeq₁.trans (hdeq₂.trans hdeq₃)⟩
+              · cases harg
+            | cons a2 rest2 =>
+              cases rest2 with
+              | nil =>
+                dsimp only at harg
+                split at harg
+                · rename_i hmem
+                  injection harg with hEq; subst hEq
+                  obtain ⟨r, hr, hrNm, hrU, hrP, p, A, h, hrPs, hrK⟩ := hg.2 nm (List.contains_iff_mem.mp hmem)
+                  obtain ⟨u, rfl⟩ := gadget_singleton hdefs hrx hsp hr hrNm hrK hrU hrP hrPs
+                  let A' := A.toOpen.substLevels ([p]) ([u])
+                  have hstep1 : ExposeStepCanon rows₀ x
+                      (((OpenTermH.lam (.sort u) (.lam A' (.bound 1))).app a1).app a2) :=
+                    Or.inr (Or.inr ⟨nm, ([u]), ([a1, a2]), r, _, h, hsp, hr, hrNm, hrK, hrU, hrP, by simp [hrPs], by
+                      simp [hrPs, Term.toOpen, OpenTermH.substLevels, ULevel.subst, OpenTermH.apps, A']⟩)
+                  obtain ⟨hcl1, e₁, hr₁, hdeq₁⟩ := reads_exposeStepCanon hE hdefs hnd hΓ hcl hstep1 hrx hty
+                  have ha1_cl : a1.ClosedAt 0 := hcl1.1.2
+                  have hstep2 : ExposeStepCanon rows₀
+                      (((OpenTermH.lam (.sort u) (.lam A' (.bound 1))).app a1).app a2)
+                      ((OpenTermH.lam (A'.substOne a1 0) a1).app a2) :=
+                    Or.inl ⟨.sort u, .lam A' (.bound 1), a1, ([a2]), by simp [OpenTermH.spine], by
+                      simp [OpenTermH.substOne, OpenTermH.mapVars, OpenTermH.apps,
+                        openTermH_shift_eq_self ha1_cl]⟩
+                  obtain ⟨hcl2, e₂, hr₂, hdeq₂⟩ := reads_exposeStepCanon hE hdefs hnd hΓ hcl1 hstep2 hr₁ hdeq₁.right
+                  have hstep3 : ExposeStepCanon rows₀ ((OpenTermH.lam (A'.substOne a1 0) a1).app a2) a1 :=
+                    Or.inl ⟨A'.substOne a1 0, a1, a2, [], by simp [OpenTermH.spine], by
+                      simp [OpenTermH.apps, openTermH_substOne_of_closedAt ha1_cl]⟩
+                  obtain ⟨hcl3, e₃, hr₃, hdeq₃⟩ := reads_exposeStepCanon hE hdefs hnd hΓ hcl2 hstep3 hr₂ hdeq₂.right
+                  obtain ⟨hcly, e₄, hr₄, hdeq₄⟩ := ih hcl3 hr₃ hdeq₃.right
+                  exact ⟨hcly, e₄, hr₄, hdeq₁.trans (hdeq₂.trans (hdeq₃.trans hdeq₄))⟩
+                · cases harg
+              | cons _ _ => cases harg
         | priv _ => cases harg
       | bound _ | free _ | sort _ | app _ _ | lam _ _ | pi _ _ | letE _ _ _
       | proj _ _ _ | natLit _ | strLit _ => cases harg
@@ -2625,7 +2710,11 @@ theorem defAuxEnv_defRowsRead {P : Pred} {b : BlockDecl} {syn : BlockSyn b} {bev
   let hpre := baseToDefAux P b syn bev
   have hext := baseToDefAux_extends P b syn bev
   refine ⟨rc₀.map hpre.sigs, hnd, ty₀.map hpre.sigs, v₀.map hpre.sigs,
-    hext.coord_mono r.name rc₀ hco₀, Reads.map hext hvalR, hvalTy0.map hpre, ?_⟩
+    hext.coord_mono r.name rc₀ hco₀, Reads.map hext hvalR, hvalTy0.map hpre, ?_, ?_⟩
+  · let ls := List.replicate r.params.length (Level.zero : Level 0)
+    have hlen : ls.length = r.params.length := List.length_replicate ..
+    obtain ⟨t, ht, _⟩ := hdenAll ls hlen
+    exact ⟨ls, _, hlen, Roles.denote_map hext ht⟩
   intro ℓ ls hlen t
   dsimp only
   intro hden
@@ -4322,31 +4411,25 @@ private theorem gadgetArg_size_lt {unary binary : List Name} {x y : OpenTerm}
     | const sh us =>
       cases sh with
       | name nm =>
-        cases us with
+        cases args with
         | nil => cases h
-        | cons u us' =>
-          cases us' with
-          | cons _ _ => cases h
+        | cons a rest =>
+          cases rest with
           | nil =>
-            cases args with
-            | nil => cases h
-            | cons a rest =>
-              cases rest with
-              | nil =>
-                by_cases hc : unary.contains nm = true
-                · simp only [hc, ↓reduceIte, Option.some.injEq] at h
-                  subst h
-                  rw [hxEq]; exact openTermH_size_apps _ _ a (List.mem_cons_self ..)
-                · simp only [hc] at h; cases h
-              | cons b rest' =>
-                cases rest' with
-                | nil =>
-                  by_cases hc : binary.contains nm = true
-                  · simp only [hc, ↓reduceIte, Option.some.injEq] at h
-                    subst h
-                    rw [hxEq]; exact openTermH_size_apps _ _ a (List.mem_cons_self ..)
-                  · simp only [hc] at h; cases h
-                | cons _ _ => cases h
+            by_cases hc : unary.contains nm = true
+            · simp only [hc, ↓reduceIte, Option.some.injEq] at h
+              subst h
+              rw [hxEq]; exact openTermH_size_apps _ _ a (List.mem_cons_self ..)
+            · simp only [hc] at h; cases h
+          | cons b rest' =>
+            cases rest' with
+            | nil =>
+              by_cases hc : binary.contains nm = true
+              · simp only [hc, ↓reduceIte, Option.some.injEq] at h
+                subst h
+                rw [hxEq]; exact openTermH_size_apps _ _ a (List.mem_cons_self ..)
+              · simp only [hc] at h; cases h
+            | cons _ _ => cases h
       | priv _ => cases h
     | _ => cases h
 
@@ -4389,34 +4472,28 @@ theorem specOpen_unannotates {kLevels : List Name} {us : List ULevel}
         | const sh ls =>
           cases sh with
           | name nm =>
-            cases ls with
+            have hsp' := specOpen_spine_nonFree (kLevels := kLevels) (us := us) (θ := θ) (fl := fl)
+              hsp (fun _ _ h => by cases h) (fun _ h => by cases h)
+            rw [hsp']
+            cases args with
             | nil => cases hga
-            | cons l ls' =>
-              cases ls' with
-              | cons _ _ => cases hga
+            | cons a rest =>
+              cases rest with
               | nil =>
-                have hsp' := specOpen_spine_nonFree (kLevels := kLevels) (us := us) (θ := θ) (fl := fl)
-                  hsp (fun _ _ h => by cases h) (fun _ h => by cases h)
-                rw [hsp']
-                cases args with
-                | nil => cases hga
-                | cons a rest =>
-                  cases rest with
-                  | nil =>
-                    by_cases hc : unary.contains nm = true
-                    · simp only [hc, ↓reduceIte, Option.some.injEq] at hga
-                      subst hga
-                      simp only [specOpen, List.map_cons, List.map_nil, hc, ↓reduceIte]
-                    · simp only [hc] at hga; cases hga
-                  | cons b rest' =>
-                    cases rest' with
-                    | nil =>
-                      by_cases hc : binary.contains nm = true
-                      · simp only [hc, ↓reduceIte, Option.some.injEq] at hga
-                        subst hga
-                        simp only [specOpen, List.map_cons, List.map_nil, hc, ↓reduceIte]
-                      · simp only [hc] at hga; cases hga
-                    | cons _ _ => cases hga
+                by_cases hc : unary.contains nm = true
+                · simp only [hc, ↓reduceIte, Option.some.injEq] at hga
+                  subst hga
+                  simp only [specOpen, List.map_cons, List.map_nil, hc, ↓reduceIte]
+                · simp only [hc] at hga; cases hga
+              | cons b rest' =>
+                cases rest' with
+                | nil =>
+                  by_cases hc : binary.contains nm = true
+                  · simp only [hc, ↓reduceIte, Option.some.injEq] at hga
+                    subst hga
+                    simp only [specOpen, List.map_cons, List.map_nil, hc, ↓reduceIte]
+                  · simp only [hc] at hga; cases hga
+                | cons _ _ => cases hga
           | priv _ => cases hga
         | _ => cases hga
     exact .strip hga' (ih hu')

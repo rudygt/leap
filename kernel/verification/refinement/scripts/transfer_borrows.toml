@@ -82,9 +82,8 @@ consumer_body = "Kernel.parse.Input.release_checking_memory"
 row = 3
 specification = "Leap.Host.Transfer.env.Environment.save_decls_branches"
 bridge = "Layered.Stateful.save_decls_reply_of_twin"
-consumer = "Layered.Stateful.with_saved_decls_gen_aux_reply_frame"
+consumer = "Layered.Stateful.with_saved_decls_gen_aux_twin_frame"
 consumer_body = "Kernel.parse.Input.with_saved_decls0TupleBoolBoolU32VecU32VecDeclgenerate_nestedclosure_1"
-consumer_bridge = "Layered.Stateful.with_saved_decls_gen_aux_run_of_twin"
 
 [borrows."Kernel.storage.Map.Insts.Leap_kernelStoragePageCachePair.pages_mut.i2354800799"]
 row = 4

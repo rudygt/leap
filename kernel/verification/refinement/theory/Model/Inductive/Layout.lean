@@ -586,10 +586,11 @@ def RuleShaped (rs : List Row) (np nm nmin : Nat) (ru : Rule) : Prop :=
       ∀ ih ∈ ihs, IHShaped rs np nm nmin ru.nfields ih
 
 /-- The rules of every recursor of an unsafe block have the generated shape; each induction
-hypothesis targets a recursor row of the same block with the same parameter, motive and minor counts. -/
+hypothesis targets a recursor row of the same block with the same parameter, motive and minor counts.
+When the K flag is set (`kernel/src/inductive.rs:1283`), every rule has zero constructor fields. -/
 def UnsafeRulesShaped (rs : List Row) : Prop :=
   ∀ r ∈ rs, ∀ np ni nm nmin rules k ind, r.kind = .recursor np ni nm nmin rules k ind →
-    ∀ ru ∈ rules, RuleShaped rs np nm nmin ru
+    ∀ ru ∈ rules, RuleShaped rs np nm nmin ru ∧ (k = true → ru.nfields = 0)
 
 /-- Unsafe block layout (zero lookups into `rows₀`). -/
 def BlockUnsafeLayout (b : BlockDecl) (rs : List Row) : Prop :=

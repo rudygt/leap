@@ -200,6 +200,10 @@ impl<C: Core> Elab<C> {
     /// Term macros expand after quotation compilation, as in an ordinary definition. The elaboration's terms
     /// are discarded by the next elaboration unless persisted; auxiliary metadata stays as the command commits it.
     pub(super) fn syntax_value(&mut self, value: &crate::syntax::Syntax, ty: Name, decl: Name, attrs: &Stx) -> R<super::Definition> {
+        self.with_fresh_aux_name_base(decl, |me| me.syntax_value_inner(value, ty, decl, attrs))
+    }
+
+    fn syntax_value_inner(&mut self, value: &crate::syntax::Syntax, ty: Name, decl: Name, attrs: &Stx) -> R<super::Definition> {
         self.reset();
         self.scope.sync(&mut self.m);
         // `elabMutualDef`'s context: the declaration name for auxiliary names, exported unless private or the body
@@ -207,9 +211,6 @@ impl<C: Core> Elab<C> {
         self.decl_name = decl;
         // Generated syntax definitions are meta, including auxiliary code emitted while elaborating their bodies.
         self.mark_meta(decl);
-        self.aux_name_base = decl;
-        self.aux_name_idx = 1;
-        self.aux_name_parents.clear();
         self.let_recs_to_lift.clear();
         let private = self.m.st_ref().names.display(self.m.st_ref().names.root(decl)) == "_private";
         self.set_exporting(!private && self.syntax_exposed(attrs));
@@ -556,6 +557,7 @@ impl<C: Core> Elab<C> {
         for name in out.metas {
             self.mark_meta(name);
             self.compile_later(&[name]);
+            self.fork_command_aux_names(2);
             let r = &self.syntax_ranges;
             let declaration_range = match &r.category {
                 Some((decl, range, selection)) if *decl == name => Some((range.clone(), selection.clone())),

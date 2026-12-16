@@ -136,7 +136,7 @@ theorem freeIn_substBlock {i : U32} {args : List RawTerm} :
 theorem freeIn_unannotates {un bin : List (Option U32)} {r r' : RawTerm} (h : Unannotates un bin r r') {i : U32}
     (hi : FreeIn i r') : FreeIn i r := by
   induction h with
-  | refl => exact hi
+  | done _ _ => exact hi
   | unary _ _ ih => exact .inr (ih hi)
   | binary _ _ ih => exact .inl (.inr (ih hi))
 

@@ -912,49 +912,43 @@ private theorem partialRepl_gadgetArg_fwd {rows₀ : List Row} (hnd : (rows₀.m
       | const sh ls =>
         cases sh with
         | name nm =>
-          cases ls with
+          cases args with
           | nil => cases hga
-          | cons u ls' =>
-            cases ls' with
-            | cons _ _ => cases hga
+          | cons a rest =>
+            cases rest with
             | nil =>
-              cases args with
-              | nil => cases hga
-              | cons a rest =>
-                cases rest with
-                | nil =>
-                  by_cases hc : unary.contains nm = true
-                  · simp only [hc, ↓reduceIte, Option.some.injEq] at hga; subst hga
-                    have hmem : nm ∈ unary := List.contains_iff_mem.mp hc
-                    obtain ⟨rg, hrg, hnmG, _, _, _, _, _, hkd⟩ := hg.1 nm hmem
-                    have hnotHit : ∀ idx : Fin reg.length, reg[idx].key.containerOcc ≠ nm := fun idx => by
-                      obtain ⟨rf, hrf, hnmF, hform⟩ := hregFormer idx
-                      rw [← hnmF, ← hnmG]; exact row_name_ne_of_former_def hnd hrf hrg hform hkd
-                    obtain ⟨args', hspB, hfa⟩ := partialRepl_spine_constName_left h hsp hnotHit
-                    cases hfa with
-                    | cons ha hnil =>
+              by_cases hc : unary.contains nm = true
+              · simp only [hc, ↓reduceIte, Option.some.injEq] at hga; subst hga
+                have hmem : nm ∈ unary := List.contains_iff_mem.mp hc
+                obtain ⟨rg, hrg, hnmG, _, _, _, _, _, hkd⟩ := hg.1 nm hmem
+                have hnotHit : ∀ idx : Fin reg.length, reg[idx].key.containerOcc ≠ nm := fun idx => by
+                  obtain ⟨rf, hrf, hnmF, hform⟩ := hregFormer idx
+                  rw [← hnmF, ← hnmG]; exact row_name_ne_of_former_def hnd hrf hrg hform hkd
+                obtain ⟨args', hspB, hfa⟩ := partialRepl_spine_constName_left h hsp hnotHit
+                cases hfa with
+                | cons ha hnil =>
+                  cases hnil
+                  exact ⟨_, by rw [hspB]; dsimp only; rw [ite_eq_left hc], ha⟩
+              · simp only [hc] at hga; cases hga
+            | cons x rest' =>
+              cases rest' with
+              | nil =>
+                by_cases hc : binary.contains nm = true
+                · simp only [hc, ↓reduceIte, Option.some.injEq] at hga; subst hga
+                  have hmem : nm ∈ binary := List.contains_iff_mem.mp hc
+                  obtain ⟨rg, hrg, hnmG, _, _, _, _, _, _, hkd⟩ := hg.2 nm hmem
+                  have hnotHit : ∀ idx : Fin reg.length, reg[idx].key.containerOcc ≠ nm := fun idx => by
+                    obtain ⟨rf, hrf, hnmF, hform⟩ := hregFormer idx
+                    rw [← hnmF, ← hnmG]; exact row_name_ne_of_former_def hnd hrf hrg hform hkd
+                  obtain ⟨args', hspB, hfa⟩ := partialRepl_spine_constName_left h hsp hnotHit
+                  cases hfa with
+                  | cons ha hfa2 =>
+                    cases hfa2 with
+                    | cons _ hnil =>
                       cases hnil
                       exact ⟨_, by rw [hspB]; dsimp only; rw [ite_eq_left hc], ha⟩
-                  · simp only [hc] at hga; cases hga
-                | cons x rest' =>
-                  cases rest' with
-                  | nil =>
-                    by_cases hc : binary.contains nm = true
-                    · simp only [hc, ↓reduceIte, Option.some.injEq] at hga; subst hga
-                      have hmem : nm ∈ binary := List.contains_iff_mem.mp hc
-                      obtain ⟨rg, hrg, hnmG, _, _, _, _, _, _, hkd⟩ := hg.2 nm hmem
-                      have hnotHit : ∀ idx : Fin reg.length, reg[idx].key.containerOcc ≠ nm := fun idx => by
-                        obtain ⟨rf, hrf, hnmF, hform⟩ := hregFormer idx
-                        rw [← hnmF, ← hnmG]; exact row_name_ne_of_former_def hnd hrf hrg hform hkd
-                      obtain ⟨args', hspB, hfa⟩ := partialRepl_spine_constName_left h hsp hnotHit
-                      cases hfa with
-                      | cons ha hfa2 =>
-                        cases hfa2 with
-                        | cons _ hnil =>
-                          cases hnil
-                          exact ⟨_, by rw [hspB]; dsimp only; rw [ite_eq_left hc], ha⟩
-                    · simp only [hc] at hga; cases hga
-                  | cons _ _ => cases hga
+                · simp only [hc] at hga; cases hga
+              | cons _ _ => cases hga
         | priv _ => cases hga
       | _ => cases hga
   · intro hnone
@@ -970,38 +964,32 @@ private theorem partialRepl_gadgetArg_fwd {rows₀ : List Row} (hnd : (rows₀.m
         | const sh ls =>
           cases sh with
           | name nm =>
-            cases ls with
+            obtain ⟨args, hspS, hfa⟩ := partialRepl_spine_constName_right h hspB
+            cases args' with
             | nil => cases hgb
-            | cons u ls' =>
-              cases ls' with
-              | cons _ _ => cases hgb
+            | cons a' rest' =>
+              cases rest' with
               | nil =>
-                obtain ⟨args, hspS, hfa⟩ := partialRepl_spine_constName_right h hspB
-                cases args' with
-                | nil => cases hgb
-                | cons a' rest' =>
-                  cases rest' with
-                  | nil =>
-                    by_cases hc : unary.contains nm = true
-                    · cases hfa with
+                by_cases hc : unary.contains nm = true
+                · cases hfa with
+                  | cons _ hnil =>
+                    cases hnil
+                    unfold OpenTerm.gadgetArg at hnone
+                    rw [hspS] at hnone; simp only [hc, ↓reduceIte] at hnone; cases hnone
+                · simp only [hc] at hgb; cases hgb
+              | cons x' rest'' =>
+                cases rest'' with
+                | nil =>
+                  by_cases hc : binary.contains nm = true
+                  · cases hfa with
+                    | cons _ hfa2 =>
+                      cases hfa2 with
                       | cons _ hnil =>
                         cases hnil
                         unfold OpenTerm.gadgetArg at hnone
                         rw [hspS] at hnone; simp only [hc, ↓reduceIte] at hnone; cases hnone
-                    · simp only [hc] at hgb; cases hgb
-                  | cons x' rest'' =>
-                    cases rest'' with
-                    | nil =>
-                      by_cases hc : binary.contains nm = true
-                      · cases hfa with
-                        | cons _ hfa2 =>
-                          cases hfa2 with
-                          | cons _ hnil =>
-                            cases hnil
-                            unfold OpenTerm.gadgetArg at hnone
-                            rw [hspS] at hnone; simp only [hc, ↓reduceIte] at hnone; cases hnone
-                      · simp only [hc] at hgb; cases hgb
-                    | cons _ _ => cases hgb
+                  · simp only [hc] at hgb; cases hgb
+                | cons _ _ => cases hgb
           | priv _ => cases hgb
         | _ => cases hgb
 
@@ -1022,38 +1010,32 @@ private theorem partialRepl_gadgetArg_bwd {rows₀ : List Row} (hnd : (rows₀.m
       | const sh ls =>
         cases sh with
         | name nm =>
-          cases ls with
+          obtain ⟨args, hspS, hfa⟩ := partialRepl_spine_constName_right h hspB
+          cases args' with
           | nil => cases hgb
-          | cons u ls' =>
-            cases ls' with
-            | cons _ _ => cases hgb
+          | cons a' rest' =>
+            cases rest' with
             | nil =>
-              obtain ⟨args, hspS, hfa⟩ := partialRepl_spine_constName_right h hspB
-              cases args' with
-              | nil => cases hgb
-              | cons a' rest' =>
-                cases rest' with
-                | nil =>
-                  by_cases hc : unary.contains nm = true
-                  · simp only [hc, ↓reduceIte, Option.some.injEq] at hgb; subst hgb
-                    cases hfa with
-                    | cons ha hnil =>
+              by_cases hc : unary.contains nm = true
+              · simp only [hc, ↓reduceIte, Option.some.injEq] at hgb; subst hgb
+                cases hfa with
+                | cons ha hnil =>
+                  cases hnil
+                  exact ⟨_, by rw [hspS]; dsimp only; rw [ite_eq_left hc], ha⟩
+              · simp only [hc] at hgb; cases hgb
+            | cons x' rest'' =>
+              cases rest'' with
+              | nil =>
+                by_cases hc : binary.contains nm = true
+                · simp only [hc, ↓reduceIte, Option.some.injEq] at hgb; subst hgb
+                  cases hfa with
+                  | cons ha hfa2 =>
+                    cases hfa2 with
+                    | cons _ hnil =>
                       cases hnil
                       exact ⟨_, by rw [hspS]; dsimp only; rw [ite_eq_left hc], ha⟩
-                  · simp only [hc] at hgb; cases hgb
-                | cons x' rest'' =>
-                  cases rest'' with
-                  | nil =>
-                    by_cases hc : binary.contains nm = true
-                    · simp only [hc, ↓reduceIte, Option.some.injEq] at hgb; subst hgb
-                      cases hfa with
-                      | cons ha hfa2 =>
-                        cases hfa2 with
-                        | cons _ hnil =>
-                          cases hnil
-                          exact ⟨_, by rw [hspS]; dsimp only; rw [ite_eq_left hc], ha⟩
-                    · simp only [hc] at hgb; cases hgb
-                  | cons _ _ => cases hgb
+                · simp only [hc] at hgb; cases hgb
+              | cons _ _ => cases hgb
         | priv _ => cases hgb
       | _ => cases hgb
   · intro hnone

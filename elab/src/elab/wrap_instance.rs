@@ -234,6 +234,9 @@ impl<C: Core> Elab<C> {
         // `setInlineAttribute unsafeFn .alwaysInline`, `compileDecls #[unsafeFn]`.
         self.set_inline(name, 4);
         self.compile_later(&[name]);
+        if self.m.opts().elab_async {
+            self.aux_name_idx += 1;
+        }
         // `mkOfNonempty`: `Classical.ofNonempty` of the type.
         let u = self.m.get_level(c.ty)?;
         let nonempty = self.m.n("Nonempty");

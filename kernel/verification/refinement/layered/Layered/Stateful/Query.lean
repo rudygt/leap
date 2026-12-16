@@ -257,7 +257,8 @@ private theorem strSchema_supported_safe {t : term.Terms} {ev : env.Environment}
   have hsame : slot = some h := Option.some.inj (hget.symm.trans (by simpa [Array.make] using hslotAt))
   exact ⟨h, d, hsame, hdecl, hu, hp⟩
 
-private theorem lit_bv_eq (str : String) (nm : Model.Name)
+/-- ASCII literal spelling matches the joined byte vector of the corresponding model name. -/
+theorem lit_bv_eq (str : String) (nm : Model.Name)
     (hlen : str.length ≤ 1000) (hascii : ∀ c ∈ str.toList, c.toNat < 128)
     (hbytes : str.toList.map Char.toNat = joinBytes nm) :
     bv (toStr str) = joinBytes nm := by
@@ -1000,11 +1001,13 @@ theorem query_open_phys_frame {rows : U32 → Option env.Decl} {ck ck' : check.C
   · cases eh : es.val <;> simpa [alloc.vec.Vec.new, eh] using hl
   · simpa [alloc.vec.Vec.new] using hb
 
-private noncomputable def queryDecodeName (s : parse.Input) (n : U32) : Option Model.Name := by
+/-- Decode a physical handle to the unique model name it denotes, when defined. -/
+noncomputable def queryDecodeName (s : parse.Input) (n : U32) : Option Model.Name := by
   classical
   exact if h : ∃ nm, DenotesName s n nm then some (Classical.choose h) else none
 
-private theorem queryDecodeName_of {s : parse.Input} {n : U32} {nm : Model.Name}
+/-- A denoted name is the result of decoding its handle. -/
+theorem queryDecodeName_of {s : parse.Input} {n : U32} {nm : Model.Name}
     (h : DenotesName s n nm) : queryDecodeName s n = some nm := by
   classical
   unfold queryDecodeName
@@ -1014,7 +1017,8 @@ private theorem queryDecodeName_of {s : parse.Input} {n : U32} {nm : Model.Name}
   · rename_i hn
     exact (hn ⟨nm, h⟩).elim
 
-private theorem queryLevelTree {s : parse.Input} {en : nbe.Engine} (ht : en.t = s.t)
+/-- Read a denoted universe level in an engine over the same term store. -/
+theorem queryLevelTree {s : parse.Input} {en : nbe.Engine} (ht : en.t = s.t)
     {l : U32} {u : Model.ULevel} (h : DenotesLevel s l u) :
     PhysLevelTree (srcLevelsOfWorld (engineWorld en)) (queryDecodeName s) l u := by
   have cell {p : U32} {raw : level_ast.Univ} (hc : arenaCell s.t.u.levels p.val = some raw) :
@@ -1029,7 +1033,8 @@ private theorem queryLevelTree {s : parse.Input} {en : nbe.Engine} (ht : en.t = 
   | max hc _ _ ih1 ih2 => exact .max (cell hc) ih1 ih2
   | imax hc _ _ ih1 ih2 => exact .imax (cell hc) ih1 ih2
 
-private theorem queryTermTree {s : parse.Input} {en : nbe.Engine} (ht : en.t = s.t)
+/-- Read a denoted term in an engine over the same term store. -/
+theorem queryTermTree {s : parse.Input} {en : nbe.Engine} (ht : en.t = s.t)
     {e : U32} {tm : Model.Term} (h : DenotesTerm s e tm) :
     PhysTermTree (nodesOfWorld (engineWorld en)) (srcLevelsOfWorld (engineWorld en)) (queryDecodeName s) e tm := by
   have cell {p : U32} {raw : expr_ast.Node} (hc : termCell s.t.scope p.val = some raw) :
@@ -1350,7 +1355,8 @@ private theorem queryReservedSound {s : parse.Input} {en : nbe.Engine} {rows : U
     simp only [bind_ok])
   exact envOK.reservedSafe h raw _ present named reserved
 
-private theorem queryDecodeName_denotes {s : parse.Input} {h : U32} {nm : Model.Name}
+/-- Every successful name decoding has a physical denotation. -/
+theorem queryDecodeName_denotes {s : parse.Input} {h : U32} {nm : Model.Name}
     (read : queryDecodeName s h = some nm) : DenotesName s h nm := by
   classical
   unfold queryDecodeName at read
@@ -1360,7 +1366,8 @@ private theorem queryDecodeName_denotes {s : parse.Input} {h : U32} {nm : Model.
     exact Classical.choose_spec hex
   · cases read
 
-private theorem queryRowCoupled {s : parse.Input} {en : nbe.Engine} (ht : en.t = s.t)
+/-- Couple a denoted declaration to its model row in the engine world. -/
+theorem queryRowCoupled {s : parse.Input} {en : nbe.Engine} (ht : en.t = s.t)
     {raw : env.Decl} {r : Model.Row} (den : DenotesRow s raw r) :
     PhysRowCoupled (nodesOfWorld (engineWorld en)) (srcLevelsOfWorld (engineWorld en))
       (queryDecodeName s) (declInfo raw) r := by
@@ -1461,7 +1468,8 @@ private theorem queryClosed_noFree {t : term.Terms} {e : U32} (closed : TermClos
   obtain ⟨raw, den, bound⟩ := closed
   exact queryRawNoFree den ((freeBound_zero_iff_noFrees (fun _ => rfl) den).mp bound)
 
-private theorem queryRowsNoFree {en : nbe.Engine} {rows : U32 → Option env.Decl}
+/-- A declaration in a well-formed engine has closed type, value and rule bodies. -/
+theorem queryRowsNoFree {en : nbe.Engine} {rows : U32 → Option env.Decl}
     (hEnv : EnvOK en.t en.env en.context rows) {h : U32} {d : Layered.Nbe.DeclInfo}
     (hit : (engineWorld en).decl h = some d) :
     Layered.Nbe.NoFree (engineWorld en).node d.ty ∧
@@ -1474,7 +1482,8 @@ private theorem queryRowsNoFree {en : nbe.Engine} {rows : U32 → Option env.Dec
     fun np ni nm nmin rules k ind r hk hr =>
       queryClosed_noFree (hEnv.rhsClosed h raw np ni nm nmin rules k ind r hraw hk hr)⟩
 
-private theorem queryLevelsAgree {en : nbe.Engine} {l : U32} {u : Layered.Nbe.Lvl}
+/-- An engine level read agrees with evaluation over its source arena. -/
+theorem queryLevelsAgree {en : nbe.Engine} {l : U32} {u : Layered.Nbe.Lvl}
     (read : (engineWorld en).level l = some u) : Layered.Nbe.RawUnivEval (srcLevelsOfWorld (engineWorld en)) l u := by
   have cell {p : U32} {raw : level_ast.Univ} (hit : arenaCell en.t.u.levels p.val = some raw) :
       srcLevelsOfWorld (engineWorld en) p.val = some raw := (srcLevelsOfWorld_u32 _ _).trans hit
@@ -1580,6 +1589,24 @@ private theorem queryRowNatSpelled {s : parse.Input} {rows : U32 → Option env.
         simp only [declRoots, hk, List.mem_cons, List.mem_map]
         exact .inr ⟨rawRule, rawMember, rfl⟩) ruleDen.2.2 hasNat
 
+/-- The five reserved slots are safe whenever their spelling resolutions are safe. -/
+theorem knownReservedSafe {W : Layered.Nbe.World} {gen : Layered.Nbe.GenContextC}
+    (knownEq : Layered.Nbe.GenKnownMatch W gen)
+    (reserved : ∀ {sp : Model.Name}, sp ∈ fixedSpellings →
+      toStr (sp.toStringWithSep "." false) ∈ reservedTexts →
+      ∀ {h d}, gen.resolve sp = some h → W.decl h = some d → d.Safe) :
+    (∀ n d, W.known.nat = some n → W.decl n = some d → d.Safe) ∧
+    (∀ n d, W.known.nat_zero = some n → W.decl n = some d → d.Safe) ∧
+    (∀ n d, W.known.nat_succ = some n → W.decl n = some d → d.Safe) ∧
+    (∀ n d, W.known.bool_true = some n → W.decl n = some d → d.Safe) ∧
+    (∀ n d, W.known.bool_false = some n → W.decl n = some d → d.Safe) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · exact fun _ _ hk hd => reserved (sp := `Nat) (by decide) (by change toStr "Nat" ∈ reservedTexts; simp [reservedTexts]) (knownEq.nat.symm.trans hk) hd
+  · exact fun _ _ hk hd => reserved (sp := `Nat.zero) (by decide) (by change toStr "Nat.zero" ∈ reservedTexts; simp [reservedTexts]) (knownEq.nat_zero.symm.trans hk) hd
+  · exact fun _ _ hk hd => reserved (sp := `Nat.succ) (by decide) (by change toStr "Nat.succ" ∈ reservedTexts; simp [reservedTexts]) (knownEq.nat_succ.symm.trans hk) hd
+  · exact fun _ _ hk hd => reserved (sp := `Bool.true) (by decide) (by change toStr "Bool.true" ∈ reservedTexts; simp [reservedTexts]) (knownEq.bool_true.symm.trans hk) hd
+  · exact fun _ _ hk hd => reserved (sp := `Bool.false) (by decide) (by change toStr "Bool.false" ∈ reservedTexts; simp [reservedTexts]) (knownEq.bool_false.symm.trans hk) hd
+
 private theorem queryWorldCoupled {s : parse.Input} {k : Model.K} {g : RepGhost}
     {en : nbe.Engine} {P : Model.Pred}
     (keys : NameKeysOK s.env) (rows : QuerySafeRows s k g)
@@ -1624,18 +1651,12 @@ private theorem queryWorldCoupled {s : parse.Input} {k : Model.K} {g : RepGhost}
       spellingsDecode := fun _ _ _ hr => spells hr
       spellingsInCone := fun _ _ _ _ _ hr hd safe => coneName hr hd safe
       levelsAgree := fun _ _ => queryLevelsAgree
-      knownReservedSafe := ?_
+      knownReservedSafe := knownReservedSafe knownEq (fun _ res _ _ hr hd => reserved res hr hd)
       natCtorsResolved := ?_
       boolCtorsResolved := ?_
       coneLevelsScoped := fun r mem => queryRowLevels (P := P) (pred.symm ▸ mem)
       natLitInCone := ?_
       strLitInCone := ?_ }
-  · refine ⟨?_, ?_, ?_, ?_, ?_⟩
-    · exact fun _ _ hk hd => reserved (sp := `Nat) (by change toStr "Nat" ∈ reservedTexts; simp [reservedTexts]) (knownEq.nat.symm.trans hk) hd
-    · exact fun _ _ hk hd => reserved (sp := `Nat.zero) (by change toStr "Nat.zero" ∈ reservedTexts; simp [reservedTexts]) (knownEq.nat_zero.symm.trans hk) hd
-    · exact fun _ _ hk hd => reserved (sp := `Nat.succ) (by change toStr "Nat.succ" ∈ reservedTexts; simp [reservedTexts]) (knownEq.nat_succ.symm.trans hk) hd
-    · exact fun _ _ hk hd => reserved (sp := `Bool.true) (by change toStr "Bool.true" ∈ reservedTexts; simp [reservedTexts]) (knownEq.bool_true.symm.trans hk) hd
-    · exact fun _ _ hk hd => reserved (sp := `Bool.false) (by change toStr "Bool.false" ∈ reservedTexts; simp [reservedTexts]) (knownEq.bool_false.symm.trans hk) hd
   · intro _ _ hr hd safe
     obtain ⟨r, mem, spelling⟩ := coneName hr hd safe
     have inPred : `Nat ∈ P.rows.map (·.name) := pred.symm ▸ List.mem_map.mpr ⟨r, mem, spelling⟩
@@ -2305,7 +2326,8 @@ private theorem queryNatFreeEq {en : nbe.Engine} {rows : U32 → Option env.Decl
       exact (left ⟨_, s, (queryViewNameCell n _).mp read, spell⟩).elim
     · rfl
 
-private theorem queryExprDenotesLevels {ζ : Sigs} {E : Env ζ} {K : HeadRuleSet ζ}
+/-- Expression denotation depends on level cells only at handles representable by the checker. -/
+theorem queryExprDenotesLevels {ζ : Sigs} {E : Env ζ} {K : HeadRuleSet ζ}
     {pre : Metalean.Checker.Value.punitEnv.as ⟶ E.as} {B : BindingTable E pre}
     {nodes : Nat → Option expr_ast.Node} {src₀ src₁ : Nat → Option level_ast.Univ}
     {ps : List U32} {hnodup : ps.Nodup} (hS : ∀ l : U32, src₁ l.val = src₀ l.val)
@@ -2363,7 +2385,8 @@ private theorem queryRowWithCells {L : LogicalWorld} {nodes : Nat → Option exp
     exact ⟨c, oc, rhs, fields, resolve, ctorCoord,
       queryExprDenotesLevels hS (read.mono_nodes hGrow), proj.mono_nodes hGrow, type, eq⟩
 
-private theorem queryAgreeWithCells {W : Layered.Nbe.World} {gen : GenContextC} {K : U32 → Prop}
+/-- Transport world agreement to an extending node arena and matching level cells at checker handles. -/
+theorem queryAgreeWithCells {W : Layered.Nbe.World} {gen : GenContextC} {K : U32 → Prop}
     {L : LogicalWorld} {nodes : Nat → Option expr_ast.Node} {src : Nat → Option level_ast.Univ}
     (agree : WorldAgreesC W gen K L)
     (hN : ∀ u : U32, nodes u.val = L.nodes u.val)
@@ -4280,7 +4303,7 @@ private theorem queryPushLocalTerms {en en' : nbe.Engine} {ty i : U32} {value : 
   cases Result.ok_injective call
   rfl
 
-private theorem checkerLocalFrame {keeps : term.Terms → term.Terms → Prop}
+theorem checkerLocalFrame {keeps : term.Terms → term.Terms → Prop}
     (laws : CheckerTermFrame keeps) {ck : check.Checker} {ty : U32}
     {value binder : Option U32} {out : U32 × check.Checker}
     (run : check.Checker.local ck ty value binder = .ok out) : keeps ck.en.t out.2.en.t := by
@@ -4858,7 +4881,7 @@ private theorem recursorCheckerReduceFrame {ck : check.Checker} {e : U32}
         exact laws.trans second (recursorReadBackFrame laws quote)
 
 include laws in
-private theorem recursorCheckerInferFrame {ck : check.Checker} {e : U32} {checked : Bool}
+theorem recursorCheckerInferFrame {ck : check.Checker} {e : U32} {checked : Bool}
     {out : core.result.Result U32 (error_ast.Error error.Diagnostic) × check.Checker}
     (call : check.Checker.infer ck e checked = .ok out) : keeps ck.en.t out.2.en.t := by
   unfold check.Checker.infer nbe.Engine.infer_term at call
@@ -4875,7 +4898,7 @@ private theorem recursorCheckerInferFrame {ck : check.Checker} {e : U32} {checke
     exact laws.trans first (recursorReadBackFrame laws quote)
 
 include laws in
-private theorem recursorCheckerDefeqFrame {ck : check.Checker} {a b : U32}
+theorem recursorCheckerDefeqFrame {ck : check.Checker} {a b : U32}
     {out : core.result.Result Bool (error_ast.Error error.Diagnostic) × check.Checker}
     (call : check.Checker.defeq ck a b = .ok out) : keeps ck.en.t out.2.en.t := by
   unfold check.Checker.defeq at call
@@ -5783,7 +5806,7 @@ private theorem unannotatedTerms {ck : check.Checker} {e : U32} {out : U32 × ch
   cases Result.ok_injective h
   rfl
 
-private theorem unannotatedFrame {keeps : term.Terms → term.Terms → Prop}
+theorem unannotatedFrame {keeps : term.Terms → term.Terms → Prop}
     (laws : CheckerTermFrame keeps) {ck : check.Checker} {e : U32} {out : U32 × check.Checker}
     (call : inductive.unannotated ck e = .ok out) : keeps ck.en.t out.2.en.t :=
   laws.of_eq (unannotatedTerms call)
@@ -5848,6 +5871,283 @@ theorem paramLocalsBacking {ck : check.Checker} {ty : U32} {count : Usize} {out}
     (h : inductive.param_locals ck ty count = .ok out) :
     TermsBackingKept ck.en.t out.2.en.t :=
   paramLocalsFrame checkerBackingFrame h
+
+private theorem formerInferKey {ck ck' : check.Checker} {e : U32} {checked : Bool}
+    {r : core.result.Result U32 (error_ast.Error error.Diagnostic)}
+    (run : check.Checker.infer_sort ck e checked = .ok (r, ck')) : NamesKey.of ck'.en = NamesKey.of ck.en := by
+  unfold check.Checker.infer_sort at run
+  wind_using run [engine_infer_term_keeps_key, engine_level_of_sort_keeps_key, engine_export_level_keeps_key]
+  all_goals query_key_return run
+
+private theorem formerCertifyKey {ck ck' : check.Checker} {e w : U32}
+    {r : core.result.Result Unit (error_ast.Error error.Diagnostic)}
+    (run : check.Checker.certify ck e w = .ok (r, ck')) : NamesKey.of ck'.en = NamesKey.of ck.en := by
+  unfold check.Checker.certify at run
+  wind_using run [formerInferKey, queryDefEqKey]
+  all_goals query_key_return run
+
+private theorem formerWhnfKey {ck ck' : check.Checker} {e : U32}
+    {r : core.result.Result U32 (error_ast.Error error.Diagnostic)}
+    (run : check.Checker.whnf ck e = .ok (r, ck')) : NamesKey.of ck'.en = NamesKey.of ck.en := by
+  unfold check.Checker.whnf at run
+  wind_using run [queryReduceKey, formerCertifyKey]
+  all_goals query_key_return run
+
+private theorem formerCheckedKey {ck ck' : check.Checker} {e : U32} {binder : Option U32}
+    {r : core.result.Result U32 (error_ast.Error error.Diagnostic)}
+    (run : check.Checker.checked_local ck e binder = .ok (r, ck')) : NamesKey.of ck'.en = NamesKey.of ck.en := by
+  unfold check.Checker.checked_local at run
+  wind_using run [engine_infer_term_keeps_key, queryCheckerLocalKey]
+  all_goals query_key_return run
+
+private theorem formerStripKey {ck : check.Checker} {e : U32} {out : U32 × check.Checker}
+    (h : inductive.unannotated ck e = .ok out) : out.2.en.context = ck.en.context := by
+  unfold inductive.unannotated at h
+  obtain ⟨⟨_, _⟩, _, h⟩ := bind_eq_ok h
+  obtain ⟨_, _, h⟩ := bind_eq_ok h
+  cases Result.ok_injective h
+  rfl
+
+open Lean Elab Tactic Meta in
+local elab "former_context" : tactic => withMainContext do
+  let goal ← getMainGoal
+  let some (_, lhs, rhs) := (← instantiateMVars (← goal.getType)).consumeMData.eq? | throwError "expected context equality {← goal.getType}"
+  let mut cur := lhs
+  let mut proof ← mkEqRefl lhs
+  let mut steps := #[]
+  for d in ← getLCtx do
+    let some (ty, _, _) := (← instantiateMVars d.type).consumeMData.eq? | continue
+    if ty.isConstOf ``NamesKey then
+      steps := steps.push (← mkAppM ``congrArg #[mkConst ``NamesKey.context, d.toExpr])
+    else if ty.isConstOf ``synthetic.Context then
+      steps := steps.push d.toExpr
+  for _ in [:steps.size] do
+    if ← withTransparency .default (isDefEq cur rhs) then break
+    for step in steps.reverse do
+      let some (_, a, b) := (← instantiateMVars (← inferType step)).consumeMData.eq? | continue
+      if ← withTransparency .default (isDefEq cur a) then
+        proof ← mkEqTrans proof step
+        cur := b
+        break
+  unless ← withTransparency .default (isDefEq cur rhs) do throwError "missing context step from {cur} to {rhs} via {steps}"
+  goal.assign proof
+  replaceMainGoal []
+
+local macro "former_finish " frame:ident law:ident : tactic =>
+  `(tactic| (
+    try casesm* _ ∧ _
+    constructor
+    · chain_checker_term_frame $frame:ident $law:ident
+    · first | trivial | former_context))
+
+section FormerFrames
+variable {keeps : term.Terms → term.Terms → Prop} (laws : CheckerTermFrame keeps)
+
+include laws in
+private theorem formerMaxFrame {t : term.Terms} {a b : U32} {out : U32 × term.Terms}
+    (call : term.Terms.max t a b = .ok out) : keeps t out.2 := by
+  unfold term.Terms.max term.Universes.max verified_level_store.make_max at call
+  split_ifs at call
+  all_goals
+    first
+    | (simp only [bind_ok] at call
+       obtain ⟨⟨i, u⟩, step, call⟩ := bind_eq_ok call
+       obtain ⟨_, _, step⟩ := bind_eq_ok step
+       cases Result.ok_injective step
+       cases Result.ok_injective call
+       exact laws.sameStores rfl rfl)
+    | (apply laws.level (node := .Max a b)
+       unfold term.Terms.level term.Universes.level
+       simpa only [core.option.Option.expect] using call)
+
+include laws in
+private theorem formerEnsureFrame {ck : check.Checker} {e : U32}
+    {out : core.result.Result U32 (error_ast.Error error.Diagnostic) × check.Checker}
+    (h : check.Checker.ensure_sort ck e = .ok out) : keeps ck.en.t out.2.en.t ∧ out.2.en.context = ck.en.context := by
+  unfold check.Checker.ensure_sort at h
+  let whnf := @ruleWhnfFrame keeps laws
+  unwind h using [whnf, formerWhnfKey]
+  all_goals (cases Result.ok_injective h; former_finish keeps laws)
+
+include laws in
+private theorem formerDomainCallback :
+    ∀ cap (ck : check.Checker) (i : Usize) (a b : U32) out,
+      core.ops.function.FnMut.call_mut
+        inductive.check_ctor_param_domains.closure.Insts.CoreOpsFunctionFnMutTupleMut4CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic
+        cap (ck, i, a, b) = .ok out →
+        keeps ck.en.t out.1.2.en.t ∧ out.1.2.en.context = ck.en.context := by
+  intro cap ck i a b out h
+  change (_ >>= _) = _ at h
+  obtain ⟨⟨r, finish, c'⟩, callback, h⟩ := bind_eq_ok h
+  cases Result.ok_injective h
+  unfold inductive.check_ctor_param_domains.closure.Insts.CoreOpsFunctionFnMutTupleMut4CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic.call_mut at callback
+  obtain ⟨np, ps, c⟩ := cap
+  dsimp only at callback
+  let inferSort := @ruleInferSortFrame keeps laws
+  let defeq := @recursorCheckerDefeqFrame keeps laws
+  unwind callback using [inferSort, defeq, formerInferKey, queryDefEqKey]
+  all_goals (cases Result.ok_injective callback; former_finish keeps laws)
+
+include laws in
+private theorem formerDomainContext :
+    ∀ ck cap values body out, check.Checker.telescope_loop
+      inductive.check_ctor_param_domains.closure.Insts.CoreOpsFunctionFnMutTupleMut4CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic
+      ck cap values body = .ok out → out.2.en.context = ck.en.context := by
+  partial_induct check.Checker.telescope_loop
+  intro loop ih ck cap values body out h
+  obtain ⟨_, _, h⟩ := bind_eq_ok h
+  obtain ⟨view, _, h⟩ := bind_eq_ok h
+  cases view
+  case Pi =>
+    obtain ⟨⟨_, _⟩, _, h⟩ := bind_eq_ok h
+    obtain ⟨⟨⟨r, mid⟩, cap'⟩, call, h⟩ := bind_eq_ok h
+    have same := (formerDomainCallback laws _ _ _ _ _ _ call).2
+    cases r with
+    | Err _ => cases Result.ok_injective h; exact same
+    | Ok value =>
+      cases value with
+      | none =>
+        obtain ⟨⟨_, _⟩, _, h⟩ := bind_eq_ok h
+        cases Result.ok_injective h
+        exact same
+      | some _ =>
+        obtain ⟨_, _, h⟩ := bind_eq_ok h
+        exact (ih _ _ _ _ _ h).trans same
+  all_goals
+    obtain ⟨⟨_, _⟩, _, h⟩ := bind_eq_ok h
+    cases Result.ok_injective h
+    rfl
+
+include laws in
+private theorem formerDomainTelescope {ck : check.Checker} {e : U32}
+    {cap : inductive.check_ctor_param_domains.closure}
+    {out : core.result.Result (alloc.vec.Vec U32 × U32) (error_ast.Error error.Diagnostic) × check.Checker}
+    (h : check.Checker.telescope
+      inductive.check_ctor_param_domains.closure.Insts.CoreOpsFunctionFnMutTupleMut4CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic
+      ck e cap = .ok out) : keeps ck.en.t out.2.en.t ∧ out.2.en.context = ck.en.context :=
+  ⟨ruleTelescopeLoopFrame laws _ (fun _ _ _ _ _ _ run => (formerDomainCallback laws _ _ _ _ _ _ run).1)
+    _ _ _ _ _ h, formerDomainContext laws _ _ _ _ _ h⟩
+
+include laws in
+private theorem formerDomainLoop (params : Slice U32) (np : Usize) :
+    ∀ it ck out, inductive.check_ctor_param_domains_loop params it ck np = .ok out →
+      keeps ck.en.t out.2.en.t ∧ out.2.en.context = ck.en.context := by
+  partial_induct inductive.check_ctor_param_domains_loop
+  intro loop ih it ck out h
+  let telescope := @formerDomainTelescope keeps laws
+  unwind h using [telescope]
+  all_goals first
+    | (have := ih _ _ _ h; former_finish keeps laws)
+    | (cases Result.ok_injective h; former_finish keeps laws)
+
+include laws in
+private theorem formerDomainsFrame {params : Slice U32} {np : Usize} {ctors : Slice inductive.Ctor}
+    {ck : check.Checker} {out}
+    (h : inductive.check_ctor_param_domains ck ctors params np = .ok out) :
+    keeps ck.en.t out.2.en.t ∧ out.2.en.context = ck.en.context := by
+  unfold inductive.check_ctor_param_domains at h
+  obtain ⟨_, _, h⟩ := bind_eq_ok h
+  exact formerDomainLoop laws params np _ _ _ h
+
+include laws in
+private theorem formerOpenLoop (ty : U32) (np : Usize) (first : Bool) :
+    ∀ ck params head count lvl out,
+      inductive.type_former_telescope_loop ck ty np first params head count lvl = .ok out →
+        match out with
+        | .inl p => keeps ck.en.t p.2.2.2.1.en.t ∧ p.2.2.2.1.en.context = ck.en.context
+        | .inr p => keeps ck.en.t p.2.1.en.t ∧ p.2.1.en.context = ck.en.context := by
+  partial_induct inductive.type_former_telescope_loop
+  intro loop ih ck params head count lvl out h
+  obtain ⟨_, _, h⟩ := bind_eq_ok h
+  obtain ⟨view, _, h⟩ := bind_eq_ok h
+  cases view
+  all_goals try
+    simp only [lift, bind_ok] at h
+    cases Result.ok_injective h
+    exact ⟨laws.sameStores rfl rfl, rfl⟩
+  let strip := @unannotatedFrame keeps laws
+  let checked := @checkedLocalFrame keeps laws
+  let inferSort := @ruleInferSortFrame keeps laws
+  let defeq := @recursorCheckerDefeqFrame keeps laws
+  let maxLevel := @formerMaxFrame keeps laws
+  let make := @checkerLocalFrame keeps laws
+  let sub := @termsSubstFrame keeps laws
+  let whnf := @ruleWhnfFrame keeps laws
+  obtain ⟨step, choose, h⟩ := bind_eq_ok h
+  have frame : match step with
+    | .inl p => keeps ck.en.t p.1.en.t ∧ p.1.en.context = ck.en.context
+    | .inr p => keeps ck.en.t p.2.en.t ∧ p.2.en.context = ck.en.context := by
+    unwind choose using [strip, checked, inferSort, defeq, maxLevel, make,
+      formerStripKey, formerCheckedKey, formerInferKey, queryDefEqKey, queryCheckerLocalKey]
+    all_goals cases Result.ok_injective choose; simp only; former_finish keeps laws
+  cases step with
+  | inr p =>
+    obtain ⟨err, mid⟩ := p
+    unwind h
+    cases Result.ok_injective h; exact frame
+  | inl p =>
+    obtain ⟨mid, params', index', body', localId⟩ := p
+    obtain ⟨pre, ctx⟩ := frame
+    unwind h using [sub, whnf, formerWhnfKey]
+    all_goals first
+      | (have next := ih _ _ _ _ _ _ h
+         cases out <;> simp only at next ⊢ <;> former_finish keeps laws)
+      | (cases Result.ok_injective h; simp only; former_finish keeps laws)
+
+include laws in
+private theorem formerOpenFrame {ck : check.Checker} {ty : U32} {np : Usize} {first : Bool}
+    {params : alloc.vec.Vec U32} {out}
+    (h : inductive.type_former_telescope ck ty np first params = .ok out) :
+    keeps ck.en.t out.2.1.en.t ∧ out.2.1.en.context = ck.en.context := by
+  unfold inductive.type_former_telescope at h
+  obtain ⟨⟨r, mid⟩, whnf, h⟩ := bind_eq_ok h
+  have pre := ruleWhnfFrame laws whnf
+  have ctx := congrArg NamesKey.context (formerWhnfKey whnf)
+  cases r with
+  | Err _ => cases Result.ok_injective h; exact ⟨pre, ctx⟩
+  | Ok _ =>
+    obtain ⟨result, opened, h⟩ := bind_eq_ok h
+    have post := formerOpenLoop laws ty np first _ _ _ _ _ _ opened
+    cases result <;> cases Result.ok_injective h <;> exact ⟨laws.trans pre post.1, post.2.trans ctx⟩
+
+include laws in
+private theorem formerTypeLoop (np : Usize) :
+    ∀ it ck params res indices out,
+      inductive.check_type_formers_loop it ck np params res indices = .ok out →
+        keeps ck.en.t out.2.1.en.t ∧ out.2.1.en.context = ck.en.context := by
+  partial_induct inductive.check_type_formers_loop
+  intro loop ih it ck params res indices out h
+  let inferSort := @ruleInferSortFrame keeps laws
+  let telescope := @formerOpenFrame keeps laws
+  let ensure := @formerEnsureFrame keeps laws
+  unwind h using [inferSort, telescope, ensure, formerInferKey]
+  all_goals first
+    | (have := ih _ _ _ _ _ _ h; former_finish keeps laws)
+    | (cases Result.ok_injective h; former_finish keeps laws)
+
+include laws in
+private theorem formerTypesFrame {ck : check.Checker} {inds : Slice inductive.Ind} {np : Usize}
+    {params : alloc.vec.Vec U32} {out}
+    (h : inductive.check_type_formers ck inds np params = .ok out) :
+    keeps ck.en.t out.2.1.en.t ∧ out.2.1.en.context = ck.en.context := by
+  unfold inductive.check_type_formers at h
+  iterate 2 obtain ⟨_, _, h⟩ := bind_eq_ok h
+  exact formerTypeLoop laws np _ _ _ _ _ _ h
+
+include laws in
+/-- Checking the type formers and constructor parameter domains preserves the checker
+term frame and context on both successful and rejected declarations. -/
+theorem checkFormersAndDomainsFrame {ck : check.Checker} {inds : Slice inductive.Ind}
+    {ctors : Slice inductive.Ctor} {np : Usize} {params : alloc.vec.Vec U32} {out}
+    (h : inductive.check_formers_and_domains ck inds ctors np params = .ok out) :
+    keeps ck.en.t out.2.1.en.t ∧ out.2.1.en.context = ck.en.context := by
+  unfold inductive.check_formers_and_domains at h
+  let types := @formerTypesFrame keeps laws
+  let domains := @formerDomainsFrame keeps laws
+  unwind h using [types, domains]
+  all_goals (cases Result.ok_injective h; former_finish keeps laws)
+
+end FormerFrames
 
 section RecursorFrames
 variable {keeps : term.Terms → term.Terms → Prop} (laws : CheckerTermFrame keeps)

@@ -33,11 +33,35 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 static COMPLETION_GENERATION: AtomicU64 = AtomicU64::new(0);
 static COMPLETION_WAIT: LazyLock<(Mutex<()>, Condvar)> = LazyLock::new(|| (Mutex::new(()), Condvar::new()));
 static NEXT_RUNTIME_ID: AtomicUsize = AtomicUsize::new(1);
-/// The process each runtime runs in, by identity, while it lives. A task of a runtime of another process (the one a
-/// lane was forked from, whose threads the fork did not copy) or of one that ended completes in no thread of this
-/// process.
-static RUNTIMES: LazyLock<Mutex<rustc_hash::FxHashMap<usize, u32>>> = LazyLock::new(Default::default);
+/// Cross-runtime state tracked per process: live runtimes by identity, and active [`PublishedObj::new`] handoffs per
+/// process ID (which may carry a pending promise to a thread whose runtime has not been created yet). A task or
+/// handoff of another process (one a lane was forked from, whose threads the fork did not copy) completes in no thread
+/// of this process.
+#[derive(Default)]
+struct SharedState {
+    runtimes: rustc_hash::FxHashMap<usize, u32>,
+    in_transit: rustc_hash::FxHashMap<u32, usize>,
+}
+
+static SHARED_STATE: LazyLock<Mutex<SharedState>> = LazyLock::new(Default::default);
 const FAILED_ACTION: usize = 1;
+
+pub(crate) fn transit_enter(pid: u32) {
+    *SHARED_STATE.lock().unwrap().in_transit.entry(pid).or_insert(0) += 1;
+}
+
+pub(crate) fn transit_leave(pid: u32) {
+    {
+        let mut state = SHARED_STATE.lock().unwrap();
+        if let Some(count) = state.in_transit.get_mut(&pid) {
+            *count -= 1;
+            if *count == 0 {
+                state.in_transit.remove(&pid);
+            }
+        }
+    }
+    notify_shared_completion();
+}
 
 /// Wake schedulers that have a waiter or dependent of a task completed on another runtime.
 pub(crate) fn notify_shared_completion() {
@@ -125,8 +149,8 @@ impl Tasks {
     pub(crate) fn new() -> Self {
         let mut tasks = Self::default();
         tasks.id = NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed);
-        assert!(tasks.id < usize::MAX / 4, "runtime identity exhausted");
-        RUNTIMES.lock().unwrap().insert(tasks.id, std::process::id());
+        assert!(tasks.id <= MAX_RUNTIME_ID, "runtime identity exhausted");
+        SHARED_STATE.lock().unwrap().runtimes.insert(tasks.id, std::process::id());
         tasks
     }
     pub fn owner_id(&self) -> usize { self.id }
@@ -435,29 +459,40 @@ fn process_shared_completions<H: Host>(rt: &mut Rt<H>, force: bool) -> R<bool> {
 
 impl Drop for Tasks {
     fn drop(&mut self) {
-        RUNTIMES.lock().unwrap().remove(&self.id);
+        SHARED_STATE.lock().unwrap().runtimes.remove(&self.id);
+        notify_shared_completion();
+    }
+}
+
+fn task_may_complete_remotely(task: Ref<'_>, my_id: usize, here: u32, state: &SharedState) -> bool {
+    if !task.task_has_foreign_observer() {
+        return false;
+    }
+    let owner = task.task_owner();
+    let has_other_thread = || {
+        state.runtimes.iter().any(|(&id, &pid)| id != my_id && pid == here)
+            || state.in_transit.get(&here).copied().unwrap_or(0) > 0
+    };
+    if owner == my_id {
+        task.task_action_scalar().is_some() && task.task_has_shared_resolver() && has_other_thread()
+    } else if owner == ESCAPED_CONTEXT {
+        has_other_thread()
+    } else {
+        state.runtimes.get(&owner) == Some(&here)
     }
 }
 
 /// Whether a task this runtime waits on is pending on another thread of this process, which may complete it: one of
-/// another runtime made in this process, or one of this runtime without an action, a promise another thread may
-/// resolve. A task of this runtime with an action waits on its source, which is among the tasks waited on: in a lane
-/// forked from the zygote, that source can be a task of another of the zygote's runtimes, whose thread the fork did
-/// not copy.
+/// another runtime made in this process, or a promise of this runtime whose resolver (`PROMISE`) was shared across
+/// threads while another runtime or handoff lives in this process. Storing only a promise's read-only `Task` handle in
+/// a shared cell sets foreign observation without sharing its resolver, so a leaked local promise fails instead of
+/// waiting forever.
 fn shared_pending<H: Host>(rt: &Rt<H>) -> bool {
-    let runtimes = RUNTIMES.lock().unwrap();
+    let state = SHARED_STATE.lock().unwrap();
     let here = std::process::id();
     rt.tasks.waiters.values().map(|(t, _)| t.borrow())
         .chain(rt.tasks.dependents.values().map(|(t, _)| t.borrow()))
-        .any(|task| {
-            let owner = task.task_owner();
-            task.task_has_foreign_observer()
-                && if owner == rt.tasks.id {
-                    task.task_action_scalar().is_some()
-                } else {
-                    owner == ESCAPED_CONTEXT || runtimes.get(&owner) == Some(&here)
-                }
-        })
+        .any(|task| task_may_complete_remotely(task, rt.tasks.id, here, &state))
 }
 
 // Tasks.
@@ -1061,5 +1096,60 @@ mod tests {
         let task = pending_task(&mut rt, Obj::string("action"));
         task.borrow().task_observe();
         assert!(task_value(&mut rt, task).is_err());
+    }
+
+    /// Storing only a promise's read-only `Task` handle in a persistent `IO.Ref` marks the task shared and observed
+    /// without sharing the `Promise` resolver itself. If the promise is never resolved (e.g. a trapped async fiber
+    /// leaks it), awaiting the task must fail immediately even when other runtimes live in the same process.
+    #[test]
+    fn waiting_on_observed_promise_task_with_unshared_promise_fails() {
+        let _other_rt = Rt::new(NoHost);
+        let mut rt = Rt::new(NoHost);
+        let promise = new_promise(&mut rt);
+        let task = promise.borrow().task().to_owned();
+        let shared_ref = Obj::new_cell(Obj::scalar(0));
+        shared_ref.mark_persistent();
+        shared_ref.borrow().swap_shared_ref(task.clone());
+        assert!(task.borrow().task_has_foreign_observer());
+        assert!(!task.borrow().task_has_shared_resolver());
+        std::mem::forget(promise);
+        let err = match task_value(&mut rt, task) {
+            Err(err) => err,
+            Ok(_) => panic!("expected deadlock on unshared leaked promise"),
+        };
+        assert!(err.0.contains("waiting on something no running task"), "{}", err.0);
+    }
+
+    /// A shared promise owned by this runtime may complete remotely only while another runtime or a `PublishedObj`
+    /// handoff lives in this same process (never in a single-runtime process or a forked child of another pid).
+    #[test]
+    fn shared_promise_waits_only_while_another_thread_or_handoff_lives() {
+        let mut rt = Rt::new(NoHost);
+        let my_id = rt.tasks.id;
+        let here = std::process::id();
+        let promise = new_promise(&mut rt);
+        let task = promise.borrow().task().to_owned();
+        promise.mark_mt();
+        assert!(task.borrow().task_has_foreign_observer());
+        assert!(task.borrow().task_has_shared_resolver());
+
+        let mut state = SharedState::default();
+        state.runtimes.insert(my_id, here);
+        assert!(!task_may_complete_remotely(task.borrow(), my_id, here, &state));
+
+        // Another runtime or handoff from a parent process before fork() cannot complete in this child.
+        state.runtimes.insert(my_id + 1, here.wrapping_add(1));
+        state.in_transit.insert(here.wrapping_add(1), 1);
+        assert!(!task_may_complete_remotely(task.borrow(), my_id, here, &state));
+
+        // An in-transit handoff in this process keeps waiting until the receiver starts its runtime.
+        state.in_transit.insert(here, 1);
+        assert!(task_may_complete_remotely(task.borrow(), my_id, here, &state));
+
+        // Once the handoff is consumed, another live runtime in this process still keeps waiting.
+        state.in_transit.remove(&here);
+        state.runtimes.insert(my_id + 2, here);
+        assert!(task_may_complete_remotely(task.borrow(), my_id, here, &state));
+        drop(promise);
     }
 }

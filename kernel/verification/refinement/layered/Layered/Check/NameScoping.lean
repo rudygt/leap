@@ -71,14 +71,6 @@ theorem constIn_substBlock {c : U32} {args : List RawTerm} :
   | .sort _, _, h | .const _ _, _, h | .natLit _, _, h | .strLit _, _, h => by
     simp only [RawTerm.substBlock] at h; exact .inl h
 
-/-- A name of an annotation-stripped term is a name of the term. -/
-theorem constIn_unannotates {un bin : List (Option U32)} {r r' : RawTerm} (h : Unannotates un bin r r') {c : U32}
-    (hc : ConstIn c r') : ConstIn c r := by
-  induction h with
-  | refl => exact hc
-  | unary _ _ ih => exact .inr (ih hc)
-  | binary _ _ ih => exact .inl (.inr (ih hc))
-
 section
 variable {node : U32 → Option expr_ast.Node} {nodes : Nat → Option expr_ast.Node}
 

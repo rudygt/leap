@@ -358,7 +358,7 @@ theorem originalCtorsFrame : OriginalCtorsFrame := by
         intro c hc
         obtain ⟨safe, raw, hraw⟩ := ctorDen c hc
         exact ⟨safe.trans hsafe.symm, raw, (ht.symm ▸ hraw).mono post1.xN.cells⟩
-      obtain ⟨G2, post2, -, -⟩ := check_ctors_ok hcheck ctor1 post1.inv post1.outer level1 (by simpa only [vec_deref_val] using params1) values1 gadgets1
+      obtain ⟨G2, post2, -, -, -⟩ := check_ctors_ok hcheck ctor1 post1.inv post1.outer level1 (by simpa only [vec_deref_val] using params1) values1 gadgets1
       have post := post1.trans post2
       have hxN : TermArenasExtend inp.t.scope ck2.en.t.scope := ht ▸ post.xN
       have hxL : ArenaExtends inp.t.u.levels ck2.en.t.u.levels := ht ▸ post.xL
@@ -793,7 +793,7 @@ theorem generate_nested_tail_ok
     have hd9 : RowOK input9.t input7.env d := ht9.symm ▸ hRows7 d hd
     exact hd9.mono hN10 hEntry9.levelWF.mem hlw10.mem hL10
       ((congrArg env.Environment.names he10).trans (hn9.trans hn8))
-  obtain ⟨h11, hs11, hlw11, hi11', hN11, hL11, _, hEntry11⟩ :=
+  obtain ⟨h11, hs11, hlw11, hi11', hN11, hL11, _, hEntry11, _⟩ :=
     computationRulesFrame _ _ _ _ _ _ hcr hEntry10 (fun d hd => (hRows10 d hd).computationHandles hEntry10.storeOK.terms.store)
   have he11 : input11.env = input10.env := by simpa only using congrArg parse.Input.env h11
   have hRows11 : ∀ d ∈ (alloc.vec.Vec.deref restored).val, RowOK input11.t input11.env d :=

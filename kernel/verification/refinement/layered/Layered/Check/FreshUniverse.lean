@@ -393,7 +393,15 @@ theorem fresh_universe_loop_ok (ps : Slice U32) (ev : env.Environment) :
 
 /-- No engine-known text starts with `u`, so none is a text `fresh_universe` tries. -/
 theorem knownTexts_head {K : String} (hK : K ∈ knownTexts) : ((toStr K).val.map (·.val)).head? ≠ some 117 := by
-  sorry
+  have step : ∀ s : String, s.toByteArray.size ≤ U32.max →
+      (s.toList.all fun c => decide (c.toNat < 128)) = true →
+      (s.toList.map Char.toNat).head? ≠ some 117 →
+      ((toStr s).val.map (·.val)).head? ≠ some 117 := fun s hfit ha hhd => by
+    rw [toStr_ascii hfit (fun c hc => of_decide_eq_true (List.all_eq_true.mp ha c hc))]
+    exact hhd
+  simp only [knownTexts, List.mem_cons, List.not_mem_nil, or_false] at hK
+  rcases hK with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+    exact step _ (lit_fits _ (by decide)) (by decide) (by decide)
 
 /-- `inductive::fresh_universe` (`inductive.rs:1393-1402`) interns a name that is none of the parameters:
 the known constants are unchanged and the name tables stay well formed. -/

@@ -1007,6 +1007,9 @@ fn alloc_cell(tag: u8, v: Option<Obj>, f: Option<Obj>, context: usize, shared: b
 const OBSERVED_PENDING_TASK: O = std::ptr::without_provenance_mut(2);
 const CONVERTED_TASK_RESULT: usize = 1;
 const STABLE_TASK_RESULT: usize = 2;
+const SHARED_PROMISE_RESOLVER: usize = 4;
+const TASK_OWNER_SHIFT: u32 = 3;
+pub(crate) const MAX_RUNTIME_ID: usize = usize::MAX >> TASK_OWNER_SHIFT;
 
 /// Result of attempting to publish a local task result before another runtime observes the task.
 pub enum TaskLocalPublish {
@@ -1080,7 +1083,11 @@ pub enum Any {}
 pub struct Obj<T = Any>(O, std::marker::PhantomData<fn() -> T>);
 
 /// An owned Lean value in transit between runtimes.
-pub struct PublishedObj<T = Any>(Obj<T>);
+pub struct PublishedObj<T = Any> {
+    obj: Option<Obj<T>>,
+    /// Process that created this handoff via [`PublishedObj::new`], which may carry a pending task or promise.
+    transit_pid: Option<u32>,
+}
 
 // SAFETY: construction marks the reachable heap objects for shared reference
 // counting and requires host-specific payloads to be valid on the receiver.
@@ -1095,7 +1102,9 @@ impl<T> PublishedObj<T> {
     /// there. A pending task's result can be awaited by another runtime.
     pub unsafe fn new(object: Obj<T>) -> Self {
         object.mark_mt();
-        Self(object)
+        let pid = std::process::id();
+        crate::tasks::transit_enter(pid);
+        Self { obj: Some(object), transit_pid: Some(pid) }
     }
 
     /// Prepare a pure value (no externals, closures, cells, thunks, promises, or tasks) to cross a thread boundary.
@@ -1111,10 +1120,19 @@ impl<T> PublishedObj<T> {
             }
         }
         mark_mt(object.0);
-        Ok(Self(object))
+        Ok(Self { obj: Some(object), transit_pid: None })
     }
 
-    pub fn into_obj(self) -> Obj<T> { self.0 }
+    pub fn into_obj(mut self) -> Obj<T> { self.obj.take().expect("published object") }
+}
+
+impl<T> Drop for PublishedObj<T> {
+    fn drop(&mut self) {
+        drop(self.obj.take());
+        if let Some(pid) = self.transit_pid.take() {
+            crate::tasks::transit_leave(pid);
+        }
+    }
 }
 
 impl Obj {
@@ -1221,15 +1239,16 @@ impl Obj {
     }
     /// A completed task of `value`, owned by the runtime `owner`.
     pub fn completed_task(value: Obj, owner: usize) -> Obj {
-        assert!(owner > 0 && owner < usize::MAX / 4, "a completed task has a runtime owner");
+        assert!(owner > 0 && owner <= MAX_RUNTIME_ID, "a completed task has a runtime owner");
         let converted = value.borrow().is_scalar() || value.borrow().is_persistent();
-        let ctx = (owner << 2) | if converted { CONVERTED_TASK_RESULT } else { 0 };
+        let ctx = (owner << TASK_OWNER_SHIFT) | if converted { CONVERTED_TASK_RESULT } else { 0 };
         alloc_cell(TASK, Some(value), Some(Obj::scalar(0)), ctx, false)
     }
     /// A pending task holding `action`, owned by `owner`. Stays single-threaded until `mark_mt` or
     /// `mark_persistent` publishes it across runtimes (which also marks `action` and observes completion).
     pub fn pending_task(action: Obj, owner: usize) -> Obj {
-        alloc_cell(TASK, None, Some(action), owner << 2, false)
+        assert!(owner > 0 && owner <= MAX_RUNTIME_ID, "a pending task has a runtime owner");
+        alloc_cell(TASK, None, Some(action), owner << TASK_OWNER_SHIFT, false)
     }
     /// A new cell (`REF`, `THUNK`, `PROMISE`) in native `context`.
     pub fn new_cell_in(tag: u8, value: Obj, fun: Obj, context: usize) -> Obj {
@@ -2755,10 +2774,7 @@ fn mark_mt_inner(o: O) {
         if count <= 0 {
             match h.tag {
                 TASK => mark_task_result(r, &mut todo, &mut seen_tasks),
-                PROMISE => {
-                    let v = r.cell_val_atomic().load(Ordering::Relaxed);
-                    if !is_scalar(v) && !v.is_null() { todo.push(v); }
-                }
+                PROMISE => mark_promise_shared(r, &mut todo),
                 _ => {}
             }
             let Some(p) = pop_heap(&mut todo) else { return; };
@@ -2803,7 +2819,12 @@ fn mark_mt_inner(o: O) {
             EXTERNAL => {
                 r.clear_external_fields(true);
             }
-            ARRAY | CLOSURE | PROMISE => {
+            PROMISE => {
+                mark_promise_shared(r, &mut todo);
+                let f = r.cell_fun_raw_relaxed();
+                if !is_scalar(f) && !f.is_null() { todo.push(f); }
+            }
+            ARRAY | CLOSURE => {
                 if let GraphNode::Compound(fields) = r.graph_node() {
                     for &c in fields {
                         let p = c.0;
@@ -2838,6 +2859,14 @@ fn mark_mt_inner(o: O) {
         }
         let Some(p) = pop_heap(&mut todo) else { return; };
         cur = p;
+    }
+}
+
+fn mark_promise_shared(r: Ref<'_>, todo: &mut smallvec::SmallVec<[O; 32]>) {
+    let v = r.cell_val_atomic().load(Ordering::Relaxed);
+    if !is_scalar(v) && !v.is_null() {
+        Ref(v, std::marker::PhantomData).task_mark_shared_resolver();
+        todo.push(v);
     }
 }
 
@@ -2911,10 +2940,7 @@ pub fn mark_persistent(o: O) {
             h.rc.fetch_sub(1, Ordering::Relaxed);
             match t {
                 TASK => mark_task_result(r, &mut todo, &mut seen_tasks),
-                PROMISE => {
-                    let v = r.cell_val_atomic().load(Ordering::Relaxed);
-                    if !is_scalar(v) && !v.is_null() { todo.push(v); }
-                }
+                PROMISE => mark_promise_shared(r, &mut todo),
                 _ => {}
             }
             loop {
@@ -2947,6 +2973,10 @@ pub fn mark_persistent(o: O) {
                     if next.is_null() { next = p; } else { todo.push(p); }
                 }
             }
+        } else if tag == PROMISE {
+            mark_promise_shared(r, &mut todo);
+            let f = r.cell_fun_raw_relaxed();
+            if !is_scalar(f) && !f.is_null() { todo.push(f); }
         } else {
             push_borrowable_children(r, &mut todo);
         }
@@ -3628,8 +3658,14 @@ mod tests {
     fn marking_a_promise_keeps_its_pending_task_shared() {
         let task = Obj::pending_task(Obj::scalar(0), 1);
         let promise = Obj::new_cell_in(PROMISE, task, Obj::scalar(0), 0);
+        let result_task = promise.borrow().promise_task_ref().to_owned();
+        result_task.mark_mt();
+        assert!(result_task.borrow().task_has_foreign_observer());
+        assert!(!result_task.borrow().task_has_shared_resolver());
         promise.mark_mt();
-        assert_eq!((promise.borrow().ref_count(), promise.borrow().promise_task_ref().ref_count()), (-1, -1));
+        assert!(result_task.borrow().task_has_shared_resolver());
+        assert_eq!((promise.borrow().ref_count(), promise.borrow().promise_task_ref().ref_count()), (-1, -2));
+        drop(result_task);
         drop(promise);
     }
 
@@ -4932,7 +4968,7 @@ impl<'a> Ref<'a> {
     /// A task's owning runtime id (`ESCAPED_CONTEXT` if persistent/escaped).
     #[inline(always)]
     pub fn task_owner(self) -> usize {
-        self.task_context_atomic().map_or(ESCAPED_CONTEXT, |c| c.load(Ordering::Relaxed) >> 2)
+        self.task_context_atomic().map_or(ESCAPED_CONTEXT, |c| c.load(Ordering::Relaxed) >> TASK_OWNER_SHIFT)
     }
     /// A task's state.
     pub fn task_state(self) -> TaskState {
@@ -4942,7 +4978,7 @@ impl<'a> Ref<'a> {
         let ctx = self.task_context_atomic();
         let converted = completed && (is_scalar(result) || ctx.is_none_or(|c| c.load(Ordering::Acquire) & CONVERTED_TASK_RESULT != 0));
         let stable = completed && (is_scalar(result) || ctx.is_some_and(|c| c.load(Ordering::Acquire) & STABLE_TASK_RESULT != 0));
-        let owner = ctx.map_or(ESCAPED_CONTEXT, |c| c.load(Ordering::Relaxed) >> 2);
+        let owner = ctx.map_or(ESCAPED_CONTEXT, |c| c.load(Ordering::Relaxed) >> TASK_OWNER_SHIFT);
         TaskState { completed, converted, stable, owner }
     }
     /// A completed task's result, owned.
@@ -5022,6 +5058,18 @@ impl<'a> Ref<'a> {
     pub fn task_has_foreign_observer(self) -> bool {
         assert!(self.heap_tag() == Some(TASK), "a task");
         self.cell_val_atomic().load(Ordering::Acquire) == OBSERVED_PENDING_TASK
+    }
+    /// Mark a promise's pending task as having a resolver (`PROMISE`) marked shared across threads.
+    pub fn task_mark_shared_resolver(self) {
+        assert!(self.heap_tag() == Some(TASK), "a task");
+        if let Some(ctx) = self.task_context_atomic() {
+            ctx.fetch_or(SHARED_PROMISE_RESOLVER, Ordering::Release);
+        }
+    }
+    /// Whether this task's promise (`PROMISE`) has been marked shared across threads.
+    pub fn task_has_shared_resolver(self) -> bool {
+        assert!(self.heap_tag() == Some(TASK), "a task");
+        self.task_context_atomic().is_none_or(|c| c.load(Ordering::Acquire) & SHARED_PROMISE_RESOLVER != 0)
     }
     /// Replace the result of the completed, unconverted task of runtime `owner` (its only writer) with its conversion
     /// `value`, stable or not: the result is lent only as owned copies ([`Ref::task_result_owned`]).

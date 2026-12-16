@@ -21,7 +21,11 @@ lanes=${BENCH_LANES:-}
 case $lanes in ''|[1-9]|[1-9][0-9]) ;; *) echo "run.sh: unsupported BENCH_LANES=$lanes" >&2; exit 2 ;; esac
 [ "$(nproc)" -ge "$width" ] || { echo "run.sh: requested $width cores, VM has $(nproc)" >&2; exit 1; }
 cpus="0-$((width - 1))"
+# The measured build is the checkout it runs in (leap's: its binary, native library and toolchain set); the measurement
+# (samplers, window, startup lists) is this script's own checkout's, so that one harness measures another revision's
+# build alike (a matched reference on the same VM, bench/gate/shard-milestone.sh).
 repo=$(pwd)
+here=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
 shared=$HOME/code/leap-scratch
 mathlib=$(git -C "$shared/ml-check" rev-parse HEAD)
 rm -rf "$out"
@@ -115,7 +119,7 @@ while read -r ws package path; do
   [ -z "$ws" ] || continue
   mkdir -p "$(dirname "$packages/$package/$path")"
   cp -a "$shared/projects/CompPoly/.lake/packages/$package/$path" "$packages/$package/$path"
-done < "$repo/bench/file-build/mathlib-cold/native-inputs.txt"
+done < "$here/bench/file-build/mathlib-cold/native-inputs.txt"
 
 case $side in
   leap)
@@ -167,11 +171,11 @@ steal > "$work/steal-before"
 sync && echo 3 | sudo -n tee /proc/sys/vm/drop_caches > /dev/null
 status=0
 # Leap's learned startup lists live in the run's own home, so its build is always their first use (startupList).
-python3 -B "$repo/bench/startup-lists.py" snapshot "$work/home/.cache/leap/startup-files" > "$work/lists-before"
+python3 -B "$here/bench/startup-lists.py" snapshot "$work/home/.cache/leap/startup-files" > "$work/lists-before"
 # The build's window (bench/window.py: wall time, counters over the build's processes, CPU time, disk reads).
-XDG_RUNTIME_DIR=/run/user/$(id -u) PEAK=$out/peak PSS=$out/pss.json SAMPLER=$repo/bench/cgroup-anon-peak.py \
-  PEAKPY=$repo/bench/memory-census/peak.py LOG=$out/build.out DIR=$project BUILD_CPUS=$cpus BENCH_CPUS=$cpus \
-  python3 -B "$repo/bench/window.py" --cpus "$cpus" "$out/window.json" /usr/bin/systemd-run --user --scope -q --collect -p MemoryAccounting=yes bash -c '
+XDG_RUNTIME_DIR=/run/user/$(id -u) PEAK=$out/peak PSS=$out/pss.json SAMPLER=$here/bench/cgroup-anon-peak.py \
+  PEAKPY=$here/bench/memory-census/peak.py LOG=$out/build.out DIR=$project BUILD_CPUS=$cpus BENCH_CPUS=$cpus \
+  python3 -B "$here/bench/window.py" --cpus "$cpus" "$out/window.json" /usr/bin/systemd-run --user --scope -q --collect -p MemoryAccounting=yes bash -c '
     python3 -B "$SAMPLER" "/sys/fs/cgroup$(cut -d: -f3- /proc/self/cgroup)/memory.stat" "$PEAK" & sampler=$!
     (cd "$DIR" && exec taskset -c "$BUILD_CPUS" "$@") > "$LOG" 2>&1 & build=$!
     (if sudo -n true 2>/dev/null; then exec sudo -n python3 -B "$PEAKPY" "$build"; else exec python3 -B "$PEAKPY" "$build"; fi) > "$PSS" & pss=$!
@@ -179,8 +183,8 @@ XDG_RUNTIME_DIR=/run/user/$(id -u) PEAK=$out/peak PSS=$out/pss.json SAMPLER=$rep
     kill "$sampler"; wait "$sampler" "$pss" || true
     exit "$status"' _ "${build[@]}" || status=$?
 wall=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["wallSeconds"])' "$out/window.json")
-python3 -B "$repo/bench/startup-lists.py" snapshot "$work/home/.cache/leap/startup-files" > "$work/lists-after"
-startup_list=$(python3 -B "$repo/bench/startup-lists.py" use "$work/lists-before" "$work/lists-after")
+python3 -B "$here/bench/startup-lists.py" snapshot "$work/home/.cache/leap/startup-files" > "$work/lists-after"
+startup_list=$(python3 -B "$here/bench/startup-lists.py" use "$work/lists-before" "$work/lists-after")
 counters > "$work/after"
 steal > "$work/steal-after"
 calibrated="$calibrated $(calibrate)"
@@ -190,7 +194,7 @@ if [ "$side" = leap ]; then
   effective_lanes=$(for d in "$project"/.lake/leap/*/lanes; do find "$d" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' | wc -l; done 2>/dev/null | sort -n | tail -1)
 fi
 python3 - "$out" "$side" "$shape" "$revision" "$mathlib" "$status" "$wall" "$work/before" "$work/after" "$calibrated" \
-  "$work/steal-before" "$work/steal-after" "$("$repo/bench/cpu-id.sh")" "$width" "$cpus" "$lanes" "$effective_lanes" "$startup_list" <<'RESULT'
+  "$work/steal-before" "$work/steal-after" "$("$here/bench/cpu-id.sh")" "$width" "$cpus" "$lanes" "$effective_lanes" "$startup_list" <<'RESULT'
 import json, os, sys
 from pathlib import Path
 out, side, shape, revision, mathlib, status, wall, before, after, calibrated, steal_before, steal_after, cpu, width, cpus, lanes, effective_lanes, startup_list = sys.argv[1:]

@@ -794,7 +794,13 @@ theorem unannotates_substBlock_inv {un bin : List (Option U32)} {xs : List U32} 
     ∀ {r : RawTerm}, r.substBlock (xs.map RawTerm.free) d = R →
       ∃ r', Unannotates un bin r r' ∧ q = r'.substBlock (xs.map RawTerm.free) d := by
   induction hU with
-  | refl => exact fun hr => ⟨_, .refl, hr.symm⟩
+  | done hu hb =>
+    intro r hr
+    refine ⟨r, .done ?_ ?_, hr.symm⟩
+    · rintro n us a rfl
+      exact hu n us _ hr.symm
+    · rintro n us x y rfl
+      exact hb n us _ _ hr.symm
   | @unary n us a r' hn _ ih =>
     intro r hr
     cases r with
@@ -946,22 +952,12 @@ theorem fieldPeel_read {L : LogicalWorld} {gs : Option inductive.Gadgets}
 
 #print axioms fieldPeel_read
 
-/-- Stripping gadget annotations twice strips them once. -/
-theorem Unannotates.trans {un bin : List (Option U32)} {a b c : RawTerm} (h₁ : Unannotates un bin a b)
-    (h₂ : Unannotates un bin b c) : Unannotates un bin a c := by
-  induction h₁ with
-  | refl => exact h₂
-  | unary hn _ ih => exact .unary hn (ih h₂)
-  | binary hn _ ih => exact .binary hn (ih h₂)
-
-#print axioms Unannotates.trans
-
 /-- Stripping gadget annotations leaves a term headed by a constant that is no gadget unchanged. -/
 theorem unannotates_spine_head {un bin : List (Option U32)} {r r' : RawTerm} (h : Unannotates un bin r r')
     {n : U32} {us : List U32} (hhead : (RawTerm.spine r).1 = .const n us) (hun : some n ∉ un)
     (hbin : some n ∉ bin) : r' = r := by
   cases h with
-  | refl => rfl
+  | done _ _ => rfl
   | unary hm _ =>
     simp [RawTerm.spine] at hhead
     obtain ⟨rfl, -⟩ := hhead

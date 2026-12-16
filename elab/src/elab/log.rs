@@ -96,6 +96,11 @@ pub(super) struct MessageLog {
     /// Whether the log a task's log started from had errors: they count for `has_errors`, and the task doesn't
     /// report them again (`wrapAsyncAsSnapshot`'s `markAllReported`).
     pub(super) reported_errors: bool,
+    /// Uncaught kernel refusals whose diagnostic was suppressed at reporting time (parse-error
+    /// suppression, caller-set `suppressElabErrors`, or `Lean.logAt` synthetic-sorry suppression).
+    /// Kept separate from `entries` so stock message output stays unchanged while build/LSP still
+    /// see the failure.
+    pub(super) suppressed_kernel_refusals: im::Vector<String>,
 }
 
 #[derive(Default, Clone)]
@@ -106,9 +111,14 @@ struct Entries {
 
 impl MessageLog {
     pub fn len(&self) -> usize { self.entries.as_ref().map_or(0, |log| log.items.len()) }
+    pub(crate) fn own_errors(&self) -> usize { self.entries.as_ref().map_or(0, |log| log.errors) }
     pub(super) fn has_errors(&self) -> bool { self.reported_errors || self.entries.as_ref().is_some_and(|log| log.errors != 0) }
 
     pub fn push(&mut self, message: Message) { self.push_shared(Rc::new(message)); }
+
+    pub(crate) fn push_suppressed_kernel_refusal(&mut self, reason: String) {
+        self.suppressed_kernel_refusals.push_back(reason);
+    }
 
     pub fn push_shared(&mut self, message: Rc<Message>) {
         let log = Rc::make_mut(self.entries.get_or_insert_with(Default::default));
@@ -229,6 +239,8 @@ impl<C: Core> Elab<C> {
         self.throw_msg(data)
     }
 
+    pub(crate) fn own_error_count(&self) -> usize { self.messages.own_errors() }
+
     pub(crate) fn log_at(&mut self, reference: &Syntax, severity: Severity, msg: MessageData) -> R<()> {
         let reference = if reference.head_pos().is_some() { reference } else { self.get_ref() }.clone();
         self.emit_message(&reference, severity, msg, None)
@@ -311,16 +323,50 @@ impl<C: Core> Elab<C> {
             extra_errors.push(format!("exponent warnings: {e:?}"));
         }
         let messages = std::mem::take(&mut self.messages);
-        let out: Vec<Rc<Message>> = messages.iter().filter(|m| !m.reported).cloned().collect();
+        let mut out: Vec<Rc<Message>> = messages.iter().filter(|m| !m.reported).cloned().collect();
+        if !out.iter().any(|m| m.severity == Severity::Error) {
+            for reason in &messages.suppressed_kernel_refusals {
+                out.push(Rc::new(self.plain_error_message(self.get_ref(), reason.clone())));
+            }
+        }
         (out, extra_errors)
     }
 
+    /// Construct a plain-text error message at `reference` without going through the Lean meta layer.
+    fn plain_error_message(&self, reference: &Syntax, text: String) -> Message {
+        let src = self.parser_view.as_ref().map_or("", |v| &v.src);
+        let line_col = |pos: u32| {
+            let pos = pos as usize;
+            let prefix = &src[..src.floor_char_boundary(pos.min(src.len()))];
+            let line = 1 + prefix.bytes().filter(|&b| b == b'\n').count();
+            let column = if pos > src.len() { pos - src.len() } else { prefix.rsplit('\n').next().unwrap_or("").chars().count() };
+            (line, column)
+        };
+        let reference = if reference.head_pos().is_some() { reference } else { self.get_ref() };
+        let start = reference.head_pos().unwrap_or(0);
+        let (line, column) = line_col(start);
+        let end = reference.tail_end().map(line_col);
+        Message {
+            line,
+            column,
+            end,
+            name: None,
+            severity: Severity::Error,
+            silent: false,
+            flags: Default::default(),
+            text: text.into(),
+            lean: None,
+            reported: false,
+        }
+    }
+
     /// Report kernel refusals and return the rendered structured messages for LSP diagnostics.
+    /// Every non-suppressed refusal produces at least one error diagnostic even if structured formatting fails.
     pub(crate) fn report_kernel_refusals_messages(
         &mut self,
         refusals: Vec<crate::kernel::worker::Refusal>,
         consts: &mut Vec<crate::env::Const>,
-    ) -> R<Vec<Rc<Message>>> {
+    ) -> Vec<Rc<Message>> {
         let mut out = Vec::new();
         for r in refusals {
             let name = r.name(self.m.st());
@@ -339,12 +385,16 @@ impl<C: Core> Elab<C> {
             };
             self.render_message_texts();
             let kernel_messages = std::mem::replace(&mut self.messages, outer);
-            logged?;
-            out.extend(kernel_messages.iter().filter(|m| !m.reported).cloned());
+            let produced: Vec<Rc<Message>> = kernel_messages.iter().filter(|m| !m.reported).cloned().collect();
+            let has_error = logged.is_ok() && produced.iter().any(|m| m.severity == Severity::Error);
+            out.extend(produced);
+            if !has_error {
+                out.push(Rc::new(self.plain_error_message(&reference, format!("(kernel) {}", r.message))));
+            }
             let Some(i) = consts.iter().position(|c| c.name == name) else { continue };
             self.refusal_fallback(&r, name, consts, i);
         }
-        Ok(out)
+        out
     }
 
     /// The end of the command: the messages of its snapshot tasks after its own (stock's frontend reports a
@@ -364,6 +414,9 @@ impl<C: Core> Elab<C> {
             errors.push(format!("exponent warnings: {e:?}"));
         }
         let messages = std::mem::take(&mut self.messages);
+        if errors.is_empty() {
+            errors.extend(messages.suppressed_kernel_refusals.iter().cloned());
+        }
         for line in Self::module_lines(&messages) {
             self.module_messages.push(line);
         }
@@ -388,6 +441,11 @@ impl<C: Core> Elab<C> {
         let mut messages = Vec::with_capacity(refusals.len());
         for r in refusals {
             let name = r.name(self.m.st());
+            // Every kernel refusal that reaches this batch reporter counts toward the build's error
+            // list, even when its diagnostic is suppressed at reporting time (parse-error
+            // suppression, caller-set `suppressElabErrors`, or `Lean.logAt` synthetic-sorry
+            // suppression), so a refusal reported here never ends in exit 0 or a published artifact.
+            messages.push(format!("{}: (kernel) {}", self.m.st_ref().names.display(name), r.message));
             let suppressed = self.suppressed_decls.contains(&name);
             if suppressed {
                 // Lean's kernel error went to a log that discards it; the declaration still falls back.
@@ -405,11 +463,6 @@ impl<C: Core> Elab<C> {
             self.render_message_texts();
             let kernel_messages = std::mem::replace(&mut self.messages, outer);
             logged?;
-            // `Lean.logAt` suppresses an error whose terms contain synthetic sorry. Its checked fallback
-            // still goes into the module, even when no error reaches the log.
-            if kernel_messages.iter().any(|m| m.severity == Severity::Error) || r.fallback == crate::kernel::worker::Fallback::None {
-                messages.push(format!("{}: (kernel) {}", self.m.st_ref().names.display(name), r.message));
-            }
             self.module_messages.insert_at_kernel_mark(Self::module_lines(&kernel_messages));
             let Some(i) = consts.iter().position(|c| c.name == name) else { continue };
             self.refusal_fallback(&r, name, consts, i);
@@ -427,14 +480,36 @@ impl<C: Core> Elab<C> {
             return Ok(());
         }
         let refusals = self.m.kernel_refusals_of(&names)?;
+        self.report_command_kernel_refusal_list(refusals)
+    }
+
+    /// Log and apply fallbacks for a command's drained kernel refusals. If a non-suppressed refusal
+    /// produces no error in this command's own log (e.g. `Lean.logAt` suppressed a synthetic-sorry
+    /// message or structured formatting failed) and no earlier error was logged in this command,
+    /// emit a plain `(kernel)` error. Whenever reporting a refusal adds no error to this command's
+    /// log (for instance under parse-error suppression or caller-set `suppressElabErrors`), record
+    /// it in `suppressed_kernel_refusals` so diagnostic suppression at reporting time does not end
+    /// in exit 0 or a published artifact. Restoring the message log after the error was logged
+    /// (as `#guard_msgs` does when asserting a refusal) leaves it out of
+    /// `suppressed_kernel_refusals`, while `#print axioms` still shows the fallback axiom.
+    fn report_command_kernel_refusal_list(&mut self, refusals: Vec<crate::kernel::worker::Refusal>) -> R<()> {
         for r in refusals {
             let name = r.name(self.m.st());
+            let before_errors = self.messages.own_errors();
             if !self.suppressed_decls.contains(&name) {
                 let reference = self.decl_refs.get(&name).cloned().unwrap_or_else(|| self.get_ref().clone());
-                match &r.report {
-                    Some(rep) => super::lean_meta::log_kernel_refusal(self, &reference, rep)?,
-                    None => self.log_at(&reference, Severity::Error, format!("(kernel) {}", r.message).into())?,
+                let had_own_error = before_errors > 0;
+                let logged = match &r.report {
+                    Some(rep) => super::lean_meta::log_kernel_refusal(self, &reference, rep),
+                    None => self.log_at(&reference, Severity::Error, format!("(kernel) {}", r.message).into()),
+                };
+                if logged.is_err() || (!had_own_error && self.messages.own_errors() == 0) {
+                    self.log_at(&reference, Severity::Error, format!("(kernel) {}", r.message).into())?;
                 }
+            }
+            if self.messages.own_errors() == before_errors {
+                let summary = format!("{}: (kernel) {}", self.m.st_ref().names.display(name), r.message);
+                self.messages.push_suppressed_kernel_refusal(summary);
             }
             let mut consts = std::mem::take(&mut self.effects.consts);
             if let Some(i) = consts.iter().position(|c| c.name == name) {
@@ -592,6 +667,113 @@ mod tests {
         assert!(!el.suppressed_decls.contains(&loud));
         assert_eq!(el.decl_refs[&quiet].head_pos(), Some(1));
         assert_eq!(el.decl_refs[&loud].head_pos(), Some(1));
+    }
+
+    #[test]
+    fn lsp_kernel_refusal_emits_error_and_runs_fallback_when_formatting_fails() {
+        use crate::kernel::{report::{Exception, Report}, worker::{Fallback, Refusal, wire_name}};
+        use crate::syntax::{Info, Node};
+        let mut el = elab();
+        let prop = el.m.st.prop();
+        let at = Syntax::with_info(Node::Atom("theorem".into()), Info::Synth { pos: 4, end: 11, canonical: true });
+        let first = el.m.st.names.of("bad1");
+        let second = el.m.st.names.of("bad2");
+        el.decl_refs.insert(first, at.clone());
+        el.decl_refs.insert(second, at);
+        let mut consts = vec![
+            crate::env::Const { name: first, lparams: Vec::new(), ty: prop, kind: crate::env::Kind::Axiom, unsafe_: false },
+            crate::env::Const { name: second, lparams: Vec::new(), ty: prop, kind: crate::env::Kind::Axiom, unsafe_: false },
+        ];
+        // `elab()` has no meta layer, so structured `log_kernel_refusal` returns `Err`.
+        let report = Report {
+            names: Vec::new(),
+            levels: Vec::new(),
+            terms: Vec::new(),
+            locals: Vec::new(),
+            bound: 0,
+            provisional: Vec::new(),
+            exception: Exception::Other("type mismatch".into()),
+        };
+        let refusals = vec![
+            Refusal {
+                name: wire_name(&el.m.st.names, first),
+                message: "type mismatch".into(),
+                report: Some(report),
+                fallback: Fallback::None,
+            },
+            Refusal {
+                name: wire_name(&el.m.st.names, second),
+                message: "unknown constant".into(),
+                report: None,
+                fallback: Fallback::None,
+            },
+        ];
+        let msgs = el.report_kernel_refusals_messages(refusals, &mut consts);
+        assert_eq!(msgs.len(), 2, "both refusals must produce diagnostics");
+        assert!(msgs.iter().all(|m| m.severity == Severity::Error));
+        assert_eq!(msgs[0].text(), "(kernel) type mismatch");
+        assert_eq!(msgs[1].text(), "(kernel) unknown constant");
+        assert!(consts.is_empty(), "refusal_fallback must still drop refused constants");
+    }
+
+    #[test]
+    fn report_kernel_refusals_counts_suppressed_refusals() {
+        use crate::kernel::worker::{Fallback, Refusal, wire_name};
+        let mut el = elab();
+        let prop = el.m.st.prop();
+        let a = el.m.st.names.of("suppressed_at_type");
+        let b = el.m.st.names.of("suppressed_sorry");
+        el.suppressed_decls.insert(a);
+        el.suppressed_decls.insert(b);
+        let mut consts = vec![
+            crate::env::Const { name: a, lparams: Vec::new(), ty: prop, kind: crate::env::Kind::Thm { value: prop.into(), all: crate::env::Block::Alone }, unsafe_: false },
+            crate::env::Const { name: b, lparams: Vec::new(), ty: prop, kind: crate::env::Kind::Thm { value: prop.into(), all: crate::env::Block::Alone }, unsafe_: false },
+        ];
+        let refusals = vec![
+            Refusal { name: wire_name(&el.m.st.names, a), message: "type mismatch".into(), report: None, fallback: Fallback::AtType },
+            Refusal { name: wire_name(&el.m.st.names, b), message: "bad theorem".into(), report: None, fallback: Fallback::Sorry },
+        ];
+        let errs = el.report_kernel_refusals(refusals, &mut consts).unwrap();
+        assert_eq!(errs.len(), 2, "every refusal must enter the driver's error list");
+        assert!(errs[0].contains("suppressed_at_type") && errs[0].contains("type mismatch"));
+        assert!(errs[1].contains("suppressed_sorry") && errs[1].contains("bad theorem"));
+        assert!(el.take_module_messages().is_empty(), "suppressed diagnostics stay out of module_messages");
+        assert!(matches!(consts[0].kind, crate::env::Kind::Axiom));
+        assert!(matches!(consts[1].kind, crate::env::Kind::Axiom));
+    }
+
+    #[test]
+    fn report_command_kernel_refusals_logs_error_despite_inherited_reported_errors() {
+        use crate::kernel::{report::{Exception, Report}, worker::{Fallback, Refusal, wire_name}};
+        use crate::syntax::{Info, Node};
+        let mut el = elab();
+        let prop = el.m.st.prop();
+        let at = Syntax::with_info(Node::Atom("theorem".into()), Info::Synth { pos: 2, end: 9, canonical: true });
+        let n = el.m.st.names.of("cmd_bad");
+        el.decl_refs.insert(n, at);
+        el.effects.consts.push(crate::env::Const { name: n, lparams: Vec::new(), ty: prop, kind: crate::env::Kind::Thm { value: prop.into(), all: crate::env::Block::Alone }, unsafe_: false });
+        // Inherited `reported_errors` from an outer task must not hide a refusal in this command's own log.
+        el.messages.reported_errors = true;
+        let report = Report {
+            names: Vec::new(),
+            levels: Vec::new(),
+            terms: Vec::new(),
+            locals: Vec::new(),
+            bound: 0,
+            provisional: Vec::new(),
+            exception: Exception::Other("type mismatch".into()),
+        };
+        let refusals = vec![Refusal {
+            name: wire_name(&el.m.st.names, n),
+            message: "type mismatch".into(),
+            report: Some(report),
+            fallback: Fallback::AtType,
+        }];
+        el.report_command_kernel_refusal_list(refusals).unwrap();
+        assert_eq!(el.messages.own_errors(), 1, "forwarded command refusal must log an error in its own log");
+        let logged: Vec<_> = el.messages.iter().collect();
+        assert_eq!(logged[0].text(), "(kernel) type mismatch");
+        assert!(matches!(el.effects.consts[0].kind, crate::env::Kind::Axiom));
     }
 
 }

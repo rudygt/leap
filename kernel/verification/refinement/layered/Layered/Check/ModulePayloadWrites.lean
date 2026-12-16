@@ -1,6 +1,5 @@
 import Layered.Check.ModuleDeclarationReads
 import Layered.Check.ModuleDirectoryWrites
-import Layered.Check.ModulePacked
 import Layered.Check.ModuleWriterFields
 import Layered.Check.ModuleTableWrites
 
@@ -1074,33 +1073,6 @@ theorem BlockWrites.payload_at {H : Type} {inst : parse.artifact.SectionHasher H
       obtain ⟨_, _, _, fields⟩ := write_block_members wrote
       exact fields.payload_at (by simpa only [alloc.vec.Vec.deref, Slice.from_val] using memberAt)
     | succ i => exact ih blockAt
-
-/-- A published declaration slot joins the source block member, the writer's
-actual payload call and the key and member address in the packed section entry. -/
-theorem WriterBinds.payload_member_at {H : Type} {inst : parse.artifact.SectionHasher H}
-    {hasher : H} {before after : parse.Input} {cp : parse.artifact.ModuleCheckpoint}
-    {arg : parse.artifact.Module} {tag : parse.artifact.manifest.Provenance}
-    {product : parse.artifact.Section} (call : WriterBinds inst hasher before after cp arg tag product)
-    {index : Usize} {key : U32} (keyAt : call.rows.declarations.val[index.val]? = some key) :
-    ∃ (blockIndex memberIndex : Nat) (members : alloc.vec.Vec U32) (addr : BlockAddress)
-      (row : env.Decl) (input output : Encoder) (writer tail : Writer),
-      call.blocks.val[blockIndex]? = some members ∧ members.val[memberIndex]? = some key ∧
-      index.val = ((call.blocks.val.take blockIndex).map (fun b => b.val.length)).sum + memberIndex ∧
-      call.addresses.val[index.val]? = some addr ∧ addr.2.val = memberIndex ∧
-      call.publish.packed.get .Declarations index = Result.ok (some key) ∧
-      call.publish.packed.address index = Result.ok (some addr) ∧
-      env.Environment.get call.closed.env key = Result.ok (.Ok row) ∧
-      parse.artifact.decls.write_decl input writer row = Result.ok (.Ok (), output, tail) := by
-  obtain ⟨blockIndex, memberIndex, members, addr, blockAt, memberAt, flattened, addressAt, ordinal⟩ :=
-    call.member_at keyAt
-  obtain ⟨_, _, assembly⟩ := call.section_assembly
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, writes, _, _⟩ := assembly
-  have blockAt' : call.blocks.deref.val[blockIndex]? = some members := by
-    simpa only [alloc.vec.Vec.deref, Slice.from_val] using blockAt
-  obtain ⟨row, input, output, writer, tail, found, text⟩ := writes.payload_at blockAt' memberAt
-  obtain ⟨packedKey, packedAddress, _⟩ := call.publish.packed_member_at keyAt addressAt
-  exact ⟨blockIndex, memberIndex, members, addr, row, input, output, writer, tail, blockAt, memberAt,
-    flattened, addressAt, ordinal, packedKey, packedAddress, found, text⟩
 
 /-- An emitted payload is bound to the committed row and its exact write. -/
 def PayloadSourceAt (input : parse.Input) (key : U32) (record : PayloadRec) : Prop :=

@@ -344,7 +344,8 @@ private theorem pop_none {α : Type} {v v' : alloc.vec.Vec α}
     (h : alloc.vec.Vec.pop alloc.alloc.Global v = .ok (none, v')) : v.val = [] := by
   simpa only [List.getLast?_eq_none_iff] using (vec_pop_last h).2.symm
 
-private theorem pop_some {α : Type} {v v' : alloc.vec.Vec α} {x : α}
+/-- When `Vec::pop` returns `some x`, the original vector equals the remaining vector followed by `[x]`. -/
+theorem pop_some {α : Type} {v v' : alloc.vec.Vec α} {x : α}
     (h : alloc.vec.Vec.pop alloc.alloc.Global v = .ok (some x, v')) : v.val = v'.val ++ [x] := by
   obtain ⟨rest, hl⟩ := vec_pop_last h
   rw [rest]

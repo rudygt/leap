@@ -5924,3 +5924,16 @@ impl Signature for FoldConstsResult {
     fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), args.get(2), args.get(3), ) }
 }
 
+/// `Lean.Expr.getUsedConstants : Lean.Expr → Array Lean.Name`
+pub enum ExprUsedConstants {}
+
+impl ParamAt<0> for ExprUsedConstants { type T = Expr; }
+impl Signature for ExprUsedConstants {
+    const NAME: &'static str = "Lean.Expr.getUsedConstants";
+    const SIG: &'static Sig = &Sig { params: &[<Obj<Expr> as Param>::PASS], result: <Obj<Array<Name>> as Give>::PASS };
+    type Params<'a> = (Obj<Expr>, );
+    type Result = Obj<Array<Name>>;
+    #[inline(always)]
+    fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), ) }
+}
+

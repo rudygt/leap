@@ -86,11 +86,12 @@ theorem leaf_cell {L : verified_arena.Arena level_ast.Univ} {S : scope_backend.S
     {kind : scope_backend.PackedKind} {leaf : Bool} {raw : RawTerm} (hl : raw.looseBound = 0)
     (ho : ∀ i, ¬ raw.Occurs i) (hf : raw.freeBound = 0)
     (hpoly : leaf = false → raw.LevelsOK (LevelClosedA (arenaCell L)))
-    (hunary : (kind = .Bound ∨ kind = .Free ∨ kind = .Sort ∨ kind = .Nat ∨ kind = .Str) → b = 0#u32) :
+    (hunary : (kind = .Bound ∨ kind = .Free ∨ kind = .Sort ∨ kind = .Nat ∨ kind = .Str) → b = 0#u32)
+    (hconst : ∀ n, raw = .const n [] → b = 0#u32) :
     CellMetaOK L S e ⟨a, b, 0#u32, kind, core.convert.num.FromU8Bool.from leaf, 0#u16⟩ raw := by
   obtain ⟨hlt, hv⟩ := inlineFree_bool a b 0#u32 kind 0#u16 leaf
   exact cellMeta_closed hl ho (fun _ => by rw [hv, hf]) (fun hns => absurd hlt hns)
-    (fun hz => hpoly (bool_flag_zero hz)) hunary
+    (fun hz => hpoly (bool_flag_zero hz)) hunary hconst
 
 /-- A `Bound` cell below index 31, with the inline mask `1 << i`. -/
 theorem bound_short_cell {L : verified_arena.Arena level_ast.Univ} {S : scope_backend.Storage} {e i : U32}
@@ -108,7 +109,7 @@ theorem bound_short_cell {L : verified_arena.Arena level_ast.Univ} {S : scope_ba
     rw [hu]; exact Nat.pow_lt_pow_right (by omega) hi
   refine ⟨fun _ => by rw [hv]; rfl, fun hns => absurd hlt hns, fun _ => by rw [hr]; rfl,
     fun hm => absurd hm hne, fun _ => .inr (.inl ⟨and_wide_zero hpow, fun _ k => ?_⟩),
-    fun _ => trivial, fun _ => rfl⟩
+    fun _ => trivial, fun _ => rfl, fun _ h => nomatch h⟩
   rw [core.convert.num.FromU64U32.from_val_eq, hu, bits_two_pow i.val (by omega) k]
   rfl
 
@@ -124,7 +125,7 @@ theorem bound_all_cell {L : verified_arena.Arena level_ast.Univ} {S : scope_back
   have hne : UScalar.cast .U16 (U32.wrapping_add i 1#u32) ≠ core.num.U16.MAX :=
     u16_ne_max_of_lt (by rw [hr]; omega)
   exact ⟨fun _ => by rw [hv]; rfl, fun hns => absurd hlt hns, fun _ => by rw [hr]; rfl,
-    fun hm => absurd hm hne, fun _ => .inl rfl, fun _ => trivial, fun _ => rfl⟩
+    fun hm => absurd hm hne, fun _ => .inl rfl, fun _ => trivial, fun _ => rfl, fun _ h => nomatch h⟩
 
 /-- A `Bound` cell for an index in `31..64`, with its mask `1 << i` in a wide slot. -/
 theorem bound_wide_cell {L : verified_arena.Arena level_ast.Univ} {S : scope_backend.Storage} {e i v : U32}
@@ -152,7 +153,7 @@ theorem bound_wide_cell {L : verified_arena.Arena level_ast.Univ} {S : scope_bac
     rw [hsv]; exact Nat.pow_le_pow_right (by omega) hi
   refine ⟨fun _ => by rw [hfv]; rfl, fun hns => absurd hlt hns, fun _ => by rw [hr]; rfl,
     fun hm => absurd hm hne, fun _ => .inr (.inr ⟨hw, hna, _, by rw [hl]; exact hcell, hge31, hnall,
-      fun _ k => ?_⟩), fun _ => trivial, fun _ => rfl⟩
+      fun _ k => ?_⟩), fun _ => trivial, fun _ => rfl, fun _ h => nomatch h⟩
   rw [hsv, bits_two_pow i.val hi64 k]
   rfl
 
@@ -355,7 +356,8 @@ theorem binary_cell_meta {L : verified_arena.Arena level_ast.Univ} {s S : scope_
         flags = UScalar.wrapping_shl_UScalar scope_backend.FREE_SAT scope_backend.FREE_SHIFT |||
           ((pa.flags ||| pb.flags) &&& 1#u8) ∧
         ∃ free : U32, tailBound S i.val = some free ∧ free.val = max ra.freeBound rb.freeBound))
-    (hunary : (kind = .Bound ∨ kind = .Free ∨ kind = .Sort ∨ kind = .Nat ∨ kind = .Str) → b = 0#u32) :
+    (hunary : (kind = .Bound ∨ kind = .Free ∨ kind = .Sort ∨ kind = .Nat ∨ kind = .Str) → b = 0#u32)
+    (hconst : ∀ n, raw = .const n [] → b = 0#u32) :
     CellMetaOK L S i ⟨a, b, u, kind, flags, core.cmp.impls.OrdU16.max pa.rng
       (core.num.U16.saturating_sub pb.rng (core.convert.num.FromU16Bool.from binder))⟩ raw := by
   have hpa : pa.rng.val < 65535 := by
@@ -374,7 +376,7 @@ theorem binary_cell_meta {L : verified_arena.Arena level_ast.Univ} {s S : scope_
   have hne : core.cmp.impls.OrdU16.max pa.rng (core.num.U16.saturating_sub pb.rng
       (core.convert.num.FromU16Bool.from binder)) ≠ core.num.U16.MAX :=
     u16_ne_max_of_lt (by rw [hrng]; omega)
-  refine ⟨fun hlt => ?_, fun hns => ?_, fun _ => ?_, fun hm => absurd hm hne, fun _ => hmask, fun hz => ?_, hunary⟩
+  refine ⟨fun hlt => ?_, fun hns => ?_, fun _ => ?_, fun hm => absurd hm hne, fun _ => hmask, fun hz => ?_, hunary, hconst⟩
   · rcases hflags with ⟨hfa, hfb, rfl⟩ | ⟨-, rfl, -⟩
     · rw [lt_free_sat_iff] at hfa hfb
       obtain ⟨k1, -⟩ := flags_inline (f := pa.flags ||| pb.flags) (x := core.cmp.impls.OrdU8.max
@@ -520,6 +522,7 @@ theorem binWide_meta {L : verified_arena.Arena level_ast.Univ} {s s' : scope_bac
     (hp : ra.LevelsOK (LevelClosedA (arenaCell L)) → rb.LevelsOK (LevelClosedA (arenaCell L)) →
       raw.LevelsOK (LevelClosedA (arenaCell L)))
     (hunary : (kind = .Bound ∨ kind = .Free ∨ kind = .Sort ∨ kind = .Nat ∨ kind = .Str) → b = 0#u32)
+    (hconst : ∀ n, raw = .const n [] → b = 0#u32)
     (hra'' : pa.rng ≠ core.num.U16.MAX) (hrb'' : pb.rng ≠ core.num.U16.MAX)
     (hcomb : MaskP (ma ||| mb1) raw.Occurs) (hge31' : 2 ^ 31 ≤ (ma ||| mb1).val)
     (hnall : ¬ma ||| mb1 = scope_backend.ALL_VARIABLES)
@@ -580,7 +583,7 @@ theorem binWide_meta {L : verified_arena.Arena level_ast.Univ} {s s' : scope_bac
           rw [hidx, hc2] at hpc
           cases hpc
           exact binary_cell_meta cma cmb hra'' hrb'' (hmaskW _ rfl) hl hf hp
-            (.inl ⟨hfa, hfb, rfl⟩) hunary
+            (.inl ⟨hfa, hfb, rfl⟩) hunary hconst
         · cases Result.ok_injective hs4'
       · cases Result.ok_injective hs4'
     | inl _ =>
@@ -624,7 +627,7 @@ theorem binWide_meta {L : verified_arena.Arena level_ast.Univ} {s s' : scope_bac
         rw [hidx, hc2] at hpc
         cases hpc
         exact binary_cell_meta cma cmb hra'' hrb'' (hmaskW _ hw1) hl hf hp
-          (.inr ⟨hsat, rfl, _, htb, by rw [hmax, hfav, hfrb]⟩) hunary
+          (.inr ⟨hsat, rfl, _, htb, by rw [hmax, hfav, hfrb]⟩) hunary hconst
       split at hs13
       · rename_i hfb
         obtain ⟨a2, ha2, hs14⟩ := bind_eq_ok hs13
@@ -721,6 +724,7 @@ theorem binMask_meta_inr {L : verified_arena.Arena level_ast.Univ} {s s' : scope
     (hp : ra.LevelsOK (LevelClosedA (arenaCell L)) → rb.LevelsOK (LevelClosedA (arenaCell L)) →
       raw.LevelsOK (LevelClosedA (arenaCell L)))
     (hunary : (kind = .Bound ∨ kind = .Free ∨ kind = .Sort ∨ kind = .Nat ∨ kind = .Str) → b = 0#u32)
+    (hconst : ∀ n, raw = .const n [] → b = 0#u32)
     (hra'' : pa.rng ≠ core.num.U16.MAX) (hrb'' : pb.rng ≠ core.num.U16.MAX)
     (hpau : ¬pa.u = scope_backend.U_ALL) (hpbu : ¬pb.u = scope_backend.U_ALL)
     (hs1 : binMask s kind binder a b pa pb = ok (.inr (some (some i), s'))) :
@@ -757,7 +761,7 @@ theorem binMask_meta_inr {L : verified_arena.Arena level_ast.Univ} {s s' : scope
       | inr w => cases Result.ok_injective hs6
       | inl _ =>
       simp only at hs6
-      exact binWide_meta hwf hbase cma cmb hl hf hp hunary hra'' hrb'' hcomb hge31' hnall hs6
+      exact binWide_meta hwf hbase cma cmb hl hf hp hunary hconst hra'' hrb'' hcomb hge31' hnall hs6
 
 
 /-- A narrow cell planned by `push_binary_inline` reuses its children's cells and encodes the mask. -/
@@ -820,6 +824,7 @@ theorem binPlan_meta_inr {L : verified_arena.Arena level_ast.Univ} {s s' : scope
     (hp : ra.LevelsOK (LevelClosedA (arenaCell L)) → rb.LevelsOK (LevelClosedA (arenaCell L)) →
       raw.LevelsOK (LevelClosedA (arenaCell L)))
     (hunary : (kind = .Bound ∨ kind = .Free ∨ kind = .Sort ∨ kind = .Nat ∨ kind = .Str) → b = 0#u32)
+    (hconst : ∀ n, raw = .const n [] → b = 0#u32)
     (hst : binPlan s kind binder a b pa pb ((pa.u ||| pb.u) &&& 2147483648#u32) =
       ok (.inr (some (some i), s'))) :
     TailKept s s' ∧ ∀ p, arenaCell s'.packed i.val = some p → CellMetaOK L s' i p raw := by
@@ -849,7 +854,7 @@ theorem binPlan_meta_inr {L : verified_arena.Arena level_ast.Univ} {s s' : scope
           split at hs1
           · cases Result.ok_injective hs1
           · rename_i hpbu
-            exact binMask_meta_inr hwf hbase cma cmb hl ho hf hp hunary hra'' hrb'' hpau hpbu hs1
+            exact binMask_meta_inr hwf hbase cma cmb hl ho hf hp hunary hconst hra'' hrb'' hpau hpbu hs1
       · rw [ite_eq_right hrb'] at hst
         cases Result.ok_injective hst
     · rw [ite_eq_right hra'] at hst
@@ -866,6 +871,7 @@ theorem binCommit_meta {L : verified_arena.Arena level_ast.Univ} {s s' : scope_b
     (hp : ra.LevelsOK (LevelClosedA (arenaCell L)) → rb.LevelsOK (LevelClosedA (arenaCell L)) →
       raw.LevelsOK (LevelClosedA (arenaCell L)))
     (hunary : (kind = .Bound ∨ kind = .Free ∨ kind = .Sort ∨ kind = .Nat ∨ kind = .Str) → b = 0#u32)
+    (hconst : ∀ n, raw = .const n [] → b = 0#u32)
     (hra' : pa.rng ≠ core.num.U16.MAX) (hrb' : pb.rng ≠ core.num.U16.MAX) (hmask : MaskEnc s u raw)
     (h3 : binCommit s kind binder a b (pa, pb, u) = ok (some (some i), s')) :
     TailKept s s' ∧ ∀ p, arenaCell s'.packed i.val = some p → CellMetaOK L s' i p raw := by
@@ -903,7 +909,7 @@ theorem binCommit_meta {L : verified_arena.Arena level_ast.Univ} {s s' : scope_b
         change arenaCell a1 _ = some p at hpc
         rw [hidx, hc1] at hpc
         cases hpc
-        exact binary_cell_meta cma cmb hra' hrb' hmask hl hf hp (.inl ⟨hfa, hfb, rfl⟩) hunary
+        exact binary_cell_meta cma cmb hra' hrb' hmask hl hf hp (.inl ⟨hfa, hfb, rfl⟩) hunary hconst
       · cases Result.ok_injective hs1
     · cases Result.ok_injective hs1
   | inl poly1 =>
@@ -952,7 +958,7 @@ theorem binCommit_meta {L : verified_arena.Arena level_ast.Univ} {s s' : scope_b
       rw [hidx, hc1] at hpc
       cases hpc
       exact binary_cell_meta cma cmb hra' hrb' (hmask.mono (by rw [hw1]; exact ArenaExtends.refl _)) hl hf hp
-        (.inr ⟨hsat, rfl, _, htb, by rw [hmax, hfav, hfrb]⟩) hunary
+        (.inr ⟨hsat, rfl, _, htb, by rw [hmax, hfav, hfrb]⟩) hunary hconst
     split at h7
     · rename_i hfb
       obtain ⟨a1, ha1, h8⟩ := bind_eq_ok h7
@@ -983,6 +989,7 @@ theorem push_binary_inline_meta {L : verified_arena.Arena level_ast.Univ}
     (hp : ra.LevelsOK (LevelClosedA (arenaCell L)) → rb.LevelsOK (LevelClosedA (arenaCell L)) →
       raw.LevelsOK (LevelClosedA (arenaCell L)))
     (hunary : (kind = .Bound ∨ kind = .Free ∨ kind = .Sort ∨ kind = .Nat ∨ kind = .Str) → b = 0#u32)
+    (hconst : ∀ n, raw = .const n [] → b = 0#u32)
     (h : scope_backend.Storage.push_binary_inline s kind binder a b = ok (some (some i), s')) :
     TailKept s s' ∧ ∀ p, arenaCell s'.packed i.val = some p → CellMetaOK L s' i p raw := by
   have hwf := hok.store
@@ -1001,9 +1008,9 @@ theorem push_binary_inline_meta {L : verified_arena.Arena level_ast.Univ}
   obtain ⟨st, hst, h3⟩ := bind_eq_ok h2
   rcases st with ⟨pn, pn1, u⟩ | q
   · obtain ⟨rfl, rfl, hra', hrb', hmask⟩ := binPlan_meta_inl cma cmb ho hst
-    exact binCommit_meta hwf hbase cma cmb hl hf hp hunary hra' hrb' hmask h3
+    exact binCommit_meta hwf hbase cma cmb hl hf hp hunary hconst hra' hrb' hmask h3
   · cases Result.ok_injective h3
-    exact binPlan_meta_inr hwf hbase cma cmb hl ho hf hp hunary hst
+    exact binPlan_meta_inr hwf hbase cma cmb hl ho hf hp hunary hconst hst
 
 theorem inlineFree_le (p : scope_backend.PackedNode) : (inlineFree p).val ≤ 127 := by
   unfold inlineFree
@@ -1055,7 +1062,7 @@ theorem let_cell_meta {L : verified_arena.Arena level_ast.Univ} {s S : scope_bac
     simp only [RawTerm.freeBound]; omega
   have hlb : (RawTerm.letE rt rv rb).looseBound = max rt.looseBound (max rv.looseBound (rb.looseBound - 1)) := rfl
   refine ⟨fun hlt' => ?_, fun hns => ?_, fun _ => ?_, fun hm => absurd hm hne, fun _ => hmask, fun hz => ?_,
-    fun hk => by rcases hk with hk | hk | hk | hk | hk <;> cases hk⟩
+    (fun hk => by rcases hk with hk | hk | hk | hk | hk <;> cases hk), fun _ h => nomatch h⟩
   · rcases hflags with ⟨hft, hfv, hfb', rfl⟩ | ⟨-, rfl, -⟩
     · rw [lt_free_sat_iff] at hft hfv hfb'
       obtain ⟨k1, -⟩ := flags_inline (f := pt.flags ||| pv.flags ||| pb.flags) (x := core.cmp.impls.OrdU8.max
@@ -1100,7 +1107,8 @@ theorem proj_cell_meta {L : verified_arena.Arena level_ast.Univ} {s S : scope_ba
       f.val = rs.freeBound ∧ 127 ≤ f.val) :
     CellMetaOK L S i { ps with a := a, b := b, kind := .Proj } (.proj n k rs) := by
   refine ⟨fun hlt => cms.freeInline hlt, fun hns => ?_, fun _ => cms.short hr, fun hm => absurd hm hr,
-    fun _ => ?_, fun hz => cms.poly hz, fun hk => by rcases hk with hk | hk | hk | hk | hk <;> cases hk⟩
+    fun _ => ?_, fun hz => cms.poly hz, (fun hk => by rcases hk with hk | hk | hk | hk | hk <;> cases hk),
+    fun _ h => nomatch h⟩
   · obtain ⟨f, htb, hfv, h127⟩ := hsat hns
     exact ⟨f, free_slow_of_tail htb, hfv, h127⟩
   · rcases hu with hz | hall
@@ -1127,10 +1135,11 @@ theorem u16_max_minus_one_val :
 theorem cellMeta_closed0 {L : verified_arena.Arena level_ast.Univ} {S : scope_backend.Storage} {e a b : U32}
     {kind : scope_backend.PackedKind} {r : RawTerm} (hl : r.looseBound = 0) (ho : ∀ k, ¬ r.Occurs k)
     (hf : r.freeBound = 0) (hlv : r.LevelsOK (LevelClosedA (arenaCell L)))
-    (hun : (kind = .Bound ∨ kind = .Free ∨ kind = .Sort ∨ kind = .Nat ∨ kind = .Str) → b = 0#u32) :
+    (hun : (kind = .Bound ∨ kind = .Free ∨ kind = .Sort ∨ kind = .Nat ∨ kind = .Str) → b = 0#u32)
+    (hconst : ∀ n, r = .const n [] → b = 0#u32) :
     CellMetaOK L S e ⟨a, b, 0#u32, kind, 0#u8, 0#u16⟩ r := by
   obtain ⟨hlt, hv⟩ := inlineFree_zero _ _ 0#u32 _ 0#u16
-  exact cellMeta_closed hl ho (fun _ => by rw [hv, hf]) (fun hns => absurd hlt hns) (fun _ => hlv) hun
+  exact cellMeta_closed hl ho (fun _ => by rw [hv, hf]) (fun hns => absurd hlt hns) (fun _ => hlv) hun hconst
 
 /-- The cell `try_push_inline` plans for a bound variable has exact metadata. -/
 theorem tryBound_cell {L : verified_arena.Arena level_ast.Univ} {s : scope_backend.Storage} {j : U32} {pn : scope_backend.PackedNode} {e : U32} {raw : RawTerm}
@@ -1176,7 +1185,7 @@ theorem trySort_cell {L : verified_arena.Arena level_ast.Univ} {s : scope_backen
   subst hr
   simp only [lift, bind_ok] at hst
   cases Result.ok_injective hst
-  exact leaf_cell rfl (fun _ h => h) rfl (fun hl => hleaf hl) (fun _ => rfl)
+  exact leaf_cell rfl (fun _ h => h) rfl (fun hl => hleaf hl) (fun _ => rfl) (fun _ h => nomatch h)
 
 /-- The cell `try_push_inline` plans for a constant has exact metadata. -/
 theorem tryConst_cell {L : verified_arena.Arena level_ast.Univ} {s : scope_backend.Storage} {leaf : Bool} {n : U32} {us : expr_ast.universe_args.UniverseArgs} {pn : scope_backend.PackedNode} {e : U32} {raw : RawTerm}
@@ -1187,16 +1196,28 @@ theorem tryConst_cell {L : verified_arena.Arena level_ast.Univ} {s : scope_backe
   unfold tryConst at hst
   simp only [RawOfNode] at hr
   subst hr
-  obtain ⟨sl, -, hst1⟩ := bind_eq_ok hst
-  obtain ⟨emp, -, hst2⟩ := bind_eq_ok hst1
-  obtain ⟨s1, -, hst3⟩ := bind_eq_ok hst2
+  obtain ⟨sl, hsl, hst1⟩ := bind_eq_ok hst
+  obtain ⟨emp, hemp, hst2⟩ := bind_eq_ok hst1
+  obtain ⟨s1, hs1, hst3⟩ := bind_eq_ok hst2
   cases s1 with
   | inr q => cases Result.ok_injective hst3
   | inl b1 =>
     simp only [lift, bind_ok] at hst3
     cases Result.ok_injective hst3
+    have hconst : ∀ n', RawTerm.const n (UniverseArgs.toList us) = .const n' [] → b1 = 0#u32 := by
+      intro n' hraw
+      have hnil : UniverseArgs.toList us = [] := (RawTerm.const.inj hraw).2
+      have hslv := as_slice_val hsl
+      simp only [core.slice.Slice.is_empty] at hemp
+      cases Result.ok_injective hemp
+      have hz : sl.length = 0 := by
+        change sl.val.length = 0
+        rw [hslv, hnil]; rfl
+      simp only [hz, decide_true, ↓reduceIte] at hs1
+      cases Result.ok_injective hs1
+      rfl
     exact leaf_cell rfl (fun _ h => h) rfl (fun hl => hleaf hl)
-      (fun hk => by rcases hk with hk | hk | hk | hk | hk <;> cases hk)
+      (fun hk => by rcases hk with hk | hk | hk | hk | hk <;> cases hk) hconst
 
 /-- The final commit of `try_push_inline` writes the planned cell, which has exact metadata. -/
 theorem tryCommit_meta {L : verified_arena.Arena level_ast.Univ} {s s' : scope_backend.Storage} {pn : scope_backend.PackedNode} {i : U32} {raw : RawTerm}
@@ -1336,7 +1357,7 @@ theorem tryNat_meta {L : verified_arena.Arena level_ast.Univ} {s s' : scope_back
   change arenaCell a1 _ = some p at hpc
   rw [hidx, hc1] at hpc
   cases hpc
-  exact cellMeta_closed0 rfl (fun _ h => h) rfl trivial (fun _ => rfl)
+  exact cellMeta_closed0 rfl (fun _ h => h) rfl trivial (fun _ => rfl) (fun _ h => nomatch h)
 
 /-- A cell `try_push_inline` commits for a string has exact metadata. -/
 theorem tryStr_meta {L : verified_arena.Arena level_ast.Univ} {s s' : scope_backend.Storage} {v : alloc.sync.Arc String} {i : U32} {raw : RawTerm}
@@ -1375,7 +1396,7 @@ theorem tryStr_meta {L : verified_arena.Arena level_ast.Univ} {s s' : scope_back
   change arenaCell a1 _ = some p at hpc
   rw [hidx, hc1] at hpc
   cases hpc
-  exact cellMeta_closed0 rfl (fun _ h => h) rfl trivial (fun _ => rfl)
+  exact cellMeta_closed0 rfl (fun _ h => h) rfl trivial (fun _ => rfl) (fun _ h => nomatch h)
 
 /-- A cell `try_push_inline` commits for a projection has exact metadata. -/
 theorem tryProj_meta {L : verified_arena.Arena level_ast.Univ} {s s' : scope_backend.Storage} {n k x : U32} {i : U32} {raw : RawTerm}
@@ -1740,7 +1761,8 @@ theorem try_push_inline_meta {L : verified_arena.Arena level_ast.Univ}
       obtain ⟨rfl, rfl⟩ := hq
       exact push_binary_inline_meta hok ha hb (by simp [RawTerm.looseBound])
         (fun k => by simp [RawTerm.Occurs]) (by simp [RawTerm.freeBound])
-        (fun h1 h2 => ⟨h1, h2⟩) (fun hk => by rcases hk with hk | hk | hk | hk | hk <;> cases hk) hbin
+        (fun h1 h2 => ⟨h1, h2⟩) (fun hk => by rcases hk with hk | hk | hk | hk | hk <;> cases hk)
+        (fun _ h => nomatch h) hbin
     | Nat v => exact tryNat_meta hok hr hst
     | Str v => exact tryStr_meta hok hr hst
     | Proj n k x => exact tryProj_meta hok hr hst

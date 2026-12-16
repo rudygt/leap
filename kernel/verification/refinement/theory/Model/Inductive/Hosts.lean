@@ -840,7 +840,8 @@ theorem UnsafeRulesShaped.rename {rs : List Row} (ν : Renaming) (h : UnsafeRule
     simp only [Row.rename, hk0, Kind.rename, Kind.recursor.injEq] at hk
     obtain ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩ := hk
     obtain ⟨ru0, hru0, rfl⟩ := List.mem_map.mp hru
-    exact (h r0 hr0 _ _ _ _ _ _ _ hk0 ru0 hru0).rename ν
+    have h0 := h r0 hr0 _ _ _ _ _ _ _ hk0 ru0 hru0
+    exact ⟨h0.1.rename ν, h0.2⟩
   | _ => simp [Row.rename, hk0, Kind.rename] at hk
 
 /-- Unsafe block layout transports under any recursor-stable renaming (zero predecessor lookups). -/
@@ -2245,29 +2246,23 @@ private theorem openTerm_gadgetArg_prune_rename {ν : Renaming} {S : List Name} 
     | const h ls =>
       cases h with
       | name n =>
-        cases ls with
+        cases args with
         | nil => rfl
-        | cons u us =>
-          cases us with
-          | cons _ _ => rfl
+        | cons a rest =>
+          cases rest with
           | nil =>
-            cases args with
-            | nil => rfl
-            | cons a rest =>
-              cases rest with
-              | nil =>
-                have hnS : n ∈ S := hxS n ((openTerm_spine_allNames x n).mpr (Or.inl (by rw [hsp1]; exact List.mem_singleton_self _)))
-                simp only [OpenTerm.rename, OpenTermH.mapHead, SessionHead.rename, List.map_cons, List.map_nil]
-                rw [list_contains_filter_map_rename hkeepU hnS]
-                cases unary.contains n <;> rfl
-              | cons b rest' =>
-                cases rest' with
-                | nil =>
-                  have hnS : n ∈ S := hxS n ((openTerm_spine_allNames x n).mpr (Or.inl (by rw [hsp1]; exact List.mem_singleton_self _)))
-                  simp only [OpenTerm.rename, OpenTermH.mapHead, SessionHead.rename, List.map_cons, List.map_nil]
-                  rw [list_contains_filter_map_rename hkeepB hnS]
-                  cases binary.contains n <;> rfl
-                | cons _ _ => rfl
+            have hnS : n ∈ S := hxS n ((openTerm_spine_allNames x n).mpr (Or.inl (by rw [hsp1]; exact List.mem_singleton_self _)))
+            simp only [OpenTerm.rename, OpenTermH.mapHead, SessionHead.rename, List.map_cons, List.map_nil]
+            rw [list_contains_filter_map_rename hkeepU hnS]
+            cases unary.contains n <;> rfl
+          | cons b rest' =>
+            cases rest' with
+            | nil =>
+              have hnS : n ∈ S := hxS n ((openTerm_spine_allNames x n).mpr (Or.inl (by rw [hsp1]; exact List.mem_singleton_self _)))
+              simp only [OpenTerm.rename, OpenTermH.mapHead, SessionHead.rename, List.map_cons, List.map_nil]
+              rw [list_contains_filter_map_rename hkeepB hnS]
+              cases binary.contains n <;> rfl
+            | cons _ _ => rfl
       | priv _ => rfl
     | bound _ | free _ | sort _ | app _ _ | lam _ _ | pi _ _ | letE _ _ _ | proj _ _ _ | natLit _ | strLit _ => rfl
 
@@ -2283,33 +2278,27 @@ private theorem openTerm_gadgetArg_allNames {unary binary : List Name} {x y : Op
       cases c with
       | priv _ => cases h
       | name n =>
-        cases ls with
+        cases args with
         | nil => cases h
-        | cons u us =>
-          cases us with
-          | cons _ _ => cases h
+        | cons a rest =>
+          cases rest with
           | nil =>
-            cases args with
-            | nil => cases h
-            | cons a rest =>
-              cases rest with
-              | nil =>
-                dsimp only at h
-                split at h
-                · cases h
-                  intro m hm
-                  exact (openTerm_spine_allNames x m).mpr (Or.inr ⟨y, by rw [hsp]; exact List.mem_cons_self, hm⟩)
-                · cases h
-              | cons b rest' =>
-                cases rest' with
-                | nil =>
-                  dsimp only at h
-                  split at h
-                  · cases h
-                    intro m hm
-                    exact (openTerm_spine_allNames x m).mpr (Or.inr ⟨y, by rw [hsp]; exact List.mem_cons_self, hm⟩)
-                  · cases h
-                | cons _ _ => cases h
+            dsimp only at h
+            split at h
+            · cases h
+              intro m hm
+              exact (openTerm_spine_allNames x m).mpr (Or.inr ⟨y, by rw [hsp]; exact List.mem_cons_self, hm⟩)
+            · cases h
+          | cons b rest' =>
+            cases rest' with
+            | nil =>
+              dsimp only at h
+              split at h
+              · cases h
+                intro m hm
+                exact (openTerm_spine_allNames x m).mpr (Or.inr ⟨y, by rw [hsp]; exact List.mem_cons_self, hm⟩)
+              · cases h
+            | cons _ _ => cases h
     | bound _ | free _ | sort _ | app _ _ | lam _ _ | pi _ _ | letE _ _ _ | proj _ _ _ | natLit _ | strLit _ => cases h
 
 theorem unannotatesT_prune_rename {ν : Renaming} {S : List Name} {keepFn : Name → Bool}
@@ -4812,7 +4801,9 @@ private theorem blockLayoutPos_hosts_genInputWF {ν : Renaming} {b : BlockDecl} 
   · have hc' : ¬ c.val < ctorsOfT syn'.outss j.val := hctEq.symm ▸ hc
     rw [dite_eq_right hc', dite_eq_right hc]
 
-private theorem generateViewsT_allHeads {k : Nat} (Q : GenHead → Prop)
+/-- Every head occurring in `GenerateViewsT` satisfies `Q` whenever the parameter domains,
+family/recursor/constructor heads, indices, fields, result indices, and IH terms satisfy `Q`. -/
+theorem generateViewsT_allHeads {k : Nat} (Q : GenHead → Prop)
     (genP : List (OpenBinderH GenHead)) (sorts : Fin k → GenSortT k)
     (bl rl : List ULevel) (rn : List Name) (el : ULevel) (kf : Bool)
     (hQP : ∀ b' ∈ genP, GenTerm.AllHeads Q b'.2)
@@ -4824,7 +4815,8 @@ private theorem generateViewsT_allHeads {k : Nat} (Q : GenHead → Prop)
       (∀ e ∈ gc.resultIndices, GenTerm.AllHeads Q e) ∧
       ∀ ih ∈ gc.ihs, (∀ x ∈ ih.args, GenTerm.AllHeads Q x.2) ∧ ∀ e ∈ ih.indices, GenTerm.AllHeads Q e) :
     ∀ m ∈ GenerateViewsT genP sorts bl rl rn el kf,
-      Q m.name ∧ GenTerm.AllHeads Q m.type ∧ ∀ r ∈ m.rules, GenTerm.AllHeads Q r.2.2 := by
+      Q m.name ∧ Q m.owner ∧ GenTerm.AllHeads Q m.type ∧
+        ∀ r ∈ m.rules, Q r.1 ∧ GenTerm.AllHeads Q r.2.2 := by
   intro m hm
   simp only [GenerateViewsT, List.mem_map, List.mem_ofFn] at hm
   obtain ⟨j, _, rfl⟩ := hm
@@ -4869,7 +4861,7 @@ private theorem generateViewsT_allHeads {k : Nat} (Q : GenHead → Prop)
         · rw [List.mem_singleton.mp hcv]
           exact genTerm_allHeads_apps hcNm (fun w hw => (List.mem_append.mp hw).elim
             (genTerm_allHeads_vars _ w) (genTerm_allHeads_vars _ w))
-  refine ⟨hQrec j, ?_, ?_⟩
+  refine ⟨hQrec j, hQfam j, ?_, ?_⟩
   · refine genTerm_allHeads_bindRaw false (fun x hx => ?_)
       (genTerm_allHeads_apps trivial fun v hv => (List.mem_append.mp hv).elim (genTerm_allHeads_vars _ v)
         (by intro h; rw [List.mem_singleton.mp h]; trivial))
@@ -4882,9 +4874,9 @@ private theorem generateViewsT_allHeads {k : Nat} (Q : GenHead → Prop)
         (genTerm_allHeads_vars _ v) (genTerm_allHeads_vars _ v))
   · intro r hr
     obtain ⟨c, hc, rfl⟩ := List.mem_map.mp hr
-    have ⟨_, hcF, _, hcIH⟩ := hQctor j c hc
-    refine genTerm_allHeads_bindRaw true (fun x hx => (List.mem_append.mp hx).elim (hQpre x) (hcF x))
-      (genTerm_allHeads_apps trivial fun v hv => ?_)
+    have ⟨hcNm, hcF, _, hcIH⟩ := hQctor j c hc
+    refine ⟨hcNm, genTerm_allHeads_bindRaw true (fun x hx => (List.mem_append.mp hx).elim (hQpre x) (hcF x))
+      (genTerm_allHeads_apps trivial fun v hv => ?_)⟩
     rcases List.mem_append.mp hv with h1 | h2
     · exact genTerm_allHeads_vars _ v h1
     · obtain ⟨h, hh, rfl⟩ := List.mem_map.mp h2
@@ -4926,6 +4918,13 @@ private theorem blockLayoutPos_hosts_genRestore_allHeads {b : BlockDecl} {syn : 
       (syn.recUniverses.map ULevel.param) syn.recUniverses syn.elim syn.kFlag,
       Q m.name ∧ GenTerm.AllHeads Q m.type ∧ ∀ rl ∈ m.rules, GenTerm.AllHeads Q rl.2.2 := by
   intro Q
+  suffices hall : ∀ m ∈ GenerateViewsT syn.genP syn.genSorts (syn.universes.map ULevel.param)
+      (syn.recUniverses.map ULevel.param) syn.recUniverses syn.elim syn.kFlag,
+      Q m.name ∧ Q m.owner ∧ GenTerm.AllHeads Q m.type ∧
+        ∀ rl ∈ m.rules, Q rl.1 ∧ GenTerm.AllHeads Q rl.2.2 by
+    intro m hm
+    obtain ⟨h1, _, h3, h4⟩ := hall m hm
+    exact ⟨h1, h3, fun rl hrl => (h4 rl hrl).2⟩
   refine generateViewsT_allHeads Q syn.genP syn.genSorts _ _ _ _ _ ?_ ?_ ?_ ?_ ?_
   · have hj0 : 0 < memberCountT b syn.registry := by
       have : 0 < b.types.length := List.length_pos_iff.mpr hne

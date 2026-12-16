@@ -352,11 +352,11 @@ theorem storage_node_ok {L : verified_arena.Arena level_ast.Univ} {s s' : scope_
             | some mt =>
               simp only at hslow'
               obtain ⟨hwf', hx', hf', hlen', hi', -⟩ := pack_and_push_spec hwf hslow'
-              obtain ⟨hk, -⟩ := pack_and_push_meta (L := L) hwf hok.tailBase (meta_of_exact hok hom hraw0)
+              obtain ⟨hk, -⟩ := pack_and_push_meta (L := L) hwf hok.tailBase hraw0 (meta_of_exact hok hom hraw0)
                 (meta_of_poly hok hleaf hom hraw0) hslow'
               exact hok.push_cell (hshape := hk.shape) (hend := hk.tailEnd hok.freeBounds.tailEnd) (hbl := hk.baseLen) hwf' hx' hlen' hi' hf' hcb hin hk.bounds hk.older
                 (fun hne => by rw [hlen']; exact hk.base hne)
-                (fun p raw hp hr => (pack_and_push_meta hwf hok.tailBase (meta_of_exact hok hom hr)
+                (fun p raw hp hr => (pack_and_push_meta hwf hok.tailBase hr (meta_of_exact hok hom hr)
                   (meta_of_poly hok hleaf hom hr) hslow').2 p hp)
         | some res =>
           cases res with

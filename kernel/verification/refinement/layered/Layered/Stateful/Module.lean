@@ -28,6 +28,8 @@ import LeapRefinement.Host.Transfer.MapClone
 import Layered.Check.MapJournal
 import Layered.Check.ModuleInstallRows
 import Layered.Check.ModuleClosure
+import Layered.Check.ModuleCommit
+import Layered.Check.ModulePayloadStore
 import Layered.Check.ModuleCodec
 import Layered.Check.ModuleReader
 import Layered.Check.ModuleNameFrame
@@ -39,7 +41,6 @@ import Layered.Check.WriterBootstrap
 import Layered.Check.QuoteInv
 import Layered.Check.QuotientCalls
 import Layered.Check.ModuleOwnerJournal
-import Layered.Check.ModulePrefix
 import Layered.Check.ModuleScope
 import Layered.Check.EntryPhysNew
 import Layered.Check.ModuleEncoder
@@ -51988,33 +51989,20 @@ theorem visible_fixedSupport_spelling {s : parse.Input} {k : Model.KM} {g : RepG
     rfl
   exact ⟨disp, h, hspText, hspell, rep.caches.cached.2.2.2 disp hspText (some h) hspell, hden⟩
 
-/-- M6 queue-time support supplier (`stateful-layer-m6.md` §5.1, `stateful-layer-rep.md` §4):
-for a deferred declaration queued on `RepM s k g ctr` (`Model.KM.Inv k`), establishes the four
-`RepJobsModel` support clauses at `before := k.toK.entries`, `C := Model.cone sp before d rs`:
-(1) ready `Nat` implies ready `Nat.zero`/`Nat.succ`; (2) ready `Bool` implies ready `Bool.true`/`Bool.false`;
-(3) a Nat literal in `C` or `d` implies all three `natLitNames` are ready; (4) a String literal in `C`
-or `d` implies all ten `strLitNames` are ready. -/
-theorem module_deferred_jobs_support {s : parse.Input} {k : Model.KM} {g : RepGhost} {ctr : Nat}
+/-- Logical predecessors of a visible seed inherit visibility along cone edges.
+Their visible, fixed support names resolve through the module context. -/
+theorem module_predecessor_support {s : parse.Input} {k : Model.KM} {g : RepGhost} {ctr : Nat}
     {sp : List Model.Name} {d : Model.Decl} {rs : List Model.Row}
     (rep : RepM s k g ctr) (inv : Model.KM.Inv k)
-    (hspIff : ∀ nm ∈ Model.fixedNames, nm ∈ sp ↔
+    (hspIff : ∀ nm ∈ Model.fixedNames, nm ∈ Model.spelledNames → (nm ∈ sp ↔
       ∃ text h, SpellingText text ∧
-        synthetic.resolve s.env s.context text = .ok (some h) ∧ DenotesName s h nm)
-    (hspVis : ∀ nm ∈ sp, Model.Visible k nm)
-    (hmentVis : ∀ nm ∈ d.mentions ++ rs.flatMap Model.Row.refs, Model.Visible k nm)
-    (hnatDecl : Model.DeclHasNatTree d → ∀ nm ∈ Model.natLitNames,
-      ∃ text h, SpellingText text ∧ parse.views.Input.spelling s text = .ok (some h) ∧ DenotesName s h nm)
-    (hstrDecl : Model.DeclHasStrTree d → StringPackageAdmitted s) :
-    let before := k.toK.entries
-    let C := Model.cone sp before d rs
-    let Ready (nm : Model.Name) : Prop := nm ∈ sp ∧ ∃ r ∈ Model.logical before, r.name = nm
-    (Ready `Nat → Ready `Nat.zero ∧ Ready `Nat.succ) ∧
-    (Ready `Bool → Ready `Bool.true ∧ Ready `Bool.false) ∧
-    (((∃ r ∈ C, Model.RowHasNatTree r) ∨ Model.DeclHasNatTree d) →
-      ∀ nm ∈ Model.natLitNames, Ready nm) ∧
-    (((∃ r ∈ C, Model.RowHasStrTree r) ∨ Model.DeclHasStrTree d) →
-      ∀ nm ∈ Model.strLitNames, Ready nm) := by
-  intro before C Ready
+        synthetic.resolve s.env s.context text = .ok (some h) ∧ DenotesName s h nm))
+    (hseed : ∀ n ∈ d.mentions ++ rs.flatMap Model.Row.refs ++ sp,
+      ∀ r ∈ Model.logical k.toK.entries, r.name = n → Model.Visible k n) :
+    PredecessorSupport sp k.toK.entries d rs := by
+  let before := k.toK.entries
+  let C := Model.cone sp before d rs
+  let Ready (nm : Model.Name) : Prop := nm ∈ sp ∧ ∃ r ∈ Model.logical before, r.name = nm
   have hvisEqOfView : ∀ {v : Model.View}, k.view = some v →
       ∀ nm, Model.Visible k nm ↔ Model.VisibleAt k (some v.module) nm := by
     intro v hv nm
@@ -52027,16 +52015,14 @@ theorem module_deferred_jobs_support {s : parse.Input} {k : Model.KM} {g : RepGh
       intro r hrC
       refine (hvisEqOfView hv r.name).mpr ?_
       have hno : Model.NoUnowned k := inv.viewOwned (by simp [hv])
-      refine Model.cone_ind (P := fun n => Model.VisibleAt k (some v.module) n) ?_ ?_ ?_ r hrC
-      · intro n hn
-        have : Model.Visible k n := by
-          rcases List.mem_append.mp hn with hn | hn
-          · rcases List.mem_append.mp hn with hn | hn
-            · exact hmentVis n (List.mem_append_left _ hn)
-            · exact hspVis n hn
-          · exact hmentVis n (List.mem_append_right _ hn)
-        exact (hvisEqOfView hv n).mp this
-      · intro r0 hr hP n hn
+      refine Model.cone_ind (P := fun n => ∀ r ∈ Model.logical before, r.name = n →
+        Model.VisibleAt k (some v.module) n) ?_ ?_ ?_ r hrC r ((Model.cone_sublist sp before d rs).subset hrC) rfl
+      · intro n hn row mem eq
+        apply (hvisEqOfView hv n).mp
+        apply hseed n _ row mem eq
+        simp only [List.mem_append] at hn ⊢
+        exact hn.elim (fun h => h.imp_left (fun hm => Or.inl hm)) (fun h => .inl (.inr h))
+      · intro r0 hr hP n hn _ _ _
         have hrA : r0 ∈ Model.allRows k.toK.entries := (List.mem_filter.mp hr).1
         obtain ⟨e', he', hre'⟩ := List.mem_flatMap.mp hrA
         obtain ⟨me, hme, rfl⟩ := List.mem_map.mp he'
@@ -52044,17 +52030,18 @@ theorem module_deferred_jobs_support {s : parse.Input} {k : Model.KM} {g : RepGh
         obtain ⟨owr, howr⟩ := Option.isSome_iff_exists.mp (hno _ (List.getElem_mem hj))
         have hownr : k.ownerOf r0.name = some owr :=
           (Model.KM.ownerOf_of_mem_entry inv (List.getElem_mem hj) hre').trans howr
-        have hwr : owr ∈ Model.closureOfAt k v.module := Model.VisibleAt_some_iff.mp hP owr hownr
+        have hwr : owr ∈ Model.closureOfAt k v.module := Model.VisibleAt_some_iff.mp (hP r0 hr rfl) owr hownr
         have hvis := (inv.depsVisible j _ (List.getElem?_eq_getElem hj) n
           (List.mem_append_right _ (List.mem_flatMap.mpr ⟨r0, hre', hn⟩))).2
         rw [howr] at hvis
         refine Model.VisibleAt_some_iff.mpr fun ow hown =>
           Model.closureOfAt_trans inv hwr (Model.VisibleAt_some_iff.mp hvis ow hown)
-      · intro r0 hr hP n hn
+      · intro r0 hr hP n hn _ _ _
         have heq := Model.ownerOf_indBlockSibling inv (i := k.toK.entries.length)
           (by simpa [before, List.take_length] using hn)
         refine Model.VisibleAt_some_iff.mpr fun ow hown =>
-          Model.VisibleAt_some_iff.mp hP ow (heq ▸ hown)
+          Model.VisibleAt_some_iff.mp (hP r0 hr rfl) ow (heq ▸ hown)
+  have spelled : ∀ n ∈ fixedSupportNames, n ∈ Model.spelledNames := by decide
   have hreadyOfVis : ∀ nm ∈ fixedSupportNames,
       (∃ r ∈ Model.logical before, r.name = nm) →
       Model.Visible k nm →
@@ -52063,7 +52050,7 @@ theorem module_deferred_jobs_support {s : parse.Input} {k : Model.KM} {g : RepGh
       Ready nm := by
     intro nm hnm hlog hvis hpar
     obtain ⟨text, h, hspText, _, hres, hden⟩ := visible_fixedSupport_spelling rep inv hnm hlog hvis hpar
-    refine ⟨(hspIff nm (fixedSupportNames_subset_fixedNames nm hnm)).mpr ⟨text, h, hspText, hres, hden⟩, hlog⟩
+    refine ⟨(hspIff nm (fixedSupportNames_subset_fixedNames nm hnm) (spelled nm hnm)).mpr ⟨text, h, hspText, hres, hden⟩, hlog⟩
   have hvisFromRow : ∀ {r : Model.Row} {j : Nat} {me : Model.MEntry},
       k.entries[j]? = some me → r ∈ me.rows → Model.Visible k r.name →
       ∀ nm, Model.VisibleAt k me.owner nm → Model.Visible k nm := by
@@ -52082,7 +52069,7 @@ theorem module_deferred_jobs_support {s : parse.Input} {k : Model.KM} {g : RepGh
         Model.closureOfAt_trans inv hwr (Model.VisibleAt_some_iff.mp hnmVis ow hown))
   refine ⟨?_, ?_, ?_, ?_⟩
   · intro ⟨hspNat, hlogNat⟩
-    have hvisNat : Model.Visible k `Nat := hspVis `Nat hspNat
+    have hvisNat : Model.Visible k `Nat := hseed _ (List.mem_append_right _ hspNat) _ hlogNat.choose_spec.1 hlogNat.choose_spec.2
     obtain ⟨rNat, hrNatLog, hrNatNm⟩ := hlogNat
     obtain ⟨hrNatAll, _⟩ := List.mem_filter.mp hrNatLog
     obtain ⟨eNat, heNat, hrNatIn⟩ := List.mem_flatMap.mp hrNatAll
@@ -52121,7 +52108,7 @@ theorem module_deferred_jobs_support {s : parse.Input} {k : Model.KM} {g : RepGh
     · obtain ⟨rs', hrsIn, hrsNm, hsu, hsp'⟩ := hsucc
       exact ⟨rs', List.mem_filter.mpr ⟨List.mem_flatMap.mpr ⟨me.toEntry, heNat, hrsIn⟩, by simp [hsu, hsp']⟩, hrsNm⟩
   · intro ⟨hspBool, hlogBool⟩
-    have hvisBool : Model.Visible k `Bool := hspVis `Bool hspBool
+    have hvisBool : Model.Visible k `Bool := hseed _ (List.mem_append_right _ hspBool) _ hlogBool.choose_spec.1 hlogBool.choose_spec.2
     obtain ⟨rBool, hrBoolLog, hrBoolNm⟩ := hlogBool
     obtain ⟨hrBoolAll, _⟩ := List.mem_filter.mp hrBoolLog
     obtain ⟨eBool, heBool, hrBoolIn⟩ := List.mem_flatMap.mp hrBoolAll
@@ -52159,30 +52146,89 @@ theorem module_deferred_jobs_support {s : parse.Input} {k : Model.KM} {g : RepGh
       exact ⟨rt, List.mem_filter.mpr ⟨List.mem_flatMap.mpr ⟨me.toEntry, heBool, hrtIn⟩, by simp [htu, htp]⟩, hrtNm⟩
     · obtain ⟨rf, hrfIn, hrfNm, hfu, hfp⟩ := hfalse
       exact ⟨rf, List.mem_filter.mpr ⟨List.mem_flatMap.mpr ⟨me.toEntry, heBool, hrfIn⟩, by simp [hfu, hfp]⟩, hrfNm⟩
-  · rintro (⟨r, hrC, hnat⟩ | hnatD) nm hnm
-    · have hrLog : r ∈ Model.logical before := (Model.cone_sublist sp before d rs).subset hrC
-      obtain ⟨hrAll, hsafe⟩ := List.mem_filter.mp hrLog
-      obtain ⟨e0, he0, hre0⟩ := List.mem_flatMap.mp hrAll
-      obtain ⟨me, hme, rfl⟩ := List.mem_map.mp he0
-      obtain ⟨j, hj, rfl⟩ := List.getElem_of_mem hme
-      have hall := inv.natLitSafe j _ (List.getElem?_eq_getElem hj) ⟨r, hre0, hsafe, hnat⟩
-      have hlogAll : ∀ x ∈ Model.natLitNames, ∃ rx ∈ Model.logical before, rx.name = x := by
-        intro x hx
-        obtain ⟨rx, hrxTake, hrxNm⟩ := List.mem_map.mp (hall x hx).1
-        obtain ⟨hrxFlat, hrxS⟩ := List.mem_filter.mp hrxTake
-        obtain ⟨eT, heT, hrxE⟩ := List.mem_flatMap.mp hrxFlat
-        have hrxLog : rx ∈ Model.logical before :=
-          List.mem_filter.mpr ⟨List.mem_flatMap.mpr ⟨eT, List.mem_of_mem_take heT, hrxE⟩, hrxS⟩
-        exact ⟨rx, hrxLog, hrxNm⟩
-      have hvisAll : ∀ x ∈ Model.natLitNames, Model.Visible k x := fun x hx =>
-        hvisFromRow (List.getElem?_eq_getElem hj) hre0 (hconeVis r hrC) x (hall x hx).2
-      have hnmFix := natLit_mem_fixedSupport nm hnm
-      refine hreadyOfVis nm hnmFix (hlogAll nm hnm) (hvisAll nm hnm) (fun par suf heq hparNe => ?_)
-      have hparMem : par ∈ Model.natLitNames := by
-        simp only [Model.natLitNames, List.mem_cons, List.not_mem_nil, or_false] at hnm ⊢
-        rcases hnm with rfl | rfl | rfl <;> cases heq <;> first | exact (hparNe rfl).elim | simp
-      obtain ⟨rP, hrP, hrPNm⟩ := hlogAll par hparMem
-      exact ⟨rP, hrP, hrPNm, hvisAll par hparMem⟩
+  · rintro ⟨r, hrC, hnat⟩ nm hnm
+    have hrLog : r ∈ Model.logical before := (Model.cone_sublist sp before d rs).subset hrC
+    obtain ⟨hrAll, hsafe⟩ := List.mem_filter.mp hrLog
+    obtain ⟨e0, he0, hre0⟩ := List.mem_flatMap.mp hrAll
+    obtain ⟨me, hme, rfl⟩ := List.mem_map.mp he0
+    obtain ⟨j, hj, rfl⟩ := List.getElem_of_mem hme
+    have hall := inv.natLitSafe j _ (List.getElem?_eq_getElem hj) ⟨r, hre0, hsafe, hnat⟩
+    have hlogAll : ∀ x ∈ Model.natLitNames, ∃ rx ∈ Model.logical before, rx.name = x := by
+      intro x hx
+      obtain ⟨rx, hrxTake, hrxNm⟩ := List.mem_map.mp (hall x hx).1
+      obtain ⟨hrxFlat, hrxS⟩ := List.mem_filter.mp hrxTake
+      obtain ⟨eT, heT, hrxE⟩ := List.mem_flatMap.mp hrxFlat
+      have hrxLog : rx ∈ Model.logical before :=
+        List.mem_filter.mpr ⟨List.mem_flatMap.mpr ⟨eT, List.mem_of_mem_take heT, hrxE⟩, hrxS⟩
+      exact ⟨rx, hrxLog, hrxNm⟩
+    have hvisAll : ∀ x ∈ Model.natLitNames, Model.Visible k x := fun x hx =>
+      hvisFromRow (List.getElem?_eq_getElem hj) hre0 (hconeVis r hrC) x (hall x hx).2
+    have hnmFix := natLit_mem_fixedSupport nm hnm
+    refine hreadyOfVis nm hnmFix (hlogAll nm hnm) (hvisAll nm hnm) (fun par suf heq hparNe => ?_)
+    have hparMem : par ∈ Model.natLitNames := by
+      simp only [Model.natLitNames, List.mem_cons, List.not_mem_nil, or_false] at hnm ⊢
+      rcases hnm with rfl | rfl | rfl <;> cases heq <;> first | exact (hparNe rfl).elim | simp
+    obtain ⟨rP, hrP, hrPNm⟩ := hlogAll par hparMem
+    exact ⟨rP, hrP, hrPNm, hvisAll par hparMem⟩
+  · rintro ⟨r, hrC, hstr⟩ nm hnm
+    have hrLog : r ∈ Model.logical before := (Model.cone_sublist sp before d rs).subset hrC
+    obtain ⟨hrAll, hsafe⟩ := List.mem_filter.mp hrLog
+    obtain ⟨e0, he0, hre0⟩ := List.mem_flatMap.mp hrAll
+    obtain ⟨me, hme, rfl⟩ := List.mem_map.mp he0
+    obtain ⟨j, hj, rfl⟩ := List.getElem_of_mem hme
+    have hall := inv.strLitSafe j _ (List.getElem?_eq_getElem hj) ⟨r, hre0, hsafe, hstr⟩
+    have hlogAll : ∀ x ∈ Model.strLitNames, ∃ rx ∈ Model.logical before, rx.name = x := by
+      intro x hx
+      obtain ⟨rx, hrxTake, hrxNm⟩ := List.mem_map.mp (hall x hx).1
+      obtain ⟨hrxFlat, hrxS⟩ := List.mem_filter.mp hrxTake
+      obtain ⟨eT, heT, hrxE⟩ := List.mem_flatMap.mp hrxFlat
+      have hrxLog : rx ∈ Model.logical before :=
+        List.mem_filter.mpr ⟨List.mem_flatMap.mpr ⟨eT, List.mem_of_mem_take heT, hrxE⟩, hrxS⟩
+      exact ⟨rx, hrxLog, hrxNm⟩
+    have hvisAll : ∀ x ∈ Model.strLitNames, Model.Visible k x := fun x hx =>
+      hvisFromRow (List.getElem?_eq_getElem hj) hre0 (hconeVis r hrC) x (hall x hx).2
+    have hnmFix := strLit_mem_fixedSupport nm hnm
+    refine hreadyOfVis nm hnmFix (hlogAll nm hnm) (hvisAll nm hnm) (fun par suf heq hparNe => ?_)
+    have hparMem := strLit_parent_mem hnm heq hparNe
+    obtain ⟨rP, hrP, hrPNm⟩ := hlogAll par hparMem
+    exact ⟨rP, hrP, hrPNm, hvisAll par hparMem⟩
+
+/-- M6 queue-time support supplier (`stateful-layer-m6.md` §5.1, `stateful-layer-rep.md` §4):
+for a deferred declaration queued on `RepM s k g ctr` (`Model.KM.Inv k`), establishes the four
+`RepJobsModel` support clauses at `before := k.toK.entries`, `C := Model.cone sp before d rs`:
+(1) ready `Nat` implies ready `Nat.zero`/`Nat.succ`; (2) ready `Bool` implies ready `Bool.true`/`Bool.false`;
+(3) a Nat literal in `C` or `d` implies all three `natLitNames` are ready; (4) a String literal in `C`
+or `d` implies all ten `strLitNames` are ready. -/
+theorem module_deferred_jobs_support {s : parse.Input} {k : Model.KM} {g : RepGhost} {ctr : Nat}
+    {sp : List Model.Name} {d : Model.Decl} {rs : List Model.Row}
+    (rep : RepM s k g ctr) (inv : Model.KM.Inv k)
+    (hspIff : ∀ nm ∈ Model.fixedNames, nm ∈ sp ↔
+      ∃ text h, SpellingText text ∧
+        synthetic.resolve s.env s.context text = .ok (some h) ∧ DenotesName s h nm)
+    (hspVis : ∀ nm ∈ sp, Model.Visible k nm)
+    (hmentVis : ∀ nm ∈ d.mentions ++ rs.flatMap Model.Row.refs, Model.Visible k nm)
+    (hnatDecl : Model.DeclHasNatTree d → ∀ nm ∈ Model.natLitNames,
+      ∃ text h, SpellingText text ∧ parse.views.Input.spelling s text = .ok (some h) ∧ DenotesName s h nm)
+    (hstrDecl : Model.DeclHasStrTree d → StringPackageAdmitted s) :
+    let before := k.toK.entries
+    let C := Model.cone sp before d rs
+    let Ready (nm : Model.Name) : Prop := nm ∈ sp ∧ ∃ r ∈ Model.logical before, r.name = nm
+    (Ready `Nat → Ready `Nat.zero ∧ Ready `Nat.succ) ∧
+    (Ready `Bool → Ready `Bool.true ∧ Ready `Bool.false) ∧
+    (((∃ r ∈ C, Model.RowHasNatTree r) ∨ Model.DeclHasNatTree d) →
+      ∀ nm ∈ Model.natLitNames, Ready nm) ∧
+    (((∃ r ∈ C, Model.RowHasStrTree r) ∨ Model.DeclHasStrTree d) →
+      ∀ nm ∈ Model.strLitNames, Ready nm) := by
+  intro before C Ready
+  have seed : ∀ n ∈ d.mentions ++ rs.flatMap Model.Row.refs ++ sp,
+      ∀ r ∈ Model.logical before, r.name = n → Model.Visible k n := by
+    intro n hn _ _ _
+    exact (List.mem_append.mp hn).elim (hmentVis n) (hspVis n)
+  obtain ⟨nat, bool, natLit, strLit⟩ :=
+    module_predecessor_support rep inv (fun n h _ => hspIff n h) seed
+  refine ⟨nat, bool, ?_, ?_⟩
+  · rintro (hc | hnatD) nm hnm
+    · exact natLit hc nm hnm
     · obtain ⟨text, h, hspText, hspell, hden⟩ := hnatDecl hnatD nm hnm
       have hres := rep.caches.cached.2.2.2 text hspText (some h) hspell
       have hnmFixed := fixedSupportNames_subset_fixedNames nm (natLit_mem_fixedSupport nm hnm)
@@ -52224,28 +52270,8 @@ theorem module_deferred_jobs_support {s : parse.Input} {k : Model.KM} {g : RepGh
         simp only [Model.natLitNames, List.mem_cons, List.not_mem_nil, or_false] at hnm
         rcases hnm with rfl | rfl | rfl <;> simp [hr0Nm])
       exact ⟨r0, List.mem_filter.mpr ⟨hr0All, by simp [hu0, hp0]⟩, hr0Nm⟩
-  · rintro (⟨r, hrC, hstr⟩ | hstrD) nm hnm
-    · have hrLog : r ∈ Model.logical before := (Model.cone_sublist sp before d rs).subset hrC
-      obtain ⟨hrAll, hsafe⟩ := List.mem_filter.mp hrLog
-      obtain ⟨e0, he0, hre0⟩ := List.mem_flatMap.mp hrAll
-      obtain ⟨me, hme, rfl⟩ := List.mem_map.mp he0
-      obtain ⟨j, hj, rfl⟩ := List.getElem_of_mem hme
-      have hall := inv.strLitSafe j _ (List.getElem?_eq_getElem hj) ⟨r, hre0, hsafe, hstr⟩
-      have hlogAll : ∀ x ∈ Model.strLitNames, ∃ rx ∈ Model.logical before, rx.name = x := by
-        intro x hx
-        obtain ⟨rx, hrxTake, hrxNm⟩ := List.mem_map.mp (hall x hx).1
-        obtain ⟨hrxFlat, hrxS⟩ := List.mem_filter.mp hrxTake
-        obtain ⟨eT, heT, hrxE⟩ := List.mem_flatMap.mp hrxFlat
-        have hrxLog : rx ∈ Model.logical before :=
-          List.mem_filter.mpr ⟨List.mem_flatMap.mpr ⟨eT, List.mem_of_mem_take heT, hrxE⟩, hrxS⟩
-        exact ⟨rx, hrxLog, hrxNm⟩
-      have hvisAll : ∀ x ∈ Model.strLitNames, Model.Visible k x := fun x hx =>
-        hvisFromRow (List.getElem?_eq_getElem hj) hre0 (hconeVis r hrC) x (hall x hx).2
-      have hnmFix := strLit_mem_fixedSupport nm hnm
-      refine hreadyOfVis nm hnmFix (hlogAll nm hnm) (hvisAll nm hnm) (fun par suf heq hparNe => ?_)
-      have hparMem := strLit_parent_mem hnm heq hparNe
-      obtain ⟨rP, hrP, hrPNm⟩ := hlogAll par hparMem
-      exact ⟨rP, hrP, hrPNm, hvisAll par hparMem⟩
+  · rintro (hc | hstrD) nm hnm
+    · exact strLit hc nm hnm
     · obtain ⟨text, h, raw, hspText, _, hspell, hdecl, hu, hp, hden⟩ := hstrDecl hstrD nm hnm
       have hres := rep.caches.cached.2.2.2 text hspText (some h) hspell
       have hnmFixed := fixedSupportNames_subset_fixedNames nm (strLit_mem_fixedSupport nm hnm)

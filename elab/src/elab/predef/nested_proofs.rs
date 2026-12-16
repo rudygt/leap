@@ -307,7 +307,7 @@ impl<C: Core> Elab<C> {
         if infer_rfl {
             self.infer_defeq_attr(n, ty, value)?;
         }
-        self.module_aux_lemmas.push(super::super::AuxLemma { name: n, private, defeq });
+        self.module_aux_lemmas.push(super::super::AuxLemma { name: n, ty, private, defeq });
         Ok(n)
     }
 
@@ -315,11 +315,13 @@ impl<C: Core> Elab<C> {
     /// context, then the latest public one.
     pub(crate) fn cached_aux_lemma(&mut self, lparams: &[Name], ty: Expr, private: bool, defeq: bool) -> Option<Name> {
         let keys: &[bool] = if private { &[true, false] } else { &[false] };
+        let (skip_lo, skip_hi) = self.realization_aux_lemma_skip;
         for &want in keys {
-            let native = self.module_aux_lemmas.iter().rev().find_map(|l| {
+            let native = self.module_aux_lemmas.iter().enumerate().rev().find_map(|(idx, l)| {
+                if idx >= skip_lo && idx < skip_hi { return None; }
                 if l.private != want || l.defeq != defeq { return None; }
-                let c = self.m.find(l.name)?;
-                self.alpha_eq(c.ty, ty).then_some(l.name)
+                if !self.m.contains(l.name) { return None; }
+                self.alpha_eq(l.ty, ty).then_some(l.name)
             });
             let n = native.or_else(|| self.interpreted_aux_lemma(ty, want, defeq));
             if let Some(n) = n && self.m.find(n).is_some_and(|c| c.lparams == lparams) {

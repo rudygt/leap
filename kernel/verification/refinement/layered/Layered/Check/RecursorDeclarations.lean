@@ -354,7 +354,8 @@ theorem forall₂_zip_zip_fst {α β γ ρ : Type} {P : α × β → ρ → Prop
 #print axioms infos_split
 #print axioms MinorCert.ruleIn
 
-private theorem recursor_params_small
+/-- Opened recursor parameter handles are strictly increasing below `limit`, bounding `pqs.length < 2 ^ 32`. -/
+theorem recursor_params_small
     {N : scope_backend.Storage} {locals : alloc.vec.Vec (U32 × Option U32)}
     {params : List U32} {pqs : List (U32 × RawTerm)} {limit : U32}
     (ordered : pqs.Pairwise (fun a b => a.1.val < b.1.val))

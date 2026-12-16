@@ -166,27 +166,28 @@ private theorem workerGen_known {s : parse.Input} (keys : NameKeysOK s.env)
     atSlot 10 _ _ (by decide) rfl rfl, atSlot 11 _ _ (by decide) rfl rfl,
     atSlot 12 _ _ (by decide) rfl rfl, atSlot 13 _ _ (by decide) rfl rfl⟩
 
-private theorem coneIter_subset {before : List Model.Entry} {rows : List Model.Row} :
-    ∀ n {cur : List Model.Name} {x : Model.Name},
-      x ∈ cur → x ∈ Model.coneIter before rows n cur
-  | 0, _, _, hx => hx
-  | n + 1, _, _, hx =>
-    coneIter_subset n (List.mem_append_left _ hx)
-
-private theorem cone_mem_of_seed {sp : List Model.Name} {before : List Model.Entry}
-    {d : Model.Decl} {rs : List Model.Row} {r : Model.Row}
-    (hr : r ∈ Model.logical before)
-    (hseed : r.name ∈ d.mentions ∨ r.name ∈ sp) :
-    r ∈ Model.cone sp before d rs := by
-  unfold Model.cone
-  rw [List.mem_filter]
-  refine ⟨hr, ?_⟩
-  rw [List.contains_iff_mem]
-  apply coneIter_subset
-  simp only [List.mem_append]
-  rcases hseed with h | h
-  · exact .inl (.inl h)
-  · exact .inl (.inr h)
+/-- A cached context presents the known slots and the names of positive spelling lookups
+through one injective resolution map. -/
+theorem worker_spelling_context {s : parse.Input} {ctx : synthetic.Context} {W : Layered.Nbe.World}
+    (keys : NameKeysOK s.env) (known : KnownResolutions s.env ctx W.known)
+    (spec : ∀ text, SpellingText text → ∀ h,
+      synthetic.resolve s.env ctx text = .ok (some h) →
+        ∃ nm, DenotesName s h nm ∧ arenaCell s.env.names h.val = some text) :
+    ∃ gen : GenContextC, GenKnownMatch W gen ∧ ∀ nm ∈ fixedSpellings, ∀ h,
+      gen.resolve nm = some h ↔ ∃ text, SpellingText text ∧
+        synthetic.resolve s.env ctx text = .ok (some h) ∧ DenotesName s h nm := by
+  refine ⟨workerGen s keys ctx spec, workerGen_known keys spec known, ?_⟩
+  intro nm fixed h
+  constructor
+  · intro hit
+    have read := (workerResolve_some hit).2
+    have text := workerFixed_spellingText fixed
+    obtain ⟨_, _, cell⟩ := spec _ text _ read
+    exact ⟨_, text, read, workerSpellingDenotes_of_cell keys fixed cell⟩
+  · rintro ⟨text, fixedText, read, den⟩
+    obtain ⟨_, _, cell⟩ := spec _ fixedText _ read
+    obtain rfl := Option.some.inj (cell.symm.trans (workerDenotes_nameCell keys fixed den))
+    exact workerResolve_eq fixed read
 
 private theorem inv_allRows_nodup {k : Model.K} (hinv : Model.Inv k) :
     ((Model.allRows k.entries).map (·.name)).Nodup :=
@@ -424,7 +425,8 @@ private theorem term_levelsIn_of_rename {ν : Model.Renaming} {ps : List Model.N
     rintro ⟨h1, h2, h3⟩; exact ⟨ih1 h1, ih2 h2, ih3 h3⟩
   | proj _ _ _ ih => intro h; exact ih h
 
-private theorem workerRowLevels {P : Model.Pred} {ν : Model.Renaming} {r : Model.Row}
+/-- A hosted row uses only its declared universe parameters. -/
+theorem workerRowLevels {P : Model.Pred} {ν : Model.Renaming} {r : Model.Row}
     (row : r.rename ν ∈ P.rows) :
     r.type.LevelsIn r.params ∧
       (∀ v hs, r.kind = .definition v hs → v.LevelsIn r.params) ∧
@@ -525,7 +527,8 @@ private theorem workerTree_hasNat {nodes : Nat → Option expr_ast.Node}
     | projRecv h' s => cases eqNode h h'; exact ihs s
     | _ => exact absurd (eqNode h ‹_›) (by simp)
 
-private theorem rowHasStrTree_of_rowHasString {text : String} {r : Model.Row}
+/-- A string occurrence in a model row witnesses a string literal in its syntax tree. -/
+theorem rowHasStrTree_of_rowHasString {text : String} {r : Model.Row}
     (h : RowHasString text r) : Model.RowHasStrTree r := by
   have go : ∀ (t : Model.Term), TermHasString text t → Model.TermHasStrTree t := by
     intro t
@@ -1124,6 +1127,363 @@ private theorem nativeMatch_knownNat {t ev ctx n} (receipt : NativeMatch t ev ct
       ⟨succ, heads _ (by simp [knownTexts]) _ hs⟩⟩
   | shrink => assumption
 
+/-- A coupled cone closed under row references keeps all dependencies of the masked world,
+including the string slots used by literal-bearing rows. -/
+theorem worker_keep_closed {W : Layered.Nbe.World} {gen : GenContextC}
+    {C : List Model.Row} {decodeName : U32 → Option Model.Name}
+    (hc : PhysWorldCoupled W gen decodeName C) (hClosed : Model.RowRefsClosed C)
+    (hStrInConeOf : (∃ r ∈ C, Model.RowHasStrTree r) → StrLitInCone W gen C decodeName) :
+    KeepClosed W (keepOfCone C decodeName) := by
+  apply keepClosed_of_coneRefsClosed hc hClosed
+  intro h r d hrC hdec hd hstrD
+  obtain ⟨d', hd', hrow⟩ := hc.coneRow h r hrC hdec
+  rw [hd] at hd'; cases hd'
+  have hNodesEq : (fun u : U32 => nodesOfWorld W u.val) = W.node := funext (nodesOfWorld_u32 W)
+  have hRowStr : Model.RowHasStrTree r := by
+    rcases hstrD with hty | ⟨val, hints, hk, hv⟩ | ⟨np, ni, nm, nmin, rules, kf, ind, rl, hk, hrl, hrhs⟩
+    · exact .inl (workerTree_hasStr hrow.ty (hNodesEq.symm ▸ hty))
+    · obtain ⟨vt, hst, hrk, hpt⟩ := hrow.kindDef val hints hk
+      exact .inr (by simp [hrk]; exact workerTree_hasStr hpt (hNodesEq.symm ▸ hv))
+    · obtain ⟨rls, indN, hrk, _, hfa⟩ := hrow.kindRec np ni nm nmin rules kf ind hk
+      have memLeft : ∀ {xs : List env.Rule} {ys : List Model.Rule},
+          List.Forall₂ (fun (a : env.Rule) (b : Model.Rule) =>
+            decodeName a.ctor = some b.ctor ∧ a.nfields.val = b.nfields ∧
+              PhysTermTree (nodesOfWorld W) (srcLevelsOfWorld W) decodeName a.rhs b.rhs) xs ys →
+          ∀ {x}, x ∈ xs → ∃ y ∈ ys,
+            decodeName x.ctor = some y.ctor ∧ x.nfields.val = y.nfields ∧
+              PhysTermTree (nodesOfWorld W) (srcLevelsOfWorld W) decodeName x.rhs y.rhs := by
+        intro xs ys hfa
+        induction hfa with
+        | nil => intro _ hx; cases hx
+        | cons hab _ ih =>
+          intro _ hx
+          rcases List.mem_cons.mp hx with rfl | hx
+          · exact ⟨_, List.mem_cons_self, hab⟩
+          · obtain ⟨y, hy, hr⟩ := ih hx
+            exact ⟨y, List.mem_cons_of_mem _ hy, hr⟩
+      obtain ⟨rlM, hrlM, _, _, hpt⟩ := memLeft hfa hrl
+      exact .inr (by simp [hrk]; exact ⟨rlM, hrlM, workerTree_hasStr hpt (hNodesEq.symm ▸ hrhs)⟩)
+  have hS : StrLitInCone W gen C decodeName := hStrInConeOf ⟨r, hrC, hRowStr⟩
+  have key : ∀ sp ∈ strLitNames, ∀ n, gen.resolve sp = some n → keepOfCone C decodeName n = true :=
+    fun sp hsp n hn => by
+      obtain ⟨h', _, hr', -, -, hk'⟩ := hS sp hsp
+      rw [hn] at hr'; cases hr'; exact hk'
+  exact ⟨fun n hn => key `String (by decide) n (by rw [← hc.knownMatch.string]; exact hn),
+    fun n hn => key `String.ofList (by decide) n (by rw [← hc.knownMatch.string_of_list]; exact hn),
+    fun n hn => key `Char (by decide) n (by rw [← hc.knownMatch.char_]; exact hn),
+    fun n hn => key `Char.ofNat (by decide) n (by rw [← hc.knownMatch.char_of_nat]; exact hn),
+    fun n hn => key `List (by decide) n (by rw [← hc.knownMatch.list]; exact hn),
+    fun n hn => key `List.nil (by decide) n (by rw [← hc.knownMatch.list_nil]; exact hn),
+    fun n hn => key `List.cons (by decide) n (by rw [← hc.knownMatch.list_cons]; exact hn)⟩
+
+start_proof worker_cone_native_proof
+    {s : parse.Input} {k : Model.K} {rows : U32 → Option env.Decl} {ev : env.Environment}
+    {ctx : synthetic.Context} {gen : GenContextC} {decodeName : U32 → Option Model.Name}
+    {C : List Model.Row} {P : Model.Pred} {ν : Model.Renaming}
+    (hphysTerms : TermsPhysOK s.t) (hkeysS : NameKeysOK s.env)
+    (hsnapE : EnvRows ev rows ∧ EnvSnapshotOf ev s.env ∧ FlushNameKeysOK ev)
+    (hEnvOK : EnvOK s.t ev ctx rows) (hKnownRes : KnownResolutions ev ctx ctx.known)
+    (hKnownNew : nbe.Known.new ev ctx = .ok ctx.known) (hDeclsClosed : DeclsClosed s.t ev)
+    (hinv : Model.Inv k) (hsub : C ⊆ Model.logical k.entries)
+    (hdecode : ∀ {h n}, DenotesName s h n → decodeName h = some n)
+    (hHosts : Model.Hosts P ν C) (hClosed : Model.RowRefsClosed C)
+    (hc : PhysWorldCoupled (staticWorld s.t ev ctx ctx.known) gen decodeName C)
+    (hKeepClosed : KeepClosed (staticWorld s.t ev ctx ctx.known) (keepOfCone C decodeName)) :
+    ConeNativeVerified P ν (staticWorld s.t ev ctx ctx.known) gen decodeName C hc := by
+  let W := staticWorld s.t ev ctx ctx.known
+  have hDecodeInj := hc.decodeInj
+  have hKnownMatch := hc.knownMatch
+  have hSpellsDecode := hc.spellingsDecode
+  have hSpellsInCone := hc.spellingsInCone
+  let W₀ := natFreeWorld s.t ev ctx.known
+  have hW₀Eq : W₀ = { W with authorized := fun _ => False } :=
+    workerNatFreeEq hsnapE.1
+  let L := predLogicalWorld P ν W gen decodeName C hDecodeInj List.nil List.nodup_nil false false
+  let N := { L with srcLevels := arenaCell s.t.u.levels }
+  let keep (m : U32) : Bool := keepOfCone C decodeName m || (W₀.decl m).isNone
+  let S_drop (m : U32) : Bool := !keep m
+  have hc₀ : PhysWorldCoupled W₀ gen decodeName C := by
+    rw [hW₀Eq]
+    obtain ⟨a, b, d, f, km, g1, g2, g3, g4, g5, g6, g7, g8, g9⟩ := hc
+    rcases km with ⟨k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, k11, k12, k13, k14⟩
+    exact ⟨a, b, d, f, ⟨k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, k11, k12, k13, k14⟩,
+      g1, g2, g3, g4, g5, g6, g7, g8, g9⟩
+  have hKeepClosed₀ : KeepClosed W₀ (keepOfCone C decodeName) := by
+    rw [hW₀Eq]
+    refine ⟨fun n d m hk hd he => hKeepClosed.rowClosed n d m hk hd ?_,
+      hKeepClosed.declSafe, hKeepClosed.declNoFree, hKeepClosed.declStrClean⟩
+    cases he with
+    | ty hd' hc => exact .ty hd' hc
+    | defVal hd' hs hk' hc => exact .defVal hd' hs hk' hc
+    | recRuleCtor hd' hk' hr => exact .recRuleCtor hd' hk' hr
+    | recRuleRhs hd' hk' hr hc => exact .recRuleRhs hd' hk' hr hc
+    | ctorInduct hd' hk' => exact .ctorInduct hd' hk'
+    | recInduct hd' hk' => exact .recInduct hd' hk'
+    | indCtor hd' hk' hm => exact .indCtor hd' hk' hm
+    | indAll hd' hk' hm => exact .indAll hd' hk' hm
+  have hMaskEq : maskWorld W₀ S_drop = restrictWorld W₀ (keepOfCone C decodeName) := by
+    have h1 : maskWorld W₀ S_drop = restrictWorld W₀ keep := by
+      unfold maskWorld restrictWorld S_drop
+      congr 1; funext m; cases keep m <;> rfl
+    exact h1.trans (restrictWorld_keep_or_isNone W₀ (keepOfCone C decodeName))
+  have hsubW : WorldSubClosed (maskWorld W₀ S_drop) W₀ S_drop := by
+    have h1 : maskWorld W₀ S_drop = restrictWorld W₀ keep := by
+      unfold maskWorld restrictWorld S_drop
+      congr 1; funext m; cases keep m <;> rfl
+    rw [h1]
+    exact worldSubClosed_restrict hKeepClosed₀.or_isNone
+  have hcleanW : KnownClean W₀ S_drop :=
+    knownClean_restrict (knownKept_of_coupled hc₀)
+  have hAgreeMasked : WorldAgreesC (maskWorld W₀ S_drop) gen (fun m => keepOfCone C decodeName m = true) (withTerms N s.t) := by
+    rw [hMaskEq]
+    have h0 : WorldAgreesC (restrictWorld W₀ (keepOfCone C decodeName)) gen
+        (fun m => keepOfCone C decodeName m = true)
+        (predLogicalWorld P ν W₀ gen decodeName C hc₀.decodeInj List.nil List.nodup_nil false false) :=
+      worldAgreesC_of_hosts hc₀ hHosts hClosed (by rintro ⟨_, _, _, _, auth⟩; exact auth.elim)
+    have hL0 : predLogicalWorld P ν W₀ gen decodeName C hc₀.decodeInj List.nil List.nodup_nil false false = L := by
+      have hn : nodesOfWorld W₀ = nodesOfWorld W := by
+        funext i; unfold nodesOfWorld; split <;> simp [hW₀Eq]
+      have hs : srcLevelsOfWorld W₀ = srcLevelsOfWorld W := by
+        funext i; unfold srcLevelsOfWorld; split <;> simp [hW₀Eq]
+      change predLogicalWorld P ν W₀ gen decodeName C hc₀.decodeInj List.nil List.nodup_nil false false =
+        predLogicalWorld P ν W gen decodeName C hDecodeInj List.nil List.nodup_nil false false
+      unfold predLogicalWorld
+      simp only [hn, hs]
+    rw [hL0] at h0
+    exact workerAgreeWithCells (L := L) (nodes := termCell s.t.scope) (src := arenaCell s.t.u.levels) h0
+      (fun e => (nodesOfWorld_u32 W e).symm)
+      (fun i nd read => by
+        change nodesOfWorld W i = some nd at read
+        unfold nodesOfWorld at read
+        split at read
+        · rename_i hi
+          change termCell s.t.scope (⟨BitVec.ofNat 32 i⟩ : U32).val = some nd at read
+          have bound : i < 4294967296 := hi
+          rwa [show (⟨BitVec.ofNat 32 i⟩ : U32).val = i from by
+            simp [UScalar.val, Nat.mod_eq_of_lt bound]] at read
+        · contradiction)
+      (fun u => (srcLevelsOfWorld_u32 W u).symm)
+  have vf : VerifyPhysOK s.t ev ctx ctx.known :=
+    ⟨hphysTerms.store, hphysTerms.levels, hphysTerms.inst,
+      ⟨rows, hEnvOK⟩, hsnapE.2.2.tables.2.1.base, hKnownRes, hDeclsClosed, Layered.Stateful.Native.declsMapAgree_of_envRows hsnapE.1⟩
+  rintro ⟨witness, op, _, _, auth⟩
+  obtain ⟨⟨hN, rN⟩, ⟨hZ, rZ⟩, ⟨hS, rS⟩⟩ := nativeMatch_knownNat auth.2
+  have hknN : ctx.known.nat = some hN :=
+    Result.ok_injective ((hKnownRes 0 (toStr "Nat") ctx.known.nat rfl rfl).symm.trans rN)
+  have hknZ : ctx.known.nat_zero = some hZ :=
+    Result.ok_injective ((hKnownRes 1 (toStr "Nat.zero") ctx.known.nat_zero rfl rfl).symm.trans rZ)
+  have hknS : ctx.known.nat_succ = some hS :=
+    Result.ok_injective ((hKnownRes 2 (toStr "Nat.succ") ctx.known.nat_succ rfl rfl).symm.trans rS)
+  have natSafe := auth.2.natReservedOK hEnvOK hKnownRes.knownOK
+  obtain ⟨_, dZ, rdZ, sfZ⟩ := natSafe.1 hZ hknZ
+  obtain ⟨_, dS, rdS, sfS⟩ := natSafe.2 hS hknS
+  have hrZ : gen.resolve `Nat.zero = some hZ := hKnownMatch.nat_zero.symm.trans hknZ
+  have hrS : gen.resolve `Nat.succ = some hS := hKnownMatch.nat_succ.symm.trans hknS
+  have hrN : gen.resolve `Nat = some hN := hKnownMatch.nat.symm.trans hknN
+  obtain ⟨rZero, hrZeroC, hrZeroName⟩ := hSpellsInCone `Nat.zero (by decide) (by decide) hZ dZ hrZ rdZ sfZ
+  have hZeroLog := hsub hrZeroC
+  obtain ⟨_, schemaZ⟩ := workerRowReserved hinv hZeroLog
+  have hZeroShape : rZero.kind = .ctor `Nat 0 0 := by
+    simp [Model.ReservedOK, hrZeroName] at schemaZ; exact schemaZ.2.2.2.1
+  obtain ⟨rNat, hrNatC, hrNatName⟩ := hClosed rZero hrZeroC `Nat (by simp [Model.Row.refs, hZeroShape, Model.Kind.refs])
+  have hNatMemP : `Nat ∈ P.rows.map (·.name) := List.mem_map.mpr
+    ⟨rNat.rename ν, hHosts rNat hrNatC, by simp [Model.Row.rename, hrNatName, ν.fixed `Nat (by decide)]⟩
+  obtain ⟨natT, zeroT, succT, pNat, pZero, pSucc, zeroTy, succTy⟩ := P.denotes.reserved.nat hNatMemP
+  let Pe : Peano P.E := ⟨natT, zeroT, succT, peano_of_typing P.wf zeroTy succTy⟩
+  obtain ⟨dN, rdN, hrowN⟩ := hc.coneRow hN rNat hrNatC (hrNatName ▸ hSpellsDecode `Nat (by decide) hN hrN)
+  have sfN : dN.Safe := by
+    have ⟨hu, hp⟩ := hc.coneSafe rNat hrNatC
+    exact ⟨hrowN.unsafeEq.trans hu, hrowN.partialEq.trans hp⟩
+  have hLitN : ∀ j, litN P.E L.B j = some (Pe.lit j) := fun j => by
+    have eq : Nat.rec zeroT (fun _ acc => .app succT acc) j = Pe.lit j := by
+      induction j with | zero => rfl | succ j ih => exact congrArg (Expr.app succT) ih
+    exact (predBindingTable_litN_eq (P := P) (ν := ν) hc hrZ rdZ sfZ hrS rdS sfS pZero pSucc j).trans
+      (congrArg some eq)
+  have hKeepN : keepOfCone C decodeName hN = true :=
+    keepOfCone_eq_true_iff.mpr ⟨rNat, hrNatC, hrNatName ▸ hSpellsDecode `Nat (by decide) hN hrN⟩
+  have hKeepZ : keepOfCone C decodeName hZ = true :=
+    keepOfCone_eq_true_iff.mpr ⟨rZero, hrZeroC, hrZeroName ▸ hSpellsDecode `Nat.zero (by decide) hZ hrZ⟩
+  obtain ⟨rSucc, hrSuccC, hrSuccName⟩ := hSpellsInCone `Nat.succ (by decide) (by decide) hS dS hrS rdS sfS
+  have hKeepS : keepOfCone C decodeName hS = true :=
+    keepOfCone_eq_true_iff.mpr ⟨rSucc, hrSuccC, hrSuccName ▸ hSpellsDecode `Nat.succ (by decide) hS hrS⟩
+  have hNatHead : ∀ h, ctx.known.nat = some h → DenotesHead N h 0 Pe.nat := fun h eq => by
+    have same := Option.some.inj (eq.symm.trans hknN)
+    exact same ▸ workerHeadAt (ν := ν) hc (by decide) (by decide) hrN rdN sfN pNat
+  have hZeroHead : ∀ h, ctx.known.nat_zero = some h → DenotesHead N h 0 Pe.zero := fun h eq => by
+    have same := Option.some.inj (eq.symm.trans hknZ)
+    exact same ▸ workerHeadAt (ν := ν) hc (by decide) (by decide) hrZ rdZ sfZ pZero
+  have hSuccHead : ∀ h, ctx.known.nat_succ = some h → DenotesHead N h 0 Pe.succ := fun h eq => by
+    have same := Option.some.inj (eq.symm.trans hknS)
+    exact same ▸ workerHeadAt (ν := ν) hc (by decide) (by decide) hrS rdS sfS pSucc
+  -- Bools: case split on whether `Bool ∈ C.map (·.name)`
+  have hBoolOfCtor : ∀ {sp : Model.Name} {h : U32} {d : DeclInfo},
+      (sp = `Bool.true ∨ sp = `Bool.false) → gen.resolve sp = some h → W.decl h = some d → d.Safe →
+      (∃ rB ∈ C, rB.name = `Bool) ∧
+        ∃ parent np nf, d.kind = .Constructor parent np nf ∧ decodeName parent = some `Bool := by
+    intro sp h d hwhich hres hd hsafeD
+    have hspF : sp ∈ fixedSpellings := by rcases hwhich with rfl | rfl <;> decide
+    have hspM : sp ∈ Model.fixedNames := by rcases hwhich with rfl | rfl <;> decide
+    obtain ⟨rC, hrCC, hrCName⟩ := hSpellsInCone sp hspF hspM h d hres hd hsafeD
+    have hrCLog := hsub hrCC
+    obtain ⟨_, schemaC⟩ := workerRowReserved hinv hrCLog
+    have hshape : rC.kind = .ctor `Bool 0 0 := by
+      rcases hwhich with rfl | rfl <;> simp [Model.ReservedOK, hrCName] at schemaC
+      all_goals exact schemaC.2.2.2.1
+    obtain ⟨rB, hrBC, hrBName⟩ := hClosed rC hrCC `Bool (by simp [Model.Row.refs, hshape, Model.Kind.refs])
+    obtain ⟨d', hd', hphys⟩ := hc.coneRow h rC hrCC (hrCName ▸ hSpellsDecode sp hspF h hres)
+    rw [hd] at hd'; cases hd'
+    obtain ⟨parent, np, nf, hdk, hpd, _, _⟩ := hphys.kindCtorRev `Bool 0 0 hshape
+    exact ⟨⟨rB, hrBC, hrBName⟩, parent, np, nf, hdk, hpd⟩
+  have hBoolWitness : ∀ {b ff tt : U32}, native.boolean ev ctx.known = .ok (some (b, ff, tt)) →
+      (∃ rB ∈ C, rB.name = `Bool) ∧ decodeName b = some `Bool ∧
+        ctx.known.bool_false = some ff ∧ ctx.known.bool_true = some tt := by
+    intro b ff tt hrun
+    obtain ⟨eqF, eqT, ⟨d, np, nf, hget, hkind⟩, _⟩ := workerBooleanSlots (Layered.Stateful.Native.declsMapAgree_of_envRows hsnapE.1) hrun
+    have hread : W.decl tt = some (declInfo d) := by
+      rw [staticWorld_decl_rows hsnapE.1 tt, (env_get_rows hsnapE.1 _ _).mp hget]; rfl
+    have hsf := hc.knownReservedSafe.2.2.2.1 tt _ eqT hread
+    obtain ⟨hBC, parent, np', nf', hshape, hdec⟩ :=
+      hBoolOfCtor (.inl rfl) (hKnownMatch.bool_true.symm.trans eqT) hread hsf
+    change d.kind = .Constructor parent np' nf' at hshape
+    rw [hkind] at hshape; cases hshape
+    exact ⟨hBC, hdec, eqF, eqT⟩
+  suffices hBoolsEx : ∃ Bl : Option (Bools P.E),
+      (∀ h, (restrictWorld W (keepOfCone C decodeName)).ReservedSafe W.known.bool_true h →
+        ∃ B, Bl = some B ∧ DenotesHead N h 0 B.tt) ∧
+      (∀ h, (restrictWorld W (keepOfCone C decodeName)).ReservedSafe W.known.bool_false h →
+        ∃ B, Bl = some B ∧ DenotesHead N h 0 B.ff) ∧
+      (∀ b ff tt, native.boolean ev ctx.known = .ok (some (b, ff, tt)) →
+        ∃ B, Bl = some B ∧
+          keepOfCone C decodeName b = true ∧ keepOfCone C decodeName ff = true ∧
+          keepOfCone C decodeName tt = true ∧
+          DenotesHead N b 0 B.bool ∧ DenotesHead N ff 0 B.ff ∧ DenotesHead N tt 0 B.tt) by
+    obtain ⟨Bl, trueHead, falseHead, boolHeads⟩ := hBoolsEx
+    refine ⟨Pe, Bl, hLitN, ?_, ?_, ?_⟩
+    · intro j hsafeJ
+      obtain ⟨B, eq, occ, rc, res, co, den⟩ := trueHead j hsafeJ
+      exact ⟨B, occ, rc, eq, res, co, den⟩
+    · intro j hsafeJ
+      obtain ⟨B, eq, occ, rc, res, co, den⟩ := falseHead j hsafeJ
+      exact ⟨B, occ, rc, eq, res, co, den⟩
+    · intro cname opC occ rc _ opReadC authC resC coC
+      obtain ⟨d, hread, harity, hsafeC⟩ := authC.2.queryRow
+      have hrow : rows cname = some d := Result.ok_injective ((hEnvOK.table.map cname).symm.trans hread)
+      have hKeepC : keepOfCone C decodeName cname = true := by
+        change (if keepOfCone C decodeName cname = true then some (handleOcc cname) else none) = some occ at resC
+        cases hk : keepOfCone C decodeName cname with
+        | false => simp [hk] at resC
+        | true => rfl
+      have hSdropC : S_drop cname = false := by simp [S_drop, keep, hKeepC]
+      have hReadM : (maskWorld W₀ S_drop).decl cname = some (declInfo d) := by
+        rw [hMaskEq, restrictWorld]
+        simp only [hKeepC, ↓reduceIte, hW₀Eq]
+        rw [staticWorld_decl_rows hsnapE.1 cname, hrow]; rfl
+      obtain ⟨coord, nd, ty, u, coordRead, _, _, _, head, _⟩ :=
+        hAgreeMasked.declSound cname _ occ hReadM resC
+      have eq : rc = coord := Option.some.inj (coC.symm.trans coordRead)
+      subst rc
+      obtain ⟨hOp, hden, _⟩ := head (ℓ := 0) List.nil (by simp [declInfo, harity])
+      have atHead : DenotesHead N cname 0 hOp := ⟨occ, coord, resC, coC, hden⟩
+      refine ⟨hOp, hden, Layered.Stateful.Native.nativeMatch_verifiedClosed
+        (S_drop := S_drop) (L := N) (P := Pe) (Bl := Bl)
+        authC.2 vf hKnownNew (fun sp hsp m₁ m₂ hden hres => by
+          have hkc := arenaCell_agree hkeysS.tables.2.1 hsnapE.2.2.tables.2.1 hsnapE.2.1.2.2.2
+          rw [hkc] at hden
+          exact hDecodeInj m₁ m₂ sp (hdecode hden)
+            (hSpellsDecode sp (Layered.Session.strLit_fixed sp hsp) m₂ hres))
+        rfl rfl rfl hsubW hcleanW hSdropC hAgreeMasked
+        (staticWorld_natOp_to_opOfSpelling hkeysS hsnapE.2.1 hsnapE.2.2 opReadC)
+        (.ofKey hKeepC) ?_ atHead ?_ ?_⟩
+      · intro d' hread'
+        rw [hReadM] at hread'; cases hread'; exact hsafeC
+      · intro na ze su hn hz hs
+        have hna : na = hN := Option.some.inj (hn.symm.trans hknN)
+        have hze : ze = hZ := Option.some.inj (hz.symm.trans hknZ)
+        have hsu : su = hS := Option.some.inj (hs.symm.trans hknS)
+        subst hna hze hsu
+        exact ⟨.ofKey hKeepN, .ofKey hKeepZ, .ofKey hKeepS,
+          hNatHead na hknN, hZeroHead ze hknZ, hSuccHead su hknS, hLitN⟩
+      · intro b ff tt hrun
+        obtain ⟨B, eq, hKB, hKF, hKT, hb, hf, ht⟩ := boolHeads b ff tt hrun
+        exact ⟨B, eq, .ofKey hKB, .ofKey hKF, .ofKey hKT, hb, hf, ht⟩
+
+  revert hBoolWitness
+
+finish_proof worker_cone_native_proof := by
+  by_cases hBoolIn : ∃ rB ∈ C, rB.name = `Bool
+  · obtain ⟨rB, hrBC, hrBName⟩ := hBoolIn
+    have hBoolMemP : `Bool ∈ P.rows.map (·.name) := List.mem_map.mpr
+      ⟨rB.rename ν, hHosts rB hrBC, by simp [Model.Row.rename, hrBName, ν.fixed `Bool (by decide)]⟩
+    obtain ⟨B, T, F, pB, pT, pF, _, _⟩ := P.denotes.reserved.bool hBoolMemP
+    let bools : Bools P.E := ⟨B, F, T⟩
+    refine ⟨some bools, ?_, ?_, ?_⟩
+    · intro h ⟨hres, d, hread, hsf⟩
+      exact ⟨bools, rfl, workerHeadAt (ν := ν) hc (by decide) (by decide)
+        (hKnownMatch.bool_true.symm.trans hres) (restrict_decl_some hread).2 hsf pT⟩
+    · intro h ⟨hres, d, hread, hsf⟩
+      exact ⟨bools, rfl, workerHeadAt (ν := ν) hc (by decide) (by decide)
+        (hKnownMatch.bool_false.symm.trans hres) (restrict_decl_some hread).2 hsf pF⟩
+    · intro b ff tt hrun
+      obtain ⟨_, hdecB, eqF, eqT⟩ := hBoolWitness hrun
+      have hKeepB : keepOfCone C decodeName b = true :=
+        keepOfCone_eq_true_iff.mpr ⟨rB, hrBC, hrBName.symm ▸ hdecB⟩
+      have hDenB : DenotesHead N b 0 bools.bool :=
+        workerHeadAtOfCone (ν := ν) hc (by decide) hrBC (hrBName.symm ▸ hdecB) hrBName pB
+      obtain ⟨dT, hrdT, hsfT⟩ : ∃ dT, W.decl tt = some dT ∧ dT.Safe := by
+        obtain ⟨_, _, ⟨d, _, _, hget, _⟩, _⟩ := workerBooleanSlots (Layered.Stateful.Native.declsMapAgree_of_envRows hsnapE.1) hrun
+        have hr : W.decl tt = some (declInfo d) := by
+          rw [staticWorld_decl_rows hsnapE.1 tt, (env_get_rows hsnapE.1 _ _).mp hget]; rfl
+        exact ⟨declInfo d, hr, hc.knownReservedSafe.2.2.2.1 tt _ eqT hr⟩
+      obtain ⟨rT, hrTC, hrTName⟩ :=
+        hSpellsInCone `Bool.true (by decide) (by decide) tt _ (hKnownMatch.bool_true.symm.trans eqT) hrdT hsfT
+      have hKeepT : keepOfCone C decodeName tt = true :=
+        keepOfCone_eq_true_iff.mpr ⟨rT, hrTC, hrTName ▸ hSpellsDecode `Bool.true (by decide) tt (hKnownMatch.bool_true.symm.trans eqT)⟩
+      have hDenT : DenotesHead N tt 0 bools.tt :=
+        workerHeadAt (ν := ν) hc (by decide) (by decide) (hKnownMatch.bool_true.symm.trans eqT) hrdT hsfT pT
+      -- Also Bool.false from native.boolean
+      have hrdF : ∃ dF, W.decl ff = some dF ∧ dF.Safe := by
+        obtain ⟨_, _, _, d, getDecl⟩ :=
+          workerBooleanSlots (Layered.Stateful.Native.declsMapAgree_of_envRows hsnapE.1) hrun
+        have read : W.decl ff = some (declInfo d) := by
+          rw [staticWorld_decl_rows hsnapE.1 ff, (env_get_rows hsnapE.1 _ _).mp getDecl]
+          rfl
+        exact ⟨declInfo d, read, hc.knownReservedSafe.2.2.2.2 ff _ eqF read⟩
+      obtain ⟨dF, hreadF, hsfF⟩ := hrdF
+      obtain ⟨rF, hrFC, hrFName⟩ :=
+        hSpellsInCone `Bool.false (by decide) (by decide) ff dF (hKnownMatch.bool_false.symm.trans eqF) hreadF hsfF
+      have hKeepF : keepOfCone C decodeName ff = true :=
+        keepOfCone_eq_true_iff.mpr ⟨rF, hrFC, hrFName ▸ hSpellsDecode `Bool.false (by decide) ff (hKnownMatch.bool_false.symm.trans eqF)⟩
+      have hDenF : DenotesHead N ff 0 bools.ff :=
+        workerHeadAt (ν := ν) hc (by decide) (by decide) (hKnownMatch.bool_false.symm.trans eqF) hreadF hsfF pF
+      exact ⟨bools, rfl, hKeepB, hKeepF, hKeepT, hDenB, hDenF, hDenT⟩
+  · refine ⟨none, ?_, ?_, ?_⟩
+    · rintro h ⟨hres, d, hread, hsf⟩
+      exact (hBoolIn (hBoolOfCtor (.inl rfl) (hKnownMatch.bool_true.symm.trans hres)
+        (restrict_decl_some hread).2 hsf).1).elim
+    · rintro h ⟨hres, d, hread, hsf⟩
+      exact (hBoolIn (hBoolOfCtor (.inr rfl) (hKnownMatch.bool_false.symm.trans hres)
+        (restrict_decl_some hread).2 hsf).1).elim
+    · intro _ _ _ hrun
+      exact (hBoolIn (hBoolWitness hrun).1).elim
+
+/-- A cached checker verifies native operations in every host of its closed logical cone. -/
+theorem worker_cone_native
+    {s : parse.Input} {k : Model.K} {rows : U32 → Option env.Decl} {ev : env.Environment}
+    {ctx : synthetic.Context} {gen : GenContextC} {decodeName : U32 → Option Model.Name}
+    {C : List Model.Row} {P : Model.Pred} {ν : Model.Renaming}
+    (hphysTerms : TermsPhysOK s.t) (hkeysS : NameKeysOK s.env)
+    (hsnapE : EnvRows ev rows ∧ EnvSnapshotOf ev s.env ∧ FlushNameKeysOK ev)
+    (hEnvOK : EnvOK s.t ev ctx rows) (hKnownRes : KnownResolutions ev ctx ctx.known)
+    (hKnownNew : nbe.Known.new ev ctx = .ok ctx.known) (hDeclsClosed : DeclsClosed s.t ev)
+    (hinv : Model.Inv k) (hsub : C ⊆ Model.logical k.entries)
+    (hdecode : ∀ {h n}, DenotesName s h n → decodeName h = some n)
+    (hHosts : Model.Hosts P ν C) (hClosed : Model.RowRefsClosed C)
+    (hc : PhysWorldCoupled (staticWorld s.t ev ctx ctx.known) gen decodeName C)
+    (hKeepClosed : KeepClosed (staticWorld s.t ev ctx ctx.known) (keepOfCone C decodeName)) :
+    ConeNativeVerified P ν (staticWorld s.t ev ctx ctx.known) gen decodeName C hc :=
+  worker_cone_native_proof hphysTerms hkeysS hsnapE hEnvOK hKnownRes hKnownNew hDeclsClosed hinv
+    hsub hdecode hHosts hClosed hc hKeepClosed
+
 /-! ### 4. Headline worker certificate soundness -/
 
 start_proof worker_declDerivesCert_sound_proof
@@ -1202,7 +1562,7 @@ start_proof worker_declDerivesCert_sound_proof
     subst r'
     have hrLog : r ∈ Model.logical before :=
       List.mem_filter.mpr ⟨hrAll, (List.mem_filter.mp hr'Log).2⟩
-    exact ⟨r, cone_mem_of_seed hrLog (.inr (hrName.symm ▸ hspIn)), hrName⟩
+    exact ⟨r, Model.cone_seed_mem hrLog (List.mem_append_left _ (List.mem_append_right _ (hrName.symm ▸ hspIn))), hrName⟩
   have hReadyInCone : ∀ sp ∈ fixedSpellings, sp ∈ Model.fixedNames →
       (sp ∈ e.spelled ∧ ∃ r ∈ Model.logical before, r.name = sp) →
       ∃ h d, gen.resolve sp = some h ∧ W.decl h = some d ∧ d.Safe ∧
@@ -1224,7 +1584,7 @@ start_proof worker_declDerivesCert_sound_proof
       simpa only [Model.Row.safe, Bool.and_eq_true, Bool.not_eq_true'] using hs
     have hdecl : W.decl h = some (declInfo raw) := by
       rw [staticWorld_decl_rows hsnapE.1 h, hraw]; rfl
-    have hrC : r ∈ C := cone_mem_of_seed hrLog (.inr (hrName.symm ▸ hspIn))
+    have hrC : r ∈ C := Model.cone_seed_mem hrLog (List.mem_append_left _ (List.mem_append_right _ (hrName.symm ▸ hspIn)))
     exact ⟨h, declInfo raw, hgen, hdecl,
       ⟨hdenR.unsafeEq.trans hrSafe.1, hdenR.partialEq.trans hrSafe.2⟩,
       keepOfCone_eq_true_iff.mpr ⟨r, hrC, workerDecodeName_of (hrName ▸ hden)⟩⟩
@@ -1280,17 +1640,7 @@ resume_proof worker_declDerivesCert_sound_proof := by
     spellingsDecode := hSpellsDecode
     spellingsInCone := hSpellsInCone
     levelsAgree := fun _ _ h => workerLevelsAgree h
-    knownReservedSafe :=
-      ⟨fun _ _ hk hd => hReserved (sp := `Nat) (by change toStr "Nat" ∈ reservedTexts; simp [reservedTexts])
-          (hKnownMatch.nat.symm.trans hk) hd,
-       fun _ _ hk hd => hReserved (sp := `Nat.zero) (by change toStr "Nat.zero" ∈ reservedTexts; simp [reservedTexts])
-          (hKnownMatch.nat_zero.symm.trans hk) hd,
-       fun _ _ hk hd => hReserved (sp := `Nat.succ) (by change toStr "Nat.succ" ∈ reservedTexts; simp [reservedTexts])
-          (hKnownMatch.nat_succ.symm.trans hk) hd,
-       fun _ _ hk hd => hReserved (sp := `Bool.true) (by change toStr "Bool.true" ∈ reservedTexts; simp [reservedTexts])
-          (hKnownMatch.bool_true.symm.trans hk) hd,
-       fun _ _ hk hd => hReserved (sp := `Bool.false) (by change toStr "Bool.false" ∈ reservedTexts; simp [reservedTexts])
-          (hKnownMatch.bool_false.symm.trans hk) hd⟩
+    knownReservedSafe := knownReservedSafe hKnownMatch (fun _ res _ _ hr hd => hReserved res hr hd)
     natCtorsResolved := fun n d hr hd hsafeD => by
       obtain ⟨r, hrC, hrName⟩ := hSpellsInCone `Nat (by decide) (by decide) n d hr hd hsafeD
       have hr' : workerResolve s.env job.context `Nat = some n := hr
@@ -1319,48 +1669,7 @@ resume_proof worker_declDerivesCert_sound_proof := by
   revert hc
 
 resume_proof worker_declDerivesCert_sound_proof := by
-  have hKeepClosed : KeepClosed W (keepOfCone C decodeName) := by
-    apply keepClosed_of_coneRefsClosed hc hClosed
-    intro h r d hrC hdec hd hstrD
-    obtain ⟨d', hd', hrow⟩ := hc.coneRow h r hrC hdec
-    rw [hd] at hd'; cases hd'
-    have hNodesEq : (fun u : U32 => nodesOfWorld W u.val) = W.node := funext (nodesOfWorld_u32 W)
-    have hRowStr : Model.RowHasStrTree r := by
-      rcases hstrD with hty | ⟨val, hints, hk, hv⟩ | ⟨np, ni, nm, nmin, rules, kf, ind, rl, hk, hrl, hrhs⟩
-      · exact .inl (workerTree_hasStr hrow.ty (hNodesEq.symm ▸ hty))
-      · obtain ⟨vt, hst, hrk, hpt⟩ := hrow.kindDef val hints hk
-        exact .inr (by simp [hrk]; exact workerTree_hasStr hpt (hNodesEq.symm ▸ hv))
-      · obtain ⟨rls, indN, hrk, _, hfa⟩ := hrow.kindRec np ni nm nmin rules kf ind hk
-        have memLeft : ∀ {xs : List env.Rule} {ys : List Model.Rule},
-            List.Forall₂ (fun (a : env.Rule) (b : Model.Rule) =>
-              decodeName a.ctor = some b.ctor ∧ a.nfields.val = b.nfields ∧
-                PhysTermTree (nodesOfWorld W) (srcLevelsOfWorld W) decodeName a.rhs b.rhs) xs ys →
-            ∀ {x}, x ∈ xs → ∃ y ∈ ys,
-              decodeName x.ctor = some y.ctor ∧ x.nfields.val = y.nfields ∧
-                PhysTermTree (nodesOfWorld W) (srcLevelsOfWorld W) decodeName x.rhs y.rhs := by
-          intro xs ys hfa
-          induction hfa with
-          | nil => intro _ hx; cases hx
-          | cons hab _ ih =>
-            intro _ hx
-            rcases List.mem_cons.mp hx with rfl | hx
-            · exact ⟨_, List.mem_cons_self, hab⟩
-            · obtain ⟨y, hy, hr⟩ := ih hx
-              exact ⟨y, List.mem_cons_of_mem _ hy, hr⟩
-        obtain ⟨rlM, hrlM, _, _, hpt⟩ := memLeft hfa hrl
-        exact .inr (by simp [hrk]; exact ⟨rlM, hrlM, workerTree_hasStr hpt (hNodesEq.symm ▸ hrhs)⟩)
-    have hS : StrLitInCone W gen C decodeName := hStrInConeOf (.inl ⟨r, hrC, hRowStr⟩)
-    have key : ∀ sp ∈ strLitNames, ∀ n, gen.resolve sp = some n → keepOfCone C decodeName n = true :=
-      fun sp hsp n hn => by
-        obtain ⟨h', _, hr', -, -, hk'⟩ := hS sp hsp
-        rw [hn] at hr'; cases hr'; exact hk'
-    exact ⟨fun n hn => key `String (by decide) n (by rw [← hc.knownMatch.string]; exact hn),
-      fun n hn => key `String.ofList (by decide) n (by rw [← hc.knownMatch.string_of_list]; exact hn),
-      fun n hn => key `Char (by decide) n (by rw [← hc.knownMatch.char_]; exact hn),
-      fun n hn => key `Char.ofNat (by decide) n (by rw [← hc.knownMatch.char_of_nat]; exact hn),
-      fun n hn => key `List (by decide) n (by rw [← hc.knownMatch.list]; exact hn),
-      fun n hn => key `List.nil (by decide) n (by rw [← hc.knownMatch.list_nil]; exact hn),
-      fun n hn => key `List.cons (by decide) n (by rw [← hc.knownMatch.list_cons]; exact hn)⟩
+  have hKeepClosed := worker_keep_closed hc hClosed (fun hr => hStrInConeOf (.inl hr))
   suffices hNatVer : ConeNativeVerified P ν W gen decodeName C hc by
     -- Shared mentions/nat/str bridge from `e.decl`
     have hMentionsOf : ∀ {eH : U32} {tM : Model.Term},
@@ -1382,7 +1691,7 @@ resume_proof worker_declDerivesCert_sound_proof := by
       subst r''
       have hr'Log : r' ∈ Model.logical before :=
         List.mem_filter.mpr ⟨hr'All, (List.mem_filter.mp hr''Log).2⟩
-      exact ⟨r', cone_mem_of_seed hr'Log (.inl (hr'Name.symm ▸ hnmMent)), hr'Name.symm ▸ hdec⟩
+      exact ⟨r', Model.cone_seed_mem hr'Log (List.mem_append_left _ (List.mem_append_left _ (hr'Name.symm ▸ hnmMent))), hr'Name.symm ▸ hdec⟩
     have hRowOf := hinv.rows idx e he
     have hNodesEq : (fun u : U32 => nodesOfWorld W u.val) = W.node := funext (nodesOfWorld_u32 W)
     have hps : List.Forall₂ (fun h nm => decodeName h = some nm) job.decl.params.val row.params :=
@@ -1510,281 +1819,12 @@ resume_proof worker_declDerivesCert_sound_proof := by
               rw [hdecl]; exact .inr (workerTree_hasStr hvTree (hNodesEq.symm ▸ hs))))⟩
       · exact hbody.elim
 
-resume_proof worker_declDerivesCert_sound_proof := by
-  let W₀ := natFreeWorld s.t ev job.context.known
-  have hW₀Eq : W₀ = { W with authorized := fun _ => False } :=
-    workerNatFreeEq hsnapE.1
-  let L := predLogicalWorld P ν W gen decodeName C hDecodeInj List.nil List.nodup_nil false false
-  let N := { L with srcLevels := arenaCell s.t.u.levels }
-  let keep (m : U32) : Bool := keepOfCone C decodeName m || (W₀.decl m).isNone
-  let S_drop (m : U32) : Bool := !keep m
-  have hc₀ : PhysWorldCoupled W₀ gen decodeName C := by
-    rw [hW₀Eq]
-    obtain ⟨a, b, d, f, km, g1, g2, g3, g4, g5, g6, g7, g8, g9⟩ := hc
-    rcases km with ⟨k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, k11, k12, k13, k14⟩
-    exact ⟨a, b, d, f, ⟨k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, k11, k12, k13, k14⟩,
-      g1, g2, g3, g4, g5, g6, g7, g8, g9⟩
-  have hKeepClosed₀ : KeepClosed W₀ (keepOfCone C decodeName) := by
-    rw [hW₀Eq]
-    refine ⟨fun n d m hk hd he => hKeepClosed.rowClosed n d m hk hd ?_,
-      hKeepClosed.declSafe, hKeepClosed.declNoFree, hKeepClosed.declStrClean⟩
-    cases he with
-    | ty hd' hc => exact .ty hd' hc
-    | defVal hd' hs hk' hc => exact .defVal hd' hs hk' hc
-    | recRuleCtor hd' hk' hr => exact .recRuleCtor hd' hk' hr
-    | recRuleRhs hd' hk' hr hc => exact .recRuleRhs hd' hk' hr hc
-    | ctorInduct hd' hk' => exact .ctorInduct hd' hk'
-    | recInduct hd' hk' => exact .recInduct hd' hk'
-    | indCtor hd' hk' hm => exact .indCtor hd' hk' hm
-    | indAll hd' hk' hm => exact .indAll hd' hk' hm
-  have hMaskEq : maskWorld W₀ S_drop = restrictWorld W₀ (keepOfCone C decodeName) := by
-    have h1 : maskWorld W₀ S_drop = restrictWorld W₀ keep := by
-      unfold maskWorld restrictWorld S_drop
-      congr 1; funext m; cases keep m <;> rfl
-    exact h1.trans (restrictWorld_keep_or_isNone W₀ (keepOfCone C decodeName))
-  have hsubW : WorldSubClosed (maskWorld W₀ S_drop) W₀ S_drop := by
-    have h1 : maskWorld W₀ S_drop = restrictWorld W₀ keep := by
-      unfold maskWorld restrictWorld S_drop
-      congr 1; funext m; cases keep m <;> rfl
-    rw [h1]
-    exact worldSubClosed_restrict hKeepClosed₀.or_isNone
-  have hcleanW : KnownClean W₀ S_drop :=
-    knownClean_restrict (knownKept_of_coupled hc₀)
-  have hAgreeMasked : WorldAgreesC (maskWorld W₀ S_drop) gen (fun m => keepOfCone C decodeName m = true) (withTerms N s.t) := by
-    rw [hMaskEq]
-    have h0 : WorldAgreesC (restrictWorld W₀ (keepOfCone C decodeName)) gen
-        (fun m => keepOfCone C decodeName m = true)
-        (predLogicalWorld P ν W₀ gen decodeName C hc₀.decodeInj List.nil List.nodup_nil false false) :=
-      worldAgreesC_of_hosts hc₀ hHosts hClosed (by rintro ⟨_, _, _, _, auth⟩; exact auth.elim)
-    have hL0 : predLogicalWorld P ν W₀ gen decodeName C hc₀.decodeInj List.nil List.nodup_nil false false = L := by
-      have hn : nodesOfWorld W₀ = nodesOfWorld W := by
-        funext i; unfold nodesOfWorld; split <;> simp [hW₀Eq]
-      have hs : srcLevelsOfWorld W₀ = srcLevelsOfWorld W := by
-        funext i; unfold srcLevelsOfWorld; split <;> simp [hW₀Eq]
-      change predLogicalWorld P ν W₀ gen decodeName C hc₀.decodeInj List.nil List.nodup_nil false false =
-        predLogicalWorld P ν W gen decodeName C hDecodeInj List.nil List.nodup_nil false false
-      unfold predLogicalWorld
-      simp only [hn, hs]
-    rw [hL0] at h0
-    exact workerAgreeWithCells (L := L) (nodes := termCell s.t.scope) (src := arenaCell s.t.u.levels) h0
-      (fun e => (nodesOfWorld_u32 W e).symm)
-      (fun i nd read => by
-        change nodesOfWorld W i = some nd at read
-        unfold nodesOfWorld at read
-        split at read
-        · rename_i hi
-          change termCell s.t.scope (⟨BitVec.ofNat 32 i⟩ : U32).val = some nd at read
-          have bound : i < 4294967296 := hi
-          rwa [show (⟨BitVec.ofNat 32 i⟩ : U32).val = i from by
-            simp [UScalar.val, Nat.mod_eq_of_lt bound]] at read
-        · contradiction)
-      (fun u => (srcLevelsOfWorld_u32 W u).symm)
-  have vf : VerifyPhysOK s.t ev job.context job.context.known :=
-    ⟨hphysTerms.store, hphysTerms.levels, hphysTerms.inst,
-      ⟨g.rows, hEnvOK⟩, hsnapE.2.2.tables.2.1.base, hKnownRes, hDeclsClosed, Layered.Stateful.Native.declsMapAgree_of_envRows hsnapE.1⟩
-  rintro ⟨witness, op, _, _, auth⟩
-  obtain ⟨⟨hN, rN⟩, ⟨hZ, rZ⟩, ⟨hS, rS⟩⟩ := nativeMatch_knownNat auth.2
-  have hknN : job.context.known.nat = some hN :=
-    Result.ok_injective ((hKnownRes 0 (toStr "Nat") job.context.known.nat rfl rfl).symm.trans rN)
-  have hknZ : job.context.known.nat_zero = some hZ :=
-    Result.ok_injective ((hKnownRes 1 (toStr "Nat.zero") job.context.known.nat_zero rfl rfl).symm.trans rZ)
-  have hknS : job.context.known.nat_succ = some hS :=
-    Result.ok_injective ((hKnownRes 2 (toStr "Nat.succ") job.context.known.nat_succ rfl rfl).symm.trans rS)
-  have natSafe := auth.2.natReservedOK hEnvOK hKnownRes.knownOK
-  obtain ⟨_, dZ, rdZ, sfZ⟩ := natSafe.1 hZ hknZ
-  obtain ⟨_, dS, rdS, sfS⟩ := natSafe.2 hS hknS
-  have hrZ : gen.resolve `Nat.zero = some hZ := hKnownMatch.nat_zero.symm.trans hknZ
-  have hrS : gen.resolve `Nat.succ = some hS := hKnownMatch.nat_succ.symm.trans hknS
-  have hrN : gen.resolve `Nat = some hN := hKnownMatch.nat.symm.trans hknN
-  obtain ⟨rZero, hrZeroC, hrZeroName⟩ := hSpellsInCone `Nat.zero (by decide) (by decide) hZ dZ hrZ rdZ sfZ
-  have hZeroLog : rZero ∈ Model.logical k.entries := by
-    have h1 := (Model.cone_sublist _ _ _ _).subset hrZeroC
-    exact List.mem_filter.mpr ⟨allRows_take_subset (List.mem_filter.mp h1).1, (List.mem_filter.mp h1).2⟩
-  obtain ⟨_, schemaZ⟩ := workerRowReserved hinv hZeroLog
-  have hZeroShape : rZero.kind = .ctor `Nat 0 0 := by
-    simp [Model.ReservedOK, hrZeroName] at schemaZ; exact schemaZ.2.2.2.1
-  obtain ⟨rNat, hrNatC, hrNatName⟩ := hClosed rZero hrZeroC `Nat (by simp [Model.Row.refs, hZeroShape, Model.Kind.refs])
-  have hNatMemP : `Nat ∈ P.rows.map (·.name) := List.mem_map.mpr
-    ⟨rNat.rename ν, hHosts rNat hrNatC, by simp [Model.Row.rename, hrNatName, ν.fixed `Nat (by decide)]⟩
-  obtain ⟨natT, zeroT, succT, pNat, pZero, pSucc, zeroTy, succTy⟩ := P.denotes.reserved.nat hNatMemP
-  let Pe : Peano P.E := ⟨natT, zeroT, succT, peano_of_typing P.wf zeroTy succTy⟩
-  obtain ⟨dN, rdN, hrowN⟩ := hc.coneRow hN rNat hrNatC (hrNatName ▸ hSpellsDecode `Nat (by decide) hN hrN)
-  have sfN : dN.Safe := by
-    have ⟨hu, hp⟩ := hc.coneSafe rNat hrNatC
-    exact ⟨hrowN.unsafeEq.trans hu, hrowN.partialEq.trans hp⟩
-  have hLitN : ∀ j, litN P.E L.B j = some (Pe.lit j) := fun j => by
-    have eq : Nat.rec zeroT (fun _ acc => .app succT acc) j = Pe.lit j := by
-      induction j with | zero => rfl | succ j ih => exact congrArg (Expr.app succT) ih
-    exact (predBindingTable_litN_eq (P := P) (ν := ν) hc hrZ rdZ sfZ hrS rdS sfS pZero pSucc j).trans
-      (congrArg some eq)
-  have hKeepN : keepOfCone C decodeName hN = true :=
-    keepOfCone_eq_true_iff.mpr ⟨rNat, hrNatC, hrNatName ▸ hSpellsDecode `Nat (by decide) hN hrN⟩
-  have hKeepZ : keepOfCone C decodeName hZ = true :=
-    keepOfCone_eq_true_iff.mpr ⟨rZero, hrZeroC, hrZeroName ▸ hSpellsDecode `Nat.zero (by decide) hZ hrZ⟩
-  obtain ⟨rSucc, hrSuccC, hrSuccName⟩ := hSpellsInCone `Nat.succ (by decide) (by decide) hS dS hrS rdS sfS
-  have hKeepS : keepOfCone C decodeName hS = true :=
-    keepOfCone_eq_true_iff.mpr ⟨rSucc, hrSuccC, hrSuccName ▸ hSpellsDecode `Nat.succ (by decide) hS hrS⟩
-  have hNatHead : ∀ h, job.context.known.nat = some h → DenotesHead N h 0 Pe.nat := fun h eq => by
-    have same := Option.some.inj (eq.symm.trans hknN)
-    exact same ▸ workerHeadAt (ν := ν) hc (by decide) (by decide) hrN rdN sfN pNat
-  have hZeroHead : ∀ h, job.context.known.nat_zero = some h → DenotesHead N h 0 Pe.zero := fun h eq => by
-    have same := Option.some.inj (eq.symm.trans hknZ)
-    exact same ▸ workerHeadAt (ν := ν) hc (by decide) (by decide) hrZ rdZ sfZ pZero
-  have hSuccHead : ∀ h, job.context.known.nat_succ = some h → DenotesHead N h 0 Pe.succ := fun h eq => by
-    have same := Option.some.inj (eq.symm.trans hknS)
-    exact same ▸ workerHeadAt (ν := ν) hc (by decide) (by decide) hrS rdS sfS pSucc
-  -- Bools: case split on whether `Bool ∈ C.map (·.name)`
-  have hBoolOfCtor : ∀ {sp : Model.Name} {h : U32} {d : DeclInfo},
-      (sp = `Bool.true ∨ sp = `Bool.false) → gen.resolve sp = some h → W.decl h = some d → d.Safe →
-      (∃ rB ∈ C, rB.name = `Bool) ∧
-        ∃ parent np nf, d.kind = .Constructor parent np nf ∧ decodeName parent = some `Bool := by
-    intro sp h d hwhich hres hd hsafeD
-    have hspF : sp ∈ fixedSpellings := by rcases hwhich with rfl | rfl <;> decide
-    have hspM : sp ∈ Model.fixedNames := by rcases hwhich with rfl | rfl <;> decide
-    obtain ⟨rC, hrCC, hrCName⟩ := hSpellsInCone sp hspF hspM h d hres hd hsafeD
-    have hrCLog : rC ∈ Model.logical k.entries := by
-      have h1 := (Model.cone_sublist _ _ _ _).subset hrCC
-      exact List.mem_filter.mpr ⟨allRows_take_subset (List.mem_filter.mp h1).1, (List.mem_filter.mp h1).2⟩
-    obtain ⟨_, schemaC⟩ := workerRowReserved hinv hrCLog
-    have hshape : rC.kind = .ctor `Bool 0 0 := by
-      rcases hwhich with rfl | rfl <;> simp [Model.ReservedOK, hrCName] at schemaC
-      all_goals exact schemaC.2.2.2.1
-    obtain ⟨rB, hrBC, hrBName⟩ := hClosed rC hrCC `Bool (by simp [Model.Row.refs, hshape, Model.Kind.refs])
-    obtain ⟨d', hd', hphys⟩ := hc.coneRow h rC hrCC (hrCName ▸ hSpellsDecode sp hspF h hres)
-    rw [hd] at hd'; cases hd'
-    obtain ⟨parent, np, nf, hdk, hpd, _, _⟩ := hphys.kindCtorRev `Bool 0 0 hshape
-    exact ⟨⟨rB, hrBC, hrBName⟩, parent, np, nf, hdk, hpd⟩
-  have hBoolWitness : ∀ {b ff tt : U32}, native.boolean ev job.context.known = .ok (some (b, ff, tt)) →
-      (∃ rB ∈ C, rB.name = `Bool) ∧ decodeName b = some `Bool ∧
-        job.context.known.bool_false = some ff ∧ job.context.known.bool_true = some tt := by
-    intro b ff tt hrun
-    obtain ⟨eqF, eqT, ⟨d, np, nf, hget, hkind⟩, _⟩ := workerBooleanSlots (Layered.Stateful.Native.declsMapAgree_of_envRows hsnapE.1) hrun
-    have hread : W.decl tt = some (declInfo d) := by
-      rw [staticWorld_decl_rows hsnapE.1 tt, (env_get_rows hsnapE.1 _ _).mp hget]; rfl
-    have hsf := hc.knownReservedSafe.2.2.2.1 tt _ eqT hread
-    obtain ⟨hBC, parent, np', nf', hshape, hdec⟩ :=
-      hBoolOfCtor (.inl rfl) (hKnownMatch.bool_true.symm.trans eqT) hread hsf
-    change d.kind = .Constructor parent np' nf' at hshape
-    rw [hkind] at hshape; cases hshape
-    exact ⟨hBC, hdec, eqF, eqT⟩
-  suffices hBoolsEx : ∃ Bl : Option (Bools P.E),
-      (∀ h, (restrictWorld W (keepOfCone C decodeName)).ReservedSafe W.known.bool_true h →
-        ∃ B, Bl = some B ∧ DenotesHead N h 0 B.tt) ∧
-      (∀ h, (restrictWorld W (keepOfCone C decodeName)).ReservedSafe W.known.bool_false h →
-        ∃ B, Bl = some B ∧ DenotesHead N h 0 B.ff) ∧
-      (∀ b ff tt, native.boolean ev job.context.known = .ok (some (b, ff, tt)) →
-        ∃ B, Bl = some B ∧
-          keepOfCone C decodeName b = true ∧ keepOfCone C decodeName ff = true ∧
-          keepOfCone C decodeName tt = true ∧
-          DenotesHead N b 0 B.bool ∧ DenotesHead N ff 0 B.ff ∧ DenotesHead N tt 0 B.tt) by
-    obtain ⟨Bl, trueHead, falseHead, boolHeads⟩ := hBoolsEx
-    refine ⟨Pe, Bl, hLitN, ?_, ?_, ?_⟩
-    · intro j hsafeJ
-      obtain ⟨B, eq, occ, rc, res, co, den⟩ := trueHead j hsafeJ
-      exact ⟨B, occ, rc, eq, res, co, den⟩
-    · intro j hsafeJ
-      obtain ⟨B, eq, occ, rc, res, co, den⟩ := falseHead j hsafeJ
-      exact ⟨B, occ, rc, eq, res, co, den⟩
-    · intro cname opC occ rc _ opReadC authC resC coC
-      obtain ⟨d, hread, harity, hsafeC⟩ := authC.2.queryRow
-      have hrow : g.rows cname = some d := Result.ok_injective ((hEnvOK.table.map cname).symm.trans hread)
-      have hKeepC : keepOfCone C decodeName cname = true := by
-        change (if keepOfCone C decodeName cname = true then some (handleOcc cname) else none) = some occ at resC
-        cases hk : keepOfCone C decodeName cname with
-        | false => simp [hk] at resC
-        | true => rfl
-      have hSdropC : S_drop cname = false := by simp [S_drop, keep, hKeepC]
-      have hReadM : (maskWorld W₀ S_drop).decl cname = some (declInfo d) := by
-        rw [hMaskEq, restrictWorld]
-        simp only [hKeepC, ↓reduceIte, hW₀Eq]
-        rw [staticWorld_decl_rows hsnapE.1 cname, hrow]; rfl
-      obtain ⟨coord, nd, ty, u, coordRead, _, _, _, head, _⟩ :=
-        hAgreeMasked.declSound cname _ occ hReadM resC
-      have eq : rc = coord := Option.some.inj (coC.symm.trans coordRead)
-      subst rc
-      obtain ⟨hOp, hden, _⟩ := head (ℓ := 0) List.nil (by simp [declInfo, harity])
-      have atHead : DenotesHead N cname 0 hOp := ⟨occ, coord, resC, coC, hden⟩
-      refine ⟨hOp, hden, Layered.Stateful.Native.nativeMatch_verifiedClosed
-        (S_drop := S_drop) (L := N) (P := Pe) (Bl := Bl)
-        authC.2 vf hKnownNew (fun sp hsp m₁ m₂ hden hres => by
-          have hkc := arenaCell_agree hkeysS.tables.2.1 hsnapE.2.2.tables.2.1 hsnapE.2.1.2.2.2
-          rw [hkc] at hden
-          exact hDecodeInj m₁ m₂ sp (workerDecodeName_of hden)
-            (hSpellsDecode sp (Layered.Session.strLit_fixed sp hsp) m₂ hres))
-        rfl rfl rfl hsubW hcleanW hSdropC hAgreeMasked
-        (staticWorld_natOp_to_opOfSpelling hkeysS hsnapE.2.1 hsnapE.2.2 opReadC)
-        (.ofKey hKeepC) ?_ atHead ?_ ?_⟩
-      · intro d' hread'
-        rw [hReadM] at hread'; cases hread'; exact hsafeC
-      · intro na ze su hn hz hs
-        have hna : na = hN := Option.some.inj (hn.symm.trans hknN)
-        have hze : ze = hZ := Option.some.inj (hz.symm.trans hknZ)
-        have hsu : su = hS := Option.some.inj (hs.symm.trans hknS)
-        subst hna hze hsu
-        exact ⟨.ofKey hKeepN, .ofKey hKeepZ, .ofKey hKeepS,
-          hNatHead na hknN, hZeroHead ze hknZ, hSuccHead su hknS, hLitN⟩
-      · intro b ff tt hrun
-        obtain ⟨B, eq, hKB, hKF, hKT, hb, hf, ht⟩ := boolHeads b ff tt hrun
-        exact ⟨B, eq, .ofKey hKB, .ofKey hKF, .ofKey hKT, hb, hf, ht⟩
-
-  revert hBoolWitness
-
 finish_proof worker_declDerivesCert_sound_proof := by
-  by_cases hBoolIn : ∃ rB ∈ C, rB.name = `Bool
-  · obtain ⟨rB, hrBC, hrBName⟩ := hBoolIn
-    have hBoolMemP : `Bool ∈ P.rows.map (·.name) := List.mem_map.mpr
-      ⟨rB.rename ν, hHosts rB hrBC, by simp [Model.Row.rename, hrBName, ν.fixed `Bool (by decide)]⟩
-    obtain ⟨B, T, F, pB, pT, pF, _, _⟩ := P.denotes.reserved.bool hBoolMemP
-    let bools : Bools P.E := ⟨B, F, T⟩
-    refine ⟨some bools, ?_, ?_, ?_⟩
-    · intro h ⟨hres, d, hread, hsf⟩
-      exact ⟨bools, rfl, workerHeadAt (ν := ν) hc (by decide) (by decide)
-        (hKnownMatch.bool_true.symm.trans hres) (restrict_decl_some hread).2 hsf pT⟩
-    · intro h ⟨hres, d, hread, hsf⟩
-      exact ⟨bools, rfl, workerHeadAt (ν := ν) hc (by decide) (by decide)
-        (hKnownMatch.bool_false.symm.trans hres) (restrict_decl_some hread).2 hsf pF⟩
-    · intro b ff tt hrun
-      obtain ⟨_, hdecB, eqF, eqT⟩ := hBoolWitness hrun
-      have hKeepB : keepOfCone C decodeName b = true :=
-        keepOfCone_eq_true_iff.mpr ⟨rB, hrBC, hrBName.symm ▸ hdecB⟩
-      have hDenB : DenotesHead N b 0 bools.bool :=
-        workerHeadAtOfCone (ν := ν) hc (by decide) hrBC (hrBName.symm ▸ hdecB) hrBName pB
-      obtain ⟨dT, hrdT, hsfT⟩ : ∃ dT, W.decl tt = some dT ∧ dT.Safe := by
-        obtain ⟨_, _, ⟨d, _, _, hget, _⟩, _⟩ := workerBooleanSlots (Layered.Stateful.Native.declsMapAgree_of_envRows hsnapE.1) hrun
-        have hr : W.decl tt = some (declInfo d) := by
-          rw [staticWorld_decl_rows hsnapE.1 tt, (env_get_rows hsnapE.1 _ _).mp hget]; rfl
-        exact ⟨declInfo d, hr, hc.knownReservedSafe.2.2.2.1 tt _ eqT hr⟩
-      obtain ⟨rT, hrTC, hrTName⟩ :=
-        hSpellsInCone `Bool.true (by decide) (by decide) tt _ (hKnownMatch.bool_true.symm.trans eqT) hrdT hsfT
-      have hKeepT : keepOfCone C decodeName tt = true :=
-        keepOfCone_eq_true_iff.mpr ⟨rT, hrTC, hrTName ▸ hSpellsDecode `Bool.true (by decide) tt (hKnownMatch.bool_true.symm.trans eqT)⟩
-      have hDenT : DenotesHead N tt 0 bools.tt :=
-        workerHeadAt (ν := ν) hc (by decide) (by decide) (hKnownMatch.bool_true.symm.trans eqT) hrdT hsfT pT
-      -- Also Bool.false from native.boolean
-      have hrdF : ∃ dF, W.decl ff = some dF ∧ dF.Safe := by
-        obtain ⟨_, _, _, d, getDecl⟩ :=
-          workerBooleanSlots (Layered.Stateful.Native.declsMapAgree_of_envRows hsnapE.1) hrun
-        have read : W.decl ff = some (declInfo d) := by
-          rw [staticWorld_decl_rows hsnapE.1 ff, (env_get_rows hsnapE.1 _ _).mp getDecl]
-          rfl
-        exact ⟨declInfo d, read, hc.knownReservedSafe.2.2.2.2 ff _ eqF read⟩
-      obtain ⟨dF, hreadF, hsfF⟩ := hrdF
-      obtain ⟨rF, hrFC, hrFName⟩ :=
-        hSpellsInCone `Bool.false (by decide) (by decide) ff dF (hKnownMatch.bool_false.symm.trans eqF) hreadF hsfF
-      have hKeepF : keepOfCone C decodeName ff = true :=
-        keepOfCone_eq_true_iff.mpr ⟨rF, hrFC, hrFName ▸ hSpellsDecode `Bool.false (by decide) ff (hKnownMatch.bool_false.symm.trans eqF)⟩
-      have hDenF : DenotesHead N ff 0 bools.ff :=
-        workerHeadAt (ν := ν) hc (by decide) (by decide) (hKnownMatch.bool_false.symm.trans eqF) hreadF hsfF pF
-      exact ⟨bools, rfl, hKeepB, hKeepF, hKeepT, hDenB, hDenF, hDenT⟩
-  · refine ⟨none, ?_, ?_, ?_⟩
-    · rintro h ⟨hres, d, hread, hsf⟩
-      exact (hBoolIn (hBoolOfCtor (.inl rfl) (hKnownMatch.bool_true.symm.trans hres)
-        (restrict_decl_some hread).2 hsf).1).elim
-    · rintro h ⟨hres, d, hread, hsf⟩
-      exact (hBoolIn (hBoolOfCtor (.inr rfl) (hKnownMatch.bool_false.symm.trans hres)
-        (restrict_decl_some hread).2 hsf).1).elim
-    · intro _ _ _ hrun
-      exact (hBoolIn (hBoolWitness hrun).1).elim
+  apply worker_cone_native hphysTerms hkeysS hsnapE hEnvOK hKnownRes hKnownNew hDeclsClosed hinv
+    _ (fun h => workerDecodeName_of h) hHosts hClosed hc hKeepClosed
+  intro r hr
+  have h1 := (Model.cone_sublist _ _ _ _).subset hr
+  exact List.mem_filter.mpr ⟨allRows_take_subset (List.mem_filter.mp h1).1, (List.mem_filter.mp h1).2⟩
 
 /-- A `DeclDerivesCert` on the worker's static world `staticWorld s.t ev job.context job.context.known`
 discharges `Model.Checks e.spelled (k.entries.take idx) e.decl e.rows` for a queued safe job. -/

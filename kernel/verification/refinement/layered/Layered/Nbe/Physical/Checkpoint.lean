@@ -39,7 +39,8 @@ private theorem list_take_eq_of_prefix {α : Type} {xs ys : List α}
     rw [List.getElem?_eq_getElem (by omega)] at h1
     exact Option.some.inj h1
 
-private theorem vec_ext {α : Type} {v₁ v₂ : alloc.vec.Vec α} (h : v₁.val = v₂.val) : v₁ = v₂ := by
+/-- A vector is determined by the list of elements in its slice. -/
+theorem vec_ext {α : Type} {v₁ v₂ : alloc.vec.Vec α} (h : v₁.val = v₂.val) : v₁ = v₂ := by
   cases v₁; cases v₂; congr 1; exact Slice.ext _ _ h
 
 private theorem eq_ok_of_wp_eq {α : Type} {r : Result α} {a : α}

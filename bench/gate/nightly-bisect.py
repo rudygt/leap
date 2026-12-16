@@ -3,8 +3,10 @@
 (verdict.json) that the previous full nightly's (the newest earlier one whose Lean tests ran) did not have are the
 items: a module of a cold-build shard (mathlib-NAME: it failed, built incompatible with stock, or its messages differ
 from stock's), a module of Lean core (it failed, or built incompatible with stock or with other IR), a Lean test, or a
-measure of the memory milestone (verdict.py's milestone: it grew past its limit over the previous night's; a probe
-builds the milestone at the commit and compares with that night's result).
+measure of the memory milestone (verdict.py's milestone: it grew past its limit over the reference measured beside it,
+in both orders; the probe measures the head with the previous nightly's revision beside it on one VM, head, reference,
+reference, head, bench/gate/shard-milestone.sh, and
+a pair that reproduces it names the range between them, not a commit: each commit would need a pair of its own).
 Items of one shard with the same first line (select.py's signature) share one representative, at most REPS per shard.
 Each probe (shard-probe.sh, on a fresh stateless xlarge VM via stateless-run.sh, in a checkout of the probed commit with main's shard-probe.sh beside) builds a
 shard's representatives with their closures in the shard's workspace, runs its tests, or builds Lean core's
@@ -25,7 +27,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 sys.path.insert(0, str(REPO / 'bench/lean-tests'))
 sys.path.insert(0, str(HERE))
-from verdict import MILESTONE, MILESTONE_LIMITS, lean_version, milestone_regressions, previous_milestone
+from verdict import MILESTONE, MILESTONE_LIMITS, both_orders, lean_version, milestone_pairs
 MILESTONE_ITEMS = {label for label, _ in MILESTONE_LIMITS.values()}
 SPLIT, REPS, HOURS = 3, 4, 3
 # Each cold-build shard's workspace (nightly.sh's, the Lake projects' from nightly-lake.txt).
@@ -58,19 +60,20 @@ def signature(text):
     return re.sub(r'[0-9]+', 'N', re.sub(r'\b[\w.]*\.[\w.]+\b', 'X', text))[:80]
 
 
-# The previous night's milestone results ({shard: result.json}), each milestone probe's reference.
-baseline = {}
+# The previous nightly's revision, which each milestone probe measures beside the probed commit on the same VM
+# (shard-milestone.sh) and judges it against.
+reference = None
 
 
 def judge(part, item, d):
     """Whether item fails in probe directory d: True, False, or None (no result: the probe did not get to it)."""
     if part in MILESTONE:
-        if part not in baseline:
+        # The probed commit's measurements (d, its directory under bisect/COMMIT) against the reference's beside them on
+        # the same VM, in both orders: pairs not all measured, of those revisions and comparable are unknown, not a pass.
+        pairs, _ = milestone_pairs(d, d.parent.name, reference)
+        if not pairs:
             return None
-        result = json.loads((d / 'result.json').read_text()) if (d / 'result.json').is_file() else None
-        if not result or result.get('exit') != 0:
-            return None
-        return item in milestone_regressions(baseline[part], result)
+        return item in both_orders(pairs, [k for k, (label, _) in MILESTONE_LIMITS.items() if label == item])
     if part == 'tests':
         import run
         deviations = dict(l.split('\t', 1) for l in (REPO / 'bench/lean-tests/deviations.tsv').read_text().splitlines())
@@ -109,8 +112,8 @@ def probe(out, commit, part, items, again):
             (Path(tree) / 'bench/gate/shard-probe.sh').write_text((HERE / 'shard-probe.sh').read_text())
             (Path(tree) / 'bench/gate/shard-probe.sh').chmod(0o755)
             if part in MILESTONE:
-                args = [str(d), 'milestone', 'user' if part.endswith('-user') else 'root']
-                profile, build_mode = 'milestone', 'measure'
+                args = [str(d), 'milestone', 'user' if part.endswith('-user') else 'root', reference]
+                profile, build_mode = f'milestone:{reference}', 'measure'
             elif part in WORKSPACES:
                 ws = WORKSPACES[part]
                 args = [str(d), 'mathlib', ws] + sorted(items)
@@ -153,11 +156,8 @@ def main():
     previous = earlier[-1]
     prev = (previous / 'revision').read_text().strip()
     new = {k: v for k, v in failures(out).items() if k not in failures(previous)}
-    for part in MILESTONE:
-        path = out / part / 'result.json'
-        found = path.is_file() and previous_milestone(out, part, json.loads(path.read_text()))
-        if found:
-            baseline[part] = found[1]
+    global reference
+    reference = prev
     # One representative per shard and signature, at most REPS per shard.
     groups, reps = {}, {}
     for (part, item), first in sorted(new.items()):
@@ -223,11 +223,18 @@ def main():
                 left.append((k, line[lo], line[hi]))
         return found, left
 
-    ends = round_([(c, part, items) for part, items in by_part.items() for c in (head, prev)])
-    unreproduced = [k for k in reps if ends[(head, *k)] is not True]
-    data = [k for k in reps if ends[(head, *k)] is True and ends[(prev, *k)] is True]
+    # Both endpoints, the milestone's in one probe: the head measured with the previous nightly's revision beside it.
+    ends = round_([(c, part, items) for part, items in by_part.items() for c in ((head,) if part in MILESTONE else (head, prev))])
+    unreproduced = [k for k in reps if ends[(head, *k)] is False]
+    # A milestone item the pair reproduces lies between the endpoints: its commits are not probed one by one (each would
+    # need a pair of its own).
+    paired = [k for k in reps if k[0] in MILESTONE and ends[(head, *k)] is True]
+    # No result at the head that compares (a milestone probe on another CPU model or kernel than its reference, or a
+    # probe that did not finish): not bisected, and not taken for a pass.
+    unjudged = [k for k in reps if ends[(head, *k)] is None]
+    data = [k for k in reps if k[0] not in MILESTONE and ends[(head, *k)] is True and ends[(prev, *k)] is True]
     # Bisect main's first-parent line: each item's first failing commit on it, a landing's merge or a commit of main.
-    pending, unresolved = bisect_line(commits, prev, [k for k in reps if k not in unreproduced and k not in data])
+    pending, unresolved = bisect_line(commits, prev, [k for k in reps if k not in unreproduced and k not in unjudged and k not in paired and k not in data])
     pending = list(pending.items())
     # A merge on that line brings in its second parent's commits (land merges main into the branch it lands, which main
     # then takes): when an item fails at the second parent too, the change came in through it, and the merge only
@@ -291,6 +298,12 @@ def main():
         lines.append(f'unresolved between {lo[:12]} and {hi[:12]} (its {HOURS} hours ran out): {k[0]} {k[1]}')
     for k in unreproduced:
         lines.append(f'passing at {head[:12]} in a focused probe, not bisected: {k[0]} {k[1]}')
+    for k in unjudged:
+        lines.append(f'no comparable result at {head[:12]} in a probe (a milestone pair not measured, failed or not '
+                     f'comparable, or a probe that did not finish), not bisected: {k[0]} {k[1]}')
+    for k in paired:
+        lines.append(f'failing at {head[:12]} against {prev[:12]} measured beside it on one VM, somewhere in its '
+                     f'{len(commits)} commits, not bisected further: {k[0]} {k[1]}')
     for k in data:
         lines.append(f'failing at the previous nightly ({prev[:12]}) too in a probe, not bisected: {k[0]} {k[1]}')
     lines.append(f'{len(new)} new failures against {previous.name}, {len(reps)} representatives, {len(commits)} commits')

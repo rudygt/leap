@@ -49,7 +49,7 @@ A logical step per line is not available during the fold: a queued declaration i
 - the install-time dependency check gives the footprint property over `CFootprint`: every constant a row mentions, through fixed spellings and transitively through the rows it reaches, is declared earlier in the stream or in the same atomic block. This rules out cycles such as `thm f := g; thm g := f`. It covers both modes of the check (`check_dependencies` and `check_dependencies_for`) and needs the dependency tables (`dependencies`, `dep_graph.owner`) not to be stale for any node they mark.
 - a queued job keeps only handles made before the record that queued it: its type and value come from the index maps, filled before the checkpoint, and `job.value` aliases the row's body.
 
-**Assembly.** After the final `flush` settles every queued job (`flush_ok`, `finish_batch_metalean_sound`), the conditional facts all hold. The `DeclStream` is assembled in stream order: by the footprint property, each row's logical step needs only rows before it.
+**Assembly.** Once every queued job has been checked successfully, discharge the conditional typing obligations in stream order. The footprint property lets each step of the `DeclStream` use the preceding rows and the declarations in its own atomic block.
 
 ## The ingest-table invariant
 
@@ -77,12 +77,12 @@ A logical step per line is not available during the fold: a queued declaration i
 
 **Errors.** `read` is claimed only on `.Ok`. An input that has already failed is refused by `transaction_ready`. Any other error passes through `transaction_result`, which sets `transaction_failed`, after `read_inner` may have submitted and finished a full batch of earlier jobs (framed by the existing batch theorems). Every later entry then refuses until a rollback, which `Transaction.lean` covers.
 
-**Flush.** `read_inner` ends with `flush`; `flush_ok` and `finish_batch_metalean_sound` settle the queued declarations, which is the point at which the assembly runs. `finish_batch_metalean_sound` gives `DeclMetaleanSound ∨ DiagnosticFallback` for each job, under its worker-provenance premises; `read_sound` carries `¬ DiagnosticFallback` at the current pin, and the premise disappears with the re-pin's cleanup of the diagnostic fallback (`check.rs:84-94`).
+**Flush.** The pinned extraction ends `read_inner` with `flush`. The production reader calls `flush_with_order(monotonic_deps)`. For a nonempty queue, `dispatch_batch` takes the jobs and `settle_batch` checks coverage by original job index. To prove `read_sound`, show that a successful flush leaves the queue empty and that each queued declaration has a successful check for its own job in its recorded context. Use the worker results to discharge the typing obligations even when the jobs ran out of order.
 
 ## Reuse
 
-- `ParseSoundness`: batch settlement, `DeclStreamStep`, `CheckedWorld`, the stream lemmas.
-- Use the builder frames to preserve `WorldAgreesC` and `finish_package_ok` for the package boundary. To rule out the pending-job alternative, establish that a successful flush empties the queue. Settlement for `read_and_check` needs the name table facts that survive dropping the interning table (`FlushNameTablesOK`).
+- `DeclStreamSoundness.lean` defines `CheckedWorld`, `DeclStreamStep` and `DeclStream`. The stateful theorem `flush_with_order_simP` gives `FlushPost` under its session hypotheses. The stateful release excludes the reader.
+- Use the builder frames to preserve `WorldAgreesC` and `finish_package_ok` for the package boundary. Settlement for `read_and_check` needs the name table facts that survive dropping the interning table (`FlushNameTablesOK`).
 - `QuotientDeclareSound`, `CheckSoundness.quotient_declare_metalean_sound`: quotient records unchanged.
 - `CheckBlock`, `CheckBlockNested`, `InductiveEndToEnd`: generalized over `BlockRecords`.
 - `Instantiate.instantiate_levels_ok`: the supplied recursors' readings.

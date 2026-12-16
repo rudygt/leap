@@ -871,7 +871,7 @@ impl HeaderState<'_> {
         let mut parts: Vec<String> = Vec::new();
         loop {
             let i = self.pos;
-            if self.at_end(i) { return self.fail("unexpected end of input"); }
+            if self.at_end(i) { return self.fail("unexpected end of input; expected identifier"); }
             let c = self.at(i);
             if c == ID_BEGIN_ESCAPE {
                 let start = self.next_pos(i);

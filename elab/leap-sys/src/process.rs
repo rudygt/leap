@@ -649,3 +649,75 @@ pub fn clone_dirty_writer_child(bytes: usize) -> io::Result<(ClonedChild, io::Pi
         Ok((ClonedChild { pid, _stack: stack, _args: CloneArgs::Dirty(args), reaped: false }, req_tx, ack_rx))
     }
 }
+
+/// Whether the peer connected on `stream` has the same effective user ID as this process (`SO_PEERCRED`).
+#[cfg(target_os = "linux")]
+pub fn peer_is_self_uid(stream: &std::os::unix::net::UnixStream) -> io::Result<bool> {
+    let cred = rustix::net::sockopt::socket_peercred(stream).map_err(io::Error::from)?;
+    Ok(cred.uid == rustix::process::geteuid())
+}
+
+/// Enable kernel credential delivery (`SO_PASSCRED`) on a Unix datagram socket so `recv_same_uid_dgram`
+/// can verify the sender's effective user ID on every datagram.
+#[cfg(target_os = "linux")]
+pub fn enable_dgram_passcred(socket: &std::os::unix::net::UnixDatagram) -> io::Result<()> {
+    rustix::net::sockopt::set_socket_passcred(socket, true).map_err(io::Error::from)
+}
+
+/// Receive one datagram from `socket` into `buf` and verify via `SCM_CREDENTIALS` that its sender has the
+/// same effective user ID as this process. Returns `Ok(Some(n))` on a same-UID datagram, `Ok(None)` when the
+/// datagram lacks valid same-UID credentials or was truncated, or `Err` on socket failure.
+#[cfg(target_os = "linux")]
+pub fn recv_same_uid_dgram(
+    socket: &std::os::unix::net::UnixDatagram,
+    buf: &mut [u8],
+) -> io::Result<Option<usize>> {
+    use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, recvmsg};
+    use std::mem::MaybeUninit;
+    let mut iov = [io::IoSliceMut::new(buf)];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmCredentials(1))];
+    let mut control = RecvAncillaryBuffer::new(&mut space);
+    let msg = recvmsg(socket, &mut iov, &mut control, RecvFlags::CMSG_CLOEXEC).map_err(io::Error::from)?;
+    let self_uid = rustix::process::geteuid();
+    let mut same_uid = false;
+    for cmsg in control.drain() {
+        if let RecvAncillaryMessage::ScmCredentials(cred) = cmsg {
+            same_uid = cred.uid == self_uid;
+        }
+    }
+    if same_uid && !msg.flags.intersects(ReturnFlags::TRUNC | ReturnFlags::CTRUNC) {
+        Ok(Some(msg.bytes))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::unix::net::{UnixDatagram, UnixStream};
+
+    #[test]
+    fn unix_stream_peer_uid_matches_self() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        assert!(peer_is_self_uid(&a).unwrap());
+    }
+
+    #[test]
+    fn unix_dgram_passcred_accepts_same_uid_and_rejects_without_passcred() {
+        let (rx, tx) = UnixDatagram::pair().unwrap();
+        let mut buf = [0u8; 12];
+        let payload = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        // Without SO_PASSCRED, no SCM_CREDENTIALS arrives, so the datagram is rejected.
+        tx.send(&payload).unwrap();
+        assert_eq!(recv_same_uid_dgram(&rx, &mut buf).unwrap(), None);
+        // With SO_PASSCRED enabled, a same-UID datagram is accepted intact.
+        enable_dgram_passcred(&rx).unwrap();
+        tx.send(&payload).unwrap();
+        assert_eq!(recv_same_uid_dgram(&rx, &mut buf).unwrap(), Some(12));
+        assert_eq!(buf, payload);
+        // Oversized (truncated) datagrams are rejected even from the same UID.
+        tx.send(&[0x55u8; 16]).unwrap();
+        assert_eq!(recv_same_uid_dgram(&rx, &mut buf).unwrap(), None);
+    }
+}

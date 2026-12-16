@@ -414,7 +414,7 @@ theorem generate_nested_nested_ok
     (fun n hn => by rw [hn0]; exact (hGoodR n (memDeref hn)).1)
     (fun _ _ i _ hi _ _ _ => (hIndR i (memDeref (List.mem_of_getElem? hi))).2.2)
     p1 p2 p3 p4 hiA hparams hstart hformers hrecursive hdecInds hcont2 hctors hdecCtors hcont3 helim hk hbranch
-    hstart4 hrecDecl hdep hwithoutA hdeclareA hcheckA hinstallA T0 hHolder0 hBase0 hStore0
+    hstart4 hrecDecl hdep hwithoutA hdeclareA hcheckA hinstallA T0 hHolder0 hBase0 (.refl _) hStore0
   dsimp only [Prod.fst, Prod.snd] at hgenerate hContainer hIndex hIndexLen hRestore
   obtain ⟨G1, D1, ul, pqs, ds, G3, D3, G5, D5, G7, D7, inv1, world1, env1, frame13, p1D, s1D, partial1,
     evalRes, evalLevels, uLevels, formerCerts, formerClean, gadgets, opened, litParams, tele, valueFree, lenParams,
@@ -424,7 +424,7 @@ theorem generate_nested_nested_ok
     p7D, indBound7, indScoped7, ctorRaw, lenShapes, discrK, propElim, freshElim, hokA, levelsA, instA,
     resA, growNA, growLA, growN5A, growL5A, growN8A, growL8A, growL78, growNamesA, tablesA,
     knownA, storeA, rowsA, subRowsA, envA, recIs, recNamesA, verdictsA, keysA, frameA, progressA,
-    countA, spell1, spell2, spell3, spell4⟩ := hPostA
+    countA, spell1, spell2, spell3, spell4, _⟩ := hPostA
   have grow0A : TermsGrow inp0.t inpA.t := fun _ _ _ => ⟨hokA, levelsA, instA, growNA, growLA⟩
   have growRA : TermsGrow inputR.t inpA.t := ht0 ▸ grow0A
   have namesRA : ArenaExtends inputR.env.names inpA.env.names := hn0 ▸ growNamesA

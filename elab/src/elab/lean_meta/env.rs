@@ -9899,28 +9899,36 @@ fn module_ir_entries<C: Core>(rt: &mut Rt<H<C>>, module: &str, name: &str) -> Op
     module_ir_entries_by_id(rt, id, name)
 }
 
-/// Partition an `Array (Name × Array Entry)` into `(hot, optional_cold, cold_exts, optional_decl_map)`.
+/// Partition an `Array (Name × Array Entry)` into `(hot, optional_cold, cold_exts, optional_decl_map)`,
+/// skipping empty entry arrays and sorting by extension name to match [`module_export`].
 fn split_entries(entries: Ref<'_>, extract_decl_map: bool) -> (Obj, Option<Obj>, Vec<String>, Option<Obj>) {
-    let mut hot = Vec::new();
-    let mut cold = Vec::new();
+    let mut hot: Vec<(String, Obj)> = Vec::new();
+    let mut cold: Vec<(String, Obj)> = Vec::new();
     let mut cold_exts = Vec::new();
-    let mut decl_map = Vec::new();
+    let mut decl_map: Vec<(String, Obj)> = Vec::new();
     for k in 0..entries.array_size() {
         let pair = entries.array_get(k);
+        if pair.field(1).array_size() == 0 {
+            continue;
+        }
         let name = name_text(pair.field(0));
         let pair = pair.to_owned();
         if extract_decl_map && name == "Lean.IR.declMapExt" {
-            decl_map.push(pair);
+            decl_map.push((name, pair));
         } else if is_cold_entry_ext(&name) {
-            cold_exts.push(name);
-            cold.push(pair);
+            cold_exts.push(name.clone());
+            cold.push((name, pair));
         } else {
-            hot.push(pair);
+            hot.push((name, pair));
         }
     }
-    let cold = (!cold.is_empty()).then(|| Obj::array(cold.into_iter()));
-    let decl_map = extract_decl_map.then(|| Obj::array(decl_map.into_iter()));
-    (Obj::array(hot.into_iter()), cold, cold_exts, decl_map)
+    let sorted = |mut l: Vec<(String, Obj)>| {
+        l.sort_by(|a, b| a.0.cmp(&b.0));
+        Obj::array(l.into_iter().map(|(_, p)| p))
+    };
+    let cold = (!cold.is_empty()).then(|| sorted(cold));
+    let decl_map = extract_decl_map.then(|| sorted(decl_map));
+    (sorted(hot), cold, cold_exts, decl_map)
 }
 
 /// The entries stock's build of `module`, standing in for ours, exports (its `.olean` parts' entries and its IR's), laid
@@ -12825,6 +12833,12 @@ fn realize_const_body<C: Core>(rt: &mut Rt<H<C>>, call: RealizeConst<'_>, realiz
         }
         // An enclosing realization's constants include them.
         rt.elab().replayed.extend(made.iter().copied());
+        {
+            let e = rt.elab();
+            e.note_realized(n);
+            for &c in made.iter() { e.note_realized(c); }
+        }
+        advance_decl_ngen(rt, core_state)?;
         return Ok(Obj::<lean_rt::view::IoResult<Any>>::ok(Obj::scalar(0)).erase());
     }
     if !rt.elab().realizes(n) {
@@ -12930,13 +12944,16 @@ fn realize_const_body<C: Core>(rt: &mut Rt<H<C>>, call: RealizeConst<'_>, realiz
         rt.elab().memoize_realization(n, start);
         let e = rt.elab();
         let made = e.realized_by[&n].consts.clone();
-        for &m in made.iter() { e.note_realization_owner(m, for_const); }
+        for &m in made.iter() {
+            e.note_realization_owner(m, for_const);
+            e.note_realized(m);
+        }
     }
     result
 }
 
 /// The generator of the Core state `state` (borrowed) moved past a child (`wrapAsync`'s `mkChild`).
-fn advance_decl_ngen<C: Core>(rt: &mut Rt<H<C>>, state: Ref<'_, lean_rt::view::StRef<lean_rt::views::CoreState>>) -> R<()> {
+pub(super) fn advance_decl_ngen<C: Core>(rt: &mut Rt<H<C>>, state: Ref<'_, lean_rt::view::StRef<lean_rt::views::CoreState>>) -> R<()> {
     let (prefix, idx, parents) = state.with_value(rt, |st| {
         let g = st.aux_decl_n_gen();
         (g.name_prefix().to_owned(), g.idx().small(), g.parent_idxs().to_owned())

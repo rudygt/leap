@@ -10,7 +10,8 @@
 # watch-main.sh minute (leap-minute.timer, duty_minute): the pool's VMs' lifetimes (pool_keepalive) and idle stops
 # (stop_idle; a lease or vm-wake resumes one), main's artifact toolchain set published (leap_set) and over main's own
 # Lean core (leap_core), ~/code/leap's origin kept leap's (repo_guard), the fetch, the kernel proof's release audit
-# queue (kernel-audit.sh tick), and every five minutes the shared checkout fast-forwarded to origin/main.
+# queue (kernel-audit.sh tick), the pull requests' automatic checks (pr-watch.py), and every five minutes the shared
+# checkout fast-forwarded to origin/main.
 # watch-main.sh ten-minutes (leap-ten-minutes.timer, duty_ten_minutes): the host's disk guard (host-disk.sh), the plan's
 # compute warning (budget_warn), the progress dashboard (dashboard/collect.py), stock's stale baselines measured again
 # (stock_baselines), the day's Boat spend (spend), job and dependency-set pruning (remote-job gc, deps-prune.py,
@@ -190,10 +191,11 @@ lane_state() {
 
 # duty_minute: the pool's and the checkout's upkeep, each minute (leap-minute.timer): the pool's lifetimes, idle stops,
 # main's toolchain set over its own Lean core, the repository guard, the fetch (three failures in a row tell infra),
-# the kernel audit's queue, and every five minutes the fast-forward of the shared checkout ~/code/leap, which workers run
-# remote-run and land from: to origin/main when it is on main without changes to tracked files; when it cannot be, the
-# journal says why, once per head and reason. A detached HEAD without changes to tracked files (someone checked out
-# origin/main) goes back on main first, when it and main are both on origin/main's history.
+# the kernel audit's queue, the pull requests' automatic checks (pr-watch.py), and every five minutes the fast-forward
+# of the shared checkout ~/code/leap, which workers run remote-run and land from: to origin/main when it is on main
+# without changes to tracked files; when it cannot be, the journal says why, once per head and reason. A detached HEAD
+# without changes to tracked files (someone checked out origin/main) goes back on main first, when it and main are both
+# on origin/main's history.
 duty_minute() {
   local repo=$HOME/code/leap why= err said
   pool_keepalive || true
@@ -209,6 +211,7 @@ duty_minute() {
       '{"event": "~/code/leap could not fetch origin three minutes in a row"}'
   fi
   "$REMOTE_DIR/kernel-audit.sh" tick || true
+  python3 -B "$REMOTE_DIR/pr-watch.py" || true
   [ $(( $(date +%s) / 60 % 5 )) = 0 ] || return 0
   if ! git -C "$repo" symbolic-ref -q HEAD > /dev/null && [ -z "$(git -C "$repo" status --porcelain --untracked-files=no)" ] &&
     git -C "$repo" merge-base --is-ancestor HEAD origin/main && git -C "$repo" merge-base --is-ancestor main origin/main; then

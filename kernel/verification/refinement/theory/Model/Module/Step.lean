@@ -1117,12 +1117,9 @@ theorem KM.ownerOf_of_mem {k : KM} (h : KM.Inv k) {e : MEntry} (he : e ∈ k.ent
     subst this
     rfl
 
-/-- `effectiveRows_safe_eq` holds in every reachable `KM.Inv` state.
-Proof idea: apply `effectiveRows_safe_eq` using `h.viewOK` and `KM.allRows_names_nodup`. -/
-theorem KM.inv_effectiveRows_safe_eq {k : KM} (h : KM.Inv k) :
-    k.effectiveRows.filter Row.safe = logical k.toK.entries := by
-  apply effectiveRows_safe_eq
-  intro r hr m hm hmn
+/-- Every row in `allRows k.toK.entries` named by an active mask entry has `partialFlag = true`. -/
+private theorem KM.inv_masked_partial {k : KM} (h : KM.Inv k) {r : Row} (hr : r ∈ allRows k.toK.entries)
+    {m : MaskedDef} (hm : m ∈ k.masked) (hmn : m.actualName = r.name) : r.partialFlag = true := by
   have hvok := h.viewOK
   cases hv : k.view with
   | none =>
@@ -1140,6 +1137,39 @@ theorem KM.inv_effectiveRows_safe_eq {k : KM} (h : KM.Inv k) :
     have := List.inj_on_of_nodup_map (KM.allRows_names_nodup h) hr hr'mem (hmn.symm.trans hr'n.symm)
     subst this
     exact hpart
+
+/-- `effectiveRows_safe_eq` holds in every reachable `KM.Inv` state.
+Proof idea: apply `effectiveRows_safe_eq` using `KM.inv_masked_partial`. -/
+theorem KM.inv_effectiveRows_safe_eq {k : KM} (h : KM.Inv k) :
+    k.effectiveRows.filter Row.safe = logical k.toK.entries :=
+  effectiveRows_safe_eq fun _ hr _ hm hmn => KM.inv_masked_partial h hr hm hmn
+
+/-- In every reachable `KM.Inv` state, masking preserves all recursor rows: masked entries turn rows
+into `.axiom` and only name partial rows, whereas every recursor row has `partialFlag = false`. -/
+theorem KM.inv_effectiveRows_recursor_iff {k : KM} (h : KM.Inv k) {r : Row}
+    (hk : ∃ np ni nm nmin rules kf ind, r.kind = .recursor np ni nm nmin rules kf ind) :
+    r ∈ k.effectiveRows ↔ r ∈ allRows k.toK.entries := by
+  constructor
+  · intro hr
+    obtain ⟨r0, hr0, hmr⟩ := List.mem_map.mp hr
+    unfold maskRow at hmr
+    split at hmr
+    · obtain ⟨_, _, _, _, _, _, _, hkind⟩ := hk
+      rw [← hmr] at hkind
+      cases hkind
+    · subst hmr; exact hr0
+  · intro hr
+    refine List.mem_map.mpr ⟨r, hr, ?_⟩
+    unfold maskRow
+    split
+    · rename_i hany
+      obtain ⟨m, hm, heq⟩ := List.any_eq_true.mp hany
+      have hmn : m.actualName = r.name := beq_iff_eq.mp heq
+      have hpartT := KM.inv_masked_partial h hr hm hmn
+      have hpartF := h.base.recursor_not_partial hr hk
+      rw [hpartF] at hpartT
+      cases hpartT
+    · rfl
 
 /-- Suffixes of an `ArtifactsClosed` list remain `ArtifactsClosed`.
 Proof idea: if timestamps are non-increasing (`Pairwise (· ≥ ·)`), `filter (·.2.1 ≤ m)` drops a

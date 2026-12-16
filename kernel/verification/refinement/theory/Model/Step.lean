@@ -315,6 +315,56 @@ structure Inv (k : K) : Prop where
 def Sound (k : K) : Prop :=
   ∃ P : Pred, P.rows = logical (checkedPrefix k.entries)
 
+/-- A recursor row produced by `RowsOf` belongs to an inductive declaration together with its
+layout alternative (`BlockUnsafeLayout` or `BlockLayoutPos`). -/
+theorem RowsOf.recursor_in_inductive {before : List Entry} {d : Decl} {rs : List Row}
+    (hro : RowsOf before d rs) {r : Row} (hr : r ∈ rs)
+    (hk : ∃ np ni nm nmin rules kf ind, r.kind = .recursor np ni nm nmin rules kf ind) :
+    ∃ (np0 : Nat) (types0 : List IndDecl),
+      d = .inductive np0 types0 ∧
+      (BlockUnsafeLayout ⟨np0, types0⟩ rs ∨
+        ∃ syn : BlockSyn ⟨np0, types0⟩, BlockLayoutPos (logical before) ⟨np0, types0⟩ syn rs) := by
+  obtain ⟨_, _, _, _, _, _, _, hkind⟩ := hk
+  cases d with
+  | «axiom» _ u =>
+    cases u with
+    | false => obtain ⟨_, _, _, hrs⟩ := hro; rw [hrs, List.mem_singleton] at hr; subst hr; cases hkind
+    | true => obtain ⟨_, _, _, _, hrs⟩ := hro; rw [hrs, List.mem_singleton] at hr; subst hr; cases hkind
+  | definition _ _ _ sf =>
+    cases sf with
+    | safe => obtain ⟨_, _, _, hrs⟩ := hro; rw [hrs, List.mem_singleton] at hr; subst hr; cases hkind
+    | «unsafe» => obtain ⟨_, _, _, _, hrs⟩ := hro; rw [hrs, List.mem_singleton] at hr; subst hr; cases hkind
+    | «partial» => obtain ⟨_, _, _, _, hrs⟩ := hro; rw [hrs, List.mem_singleton] at hr; subst hr; cases hkind
+  | «theorem» _ _ =>
+    obtain ⟨_, _, _, hrs⟩ := hro; rw [hrs, List.mem_singleton] at hr; subst hr; cases hkind
+  | «opaque» _ _ u =>
+    cases u with
+    | false => obtain ⟨_, _, _, hrs⟩ := hro; rw [hrs, List.mem_singleton] at hr; subst hr; cases hkind
+    | true => obtain ⟨_, _, _, _, hrs⟩ := hro; rw [hrs, List.mem_singleton] at hr; subst hr; cases hkind
+  | quotient _ _ =>
+    obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hrs⟩ := hro
+    rw [hrs, List.mem_singleton] at hr; subst hr; cases hkind
+  | mutualDefs _ _ =>
+    obtain ⟨_, _, _, _, hrs⟩ := hro; rw [hrs] at hr
+    obtain ⟨_, _, rfl⟩ := List.mem_map.mp hr; cases hkind
+  | «inductive» np0 types0 =>
+    obtain ⟨_, _, hlay⟩ := hro
+    refine ⟨np0, types0, rfl, ?_⟩
+    split at hlay
+    · exact .inl hlay
+    · exact .inr hlay
+
+/-- Every recursor row in a reachable model state has `partialFlag = false`. -/
+theorem Inv.recursor_not_partial {k : K} (h : Inv k) {r : Row} (hr : r ∈ allRows k.entries)
+    (hk : ∃ np ni nm nmin rules kf ind, r.kind = .recursor np ni nm nmin rules kf ind) :
+    r.partialFlag = false := by
+  obtain ⟨e, he, hre⟩ := List.mem_flatMap.mp hr
+  obtain ⟨i, hi, heq⟩ := List.getElem_of_mem he
+  have hro := h.rows i e (by rw [← heq]; exact List.getElem?_eq_getElem hi)
+  obtain ⟨_, _, -, hlay⟩ := hro.recursor_in_inductive hre hk
+  rcases hlay with hU | ⟨_, hpos⟩
+  · exact (hU.choose_spec.choose_spec.choose_spec.choose_spec.choose_spec.choose_spec.2.2.2.2.2.1 r hre).2
+  · exact (hpos.2.2.2.2.2.2.2.2.1 r hre).2
 theorem inv_init : Inv K.init where
   rows i _ h := by simp [K.init] at h
   checks i _ h := by simp [K.init] at h

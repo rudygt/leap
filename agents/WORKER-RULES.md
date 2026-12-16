@@ -4,7 +4,7 @@ leap (`~/code/leap`, zksecurity/leap, push to `main`) is a fast Lean 4.35 stack 
 
 ## Goals
 
-- **Memory:** the build's peak memory at or below stock's on the same machine: peak cgroup anon first, total Pss at the peak second, for Mathlib as a project's dependency (the user path) and as the workspace (root). Hold it while doing everything else.
+- **Memory:** peak memory at or below stock's on the same machine in every test and workflow we measure: peak cgroup anon first, total Pss at the peak second. The headline cases are Mathlib as a project's dependency (the user path) and as the workspace (root). Hold it while doing everything else.
 - **Speed:** builds 5× faster than stock in wall time on the same machine. Eight and sixteen cores are equally important targets. Report wall time and peak memory separately for each.
 - **Lean versions:** Lean 4.36, then 4.37, as supported toolchains beside 4.35.
 - **Compatibility:** users observe what stock Lean 4.35 does.

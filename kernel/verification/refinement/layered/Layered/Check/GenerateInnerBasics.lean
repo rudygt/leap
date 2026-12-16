@@ -170,7 +170,10 @@ def ComputationRulesFrame : Prop :=
       (∀ m, (m, true) ∈ checks'.native.contents.entries →
         ((m, true) ∈ checks.native.contents.entries ∧ checks'.verdict_known = checks.verdict_known) ∨
         ((m, true) ∈ inp.base_verdicts.2.contents.entries ∧ checks'.verdict_known = inp.base_verdicts.1)) ∧
-      GenerationCheckInput inp' checks' rows
+      GenerationCheckInput inp' checks' rows ∧
+      (∀ d ∈ recs.val, d.unsafe_ = false → SafeHeads (termCell inp.t.scope) rows d.ty ∧
+        ∀ np ni nm nmin rules k ind, d.kind = .Recursor np ni nm nmin rules k ind →
+          ∀ rule ∈ rules.val, SafeHeads (termCell inp.t.scope) rows rule.rhs)
 
 /-- Select a generation-check store. Its value-storage ghost follows the generation guard, and its
 actual native map is justified by the receipts for the selected key. -/
@@ -961,7 +964,10 @@ private theorem computationLoopFrame :
             ∀ rule ∈ rules.val, rule.rhs.val < termLen inp.t.scope) →
         inp' = { inp with t := inp'.t } ∧
           TermArenasExtend inp.t.scope inp'.t.scope ∧ ArenaExtends inp.t.u.levels inp'.t.u.levels ∧
-          VerdictsFrom checks' checks inp.base_verdicts ∧ GenerationCheckInput inp' checks' rows := by
+          VerdictsFrom checks' checks inp.base_verdicts ∧ GenerationCheckInput inp' checks' rows ∧
+          (∀ d ∈ sliceRest iter, d.unsafe_ = false → SafeHeads (termCell inp.t.scope) rows d.ty ∧
+            ∀ np ni nm nmin rules k ind, d.kind = .Recursor np ni nm nmin rules k ind →
+              ∀ rule ∈ rules.val, SafeHeads (termCell inp.t.scope) rows rule.rhs) := by
   partial_induct inductive.check_computation_rules_loop
   intro loop ih iter inp checks out run inp' checks' eq entry hterms
   subst eq
@@ -973,7 +979,7 @@ private theorem computationLoopFrame :
     cases head
     obtain ⟨_, rest⟩ := Prod.mk.inj (Result.ok_injective run)
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj rest
-    exact ⟨rfl, .refl _, .refl _, VerdictsFrom.refl _ _, entry⟩
+    exact ⟨rfl, .refl _, .refl _, VerdictsFrom.refl _ _, entry, fun _ h => by cases h⟩
   | cons d more =>
     simp only [remaining, List.head?_cons, List.tail_cons] at head tail
     cases head
@@ -983,19 +989,24 @@ private theorem computationLoopFrame :
     | Ok done =>
       cases done
       obtain ⟨bound, rhs⟩ := hterms d (by rw [remaining]; exact List.mem_cons_self)
-      obtain ⟨_, step, xn, xl, v1, entry1⟩ := computationRecursorFrame check entry bound rhs
+      obtain ⟨headsD, step, xn, xl, v1, entry1⟩ := computationRecursorFrame check entry bound rhs
       have keepsBound : ∀ {i : U32}, i.val < termLen inp.t.scope → i.val < termLen inp1.t.scope := by
         intro i hi
         obtain ⟨raw, den⟩ := entry.storeOK.terms.decodes i hi
         exact rawTermDenotes_lt entry1.storeOK.terms.store (den.mono xn.cells)
-      obtain ⟨rest, xn', xl', v2, final⟩ := ih iter' inp1 store1 _ run inp' checks' rfl entry1 (by
+      obtain ⟨rest, xn', xl', v2, final, headsTail⟩ := ih iter' inp1 store1 _ run inp' checks' rfl entry1 (by
         intro row hmem
         obtain ⟨old, oldRhs⟩ := hterms row (by rw [remaining]; exact List.mem_cons_of_mem _ (tail ▸ hmem))
         exact ⟨keepsBound old, fun np ni nm nmin rules k ind kind rule mem =>
           keepsBound (oldRhs np ni nm nmin rules k ind kind rule mem)⟩)
       have sameBase : inp1.base_verdicts = inp.base_verdicts := by rw [step]
       rw [sameBase] at v2
-      exact ⟨rest.trans (by rw [step]), xn.trans xn', xl.trans xl', v2.trans v1, final⟩
+      refine ⟨rest.trans (by rw [step]), xn.trans xn', xl.trans xl', v2.trans v1, final, fun row hmem hsafe => ?_⟩
+      rcases List.mem_cons.mp hmem with rfl | hmem'
+      · exact headsD hsafe
+      · obtain ⟨hty', hrhs'⟩ := headsTail row (tail.symm ▸ hmem') hsafe
+        exact ⟨hty'.shrink xn.cells, fun np ni nm nmin rules k ind kind rule rmem =>
+          (hrhs' np ni nm nmin rules k ind kind rule rmem).shrink xn.cells⟩
 
 theorem computationRulesFrame : ComputationRulesFrame := by
   intro rows inp inp' checks checks' recs run entry hterms
@@ -1003,9 +1014,10 @@ theorem computationRulesFrame : ComputationRulesFrame := by
   obtain ⟨iter, start, run⟩ := bind_eq_ok run
   simp only [SharedSlice.Insts.CoreIterTraitsCollectIntoIteratorSharedIter.into_iter] at start
   cases Result.ok_injective start
-  obtain ⟨same, xN, xL, verdicts, final⟩ := computationLoopFrame _ _ _ _ run _ _ rfl entry
+  obtain ⟨same, xN, xL, verdicts, final, heads⟩ := computationLoopFrame _ _ _ _ run _ _ rfl entry
     (by simpa [sliceRest] using hterms)
-  exact ⟨same, final.storeOK, final.levelWF, final.instOK, xN, xL, verdicts, final⟩
+  exact ⟨same, final.storeOK, final.levelWF, final.instOK, xN, xL, verdicts, final,
+    by simpa [sliceRest] using heads⟩
 
 #print axioms computationRulesFrame
 

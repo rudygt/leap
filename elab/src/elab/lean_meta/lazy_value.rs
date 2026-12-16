@@ -131,6 +131,24 @@ fn decode<C: Core>(h: &mut H<C>, l: &LazyValue) -> Expr {
     e
 }
 
+fn mapped_constants<C: Core>(h: &mut H<C>, root: &LazyValue) -> Vec<crate::name::Name> {
+    let m = module(h, root);
+    let meta = &h.elab_ref().m;
+    meta.env().lazy_constants(meta.st_ref(), m, root.source.1)
+}
+
+// Compiled callers of getUsedConstants can run its entire fold in native code.
+// Read the same distinct names in first-visit order directly from the mapped root.
+lean_rt::prim! {
+    pub(super) fn used_constants[C: Core](rt: H<C>) for lean_rt::overrides::ExprUsedConstants => (e) -> Obj<lean_rt::view::Array<lean_rt::views::Name>> {
+        let Some(root) = e.borrow().erase().external::<LazyValue>() else {
+            return rt.fallback_fn((e,));
+        };
+        let names = mapped_constants(&mut rt.host, root.get());
+        Ok(Obj::array_of(names.into_iter().map(|n| super::syntax::lean_name_owned(&mut rt.host, n))))
+    }
+}
+
 lean_rt::prim! {
     pub(super) fn fold_result[C: Core](rt: H<C>) for lean_rt::overrides::FoldConstsResult => (f, e, init, state) -> Obj {
         let Some(root) = e.borrow().erase().external::<LazyValue>() else {
@@ -140,10 +158,7 @@ lean_rt::prim! {
         if !(0..2).all(|i| state.borrow().field(i).field(0).same(Ref::scalar(0))) {
             return rt.fallback_fn((f, e, init, state));
         }
-        let root = root.get();
-        let m = module(&mut rt.host, root);
-        let meta = &rt.host.elab_ref().m;
-        let names = meta.env().lazy_constants(meta.st_ref(), m, root.source.1);
+        let names = mapped_constants(&mut rt.host, root.get());
         let mut acc = init;
         for n in names {
             let name = super::syntax::lean_name_owned(&mut rt.host, n).erase();
@@ -364,6 +379,13 @@ mod tests {
                 let root1 = make(&mut rt.host, (rm, ty1_node), TYPE);
                 let root2 = make(&mut rt.host, (rm, ty2_node), TYPE);
                 assert_eq!(rt.elab().m.st_ref().ex.persisted_len(), persisted_before, "creating lazy type roots must not decode");
+                assert_eq!(rt.host.exts.lazy_values.decoded[TYPE], 0);
+
+                let used = rt.find_str("Lean.Expr.getUsedConstants").unwrap();
+                let names = rt.call_objs(used, vec![root1.clone()]).unwrap();
+                let names = names.borrow().downcast::<lean_rt::view::Array<lean_rt::views::Name>>().unwrap();
+                assert_eq!(names.iter().map(lean_rt::name::to_string).collect::<Vec<_>>(), ["Nat", "LazyType.F"]);
+                assert_eq!(rt.elab().m.st_ref().ex.persisted_len(), persisted_before);
                 assert_eq!(rt.host.exts.lazy_values.decoded[TYPE], 0);
 
                 // Inspect root1 through every handle path; root2 stays untouched.

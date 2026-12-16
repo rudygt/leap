@@ -222,6 +222,9 @@ pub(crate) struct Entry {
     pub(crate) stock_files: Vec<PathBuf>,
     /// Whether the module's elaboration observed or embedded its source path (scoped per source path).
     pub(crate) path_dependent: bool,
+    /// Whether the entry depends on an absolute file outside the workspace/package tree (e.g. a toolchain binary):
+    /// reusable across worktrees on the same machine, omitted from portable release dependency packs.
+    pub(crate) has_external_abs: bool,
     /// Cached per-level interface digests (`pub`, `meta`, `all`) when recorded by the producer.
     pub(crate) self_digests: Option<crate::build::interface::SelfDigests>,
 }
@@ -625,7 +628,8 @@ impl UserCache {
             }
             stock_files.push(PathBuf::from(file));
         }
-        let (reads, missing_reads) = self.validate_reads(&cand.reads_json, &cand.norm_src, Some(canon_ws), cand.path_dependent)?;
+        let (reads, missing_reads, has_external_abs) =
+            self.validate_reads(&cand.reads_json, &cand.norm_src, Some(canon_ws), cand.path_dependent)?;
         Some(Entry {
             artifact: cand.artifact,
             messages: cand.messages.clone(),
@@ -633,6 +637,7 @@ impl UserCache {
             missing_reads,
             stock_files,
             path_dependent: cand.path_dependent,
+            has_external_abs,
             self_digests: cand.self_digests,
         })
     }
@@ -758,7 +763,7 @@ impl UserCache {
         // An artifact the store no longer has (pruned) leaves the module to build.
         let stored = crate::artifact::path(&self.store, &artifact);
         if !stored.is_file() { return None; }
-        let (reads, missing_reads) = self.validate_reads(
+        let (reads, missing_reads, has_external_abs) = self.validate_reads(
             entry["reads"].as_array().expect("an index entry's reads"),
             source,
             canon_ws,
@@ -772,6 +777,7 @@ impl UserCache {
             missing_reads,
             stock_files,
             path_dependent,
+            has_external_abs,
             self_digests,
         })
     }
@@ -782,10 +788,11 @@ impl UserCache {
         source: &Path,
         canon_ws: Option<&Path>,
         allow_abs: bool,
-    ) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
+    ) -> Option<(Vec<PathBuf>, Vec<PathBuf>, bool)> {
         let dir = source.parent().expect("a source's directory");
         let mut reads = Vec::new();
         let mut missing_reads = Vec::new();
+        let mut has_external_abs = false;
         for read in reads_json {
             let obj = read.as_object()?;
             let kind = obj.get("kind").and_then(|v| v.as_str())?;
@@ -829,6 +836,13 @@ impl UserCache {
                     }
                     rel.to_path_buf()
                 }
+                "external_abs" => {
+                    if !rel.is_absolute() {
+                        return None;
+                    }
+                    has_external_abs = true;
+                    rel.to_path_buf()
+                }
                 _ => return None,
             };
             match hash {
@@ -844,7 +858,7 @@ impl UserCache {
                 },
             }
         }
-        Some((reads, missing_reads))
+        Some((reads, missing_reads, has_external_abs))
     }
 
     /// The store's artifact `artifact` in the build's store `build` as well.
@@ -870,7 +884,7 @@ impl UserCache {
         build: &Path,
         path_dependent: bool,
     ) -> bool {
-        self.record_with_interface(module, key, None, None, artifact, messages, reads, source, workspace, build, path_dependent)
+        self.record_with_interface(module, key, None, None, artifact, messages, reads, source, workspace, None, build, path_dependent, false)
     }
 
     /// Like [`UserCache::record`], additionally publishing under `iface_key` and storing `self_digests` so
@@ -887,12 +901,18 @@ impl UserCache {
         reads: &[ObservedRead],
         source: &Path,
         workspace: &Path,
+        module_name: Option<&str>,
         build: &Path,
         path_dependent: bool,
+        source_derived_reads: bool,
     ) -> bool {
         let norm_src = normalize_source(source);
         let dir = norm_src.parent().expect("a source's directory");
         let canon_ws = canonical_path(workspace);
+        let norm_ws = normalize_source(workspace);
+        let mod_root = module_name.and_then(|n| module_source_root(&norm_src, n));
+        let canon_mod_root = mod_root.as_ref().map(|r| canonical_path(r));
+        let mut source_bytes: Option<Option<Vec<u8>>> = None;
         let mut effective_path_dependent = path_dependent;
         let mut recorded_reads: Vec<serde_json::Value> = Vec::with_capacity(reads.len());
         for read in reads {
@@ -906,29 +926,43 @@ impl UserCache {
                     return false;
                 }
                 ("cwd", read.raw.clone(), expected)
-            } else if read.source_relative {
-                let clean_raw = normalize_source(&read.raw);
-                if clean_raw != clean_abs {
-                    return false;
-                }
-                if let Ok(rel) = clean_raw.strip_prefix(dir)
-                    && !rel.as_os_str().is_empty()
-                    && !rel.is_absolute()
-                {
-                    ("source_rel", rel.to_path_buf(), clean_raw)
-                } else {
-                    let rel = relative(dir, &clean_abs);
-                    let up = leading_parents(&rel);
-                    if !rel.as_os_str().is_empty() && !rel.is_absolute() && (up == 0 || no_symlink_ancestors(dir, up)) {
-                        ("parent_rel", rel, clean_abs)
-                    } else {
-                        effective_path_dependent = true;
-                        ("abs", clean_abs.clone(), clean_abs)
-                    }
-                }
             } else {
-                effective_path_dependent = true;
-                ("abs", clean_abs.clone(), clean_abs)
+                let clean_raw = normalize_source(&read.raw);
+                let in_ws = clean_abs.starts_with(&canon_ws) || clean_abs.starts_with(&norm_ws);
+                let in_mod_tree = in_ws
+                    || mod_root.as_ref().is_some_and(|r| clean_abs.starts_with(r))
+                    || canon_mod_root.as_ref().is_some_and(|r| clean_abs.starts_with(r));
+                let derived_in_tree = source_derived_reads
+                    && clean_raw == clean_abs
+                    && in_mod_tree
+                    && !source_mentions_path(source, &clean_abs, &mut source_bytes);
+                if read.source_relative || derived_in_tree {
+                    if clean_raw != clean_abs {
+                        return false;
+                    }
+                    if let Ok(rel) = clean_raw.strip_prefix(dir)
+                        && !rel.as_os_str().is_empty()
+                        && !rel.is_absolute()
+                    {
+                        ("source_rel", rel.to_path_buf(), clean_raw)
+                    } else {
+                        let rel = relative(dir, &clean_abs);
+                        let up = leading_parents(&rel);
+                        if !rel.as_os_str().is_empty() && !rel.is_absolute() && (up == 0 || no_symlink_ancestors(dir, up)) {
+                            ("parent_rel", rel, clean_abs)
+                        } else {
+                            effective_path_dependent = true;
+                            ("abs", clean_abs.clone(), clean_abs)
+                        }
+                    }
+                } else if !in_mod_tree && !clean_abs.starts_with(dir) {
+                    // Fixed absolute read outside the workspace and package tree (e.g. toolchain `cadical`):
+                    // reusable across worktrees on this machine via exact BLAKE3 validation, omitted from packs.
+                    ("external_abs", clean_abs.clone(), clean_abs)
+                } else {
+                    effective_path_dependent = true;
+                    ("abs", clean_abs.clone(), clean_abs)
+                }
             };
             let hash: Option<String> = match std::fs::metadata(&check_path) {
                 Ok(meta) if meta.is_file() => match std::fs::read(&check_path) {
@@ -1211,6 +1245,39 @@ fn no_symlink_ancestors(dir: &Path, up: usize) -> bool {
 }
 
 /// Normalize `source` to a clean lexical absolute path (removing `.` components) without resolving symlinks.
+/// Compute the package source root of `source` for dotted Lean `module_name` by peeling matching trailing
+/// components (e.g. `.../mathlib/Mathlib/Data/Nat/Basic.lean` for `Mathlib.Data.Nat.Basic` yields `.../mathlib`).
+pub(super) fn module_source_root(source: &Path, module_name: &str) -> Option<PathBuf> {
+    let parts: Vec<&str> = module_name.split('.').collect();
+    if parts.is_empty() {
+        return None;
+    }
+    if source.file_stem().and_then(|s| s.to_str()) != Some(*parts.last()?) {
+        return None;
+    }
+    let mut cur = source.parent()?;
+    for &part in parts[..parts.len() - 1].iter().rev() {
+        if cur.file_name().and_then(|s| s.to_str()) != Some(part) {
+            return None;
+        }
+        cur = cur.parent()?;
+    }
+    Some(cur.to_path_buf())
+}
+
+/// Whether `source`'s text literally mentions `target` (fail-closed if `source` cannot be read): prevents a hardcoded
+/// literal absolute path inside a module from being recorded as source-relative even if the module also observed
+/// `fileName`.
+fn source_mentions_path(source: &Path, target: &Path, cache: &mut Option<Option<Vec<u8>>>) -> bool {
+    let bytes = cache.get_or_insert_with(|| std::fs::read(source).ok());
+    let Some(src) = bytes.as_deref() else {
+        return true;
+    };
+    let needle = target.to_string_lossy();
+    let needle = needle.as_bytes();
+    !needle.is_empty() && src.windows(needle.len()).any(|w| w == needle)
+}
+
 pub(crate) fn normalize_source(source: &Path) -> PathBuf {
     let abs = std::path::absolute(source).unwrap_or_else(|_| source.to_path_buf());
     let mut out = PathBuf::new();
@@ -2116,7 +2183,7 @@ mod tests {
 
         assert!(cache.record_with_interface(
             &mod_key, &exact_old, Some(&iface_key), Some(digests),
-            &art_old, "warn\n", std::slice::from_ref(&read), &src, &ws, &build, false,
+            &art_old, "warn\n", std::slice::from_ref(&read), &src, &ws, None, &build, false, false,
         ));
         let hit = cache.lookup_in(&iface_key, &src, &ws, false).expect("interface key hits");
         assert_eq!(hit.artifact, art_old);
@@ -2271,5 +2338,127 @@ mod tests {
         assert_eq!(cache.lookup_in(&exact_key, &src_a, &ws_a, false).expect("ws_a stays intact").artifact, standin_art);
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Source-derived reads inside a package tree (including sibling/path dependencies outside the workspace root,
+    /// like Mathlib's `headerLinter` reading `Mathlib.lean` and `scripts/forbiddenDirs.json`) are stored portably as
+    /// `parent_rel`, hardcoded literals in source stay isolated, and out-of-tree fixed reads (like toolchain `cadical`)
+    /// are stored as `external_abs` (reusable across worktrees on the same machine, omitted from release packs).
+    #[test]
+    fn source_derived_package_reads_and_external_abs_reuse_across_worktrees() {
+        use crate::artifact::{Header, Origin, Section};
+        let root = std::env::temp_dir().join(format!("leap-user-cache-derived-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cache = UserCache { store: root.join("artifacts"), index: root.join("index"), modules: root.join("modules"), stamps_dir: Some(root.join("file-stamps")), file_stamps: std::sync::RwLock::new(None) };
+        let build = root.join("build");
+        let tool_bin = root.join("toolchain/bin/cadical");
+        let (wt1, wt2) = (root.join("wt1"), root.join("wt2"));
+        for dir in [
+            &cache.store,
+            &cache.index,
+            &cache.modules,
+            &build,
+            tool_bin.parent().unwrap(),
+            &wt1.join("app"),
+            &wt1.join("deps/mathlib/Mathlib/Data"),
+            &wt1.join("deps/mathlib/scripts"),
+            &wt2.join("app"),
+            &wt2.join("deps/mathlib/Mathlib/Data"),
+            &wt2.join("deps/mathlib/scripts"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(&tool_bin, b"cadical-v1").unwrap();
+        for wt in [&wt1, &wt2] {
+            std::fs::write(wt.join("deps/mathlib/Mathlib.lean"), "import Mathlib.Data.Foo\n").unwrap();
+            std::fs::write(wt.join("deps/mathlib/scripts/forbiddenDirs.json"), "{}\n").unwrap();
+            std::fs::write(wt.join("deps/mathlib/Mathlib/Data/Foo.lean"), "def x := 1\n").unwrap();
+        }
+        let mk_art = |body: &[u8]| {
+            let hdr = Header { module: "Mathlib.Data.Foo".into(), origin: Origin::Built, base: [1; 32], direct: Vec::new() };
+            crate::artifact::store(&build, &hdr, &[], &[(Section::Constants, body)]).unwrap()
+        };
+        let art = mk_art(b"mathlib-foo");
+
+        // 1. Package-relative reads from a path-dep outside `ws` (`wt1/deps/mathlib` while `ws = wt1/app`) hit in `wt2`.
+        let key_hdr = [80; 32];
+        let src1 = wt1.join("deps/mathlib/Mathlib/Data/Foo.lean");
+        let src2 = wt2.join("deps/mathlib/Mathlib/Data/Foo.lean");
+        assert!(cache.record_with_interface(
+            &[81; 32],
+            &key_hdr,
+            None,
+            None,
+            &art,
+            "",
+            &[
+                abs_read(wt1.join("deps/mathlib/Mathlib.lean")),
+                abs_read(wt1.join("deps/mathlib/scripts/forbiddenDirs.json")),
+            ],
+            &src1,
+            &wt1.join("app"),
+            Some("Mathlib.Data.Foo"),
+            &build,
+            false,
+            true,
+        ));
+        let hit2 = cache.lookup_in(&key_hdr, &src2, &wt2.join("app"), false).expect("portable hit in wt2");
+        assert!(!hit2.path_dependent);
+        assert!(!hit2.has_external_abs);
+        // Editing wt2's `forbiddenDirs.json` invalidates wt2's hit.
+        std::fs::write(wt2.join("deps/mathlib/scripts/forbiddenDirs.json"), "{\"a\": []}\n").unwrap();
+        assert!(cache.lookup_in(&key_hdr, &src2, &wt2.join("app"), false).is_none());
+
+        // 2. Hardcoded literal path inside source text stays path-dependent even when `source_derived_reads = true`.
+        let lit_file = wt1.join("deps/mathlib/scripts/forbiddenDirs.json");
+        let src_lit1 = wt1.join("deps/mathlib/Mathlib/Data/Lit.lean");
+        let src_lit2 = wt2.join("deps/mathlib/Mathlib/Data/Lit.lean");
+        let lit_body = format!("def p := \"{}\"\n", lit_file.display());
+        std::fs::write(&src_lit1, &lit_body).unwrap();
+        std::fs::write(&src_lit2, &lit_body).unwrap();
+        let key_lit = [82; 32];
+        assert!(cache.record_with_interface(
+            &[83; 32],
+            &key_lit,
+            None,
+            None,
+            &art,
+            "",
+            &[abs_read(lit_file)],
+            &src_lit1,
+            &wt1.join("app"),
+            Some("Mathlib.Data.Lit"),
+            &build,
+            false,
+            true,
+        ));
+        assert!(cache.lookup_in(&key_lit, &src_lit1, &wt1.join("app"), false).unwrap().path_dependent);
+        assert!(cache.lookup_in(&key_lit, &src_lit2, &wt2.join("app"), false).is_none());
+
+        // 3. Out-of-tree fixed binary read (toolchain `cadical`) hits across worktrees with `has_external_abs = true`
+        // and invalidates when the binary changes.
+        let key_ext = [84; 32];
+        assert!(cache.record_with_interface(
+            &[85; 32],
+            &key_ext,
+            None,
+            None,
+            &art,
+            "",
+            &[abs_read(tool_bin.clone())],
+            &src1,
+            &wt1.join("app"),
+            Some("Mathlib.Data.Foo"),
+            &build,
+            false,
+            false,
+        ));
+        let ext_hit = cache.lookup_in(&key_ext, &src2, &wt2.join("app"), false).expect("cross-worktree hit for toolchain binary");
+        assert!(!ext_hit.path_dependent);
+        assert!(ext_hit.has_external_abs);
+        std::fs::write(&tool_bin, b"cadical-v2").unwrap();
+        assert!(cache.lookup_in(&key_ext, &src2, &wt2.join("app"), false).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

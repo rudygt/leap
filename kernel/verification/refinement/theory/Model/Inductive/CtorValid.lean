@@ -3017,59 +3017,53 @@ private theorem partialRepl_gadget_step_both {P : List OpenBinderT} {lsB : List 
     | const sh ls =>
       cases sh with
       | name nm =>
-        cases ls with
+        cases args with
         | nil => cases hgaB
-        | cons u ls' =>
-          cases ls' with
-          | cons _ _ => cases hgaB
+        | cons a rest =>
+          cases rest with
           | nil =>
-            cases args with
-            | nil => cases hgaB
-            | cons a rest =>
-              cases rest with
-              | nil =>
-                by_cases cB : uB.contains nm = true
-                · simp only [cB, ↓reduceIte, Option.some.injEq] at hgaB; subst hgaB
-                  simp only [OpenTermH.apps, List.foldl] at hbEq
-                  obtain ⟨fx, ax, rfl, hfx, hax⟩ := partialRepl_app_right_cv hpr hbEq (fun idx rb hHit => by
-                    have h1 := congrArg OpenTermH.spine hHit
-                    rw [openTermH_spine_apps_const_cv] at h1
-                    simp [OpenTermH.spine] at h1)
-                  have hfxEq := partialRepl_constName_right_cv hfx rfl
-                  subst hfxEq
-                  have hspX : (OpenTermH.app (.const (SessionHead.name nm) ([u])) ax).spine =
-                      (.const (SessionHead.name nm) ([u]), ([ax])) := rfl
-                  unfold OpenTerm.gadgetArg at hgaK
-                  rw [hspX] at hgaK
-                  by_cases cK : uK.contains nm = true
-                  · simp only [cK, ↓reduceIte, Option.some.injEq] at hgaK; subst hgaK; exact hax
-                  · simp only [cK] at hgaK; cases hgaK
-                · simp only [cB] at hgaB; cases hgaB
-              | cons c rest' =>
-                cases rest' with
-                | nil =>
-                  by_cases cB : bB.contains nm = true
-                  · simp only [cB, ↓reduceIte, Option.some.injEq] at hgaB; subst hgaB
-                    simp only [OpenTermH.apps, List.foldl] at hbEq
-                    obtain ⟨fx, cx, rfl, hfx, _⟩ := partialRepl_app_right_cv hpr hbEq (fun idx rb hHit => by
-                      have h1 := congrArg OpenTermH.spine hHit
-                      rw [openTermH_spine_apps_const_cv] at h1
-                      simp [OpenTermH.spine] at h1)
-                    obtain ⟨ffx, ax, rfl, hffx, hax⟩ := partialRepl_app_right_cv hfx rfl (fun idx rb hHit => by
-                      have h1 := congrArg OpenTermH.spine hHit
-                      rw [openTermH_spine_apps_const_cv] at h1
-                      simp [OpenTermH.spine] at h1)
-                    have hffxEq := partialRepl_constName_right_cv hffx rfl
-                    subst hffxEq
-                    have hspX : (OpenTermH.app (.app (.const (SessionHead.name nm) ([u])) ax) cx).spine =
-                        (.const (SessionHead.name nm) ([u]), ([ax, cx])) := rfl
-                    unfold OpenTerm.gadgetArg at hgaK
-                    rw [hspX] at hgaK
-                    by_cases cK : bK.contains nm = true
-                    · simp only [cK, ↓reduceIte, Option.some.injEq] at hgaK; subst hgaK; exact hax
-                    · simp only [cK] at hgaK; cases hgaK
-                  · simp only [cB] at hgaB; cases hgaB
-                | cons _ _ => cases hgaB
+            by_cases cB : uB.contains nm = true
+            · simp only [cB, ↓reduceIte, Option.some.injEq] at hgaB; subst hgaB
+              simp only [OpenTermH.apps, List.foldl] at hbEq
+              obtain ⟨fx, ax, rfl, hfx, hax⟩ := partialRepl_app_right_cv hpr hbEq (fun idx rb hHit => by
+                have h1 := congrArg OpenTermH.spine hHit
+                rw [openTermH_spine_apps_const_cv] at h1
+                simp [OpenTermH.spine] at h1)
+              have hfxEq := partialRepl_constName_right_cv hfx rfl
+              subst hfxEq
+              have hspX : (OpenTermH.app (.const (SessionHead.name nm) ls) ax).spine =
+                  (.const (SessionHead.name nm) ls, ([ax])) := rfl
+              unfold OpenTerm.gadgetArg at hgaK
+              rw [hspX] at hgaK
+              by_cases cK : uK.contains nm = true
+              · simp only [cK, ↓reduceIte, Option.some.injEq] at hgaK; subst hgaK; exact hax
+              · simp only [cK] at hgaK; cases hgaK
+            · simp only [cB] at hgaB; cases hgaB
+          | cons c rest' =>
+            cases rest' with
+            | nil =>
+              by_cases cB : bB.contains nm = true
+              · simp only [cB, ↓reduceIte, Option.some.injEq] at hgaB; subst hgaB
+                simp only [OpenTermH.apps, List.foldl] at hbEq
+                obtain ⟨fx, cx, rfl, hfx, _⟩ := partialRepl_app_right_cv hpr hbEq (fun idx rb hHit => by
+                  have h1 := congrArg OpenTermH.spine hHit
+                  rw [openTermH_spine_apps_const_cv] at h1
+                  simp [OpenTermH.spine] at h1)
+                obtain ⟨ffx, ax, rfl, hffx, hax⟩ := partialRepl_app_right_cv hfx rfl (fun idx rb hHit => by
+                  have h1 := congrArg OpenTermH.spine hHit
+                  rw [openTermH_spine_apps_const_cv] at h1
+                  simp [OpenTermH.spine] at h1)
+                have hffxEq := partialRepl_constName_right_cv hffx rfl
+                subst hffxEq
+                have hspX : (OpenTermH.app (.app (.const (SessionHead.name nm) ls) ax) cx).spine =
+                    (.const (SessionHead.name nm) ls, ([ax, cx])) := rfl
+                unfold OpenTerm.gadgetArg at hgaK
+                rw [hspX] at hgaK
+                by_cases cK : bK.contains nm = true
+                · simp only [cK, ↓reduceIte, Option.some.injEq] at hgaK; subst hgaK; exact hax
+                · simp only [cK] at hgaK; cases hgaK
+              · simp only [cB] at hgaB; cases hgaB
+            | cons _ _ => cases hgaB
       | priv _ => cases hgaB
     | _ => cases hgaB
 

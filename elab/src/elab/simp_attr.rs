@@ -370,7 +370,7 @@ impl<C: Core> Elab<C> {
         self.install_const(Const { name, lparams, ty, kind: Kind::Thm { value: value.into(), all: Block::Alone }, unsafe_: false }, crate::modules::Exported::AsIs)?;
         let added = self.m.env_get(name).cloned().expect("a constant add_const added");
         self.effects.consts.push(added);
-        self.module_aux_lemmas.push(super::AuxLemma { name, private, defeq });
+        self.module_aux_lemmas.push(super::AuxLemma { name, ty, private, defeq });
         let lparams = self.m.find(name).expect("the auxiliary lemma just added").lparams.clone();
         self.share_aux_lemma(name, &lparams, ty, private, defeq);
         if defeq {

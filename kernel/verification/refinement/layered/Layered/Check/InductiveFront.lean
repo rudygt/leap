@@ -235,11 +235,9 @@ private theorem generate_inner_front_certs
       List.Forall₂ (fun l p => arenaCell ck1.en.t.u.levels l.val = some (.Param p)) levels.val i0.d.params.val ∧
       (∀ ind ∈ inds.val, FormerCert (engineWorld ck1.en) G1.locals Δ1 ck1.en ck1.gadgets params i0.params.val
         ind.d.ty (i0.params.val + ind.indices.val) ul) ∧
-      (∀ S, NamesFresh (engineWorld ck1.en) S →
-        (∀ ind ∈ inds.val, ∀ c, CTermNames (engineWorld ck1.en).node ind.d.ty c → S c = false) →
-        ∀ (s : Fin inds.val.length),
+      (∀ (s : Fin inds.val.length),
         ∃ xs, xs.length = i0.params.val + (inds.val[s.val]'s.isLt).indices.val ∧
-          FormerCertClean (engineWorld ck1.en) G1.locals Δ1 ck1.en ck1.gadgets params (fun c => S c = false)
+          FormerCertClean (engineWorld ck1.en) G1.locals Δ1 ck1.en ck1.gadgets params
             (inds.val[s.val]'s.isLt).d.ty i0.params.val xs ul ∧
           (∀ k (hk : k < xs.length) xi, termCell ck1.en.t.scope (xs[k]'hk).1.val = some (.Free xi) →
             ∀ lid l, G1.locals Δ1.context lid = some l → l.index = xi.val → l.ty.Below 0 ∧ l.value = none) ∧
@@ -405,7 +403,7 @@ private theorem generate_inner_front_certs
     hX13, hX13k, hxNi1, hxN13, hxL13, hΔ3p, hΔ3u, hΔ3pa, hcerts3, hinv5, hlw5, hX35, hxN35, hxL35, hΔ5p, hΔ5u, hΔ5pa, hb5, ht7sc, ht7ip,
     hxL57, hinv7, hX57, ho7, ht7, hev7, hctx7, hbt7, hbf7, hp7, htys7, hcls7, ⟨crs, hcrs7⟩, hlen7, hkEq, hbt,
     hbf, hokO, hlwO, hinstO, hresO, hxNO, hxLO, hxN5O, hxL5O, hxN8O, hxL8O, hxL78, hnmO, hntO, hknO, hstO, hRowO,
-    hkeepO, hEOLive, hDeclRec, hDeclNames, hfromO, hkeysO, hOutEq, hProgress, -, hsp1, hsp2, hsp3, hsp4⟩ :=
+    hkeepO, hEOLive, hDeclRec, hDeclNames, hfromO, hkeysO, hOutEq, hProgress, -, hsp1, hsp2, hsp3, hsp4, -⟩ :=
     generate_inner_ok (inp := inp2) (inds := alloc.vec.Vec.deref inds)
       (ctx := synthetic.Context.LIVE) (ctors := alloc.vec.Vec.deref ctors) (recnames := alloc.vec.Vec.deref recnames) (G := G2) hok2 hlw2 hinst2
       (hE2.live_of_nameTables T.tables) T.tables hc2Compact
@@ -417,7 +415,7 @@ private theorem generate_inner_front_certs
       (fun _ n _ hn _ text hc ht => absurd ht
         ((hrecR n (dR (List.mem_of_getElem? hn))).2 text (by rw [← he2]; exact hc)))
       p1 p2 p3 p4 hiv hpl hws hfd hrec hdci hc2 hcc hdc hc4 heo hk hbr hws7 hrd hdep hwr hdcl hcr hir T
-      hHolder hBase
+      hHolder hBase (.refl _)
       (by rw [he2, hctx2]; exact hst2')
   -- the recursors' certificates
   obtain ⟨_, selfRec, i0R, Pv, infos, Is, qsM, _, ms, cas, opens, Miv, Rs,
@@ -430,32 +428,16 @@ private theorem generate_inner_front_certs
   simp only [vec_deref_val] at hlen7 hkEq hRowO hkeepO hEOLive hDeclRec hDeclNames hrlen
   have hEqDeref : ∀ {α : Type} (v : alloc.vec.Vec α), alloc.vec.Vec.deref v = v.slice :=
     fun v => Slice.ext _ _ (Slice.from_val v.val v.property)
-  -- the name-free formers
-  have hClean1 : ∀ S, NamesFresh (engineWorld ck1.en) S →
-      (∀ ind ∈ inds.val, ∀ c, CTermNames (engineWorld ck1.en).node ind.d.ty c → S c = false) →
-      ∀ (s : Fin inds.val.length),
+  -- The selected telescope walks
+  have hClean1 : ∀ (s : Fin inds.val.length),
       ∃ xs, xs.length = i0.params.val + (inds.val[s.val]'s.isLt).indices.val ∧
-        FormerCertClean (engineWorld ck1.en) G1.locals Δ1 ck1.en ck1.gadgets params (fun c => S c = false)
+        FormerCertClean (engineWorld ck1.en) G1.locals Δ1 ck1.en ck1.gadgets params
           (inds.val[s.val]'s.isLt).d.ty i0.params.val xs ul ∧
         (∀ k (hk : k < xs.length) xi, termCell ck1.en.t.scope (xs[k]'hk).1.val = some (.Free xi) →
           ∀ lid l, G1.locals Δ1.context lid = some l → l.index = xi.val → l.ty.Below 0 ∧ l.value = none) ∧
         ∀ k (hk : k < xs.length), BinderPolarity (engineWorld ck1.en) G1.locals Δ1 ck1.en ck1.gadgets
           (decide (s.val = 0)) i0.params.val k (xs[k]'hk) := by
-    intro S hFrS hNmS s
-    let en2 : nbe.Engine :=
-      { ck1.en with t := inp2.t, env := inp2.env, context := inp2.context, known := inp2.context.known }
-    have hEqW2 : engineWorld en2 = staticWorld inp2.t inp2.env inp2.context inp2.context.known :=
-      engineWorld_eq_staticWorld rfl rfl rfl rfl
-    have hFr2 : NamesFresh (staticWorld inp2.t inp2.env inp2.context inp2.context.known) S := by
-      rw [← hEqW2]
-      exact NamesFresh.back (en := en2) hFrS hE2 (by rw [hEqW2]; exact hX1)
-    have hRN2 : ∀ ind ∈ inds.val, RawNamed inp2.t.scope ind.d.ty S := by
-      intro ind hind
-      obtain ⟨raw, hraw, _⟩ := (hfs2 ind hind).1
-      exact ⟨raw, hraw, fun c hc => hNmS ind hind c (cTermNames_sub hX1.node
-        (cTermNames_of_constIn (node := (staticWorld inp2.t inp2.env inp2.context inp2.context.known).node)
-          (fun _ => rfl) hraw hc))⟩
-    exact hCleanRaw1 S hFr2 hRN2 s.val s.isLt
+    exact fun s => hCleanRaw1 s.val s.isLt
   have hNoFree1 : ∀ (s : Fin inds.val.length),
       ∀ i', ¬ CTermFrees (engineWorld ck1.en).node (inds.val[s.val]'s.isLt).d.ty i' := by
     intro s
@@ -631,11 +613,9 @@ theorem inductive_generate_inner_of_front
       List.Forall₂ (fun l p => arenaCell ck1.en.t.u.levels l.val = some (.Param p)) levels.val i0.d.params.val ∧
       (∀ ind ∈ inds.val, FormerCert (engineWorld ck1.en) G1.locals Δ1 ck1.en ck1.gadgets params i0.params.val
         ind.d.ty (i0.params.val + ind.indices.val) ul) ∧
-      (∀ S, NamesFresh (engineWorld ck1.en) S →
-        (∀ ind ∈ inds.val, ∀ c, CTermNames (engineWorld ck1.en).node ind.d.ty c → S c = false) →
-        ∀ (s : Fin inds.val.length),
+      (∀ (s : Fin inds.val.length),
         ∃ xs, xs.length = i0.params.val + (inds.val[s.val]'s.isLt).indices.val ∧
-          FormerCertClean (engineWorld ck1.en) G1.locals Δ1 ck1.en ck1.gadgets params (fun c => S c = false)
+          FormerCertClean (engineWorld ck1.en) G1.locals Δ1 ck1.en ck1.gadgets params
             (inds.val[s.val]'s.isLt).d.ty i0.params.val xs ul ∧
           (∀ k (hk : k < xs.length) xi, termCell ck1.en.t.scope (xs[k]'hk).1.val = some (.Free xi) →
             ∀ lid l, G1.locals Δ1.context lid = some l → l.index = xi.val → l.ty.Below 0 ∧ l.value = none) ∧

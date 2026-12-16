@@ -209,25 +209,363 @@ lacks. Successful reserved validation rules out the latter. -/
 def reservedSpellings : List Lean.Name :=
   [`Nat, `Nat.zero, `Nat.succ, `Bool, `Bool.true, `Bool.false]
 
-/-- **Stage world agreement, expanded formers.** At a host `(P, ν)` of the predecessor cone `C`,
-the stage world with heads `headOf` (primary formers, then the auxiliary formers of the registry)
-agrees with the family-axiom world `fe.expEnv` read through `expAxRoles`. The binding table resolves
-exactly the kept cone rows and the heads, each at its own occurrence, and reads a cone row at its
-renamed name and the `j`-th head at `expNamesFn b syn priv j`. `b` is the block at the host.
+section
+open Layered.Check
+open Leap.EndStatement (ExprDenotes IndBlockDecor denoteCoord)
+open Leap.SessionTheory (FormerEv axEnv axEnvPrefix axEnvPrefix_sigs famAxHeadOf axEnvAux_get_fam)
 
-The head premises: the heads are distinct safe bare formers outside the cone, a primary head decodes to
-the host block's former name under `ν`, and each head's type reads as the former type `fe.A j` over
-the block's universe parameters, mentioning only cone rows, with its literal support in the cone. -/
+private theorem stage_occ_names {P : Model.Pred} {ν : Model.Renaming}
+    {decode : U32 → Option Model.Name} {C : List Model.Row} {k : Nat}
+    {family : Fin k → Model.Name} {headOf : Fin k → U32}
+    (inj : ∀ a b n, decode a = some n → decode b = some n → a = b)
+    (hosts : Model.Hosts P ν C)
+    (hi : Function.Injective family) (hf : ∀ j, P.ρ.coord (family j) = none)
+    (heads : Function.Injective headOf) (disjoint : ∀ j, keepOfCone C decode (headOf j) = false) :
+    ∃ assign : Occurrence → Option Model.Name,
+      (∀ a b n, assign a = some n → assign b = some n → a = b) ∧
+      (∀ n r, r ∈ C → decode n = some r.name → assign (handleOcc n) = some (ν.f r.name)) ∧
+      ∀ j, assign (handleOcc (headOf j)) = some (family j) := by
+  classical
+  let R (o : Occurrence) (a : Model.Name) :=
+    (∃ h r, o = handleOcc h ∧ r ∈ C ∧ decode h = some r.name ∧ a = ν.f r.name) ∨
+    (∃ j, o = handleOcc (headOf j) ∧ a = family j)
+  have different (r : Model.Row) (mem : r ∈ C) (j) : ν.f r.name ≠ family j := by
+    obtain ⟨rc, _, _, _, coord, -⟩ := P.denotes.reads _ (hosts r mem)
+    change P.ρ.coord (ν.f r.name) = some rc at coord
+    intro eq
+    rw [eq, hf] at coord
+    cases coord
+  have unique : ∀ {a b o}, R o a → R o b → a = b := by
+    have occ : Function.Injective handleOcc := fun _ _ h => UScalar.eq_of_val_eq (congrArg Occurrence.eventIdx h)
+    have off (j r) (mem : r ∈ C) (dec : decode (headOf j) = some r.name) : False := by
+      have on := keepOfCone_eq_true_iff.mpr ⟨r, mem, dec⟩
+      rw [disjoint] at on
+      cases on
+    rintro a b o (⟨n, r, rfl, hr, dec, rfl⟩ | ⟨j, rfl, rfl⟩)
+      (⟨m, t, same, ht, dec', rfl⟩ | ⟨i, same, rfl⟩)
+    · cases occ same
+      exact congrArg ν.f (Option.some.inj (dec.symm.trans dec'))
+    · exact (off i r hr ((occ same) ▸ dec)).elim
+    · exact (off j t ht ((occ same).symm ▸ dec')).elim
+    · exact congrArg family (heads (occ same))
+  let assign (o : Occurrence) := if h : ∃ a, R o a then some h.choose else none
+  have hit {o a} (h : R o a) : assign o = some a := by
+    have h' : ∃ b, R o b := ⟨_, h⟩
+    exact (dite_eq_left h').trans (congrArg some (unique h'.choose_spec h))
+  have inv {o a} (h : assign o = some a) : R o a := by
+    unfold assign at h
+    split at h
+    · rename_i h'
+      exact Option.some.inj h ▸ h'.choose_spec
+    · cases h
+  refine ⟨assign, ?_, fun n r hr dec => hit (.inl ⟨n, r, rfl, hr, dec, rfl⟩),
+    fun j => hit (.inr ⟨j, rfl, rfl⟩)⟩
+  intro o o' n h h'
+  rcases inv h with ⟨x, r, rfl, hr, dx, rfl⟩ | ⟨j, rfl, rfl⟩ <;>
+    rcases inv h' with ⟨y, t, rfl, ht, dy, eq⟩ | ⟨i, rfl, eq⟩
+  · exact congrArg handleOcc (inj _ _ _ dx ((ν.inj eq).symm ▸ dy))
+  · exact (different r hr i eq).elim
+  · exact (different t ht j eq.symm).elim
+  · exact congrArg (fun z => handleOcc (headOf z)) (hi eq)
+
+private theorem stage_table {P : Model.Pred} {ν : Model.Renaming}
+    {decode : U32 → Option Model.Name} {C : List Model.Row} {ℓ k : Nat}
+    (fe : FormerEv P.E ℓ k) {family : Fin k → Model.Name} {headOf : Fin k → U32}
+    (g : GenContextC) (inj : ∀ a b n, decode a = some n → decode b = some n → a = b)
+    (hosts : Model.Hosts P ν C)
+    (hi : Function.Injective family) (hf : ∀ j, P.ρ.coord (family j) = none)
+    (heads : Function.Injective headOf) (disjoint : ∀ j, keepOfCone C decode (headOf j) = false) :
+    let roles := Model.axRoles P.ρ fe.A family hi hf k (Nat.le_refl k)
+    ∃ B : BindingTable (axEnv P.E fe.A) (Model.axPre P.pre fe.A k (Nat.le_refl k)),
+      (∀ n, B.resolve n = if keepOfCone C decode n || headSet (List.ofFn headOf) n
+        then some (handleOcc n) else none) ∧
+      (∀ n r, r ∈ C → decode n = some r.name → B.coord (handleOcc n) = roles.coord (ν.f r.name)) ∧
+      (∀ j, B.coord (handleOcc (headOf j)) = roles.coord (family j)) ∧
+      (∀ sp, B.support sp = (g.resolve sp).bind fun h => B.resolve h) ∧
+      (∀ {ι} (η : Head _ (.inductive ι)), B.indDecor η = roles.indDecor η) ∧
+      BindingTableExtends (predBindingTable P ν g decode C inj) B (axEnvPrefix P.E fe.A k (Nat.le_refl k)) := by
+  intro roles
+  obtain ⟨assign, unique, old, new⟩ := stage_occ_names inj hosts hi hf heads disjoint
+  let resolve (n : U32) := if keepOfCone C decode n || headSet (List.ofFn headOf) n
+    then some (handleOcc n) else none
+  let B : BindingTable (axEnv P.E fe.A) (Model.axPre P.pre fe.A k (Nat.le_refl k)) :=
+    { resolve := resolve
+      coord := fun o => (assign o).bind roles.coord
+      indDecor := roles.indDecor
+      support := fun sp => (g.resolve sp).bind resolve
+      coordInj := by
+        intro a b rc ha hb
+        obtain ⟨x, hx, ax⟩ := Option.bind_eq_some_iff.mp ha
+        obtain ⟨y, hy, ay⟩ := Option.bind_eq_some_iff.mp hb
+        exact unique a b x hx ((roles.coordInj _ _ _ ax ay).symm ▸ hy)
+      seedPriv := by
+        intro o rc h
+        obtain ⟨x, -, ax⟩ := Option.bind_eq_some_iff.mp h
+        exact roles.seedPriv x rc ax }
+  have mono : ∀ n occ, (predBindingTable P ν g decode C inj).resolve n = some occ → B.resolve n = some occ := by
+    intro n occ hit
+    change (if keepOfCone C decode n then some (handleOcc n) else none) = some occ at hit
+    split at hit
+    · rename_i keep
+      simpa only [B, resolve, keep, Bool.true_or, ↓reduceIte] using hit
+    · cases hit
+  have ext := Model.axRoles_extends P.ρ fe.A family hi hf k (Nat.le_refl k)
+  refine ⟨B, fun _ => rfl, ?_, ?_, fun _ => rfl, fun _ => rfl,
+    ext.pre_sigs, mono, ?_, ?_, ext.indDecor_mono⟩
+  · intro n r mem dec
+    simp only [B, old n r mem dec, Option.bind_some]
+  · intro j
+    simp only [B, new j, Option.bind_some]
+  · intro o rc hit
+    classical
+    dsimp only [predBindingTable] at hit
+    split at hit
+    · rename_i h
+      have spec := h.2.2.choose_spec.choose_spec
+      have eq : o = handleOcc h.2.2.choose := by
+        cases o
+        exact Occurrence.mk.injEq .. |>.mpr ⟨h.1, spec.1.symm, h.2.1⟩
+      rw [eq]
+      change (assign _).bind roles.coord = _
+      rw [old _ _ spec.2.1 spec.2.2]
+      exact ext.coord_mono _ _ hit
+    · cases hit
+  · intro sp occ hit
+    change (g.resolve sp).bind resolve = some occ
+    dsimp only [predBindingTable] at hit
+    cases h : g.resolve sp with
+    | none => rw [h] at hit; cases hit
+    | some n => rw [h] at hit; exact mono n occ hit
+
+private theorem stage_decor {P : Model.Pred} {ℓ k : Nat} {fe : FormerEv P.E ℓ k}
+    {family : Fin k → Model.Name} {hi : Function.Injective family}
+    {hf : ∀ j, P.ρ.coord (family j) = none}
+    {ι : IndSig} (η : Head P.ζ (.inductive ι))
+    (d : IndBlockDecor (axEnv P.E fe.A) (η.map (axEnvPrefix P.E fe.A k (Nat.le_refl k)).sigs))
+    (h : (Model.axRoles P.ρ fe.A family hi hf k (Nat.le_refl k)).indDecor
+      (η.map (axEnvPrefix P.E fe.A k (Nat.le_refl k)).sigs) = some d) :
+    ∃ d₀ : IndBlockDecor P.E η, P.ρ.indDecor η = some d₀ ∧
+      d = d₀.map (axEnvPrefix P.E fe.A k (Nat.le_refl k)) := by
+  obtain ⟨η₁, d₀, hη₁, hd₀, _⟩ :=
+    Model.axRoles_indDecor_reflect k (Nat.le_refl k) h
+  have hη : η = η₁ := by
+    apply Model.head_map_famAxPrefix_inj k
+    simpa only [axEnvPrefix_sigs] using hη₁
+  subst η₁
+  have hmono := (Model.axRoles_extends P.ρ fe.A family hi hf k (Nat.le_refl k)).indDecor_mono η d₀ hd₀
+  rw [h] at hmono
+  exact ⟨d₀, hd₀, Option.some.inj hmono⟩
+
+private noncomputable abbrev stageBase (W : World) (C : List Model.Row) (decode : U32 → Option Model.Name)
+    (heads : List U32) : World :=
+  restrictWorld (maskWorld W (headSet heads)) (keepOfCone C decode)
+
+private theorem stage_off {W : World} {C : List Model.Row} {decode : U32 → Option Model.Name}
+    {heads : List U32} {n : U32} (off : headSet heads n = false) :
+    (stageWorld W C decode heads).decl n = (stageBase W C decode heads).decl n := by
+  cases h : W.decl n <;> cases hk : keepOfCone C decode n <;>
+    simp [stageWorld, rekindWorld, restrictWorld, keepOfStage, stageBase, maskWorld, off, h, hk, rekindDecl]
+
+private theorem stage_on {W : World} {C : List Model.Row} {decode : U32 → Option Model.Name}
+    {heads : List U32} {n : U32} (on : headSet heads n = true) :
+    (stageWorld W C decode heads).decl n = (W.decl n).map (fun d => { d with kind := .Axiom }) := by
+  cases h : W.decl n <;> simp [stageWorld, rekindWorld, restrictWorld, keepOfStage, on, h, rekindDecl]
+
+private theorem stage_reserved_off {g : GenContextC} {k : Nat} {headOf : Fin k → U32}
+    (reserved : ∀ sp ∈ reservedSpellings, ∀ j, g.resolve sp ≠ some (headOf j))
+    {sp : Lean.Name} (member : sp ∈ reservedSpellings) {n : U32} (hit : g.resolve sp = some n) :
+    headSet (List.ofFn headOf) n = false := by
+  apply Bool.eq_false_iff.mpr
+  intro on
+  have inside : n ∈ List.ofFn headOf := by simpa [headSet] using on
+  obtain ⟨j, rfl⟩ := List.mem_ofFn.mp inside
+  exact reserved _ member j hit
+
+private theorem stage_native {W : World} {C : List Model.Row} {decode : U32 → Option Model.Name}
+    {k : Nat} {headOf : Fin k → U32} {g : GenContextC}
+    (known : GenKnownMatch (maskWorld W (headSet (List.ofFn headOf))) g)
+    (reserved : ∀ sp ∈ reservedSpellings, ∀ j, g.resolve sp ≠ some (headOf j))
+    {op : native.Op} {x y : Nat} {r : CVal}
+    (h : NativeResult (stageWorld W C decode (List.ofFn headOf)) op x y r) :
+    NativeResult (stageBase W C decode (List.ofFn headOf)) op x y r := by
+  let V := stageWorld W C decode (List.ofFn headOf)
+  let U := stageBase W C decode (List.ofFn headOf)
+  have transfer {sp : Lean.Name} (mem : sp ∈ reservedSpellings) {slot : Option U32}
+      (eq : slot = g.resolve sp) :
+      (∃ b, V.ReservedSafe slot b ∧ V.Named b List.nil r) → ∃ b, U.ReservedSafe slot b ∧ U.Named b List.nil r := by
+    rintro ⟨b, ⟨hit, d, row, safe⟩, c, fits, val⟩
+    have same : V.decl b = U.decl b := stage_off (stage_reserved_off reserved mem (eq.symm.trans hit))
+    rw [same] at row
+    unfold World.ClassFits World.cls at fits
+    rw [same] at fits
+    exact ⟨b, ⟨hit, d, row, safe⟩, c, fits, val⟩
+  cases op <;> try exact h
+  all_goals
+    simp only [NativeResult] at h ⊢
+    split at h <;> rename_i cond <;> simp only [cond, ↓reduceIte]
+    · exact transfer (sp := `Bool.true) (by decide) known.bool_true h
+    · exact transfer (sp := `Bool.false) (by decide) known.bool_false h
+
+private theorem stage_head_index {k : Nat} {headOf : Fin k → U32} {n : U32}
+    (on : headSet (List.ofFn headOf) n = true) : ∃ j, headOf j = n :=
+  List.mem_ofFn.mp (by simpa [headSet] using on)
+
+private theorem stage_safe {W : World} {C : List Model.Row} {decode : U32 → Option Model.Name}
+    {k : Nat} {headOf : Fin k → U32} {g : GenContextC}
+    (hc : PhysWorldCoupled (maskWorld W (headSet (List.ofFn headOf))) g decode C)
+    (safe : ∀ j d, W.decl (headOf j) = some d → d.Safe)
+    (bare : Stage1World (restrictWorld W (keepOfStage W C decode (List.ofFn headOf)))
+      (headSet (List.ofFn headOf))) (n : U32) :
+    (keepOfCone C decode n || headSet (List.ofFn headOf) n) = true ↔
+      ∃ d, (stageWorld W C decode (List.ofFn headOf)).decl n = some d ∧ d.Safe := by
+  cases on : headSet (List.ofFn headOf) n with
+  | false =>
+    rw [stage_off on, Bool.or_false]
+    constructor
+    · intro keep
+      obtain ⟨r, mem, dec⟩ := keepOfCone_eq_true_iff.mp keep
+      obtain ⟨d, row, matchRow⟩ := hc.coneRow _ _ mem dec
+      have good := hc.coneSafe r mem
+      exact ⟨d, by simp only [stageBase, restrictWorld, keep, ↓reduceIte, row],
+        matchRow.unsafeEq.trans good.1, matchRow.partialEq.trans good.2⟩
+    · rintro ⟨d, row, -⟩
+      simp only [stageBase, restrictWorld] at row
+      split at row
+      · assumption
+      · cases row
+  | true =>
+    obtain ⟨j, rfl⟩ := stage_head_index on
+    obtain ⟨d, _, _, _, _, _, _, _, _, _, row, -⟩ := bare.isIndNoCtor _ on
+    simp only [restrictWorld, keepOfStage, on, Bool.or_true, Bool.true_or, ↓reduceIte] at row
+    rw [stage_on on, row]
+    exact iff_of_true (by simp) ⟨_, rfl, safe j d row⟩
+
+private theorem stage_spells {W : World} {g : GenContextC} {resolve : U32 → Option Occurrence}
+    {support : Lean.Name → Option Occurrence}
+    (safe : ∀ n o, resolve n = some o → ∃ d, W.decl n = some d ∧ d.Safe)
+    (res : ∀ n d, W.decl n = some d → d.Safe → ∃ o, resolve n = some o)
+    (slot : ∀ sp, support sp = (g.resolve sp).bind resolve) (sp : Lean.Name) :
+    match g.resolve sp with
+    | none => support sp = none
+    | some n =>
+      match W.decl n with
+      | some d =>
+        if d.unsafe_ = false ∧ d.partial_ = false then
+          ∃ occ, resolve n = some occ ∧ support sp = some occ
+        else support sp = none
+      | none => support sp = none := by
+  rw [slot]
+  cases g.resolve sp with
+  | none => rfl
+  | some n =>
+    dsimp only [Option.bind_some]
+    cases hit : resolve n with
+    | none =>
+      cases row : W.decl n with
+      | none => rfl
+      | some d =>
+        simp only
+        split
+        · rename_i good
+          obtain ⟨_, bad⟩ := res n d row good
+          rw [hit] at bad
+          cases bad
+        · trivial
+    | some o =>
+      obtain ⟨d, row, good⟩ := safe n o hit
+      simp only [row, good.1, good.2, and_self, ↓reduceIte]
+      exact ⟨o, rfl⟩
+
+private theorem stage_axiom_row {L : LogicalWorld} {d : DeclInfo} {occ : Occurrence}
+    {hnd : d.params.Nodup} {ℓ : Nat} (eq : ℓ = d.params.length)
+    {η : Head L.ζ (.const .axiom ℓ)} {u : Level ℓ} {A : Expr L.ζ ℓ 0}
+    (kind : d.kind = .Axiom) (coord : L.B.coord occ = some (.const .axiom ℓ η))
+    (ty : (L.E.get η).constType = A)
+    (read : ExprDenotes L.E .all L.B L.nodes L.srcLevels d.params hnd .nil (fun _ => none)
+      d.ty (eq ▸ A))
+    (proj : ExprProjTeleOK L.E L.B L.nodes d.ty (eq ▸ A : Expr L.ζ d.params.length 0))
+    (typed : L.E[.nil] ⊢ A : .sort u) : RowReadsAsC L d occ := by
+  subst ℓ
+  refine ⟨.const .axiom d.params.length η, hnd, A, u,
+    coord, read, proj, typed, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro ℓ ls hlen
+    dsimp only
+    let lsFun : Param d.params.length → Level ℓ := fun i => ls[i.val]'(by have := i.isLt; omega)
+    refine ⟨.const η lsFun, ?_, ?_⟩
+    · simp [denoteCoord, Leap.EndStatement.listToFinFun, hlen, lsFun]
+    · have hinst := Defeq.instLevel lsFun typed
+      have hconst := Defeq.constDF (E := L.E) (Γ := .nil) (η := η)
+        (ls := lsFun) (l := u{lsFun})
+        (by simpa [ty, Expr.wkClosed] using hinst)
+      rw [← ty]
+      simpa [Expr.wkClosed] using hconst
+  · intro _ _ hk; rw [kind] at hk; cases hk
+  · intro _ _ _ _ _ _ _ _ _ hk; rw [kind] at hk; cases hk
+  · intro _ _ _ hk; rw [kind] at hk; cases hk
+  · intro _ _ _ _ _ _ _ hk; rw [kind] at hk; cases hk
+  · intro _ hk; rw [kind] at hk; cases hk
+
+private theorem stage_cast_map {ζ ζ' : Sigs} {m n : Nat} (e : m = n)
+    (x : Expr ζ m 0) (f : Sigs.Prefix ζ ζ') :
+    (e ▸ x.map f : Expr ζ' n 0) = (e ▸ x : Expr ζ n 0).map f := by
+  subst n
+  rfl
+
+private theorem stage_read {P : Model.Pred} {ν : Model.Renaming} {W : World} {g : GenContextC}
+    {decode : U32 → Option Model.Name} {C : List Model.Row} {psN : List Model.Name} {k : Nat}
+    (fe : FormerEv P.E psN.length k) {hnd : psN.Nodup}
+    {B : BindingTable (axEnv P.E fe.A) (Model.axPre P.pre fe.A k (Nat.le_refl k))}
+    (hc : PhysWorldCoupled W g decode C)
+    (ext : BindingTableExtends (predBindingTable P ν g decode C hc.decodeInj) B
+      (axEnvPrefix P.E fe.A k (Nat.le_refl k)))
+    {ps : List U32} {hpsnd : ps.Nodup} {u p : Bool}
+    (j : Fin k) {d : DeclInfo} {occ : Occurrence}
+    (kind : d.kind = .Axiom)
+    (coord : B.coord occ = some (.const .axiom psN.length (famAxHeadOf P.ζ psN.length k j)))
+    (params : d.params.map decode = psN.map some)
+    {t : Model.Term}
+    (tree : PhysTermTree (nodesOfWorld W) (srcLevelsOfWorld W) decode d.ty t)
+    (refs : ∀ nm ∈ t.mentions, ∃ r ∈ C, r.name = nm) (levels : t.LevelsIn psN)
+    (nat : TermHasNatTree t → NatLitInCone W g C decode)
+    (str : ∀ text, TermHasString text t → StrLitHeadsInCone W g C decode text)
+    (read : Model.CertReads P.E P.ρ psN hnd .nil (fun _ => none) (t.rename ν) (fe.A j)) :
+    RowReadsAsC ⟨_, axEnv P.E fe.A, Leap.SessionTheory.axEnv_envWF P.wf
+      (fun i => ⟨fe.uA i, fe.A_typed i⟩), Model.axPre P.pre fe.A k (Nat.le_refl k), B,
+      nodesOfWorld W, srcLevelsOfWorld W, ps, hpsnd, u, p⟩ d occ := by
+  have pair : List.Forall₂ (fun h nm => decode h = some nm) d.params psN := by
+    rw [← List.forall₂_eq_eq_eq, List.forall₂_map_left_iff, List.forall₂_map_right_iff] at params
+    exact params
+  have nd := nodup_of_decode pair hnd
+  let pre := axEnvPrefix P.E fe.A k (Nat.le_refl k)
+  refine stage_axiom_row (hnd := nd) (A := (fe.A j).map pre.sigs) (u := fe.uA j)
+    pair.length_eq.symm kind coord ?_ ?_ ?_ ?_
+  · unfold pre
+    rw [axEnvPrefix_sigs]
+    exact axEnvAux_get_fam P.E fe.A k (Nat.le_refl k) j
+  · rw [stage_cast_map]
+    exact exprDenotes_map_env ext (fun _ _ h => h) (fun _ _ h => h)
+      (reads_to_exprDenotes (hndH := nd) (hndN := hnd) hc pair .nil tree refs levels nat str
+        (reads_cast_nil _ read.1))
+  · rw [stage_cast_map]
+    exact exprProjTeleOK_map_env ext (fun _ _ h => h)
+      ((exprProjTeleOK_iff_projTeleOK hc tree refs).mpr (projTele_cast pair.length_eq.symm read.2))
+  · exact Defeq.map pre (fe.A_typed j)
+
+/-- **Stage world agreement for a family of checked formers.** Each cone handle keeps its
+predecessor occurrence and receives the corresponding mapped role. Each fresh handle `headOf j`
+receives the axiom role for `family j`. The two sets of occurrences are disjoint by physical
+absence from the cone and their names are disjoint by freshness in the host.
+
+The family may consist of all expanded heads or just the primary ones. Its types are read
+over the predecessor, with their literal support in the cone. The telescope conversions in
+`fe` allow projection judgments to descend from the family-axiom environment. -/
 theorem stage_world_agrees {P : Model.Pred} {ν : Model.Renaming} {W : World} {g : GenContextC}
     {K : U32 → Prop} {decodeName : U32 → Option Model.Name} {C : List Model.Row}
-    {b : Model.BlockDecl} {syn : Model.BlockSyn b}
-    {fe : Leap.SessionTheory.FormerEv P.E syn.universes.length (b.types.length + syn.registry.length)}
-    {hprimNd : (b.types.map (·.sig.name)).Nodup}
-    {priv : Nat → Model.Name} {hprivInj : Function.Injective priv}
-    {hprivFresh : ∀ a, priv a ∉ P.rows.map (·.name) ∧ priv a ∉ Model.blockRowNames b syn}
-    {hnamesFresh : ∀ n ∈ Model.blockRowNames b syn, n ∉ P.rows.map (·.name)}
-    {hnd : syn.universes.Nodup}
-    {headOf : Fin (b.types.length + syn.registry.length) → U32}
+    {psN : List Model.Name} {k : Nat}
+    {fe : Leap.SessionTheory.FormerEv P.E psN.length k}
+    {family : Fin k → Model.Name} {hi : Function.Injective family}
+    {hf : ∀ j, P.ρ.coord (family j) = none}
+    {hnd : psN.Nodup} {headOf : Fin k → U32}
     {ps : List U32} {hpsnd : ps.Nodup} {u p : Bool}
     (hc : PhysWorldCoupled (maskWorld W (headSet (List.ofFn headOf))) g decodeName C)
     (hHosts : Model.Hosts P ν C) (hClosed : ConeRefsClosed C)
@@ -235,40 +573,37 @@ theorem stage_world_agrees {P : Model.Pred} {ν : Model.Renaming} {W : World} {g
     (hheadInj : Function.Injective headOf)
     (hheadSafe : ∀ j d, W.decl (headOf j) = some d → d.Safe)
     (hheadsOut : ∀ j, keepOfCone C decodeName (headOf j) = false)
-    (hpubName : ∀ s : Fin b.types.length, ∃ nm,
-      decodeName (headOf (Fin.castAdd syn.registry.length s)) = some nm ∧
-      ν.f nm = (b.types[s]).sig.name)
     (hreserved : ∀ sp ∈ reservedSpellings, ∀ j, g.resolve sp ≠ some (headOf j))
     (hbare : Stage1World (restrictWorld W (keepOfStage W C decodeName (List.ofFn headOf)))
       (headSet (List.ofFn headOf)))
     (hheadTypes : ∀ j d, W.decl (headOf j) = some d →
-      d.params.map decodeName = syn.universes.map some ∧
+      d.params.map decodeName = psN.map some ∧
       ∃ t : Model.Term,
         PhysTermTree (nodesOfWorld W) (srcLevelsOfWorld W) decodeName d.ty t ∧
-        (∀ nm ∈ t.mentions, ∃ r ∈ C, r.name = nm) ∧ t.LevelsIn syn.universes ∧
+        (∀ nm ∈ t.mentions, ∃ r ∈ C, r.name = nm) ∧ t.LevelsIn psN ∧
         (TermHasNatTree t → NatLitInCone (maskWorld W (headSet (List.ofFn headOf))) g C decodeName) ∧
         (∀ text, TermHasString text t →
           StrLitHeadsInCone (maskWorld W (headSet (List.ofFn headOf))) g C decodeName text) ∧
-        Model.CertReads P.E P.ρ syn.universes hnd .nil (fun _ => none) (t.rename ν) (fe.A j)) :
-    ∃ B : BindingTable fe.expEnv
-        (Model.axPre P.pre fe.A (b.types.length + syn.registry.length) (Nat.le_refl _)),
+        Model.CertReads P.E P.ρ psN hnd .nil (fun _ => none) (t.rename ν) (fe.A j)) :
+    ∃ B : BindingTable (Leap.SessionTheory.axEnv P.E fe.A)
+        (Model.axPre P.pre fe.A k (Nat.le_refl _)),
       (∀ n, B.resolve n =
         if keepOfCone C decodeName n || headSet (List.ofFn headOf) n then some (handleOcc n)
         else none) ∧
       (∀ n r, r ∈ C → decodeName n = some r.name →
         B.coord (handleOcc n) =
-          (Model.expAxRoles P fe hprimNd priv hprivInj hprivFresh hnamesFresh).coord (ν.f r.name)) ∧
+          (Model.axRoles P.ρ fe.A family hi hf k (Nat.le_refl _)).coord (ν.f r.name)) ∧
       (∀ j, B.coord (handleOcc (headOf j)) =
-        (Model.expAxRoles P fe hprimNd priv hprivInj hprivFresh hnamesFresh).coord
-          (Model.expNamesFn b syn priv j)) ∧
+        (Model.axRoles P.ρ fe.A family hi hf k (Nat.le_refl _)).coord
+          (family j)) ∧
       (∀ sp, B.support sp = (g.resolve sp).bind fun h => B.resolve h) ∧
       (∀ {ι} (η : Head _ (.inductive ι)), B.indDecor η =
-        (Model.expAxRoles P fe hprimNd priv hprivInj hprivFresh hnamesFresh).indDecor η) ∧
+        (Model.axRoles P.ρ fe.A family hi hf k (Nat.le_refl _)).indDecor η) ∧
       WorldAgreesC (stageWorld W C decodeName (List.ofFn headOf)) g K
         { ζ := _
-          E := fe.expEnv
-          hE := Leap.SessionTheory.FormerEv.expEnv_envWF P.wf fe
-          pre := Model.axPre P.pre fe.A (b.types.length + syn.registry.length) (Nat.le_refl _)
+          E := Leap.SessionTheory.axEnv P.E fe.A
+          hE := Leap.SessionTheory.axEnv_envWF P.wf (fun j => ⟨fe.uA j, fe.A_typed j⟩)
+          pre := Model.axPre P.pre fe.A k (Nat.le_refl _)
           B := B
           nodes := nodesOfWorld W
           srcLevels := srcLevelsOfWorld W
@@ -276,7 +611,119 @@ theorem stage_world_agrees {P : Model.Pred} {ν : Model.Renaming} {W : World} {g
           hnodup := hpsnd
           unsafe_ := u
           partial_ := p } := by
-  sorry
+  let heads := List.ofFn headOf
+  let masked := maskWorld W (headSet heads)
+  let V := stageWorld W C decodeName heads
+  let U := stageBase W C decodeName heads
+  let pre := axEnvPrefix P.E fe.A k (Nat.le_refl k)
+  obtain ⟨B, resolve, cone, head, slot, decor, ext⟩ :=
+    stage_table fe g hc.decodeInj hHosts hi hf hheadInj hheadsOut
+  refine ⟨B, resolve, cone, head, slot, decor, ?_⟩
+  let old := predBindingTable P ν g decodeName C hc.decodeInj
+  have base := worldAgreesC_of_hosts (K := K) (ps := ps) (hnd := hpsnd) (u := u) (p := p)
+    hc hHosts hClosed hNatVer
+  have safe (n occ) (hit : B.resolve n = some occ) : ∃ d, V.decl n = some d ∧ d.Safe := by
+    apply (stage_safe hc hheadSafe hbare n).mp
+    rw [resolve] at hit
+    split at hit
+    · assumption
+    · cases hit
+  have resolves (n d) (row : V.decl n = some d) (good : d.Safe) : ∃ occ, B.resolve n = some occ :=
+    ⟨_, (resolve n).trans (ite_eq_left ((stage_safe hc hheadSafe hbare n).mpr ⟨d, row, good⟩))⟩
+  have back (n occ) (off : headSet heads n = false) (hit : B.resolve n = some occ) :
+      old.resolve n = some occ := by
+    rw [resolve, off, Bool.or_false] at hit
+    exact hit
+  have backCoord (n occ) (off : headSet heads n = false) (hit : B.resolve n = some occ) :
+      ∃ rc, old.coord occ = some rc := by
+    have oldHit := back n occ off hit
+    change (if keepOfCone C decodeName n then some (handleOcc n) else none) = some occ at oldHit
+    split at oldHit
+    · rename_i keep
+      cases oldHit
+      obtain ⟨r, mem, dec⟩ := keepOfCone_eq_true_iff.mp keep
+      obtain ⟨rc, _, _, _, coord, -⟩ := P.denotes.reads _ (hHosts r mem)
+      exact ⟨rc, (predBindingTable_coord_eq mem dec).trans coord⟩
+    · cases oldHit
+  have reserved {sp : Lean.Name} (member : sp ∈ reservedSpellings) (n : U32) (d : DeclInfo)
+      (hit : g.resolve sp = some n) (row : V.decl n = some d) (good : d.Safe) :
+      g.resolve sp = some n ∧ ∃ d₀, U.decl n = some d₀ ∧ d₀.Safe :=
+    ⟨hit, d, (stage_off (stage_reserved_off hreserved member hit)).symm.trans row, good⟩
+  have known := hc.knownMatch
+  refine worldAgrees_extend_step_lifted base pre ext (fun _ _ h => h) (fun _ _ h => h)
+    ?_ ?_ safe (fun n d _ => resolves n d) (fun sp _ => stage_spells safe resolves slot sp)
+    ⟨known.nat, known.nat_zero, known.nat_succ, known.string, known.string_of_list, known.char_,
+      known.char_of_nat, known.list, known.list_nil, known.list_cons, known.bool_true, known.bool_false,
+      known.eager_reduce, known.and_⟩ base.nodesAgree base.nodesAgreeInv base.srcLevelsAgree base.levelsAgree
+    ?_ (fun n d hit row good => .inl (reserved (by decide) n d hit row good))
+    (fun n d hit row good => .inl (reserved (by decide) n d hit row good))
+    (fun n d hit row good => .inl (reserved (by decide) n d hit row good))
+    (fun n d hit row good => .inl (reserved (by decide) n d hit row good)) ?_ ?_ ?_
+  · intro ι η d h
+    change B.indDecor _ = some d at h
+    rw [decor] at h
+    exact stage_decor η d h
+  · intro n d occ row hit
+    change V.decl n = some d at row
+    change B.resolve n = some occ at hit
+    cases on : headSet heads n with
+    | false => exact .inl ⟨(stage_off on).symm.trans row, back n occ on hit⟩
+    | true =>
+      obtain ⟨j, rfl⟩ := stage_head_index on
+      rw [resolve, on, Bool.or_true, ite_eq_left rfl] at hit
+      cases hit
+      rw [show V.decl _ = _ from stage_on on] at row
+      obtain ⟨d', hd, rfl⟩ := Option.map_eq_some_iff.mp row
+      obtain ⟨params, t, tree, refs, levels, nat, str, read⟩ := hheadTypes j d' hd
+      exact .inr (stage_read (ν := ν) (ps := ps) (hpsnd := hpsnd) (u := u) (p := p)
+        fe hc ext j (d := {d' with kind := .Axiom}) rfl
+        ((head j).trans (Model.axRoles_coord_fam _ _ _ _ _ _ _ j j.isLt))
+        params tree refs levels nat str read)
+  · intro n d occ ι η s c row hit coord
+    cases on : headSet heads n with
+    | false => exact .inl ⟨(stage_off on).symm.trans row, back n occ on hit, backCoord n occ on hit⟩
+    | true =>
+      obtain ⟨j, rfl⟩ := stage_head_index on
+      change B.resolve _ = some occ at hit
+      rw [resolve, on, Bool.or_true, ite_eq_left rfl] at hit
+      cases hit
+      change B.coord _ = some (.ctor η s c) at coord
+      rw [head, Model.axRoles_coord_fam _ _ _ _ _ _ _ j j.isLt] at coord
+      cases coord
+  · intro n op x y r occ rc cls nat auth result hit coord
+    have eq : V.cls n = .Definition := cls.1
+    have off : headSet heads n = false := by
+      cases on : headSet heads n with
+      | false => rfl
+      | true =>
+        unfold World.cls at eq
+        rw [show V.decl _ = _ from stage_on on] at eq
+        cases hd : W.decl n <;> rw [hd] at eq <;> cases eq
+    obtain ⟨rc₀, oldHit⟩ := backCoord n occ off hit
+    have hcls : U.cls n = .Definition := by
+      unfold World.cls
+      rw [← stage_off off]
+      exact eq
+    exact .inl ⟨rc₀, ⟨hcls, cls.2⟩, nat, auth, stage_native known hreserved result,
+      back n occ off hit, oldHit, Option.some.inj (coord.symm.trans (ext.coord_mono _ _ oldHit))⟩
+  · intro ι η s c empty ℓ ls j proj
+    have sigs := (Model.axRoles_extends P.ρ fe.A family hi hf k (Nat.le_refl k)).pre_sigs
+    have unit : Head.here.map (Model.axPre P.pre fe.A k (Nat.le_refl k)).sigs =
+        (Model.punitHead P).map pre.sigs := by
+      rw [sigs]
+      exact (Head.functor _).map_comp_apply P.pre.sigs pre.sigs Head.here
+    dsimp only [predLogicalWorld] at proj ⊢
+    rw [unit, Env.get_map pre η, Entry.block_map] at proj
+    unfold pre at proj
+    rw [axEnvPrefix_sigs] at proj
+    exact Model.genericProjOK_descend_axEnv fe (Model.punitHead_block P) proj
+  · intro ι η d hd
+    change B.indDecor η = some d at hd
+    rw [decor] at hd
+    obtain ⟨η₀, -, eq, -⟩ := Model.axRoles_indDecor_reflect k (Nat.le_refl k) hd
+    exact .inl ⟨η₀, eq⟩
+
+end
 
 /-- **Stage world agreement, primary formers.** The same agreement with the primary formers only,
 read in `fe.pubEnv` through `pubAxRoles` (the stages after nested restoration). -/
@@ -295,8 +742,6 @@ theorem stage_world_agrees_pub {P : Model.Pred} {ν : Model.Renaming} {W : World
     (hheadInj : Function.Injective headOf)
     (hheadSafe : ∀ s d, W.decl (headOf s) = some d → d.Safe)
     (hheadsOut : ∀ s, keepOfCone C decodeName (headOf s) = false)
-    (hpubName : ∀ s : Fin b.types.length, ∃ nm,
-      decodeName (headOf s) = some nm ∧ ν.f nm = (b.types[s]).sig.name)
     (hreserved : ∀ sp ∈ reservedSpellings, ∀ s, g.resolve sp ≠ some (headOf s))
     (hbare : Stage1World (restrictWorld W (keepOfStage W C decodeName (List.ofFn headOf)))
       (headSet (List.ofFn headOf)))
@@ -335,7 +780,10 @@ theorem stage_world_agrees_pub {P : Model.Pred} {ν : Model.Renaming} {W : World
           ps := ps
           hnodup := hpsnd
           unsafe_ := u
-          partial_ := p } := by
-  sorry
+          partial_ := p } :=
+  stage_world_agrees (fe := fe.pub) (family := Model.primNamesFn b)
+    (hi := Model.primNamesFn_inj hprimNd)
+    (hf := fun s => Model.coord_none_of_not_mem_rows P (hnamesFresh _ (Model.primNamesFn_mem_blockRowNames b syn s)))
+    hc hHosts hClosed hNatVer hheadInj hheadSafe hheadsOut hreserved hbare hheadTypes
 
 end Layered.Stateful.HostBridge

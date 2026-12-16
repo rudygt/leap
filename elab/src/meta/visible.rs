@@ -440,12 +440,9 @@ impl Meta {
         Ok(Some(adoption))
     }
 
-    /// Take up `c`, a constant the current module realizes, as the environment's constant of its name when a module
-    /// its environment has added an identical one (Lean merges such realizations on import), exported as `export`:
-    /// whether it did. Identical as Lean's `subsumesInfo` has it: the same universe parameters and kind, types
-    /// alpha-equivalent, and the same value but for a theorem's.
-    pub fn adopt_const(&mut self, c: &Const, export: Exported) -> bool {
-        let Some(i) = self.loaded_copy(c.name) else { return false };
+    /// Whether `c` matches the loaded environment constant at index `i` closely enough to be adopted
+    /// (`subsumesInfo`: same universe parameters, safety, kind, value, and alpha-equivalent type).
+    pub fn can_adopt_const_at(&mut self, i: usize, c: &Const) -> bool {
         let k = self.env.at(&self.st, i).clone();
         let st = &mut self.st;
         let mut persist = |e: Expr| st.persist(e).expect("the persistent segment is full");
@@ -458,9 +455,18 @@ impl Meta {
         };
         // `subsumesInfo`: the types `==`, which is alpha equivalence (binder names aside).
         let ty = persist(c.ty);
-        if !same_value || c.lparams != k.lparams || c.unsafe_ != k.unsafe_ || !alpha_eq(&self.st, ty, k.ty, &mut rustc_hash::FxHashSet::default()) {
+        same_value && c.lparams == k.lparams && c.unsafe_ == k.unsafe_ && alpha_eq(&self.st, ty, k.ty, &mut rustc_hash::FxHashSet::default())
+    }
+    /// Take up `c`, a constant the current module realizes, as the environment's constant of its name when a module
+    /// its environment has added an identical one (Lean merges such realizations on import), exported as `export`:
+    /// whether it did. Identical as Lean's `subsumesInfo` has it: the same universe parameters and kind, types
+    /// alpha-equivalent, and the same value but for a theorem's.
+    pub fn adopt_const(&mut self, c: &Const, export: Exported) -> bool {
+        let Some(i) = self.loaded_copy(c.name) else { return false };
+        if !self.can_adopt_const_at(i, c) {
             return false;
         }
+        let k = self.env.at(&self.st, i).clone();
         let Some(modules) = &mut self.modules else { return false };
         let m = modules.current.expect("adopt_const outside a module");
         modules.adopt(m, i, &k, export);

@@ -1,3 +1,4 @@
+import Layered.Check.Replays
 import Layered.Check.QuotientReplayFrame
 
 /-! # The constructor family of an accepted quotient induction signature -/
@@ -382,24 +383,6 @@ private theorem infer_app_readback {W : World} {Δ : Ctx} {σ : CEnv} {e fn arg 
     cases equation
     obtain ⟨σ', T, P, D, B, v, keep, rest⟩ := ih node rfl
     exact ⟨σ', T, P, D, B, v, keep.trans smaller, rest⟩
-  all_goals cases equation
-  all_goals simp_all
-
-private theorem infer_bound_readback {W : World} {Δ : Ctx} {σ : CEnv} {e idx : U32}
-    {τ : CVal} (node : W.node e = some (.Bound idx))
-    (infer : Derives W Δ (.infer .full σ e τ)) :
-    ∃ v, σ.cell idx.val = some v ∧ Derives W Δ (.vtype .io v τ) := by
-  generalize equation : Form.infer .full σ e τ = f at infer
-  induction infer generalizing σ e τ
-  case inferBound read cell ty _ =>
-    cases equation
-    rw [node] at read
-    cases expr_ast.Node.Bound.inj (Option.some.inj read)
-    exact ⟨_, cell, ty⟩
-  case inferAgree _ smaller _ ih =>
-    cases equation
-    obtain ⟨v, atCell, ty⟩ := ih node rfl
-    exact ⟨v, smaller.2 _ _ atCell, ty⟩
   all_goals cases equation
   all_goals simp_all
 

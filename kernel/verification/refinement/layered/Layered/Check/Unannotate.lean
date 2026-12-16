@@ -17,7 +17,9 @@ namespace Layered.Check
 
 /-- `raw'` is `raw` with leading gadget annotations stripped. -/
 inductive Unannotates (unary binary : List (Option U32)) : RawTerm → RawTerm → Prop
-  | refl {r : RawTerm} : Unannotates unary binary r r
+  | done {r : RawTerm} : (∀ n us a, r = .app (.const n us) a → some n ∉ unary) →
+      (∀ n us x y, r = .app (.app (.const n us) x) y → some n ∉ binary) →
+      Unannotates unary binary r r
   | unary {n : U32} {us : List U32} {a r' : RawTerm} : some n ∈ unary →
       Unannotates unary binary a r' → Unannotates unary binary (.app (.const n us) a) r'
   | binary {n : U32} {us : List U32} {x y r' : RawTerm} : some n ∈ binary →
@@ -44,6 +46,44 @@ theorem contains_option_u32 {s : Slice (Option U32)} {x : Option U32}
       exact hxy ▸ List.mem_cons_self
     | false => exact List.mem_cons_of_mem _ (ih h)
 
+private theorem not_contains_option_u32 {s : Slice (Option U32)} {x : Option U32}
+    (h : core.slice.Slice.contains
+      (core.option.Option.Insts.CoreCmpPartialEqOption core.cmp.PartialEqU32) s x = Result.ok false) :
+    x ∉ s.val := by
+  unfold core.slice.Slice.contains at h
+  generalize s.val = l at h
+  induction l with
+  | nil => simp
+  | cons y l ih =>
+    simp only [List.anyM] at h
+    obtain ⟨b, hb, h⟩ := bind_eq_ok h
+    cases b with
+    | true => cases Result.ok_injective h
+    | false =>
+      rintro hm
+      rcases List.mem_cons.mp hm with rfl | hm
+      · cases x <;> simp [core.option.Option.Insts.CoreCmpPartialEqOption.eq] at hb
+      · exact ih h hm
+
+private theorem raw_view_shape {s : scope_backend.Storage} {e : U32} {nv : scope_backend.NodeView}
+    {r : RawTerm} (h : scope_backend.Storage.view_node s e = Result.ok nv)
+    (hr : RawTermDenotes (termCell s) e r) :
+    (∀ f a, r = .app f a → ∃ x y, nv = .App x y) ∧
+    (∀ n us, r = .const n us → ∃ b, nv = .Const n b) := by
+  constructor
+  · rintro f a rfl
+    cases hr with
+    | app hc _ _ =>
+      have hv := view_node_cell h hc
+      cases nv <;> simp_all
+  · rintro n us rfl
+    cases hr with
+    | const hc =>
+      have hv := view_node_cell h hc
+      cases nv <;> simp_all
+      obtain ⟨_, _, _, _, _, he, _⟩ := hv
+      exact he.symm
+
 /-- `inductive::unannotated` loop (`inductive.rs:403-425`). -/
 theorem unannotated_loop_ok :
     ∀ (t : term.Terms) (e : env.Environment) (c : synthetic.Context) (s : nbe.Store)
@@ -62,13 +102,19 @@ theorem unannotated_loop_ok :
   partial_induct inductive.unannotated_loop
   intro loop ih t e c s v v1 v2 t1 t2 v3 i b k o b1 nativeMode wanted i1 i2 i3 b2 a b3 i4
     v4 o1 b4 fl g ty gadgets e1 r h hw raw hr
-  have hstop : e1 = r → ∃ raw', RawTermDenotes (termCell t.scope) r raw' ∧
-      Unannotates gadgets.unary.val gadgets.binary.val raw raw' := fun h => ⟨raw, h ▸ hr, .refl⟩
+  have hstop : e1 = r → Unannotates gadgets.unary.val gadgets.binary.val raw raw → ∃ raw', RawTermDenotes (termCell t.scope) r raw' ∧
+      Unannotates gadgets.unary.val gadgets.binary.val raw raw' := fun h hu => ⟨raw, h ▸ hr, hu⟩
   simp only [term.Terms.Insts.CoreOpsDerefDerefStorage.deref, bind_ok] at h
   peel h as ⟨nv, hview⟩
   obtain ⟨n, hc⟩ := rawTermDenotes_cell hr
   have hv := view_node_cell hview hc
-  cases nv <;> try (simp only [bind_ok] at h; exact hstop (Result.ok_injective h))
+  have shape := raw_view_shape hview hr
+  cases nv <;> try (
+    simp only [bind_ok] at h
+    apply hstop (Result.ok_injective h)
+    apply Unannotates.done
+    · intro n us a he; obtain ⟨_, _, hbad⟩ := shape.1 _ _ he; cases hbad
+    · intro n us x y he; obtain ⟨_, _, hbad⟩ := shape.1 _ _ he; cases hbad)
   case App f arg =>
     subst n
     obtain ⟨rf, ra, rfl, hf, ha⟩ := raw_inv hc hr
@@ -76,7 +122,13 @@ theorem unannotated_loop_ok :
     peel h as ⟨vf, hviewF⟩
     obtain ⟨nf, hcf⟩ := rawTermDenotes_cell hf
     have hvf := view_node_cell hviewF hcf
-    cases vf <;> try (simp only [bind_ok] at h; exact hstop (Result.ok_injective h))
+    have shape := raw_view_shape hviewF hf
+    cases vf <;> try (
+      simp only [bind_ok] at h
+      apply hstop (Result.ok_injective h)
+      apply Unannotates.done
+      · intro n us a he; obtain ⟨_, hbad⟩ := shape.2 _ _ (RawTerm.app.inj he).1; cases hbad
+      · intro n us x y he; obtain ⟨_, _, hbad⟩ := shape.1 _ _ (RawTerm.app.inj he).1; cases hbad)
     case Const owner empty =>
       obtain ⟨_, _, us, _, _, _, rfl, _⟩ := hvf
       have he := raw_inv hcf hf
@@ -86,7 +138,10 @@ theorem unannotated_loop_ok :
       cases hit with
       | false =>
         simp only [Bool.false_eq_true, ↓reduceIte, bind_ok] at h
-        exact hstop (Result.ok_injective h)
+        have hno := not_contains_option_u32 hhit
+        rw [Array.val_to_slice] at hno
+        apply hstop (Result.ok_injective h)
+        exact .done (by rintro _ _ _ he; cases he; exact hno) (by rintro _ _ _ _ he; cases he)
       | true =>
         have hmem := contains_option_u32 hhit
         rw [Array.val_to_slice] at hmem
@@ -101,7 +156,13 @@ theorem unannotated_loop_ok :
       peel h as ⟨vg, hviewG⟩
       obtain ⟨ng, hcg⟩ := rawTermDenotes_cell hg
       have hvg := view_node_cell hviewG hcg
-      cases vg <;> try (simp only [bind_ok] at h; exact hstop (Result.ok_injective h))
+      have shape := raw_view_shape hviewG hg
+      cases vg <;> try (
+        simp only [bind_ok] at h
+        apply hstop (Result.ok_injective h)
+        apply Unannotates.done
+        · intro n us a he; cases he
+        · intro n us x y he; obtain ⟨_, hbad⟩ := shape.2 _ _ (RawTerm.app.inj (RawTerm.app.inj he).1).1; cases hbad)
       case Const owner empty =>
         obtain ⟨_, _, us, _, _, _, rfl, _⟩ := hvg
         have he := raw_inv hcg hg
@@ -111,7 +172,10 @@ theorem unannotated_loop_ok :
         cases hit with
         | false =>
           simp only [Bool.false_eq_true, ↓reduceIte, bind_ok] at h
-          exact hstop (Result.ok_injective h)
+          have hno := not_contains_option_u32 hhit
+          rw [Array.val_to_slice] at hno
+          apply hstop (Result.ok_injective h)
+          exact .done (by rintro _ _ _ he; cases he) (by rintro _ _ _ _ he; cases he; exact hno)
         | true =>
           have hmem := contains_option_u32 hhit
           rw [Array.val_to_slice] at hmem
@@ -150,6 +214,134 @@ theorem unannotated_ok {ck ck' : check.Checker} {ty e : U32} (hw : TermStoreWF c
     unannotated_loop_ok _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hr hw raw hraw⟩
 
 #print axioms unannotated_ok
+
+private theorem gadget_view_grow {a b : scope_backend.Storage} {e : U32} {view : scope_backend.NodeView}
+    (grow : TermArenasExtend a b) (read : scope_backend.Storage.view_node a e = .ok view) :
+    scope_backend.Storage.view_node b e = .ok view := by
+  simp only [scope_backend.Storage.view_node.eq_def, lift, bind_ok] at read ⊢
+  obtain ⟨pn, packed, read⟩ := Leap.Refinement.Fixpoint.bind_eq_ok read
+  have packed' : verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index
+      scope_backend.PackedNode.Insts.Leap_kernelStoragePageRecord b.packed (UScalar.cast .Usize e) = .ok pn :=
+    arena_index_of_cell (grow.packed _ _ (arenaCell_of_index packed))
+  rw [packed', bind_ok]
+  simp only [scope_backend.Storage.view_packed.eq_def, scope_backend.PackedNode.decode_view.eq_def] at read ⊢
+  cases kind : pn.kind <;> rw [kind] at read <;> try exact read
+  all_goals
+    simp only [scope_backend.Storage.view_packed.closure.Insts.CoreOpsFunctionFnOnceTupleU32ArrayU322.call_once,
+      lift, bind_ok] at read ⊢
+    obtain ⟨data, extra, read⟩ := Leap.Refinement.Fixpoint.bind_eq_ok read
+    have extra' : verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index
+        ArrayU322.Insts.Leap_kernelStoragePageRecord b.extra (UScalar.cast .Usize pn.b) = .ok data :=
+      arena_index_of_cell (grow.extra _ _ (arenaCell_of_index extra))
+    rw [extra', bind_ok]
+    exact read
+
+private theorem gadget_call_grow {t t' : term.Terms} {ev : env.Environment} {ctx : synthetic.Context}
+    {text : Str} {binary : Bool} {o : Option U32}
+    (nodes : TermArenasExtend t.scope t'.scope) (levels : ArenaExtends t.u.levels t'.u.levels)
+    (read : inductive.Gadgets.find.closure.Insts.CoreOpsFunctionFnPairShared3StrBoolOptionU32.call
+      (ev, ctx, t) (text, binary) = .ok o) :
+    inductive.Gadgets.find.closure.Insts.CoreOpsFunctionFnPairShared3StrBoolOptionU32.call
+      (ev, ctx, t') (text, binary) = .ok o := by
+  erw [inductive.Gadgets.find.closure.Insts.CoreOpsFunctionFnPairShared3StrBoolOptionU32.call.eq_def] at read ⊢
+  dsimp! only at read ⊢
+  simp only [
+    term.Terms.Insts.CoreOpsDerefDerefStorage.deref, lift, bind_ok] at read ⊢
+  obtain ⟨nm, resolve, read⟩ := Leap.Refinement.Fixpoint.bind_eq_ok read
+  rw [resolve, bind_ok]
+  cases nm <;> try exact read
+  dsimp only at read ⊢
+  obtain ⟨m, hm, read⟩ := Leap.Refinement.Fixpoint.bind_eq_ok read
+  obtain ⟨d, hd, read⟩ := Leap.Refinement.Fixpoint.bind_eq_ok read
+  rw [hm, bind_ok, hd, bind_ok]
+  cases d <;> try exact read
+  rename_i decl
+  dsimp only at read ⊢
+  cases kind : (alloc.sync.Arc.deref decl).kind <;> rw [kind] at read <;> try exact read
+  dsimp only at read ⊢
+  iterate 3
+    split at read
+    · rename_i yes; rw [ite_eq_left yes]; exact read
+    rename_i no
+    rw [ite_eq_right no]
+  obtain ⟨v, hv, read⟩ := Leap.Refinement.Fixpoint.bind_eq_ok read
+  rw [gadget_view_grow nodes hv, bind_ok]
+  cases v <;> try exact read
+  dsimp only at read ⊢
+  obtain ⟨dom, hdom, read⟩ := Leap.Refinement.Fixpoint.bind_eq_ok read
+  rw [gadget_view_grow nodes hdom, bind_ok]
+  cases dom <;> try exact read
+  dsimp only at read ⊢
+  rename_i l
+  obtain ⟨level, hl, read⟩ := Leap.Refinement.Fixpoint.bind_eq_ok read
+  have hl' : verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index
+      level_ast.Univ.Insts.Leap_kernelStoragePageRecord t'.u.levels (UScalar.cast .Usize l) = .ok level :=
+    arena_index_of_cell (levels _ _ (arenaCell_of_index hl))
+  rw [hl', bind_ok]
+  obtain ⟨matchesParam, matched, read⟩ := Leap.Refinement.Fixpoint.bind_eq_ok read
+  rw [matched, bind_ok]
+  cases matchesParam <;> simp only [Bool.false_eq_true, ↓reduceIte] at read ⊢
+  · exact read
+  cases binary <;> simp only [Bool.false_eq_true, ↓reduceIte, bind_ok] at read ⊢
+  · obtain ⟨last, hlast, read⟩ := Leap.Refinement.Fixpoint.bind_eq_ok read
+    rw [gadget_view_grow nodes hlast, bind_ok]
+    exact read
+  · obtain ⟨body, hb, read⟩ := Leap.Refinement.Fixpoint.bind_eq_ok read
+    obtain ⟨middle, hmid, hb⟩ := Leap.Refinement.Fixpoint.bind_eq_ok hb
+    rw [gadget_view_grow nodes hmid, bind_ok, hb, bind_ok]
+    cases body <;> try exact read
+    dsimp only at read ⊢
+    obtain ⟨last, hlast, read⟩ := Leap.Refinement.Fixpoint.bind_eq_ok read
+    rw [gadget_view_grow nodes hlast, bind_ok]
+    exact read
+
+theorem gadgets_find_grow {t t' : term.Terms} {ev : env.Environment} {ctx : synthetic.Context}
+    {g : inductive.Gadgets} (nodes : TermArenasExtend t.scope t'.scope)
+    (levels : ArenaExtends t.u.levels t'.u.levels)
+    (read : inductive.Gadgets.find t ev ctx = .ok g) :
+    inductive.Gadgets.find t' ev ctx = .ok g := by
+  unfold inductive.Gadgets.find at read ⊢
+  iterate 4
+    obtain ⟨_, call, read⟩ := Leap.Refinement.Fixpoint.bind_eq_ok read
+    rw [gadget_call_grow nodes levels call, bind_ok]
+  exact read
+
+/-- Within a fixed environment and context, a checker keeps its cache or fills an empty
+cache with the gadgets found in the extended arenas. -/
+def GadgetsStep (c d : check.Checker) : Prop :=
+  d.gadgets = c.gadgets ∨ (c.gadgets = none ∧ ∃ g, d.gadgets = some g ∧
+    inductive.Gadgets.find d.en.t d.en.env d.en.context = .ok g)
+
+theorem GadgetsStep.keep {c d : check.Checker} (h : GadgetsStep c d)
+    {g : inductive.Gadgets} (hc : c.gadgets = some g) : d.gadgets = some g := by
+  rcases h with eq | ⟨hn, _⟩
+  · exact eq.trans hc
+  · rw [hn] at hc; cases hc
+
+theorem GadgetsStep.trans {c d e : check.Checker} (h : GadgetsStep c d) (k : GadgetsStep d e)
+    (nodes : TermArenasExtend d.en.t.scope e.en.t.scope)
+    (levels : ArenaExtends d.en.t.u.levels e.en.t.u.levels)
+    (env : e.en.env = d.en.env) (ctx : e.en.context = d.en.context) : GadgetsStep c e := by
+  rcases h with eq | ⟨hn, g, hg, read⟩
+  · unfold GadgetsStep at k ⊢
+    rwa [eq] at k
+  · refine .inr ⟨hn, g, k.keep hg, ?_⟩
+    rw [env, ctx]
+    exact gadgets_find_grow nodes levels read
+
+theorem GadgetsStep.of_call {c d : check.Checker} {g : inductive.Gadgets}
+    (hs : ∀ g₀, c.gadgets = some g₀ → g = g₀)
+    (hn : c.gadgets = none → inductive.Gadgets.find c.en.t c.en.env c.en.context = .ok g)
+    (hd : d.gadgets = some g)
+    (nodes : TermArenasExtend c.en.t.scope d.en.t.scope)
+    (levels : ArenaExtends c.en.t.u.levels d.en.t.u.levels)
+    (env : d.en.env = c.en.env) (ctx : d.en.context = c.en.context) : GadgetsStep c d := by
+  cases hc : c.gadgets with
+  | some g₀ => exact .inl (by rw [hd, hs g₀ hc, hc])
+  | none =>
+    refine .inr ⟨hc, g, hd, ?_⟩
+    rw [env, ctx]
+    exact gadgets_find_grow nodes levels (hn hc)
 
 /-- A gadget `n` with Lean's canonical definition over the rows `rows` and the terms `t`: a safe
 definition with one universe parameter `p` whose value is `fun (α : Sort p) => α` or, for a binary
