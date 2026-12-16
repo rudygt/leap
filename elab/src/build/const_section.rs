@@ -858,6 +858,21 @@ pub(crate) struct ConstSection<'a> {
     layout: ConstSectionLayout,
 }
 
+/// Section node IDs are dense. One bitmap per active walk avoids retaining one
+/// per imported module. Clear only words that this root reached.
+#[derive(Default)]
+struct FoldScratch {
+    seen: Vec<u64>,
+    touched: Vec<usize>,
+    stack: Vec<u32>,
+}
+
+thread_local! {
+    static FOLD_SCRATCH: std::cell::Cell<FoldScratch> = const { std::cell::Cell::new(FoldScratch {
+        seen: Vec::new(), touched: Vec::new(), stack: Vec::new(),
+    }) };
+}
+
 impl std::ops::Deref for ConstSection<'_> {
     type Target = ConstSectionLayout;
     #[inline]
@@ -1122,12 +1137,20 @@ impl<'a> ConstSection<'a> {
 
     /// Lean.Expr.foldConsts in first-occurrence order, reading local edges without interning the expression.
     pub(crate) fn used_constants(&self, root: u32, sink: &mut impl InternSink, memo: &mut DecodeMemo) -> Vec<Name> {
-        let mut nodes = rustc_hash::FxHashSet::default();
+        let mut scratch = FOLD_SCRATCH.take();
+        let FoldScratch { seen, touched, stack } = &mut scratch;
+        let words = self.num_total_nodes.div_ceil(64);
+        if seen.len() < words { seen.resize(words, 0); }
         let mut names = rustc_hash::FxHashSet::default();
         let mut out = Vec::new();
-        let mut stack = vec![root];
+        stack.push(root);
         while let Some(i) = stack.pop() {
-            if !nodes.insert(i) { continue; }
+            assert!((i as usize) < self.num_total_nodes);
+            let word = i as usize / 64;
+            let bit = 1u64 << (i % 64);
+            if seen[word] & bit != 0 { continue; }
+            if seen[word] == 0 { touched.push(word); }
+            seen[word] |= bit;
             let n = match self.expr_node(i).view() {
                 E::Const(n, _) => n,
                 E::Proj(n, _, b) => { stack.push(b.0); n }
@@ -1143,6 +1166,8 @@ impl<'a> ConstSection<'a> {
             let name = self.decode_decl_name(n.0, sink, memo);
             if names.insert(name) { out.push(name); }
         }
+        for word in touched.drain(..) { seen[word] = 0; }
+        FOLD_SCRATCH.set(scratch);
         out
     }
 
@@ -1538,7 +1563,9 @@ mod tests {
         let xy = st.app(x, y);
         let shared = st.proj(c, 0, xy);
         let repeated = st.proj(a, 1, shared);
-        let value = st.app(shared, repeated);
+        let mut value = st.app(shared, repeated);
+        // Share across several bitmap words, including on the next fold.
+        for _ in 0..192 { value = st.app(value, shared); }
         let thm = Const {
             name: st.names.of("T"), lparams: vec![], ty: st.prop(),
             kind: Kind::Thm { value: LazyExpr::ready(value), all: Block::Alone }, unsafe_: false,
@@ -1552,7 +1579,9 @@ mod tests {
         let Kind::Thm { value, .. } = sec.decode_const(0, Some(0), &mut sink, &mut memo).kind else { unreachable!() };
         let root = value.source().unwrap().1;
         let before = reader.ex.persisted_len();
-        assert_eq!(sec.used_constants(root, &mut sink, &mut memo), expected);
+        for _ in 0..2 {
+            assert_eq!(sec.used_constants(root, &mut sink, &mut memo), expected);
+        }
         assert_eq!(reader.ex.persisted_len(), before);
     }
 
