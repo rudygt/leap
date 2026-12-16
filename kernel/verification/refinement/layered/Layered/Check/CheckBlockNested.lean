@@ -147,7 +147,7 @@ private theorem capturedNatReserved {inp : parse.Input} {rows : U32 → Option e
     obtain ⟨d, row⟩ := Option.isSome_iff_exists.mp (spelling_positive env.table spell).2.1
     have nc := env.reservedNamed text n safe lookup
     obtain ⟨hu, hp⟩ := env.reservedSafe n d text row nc safe
-    exact ⟨h, declInfo d, by rw [show W.decl n = _ from staticWorld_decl_rows env n, row]; rfl, hu, hp⟩
+    exact ⟨h, declInfo d, by rw [show W.decl n = _ from staticWorld_decl_rows env.table n, row]; rfl, hu, hp⟩
   exact ⟨fun z hz => reserved (k := inp.context.known.nat_zero) (text := toStr "Nat.zero") (by simp [knownSlots]) spellingText_natZero
       (by simp [reservedTexts]) hz,
     fun z hz => reserved (k := inp.context.known.nat_succ) (text := toStr "Nat.succ") (by simp [knownSlots]) spellingText_natSucc

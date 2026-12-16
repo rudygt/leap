@@ -38,7 +38,7 @@ theorem storeInv_of_guard {s : nbe.Store} {ev : env.Environment}
 /-- The declarations of a static world are its rows. -/
 theorem staticWorld_decl_rows {t : term.Terms} {ev : env.Environment}
     {ctx : synthetic.Context} {kn : nbe.Known} {rows : U32 → Option env.Decl}
-    (hE : EnvOK t ev ctx rows) (n : U32) :
+    (hrows : EnvRows ev rows) (n : U32) :
     (staticWorld t ev ctx kn).decl n = (rows n).map declInfo := by
   unfold staticWorld; dsimp only
   cases hr : rows n with
@@ -46,19 +46,19 @@ theorem staticWorld_decl_rows {t : term.Terms} {ev : env.Environment}
     split
     · rename_i hex
       obtain ⟨d, hd⟩ := hex
-      rw [env_get_opt_rows hE.table n, hr] at hd
+      rw [env_get_opt_rows hrows n, hr] at hd
       cases Result.ok_injective hd
     · rfl
   | some d =>
     simp only [Option.map_some]
     split
     · rename_i hex
-      have hd : ev.get_opt n = Result.ok (some d) := by rw [env_get_opt_rows hE.table n, hr]
+      have hd : ev.get_opt n = Result.ok (some d) := by rw [env_get_opt_rows hrows n, hr]
       have hch : hex.choose = d :=
         Option.some.inj (Result.ok_injective (hex.choose_spec.symm.trans hd))
       rw [hch]
     · rename_i hex
-      exact (hex ⟨d, by rw [env_get_opt_rows hE.table n, hr]⟩).elim
+      exact (hex ⟨d, by rw [env_get_opt_rows hrows n, hr]⟩).elim
 
 /-- The static world at a captured context grows with the terms, the name tables and the rows. -/
 theorem staticWorld_extends_grow {t0 t1 : term.Terms} {ev0 ev1 : env.Environment}
@@ -118,8 +118,8 @@ theorem staticWorld_extends_grow {t0 t1 : term.Terms} {ev0 ev1 : env.Environment
         simp only [hex, ↓reduceDIte]
         congr 1; exact LvlEval.functional hex.choose_spec hev1
       decl := fun n d hd => by
-        rw [staticWorld_decl_rows hE0] at hd
-        rw [staticWorld_decl_rows hE1]
+        rw [staticWorld_decl_rows hE0.table] at hd
+        rw [staticWorld_decl_rows hE1.table]
         cases hr : rows0 n with
         | none => rw [hr] at hd; cases hd
         | some r =>

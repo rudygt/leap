@@ -124,7 +124,7 @@ theorem natReservedOK_static {t : term.Terms} {ev : env.Environment} {ctx : synt
     | some d =>
       have hname := hE.reservedNamed text z htx hres
       obtain ⟨hu, hpa⟩ := hE.reservedSafe z d text hrz hname htx
-      exact ⟨hk, declInfo d, by rw [staticWorld_decl_rows hE, hrz]; rfl, hu, hpa⟩
+      exact ⟨hk, declInfo d, by rw [staticWorld_decl_rows hE.table, hrz]; rfl, hu, hpa⟩
   exact ⟨fun z hz => reserved kn.nat_zero (toStr "Nat.zero") z (by simp [knownSlots]) spellingText_natZero
       (by simp [reservedTexts]) hz,
     fun s hs => reserved kn.nat_succ (toStr "Nat.succ") s (by simp [knownSlots]) spellingText_natSucc

@@ -1,6 +1,9 @@
 module
 
 public import LeapRefinement.Transfer.Twin.ParseViews
+import LeapRefinement.Transfer.AgreePost
+import LeapRefinement.Host.Twin.Bodies.L004_6
+import LeapRefinement.Host.Twin.Recovers.L003_6
 
 /-! Source transfers for the name and dependency reads used by declaration installation. -/
 
@@ -151,79 +154,173 @@ theorem parse.Input.literal_dependencies_src {s : parse.Input} {spellings : Slic
   rw [iterRun, bind_ok]
   exact parse.Input.literal_dependencies_loop_src nameMap declMap localMap closures names legal scan
 
-private theorem screen_copy_name_src {s : parse.Input} {n : U32}
-    {o : Option InputId} {q rest : Cursor pureSignature} {out : core.result.Result Unit (error_ast.Error error.Diagnostic)}
-    (keys : ArenaWF s.env.name_keys) (names : ArenaWF s.env.names)
-    (minted : s.views.minted.flat = none) (copies : s.views.copy_of.flat = none)
-    (legal : AllReplies (LegalReply pureSessionProgram.closures o) q)
-    (run : (Twin.Body.Kernel.parse.views.Input.screen_copy_name s n).eval
-      (Twin.Body.Kernel.parse.views.Input.screen_copy_name s n).entry q = ok (out, rest)) :
-    parse.views.Input.screen_copy_name s n = ok out := by
-  rw [Twin.Body.Kernel.parse.views.Input.screen_copy_name.eq_body] at run
-  rw [parse.views.Input.screen_copy_name.eq_def]
-  obtain ⟨keyArena, arenaRun, run⟩ := body_bind_lift_ok run
-  obtain ⟨index, castRun, run⟩ := body_bind_lift_ok run
-  have keyEq : keyArena = s.env.name_keys := (Result.ok_injective arenaRun).symm
-  subst keyArena
-  rw [arenaRun, bind_ok, castRun, bind_ok]
-  obtain ⟨key, mid, keyRun, run⟩ := body_bind_ok run
-  have keySource : verified_arena.Arena.try_get env.NameKey.Insts.Leap_kernelStoragePageRecord
-      s.env.name_keys index = ok key := arena_try_get_transfer .NameKey keys.base legal keyRun
-  rw [keySource, bind_ok]
-  by_cases missing : core.option.Option.is_none key = true
-  · rw [ite_eq_left missing]
-    exact (body_lift_ok ((body_dite_pos missing).symm.trans run)).1
-  rw [ite_eq_right missing]
-  replace run := (body_dite_neg missing).symm.trans run
-  obtain ⟨_, hMid⟩ := body_prefix _ _ keyRun
-  have legalMid := allReplies_suffix (hMid ▸ legal)
-  obtain ⟨copy, midCopy, copyRun, run⟩ := body_bind_ok run
-  rw [parse.views.has_copy_component_src keys.base legalMid copyRun, bind_ok]
-  by_cases hasCopy : copy = true
-  · rw [ite_eq_left hasCopy]
-    replace run := (body_dite_pos hasCopy).symm.trans run
-    obtain ⟨_, hCopy⟩ := body_prefix _ _ copyRun
-    have legalCopy := allReplies_suffix (hCopy ▸ legalMid)
-    obtain ⟨isMinted, midMinted, mintedRun, run⟩ := body_bind_ok run
-    rw [mapContainsKey_U32_EqU32_Blanket_PairU32U32
-      (fun _ flat => by rw [minted] at flat; cases flat) legalCopy mintedRun, bind_ok]
-    by_cases hasMinted : isMinted = true
-    · rw [ite_eq_left hasMinted]
-      exact (body_lift_ok ((body_dite_pos hasMinted).symm.trans run)).1
-    rw [ite_eq_right hasMinted]
-    replace run := (body_dite_neg hasMinted).symm.trans run
-    obtain ⟨_, hMinted⟩ := body_prefix _ _ mintedRun
-    have legalMinted := allReplies_suffix (hMinted ▸ legalCopy)
-    obtain ⟨isCopy, midOf, ofRun, run⟩ := body_bind_ok run
-    rw [mapContainsKey_U32_EqU32_Blanket_PairU32U32
-      (fun _ flat => by rw [copies] at flat; cases flat) legalMinted ofRun, bind_ok]
-    by_cases hasCopyOf : isCopy = true
-    · rw [ite_eq_left hasCopyOf]
-      exact (body_lift_ok ((body_dite_pos hasCopyOf).symm.trans run)).1
-    rw [ite_eq_right hasCopyOf]
-    replace run := (body_dite_neg hasCopyOf).symm.trans run
-    obtain ⟨_, hOf⟩ := body_prefix _ _ ofRun
-    have legalOf := allReplies_suffix (hOf ▸ legalMinted)
-    obtain ⟨nameArena, arenaRun, run⟩ := body_bind_lift_ok run
-    obtain ⟨index2, castRun2, run⟩ := body_bind_lift_ok run
-    have arenaEq : nameArena = s.env.names := (Result.ok_injective arenaRun).symm
-    subst nameArena
-    obtain ⟨display, _, nameRun, run⟩ := body_bind_ok run
-    have displaySource : verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index
-        alloc.sync.ArcStr.Insts.Leap_kernelStoragePageRecord s.env.names index2 = ok display :=
-      arena_index_transfer .ArcStr names.base legalOf nameRun
-    have sameIndex : index2 = index := Result.ok_injective (castRun2.symm.trans castRun)
-    rw [sameIndex] at displaySource
-    rw [arenaRun, bind_ok, bind_ok, displaySource, bind_ok]
-    exact (body_lift_ok run).1
-  · rw [ite_eq_right hasCopy]
-    exact (body_lift_ok ((body_dite_neg hasCopy).symm.trans run)).1
+/-- `Input::artifact_has_copy_component` delegates to `parse.views.has_copy_component`. -/
+theorem parse.views.Input.artifact_has_copy_component_src {s : parse.Input} {nm : U32}
+    {o : Option InputId} {q rest : Cursor pureSignature} {out : Bool}
+    (keys : FlatBaseOK env.NameKey.Insts.Leap_kernelStoragePageRecord s.env.name_keys.base)
+    (legal : AllReplies (LegalReply pureClosures o) q)
+    (run : (Twin.Body.Kernel.parse.views.Input.artifact_has_copy_component s nm).eval
+      (Twin.Body.Kernel.parse.views.Input.artifact_has_copy_component s nm).entry q = ok (out, rest)) :
+    parse.views.Input.artifact_has_copy_component s nm = ok out := by
+  rw [Twin.Body.Kernel.parse.views.Input.artifact_has_copy_component.eq_body] at run
+  unfold parse.views.Input.artifact_has_copy_component
+  exact parse.views.has_copy_component_src keys legal run
 
-/-- Copy-name screening agrees with the source on the unpacked session maps. -/
+private theorem mapContainsKey_PairU32U32_agree {own : Option InputId}
+    {m : storage.Map U32 U32} {key : U32} :
+    PureReplyAgreement own
+      ((Twin.Body.Kernel.storage.Map.contains_key.U32_EqU32_Blanket_PairU32U32 m key).eval
+        (Twin.Body.Kernel.storage.Map.contains_key.U32_EqU32_Blanket_PairU32U32 m key).entry) := by
+  rw [Twin.Body.Kernel.storage.Map.contains_key.U32_EqU32_Blanket_PairU32U32.eq_body]
+  exact PrefixAgreement.bind mapGet_PairU32U32_agree fun _ _ _ _ => PrefixAgreement.lift
+
+private theorem getWithTail_NameKey_agree {own : Option InputId}
+    {b : storage.Base env.NameKey} {i : Usize} {tail : Slice env.NameKey}
+    (hb : FlatBaseOK env.NameKey.Insts.Leap_kernelStoragePageRecord b) :
+    PureReplyAgreement own
+      ((Twin.Body.Kernel.storage.Base.get_with_tail.i997096790.LeapRefinement.Host.Twin.Bodies.L000_4 b i tail).eval
+        (Twin.Body.Kernel.storage.Base.get_with_tail.i997096790.LeapRefinement.Host.Twin.Bodies.L000_4 b i tail).entry) := by
+  intro q v rest h hq
+  rw [Twin.Body.Kernel.storage.Base.get_with_tail.i997096790.LeapRefinement.Host.Twin.Bodies.L000_4.eq_body] at h
+  obtain ⟨vo, _, h⟩ := body_bind_lift_ok h
+  cases vo with
+  | none =>
+    obtain ⟨_, _, h⟩ := body_bind_lift_ok h
+    obtain ⟨o1, _, h⟩ := body_bind_lift_ok h
+    cases o1 with
+    | none => exact (get_packed_replay .NameKey hb hq h).2
+    | some _ => exact ⟨[], (body_lift_ok h).2.symm, by simp [Matches]⟩
+  | some _ => exact ⟨[], (body_lift_ok h).2.symm, by simp [Matches]⟩
+
+private theorem getWithTail_ArcStr_agree {own : Option InputId}
+    {b : storage.Base (alloc.sync.Arc Str)} {i : Usize} {tail : Slice (alloc.sync.Arc Str)}
+    (hb : FlatBaseOK alloc.sync.ArcStr.Insts.Leap_kernelStoragePageRecord b) :
+    PureReplyAgreement own
+      ((Twin.Body.Kernel.storage.Base.get_with_tail.i2257062408.LeapRefinement.Host.Twin.Bodies.L000_5 b i tail).eval
+        (Twin.Body.Kernel.storage.Base.get_with_tail.i2257062408.LeapRefinement.Host.Twin.Bodies.L000_5 b i tail).entry) := by
+  intro q v rest h hq
+  rw [Twin.Body.Kernel.storage.Base.get_with_tail.i2257062408.LeapRefinement.Host.Twin.Bodies.L000_5.eq_body] at h
+  obtain ⟨vo, _, h⟩ := body_bind_lift_ok h
+  cases vo with
+  | none =>
+    obtain ⟨_, _, h⟩ := body_bind_lift_ok h
+    obtain ⟨o1, _, h⟩ := body_bind_lift_ok h
+    cases o1 with
+    | none => exact (get_packed_replay .ArcStr hb hq h).2
+    | some _ => exact ⟨[], (body_lift_ok h).2.symm, by simp [Matches]⟩
+  | some _ => exact ⟨[], (body_lift_ok h).2.symm, by simp [Matches]⟩
+
+private theorem arenaTryGet_NameKey_agree {own : Option InputId}
+    {a : verified_arena.Arena env.NameKey} {i : Usize}
+    (hb : FlatBaseOK env.NameKey.Insts.Leap_kernelStoragePageRecord a.base) :
+    PureReplyAgreement own
+      ((Twin.Body.Kernel.verified_arena.Arena.try_get.i1724899455.LeapRefinement.Host.Twin.Bodies.L003_6 a i).eval
+        (Twin.Body.Kernel.verified_arena.Arena.try_get.i1724899455.LeapRefinement.Host.Twin.Bodies.L003_6 a i).entry) := by
+  rw [Twin.Body.Kernel.verified_arena.Arena.try_get.i1724899455.LeapRefinement.Host.Twin.Bodies.L003_6.eq_body]
+  refine PrefixAgreement.bind PrefixAgreement.lift fun b _ _ hlift => ?_
+  have hbEq : b = a.base.deref := (Result.ok_injective (body_lift_ok hlift).1).symm
+  subst b
+  exact getWithTail_NameKey_agree hb
+
+private theorem arenaIndex_ArcStr_agree {own : Option InputId}
+    {a : verified_arena.Arena (alloc.sync.Arc Str)} {i : Usize}
+    (hb : FlatBaseOK alloc.sync.ArcStr.Insts.Leap_kernelStoragePageRecord a.base) :
+    PureReplyAgreement own
+      ((Twin.Body.Kernel.verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index.i1832015985.LeapRefinement.Host.Twin.Bodies.L000_5 a i).eval
+        (Twin.Body.Kernel.verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index.i1832015985.LeapRefinement.Host.Twin.Bodies.L000_5 a i).entry) := by
+  rw [Twin.Body.Kernel.verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index.i1832015985.LeapRefinement.Host.Twin.Bodies.L000_5.eq_body,
+    Twin.Body.Kernel.verified_arena.Arena.get.i1370184920.LeapRefinement.Host.Twin.Bodies.L000_5.eq_body]
+  refine PrefixAgreement.bind PrefixAgreement.lift fun b _ _ hlift => ?_
+  have hbEq : b = a.base.deref := (Result.ok_injective (body_lift_ok hlift).1).symm
+  subst b
+  exact PrefixAgreement.bind (getWithTail_ArcStr_agree hb) fun _ _ _ _ => PrefixAgreement.lift
+
+private theorem arenaIndex_NameKey_agree {own : Option InputId}
+    {a : verified_arena.Arena env.NameKey} {i : Usize}
+    (hb : FlatBaseOK env.NameKey.Insts.Leap_kernelStoragePageRecord a.base) :
+    PureReplyAgreement own
+      ((Twin.Body.Kernel.verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index.i2810137615.LeapRefinement.Host.Twin.Bodies.L000_1 a i).eval
+        (Twin.Body.Kernel.verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index.i2810137615.LeapRefinement.Host.Twin.Bodies.L000_1 a i).entry) := by
+  rw [Twin.Body.Kernel.verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index.i2810137615.LeapRefinement.Host.Twin.Bodies.L000_1.eq_body,
+    Twin.Body.Kernel.verified_arena.Arena.get.i3747521414.LeapRefinement.Host.Twin.Bodies.L000_1.eq_body]
+  refine PrefixAgreement.bind PrefixAgreement.lift fun b _ _ hlift => ?_
+  have hbEq : b = a.base.deref := (Result.ok_injective (body_lift_ok hlift).1).symm
+  subst b
+  exact PrefixAgreement.bind (getWithTail_NameKey_agree hb) fun _ _ _ _ => PrefixAgreement.lift
+
+private theorem nameKey_agree {own : Option InputId} {env1 : env.Environment} {nm : U32}
+    (keys : FlatBaseOK env.NameKey.Insts.Leap_kernelStoragePageRecord env1.name_keys.base) :
+    PureReplyAgreement own
+      ((Twin.Body.Kernel.env.Environment.name_key env1 nm).eval
+        (Twin.Body.Kernel.env.Environment.name_key env1 nm).entry) := by
+  rw [Twin.Body.Kernel.env.Environment.name_key.eq_body]
+  refine PrefixAgreement.bind PrefixAgreement.lift fun _ _ _ _ => ?_
+  exact arenaIndex_NameKey_agree keys
+
+private theorem has_copy_component_agree {own : Option InputId} {env1 : env.Environment} {nm : U32}
+    (keys : FlatBaseOK env.NameKey.Insts.Leap_kernelStoragePageRecord env1.name_keys.base) :
+    PureReplyAgreement own
+      ((Twin.Body.Kernel.parse.views.has_copy_component env1 nm).eval
+        (Twin.Body.Kernel.parse.views.has_copy_component env1 nm).entry) := by
+  rw [Twin.Body.Kernel.parse.views.has_copy_component.eq_body,
+    Twin.Body.Kernel.parse.views.has_copy_component_loop.eq_body]
+  refine PrefixAgreement.mutual
+    (fun _ (p : env.Environment × U32) =>
+      FlatBaseOK env.NameKey.Insts.Leap_kernelStoragePageRecord p.1.name_keys.base) ?_ keys
+  intro _ ⟨e, _⟩ calls oracle
+  refine MemberAgreement.introCore fun hk => ?_
+  refine PrefixAgreement.mbind (PrefixAgreement.membed (nameKey_agree hk)) fun _ _ _ _ _ => ?_
+  refine PrefixAgreement.mbind PrefixAgreement.mlift fun vo _ _ _ _ => ?_
+  cases vo with
+  | inl pre => exact PrefixAgreement.mcall (oracle () (e, pre)) hk
+  | inr _ => exact PrefixAgreement.mlift
+
+private theorem screen_copy_name_agree {own : Option InputId} {s : parse.Input} {nm : U32}
+    (keys : FlatBaseOK env.NameKey.Insts.Leap_kernelStoragePageRecord s.env.name_keys.base)
+    (names : FlatBaseOK alloc.sync.ArcStr.Insts.Leap_kernelStoragePageRecord s.env.names.base) :
+    PureReplyAgreement own
+      ((Twin.Body.Kernel.parse.views.Input.screen_copy_name s nm).eval
+        (Twin.Body.Kernel.parse.views.Input.screen_copy_name s nm).entry) := by
+  rw [Twin.Body.Kernel.parse.views.Input.screen_copy_name.eq_body]
+  refine PrefixAgreement.bind PrefixAgreement.lift fun a _ _ ha => ?_
+  have haEq : a = s.env.name_keys := (Result.ok_injective (body_lift_ok ha).1).symm
+  subst a
+  refine PrefixAgreement.bind PrefixAgreement.lift fun _ _ _ _ => ?_
+  refine PrefixAgreement.bind (arenaTryGet_NameKey_agree keys) fun o _ _ _ => ?_
+  refine PrefixAgreement.dite (fun _ => PrefixAgreement.lift) fun _ => ?_
+  refine PrefixAgreement.bind (has_copy_component_agree keys) fun b1 _ _ _ => ?_
+  refine PrefixAgreement.dite (fun _ => ?_) (fun _ => PrefixAgreement.lift)
+  refine PrefixAgreement.bind mapContainsKey_PairU32U32_agree fun b2 _ _ _ => ?_
+  refine PrefixAgreement.dite (fun _ => PrefixAgreement.lift) fun _ => ?_
+  refine PrefixAgreement.bind mapContainsKey_PairU32U32_agree fun b3 _ _ _ => ?_
+  refine PrefixAgreement.dite (fun _ => PrefixAgreement.lift) fun _ => ?_
+  refine PrefixAgreement.bind PrefixAgreement.lift fun a1 _ _ ha1 => ?_
+  have ha1Eq : a1 = s.env.names := (Result.ok_injective (body_lift_ok ha1).1).symm
+  subst a1
+  refine PrefixAgreement.bind PrefixAgreement.lift fun _ _ _ _ => ?_
+  exact PrefixAgreement.bind (arenaIndex_ArcStr_agree names) fun _ _ _ _ => PrefixAgreement.lift
+
+/-- Screening a single name against the reserved copy component agrees with the source under only
+the name-key and name-arena flat bases (`views.minted` and `views.copy_of` are panic-decoded
+`PairU32U32` maps). -/
+theorem parse.views.Input.screen_copy_name_src {s : parse.Input} {nm : U32}
+    {o : Option InputId} {q rest : Cursor pureSignature}
+    {out : core.result.Result Unit (error_ast.Error error.Diagnostic)}
+    (keys : FlatBaseOK env.NameKey.Insts.Leap_kernelStoragePageRecord s.env.name_keys.base)
+    (names : FlatBaseOK alloc.sync.ArcStr.Insts.Leap_kernelStoragePageRecord s.env.names.base)
+    (legal : AllReplies (LegalReply pureSessionProgram.closures o) q)
+    (run : (Twin.Body.Kernel.parse.views.Input.screen_copy_name s nm).eval
+      (Twin.Body.Kernel.parse.views.Input.screen_copy_name s nm).entry q = ok (out, rest)) :
+    parse.views.Input.screen_copy_name s nm = ok out :=
+  PrefixAgreement.source_eq (Twin.Body.Kernel.parse.views.Input.screen_copy_name.recovers s nm)
+    (screen_copy_name_agree keys names) run legal
+
+/-- Copy-name screening agrees with the source under only the name-key and name-arena flat bases. -/
 theorem parse.views.Input.reject_copy_name_src {s : parse.Input} {n : U32}
-    {o : Option InputId} {q rest : Cursor pureSignature} {out : core.result.Result Unit (error_ast.Error error.Diagnostic)}
-    (keys : ArenaWF s.env.name_keys) (names : ArenaWF s.env.names)
-    (minted : s.views.minted.flat = none) (copies : s.views.copy_of.flat = none)
+    {o : Option InputId} {q rest : Cursor pureSignature}
+    {out : core.result.Result Unit (error_ast.Error error.Diagnostic)}
+    (keys : FlatBaseOK env.NameKey.Insts.Leap_kernelStoragePageRecord s.env.name_keys.base)
+    (names : FlatBaseOK alloc.sync.ArcStr.Insts.Leap_kernelStoragePageRecord s.env.names.base)
     (legal : AllReplies (LegalReply pureSessionProgram.closures o) q)
     (run : (Twin.Body.Kernel.parse.views.Input.reject_copy_name s n).eval
       (Twin.Body.Kernel.parse.views.Input.reject_copy_name s n).entry q = ok (out, rest)) :
@@ -232,9 +329,51 @@ theorem parse.views.Input.reject_copy_name_src {s : parse.Input} {n : U32}
   rw [parse.views.Input.reject_copy_name.eq_def]
   by_cases copy : s.views.read_copy_component = true
   · rw [ite_eq_left copy]
-    exact screen_copy_name_src keys names minted copies legal ((body_dite_pos copy).symm.trans run)
+    exact parse.views.Input.screen_copy_name_src keys names legal ((body_dite_pos copy).symm.trans run)
   · rw [ite_eq_right copy]
     exact (body_lift_ok ((body_dite_neg copy).symm.trans run)).1
+
+/-- Loop screening a slice of names against the reserved copy component agrees with the source. -/
+theorem parse.views.Input.screen_copy_names_loop_src {ns : Slice U32} {s : parse.Input} {i : Usize}
+    {o : Option InputId} {q rest : Cursor pureSignature}
+    {out : core.result.Result Unit (error_ast.Error error.Diagnostic)}
+    (keys : FlatBaseOK env.NameKey.Insts.Leap_kernelStoragePageRecord s.env.name_keys.base)
+    (names : FlatBaseOK alloc.sync.ArcStr.Insts.Leap_kernelStoragePageRecord s.env.names.base)
+    (legal : AllReplies (LegalReply pureSessionProgram.closures o) q)
+    (run : (Twin.Body.Kernel.parse.views.Input.screen_copy_names_loop ns s i).eval
+      (Twin.Body.Kernel.parse.views.Input.screen_copy_names_loop ns s i).entry q = ok (out, rest)) :
+    parse.views.Input.screen_copy_names_loop ns s i = ok out := by
+  rw [Twin.Body.Kernel.parse.views.Input.screen_copy_names_loop.eq_body] at run
+  refine Body.mutual_spec (σ := pureSignature) (I := Unit)
+    (In := fun _ => Slice U32 × parse.Input × Usize)
+    (Out := fun _ => core.result.Result Unit (error_ast.Error error.Diagnostic))
+    (spec := fun _ p cursor out _ =>
+      p.2.1 = s → AllReplies (LegalReply pureSessionProgram.closures o) cursor →
+      parse.views.Input.screen_copy_names_loop p.1 p.2.1 p.2.2 = ok out)
+    _ ?_ () (ns, s, i) q out rest run rfl legal
+  intro _ ⟨ns', s', idx⟩ cc ih cursor out' tail run' hs' legal'
+  dsimp only at hs' run' ⊢
+  subst s'
+  rw [parse.views.Input.screen_copy_names_loop.eq_def]
+  by_cases hlt : idx < ns'.len
+  · rw [ite_eq_left hlt]
+    replace run' := (evalWith_dite_pos hlt).symm.trans run'
+    obtain ⟨i2, hi2, run'⟩ := bind_lift_ok run'
+    rw [hi2, bind_ok]
+    obtain ⟨r, mid, hscr, run'⟩ := bind_body_ok run'
+    rw [parse.views.Input.screen_copy_name_src keys names legal' hscr, bind_ok]
+    cases r with
+    | Ok _ =>
+      dsimp only at run' ⊢
+      obtain ⟨i3, hi3, run'⟩ := bind_lift_ok run'
+      rw [hi3, bind_ok]
+      obtain ⟨_, hpre⟩ := body_prefix _ _ hscr
+      exact ih () (ns', s, i3) mid out' tail (MBody.evalWith_call_ok run')
+        rfl (allReplies_suffix (hpre ▸ legal'))
+    | Err _ =>
+      exact (MBody.evalWith_lift_ok run').1
+  · rw [ite_eq_right hlt]
+    exact (MBody.evalWith_lift_ok ((evalWith_dite_neg hlt).symm.trans run')).1
 
 private abbrev SpellingIter := core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter Str)
 private abbrev SpellingHandles := Array (Option U32) 25#usize

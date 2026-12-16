@@ -1,6 +1,7 @@
 import Layered.Check.VerifierHoldsP
 import Layered.Check.VerifierFramePrim
 import LeapRefinement.Transfer.Twin.FixedInputReplay
+import LeapRefinement.Transfer.Twin.Native
 import LeapRefinement.Host.Twin.Bodies.L029_0
 
 /-!
@@ -80,65 +81,6 @@ theorem term_spine_srcP {t : term.Terms} {e : U32}
   rw [Twin.Body.Kernel.term.Terms.spine.eq_body] at run
   unfold term.Terms.spine
   exact Leap.Host.Transfer.verified_structural.spine_src wf.packed.base wf.extra.base legal run
-
-theorem native_bitwise_function_srcP {rows : U32 → Option env.Decl}
-    {t : term.Terms} {ev : env.Environment} {ctx : synthetic.Context} {op b : U32}
-    {out : Option U32} {o : Option InputId} {q rest : Cursor pureSignature}
-    (wf : TermStoreWF t.scope) (envOK : EnvOK t ev ctx rows)
-    (legal : AllReplies (LegalReply pureSessionProgram.closures o) q)
-    (run : (Twin.Body.Kernel.native.bitwise_function t ev op b).eval
-      (Twin.Body.Kernel.native.bitwise_function t ev op b).entry q = Result.ok (out, rest)) :
-    native.bitwise_function t ev op b = Result.ok out := by
-  rw [Twin.Body.Kernel.native.bitwise_function.eq_body] at run
-  unfold native.bitwise_function
-  obtain ⟨m, hm, run⟩ := body_bind_lift_ok run
-  rw [hm, bind_ok]
-  simp only [env.Environment.impl.decls] at hm
-  cases Result.ok_injective hm
-  obtain ⟨opt, mid, hget, run⟩ := body_bind_ok run
-  have hgetEq := mapGet_U32_Arc_Decl_EqU32_Blanket_PairU32ArcDecl envOK.declsFlat legal hget
-  rw [hgetEq, bind_ok]
-  obtain ⟨_, cut⟩ := body_prefix _ _ hget
-  replace legal := allReplies_suffix (cut ▸ legal)
-  cases opt with
-  | none => exact (body_lift_ok run).1
-  | some val =>
-    dsimp only
-    obtain ⟨d, hd, run⟩ := body_bind_lift_ok run
-    rw [hd, bind_ok]
-    generalize d.kind = dk at run ⊢
-    cases dk with
-    | Definition value hints =>
-      dsimp only
-      obtain ⟨s, hs, run⟩ := body_bind_lift_ok run
-      change Result.ok t.scope = Result.ok s at hs
-      cases Result.ok_injective hs
-      rw [show term.Terms.Insts.CoreOpsDerefDerefStorage.deref t = Result.ok t.scope from rfl, bind_ok]
-      obtain ⟨nv, mid1, hnv, run⟩ := body_bind_ok run
-      have hnvEq := Leap.Host.Transfer.scope_backend.Storage.view_node_src wf.packed wf.extra legal hnv
-      rw [hnvEq, bind_ok]
-      obtain ⟨_, cut1⟩ := body_prefix _ _ hnv
-      replace legal := allReplies_suffix (cut1 ▸ legal)
-      cases nv with
-      | App head f =>
-        dsimp only
-        obtain ⟨s1, hs1, run⟩ := body_bind_lift_ok run
-        change Result.ok t.scope = Result.ok s1 at hs1
-        cases Result.ok_injective hs1
-        rw [bind_ok]
-        obtain ⟨nv1, mid2, hnv1, run⟩ := body_bind_ok run
-        have hnv1Eq := Leap.Host.Transfer.scope_backend.Storage.view_node_src wf.packed wf.extra legal hnv1
-        rw [hnv1Eq, bind_ok]
-        cases nv1 with
-        | Const c _ =>
-          dsimp only
-          exact (body_lift_ok run).1
-        | Bound _ | Free _ | «Sort» _ | App _ _ | Lam _ _ | Pi _ _ | Let _ _ _ | Proj _ _ _ | Nat | Str =>
-          exact (body_lift_ok run).1
-      | Bound _ | Free _ | «Sort» _ | Const _ _ | Lam _ _ | Pi _ _ | Let _ _ _ | Proj _ _ _ | Nat | Str =>
-        exact (body_lift_ok run).1
-    | Axiom | Opaque | Quot _ | Inductive _ _ _ _ _ _ _ _ _ | Constructor _ _ _ | Recursor _ _ _ _ _ _ _ =>
-      exact (body_lift_ok run).1
 
 theorem native_fix_functional_srcP {rows : U32 → Option env.Decl}
     {t : term.Terms} {ev : env.Environment} {ctx : synthetic.Context} {u : U32} {over : Bool}
@@ -434,7 +376,9 @@ theorem bitwise_function_live {rows Δ ev} {v : native.Verifier} {op b : U32}
       (Twin.Body.Kernel.native.bitwise_function v.en.t ev op b).entry q = Result.ok (res, rest)) :
     ∀ i, res = some i → Live v i := by
   obtain ⟨ctx, hE⟩ := he
-  exact VF.bitwise_function_live hv ⟨ctx, hE⟩ (native_bitwise_function_srcP hv.store.terms.store hE legal call)
+  exact VF.bitwise_function_live hv ⟨ctx, hE⟩
+    (Leap.Host.Transfer.native.bitwise_function_src hv.store.terms.store.packed hv.store.terms.store.extra
+      hE.declsFlat legal call)
 
 end VFP
 

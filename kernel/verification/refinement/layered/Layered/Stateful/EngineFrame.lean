@@ -636,11 +636,11 @@ private theorem fromFixed {en en' : nbe.Engine} (hp : EngineTermsPhysOK en)
       he.symm ▸ ⟨hpacked, hextra⟩, he.symm ▸ hfail⟩,
     he.symm ▸ TermsPrefix.refl _⟩
 
-private theorem EngineTermsPhysOK.withDepth {en : nbe.Engine} (hp : EngineTermsPhysOK en)
+theorem EngineTermsPhysOK.withDepth {en : nbe.Engine} (hp : EngineTermsPhysOK en)
     (depth : U32) : EngineTermsPhysOK { en with depth } :=
   ⟨hp.terms, hp.storeTerms, hp.locals, hp.frozen, hp.failureExpr⟩
 
-private theorem EngineTermsPhysOK.withBinderDepth {en : nbe.Engine} (hp : EngineTermsPhysOK en)
+theorem EngineTermsPhysOK.withBinderDepth {en : nbe.Engine} (hp : EngineTermsPhysOK en)
     (d : U32) : EngineTermsPhysOK { en with d } :=
   ⟨hp.terms, hp.storeTerms, hp.locals, hp.frozen, hp.failureExpr⟩
 
@@ -1012,9 +1012,10 @@ private theorem EnginePhysOK.withBinderDepth {rows : U32 → Option env.Decl} {e
   ⟨hp.terms.withBinderDepth _, ⟨hp.names.tNames, hp.names.storeNames, hp.names.envRows, hp.names.envNames,
     hp.names.keys, hp.names.known, hp.names.ctxNames, hp.names.params, hp.names.failureNames⟩⟩
 
-private theorem failStrNames {rows : U32 → Option env.Decl} {en out : nbe.Engine}
-    {msg : Str} {f : nbe.Fail} (hp : EngineNamesOK rows en)
-    (h : nbe.Engine.fail_str en msg = .ok (f, out)) : EngineNamesOK rows out := by
+theorem fail_str_shape {en out : nbe.Engine} {msg : Str} {f : nbe.Fail}
+    (h : nbe.Engine.fail_str en msg = .ok (f, out)) :
+    ∃ pending, out = { en with failure := some pending } ∧
+      FailureNamesOK pending en.env.names := by
   unfold nbe.Engine.fail_str at h
   obtain ⟨pending, hpending, h⟩ := bind_eq_ok h
   cases Result.ok_injective h
@@ -1022,46 +1023,51 @@ private theorem failStrNames {rows : U32 → Option env.Decl} {en out : nbe.Engi
   unfold nbe.Failure.Insts.CoreConvertFromShared0Str.from at hpending
   obtain ⟨_, -, hpending⟩ := bind_eq_ok hpending
   cases Result.ok_injective hpending
-  exact hp.withFailure (fun _ hf => by cases Option.some.inj hf; trivial)
+  exact ⟨_, rfl, trivial⟩
 
-private theorem depthFailureNames {rows : U32 → Option env.Decl} {en out : nbe.Engine}
-    {f : nbe.Fail} (hp : EngineNamesOK rows en)
-    (h : nbe.Engine.fail_depth_limit en = .ok (f, out)) : EngineNamesOK rows out := by
+theorem fail_depth_limit_shape {en out : nbe.Engine} {f : nbe.Fail}
+    (h : nbe.Engine.fail_depth_limit en = .ok (f, out)) :
+    ∃ pending, out = { en with failure := some pending } ∧
+      FailureNamesOK pending en.env.names := by
   unfold nbe.Engine.fail_depth_limit at h
   obtain ⟨d, -, h⟩ := bind_eq_ok h
   obtain ⟨pending, hpending, h⟩ := bind_eq_ok h
   cases Result.ok_injective h
-  change Result.ok (nbe.Failure.Error (.Unsupported d)) = Result.ok pending at hpending
   cases Result.ok_injective hpending
-  exact hp.withFailure (fun _ hf => by cases Option.some.inj hf; trivial)
+  exact ⟨_, rfl, trivial⟩
 
-private theorem binderFailureNames {rows : U32 → Option env.Decl} {en out : nbe.Engine}
-    {dom : nbe.V} {f : nbe.Fail} (hp : EngineNamesOK rows en)
-    (h : nbe.diagnostic.Engine.binder_failure en dom = .ok (f, out)) : EngineNamesOK rows out := by
+theorem binder_failure_fields {en out : nbe.Engine} {dom : nbe.V} {f : nbe.Fail}
+    (h : nbe.diagnostic.Engine.binder_failure en dom = .ok (f, out)) :
+    ∃ pending, out = { en with failure := pending } ∧
+      ((∀ g, en.failure = some g → FailureNamesOK g en.env.names) →
+        ∀ g, pending = some g → FailureNamesOK g en.env.names) := by
   unfold nbe.diagnostic.Engine.binder_failure at h
   obtain ⟨_, -, h⟩ := bind_eq_ok h
   cases hf : en.failure with
   | none =>
     simp only [hf, core.option.Option.as_mut, bind_ok] at h
     cases Result.ok_injective h
-    exact hp.withFailure (fun _ h => by cases h)
+    exact ⟨none, rfl, fun _ _ h => by cases h⟩
   | some pending =>
     simp only [hf, core.option.Option.as_mut, bind_ok] at h
     cases pending with
-    | Error _ =>
+    | Error err =>
       cases Result.ok_injective h
-      exact hp.withFailure (fun f hf' => hp.failureNames f (hf.trans hf'))
+      exact ⟨some (.Error err), rfl, fun hfail g hg => by
+        cases Option.some.inj hg
+        exact hfail _ rfl⟩
     | Diagnostic d =>
-      obtain ⟨_, -, h⟩ := bind_eq_ok h
+      obtain ⟨w, -, h⟩ := bind_eq_ok h
       cases Result.ok_injective h
-      exact hp.withFailure (fun _ hf' => by
-        cases Option.some.inj hf'
+      exact ⟨some (.Diagnostic { d with binders := w }), rfl, fun hfail g hg => by
+        cases Option.some.inj hg
         change DiagKindNamesOK d.kind en.env.names
-        exact hp.failureNames _ hf)
+        exact hfail _ rfl⟩
 
-private theorem freshNames {rows : U32 → Option env.Decl} {en out : nbe.Engine}
-    {depth : U32} {dom v : nbe.V} (hp : EngineNamesOK rows en)
-    (h : nbe.Engine.fresh en depth dom = .ok (v, out)) : EngineNamesOK rows out := by
+theorem fresh_store_fields {en out : nbe.Engine} {depth : U32} {dom v : nbe.V}
+    (h : nbe.Engine.fresh en depth dom = .ok (v, out)) :
+    ∃ s', out = { en with s := s' } ∧
+      (StoreNamesOK en.s en.env.names → StoreNamesOK s' en.env.names) := by
   unfold nbe.Engine.fresh at h
   obtain ⟨_, -, h⟩ := bind_eq_ok h
   obtain ⟨_, -, h⟩ := bind_eq_ok h
@@ -1069,7 +1075,7 @@ private theorem freshNames {rows : U32 → Option env.Decl} {en out : nbe.Engine
   cases probe with
   | Found _ =>
     cases Result.ok_injective h
-    exact hp.withStore ⟨hp.storeNames.lvlNames, hp.storeNames.valNames⟩
+    exact ⟨_, rfl, fun hs => ⟨hs.lvlNames, hs.valNames⟩⟩
   | Vacant _ =>
     obtain ⟨⟨_, pushed⟩, hpush, h⟩ := bind_eq_ok h
     unfold nbe.Engine.push at hpush
@@ -1081,17 +1087,42 @@ private theorem freshNames {rows : U32 → Option env.Decl} {en out : nbe.Engine
     cases Result.ok_injective hslot
     obtain ⟨_, -, h⟩ := bind_eq_ok h
     cases Result.ok_injective h
-    have hs := hp.storeNames.pushVal (by trivial) hvals
-    exact hp.withStore ⟨hs.lvlNames, hs.valNames⟩
+    exact ⟨_, rfl, fun hs => by
+      have hs' := hs.pushVal (by trivial) hvals
+      exact ⟨hs'.lvlNames, hs'.valNames⟩⟩
 
-private theorem viewValNames {rows : U32 → Option env.Decl} {en : nbe.Engine} {view : nbe.View}
-    {v : nbe.V} {val : nbe.Val} (hp : EngineNamesOK rows en)
+private theorem failStrNames {rows : U32 → Option env.Decl} {en out : nbe.Engine}
+    {msg : Str} {f : nbe.Fail} (hp : EngineNamesOK rows en)
+    (h : nbe.Engine.fail_str en msg = .ok (f, out)) : EngineNamesOK rows out := by
+  obtain ⟨pending, rfl, hfn⟩ := fail_str_shape h
+  exact hp.withFailure (fun _ hf => by cases Option.some.inj hf; exact hfn)
+
+private theorem depthFailureNames {rows : U32 → Option env.Decl} {en out : nbe.Engine}
+    {f : nbe.Fail} (hp : EngineNamesOK rows en)
+    (h : nbe.Engine.fail_depth_limit en = .ok (f, out)) : EngineNamesOK rows out := by
+  obtain ⟨pending, rfl, hfn⟩ := fail_depth_limit_shape h
+  exact hp.withFailure (fun _ hf => by cases Option.some.inj hf; exact hfn)
+
+private theorem binderFailureNames {rows : U32 → Option env.Decl} {en out : nbe.Engine}
+    {dom : nbe.V} {f : nbe.Fail} (hp : EngineNamesOK rows en)
+    (h : nbe.diagnostic.Engine.binder_failure en dom = .ok (f, out)) : EngineNamesOK rows out := by
+  obtain ⟨pending, rfl, hf⟩ := binder_failure_fields h
+  exact hp.withFailure (hf hp.failureNames)
+
+private theorem freshNames {rows : U32 → Option env.Decl} {en out : nbe.Engine}
+    {depth : U32} {dom v : nbe.V} (hp : EngineNamesOK rows en)
+    (h : nbe.Engine.fresh en depth dom = .ok (v, out)) : EngineNamesOK rows out := by
+  obtain ⟨s', rfl, hs⟩ := fresh_store_fields h
+  exact hp.withStore (hs hp.storeNames)
+
+theorem viewValNames {en : nbe.Engine} {view : nbe.View} {v : nbe.V} {val : nbe.Val}
+    (hs : StoreNamesOK en.s en.env.names)
     (hview : nbe.Engine.view en = .ok view) (hval : nbe.View.val view v = .ok val) :
     ValNamesIn (arenaLen en.env.names) val := by
   have read := Layered.Nbe.view_val_slot hview hval
   change (en.s.vals.val[v.val]?).map nbe.Slot.val = some val at read
   obtain ⟨slot, hslot, rfl⟩ := Option.map_eq_some_iff.mp read
-  exact hp.storeNames.toIn.2 _ slot hslot
+  exact hs.toIn.2 _ slot hslot
 
 private theorem lamDomainNames {rows : U32 → Option env.Decl} {en out : nbe.Engine}
     {v : nbe.V} {r : core.result.Result nbe.V nbe.Fail} (hp : EnginePhysOK rows en)
@@ -1313,7 +1344,7 @@ private theorem quote_phys_mutual (rows : U32 → Option env.Decl) :
     peel h as ⟨val, hval⟩
     cases val with
     | Neutral head sp =>
-      have names := viewValNames hp.names hview hval
+      have names := viewValNames hp.names.storeNames hview hval
       obtain ⟨step, hstep, h⟩ := bind_eq_ok h
       have hStep : match step with
           | .inl (en', _, _, e) => QuotePhysPost rows en (.Ok e, en')

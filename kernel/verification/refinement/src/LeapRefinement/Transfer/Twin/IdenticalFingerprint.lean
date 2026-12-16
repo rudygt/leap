@@ -519,27 +519,6 @@ private theorem fingerprint_expr_loop_src {o : Option InputId} {input : parse.In
           exact (ih () (todo', fp', input, root', t, ev) _ _ _ (MBody.evalWith_call_ok dispatch)).2
             ⟨levels, scope, keys, names, inputLevels, inputKeys, identity⟩ legalMid
 
-/-- Replay an expression fingerprint on legal reads of the represented input. -/
-theorem declaration.identical.Fingerprints.expr_src {o : Option InputId} {input : parse.Input}
-    {fp : declaration.identical.Fingerprints} {root : U32}
-    {q rest : Cursor pureSignature}
-    {out : core.result.Result U128 (error_ast.Error error.Diagnostic) × declaration.identical.Fingerprints}
-    (levels : ArenaWF input.t.u.levels) (scope : TermStoreWF input.t.scope)
-    (keys : ArenaWF input.env.name_keys) (names : ArenaWF input.env.names)
-    (identity : ∀ {n q rest answer}, AllReplies (LegalReply pureSessionProgram.closures o) q →
-      (Twin.Body.Kernel.parse.views.Input.declaration_identity input n).eval
-        (Twin.Body.Kernel.parse.views.Input.declaration_identity input n).entry q = ok (answer, rest) →
-      parse.views.Input.declaration_identity input n = ok answer)
-    (hq : AllReplies (LegalReply pureSessionProgram.closures o) q)
-    (h : (Twin.Body.Kernel.declaration.identical.Fingerprints.expr fp input root).eval
-      (Twin.Body.Kernel.declaration.identical.Fingerprints.expr fp input root).entry q = ok (out, rest)) :
-    fp.expr input root = ok out := by
-  rw [Twin.Body.Kernel.declaration.identical.Fingerprints.expr.eq_body] at h
-  rw [declaration.identical.Fingerprints.expr.eq_def]
-  obtain ⟨_, slice, afterSlice⟩ := body_bind_lift_ok h
-  rw [slice, bind_ok]
-  exact fingerprint_expr_loop_src ⟨levels, scope, keys, names, levels, keys, identity⟩ hq afterSlice
-
 private theorem identityRead_of_flat {o : Option InputId} {input : parse.Input}
     (hdecls : ∀ fm, (alloc.sync.Arc.deref input.env.decls).flat = some fm →
       FlatBaseOK PairU32ArcDecl.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries) :
@@ -594,9 +573,8 @@ theorem declaration.identical.Fingerprints.expr_loop_src {o : Option InputId} {i
     fp.expr_loop todo input root t ev = ok out :=
   fingerprint_expr_loop_src ⟨tLevels, tScope, evKeys, names, levels, keys, identityRead_of_flat hdecls⟩ hq h
 
-/-- Replay `Fingerprints::expr` on legal reads from the concrete backing premises (without an abstract
-`declaration_identity` callback). -/
-theorem declaration.identical.Fingerprints.expr_flat_src {o : Option InputId} {input : parse.Input}
+/-- Replay `Fingerprints::expr` on legal reads from the concrete backing premises. -/
+theorem declaration.identical.Fingerprints.expr_src {o : Option InputId} {input : parse.Input}
     {fp : declaration.identical.Fingerprints} {root : U32}
     {q rest : Cursor pureSignature}
     {out : core.result.Result U128 (error_ast.Error error.Diagnostic) × declaration.identical.Fingerprints}
@@ -607,11 +585,15 @@ theorem declaration.identical.Fingerprints.expr_flat_src {o : Option InputId} {i
     (hq : AllReplies (LegalReply pureSessionProgram.closures o) q)
     (h : (Twin.Body.Kernel.declaration.identical.Fingerprints.expr fp input root).eval
       (Twin.Body.Kernel.declaration.identical.Fingerprints.expr fp input root).entry q = ok (out, rest)) :
-    fp.expr input root = ok out :=
-  declaration.identical.Fingerprints.expr_src levels scope keys names (identityRead_of_flat hdecls) hq h
+    fp.expr input root = ok out := by
+  rw [Twin.Body.Kernel.declaration.identical.Fingerprints.expr.eq_body] at h
+  rw [declaration.identical.Fingerprints.expr.eq_def]
+  obtain ⟨_, slice, afterSlice⟩ := body_bind_lift_ok h
+  rw [slice, bind_ok]
+  exact fingerprint_expr_loop_src ⟨levels, scope, keys, names, levels, keys, identityRead_of_flat hdecls⟩ hq afterSlice
 
 /-- Replay `declaration::identical::fingerprint_of` on legal reads: taking `input.fingerprints` leaves all
-arena and decl-map backing fields unchanged, so `Fingerprints::expr_flat_src` transfers the inner call. -/
+arena and decl-map backing fields unchanged, so `Fingerprints::expr_src` transfers the inner call. -/
 theorem declaration.identical.fingerprint_of_src {o : Option InputId} {input : parse.Input} {e : U32}
     {q rest : Cursor pureSignature}
     {out : core.result.Result U128 (error_ast.Error error.Diagnostic) × parse.Input}
@@ -631,7 +613,7 @@ theorem declaration.identical.fingerprint_of_src {o : Option InputId} {input : p
   dsimp only at h ⊢
   obtain ⟨⟨r, f2⟩, _, hexpr, h⟩ := body_bind_ok h
   have hexpr' : declaration.identical.Fingerprints.expr f { input with fingerprints := f1 } e = ok (r, f2) :=
-    declaration.identical.Fingerprints.expr_flat_src levels scope keys names hdecls hq hexpr
+    declaration.identical.Fingerprints.expr_src levels scope keys names hdecls hq hexpr
   rw [hexpr', bind_ok]
   exact (body_lift_ok h).1
 

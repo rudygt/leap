@@ -334,3 +334,342 @@ reached_arm(
     rangeless_listed_omitted, [statement_error],
 )
 
+
+
+# Canonicalization controls for ReleaseAudit.Semantics + audit/contracts/manifest.py:
+# verify compiler-provenance marking, ordinary-definition name preservation, and fail-closed checks.
+import importlib.util
+import json
+
+manifest_path = fixtures.parents[1] / "refinement/audit/contracts/manifest.py"
+spec = importlib.util.spec_from_file_location("audit_manifest", manifest_path)
+audit_manifest = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(audit_manifest)
+
+
+def run_manifest(registry, rows, aux_names):
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / "in.jsonl"
+        aux = Path(td) / "aux.json"
+        dst = Path(td) / "out.tsv"
+        with src.open("w") as f:
+            f.write(json.dumps(registry) + "\n")
+            for r in rows:
+                f.write(json.dumps(r) + "\n")
+        aux.write_text(json.dumps(aux_names))
+        audit_manifest.summarize(src, aux, dst)
+        return dst.read_text()
+
+
+def mk_row(mod, name, levels, shape, roots_idx, nodes):
+    return [mod, [name, [levels, [shape, [roots_idx, nodes]]]]]
+
+
+def base_aux_fixture(
+    proof_a="Foo.Bar._proof_1",
+    proof_b="Foo.Bar._proof_1",
+    match_name="Foo.f.match_85",
+    sparse_name="Foo.f._sparseCasesOn_85",
+    simp_name="Foo.f._simp_1_7",
+    nested_proof="Foo.f.match_85._proof_2",
+    lib_proof="Init.Data.String.Decode.assemble._proof_3",
+    helper_name="User.match_1",
+    auto_name="Foo._auto_1",
+    proof_binder_mode="Lean.BinderInfo.implicit",
+    match_val_lit="OfNat.ofNat",
+    lib_proof_concl="Or",
+    duplicate_proof_b=False,
+    extra_orphan=False,
+    detached_orphan_ref=False,
+    cyclic_match=False,
+    mark_helper_as_aux=False,
+):
+    registry = [["Foo.claim", False]]
+    claim_nodes = [
+        ["const", ["Foo.f", []]],
+        ["const", ["Foo.g", []]],
+        ["app", [0, 1]],
+        ["const", [helper_name, []]],
+        ["app", [2, 3]],
+        ["const", [auto_name, []]],
+        ["app", [4, 5]],
+        ["const", ["Init.Data.String.Decode.assemble", []]],
+        ["app", [6, 7]],
+    ]
+    if detached_orphan_ref:
+        claim_nodes.append(["const", ["Foo._proof_99", []]])
+    rows = [
+        mk_row("LeapRefinement.Foo", "Foo.claim", [], "theorem", [8], claim_nodes),
+        mk_row("LeapRefinement.Foo", helper_name, [], "definition", [0, 0], [["sort", "0"]]),
+        mk_row("LeapRefinement.Foo", auto_name, [], "definition", [0, 0], [["sort", "0"]]),
+        mk_row(
+            "LeapRefinement.Foo", "Foo.f", [], "definition", [0, 5],
+            [
+                ["sort", "0"],
+                ["const", [proof_a, []]],
+                ["const", [match_name, []]],
+                ["app", [1, 2]],
+                ["const", [sparse_name, []]],
+                ["app", [3, 4]],
+            ],
+        ),
+        mk_row(
+            "LeapRefinement.Foo", "Foo.g", [], "definition", [0, 3],
+            [["sort", "0"], ["const", [proof_b, []]], ["const", [simp_name, []]], ["app", [1, 2]]],
+        ),
+        mk_row(
+            "LeapRefinement.Foo", proof_a, [], "theorem", [2],
+            [["sort", "0"], ["var", 0], ["pi", ["ps", [proof_binder_mode, [0, 1]]]]],
+        ),
+        mk_row(
+            "LeapRefinement.Foo", nested_proof, [], "theorem", [0],
+            [["const", ["True", []]]],
+        ),
+        mk_row(
+            "LeapRefinement.Foo", match_name, [], "definition", [0, 3],
+            [
+                ["sort", "0"],
+                ["const", [nested_proof if not cyclic_match else sparse_name, []]],
+                ["const", [match_val_lit, []]],
+                ["app", [1, 2]],
+            ],
+        ),
+        mk_row(
+            "LeapRefinement.Foo", sparse_name, [], "definition", [0, 1],
+            [["sort", "0"], ["const", [match_name if cyclic_match else "Nat", []]]],
+        ),
+        mk_row(
+            "LeapRefinement.Foo", simp_name, [], "theorem", [0],
+            [["const", ["True", []]]],
+        ),
+        mk_row(
+            "Init.Data.String.Decode", "Init.Data.String.Decode.assemble", [], "definition", [0, 1],
+            [["sort", "0"], ["const", [lib_proof, []]]],
+        ),
+        mk_row(
+            "Init.Data.String.Decode", lib_proof, [], "theorem", [0],
+            [["const", [lib_proof_concl, []]]],
+        ),
+    ]
+    aux_names = [proof_a, nested_proof, match_name, sparse_name, simp_name, lib_proof]
+    if duplicate_proof_b:
+        rows.append(
+            mk_row(
+                "LeapRefinement.Foo", proof_b, [], "theorem", [2],
+                [["sort", "0"], ["var", 0], ["pi", ["ps", [proof_binder_mode, [0, 1]]]]],
+            )
+        )
+        aux_names.append(proof_b)
+    if extra_orphan:
+        rows.append(
+            mk_row("LeapRefinement.Foo", "Foo._proof_99", [], "theorem", [0], [["const", ["True", []]]])
+        )
+        aux_names.append("Foo._proof_99")
+    if mark_helper_as_aux:
+        aux_names.append(helper_name)
+    return registry, rows, aux_names
+
+
+base_manifest = run_manifest(*base_aux_fixture())
+if "definition\tUser.match_1\t" not in base_manifest:
+    raise SystemExit("manifest-unmarked-match: unmarked User.match_1 lost its named row")
+
+# Positive control: renaming Lean-marked auxiliaries, crossing public/_private, and duplicating
+# an identical-type _proof_* across parents must yield a byte-identical manifest.
+renamed_manifest = run_manifest(*base_aux_fixture(
+    proof_a="_private.LeapRefinement.Foo.0.Foo.f._proof_5",
+    proof_b="_private.LeapRefinement.Foo.0.Foo.g._proof_9",
+    match_name="Foo.f.match_75",
+    sparse_name="Foo.f._sparseCasesOn_75",
+    simp_name="_private.LeapRefinement.Foo.0.Foo.g._simp_1_8",
+    nested_proof="Foo.f.match_75._proof_5",
+    lib_proof="Init.Data.String.Decode.assemble._proof_1",
+    duplicate_proof_b=True,
+))
+if renamed_manifest != base_manifest:
+    raise SystemExit("manifest-aux-positive: aux renaming/dedup changed the manifest")
+
+# Negative control 1: unmarked ordinary definition spelled like a matcher keeps its name; renaming fails.
+if run_manifest(*base_aux_fixture(helper_name="User.match_2")) == base_manifest:
+    raise SystemExit("manifest-unmarked-match-rename: unmarked User.match_1 -> User.match_2 was folded")
+if run_manifest(*base_aux_fixture(helper_name="match_1")) == run_manifest(*base_aux_fixture(helper_name="match_2")):
+    raise SystemExit("manifest-bare-match-rename: unmarked bare match_1 -> match_2 was folded")
+
+# Negative control 2: binder info diff inside generated _proof_* must change the manifest.
+if run_manifest(*base_aux_fixture(proof_binder_mode="Lean.BinderInfo.default")) == base_manifest:
+    raise SystemExit("manifest-aux-binder: binder info change in _proof_* was not caught")
+
+# Negative control 3: body diff inside generated match_* must change the manifest.
+if run_manifest(*base_aux_fixture(match_val_lit="nat_lit")) == base_manifest:
+    raise SystemExit("manifest-aux-match-body: term change in match_* body was not caught")
+
+# Negative control 4: conclusion diff inside library module _proof_* must change the manifest.
+if run_manifest(*base_aux_fixture(lib_proof_concl="UInt32.isValidChar")) == base_manifest:
+    raise SystemExit("manifest-aux-lib-proof: conclusion change in library _proof_* was not caught")
+
+# Negative control 5: renaming _auto_1 must change the manifest.
+if run_manifest(*base_aux_fixture(auto_name="Foo._auto_2")) == base_manifest:
+    raise SystemExit("manifest-auto-rename: _auto_1 rename was not caught")
+
+# Negative control 6: spelling cross-check rejects unexpected spelling or trailing newline in aux list.
+for label, kw in [
+    ("unexpected-spelling", {"helper_name": "Foo.helper", "mark_helper_as_aux": True}),
+    ("trailing-newline", {"match_name": "Foo.f.match_85\n"}),
+]:
+    try:
+        run_manifest(*base_aux_fixture(**kw))
+    except ValueError:
+        pass
+    else:
+        raise SystemExit(f"manifest-aux-{label}: malformed marked auxiliary was accepted")
+
+# Negative control 7: cyclic generated auxiliaries must fail closed.
+try:
+    run_manifest(*base_aux_fixture(cyclic_match=True))
+except ValueError:
+    pass
+else:
+    raise SystemExit("manifest-aux-cycle: cyclic generated auxiliaries did not fail closed")
+
+# Negative control 8: unreferenced generated auxiliary (even with a detached node pointing to it) must fail closed.
+for label, kw in [
+    ("orphan", {"extra_orphan": True}),
+    ("detached-ref", {"extra_orphan": True, "detached_orphan_ref": True}),
+]:
+    try:
+        run_manifest(*base_aux_fixture(**kw))
+    except ValueError:
+        pass
+    else:
+        raise SystemExit(f"manifest-aux-{label}: orphan/detached auxiliary did not fail closed")
+
+# Positive & negative control 9: deep postorder expression DAG (exceeding Python recursion limit)
+# must hash iteratively without RecursionError, and changing a deep leaf must change the manifest.
+def deep_expr_fixture(leaf_lit="0"):
+    depth = 1500
+    nodes = [["const", ["Nat.succ", []]], ["literal", leaf_lit]] + [
+        ["app", [0, i]] for i in range(1, depth + 1)
+    ]
+    rows = [
+        mk_row("Layered.Deep", "Layered.Deep.claim", [], ["definition", "regular"], [0, depth + 1], nodes),
+    ]
+    return [["Layered.Deep.claim", False]], rows, []
+
+
+deep_zero = run_manifest(*deep_expr_fixture("0"))
+deep_one = run_manifest(*deep_expr_fixture("1"))
+if deep_zero == deep_one:
+    raise SystemExit("manifest-aux-deep: changing leaf in deep expression DAG did not change manifest")
+
+# Negative control 10: out-of-order, self-referencing, non-int, and out-of-range node indices fail closed.
+for label, nodes, term_roots in [
+    ("self-ref", [["const", ["Nat.succ", []]], ["app", [0, 1]]], [1]),
+    ("forward-ref", [["const", ["Nat.succ", []]], ["app", [0, 2]], ["literal", "0"]], [1]),
+    ("bool-index", [["const", ["Nat.succ", []]], ["literal", "0"], ["app", [False, True]]], [2]),
+    ("bad-root", [["const", ["Nat.succ", []]]], [1]),
+    ("bool-root", [["const", ["Nat.succ", []]]], [False]),
+]:
+    bad_rows = [
+        mk_row("Layered.Bad", "Layered.Bad.claim", [], ["definition", "regular"], term_roots, nodes),
+    ]
+    try:
+        run_manifest([["Layered.Bad.claim", False]], bad_rows, [])
+    except ValueError:
+        pass
+    else:
+        raise SystemExit(f"manifest-aux-{label}: malformed node/root index was accepted")
+
+# Real Lean end-to-end provenance control:
+# - handwritten `User.match_1`, bare `match_1`, and handwritten `User._proof_1` (distinct source ranges,
+#   not registered as matchers) MUST remain named rows, and renaming them MUST fail `#audit_contracts`;
+# - a real `match` expression produces a Lean matcher (`Meta.isMatcherCore`), which MUST be folded
+#   (no `definition ...match_1` row for the compiler matcher) while still pinning its body.
+AUX_PROV_LEAN = """import ReleaseAudit.Check
+
+open scoped ReleaseAudit
+
+namespace AuditFixture
+
+def match_1 : Nat := 1
+
+namespace User
+def match_1 : Nat := 2
+theorem _proof_1 : 1 = 1 := rfl
+end User
+
+def classify (x : Option Nat) : Nat :=
+  match x with
+  | none => match_1
+  | some n => n + User.match_1
+
+theorem provClaim : (classify none = 1 ∧ User._proof_1 = User._proof_1) := by
+  refine ⟨rfl, rfl⟩
+
+#audit_export provClaim : (classify none = 1 ∧ User._proof_1 = User._proof_1)
+#audit_contracts "audit/contracts/aux-prov-fixture.tsv"
+
+end AuditFixture
+"""
+
+
+def run_lean_aux_prov(name, source, baseline, expect_fail=False):
+    out_tsv = Path(".lake/build/release-audit/aux-prov-fixture.tsv")
+    contract_tsv = Path("audit/contracts/aux-prov-fixture.tsv")
+    out_tsv.unlink(missing_ok=True)
+    contract_tsv.write_text(baseline)
+    try:
+        with tempfile.TemporaryDirectory() as work:
+            file = Path(work) / "AuditFixture.lean"
+            file.write_text(source)
+            result = subprocess.run(
+                ["lean", f"--root={file.parent}", file],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+            (logs / f"aux-prov-{name}.log").write_text(result.stdout)
+            if expect_fail:
+                if result.returncode == 0 or manifest_error not in result.stdout:
+                    raise SystemExit(f"aux-prov-{name}: expected manifest mismatch, got rc={result.returncode}: {result.stdout}")
+            else:
+                if result.returncode != 0:
+                    raise SystemExit(f"aux-prov-{name}: unexpected failure rc={result.returncode}: {result.stdout}")
+            return out_tsv.read_text() if out_tsv.is_file() else ""
+    finally:
+        contract_tsv.unlink(missing_ok=True)
+        out_tsv.unlink(missing_ok=True)
+
+
+prov_table = run_lean_aux_prov("generate", AUX_PROV_LEAN, "", expect_fail=True)
+prov_lines = prov_table.splitlines()
+for expected_prefix in (
+    "definition\tAuditFixture.match_1\t",
+    "definition\tAuditFixture.User.match_1\t",
+    "theorem\tAuditFixture.User._proof_1\t",
+    "definition\tAuditFixture.classify\t",
+):
+    if not any(line.startswith(expected_prefix) for line in prov_lines):
+        raise SystemExit(f"aux-prov: handwritten declaration missing named row {expected_prefix!r}")
+if any(line.startswith("definition\tAuditFixture.classify.match_") for line in prov_lines):
+    raise SystemExit("aux-prov: compiler-generated matcher AuditFixture.classify.match_* was not folded")
+# Positive check against generated baseline:
+run_lean_aux_prov("positive", AUX_PROV_LEAN, prov_table, expect_fail=False)
+# Renaming handwritten User.match_1 -> User.match_2 must fail closed:
+run_lean_aux_prov(
+    "rename-handwritten-match",
+    AUX_PROV_LEAN.replace("def match_1 : Nat := 2", "def match_2 : Nat := 2").replace("User.match_1", "User.match_2"),
+    prov_table,
+    expect_fail=True,
+)
+# Renaming handwritten User._proof_1 -> User._proof_2 must fail closed:
+run_lean_aux_prov(
+    "rename-handwritten-proof",
+    AUX_PROV_LEAN.replace("theorem _proof_1", "theorem _proof_2").replace("User._proof_1", "User._proof_2"),
+    prov_table,
+    expect_fail=True,
+)
+# Mutating the compiler-generated matcher arm must fail closed:
+run_lean_aux_prov(
+    "mutate-matcher-arm",
+    AUX_PROV_LEAN.replace("| some n => n + User.match_1", "| some n => n + User.match_1 + 0"),
+    prov_table,
+    expect_fail=True,
+)

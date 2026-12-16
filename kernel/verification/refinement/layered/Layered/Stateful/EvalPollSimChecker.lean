@@ -547,6 +547,44 @@ theorem checker_whnf_false_poll_sim
   exact ⟨⟨withTokenChecker ck₀.en.budget.cancel ck', by rw [htok]; exact hsrc,
     checkerEqModToken_withToken_right ck' _⟩, hwf', hfr', hrec'⟩
 
+theorem checker_infer_false_poll_sim_gen
+    {own : Option InputId} {q rest : Cursor pureSignature}
+    {ck ck' : check.Checker} {e : U32} {check1 : Bool}
+    {res : core.result.Result U32 (error_ast.Error error.Diagnostic)} (tok₀ : limits.CancelToken)
+    (hwf : EvalTransferWF ck.en) (hleg : AllReplies (LegalReply pureClosures own) q)
+    (hfalse : ∀ used, q = used ++ rest → AllFalsePolls used)
+    (run : (Twin.Body.Kernel.check.Checker.infer ck e check1).eval
+      (Twin.Body.Kernel.check.Checker.infer ck e check1).entry q = Result.ok ((res, ck'), rest)) :
+    check.Checker.infer (withTokenChecker tok₀ ck) e check1 =
+      Result.ok (res, withTokenChecker tok₀ ck') ∧
+      EvalTransferWF ck'.en ∧ EngineStepFrame ck.en ck'.en ∧
+      (RecordedModeOK ck.en → RecordedModeOK ck'.en) := by
+  rw [Twin.Body.Kernel.check.Checker.infer.eq_body] at run
+  unfold check.Checker.infer
+  obtain ⟨⟨r0, en0⟩, mid0, iRun, run⟩ := body_bind_ok run
+  obtain ⟨_, pre0⟩ := body_prefix _ _ iRun
+  have hsp0 := allFalsePolls_split hfalse ⟨_, pre0⟩ (body_prefix _ _ run)
+  obtain ⟨iSrc, hwf0, hfr0, hrec0⟩ := engine_infer_term_false_poll_sim tok₀ hwf hleg hsp0.1 iRun
+  erw [iSrc, bind_ok]
+  simp only [Aeneas.Std.uncurry_apply_pair]
+  cases r0 with
+  | Err err =>
+    have fin := (body_lift_ok run).1
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
+    exact ⟨rfl, hwf0, hfr0, hrec0⟩
+  | Ok val0 =>
+    dsimp only
+    obtain ⟨⟨r1, en1⟩, _, rbRun, run⟩ := body_bind_ok run
+    obtain ⟨_, pre1⟩ := body_prefix _ _ rbRun
+    have hsp1 := allFalsePolls_split hsp0.2 ⟨_, pre1⟩ (body_prefix _ _ run)
+    obtain ⟨rbSrc, hwf1, hfr1, hrec1⟩ := engine_read_back_false_poll_sim tok₀ hwf0
+      (allReplies_suffix (pre0 ▸ hleg)) hsp1.1 rbRun
+    rw [rbSrc, bind_ok]
+    simp only [Aeneas.Std.uncurry_apply_pair]
+    have fin := (body_lift_ok run).1
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
+    exact ⟨rfl, hwf1, hfr0.trans hfr1, fun hrm => hrec1 (hrec0 hrm)⟩
+
 theorem checker_infer_false_poll_sim
     {own : Option InputId} {used : Cursor pureSignature}
     {ck ck₀ ck' : check.Checker} {e : U32} {check1 : Bool}
@@ -558,40 +596,12 @@ theorem checker_infer_false_poll_sim
     (hfalse : AllFalsePolls used) :
     CheckerFalsePollPost ck ck' res (check.Checker.infer ck₀ e check1) := by
   have htok := checkerEqModToken_eq_withToken heq
-  have hfalse' : ∀ u, used = u ++ [] → AllFalsePolls u := fun u hu => by
-    have : u = used := by simpa using hu.symm
-    subst this; exact hfalse
-  rw [Twin.Body.Kernel.check.Checker.infer.eq_body] at run
-  have hsim : check.Checker.infer (withTokenChecker ck₀.en.budget.cancel ck) e check1 =
-      Result.ok (res, withTokenChecker ck₀.en.budget.cancel ck') ∧
-      EvalTransferWF ck'.en ∧ EngineStepFrame ck.en ck'.en ∧
-      (RecordedModeOK ck.en → RecordedModeOK ck'.en) := by
-    unfold check.Checker.infer
-    obtain ⟨⟨r0, en0⟩, mid0, iRun, run⟩ := body_bind_ok run
-    obtain ⟨_, pre0⟩ := body_prefix _ _ iRun
-    have hsp0 := allFalsePolls_split hfalse' ⟨_, pre0⟩ (body_prefix _ _ run)
-    obtain ⟨iSrc, hwf0, hfr0, hrec0⟩ := engine_infer_term_false_poll_sim ck₀.en.budget.cancel hwf hleg hsp0.1 iRun
-    erw [iSrc, bind_ok]
-    simp only [Aeneas.Std.uncurry_apply_pair]
-    cases r0 with
-    | Err err =>
-      have fin := (body_lift_ok run).1
-      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
-      exact ⟨rfl, hwf0, hfr0, hrec0⟩
-    | Ok val0 =>
-      dsimp only
-      obtain ⟨⟨r1, en1⟩, _, rbRun, run⟩ := body_bind_ok run
-      obtain ⟨_, pre1⟩ := body_prefix _ _ rbRun
-      have hsp1 := allFalsePolls_split hsp0.2 ⟨_, pre1⟩ (body_prefix _ _ run)
-      obtain ⟨rbSrc, hwf1, hfr1, hrec1⟩ := engine_read_back_false_poll_sim ck₀.en.budget.cancel hwf0
-        (allReplies_suffix (pre0 ▸ hleg)) hsp1.1 rbRun
-      rw [rbSrc, bind_ok]
-      simp only [Aeneas.Std.uncurry_apply_pair]
-      have fin := (body_lift_ok run).1
-      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
-      exact ⟨rfl, hwf1, hfr0.trans hfr1, fun hrm => hrec1 (hrec0 hrm)⟩
-  exact ⟨⟨withTokenChecker ck₀.en.budget.cancel ck', by rw [htok]; exact hsim.1,
-    checkerEqModToken_withToken_right ck' _⟩, hsim.2⟩
+  obtain ⟨hsrc, hwf', hfr', hrec'⟩ :=
+    checker_infer_false_poll_sim_gen ck₀.en.budget.cancel hwf hleg (fun u hu => by
+      have : u = used := by simpa using hu.symm
+      subst this; exact hfalse) run
+  exact ⟨⟨withTokenChecker ck₀.en.budget.cancel ck', by rw [htok]; exact hsrc,
+    checkerEqModToken_withToken_right ck' _⟩, hwf', hfr', hrec'⟩
 
 theorem checker_defeq_false_poll_sim
     {own : Option InputId} {used : Cursor pureSignature}
@@ -611,6 +621,44 @@ theorem checker_defeq_false_poll_sim
   exact ⟨⟨withTokenChecker ck₀.en.budget.cancel ck', by rw [htok]; exact hsrc,
     checkerEqModToken_withToken_right ck' _⟩, hwf', hfr', hrec'⟩
 
+theorem checker_is_prop_false_poll_sim_gen
+    {own : Option InputId} {q rest : Cursor pureSignature}
+    {ck ck' : check.Checker} {e : U32}
+    {res : core.result.Result Bool (error_ast.Error error.Diagnostic)} (tok₀ : limits.CancelToken)
+    (hwf : EvalTransferWF ck.en) (hleg : AllReplies (LegalReply pureClosures own) q)
+    (hfalse : ∀ used, q = used ++ rest → AllFalsePolls used)
+    (run : (Twin.Body.Kernel.check.Checker.is_prop ck e).eval
+      (Twin.Body.Kernel.check.Checker.is_prop ck e).entry q = Result.ok ((res, ck'), rest)) :
+    check.Checker.is_prop (withTokenChecker tok₀ ck) e =
+      Result.ok (res, withTokenChecker tok₀ ck') ∧
+      EvalTransferWF ck'.en ∧ EngineStepFrame ck.en ck'.en ∧
+      (RecordedModeOK ck.en → RecordedModeOK ck'.en) := by
+  rw [Twin.Body.Kernel.check.Checker.is_prop.eq_body] at run
+  unfold check.Checker.is_prop
+  obtain ⟨⟨r0, en0⟩, mid0, iRun, run⟩ := body_bind_ok run
+  obtain ⟨_, pre0⟩ := body_prefix _ _ iRun
+  have hsp0 := allFalsePolls_split hfalse ⟨_, pre0⟩ (body_prefix _ _ run)
+  obtain ⟨iSrc, hwf0, hfr0, hrec0⟩ := engine_infer_term_false_poll_sim tok₀ hwf hleg hsp0.1 iRun
+  erw [iSrc, bind_ok]
+  simp only [Aeneas.Std.uncurry_apply_pair]
+  cases r0 with
+  | Err err =>
+    have fin := (body_lift_ok run).1
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
+    exact ⟨rfl, hwf0, hfr0, hrec0⟩
+  | Ok val0 =>
+    dsimp only
+    obtain ⟨⟨r1, en1⟩, _, szRun, run⟩ := body_bind_ok run
+    obtain ⟨_, pre1⟩ := body_prefix _ _ szRun
+    have hsp1 := allFalsePolls_split hsp0.2 ⟨_, pre1⟩ (body_prefix _ _ run)
+    obtain ⟨szSrc, hwf1, hfr1, hrec1⟩ := engine_is_sort_zero_false_poll_sim tok₀ hwf0
+      (allReplies_suffix (pre0 ▸ hleg)) hsp1.1 szRun
+    rw [szSrc, bind_ok]
+    simp only [Aeneas.Std.uncurry_apply_pair]
+    have fin := (body_lift_ok run).1
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
+    exact ⟨rfl, hwf1, hfr0.trans hfr1, fun hrm => hrec1 (hrec0 hrm)⟩
+
 theorem checker_is_prop_false_poll_sim
     {own : Option InputId} {used : Cursor pureSignature}
     {ck ck₀ ck' : check.Checker} {e : U32}
@@ -622,38 +670,9 @@ theorem checker_is_prop_false_poll_sim
     (hfalse : AllFalsePolls used) :
     CheckerFalsePollPost ck ck' res (check.Checker.is_prop ck₀ e) := by
   have htok := checkerEqModToken_eq_withToken heq
-  have hfalse' : ∀ u, used = u ++ [] → AllFalsePolls u := fun u hu => by
+  have hsim := checker_is_prop_false_poll_sim_gen ck₀.en.budget.cancel hwf hleg (fun u hu => by
     have : u = used := by simpa using hu.symm
-    subst this; exact hfalse
-  rw [Twin.Body.Kernel.check.Checker.is_prop.eq_body] at run
-  have hsim : check.Checker.is_prop (withTokenChecker ck₀.en.budget.cancel ck) e =
-      Result.ok (res, withTokenChecker ck₀.en.budget.cancel ck') ∧
-      EvalTransferWF ck'.en ∧ EngineStepFrame ck.en ck'.en ∧
-      (RecordedModeOK ck.en → RecordedModeOK ck'.en) := by
-    unfold check.Checker.is_prop
-    obtain ⟨⟨r0, en0⟩, mid0, iRun, run⟩ := body_bind_ok run
-    obtain ⟨_, pre0⟩ := body_prefix _ _ iRun
-    have hsp0 := allFalsePolls_split hfalse' ⟨_, pre0⟩ (body_prefix _ _ run)
-    obtain ⟨iSrc, hwf0, hfr0, hrec0⟩ := engine_infer_term_false_poll_sim ck₀.en.budget.cancel hwf hleg hsp0.1 iRun
-    erw [iSrc, bind_ok]
-    simp only [Aeneas.Std.uncurry_apply_pair]
-    cases r0 with
-    | Err err =>
-      have fin := (body_lift_ok run).1
-      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
-      exact ⟨rfl, hwf0, hfr0, hrec0⟩
-    | Ok val0 =>
-      dsimp only
-      obtain ⟨⟨r1, en1⟩, _, szRun, run⟩ := body_bind_ok run
-      obtain ⟨_, pre1⟩ := body_prefix _ _ szRun
-      have hsp1 := allFalsePolls_split hsp0.2 ⟨_, pre1⟩ (body_prefix _ _ run)
-      obtain ⟨szSrc, hwf1, hfr1, hrec1⟩ := engine_is_sort_zero_false_poll_sim ck₀.en.budget.cancel hwf0
-        (allReplies_suffix (pre0 ▸ hleg)) hsp1.1 szRun
-      rw [szSrc, bind_ok]
-      simp only [Aeneas.Std.uncurry_apply_pair]
-      have fin := (body_lift_ok run).1
-      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
-      exact ⟨rfl, hwf1, hfr0.trans hfr1, fun hrm => hrec1 (hrec0 hrm)⟩
+    subst this; exact hfalse) run
   exact ⟨⟨withTokenChecker ck₀.en.budget.cancel ck', by rw [htok]; exact hsim.1,
     checkerEqModToken_withToken_right ck' _⟩, hsim.2⟩
 
@@ -743,6 +762,57 @@ theorem checker_ensure_sort_false_poll_sim
   exact ⟨⟨withTokenChecker ck₀.en.budget.cancel ck', by rw [htok]; exact hsim.1,
     checkerEqModToken_withToken_right ck' _⟩, hsim.2⟩
 
+theorem checker_pi_false_poll_sim_gen
+    {own : Option InputId} {q rest : Cursor pureSignature}
+    {ck ck' : check.Checker} {e : U32}
+    {res : core.result.Result (U32 × U32 × U32) (error_ast.Error error.Diagnostic)} (tok₀ : limits.CancelToken)
+    (hwf : EvalTransferWF ck.en) (hleg : AllReplies (LegalReply pureClosures own) q)
+    (hfalse : ∀ used, q = used ++ rest → AllFalsePolls used)
+    (run : (Twin.Body.Kernel.check.Checker.pi ck e).eval
+      (Twin.Body.Kernel.check.Checker.pi ck e).entry q = Result.ok ((res, ck'), rest)) :
+    check.Checker.pi (withTokenChecker tok₀ ck) e =
+      Result.ok (res, withTokenChecker tok₀ ck') ∧
+      EvalTransferWF ck'.en ∧ EngineStepFrame ck.en ck'.en ∧
+      (RecordedModeOK ck.en → RecordedModeOK ck'.en) := by
+  rw [Twin.Body.Kernel.check.Checker.pi.eq_body] at run
+  unfold check.Checker.pi
+  obtain ⟨⟨r0, ck1⟩, mid0, wRun, run⟩ := body_bind_ok run
+  obtain ⟨_, pre0⟩ := body_prefix _ _ wRun
+  have hsp0 := allFalsePolls_split hfalse ⟨_, pre0⟩ (body_prefix _ _ run)
+  obtain ⟨wSrc, hwf1, hfr1, hrec1⟩ := checker_whnf_false_poll_sim_gen tok₀ hwf hleg hsp0.1 wRun
+  rw [wSrc, bind_ok]
+  simp only [Aeneas.Std.uncurry_apply_pair]
+  have hleg0 := allReplies_suffix (pre0 ▸ hleg)
+  cases r0 with
+  | Err err =>
+    have fin := (body_lift_ok run).1
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
+    exact ⟨rfl, hwf1, hfr1, hrec1⟩
+  | Ok val =>
+    dsimp only
+    obtain ⟨sc, hsc, run⟩ := body_bind_lift_ok run
+    change Result.ok ck1.en.t.scope = Result.ok sc at hsc; cases Result.ok_injective hsc
+    erw [show term.Terms.Insts.CoreOpsDerefDerefStorage.deref ck1.en.t = Result.ok ck1.en.t.scope from rfl, bind_ok]
+    obtain ⟨nv, _, vRun, run⟩ := body_bind_ok run
+    rw [scope_backend.Storage.view_node_src hwf1.storeWF.packed hwf1.storeWF.extra hleg0 vRun, bind_ok]
+    cases nv with
+    | Pi a b =>
+      have fin := (body_lift_ok run).1
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
+      exact ⟨rfl, hwf1, hfr1, hrec1⟩
+    | _ =>
+      have fin := (body_lift_ok run).1
+      obtain ⟨lctx, hlctx, fin⟩ := bind_eq_ok fin
+      obtain ⟨a, ha, fin⟩ := bind_eq_ok fin
+      obtain ⟨a1, ha1, fin⟩ := bind_eq_ok fin
+      obtain ⟨s1, hs1, fin⟩ := bind_eq_ok fin
+      obtain ⟨s2, hs2, fin⟩ := bind_eq_ok fin
+      obtain ⟨e1, he1, fin⟩ := bind_eq_ok fin
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
+      rw [checker_local_context_tok tok₀ ck1 lctx hlctx, bind_ok,
+        ha, bind_ok, ha1, bind_ok, hs1, bind_ok, hs2, bind_ok, he1, bind_ok]
+      exact ⟨rfl, hwf1, hfr1, hrec1⟩
+
 theorem checker_pi_false_poll_sim
     {own : Option InputId} {used : Cursor pureSignature}
     {ck ck₀ ck' : check.Checker} {e : U32}
@@ -754,53 +824,12 @@ theorem checker_pi_false_poll_sim
     (hfalse : AllFalsePolls used) :
     CheckerFalsePollPost ck ck' res (check.Checker.pi ck₀ e) := by
   have htok := checkerEqModToken_eq_withToken heq
-  have hfalse' : ∀ u, used = u ++ [] → AllFalsePolls u := fun u hu => by
-    have : u = used := by simpa using hu.symm
-    subst this; exact hfalse
-  rw [Twin.Body.Kernel.check.Checker.pi.eq_body] at run
-  have hsim : check.Checker.pi (withTokenChecker ck₀.en.budget.cancel ck) e =
-      Result.ok (res, withTokenChecker ck₀.en.budget.cancel ck') ∧
-      EvalTransferWF ck'.en ∧ EngineStepFrame ck.en ck'.en ∧
-      (RecordedModeOK ck.en → RecordedModeOK ck'.en) := by
-    unfold check.Checker.pi
-    obtain ⟨⟨r0, ck1⟩, mid0, wRun, run⟩ := body_bind_ok run
-    obtain ⟨_, pre0⟩ := body_prefix _ _ wRun
-    have hsp0 := allFalsePolls_split hfalse' ⟨_, pre0⟩ (body_prefix _ _ run)
-    obtain ⟨wSrc, hwf1, hfr1, hrec1⟩ := checker_whnf_false_poll_sim_gen ck₀.en.budget.cancel hwf hleg hsp0.1 wRun
-    rw [wSrc, bind_ok]
-    simp only [Aeneas.Std.uncurry_apply_pair]
-    have hleg0 := allReplies_suffix (pre0 ▸ hleg)
-    cases r0 with
-    | Err err =>
-      have fin := (body_lift_ok run).1
-      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
-      exact ⟨rfl, hwf1, hfr1, hrec1⟩
-    | Ok val =>
-      dsimp only
-      obtain ⟨sc, hsc, run⟩ := body_bind_lift_ok run
-      change Result.ok ck1.en.t.scope = Result.ok sc at hsc; cases Result.ok_injective hsc
-      erw [show term.Terms.Insts.CoreOpsDerefDerefStorage.deref ck1.en.t = Result.ok ck1.en.t.scope from rfl, bind_ok]
-      obtain ⟨nv, _, vRun, run⟩ := body_bind_ok run
-      rw [scope_backend.Storage.view_node_src hwf1.storeWF.packed hwf1.storeWF.extra hleg0 vRun, bind_ok]
-      cases nv with
-      | Pi a b =>
-        have fin := (body_lift_ok run).1
-        obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
-        exact ⟨rfl, hwf1, hfr1, hrec1⟩
-      | _ =>
-        have fin := (body_lift_ok run).1
-        obtain ⟨lctx, hlctx, fin⟩ := bind_eq_ok fin
-        obtain ⟨a, ha, fin⟩ := bind_eq_ok fin
-        obtain ⟨a1, ha1, fin⟩ := bind_eq_ok fin
-        obtain ⟨s1, hs1, fin⟩ := bind_eq_ok fin
-        obtain ⟨s2, hs2, fin⟩ := bind_eq_ok fin
-        obtain ⟨e1, he1, fin⟩ := bind_eq_ok fin
-        obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
-        rw [checker_local_context_tok ck₀.en.budget.cancel ck1 lctx hlctx, bind_ok,
-          ha, bind_ok, ha1, bind_ok, hs1, bind_ok, hs2, bind_ok, he1, bind_ok]
-        exact ⟨rfl, hwf1, hfr1, hrec1⟩
-  exact ⟨⟨withTokenChecker ck₀.en.budget.cancel ck', by rw [htok]; exact hsim.1,
-    checkerEqModToken_withToken_right ck' _⟩, hsim.2⟩
+  obtain ⟨hsrc, hwf', hfr', hrec'⟩ :=
+    checker_pi_false_poll_sim_gen ck₀.en.budget.cancel hwf hleg (fun u hu => by
+      have : u = used := by simpa using hu.symm
+      subst this; exact hfalse) run
+  exact ⟨⟨withTokenChecker ck₀.en.budget.cancel ck', by rw [htok]; exact hsrc,
+    checkerEqModToken_withToken_right ck' _⟩, hwf', hfr', hrec'⟩
 
 theorem checker_certify_false_poll_sim
     {own : Option InputId} {used : Cursor pureSignature}

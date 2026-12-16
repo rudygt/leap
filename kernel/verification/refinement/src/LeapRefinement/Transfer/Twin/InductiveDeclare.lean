@@ -1,4 +1,5 @@
 import LeapRefinement.Transfer.Twin.EnvInstallM4
+import LeapRefinement.Transfer.Twin.InductiveRecursorNames
 import LeapRefinement.Transfer.Twin.ParseViewsLoops
 import Layered.Check.EnvInsert
 import Layered.Check.KnownResolutions
@@ -449,5 +450,31 @@ theorem inductive.declare_constructors_src
   obtain ⟨_, stepEq, run⟩ := body_bind_lift_ok run
   rw [stepEq, bind_ok]
   exact inductive.declare_constructors_loop_src names nameMap declMap localMap closures legal run
+
+/-- A legal twin run of `inductive::fresh_universe` gives the source result, preserves the
+environment's name backing, and transports `ArenaWF` on `names`. -/
+theorem inductive.fresh_universe_src {own : Option InputId} {ev ev' : env.Environment} {ps : Slice U32} {n : U32}
+    {q rest : Cursor pureSignature}
+    (hnames : FlatBaseOK alloc.sync.ArcStr.Insts.Leap_kernelStoragePageRecord ev.names.base)
+    (hkeys : FlatBaseOK env.NameKey.Insts.Leap_kernelStoragePageRecord ev.name_keys.base)
+    (hintern : ∀ fm, ev.name_intern.flat = some fm →
+      FlatBaseOK PairNameKeyU32.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries)
+    (hmap : ∀ fm, ev.name_map.flat = some fm →
+      FlatBaseOK PairArcStrU32.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries)
+    (legal : AllReplies (LegalReply pureClosures own) q)
+    (run : (Twin.Body.Kernel.inductive.fresh_universe ev ps).eval
+      (Twin.Body.Kernel.inductive.fresh_universe ev ps).entry q = .ok ((n, ev'), rest)) :
+    inductive.fresh_universe ev ps = .ok (n, ev') ∧ nameBacking ev' = nameBacking ev ∧
+      (ArenaWF ev.names → ArenaWF ev'.names) := by
+  rw [Twin.Body.Kernel.inductive.fresh_universe.eq_body] at run
+  unfold inductive.fresh_universe
+  obtain ⟨s0, hs0, run⟩ := body_bind_lift_ok run
+  obtain ⟨s1, _, lRun, run⟩ := body_bind_ok run
+  have hl := inductive.fresh_universe_loop_src hnames legal lRun
+  obtain ⟨_, pre⟩ := body_prefix _ _ lRun
+  have legal1 := allReplies_suffix (pre ▸ legal)
+  obtain ⟨s2, hs2, run⟩ := body_bind_lift_ok run
+  obtain ⟨hname, hback⟩ := env.Environment.name_src hnames hkeys hintern hmap legal1 run
+  exact ⟨bind_ok_of hs0 (bind_ok_of hl (bind_ok_of hs2 hname)), hback, fun hw => (name_keep hname hw).1⟩
 
 end Leap.Host.Transfer

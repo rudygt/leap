@@ -4,6 +4,7 @@ import LeapRefinement.Host.Twin.Bodies.L024_1
 import LeapRefinement.Host.Twin.Bodies.L025_0
 import LeapRefinement.Host.Twin.Bodies.L026_0
 import LeapRefinement.Host.Twin.Bodies.L027_0
+import LeapRefinement.Host.Twin.Bodies.L029_0
 import LeapRefinement.Transfer.Twin.Universe
 import LeapRefinement.Transfer.Twin.ProjectionReplay
 import LeapRefinement.Transfer.Twin.FixedInputReplay
@@ -12,6 +13,7 @@ import Layered.Stateful.EvalPollSimExt
 import Layered.Stateful.EvalPollSimSubst
 import Layered.Stateful.EvalPollSimChecker
 import Layered.Stateful.EvalPollSimIndHelpers
+import Layered.Stateful.EvalPollSimRel
 
 /-! # Step 3 false-poll simulations: the four polling `Checker.telescope` instances
 
@@ -135,23 +137,20 @@ private theorem ctor_fields_cb_false_poll_sim
     cases Result.ok_injective fin
     exact ⟨rfl, hwf2, hck1en ▸ hfr2, hck1en ▸ hrec2⟩
 
-theorem checker_telescope_ctor_fields_false_poll_sim
-    {own : Option InputId} {used : Cursor pureSignature}
-    {ck ck₀ ck' : check.Checker} {e : U32} {cl : inductive.ctor_fields.closure_1}
+theorem checker_telescope_ctor_fields_false_poll_sim_gen
+    {own : Option InputId} {q rest : Cursor pureSignature}
+    {ck ck' : check.Checker} {e : U32} {cl : inductive.ctor_fields.closure_1}
     {res : core.result.Result (alloc.vec.Vec U32 × U32) (error_ast.Error error.Diagnostic)}
-    (hwf : EvalTransferWF ck.en) (heq : CheckerEqModToken ck ck₀)
-    (hleg : AllReplies (LegalReply pureClosures own) used)
+    (tok₀ : limits.CancelToken) (hwf : EvalTransferWF ck.en)
+    (hleg : AllReplies (LegalReply pureClosures own) q)
+    (hfalse : ∀ used, q = used ++ rest → AllFalsePolls used)
     (hrun : (Leap.Host.Twin.Body.Kernel.check.Checker.telescope.i317632985.LeapRefinement.Host.Twin.Bodies.L025_0 ck e cl).eval
-      (Leap.Host.Twin.Body.Kernel.check.Checker.telescope.i317632985.LeapRefinement.Host.Twin.Bodies.L025_0 ck e cl).entry used =
-      .ok ((res, ck'), []))
-    (hfalse : AllFalsePolls used) :
-    CheckerFalsePollPost ck ck' res
-      (check.Checker.telescope
+      (Leap.Host.Twin.Body.Kernel.check.Checker.telescope.i317632985.LeapRefinement.Host.Twin.Bodies.L025_0 ck e cl).entry q =
+      .ok ((res, ck'), rest)) :
+    check.Checker.telescope
         inductive.ctor_fields.closure_1.Insts.CoreOpsFunctionFnMutTupleMut1CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic
-        ck₀ e cl) := by
-  let tok₀ := ck₀.en.budget.cancel
-  have hck0 : ck₀ = withTokenChecker tok₀ ck := checkerEqModToken_eq_withToken heq
-  rw [hck0]
+        (withTokenChecker tok₀ ck) e cl = .ok (res, withTokenChecker tok₀ ck') ∧
+      EvalTransferWF ck'.en ∧ EngineStepFrame ck.en ck'.en ∧ (RecordedModeOK ck.en → RecordedModeOK ck'.en) := by
   unfold check.Checker.telescope
   rw [Twin.Body.Kernel.check.Checker.telescope.i317632985.LeapRefinement.Host.Twin.Bodies.L025_0.eq_body] at hrun
   rw [Twin.Body.Kernel.check.Checker.telescope_loop.i966891757.LeapRefinement.Host.Twin.Bodies.L025_0.eq_body] at hrun
@@ -168,10 +167,9 @@ theorem checker_telescope_ctor_fields_false_poll_sim
          Result.ok (out.1, withTokenChecker tok₀ out.2) ∧
        EvalTransferWF out.2.en ∧ EngineStepFrame p.1.en out.2.en ∧
        (RecordedModeOK p.1.en → RecordedModeOK out.2.en))
-  have hmain := (Body.mutual_spec (spec := spec) _ ?_ () (ck, cl, alloc.vec.Vec.new U32, e) used (res, ck') List.nil hrun).2
-    hwf hleg (allFalsePolls_of_nil hfalse)
-  · exact ⟨⟨withTokenChecker tok₀ ck', hmain.1, checkerEqModToken_withToken_right ck' tok₀⟩,
-      hmain.2.1, hmain.2.2.1, hmain.2.2.2⟩
+  have hmain := (Body.mutual_spec (spec := spec) _ ?_ () (ck, cl, alloc.vec.Vec.new U32, e) q (res, ck') rest hrun).2
+    hwf hleg hfalse
+  · exact hmain
   intro _ ⟨c0, nxt0, vals0, body0⟩ calls ih start value finish run
   have consumed := fun j x q w mid c => (ih j x q w mid c).1
   refine ⟨member_prefix consumed _ _ run, ?_⟩
@@ -245,6 +243,154 @@ theorem checker_telescope_ctor_fields_false_poll_sim
         obtain ⟨ihSrc, hwf3, hfr3, hrec3⟩ :=
           (ih () (c1, nxt1, vals1, b) mid2 (resV, ckV) finish (MBody.evalWith_call_ok run)).2
             hwf2 hleg3 hfalse3
+        exact ⟨ihSrc, hwf3, (hfr1.trans hfr2).trans hfr3, fun h => hrec3 (hrec2 h)⟩
+  | _ =>
+    dsimp only at run ⊢
+    obtain ⟨⟨restE, t1⟩, mid1, sRun, run⟩ := bind_body_ok run
+    obtain ⟨hsSrc, ht1, hu1, hpre1⟩ := terms_subst_many_flat_src (TermsFlatWF.of_evalTransferWF hwf0) hleg1 sRun
+    have fin := (MBody.evalWith_lift_ok run).1
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
+    erw [hsSrc, bind_ok]
+    simp only [Aeneas.Std.uncurry_apply_pair]
+    exact ⟨rfl, evalTransferWF_withTerms_ck hwf0 ht1 hu1, stepFrame_withTerms hpre1, id⟩
+
+theorem checker_telescope_ctor_fields_false_poll_sim
+    {own : Option InputId} {used : Cursor pureSignature}
+    {ck ck₀ ck' : check.Checker} {e : U32} {cl : inductive.ctor_fields.closure_1}
+    {res : core.result.Result (alloc.vec.Vec U32 × U32) (error_ast.Error error.Diagnostic)}
+    (hwf : EvalTransferWF ck.en) (heq : CheckerEqModToken ck ck₀)
+    (hleg : AllReplies (LegalReply pureClosures own) used)
+    (hrun : (Leap.Host.Twin.Body.Kernel.check.Checker.telescope.i317632985.LeapRefinement.Host.Twin.Bodies.L025_0 ck e cl).eval
+      (Leap.Host.Twin.Body.Kernel.check.Checker.telescope.i317632985.LeapRefinement.Host.Twin.Bodies.L025_0 ck e cl).entry used =
+      .ok ((res, ck'), []))
+    (hfalse : AllFalsePolls used) :
+    CheckerFalsePollPost ck ck' res
+      (check.Checker.telescope
+        inductive.ctor_fields.closure_1.Insts.CoreOpsFunctionFnMutTupleMut1CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic
+        ck₀ e cl) := by
+  let tok₀ := ck₀.en.budget.cancel
+  have hck0 : ck₀ = withTokenChecker tok₀ ck := checkerEqModToken_eq_withToken heq
+  rw [hck0]
+  have hmain := checker_telescope_ctor_fields_false_poll_sim_gen tok₀ hwf hleg (allFalsePolls_of_nil hfalse) hrun
+  exact ⟨⟨withTokenChecker tok₀ ck', hmain.1, checkerEqModToken_withToken_right ck' tok₀⟩,
+    hmain.2.1, hmain.2.2.1, hmain.2.2.2⟩
+
+/-- The parameter callback of `ctor_fields` reads a parameter and hands back the checker it is given. -/
+private theorem ctor_fields_params_cb_tok (tok₀ : limits.CancelToken) {cl : inductive.ctor_fields.closure}
+    {ck : check.Checker} {i : Usize} {a b : U32}
+    {x : core.result.Result (Option U32) (error_ast.Error error.Diagnostic) × check.Checker ×
+      inductive.ctor_fields.closure}
+    (h : inductive.ctor_fields.closure.Insts.CoreOpsFunctionFnMutTupleMut2CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic.call_mut
+      cl (ck, i, a, b) = .ok x) :
+    inductive.ctor_fields.closure.Insts.CoreOpsFunctionFnMutTupleMut2CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic.call_mut
+      cl (withTokenChecker tok₀ ck, i, a, b) = .ok (x.1, withTokenChecker tok₀ x.2.1, x.2.2) ∧ x.2.1 = ck := by
+  unfold inductive.ctor_fields.closure.Insts.CoreOpsFunctionFnMutTupleMut2CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic.call_mut at h ⊢
+  obtain ⟨o, ho, h⟩ := bind_eq_ok h
+  obtain ⟨o1, ho1, h⟩ := bind_eq_ok h
+  cases Result.ok_injective h
+  exact ⟨bind_ok_of ho (bind_ok_of ho1 rfl), rfl⟩
+
+/-- The parameter telescope of `ctor_fields` (`inductive.rs`) reads the parameters it is given. -/
+theorem checker_telescope_ctor_fields_params_false_poll_sim_gen
+    {own : Option InputId} {q rest : Cursor pureSignature}
+    {ck ck' : check.Checker} {e : U32} {cl : inductive.ctor_fields.closure}
+    {res : core.result.Result (alloc.vec.Vec U32 × U32) (error_ast.Error error.Diagnostic)}
+    (tok₀ : limits.CancelToken) (hwf : EvalTransferWF ck.en)
+    (hleg : AllReplies (LegalReply pureClosures own) q)
+    (hrun : (Leap.Host.Twin.Body.Kernel.check.Checker.telescope.i510824874.LeapRefinement.Host.Twin.Bodies.L025_0 ck e cl).eval
+      (Leap.Host.Twin.Body.Kernel.check.Checker.telescope.i510824874.LeapRefinement.Host.Twin.Bodies.L025_0 ck e cl).entry q =
+      .ok ((res, ck'), rest)) :
+    check.Checker.telescope
+        inductive.ctor_fields.closure.Insts.CoreOpsFunctionFnMutTupleMut2CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic
+        (withTokenChecker tok₀ ck) e cl = .ok (res, withTokenChecker tok₀ ck') ∧
+      EvalTransferWF ck'.en ∧ EngineStepFrame ck.en ck'.en ∧ (RecordedModeOK ck.en → RecordedModeOK ck'.en) := by
+  unfold check.Checker.telescope
+  rw [Twin.Body.Kernel.check.Checker.telescope.i510824874.LeapRefinement.Host.Twin.Bodies.L025_0.eq_body] at hrun
+  rw [Twin.Body.Kernel.check.Checker.telescope_loop.i1542448158.LeapRefinement.Host.Twin.Bodies.L025_0.eq_body] at hrun
+  let inst := inductive.ctor_fields.closure.Insts.CoreOpsFunctionFnMutTupleMut2CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic
+  let spec (_ : Unit) (p : check.Checker × inductive.ctor_fields.closure × alloc.vec.Vec U32 × U32)
+      (start : Cursor pureSignature)
+      (out : core.result.Result (alloc.vec.Vec U32 × U32) (error_ast.Error error.Diagnostic) × check.Checker)
+      (finish : Cursor pureSignature) :=
+    EvalTransferWF p.1.en →
+      AllReplies (LegalReply pureClosures own) start →
+      check.Checker.telescope_loop inst (withTokenChecker tok₀ p.1) p.2.1 p.2.2.1 p.2.2.2 =
+        Result.ok (out.1, withTokenChecker tok₀ out.2) ∧
+      EvalTransferWF out.2.en ∧ EngineStepFrame p.1.en out.2.en ∧
+      (RecordedModeOK p.1.en → RecordedModeOK out.2.en)
+  have hmain := Body.mutual_spec (spec := spec) _ ?_ () (ck, cl, alloc.vec.Vec.new U32, e) q (res, ck') rest hrun
+    hwf hleg
+  · exact hmain
+  intro _ ⟨c0, nxt0, vals0, body0⟩ calls ih start value finish run
+  rcases value with ⟨resV, ckV⟩
+  intro hwf0 hleg0
+  dsimp only at run ⊢
+  rw [check.Checker.telescope_loop.eq_def]
+  obtain ⟨sc, hsc, run⟩ := bind_lift_ok run
+  change Result.ok c0.en.t.scope = Result.ok sc at hsc; cases Result.ok_injective hsc
+  obtain ⟨nv, mid0, vRun, run⟩ := bind_body_ok run
+  obtain ⟨u0, pre0⟩ := body_prefix _ _ vRun
+  have hv := scope_backend.Storage.view_node_src hwf0.storeWF.packed hwf0.storeWF.extra hleg0 vRun
+  have hleg1 := allReplies_suffix (pre0 ▸ hleg0)
+  erw [show term.Terms.Insts.CoreOpsDerefDerefStorage.deref c0.en.t = Result.ok c0.en.t.scope from rfl, bind_ok,
+    hv, bind_ok]
+  cases nv with
+  | Pi a b =>
+    dsimp only at run ⊢
+    obtain ⟨⟨dom, t1⟩, mid1, sRun, run⟩ := bind_body_ok run
+    obtain ⟨u1, pre1⟩ := body_prefix _ _ sRun
+    obtain ⟨hsSrc, ht1, hu1, hpre1⟩ := terms_subst_many_flat_src (TermsFlatWF.of_evalTransferWF hwf0) hleg1 sRun
+    have hleg2 := allReplies_suffix (pre1 ▸ hleg1)
+    have hwf1 : EvalTransferWF { c0.en with t := t1 } := evalTransferWF_withTerms_ck hwf0 ht1 hu1
+    have hfr1 : EngineStepFrame c0.en { c0.en with t := t1 } := stepFrame_withTerms hpre1
+    erw [hsSrc, bind_ok]
+    simp only [Aeneas.Std.uncurry_apply_pair]
+    obtain ⟨cbOut, mid2, cbWrap, run⟩ := MBody.evalWith_bind_ok run
+    rcases cbOut with ⟨⟨r1, c1⟩, nxt1⟩
+    have hcb := MBody.evalWith_lift_ok cbWrap
+    have hmid2 : mid2 = mid1 := hcb.2
+    subst hmid2
+    obtain ⟨x, hx, hcb'⟩ := bind_eq_ok hcb.1
+    obtain ⟨hcbSrc, hsame⟩ := ctor_fields_params_cb_tok tok₀ hx
+    rcases x with ⟨rx, cx, nx⟩
+    obtain ⟨hl, h3⟩ := Prod.mk.inj (Result.ok_injective hcb')
+    obtain ⟨h1, h2⟩ := Prod.mk.inj hl
+    dsimp only at h1 h2 h3
+    subst rx cx nx
+    dsimp only at hsame
+    subst hsame
+    have hwf2 := hwf1
+    have hfr2 : EngineStepFrame { c0.en with t := t1 } { c0.en with t := t1 } := EngineStepFrame.refl _
+    have hrec2 : RecordedModeOK { c0.en with t := t1 } → RecordedModeOK { c0.en with t := t1 } := id
+    have hleg3 := hleg2
+    change Aeneas.Std.bind (Aeneas.Std.bind
+      (inductive.ctor_fields.closure.Insts.CoreOpsFunctionFnMutTupleMut2CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic.call_mut _ _) _) _ = _ ∧ _
+    erw [hcbSrc, bind_ok, bind_ok]
+    simp only [Aeneas.Std.uncurry_apply_pair]
+    cases r1 with
+    | Err e1 =>
+      have fin := (MBody.evalWith_lift_ok run).1
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
+      exact ⟨rfl, hwf2, hfr1.trans hfr2, hrec2⟩
+    | Ok opt =>
+      cases opt with
+      | none =>
+        dsimp only at run ⊢
+        obtain ⟨⟨restE, t2⟩, mid3, s2Run, run⟩ := bind_body_ok run
+        obtain ⟨hs2Src, ht2, hu2, hpre2⟩ := terms_subst_many_flat_src (TermsFlatWF.of_evalTransferWF hwf2) hleg3 s2Run
+        have fin := (MBody.evalWith_lift_ok run).1
+        obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
+        erw [hs2Src, bind_ok]
+        simp only [Aeneas.Std.uncurry_apply_pair]
+        exact ⟨rfl, evalTransferWF_withTerms_ck (en := { c0.en with t := t1 }) hwf2 ht2 hu2,
+          (hfr1.trans hfr2).trans (stepFrame_withTerms hpre2), hrec2⟩
+      | some v =>
+        dsimp only at run ⊢
+        obtain ⟨vals1, hvals1, run⟩ := bind_lift_ok run
+        rw [hvals1, bind_ok]
+        obtain ⟨ihSrc, hwf3, hfr3, hrec3⟩ :=
+          ih () ({ c0 with en := { c0.en with t := t1 } }, nxt1, vals1, b) mid2 (resV, ckV) finish (MBody.evalWith_call_ok run)
+            hwf2 hleg3
         exact ⟨ihSrc, hwf3, (hfr1.trans hfr2).trans hfr3, fun h => hrec3 (hrec2 h)⟩
   | _ =>
     dsimp only at run ⊢
@@ -589,23 +735,20 @@ private theorem minor_premise_cb_false_poll_sim
       cases Result.ok_injective fin
       exact ⟨rfl, hwf2, hck1en ▸ hfr2, hck1en ▸ hrec2⟩
 
-theorem checker_telescope_minor_premise_false_poll_sim
-    {own : Option InputId} {used : Cursor pureSignature}
-    {ck ck₀ ck' : check.Checker} {e : U32} {opened : inductive.minor_premise.closure}
+theorem checker_telescope_minor_premise_false_poll_sim_gen
+    {own : Option InputId} {q rest : Cursor pureSignature}
+    {ck ck' : check.Checker} {e : U32} {opened : inductive.minor_premise.closure}
     {res : core.result.Result (alloc.vec.Vec U32 × U32) (error_ast.Error error.Diagnostic)}
-    (hwf : EvalTransferWF ck.en) (heq : CheckerEqModToken ck ck₀)
-    (hleg : AllReplies (LegalReply pureClosures own) used)
+    (tok₀ : limits.CancelToken) (hwf : EvalTransferWF ck.en)
+    (hleg : AllReplies (LegalReply pureClosures own) q)
+    (hfalse : ∀ used, q = used ++ rest → AllFalsePolls used)
     (hrun : (Leap.Host.Twin.Body.Kernel.check.Checker.telescope.i345717661.LeapRefinement.Host.Twin.Bodies.L025_0 ck e opened).eval
-      (Leap.Host.Twin.Body.Kernel.check.Checker.telescope.i345717661.LeapRefinement.Host.Twin.Bodies.L025_0 ck e opened).entry used =
-      .ok ((res, ck'), []))
-    (hfalse : AllFalsePolls used) :
-    CheckerFalsePollPost ck ck' res
-      (check.Checker.telescope
+      (Leap.Host.Twin.Body.Kernel.check.Checker.telescope.i345717661.LeapRefinement.Host.Twin.Bodies.L025_0 ck e opened).entry q =
+      .ok ((res, ck'), rest)) :
+    check.Checker.telescope
         inductive.minor_premise.closure.Insts.CoreOpsFunctionFnMutTupleMut2CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic
-        ck₀ e opened) := by
-  let tok₀ := ck₀.en.budget.cancel
-  have hck0 : ck₀ = withTokenChecker tok₀ ck := checkerEqModToken_eq_withToken heq
-  rw [hck0]
+        (withTokenChecker tok₀ ck) e opened = .ok (res, withTokenChecker tok₀ ck') ∧
+      EvalTransferWF ck'.en ∧ EngineStepFrame ck.en ck'.en ∧ (RecordedModeOK ck.en → RecordedModeOK ck'.en) := by
   unfold check.Checker.telescope
   rw [Twin.Body.Kernel.check.Checker.telescope.i345717661.LeapRefinement.Host.Twin.Bodies.L025_0.eq_body] at hrun
   rw [Twin.Body.Kernel.check.Checker.telescope_loop.i2093396745.LeapRefinement.Host.Twin.Bodies.L025_0.eq_body] at hrun
@@ -622,10 +765,9 @@ theorem checker_telescope_minor_premise_false_poll_sim
          Result.ok (out.1, withTokenChecker tok₀ out.2) ∧
        EvalTransferWF out.2.en ∧ EngineStepFrame p.1.en out.2.en ∧
        (RecordedModeOK p.1.en → RecordedModeOK out.2.en))
-  have hmain := (Body.mutual_spec (spec := spec) _ ?_ () (ck, opened, alloc.vec.Vec.new U32, e) used (res, ck') List.nil hrun).2
-    hwf hleg (allFalsePolls_of_nil hfalse)
-  · exact ⟨⟨withTokenChecker tok₀ ck', hmain.1, checkerEqModToken_withToken_right ck' tok₀⟩,
-      hmain.2.1, hmain.2.2.1, hmain.2.2.2⟩
+  have hmain := (Body.mutual_spec (spec := spec) _ ?_ () (ck, opened, alloc.vec.Vec.new U32, e) q (res, ck') rest hrun).2
+    hwf hleg hfalse
+  · exact hmain
   intro _ ⟨c0, nxt0, vals0, body0⟩ calls ih start value finish run
   have consumed := fun j x q w mid c => (ih j x q w mid c).1
   refine ⟨member_prefix consumed _ _ run, ?_⟩
@@ -708,6 +850,27 @@ theorem checker_telescope_minor_premise_false_poll_sim
     erw [hsSrc, bind_ok]
     simp only [Aeneas.Std.uncurry_apply_pair]
     exact ⟨rfl, evalTransferWF_withTerms_ck hwf0 ht1 hu1, stepFrame_withTerms hpre1, id⟩
+
+theorem checker_telescope_minor_premise_false_poll_sim
+    {own : Option InputId} {used : Cursor pureSignature}
+    {ck ck₀ ck' : check.Checker} {e : U32} {opened : inductive.minor_premise.closure}
+    {res : core.result.Result (alloc.vec.Vec U32 × U32) (error_ast.Error error.Diagnostic)}
+    (hwf : EvalTransferWF ck.en) (heq : CheckerEqModToken ck ck₀)
+    (hleg : AllReplies (LegalReply pureClosures own) used)
+    (hrun : (Leap.Host.Twin.Body.Kernel.check.Checker.telescope.i345717661.LeapRefinement.Host.Twin.Bodies.L025_0 ck e opened).eval
+      (Leap.Host.Twin.Body.Kernel.check.Checker.telescope.i345717661.LeapRefinement.Host.Twin.Bodies.L025_0 ck e opened).entry used =
+      .ok ((res, ck'), []))
+    (hfalse : AllFalsePolls used) :
+    CheckerFalsePollPost ck ck' res
+      (check.Checker.telescope
+        inductive.minor_premise.closure.Insts.CoreOpsFunctionFnMutTupleMut2CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic
+        ck₀ e opened) := by
+  let tok₀ := ck₀.en.budget.cancel
+  have hck0 : ck₀ = withTokenChecker tok₀ ck := checkerEqModToken_eq_withToken heq
+  rw [hck0]
+  have hmain := checker_telescope_minor_premise_false_poll_sim_gen tok₀ hwf hleg (allFalsePolls_of_nil hfalse) hrun
+  exact ⟨⟨withTokenChecker tok₀ ck', hmain.1, checkerEqModToken_withToken_right ck' tok₀⟩,
+    hmain.2.1, hmain.2.2.1, hmain.2.2.2⟩
 
 /-! ### 4. Specialized polling telescope 4: `check_ctor` (`inductive.rs:1547`) -/
 
@@ -1970,5 +2133,425 @@ theorem checker_telescope_check_ctor_false_poll_sim
   rw [hck0]
   have hsim := checker_telescope_check_ctor_false_poll_sim_gen tok₀ hwf hleg (allFalsePolls_of_nil hfalse) hrun
   exact ⟨⟨withTokenChecker tok₀ ck', hsim.1, checkerEqModToken_withToken_right ck' tok₀⟩, hsim.2⟩
+
+/-! ### Quiet binder telescopes of `recursor_rules_preserve_types` and `whnf_fields` -/
+
+/-- The binder callback of `recursor_rules_preserve_types` binds the leading binders as locals. -/
+private theorem recursor_rules_cb_false_poll_sim
+    {own : Option InputId} {q rest : Cursor pureSignature}
+    {cl cl' : inductive.recursor_rules_preserve_types.closure}
+    {ck ck' : check.Checker} {idx : Usize} {a binder : U32}
+    {res : core.result.Result (Option U32) (error_ast.Error error.Diagnostic)}
+    (tok₀ : limits.CancelToken)
+    (hwf : EvalTransferWF ck.en)
+    (hleg : AllReplies (LegalReply pureClosures own) q)
+    (run : (Twin.Body.Kernel.inductive.recursor_rules_preserve_types.closure.Insts.CoreOpsFunctionFnMutTupleMut2CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic.call_mut
+      cl (ck, idx, a, binder)).eval
+      (Twin.Body.Kernel.inductive.recursor_rules_preserve_types.closure.Insts.CoreOpsFunctionFnMutTupleMut2CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic.call_mut
+      cl (ck, idx, a, binder)).entry q = Result.ok ((res, ck', cl'), rest)) :
+    inductive.recursor_rules_preserve_types.closure.Insts.CoreOpsFunctionFnMutTupleMut2CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic.call_mut
+      cl (withTokenChecker tok₀ ck, idx, a, binder) =
+        Result.ok (res, withTokenChecker tok₀ ck', cl') ∧
+      EvalTransferWF ck'.en ∧ EngineStepFrame ck.en ck'.en ∧
+      (RecordedModeOK ck.en → RecordedModeOK ck'.en) := by
+  rw [Twin.Body.Kernel.inductive.recursor_rules_preserve_types.closure.Insts.CoreOpsFunctionFnMutTupleMut2CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic.call_mut.eq_body] at run
+  rw [inductive.recursor_rules_preserve_types.closure.Insts.CoreOpsFunctionFnMutTupleMut2CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic.call_mut.eq_def]
+  dsimp only at run ⊢
+  conv => arg 1; lhs; change if idx < cl then _ else _
+  by_cases hlt : idx < cl
+  · rw [ite_eq_left hlt]
+    replace run := (body_dite_pos hlt).symm.trans run
+    obtain ⟨⟨i1, ck1⟩, mid, lRun, run⟩ := body_bind_ok run
+    obtain ⟨lSrc, hwf1, hfr1, hrec1⟩ := checker_local_flat_sim_gen tok₀ hwf hleg lRun
+    have fin := (body_lift_ok run).1
+    cases Result.ok_injective fin
+    rw [lSrc, bind_ok]
+    exact ⟨rfl, hwf1, hfr1, hrec1⟩
+  · rw [ite_eq_right hlt]
+    have fin := (body_lift_ok ((body_dite_neg hlt).symm.trans run)).1
+    cases Result.ok_injective fin
+    exact ⟨rfl, hwf, EngineStepFrame.refl _, id⟩
+
+/-- The leading-binder telescope of `recursor_rules_preserve_types` (`inductive.rs`) binds locals and never polls. -/
+theorem checker_telescope_recursor_rules_false_poll_sim_gen
+    {own : Option InputId} {q rest : Cursor pureSignature}
+    {ck ck' : check.Checker} {e : U32} {cl : inductive.recursor_rules_preserve_types.closure}
+    {res : core.result.Result (alloc.vec.Vec U32 × U32) (error_ast.Error error.Diagnostic)}
+    (tok₀ : limits.CancelToken) (hwf : EvalTransferWF ck.en)
+    (hleg : AllReplies (LegalReply pureClosures own) q)
+    (hrun : (Leap.Host.Twin.Body.Kernel.check.Checker.telescope.i1542469857.LeapRefinement.Host.Twin.Bodies.L029_0 ck e cl).eval
+      (Leap.Host.Twin.Body.Kernel.check.Checker.telescope.i1542469857.LeapRefinement.Host.Twin.Bodies.L029_0 ck e cl).entry q =
+      .ok ((res, ck'), rest)) :
+    check.Checker.telescope
+        inductive.recursor_rules_preserve_types.closure.Insts.CoreOpsFunctionFnMutTupleMut2CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic
+        (withTokenChecker tok₀ ck) e cl = .ok (res, withTokenChecker tok₀ ck') ∧
+      EvalTransferWF ck'.en ∧ EngineStepFrame ck.en ck'.en ∧ (RecordedModeOK ck.en → RecordedModeOK ck'.en) := by
+  unfold check.Checker.telescope
+  rw [Twin.Body.Kernel.check.Checker.telescope.i1542469857.LeapRefinement.Host.Twin.Bodies.L029_0.eq_body] at hrun
+  rw [Twin.Body.Kernel.check.Checker.telescope_loop.i1964314269.LeapRefinement.Host.Twin.Bodies.L029_0.eq_body] at hrun
+  let inst := inductive.recursor_rules_preserve_types.closure.Insts.CoreOpsFunctionFnMutTupleMut2CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic
+  let spec (_ : Unit) (p : check.Checker × inductive.recursor_rules_preserve_types.closure × alloc.vec.Vec U32 × U32)
+      (start : Cursor pureSignature)
+      (out : core.result.Result (alloc.vec.Vec U32 × U32) (error_ast.Error error.Diagnostic) × check.Checker)
+      (finish : Cursor pureSignature) :=
+    EvalTransferWF p.1.en →
+      AllReplies (LegalReply pureClosures own) start →
+      check.Checker.telescope_loop inst (withTokenChecker tok₀ p.1) p.2.1 p.2.2.1 p.2.2.2 =
+        Result.ok (out.1, withTokenChecker tok₀ out.2) ∧
+      EvalTransferWF out.2.en ∧ EngineStepFrame p.1.en out.2.en ∧
+      (RecordedModeOK p.1.en → RecordedModeOK out.2.en)
+  have hmain := Body.mutual_spec (spec := spec) _ ?_ () (ck, cl, alloc.vec.Vec.new U32, e) q (res, ck') rest hrun
+    hwf hleg
+  · exact hmain
+  intro _ ⟨c0, nxt0, vals0, body0⟩ calls ih start value finish run
+  rcases value with ⟨resV, ckV⟩
+  intro hwf0 hleg0
+  dsimp only at run ⊢
+  rw [check.Checker.telescope_loop.eq_def]
+  obtain ⟨sc, hsc, run⟩ := bind_lift_ok run
+  change Result.ok c0.en.t.scope = Result.ok sc at hsc; cases Result.ok_injective hsc
+  obtain ⟨nv, mid0, vRun, run⟩ := bind_body_ok run
+  obtain ⟨u0, pre0⟩ := body_prefix _ _ vRun
+  have hv := scope_backend.Storage.view_node_src hwf0.storeWF.packed hwf0.storeWF.extra hleg0 vRun
+  have hleg1 := allReplies_suffix (pre0 ▸ hleg0)
+  erw [show term.Terms.Insts.CoreOpsDerefDerefStorage.deref c0.en.t = Result.ok c0.en.t.scope from rfl, bind_ok,
+    hv, bind_ok]
+  cases nv with
+  | Pi a b =>
+    dsimp only at run ⊢
+    obtain ⟨⟨dom, t1⟩, mid1, sRun, run⟩ := bind_body_ok run
+    obtain ⟨u1, pre1⟩ := body_prefix _ _ sRun
+    obtain ⟨hsSrc, ht1, hu1, hpre1⟩ := terms_subst_many_flat_src (TermsFlatWF.of_evalTransferWF hwf0) hleg1 sRun
+    have hleg2 := allReplies_suffix (pre1 ▸ hleg1)
+    have hwf1 : EvalTransferWF { c0.en with t := t1 } := evalTransferWF_withTerms_ck hwf0 ht1 hu1
+    have hfr1 : EngineStepFrame c0.en { c0.en with t := t1 } := stepFrame_withTerms hpre1
+    erw [hsSrc, bind_ok]
+    simp only [Aeneas.Std.uncurry_apply_pair]
+    obtain ⟨cbOut, mid2, cbWrap, run⟩ := MBody.evalWith_bind_ok run
+    rcases cbOut with ⟨⟨r1, c1⟩, nxt1⟩
+    obtain ⟨cbOut', mid2', cbRun, cbFin⟩ := bind_body_ok cbWrap
+    rcases cbOut' with ⟨r1', c1', nxt1'⟩
+    have hcbFin := MBody.evalWith_lift_ok cbFin
+    have hmid2 : mid2' = mid2 := hcbFin.2.symm
+    subst mid2'
+    have hcbEq := (Result.ok_injective hcbFin.1).symm
+    obtain ⟨hcb1, rfl⟩ := Prod.mk.inj hcbEq
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj hcb1
+    obtain ⟨u2, pre2⟩ := body_prefix _ _ cbRun
+    obtain ⟨hcbSrc, hwf2, hfr2, hrec2⟩ :=
+      recursor_rules_cb_false_poll_sim tok₀ hwf1 hleg2 cbRun
+    have hleg3 := allReplies_suffix (pre2 ▸ hleg2)
+    change Aeneas.Std.bind (Aeneas.Std.bind
+      (inductive.recursor_rules_preserve_types.closure.Insts.CoreOpsFunctionFnMutTupleMut2CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic.call_mut _ _) _) _ = _ ∧ _
+    erw [hcbSrc, bind_ok, bind_ok]
+    simp only [Aeneas.Std.uncurry_apply_pair]
+    cases r1 with
+    | Err e1 =>
+      have fin := (MBody.evalWith_lift_ok run).1
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
+      exact ⟨rfl, hwf2, hfr1.trans hfr2, hrec2⟩
+    | Ok opt =>
+      cases opt with
+      | none =>
+        dsimp only at run ⊢
+        obtain ⟨⟨restE, t2⟩, mid3, s2Run, run⟩ := bind_body_ok run
+        obtain ⟨hs2Src, ht2, hu2, hpre2⟩ := terms_subst_many_flat_src (TermsFlatWF.of_evalTransferWF hwf2) hleg3 s2Run
+        have fin := (MBody.evalWith_lift_ok run).1
+        obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
+        erw [hs2Src, bind_ok]
+        simp only [Aeneas.Std.uncurry_apply_pair]
+        exact ⟨rfl, evalTransferWF_withTerms_ck hwf2 ht2 hu2,
+          (hfr1.trans hfr2).trans (stepFrame_withTerms hpre2), hrec2⟩
+      | some v =>
+        dsimp only at run ⊢
+        obtain ⟨vals1, hvals1, run⟩ := bind_lift_ok run
+        rw [hvals1, bind_ok]
+        obtain ⟨ihSrc, hwf3, hfr3, hrec3⟩ :=
+          ih () (c1, nxt1, vals1, b) mid2 (resV, ckV) finish (MBody.evalWith_call_ok run)
+            hwf2 hleg3
+        exact ⟨ihSrc, hwf3, (hfr1.trans hfr2).trans hfr3, fun h => hrec3 (hrec2 h)⟩
+  | _ =>
+    dsimp only at run ⊢
+    obtain ⟨⟨restE, t1⟩, mid1, sRun, run⟩ := bind_body_ok run
+    obtain ⟨hsSrc, ht1, hu1, hpre1⟩ := terms_subst_many_flat_src (TermsFlatWF.of_evalTransferWF hwf0) hleg1 sRun
+    have fin := (MBody.evalWith_lift_ok run).1
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
+    erw [hsSrc, bind_ok]
+    simp only [Aeneas.Std.uncurry_apply_pair]
+    exact ⟨rfl, evalTransferWF_withTerms_ck hwf0 ht1 hu1, stepFrame_withTerms hpre1, id⟩
+
+/-- The field callback of `whnf_fields` strips the annotation and binds the field as a local. -/
+private theorem whnf_fields_cb_false_poll_sim
+    {own : Option InputId} {q rest : Cursor pureSignature}
+    {cl cl' : inductive.whnf_fields.closure}
+    {ck ck' : check.Checker} {idx : Usize} {a binder : U32}
+    {res : core.result.Result (Option U32) (error_ast.Error error.Diagnostic)}
+    (tok₀ : limits.CancelToken)
+    (hwf : EvalTransferWF ck.en)
+    (hleg : AllReplies (LegalReply pureClosures own) q)
+    (run : (Twin.Body.Kernel.inductive.whnf_fields.closure.Insts.CoreOpsFunctionFnMutTupleMut1CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic.call_mut
+      cl (ck, idx, a, binder)).eval
+      (Twin.Body.Kernel.inductive.whnf_fields.closure.Insts.CoreOpsFunctionFnMutTupleMut1CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic.call_mut
+      cl (ck, idx, a, binder)).entry q = Result.ok ((res, ck', cl'), rest)) :
+    inductive.whnf_fields.closure.Insts.CoreOpsFunctionFnMutTupleMut1CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic.call_mut
+      cl (withTokenChecker tok₀ ck, idx, a, binder) =
+        Result.ok (res, withTokenChecker tok₀ ck', cl') ∧
+      EvalTransferWF ck'.en ∧ EngineStepFrame ck.en ck'.en ∧
+      (RecordedModeOK ck.en → RecordedModeOK ck'.en) := by
+  rw [Twin.Body.Kernel.inductive.whnf_fields.closure.Insts.CoreOpsFunctionFnMutTupleMut1CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic.call_mut.eq_body] at run
+  unfold inductive.whnf_fields.closure.Insts.CoreOpsFunctionFnMutTupleMut1CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic.call_mut
+  obtain ⟨⟨a1, ck1⟩, mid1, uRun, run⟩ := body_bind_ok run
+  obtain ⟨u1, pre1⟩ := body_prefix _ _ uRun
+  obtain ⟨huSrc, hck1en⟩ := inductive_unannotated_flat_src hwf hleg uRun
+  have huTok := (inductive_unannotated_tok tok₀ ck ck1 a a1 huSrc).1
+  obtain ⟨⟨i1, ck2⟩, mid2, lRun, run⟩ := body_bind_ok run
+  have hleg1 := allReplies_suffix (pre1 ▸ hleg)
+  obtain ⟨lSrc, hwf2, hfr2, hrec2⟩ := checker_local_flat_sim_gen tok₀ (hck1en.symm ▸ hwf) hleg1 lRun
+  have fin := (body_lift_ok run).1
+  change Aeneas.Std.bind (inductive.unannotated (withTokenChecker tok₀ ck) a) _ = _ ∧ _
+  rw [huTok, bind_ok]
+  simp only [Aeneas.Std.uncurry_apply_pair]
+  rw [lSrc, bind_ok]
+  cases Result.ok_injective fin
+  exact ⟨rfl, hwf2, hck1en ▸ hfr2, hck1en ▸ hrec2⟩
+
+/-- The field telescope of `whnf_fields` (`inductive.rs`) binds locals and never polls. -/
+theorem checker_telescope_whnf_fields_false_poll_sim_gen
+    {own : Option InputId} {q rest : Cursor pureSignature}
+    {ck ck' : check.Checker} {e : U32} {cl : inductive.whnf_fields.closure}
+    {res : core.result.Result (alloc.vec.Vec U32 × U32) (error_ast.Error error.Diagnostic)}
+    (tok₀ : limits.CancelToken) (hwf : EvalTransferWF ck.en)
+    (hleg : AllReplies (LegalReply pureClosures own) q)
+    (hrun : (Leap.Host.Twin.Body.Kernel.check.Checker.telescope.i2205706723.LeapRefinement.Host.Twin.Bodies.L025_0 ck e cl).eval
+      (Leap.Host.Twin.Body.Kernel.check.Checker.telescope.i2205706723.LeapRefinement.Host.Twin.Bodies.L025_0 ck e cl).entry q =
+      .ok ((res, ck'), rest)) :
+    check.Checker.telescope
+        inductive.whnf_fields.closure.Insts.CoreOpsFunctionFnMutTupleMut1CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic
+        (withTokenChecker tok₀ ck) e cl = .ok (res, withTokenChecker tok₀ ck') ∧
+      EvalTransferWF ck'.en ∧ EngineStepFrame ck.en ck'.en ∧ (RecordedModeOK ck.en → RecordedModeOK ck'.en) := by
+  unfold check.Checker.telescope
+  rw [Twin.Body.Kernel.check.Checker.telescope.i2205706723.LeapRefinement.Host.Twin.Bodies.L025_0.eq_body] at hrun
+  rw [Twin.Body.Kernel.check.Checker.telescope_loop.i444183.LeapRefinement.Host.Twin.Bodies.L025_0.eq_body] at hrun
+  let inst := inductive.whnf_fields.closure.Insts.CoreOpsFunctionFnMutTupleMut1CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic
+  let spec (_ : Unit) (p : check.Checker × inductive.whnf_fields.closure × alloc.vec.Vec U32 × U32)
+      (start : Cursor pureSignature)
+      (out : core.result.Result (alloc.vec.Vec U32 × U32) (error_ast.Error error.Diagnostic) × check.Checker)
+      (finish : Cursor pureSignature) :=
+    EvalTransferWF p.1.en →
+      AllReplies (LegalReply pureClosures own) start →
+      check.Checker.telescope_loop inst (withTokenChecker tok₀ p.1) p.2.1 p.2.2.1 p.2.2.2 =
+        Result.ok (out.1, withTokenChecker tok₀ out.2) ∧
+      EvalTransferWF out.2.en ∧ EngineStepFrame p.1.en out.2.en ∧
+      (RecordedModeOK p.1.en → RecordedModeOK out.2.en)
+  have hmain := Body.mutual_spec (spec := spec) _ ?_ () (ck, cl, alloc.vec.Vec.new U32, e) q (res, ck') rest hrun
+    hwf hleg
+  · exact hmain
+  intro _ ⟨c0, nxt0, vals0, body0⟩ calls ih start value finish run
+  rcases value with ⟨resV, ckV⟩
+  intro hwf0 hleg0
+  dsimp only at run ⊢
+  rw [check.Checker.telescope_loop.eq_def]
+  obtain ⟨sc, hsc, run⟩ := bind_lift_ok run
+  change Result.ok c0.en.t.scope = Result.ok sc at hsc; cases Result.ok_injective hsc
+  obtain ⟨nv, mid0, vRun, run⟩ := bind_body_ok run
+  obtain ⟨u0, pre0⟩ := body_prefix _ _ vRun
+  have hv := scope_backend.Storage.view_node_src hwf0.storeWF.packed hwf0.storeWF.extra hleg0 vRun
+  have hleg1 := allReplies_suffix (pre0 ▸ hleg0)
+  erw [show term.Terms.Insts.CoreOpsDerefDerefStorage.deref c0.en.t = Result.ok c0.en.t.scope from rfl, bind_ok,
+    hv, bind_ok]
+  cases nv with
+  | Pi a b =>
+    dsimp only at run ⊢
+    obtain ⟨⟨dom, t1⟩, mid1, sRun, run⟩ := bind_body_ok run
+    obtain ⟨u1, pre1⟩ := body_prefix _ _ sRun
+    obtain ⟨hsSrc, ht1, hu1, hpre1⟩ := terms_subst_many_flat_src (TermsFlatWF.of_evalTransferWF hwf0) hleg1 sRun
+    have hleg2 := allReplies_suffix (pre1 ▸ hleg1)
+    have hwf1 : EvalTransferWF { c0.en with t := t1 } := evalTransferWF_withTerms_ck hwf0 ht1 hu1
+    have hfr1 : EngineStepFrame c0.en { c0.en with t := t1 } := stepFrame_withTerms hpre1
+    erw [hsSrc, bind_ok]
+    simp only [Aeneas.Std.uncurry_apply_pair]
+    obtain ⟨cbOut, mid2, cbWrap, run⟩ := MBody.evalWith_bind_ok run
+    rcases cbOut with ⟨⟨r1, c1⟩, nxt1⟩
+    obtain ⟨cbOut', mid2', cbRun, cbFin⟩ := bind_body_ok cbWrap
+    rcases cbOut' with ⟨r1', c1', nxt1'⟩
+    have hcbFin := MBody.evalWith_lift_ok cbFin
+    have hmid2 : mid2' = mid2 := hcbFin.2.symm
+    subst mid2'
+    have hcbEq := (Result.ok_injective hcbFin.1).symm
+    obtain ⟨hcb1, rfl⟩ := Prod.mk.inj hcbEq
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj hcb1
+    obtain ⟨u2, pre2⟩ := body_prefix _ _ cbRun
+    obtain ⟨hcbSrc, hwf2, hfr2, hrec2⟩ :=
+      whnf_fields_cb_false_poll_sim tok₀ hwf1 hleg2 cbRun
+    have hleg3 := allReplies_suffix (pre2 ▸ hleg2)
+    change Aeneas.Std.bind (Aeneas.Std.bind
+      (inductive.whnf_fields.closure.Insts.CoreOpsFunctionFnMutTupleMut1CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic.call_mut _ _) _) _ = _ ∧ _
+    erw [hcbSrc, bind_ok, bind_ok]
+    simp only [Aeneas.Std.uncurry_apply_pair]
+    cases r1 with
+    | Err e1 =>
+      have fin := (MBody.evalWith_lift_ok run).1
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
+      exact ⟨rfl, hwf2, hfr1.trans hfr2, hrec2⟩
+    | Ok opt =>
+      cases opt with
+      | none =>
+        dsimp only at run ⊢
+        obtain ⟨⟨restE, t2⟩, mid3, s2Run, run⟩ := bind_body_ok run
+        obtain ⟨hs2Src, ht2, hu2, hpre2⟩ := terms_subst_many_flat_src (TermsFlatWF.of_evalTransferWF hwf2) hleg3 s2Run
+        have fin := (MBody.evalWith_lift_ok run).1
+        obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
+        erw [hs2Src, bind_ok]
+        simp only [Aeneas.Std.uncurry_apply_pair]
+        exact ⟨rfl, evalTransferWF_withTerms_ck hwf2 ht2 hu2,
+          (hfr1.trans hfr2).trans (stepFrame_withTerms hpre2), hrec2⟩
+      | some v =>
+        dsimp only at run ⊢
+        obtain ⟨vals1, hvals1, run⟩ := bind_lift_ok run
+        rw [hvals1, bind_ok]
+        obtain ⟨ihSrc, hwf3, hfr3, hrec3⟩ :=
+          ih () (c1, nxt1, vals1, b) mid2 (resV, ckV) finish (MBody.evalWith_call_ok run)
+            hwf2 hleg3
+        exact ⟨ihSrc, hwf3, (hfr1.trans hfr2).trans hfr3, fun h => hrec3 (hrec2 h)⟩
+  | _ =>
+    dsimp only at run ⊢
+    obtain ⟨⟨restE, t1⟩, mid1, sRun, run⟩ := bind_body_ok run
+    obtain ⟨hsSrc, ht1, hu1, hpre1⟩ := terms_subst_many_flat_src (TermsFlatWF.of_evalTransferWF hwf0) hleg1 sRun
+    have fin := (MBody.evalWith_lift_ok run).1
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
+    erw [hsSrc, bind_ok]
+    simp only [Aeneas.Std.uncurry_apply_pair]
+    exact ⟨rfl, evalTransferWF_withTerms_ck hwf0 ht1 hu1, stepFrame_withTerms hpre1, id⟩
+
+/-! ### The argument telescope of `RecursorApp::check_rule` -/
+
+/-- The parameter callback of `RecursorApp::check_rule` reads an argument and hands back the checker it is given. -/
+private theorem check_rule_cb_tok (tok₀ : limits.CancelToken) {cl : inductive.RecursorApp.check_rule.closure}
+    {ck : check.Checker} {i : Usize} {a b : U32}
+    {x : core.result.Result (Option U32) (error_ast.Error error.Diagnostic) × inductive.RecursorApp.check_rule.closure ×
+      check.Checker}
+    (h : inductive.RecursorApp.check_rule.closure.Insts.CoreOpsFunctionFnMutTupleMut5CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic.call_mut
+      cl (ck, i, a, b) = .ok x) :
+    inductive.RecursorApp.check_rule.closure.Insts.CoreOpsFunctionFnMutTupleMut5CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic.call_mut
+      cl (withTokenChecker tok₀ ck, i, a, b) = .ok (x.1, x.2.1, withTokenChecker tok₀ x.2.2) ∧ x.2.2 = ck := by
+  rcases cl with ⟨args, n⟩
+  unfold inductive.RecursorApp.check_rule.closure.Insts.CoreOpsFunctionFnMutTupleMut5CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic.call_mut at h ⊢
+  obtain ⟨s1, hs1, h⟩ := bind_eq_ok h
+  obtain ⟨o, ho, h⟩ := bind_eq_ok h
+  obtain ⟨o1, ho1, h⟩ := bind_eq_ok h
+  cases Result.ok_injective h
+  exact ⟨bind_ok_of hs1 (bind_ok_of ho (bind_ok_of ho1 rfl)), rfl⟩
+
+/-- The parameter telescope of `RecursorApp::check_rule` (`inductive.rs`) reads the inductive's arguments it is given. -/
+theorem checker_telescope_check_rule_false_poll_sim_gen
+    {own : Option InputId} {q rest : Cursor pureSignature}
+    {ck ck' : check.Checker} {e : U32} {cl : inductive.RecursorApp.check_rule.closure}
+    {res : core.result.Result (alloc.vec.Vec U32 × U32) (error_ast.Error error.Diagnostic)}
+    (tok₀ : limits.CancelToken) (hwf : EvalTransferWF ck.en)
+    (hleg : AllReplies (LegalReply pureClosures own) q)
+    (hrun : (Leap.Host.Twin.Body.Kernel.check.Checker.telescope.i3487728966.LeapRefinement.Host.Twin.Bodies.L027_0 ck e cl).eval
+      (Leap.Host.Twin.Body.Kernel.check.Checker.telescope.i3487728966.LeapRefinement.Host.Twin.Bodies.L027_0 ck e cl).entry q =
+      .ok ((res, ck'), rest)) :
+    check.Checker.telescope
+        inductive.RecursorApp.check_rule.closure.Insts.CoreOpsFunctionFnMutTupleMut5CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic
+        (withTokenChecker tok₀ ck) e cl = .ok (res, withTokenChecker tok₀ ck') ∧
+      EvalTransferWF ck'.en ∧ EngineStepFrame ck.en ck'.en ∧ (RecordedModeOK ck.en → RecordedModeOK ck'.en) := by
+  unfold check.Checker.telescope
+  rw [Twin.Body.Kernel.check.Checker.telescope.i3487728966.LeapRefinement.Host.Twin.Bodies.L027_0.eq_body] at hrun
+  rw [Twin.Body.Kernel.check.Checker.telescope_loop.i2911446506.LeapRefinement.Host.Twin.Bodies.L027_0.eq_body] at hrun
+  let inst := inductive.RecursorApp.check_rule.closure.Insts.CoreOpsFunctionFnMutTupleMut5CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic
+  let spec (_ : Unit) (p : check.Checker × inductive.RecursorApp.check_rule.closure × alloc.vec.Vec U32 × U32)
+      (start : Cursor pureSignature)
+      (out : core.result.Result (alloc.vec.Vec U32 × U32) (error_ast.Error error.Diagnostic) × check.Checker)
+      (finish : Cursor pureSignature) :=
+    EvalTransferWF p.1.en →
+      AllReplies (LegalReply pureClosures own) start →
+      check.Checker.telescope_loop inst (withTokenChecker tok₀ p.1) p.2.1 p.2.2.1 p.2.2.2 =
+        Result.ok (out.1, withTokenChecker tok₀ out.2) ∧
+      EvalTransferWF out.2.en ∧ EngineStepFrame p.1.en out.2.en ∧
+      (RecordedModeOK p.1.en → RecordedModeOK out.2.en)
+  have hmain := Body.mutual_spec (spec := spec) _ ?_ () (ck, cl, alloc.vec.Vec.new U32, e) q (res, ck') rest hrun
+    hwf hleg
+  · exact hmain
+  intro _ ⟨c0, nxt0, vals0, body0⟩ calls ih start value finish run
+  rcases value with ⟨resV, ckV⟩
+  intro hwf0 hleg0
+  dsimp only at run ⊢
+  rw [check.Checker.telescope_loop.eq_def]
+  obtain ⟨sc, hsc, run⟩ := bind_lift_ok run
+  change Result.ok c0.en.t.scope = Result.ok sc at hsc; cases Result.ok_injective hsc
+  obtain ⟨nv, mid0, vRun, run⟩ := bind_body_ok run
+  obtain ⟨u0, pre0⟩ := body_prefix _ _ vRun
+  have hv := scope_backend.Storage.view_node_src hwf0.storeWF.packed hwf0.storeWF.extra hleg0 vRun
+  have hleg1 := allReplies_suffix (pre0 ▸ hleg0)
+  erw [show term.Terms.Insts.CoreOpsDerefDerefStorage.deref c0.en.t = Result.ok c0.en.t.scope from rfl, bind_ok,
+    hv, bind_ok]
+  cases nv with
+  | Pi a b =>
+    dsimp only at run ⊢
+    obtain ⟨⟨dom, t1⟩, mid1, sRun, run⟩ := bind_body_ok run
+    obtain ⟨u1, pre1⟩ := body_prefix _ _ sRun
+    obtain ⟨hsSrc, ht1, hu1, hpre1⟩ := terms_subst_many_flat_src (TermsFlatWF.of_evalTransferWF hwf0) hleg1 sRun
+    have hleg2 := allReplies_suffix (pre1 ▸ hleg1)
+    have hwf1 : EvalTransferWF { c0.en with t := t1 } := evalTransferWF_withTerms_ck hwf0 ht1 hu1
+    have hfr1 : EngineStepFrame c0.en { c0.en with t := t1 } := stepFrame_withTerms hpre1
+    erw [hsSrc, bind_ok]
+    simp only [Aeneas.Std.uncurry_apply_pair]
+    obtain ⟨cbOut, mid2, cbWrap, run⟩ := MBody.evalWith_bind_ok run
+    rcases cbOut with ⟨⟨r1, c1⟩, nxt1⟩
+    have hcb := MBody.evalWith_lift_ok cbWrap
+    have hmid2 : mid2 = mid1 := hcb.2
+    subst hmid2
+    obtain ⟨x, hx, hcb'⟩ := bind_eq_ok hcb.1
+    obtain ⟨hcbSrc, hsame⟩ := check_rule_cb_tok tok₀ hx
+    rcases x with ⟨rx, nx, cx⟩
+    obtain ⟨hl, h3⟩ := Prod.mk.inj (Result.ok_injective hcb')
+    obtain ⟨h1, h2⟩ := Prod.mk.inj hl
+    dsimp only at h1 h2 h3
+    subst rx cx nx
+    dsimp only at hsame
+    subst hsame
+    have hwf2 := hwf1
+    have hfr2 : EngineStepFrame { c0.en with t := t1 } { c0.en with t := t1 } := EngineStepFrame.refl _
+    have hrec2 : RecordedModeOK { c0.en with t := t1 } → RecordedModeOK { c0.en with t := t1 } := id
+    have hleg3 := hleg2
+    change Aeneas.Std.bind (Aeneas.Std.bind
+      (inductive.RecursorApp.check_rule.closure.Insts.CoreOpsFunctionFnMutTupleMut5CheckerUsizeU32U32ResultOptionU32ErrorDiagnostic.call_mut _ _) _) _ = _ ∧ _
+    erw [hcbSrc, bind_ok, bind_ok]
+    simp only [Aeneas.Std.uncurry_apply_pair]
+    cases r1 with
+    | Err e1 =>
+      have fin := (MBody.evalWith_lift_ok run).1
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
+      exact ⟨rfl, hwf2, hfr1.trans hfr2, hrec2⟩
+    | Ok opt =>
+      cases opt with
+      | none =>
+        dsimp only at run ⊢
+        obtain ⟨⟨restE, t2⟩, mid3, s2Run, run⟩ := bind_body_ok run
+        obtain ⟨hs2Src, ht2, hu2, hpre2⟩ := terms_subst_many_flat_src (TermsFlatWF.of_evalTransferWF hwf2) hleg3 s2Run
+        have fin := (MBody.evalWith_lift_ok run).1
+        obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
+        erw [hs2Src, bind_ok]
+        simp only [Aeneas.Std.uncurry_apply_pair]
+        exact ⟨rfl, evalTransferWF_withTerms_ck (en := { c0.en with t := t1 }) hwf2 ht2 hu2,
+          (hfr1.trans hfr2).trans (stepFrame_withTerms hpre2), hrec2⟩
+      | some v =>
+        dsimp only at run ⊢
+        obtain ⟨vals1, hvals1, run⟩ := bind_lift_ok run
+        rw [hvals1, bind_ok]
+        obtain ⟨ihSrc, hwf3, hfr3, hrec3⟩ :=
+          ih () ({ c0 with en := { c0.en with t := t1 } }, nxt1, vals1, b) mid2 (resV, ckV) finish (MBody.evalWith_call_ok run)
+            hwf2 hleg3
+        exact ⟨ihSrc, hwf3, (hfr1.trans hfr2).trans hfr3, fun h => hrec3 (hrec2 h)⟩
+  | _ =>
+    dsimp only at run ⊢
+    obtain ⟨⟨restE, t1⟩, mid1, sRun, run⟩ := bind_body_ok run
+    obtain ⟨hsSrc, ht1, hu1, hpre1⟩ := terms_subst_many_flat_src (TermsFlatWF.of_evalTransferWF hwf0) hleg1 sRun
+    have fin := (MBody.evalWith_lift_ok run).1
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
+    erw [hsSrc, bind_ok]
+    simp only [Aeneas.Std.uncurry_apply_pair]
+    exact ⟨rfl, evalTransferWF_withTerms_ck hwf0 ht1 hu1, stepFrame_withTerms hpre1, id⟩
 
 end Layered.Stateful.EvalPollSim

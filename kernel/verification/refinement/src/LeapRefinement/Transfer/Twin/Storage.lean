@@ -11,35 +11,10 @@ noncomputable section
 
 open Aeneas Aeneas.Std Result Kernel Leap.Refinement.Fixpoint Leap.Host Leap.Host.Occurrence Leap.Host.PureRun
 open Leap.Statement Leap.EndStatement Leap.Refinement.Terms
-open Leap.Host.Accessors (GetKind twinGet get_transfer)
+open Leap.Host.Accessors (GetKind twinGet get_transfer twinBaseIndex)
 open Leap.Host.Generated (PageRecordKind)
 
 namespace Leap.Host.Transfer
-
-/-- The twin's `Base::index` core at each kind `Base::get` is called at. -/
-noncomputable def twinBaseIndex : (g : GetKind) → storage.Base g.kind.Elem → Usize → Body pureSignature g.kind.Elem
-  | .PairArcStrU32 =>
-    Leap.Host.Twin.Body.Kernel.storage.Base.Insts.CoreOpsIndexIndexUsizeT.index.Prod_Arc_Str_U32_PairArcStrU32
-  | .PairNameKeyU32 =>
-    Leap.Host.Twin.Body.Kernel.storage.Base.Insts.CoreOpsIndexIndexUsizeT.index.Prod_NameKey_U32_PairNameKeyU32
-  | .PairU32ArcDecl =>
-    Leap.Host.Twin.Body.Kernel.storage.Base.Insts.CoreOpsIndexIndexUsizeT.index.Prod_U32_Arc_Decl_PairU32ArcDecl
-  | .PairU32ArcInstalled =>
-    Leap.Host.Twin.Body.Kernel.storage.Base.Insts.CoreOpsIndexIndexUsizeT.index.Prod_U32_Arc_Installed_PairU32ArcInstalled
-  | .PairU32ArcStr =>
-    Leap.Host.Twin.Body.Kernel.storage.Base.Insts.CoreOpsIndexIndexUsizeT.index.Prod_U32_Arc_Str_PairU32ArcStr
-  | .PairU32U32 =>
-    Leap.Host.Twin.Body.Kernel.storage.Base.Insts.CoreOpsIndexIndexUsizeT.index.Prod_U32_PairU32U32
-  | .PairU32VecU32 =>
-    Leap.Host.Twin.Body.Kernel.storage.Base.Insts.CoreOpsIndexIndexUsizeT.index.Prod_U32_Vec_PairU32VecU32
-  | .PairUnivU32 =>
-    Leap.Host.Twin.Body.Kernel.storage.Base.Insts.CoreOpsIndexIndexUsizeT.index.Prod_Univ_U32_PairUnivU32
-  | .U32 => Leap.Host.Twin.Body.Kernel.storage.Base.Insts.CoreOpsIndexIndexUsizeT.index.U32
-  | .ArcStr => Leap.Host.Twin.Body.Kernel.storage.Base.Insts.CoreOpsIndexIndexUsizeT.index.Arc_Str_ArcStr
-  | .VecU32 => Leap.Host.Twin.Body.Kernel.storage.Base.Insts.CoreOpsIndexIndexUsizeT.index.Vec_U32_VecU32
-  | .VecU64 => Leap.Host.Twin.Body.Kernel.storage.Base.Insts.CoreOpsIndexIndexUsizeT.index.Vec_U64_VecU64
-  | .OptionArcStr =>
-    Leap.Host.Twin.Body.Kernel.storage.Base.Insts.CoreOpsIndexIndexUsizeT.index.Option_Arc_Str_OptionArcStr
 
 /-- A returning pure run of `Base::index` on a cursor of legal replies reads what the source reads, for a well-formed
 flat base. -/

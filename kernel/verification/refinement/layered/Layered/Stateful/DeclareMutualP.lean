@@ -300,12 +300,12 @@ private theorem mutual_uninterpreted_src {s out : parse.Input} {e : U32}
       (Twin.Body.Kernel.parse.Input.check_uninterpreted_expr s e params scope reject).entry q =
         Result.ok ((r, out), rest)) :
     s.check_uninterpreted_expr e params scope reject = Result.ok (r, out) ∧
-      MutualReads out ∧ out.views = s.views := by
+      MutualReads out := by
   have source := parse.Input.check_uninterpreted_expr_src reads.terms reads.levels reads.names
     reads.nameMap reads.declMap reads.localMap reads.closures legal run
   have frame := check_uninterpreted_expr_install_core source
   have views := frame.2.2.2.2.2.2.2.1
-  exact ⟨source, reads.congr frame.1 frame.2.1 views, views⟩
+  exact ⟨source, reads.congr frame.1 frame.2.1 views⟩
 
 private theorem scan_members {iter iter' : ScanIter} {decls : DeclRows} {head : env.Decl × U32}
     (call : core.slice.iter.IteratorSliceIter.next iter = .ok (some head, iter'))
@@ -323,7 +323,7 @@ private theorem scan_members {iter iter' : ScanIter} {decls : DeclRows} {head : 
 private theorem mutual_scan_src {s : parse.Input}
     {decls : DeclRows} {names : alloc.vec.Vec U32} {scope : ScopeRows} {iter : ScanIter}
     {out : ScanOut} {o : Option InputId} {q rest : Cursor pureSignature}
-    (reads : MutualReads s) (minted : s.views.minted.flat = none) (copies : s.views.copy_of.flat = none)
+    (reads : MutualReads s)
     (definitions : DefinitionRows decls)
     (members : ∀ row ∈ sliceRest iter, row ∈ decls.val)
     (legal : AllReplies (LegalReply pureSessionProgram.closures o) q)
@@ -334,11 +334,11 @@ private theorem mutual_scan_src {s : parse.Input}
   rw [Twin.Body.Kernel.parse.Input.mutual_definitions_loop0.eq_body] at run
   let spec (_ : Unit) (p : ScanArgs) (q : Cursor pureSignature) (out : ScanOut) (_ : Cursor pureSignature) : Prop :=
     let (s, decls, names, scope, iter) := p
-    MutualReads s → s.views.minted.flat = none → s.views.copy_of.flat = none → DefinitionRows decls → (∀ row ∈ sliceRest iter, row ∈ decls.val) →
+    MutualReads s → DefinitionRows decls → (∀ row ∈ sliceRest iter, row ∈ decls.val) →
       AllReplies (LegalReply pureSessionProgram.closures o) q →
       s.mutual_definitions_loop0 decls names scope iter = Result.ok out
-  refine Body.mutual_spec (spec := spec) _ ?_ () (s, decls, names, scope, iter) q out rest run reads minted copies definitions members legal
-  intro _ ⟨s, decls, names, scope, iter⟩ cc ih q out rest run reads minted copies definitions members legal
+  refine Body.mutual_spec (spec := spec) _ ?_ () (s, decls, names, scope, iter) q out rest run reads definitions members legal
+  intro _ ⟨s, decls, names, scope, iter⟩ cc ih q out rest run reads definitions members legal
   rw [parse.Input.mutual_definitions_loop0.eq_def]
   obtain ⟨⟨entry, iter'⟩, next, run⟩ := bind_lift_ok run
   rw [next, bind_ok]
@@ -360,8 +360,8 @@ private theorem mutual_scan_src {s : parse.Input}
     dsimp only [Aeneas.Std.uncurry, Function.uncurry] at run ⊢
     obtain ⟨phase, afterPhase, run, finish⟩ := MBody.evalWith_bind_ok run
     obtain ⟨copy, _, readCopy, run⟩ := bind_body_ok run
-    have source := parse.views.Input.reject_copy_name_src reads.keys reads.names
-      minted copies legal readCopy
+    have source := parse.views.Input.reject_copy_name_src reads.keys.base reads.names.base
+      legal readCopy
     rw [source, bind_ok]
     obtain ⟨_, front⟩ := body_prefix _ _ readCopy
     replace legal := allReplies_suffix (front ▸ legal)
@@ -430,7 +430,7 @@ private theorem mutual_scan_src {s : parse.Input}
           obtain ⟨_, slicing, run⟩ := bind_lift_ok run
           rw [slicing, bind_ok]
           obtain ⟨⟨checked, mid⟩, _, checkedRun, run⟩ := bind_body_ok run
-          obtain ⟨checkedSource, midReads, midView⟩ := mutual_uninterpreted_src reads legal checkedRun
+          obtain ⟨checkedSource, midReads⟩ := mutual_uninterpreted_src reads legal checkedRun
           rw [checkedSource, bind_ok]
           obtain ⟨_, front⟩ := body_prefix _ _ checkedRun
           replace legal := allReplies_suffix (front ▸ legal)
@@ -454,7 +454,7 @@ private theorem mutual_scan_src {s : parse.Input}
             cases Result.ok_injective eq
             simp only [core.result.Result.map_err, bind_ok]
             obtain ⟨⟨checked, final⟩, _, checkedRun, run⟩ := bind_body_ok run
-            obtain ⟨checkedSource, finalReads, finalView⟩ := mutual_uninterpreted_src midReads legal checkedRun
+            obtain ⟨checkedSource, finalReads⟩ := mutual_uninterpreted_src midReads legal checkedRun
             erw [checkedSource, bind_ok]
             obtain ⟨_, front⟩ := body_prefix _ _ checkedRun
             replace legal := allReplies_suffix (front ▸ legal)
@@ -505,16 +505,14 @@ private theorem mutual_scan_src {s : parse.Input}
                   allReplies_suffix (front ▸ legal)
                 have nextLegal : AllReplies (LegalReply pureSessionProgram.closures o) afterPhase :=
                   (cursorEq.trans stepCursor).symm ▸ tailLegal
-                have sameViews := finalView.trans midView
                 dsimp only [Aeneas.Std.uncurry, Function.uncurry]
                 simpa only [bind_ok, Aeneas.Std.bind_tc_ok] using
                   ih () (final, decls, names, scope, iter') _ _ _ (MBody.evalWith_call_ok finish)
-                    finalReads (sameViews.symm ▸ minted) (sameViews.symm ▸ copies) definitions remainder
+                    finalReads definitions remainder
                     nextLegal
 
 private theorem mutual_definitions_src {s : parse.Input}
     {o : Option InputId} (reads : MutualReads s)
-    (minted : s.views.minted.flat = none) (copies : s.views.copy_of.flat = none)
     (duplicateReplay : ∀ {names : Slice U32} {out : error_ast.Error error.Diagnostic}
         {q rest : Cursor pureSignature},
       AllReplies (LegalReply pureSessionProgram.closures o) q →
@@ -558,7 +556,7 @@ private theorem mutual_definitions_src {s : parse.Input}
     simp only [sliceRest, List.drop_zero]
     rfl
   obtain ⟨_, _, scan, run⟩ := body_bind_ok run
-  rw [mutual_scan_src reads minted copies definitions (fun row mem => members ▸ mem) legal scan, bind_ok]
+  rw [mutual_scan_src reads definitions (fun row mem => members ▸ mem) legal scan, bind_ok]
   exact (body_lift_ok run).1
 
 
@@ -578,14 +576,13 @@ theorem mutual_definitions_packed_src {s out : parse.Input} {o : Option InputId}
         FlatBaseOK PairU32U32.Insts.Leap_kernelStoragePageRecord fm.deref.entries)
     (closures : ∀ current, s.views.current = some current →
       FlatBaseOK GetKind.VecU64.kind.record s.views.closures)
-    (minted : s.views.minted.flat = none) (copies : s.views.copy_of.flat = none)
     (definitions : ∀ row ∈ decls.val, ∃ v hints, row.1.kind = .Definition v hints)
     (legal : AllReplies (LegalReply pureClosures o) q)
     (run : (Twin.Body.Kernel.parse.Input.mutual_definitions s decls).eval
       (Twin.Body.Kernel.parse.Input.mutual_definitions s decls).entry q = .ok ((status, out), rest)) :
     s.mutual_definitions decls = .ok (status, out) :=
   mutual_definitions_src ⟨names, keys, terms, levels, nameMap, declMap, localMap, closures⟩
-    minted copies (fun legal diagnostic => duplicate_mutual_src names legal diagnostic)
+    (fun legal diagnostic => duplicate_mutual_src names legal diagnostic)
     definitions legal run
 
 /-- Replay lowering, validation, and insertion of a mutual definition block under packed active views. -/
@@ -604,13 +601,12 @@ theorem mutual_definition_block_packed_src {s out : parse.Input} {o : Option Inp
         FlatBaseOK PairU32U32.Insts.Leap_kernelStoragePageRecord fm.deref.entries)
     (closures : ∀ current, s.views.current = some current →
       FlatBaseOK GetKind.VecU64.kind.record s.views.closures)
-    (minted : s.views.minted.flat = none) (copies : s.views.copy_of.flat = none)
     (legal : AllReplies (LegalReply pureClosures o) q)
     (run : (Twin.Body.Kernel.declaration.Input.mutual_definition_block s defs safety).eval
       (Twin.Body.Kernel.declaration.Input.mutual_definition_block s defs safety).entry q = .ok ((status, out), rest)) :
     declaration.Input.mutual_definition_block s defs safety = .ok (status, out) :=
   mutual_block_src names terms
-    (mutual_definitions_packed_src names keys terms levels nameMap declMap localMap closures minted copies)
+    (mutual_definitions_packed_src names keys terms levels nameMap declMap localMap closures)
     legal run
 
 /-- Replay lowering, validation, and insertion for an unsafe or partial mutual definition block. -/
@@ -634,9 +630,8 @@ theorem declare_mutual_armP {s s' : parse.Input} {k : Model.K} {g : RepGhost} {c
   obtain ⟨_, pre⟩ := body_prefix _ _ duplicate
   have legal := allReplies_suffix (pre ▸ hq)
   have phys := hrep.2.2.1.core
-  have backing := hrep.2.2.2.2.1.views.copyMapsUnpacked
   have install : MutualInvokeReplay s o :=
-    mutual_definitions_src (MutualReads.of_rep hrep) backing.1 backing.2
+    mutual_definitions_src (MutualReads.of_rep hrep)
       (fun legal diagnostic => duplicate_mutual_src phys.keys.tables.1 legal diagnostic)
   have block := mutual_block_src phys.keys.tables.1 phys.terms.store.terms.store install legal run
   obtain ⟨growth, accepted, refused⟩ := mutual_definition_block_sim_marks hrep hinv rfl block

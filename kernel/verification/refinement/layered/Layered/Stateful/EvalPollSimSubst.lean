@@ -6,6 +6,7 @@ import LeapRefinement.Transfer.Twin.UniverseSubstitute
 import LeapRefinement.Transfer.Twin.FixedInputReplay
 import LeapRefinement.Transfer.Twin.Error
 import LeapRefinement.Transfer.Twin.Synthetic
+import LeapRefinement.Transfer.Twin.InductiveFront
 import LeapRefinement.Host.Transfer.Initialization
 import LeapRefinement.Host.Twin.Bodies.L003_0
 import LeapRefinement.Host.Twin.Bodies.L004_0
@@ -2005,163 +2006,6 @@ theorem checker_is_whnf_flat_src
     all_goals
       exact (body_lift_ok run).1
 
-private theorem gadgets_find_closure_flat_src
-    {c : inductive.Gadgets.find.closure} {tupled_args : Str × Bool} {r : Option U32}
-    {own : Option InputId} {q rest : Cursor pureSignature}
-    (ht : TermStoreWF c.2.2.scope) (hl : ArenaWF c.2.2.u.levels)
-    (hdecls : ∀ fm, (alloc.sync.Arc.deref c.1.decls).flat = some fm →
-      FlatBaseOK PairU32ArcDecl.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries)
-    (hnm : NameMapFlatOK c.1)
-    (legal : AllReplies (LegalReply pureClosures own) q)
-    (run : (Twin.Body.Kernel.inductive.Gadgets.find.closure.Insts.CoreOpsFunctionFnPairShared3StrBoolOptionU32.call
-      c tupled_args).eval
-      (Twin.Body.Kernel.inductive.Gadgets.find.closure.Insts.CoreOpsFunctionFnPairShared3StrBoolOptionU32.call
-        c tupled_args).entry q = Result.ok (r, rest)) :
-    inductive.Gadgets.find.closure.Insts.CoreOpsFunctionFnPairShared3StrBoolOptionU32.call
-      c tupled_args = Result.ok r := by
-  rw [Twin.Body.Kernel.inductive.Gadgets.find.closure.Insts.CoreOpsFunctionFnPairShared3StrBoolOptionU32.call.eq_body] at run
-  unfold inductive.Gadgets.find.closure.Insts.CoreOpsFunctionFnPairShared3StrBoolOptionU32.call
-  rcases c with ⟨ev, ctx, t⟩
-  rcases tupled_args with ⟨nm, bin⟩
-  dsimp! (config := {zeta := true, iota := true, proj := true}) only at run ht hl hdecls hnm ⊢
-  obtain ⟨o, _, rRun, run⟩ := body_bind_ok run
-  have hnm' : ∀ m, env.Environment.impl.name_map ev = Result.ok m → ∀ fm, m.flat = some fm →
-      FlatBaseOK PairArcStrU32.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries := by
-    intro m hm; unfold env.Environment.impl.name_map at hm; cases Result.ok_injective hm; exact hnm
-  rw [synthetic.resolve_src hnm' legal rRun, bind_ok]
-  obtain ⟨_, pre0⟩ := body_prefix _ _ rRun
-  replace legal := allReplies_suffix (pre0 ▸ legal)
-  cases o with
-  | none => exact (body_lift_ok run).1
-  | some val =>
-    dsimp only at run ⊢
-    obtain ⟨m, hm, run⟩ := body_bind_lift_ok run
-    rw [hm, bind_ok]
-    obtain ⟨o1, _, gRun, run⟩ := body_bind_ok run
-    have hm' : env.Environment.impl.decls ev = Result.ok m := hm
-    unfold env.Environment.impl.decls at hm'
-    cases Result.ok_injective hm'
-    rw [mapGet_U32_Arc_Decl_EqU32_Blanket_PairU32ArcDecl hdecls legal gRun, bind_ok]
-    obtain ⟨_, pre1⟩ := body_prefix _ _ gRun
-    replace legal := allReplies_suffix (pre1 ▸ legal)
-    cases o1 with
-    | none => exact (body_lift_ok run).1
-    | some val1 =>
-      dsimp only at run ⊢
-      obtain ⟨d, hd, run⟩ := body_bind_lift_ok run
-      rw [hd, bind_ok]
-      generalize hk : d.kind = k at run ⊢
-      cases k with
-      | Definition value _ =>
-        dsimp only at run ⊢
-        obtain ⟨d1, hd1, run⟩ := body_bind_lift_ok run
-        cases Result.ok_injective (hd.symm.trans hd1)
-        rw [bind_ok]
-        by_cases hu : d.unsafe_ = true
-        · rw [ite_eq_left hu]; exact (body_lift_ok ((body_dite_pos hu).symm.trans run)).1
-        · rw [ite_eq_right hu]; replace run := (body_dite_neg hu).symm.trans run
-          obtain ⟨d2, hd2, run⟩ := body_bind_lift_ok run
-          cases Result.ok_injective (hd.symm.trans hd2)
-          rw [bind_ok]
-          by_cases hp : d.partial = true
-          · rw [ite_eq_left hp]; exact (body_lift_ok ((body_dite_pos hp).symm.trans run)).1
-          · rw [ite_eq_right hp]; replace run := (body_dite_neg hp).symm.trans run
-            obtain ⟨d3, hd3, run⟩ := body_bind_lift_ok run
-            cases Result.ok_injective (hd.symm.trans hd3)
-            rw [bind_ok]
-            by_cases hlen : d.params.len != 1#usize
-            · rw [ite_eq_left hlen]; exact (body_lift_ok ((body_dite_pos hlen).symm.trans run)).1
-            · rw [ite_eq_right hlen]; replace run := (body_dite_neg hlen).symm.trans run
-              obtain ⟨sc, hsc, run⟩ := body_bind_lift_ok run
-              change Result.ok t.scope = Result.ok sc at hsc; cases Result.ok_injective hsc
-              rw [show term.Terms.Insts.CoreOpsDerefDerefStorage.deref t = Result.ok t.scope from rfl, bind_ok]
-              obtain ⟨nv, _, vRun, run⟩ := body_bind_ok run
-              rw [scope_backend.Storage.view_node_src ht.packed ht.extra legal vRun, bind_ok]
-              obtain ⟨_, pre2⟩ := body_prefix _ _ vRun
-              replace legal := allReplies_suffix (pre2 ▸ legal)
-              cases nv with
-              | Lam sort body =>
-                dsimp only at run ⊢
-                obtain ⟨sc1, hsc1, run⟩ := body_bind_lift_ok run
-                change Result.ok t.scope = Result.ok sc1 at hsc1; cases Result.ok_injective hsc1
-                rw [bind_ok]
-                obtain ⟨nv1, _, v1Run, run⟩ := body_bind_ok run
-                rw [scope_backend.Storage.view_node_src ht.packed ht.extra legal v1Run, bind_ok]
-                obtain ⟨_, pre3⟩ := body_prefix _ _ v1Run
-                replace legal := allReplies_suffix (pre3 ▸ legal)
-                cases nv1 with
-                | «Sort» l =>
-                  dsimp only at run ⊢
-                  obtain ⟨i1, hi1, run⟩ := body_bind_lift_ok run
-                  rw [hi1, bind_ok]
-                  obtain ⟨u, _, uRun, run⟩ := body_bind_ok run
-                  erw [arena_index_transfer .Univ hl.base legal uRun, bind_ok]
-                  obtain ⟨_, pre4⟩ := body_prefix _ _ uRun
-                  replace legal := allReplies_suffix (pre4 ▸ legal)
-                  obtain ⟨b, hb, run⟩ := body_bind_lift_ok run
-                  rw [hd] at hb
-                  rw [hb, bind_ok]
-                  by_cases hb1 : b = true
-                  · rw [ite_eq_left hb1]; replace run := (body_dite_pos hb1).symm.trans run
-                    obtain ⟨s2, _, s2Run, run⟩ := body_bind_ok run
-                    have hs2 : (if bin = true then do
-                        let s3 ← Result.ok t.scope
-                        let nv2 ← scope_backend.Storage.view_node s3 body
-                        match nv2 with
-                        | scope_backend.NodeView.Lam _ b1 => Result.ok (Sum.inl b1)
-                        | _ => Result.ok (Sum.inr none)
-                      else Result.ok (Sum.inl body)) = Result.ok s2 := by
-                      by_cases hbin : bin = true
-                      · rw [ite_eq_left hbin]
-                        replace s2Run := (body_dite_pos hbin).symm.trans s2Run
-                        obtain ⟨s3, hs3, s2Run⟩ := body_bind_lift_ok s2Run
-                        change Result.ok t.scope = Result.ok s3 at hs3; cases Result.ok_injective hs3
-                        rw [bind_ok]
-                        obtain ⟨nv2, _, v2Run, s2Run⟩ := body_bind_ok s2Run
-                        rw [scope_backend.Storage.view_node_src ht.packed ht.extra legal v2Run, bind_ok]
-                        exact (body_lift_ok s2Run).1
-                      · rw [ite_eq_right hbin]
-                        exact (body_lift_ok ((body_dite_neg hbin).symm.trans s2Run)).1
-                    erw [hs2, bind_ok]
-                    obtain ⟨_, pre5⟩ := body_prefix _ _ s2Run
-                    replace legal := allReplies_suffix (pre5 ▸ legal)
-                    cases s2 with
-                    | inr o2 => exact (body_lift_ok run).1
-                    | inl body1 =>
-                      dsimp only at run ⊢
-                      obtain ⟨first, hfirst, run⟩ := body_bind_lift_ok run
-                      rw [hfirst, bind_ok]
-                      obtain ⟨s3, hs3, run⟩ := body_bind_lift_ok run
-                      change Result.ok t.scope = Result.ok s3 at hs3; cases Result.ok_injective hs3
-                      rw [bind_ok]
-                      obtain ⟨nv2, _, v2Run, run⟩ := body_bind_ok run
-                      rw [scope_backend.Storage.view_node_src ht.packed ht.extra legal v2Run, bind_ok]
-                      exact (body_lift_ok run).1
-                  · rw [ite_eq_right hb1]; exact (body_lift_ok ((body_dite_neg hb1).symm.trans run)).1
-                | _ => exact (body_lift_ok run).1
-              | _ => exact (body_lift_ok run).1
-      | _ => exact (body_lift_ok run).1
-
-private theorem gadgets_find_flat_src
-    {t : term.Terms} {ev : env.Environment} {ctx : synthetic.Context} {r : inductive.Gadgets}
-    {own : Option InputId} {q rest : Cursor pureSignature}
-    (ht : TermStoreWF t.scope) (hl : ArenaWF t.u.levels)
-    (hdecls : ∀ fm, (alloc.sync.Arc.deref ev.decls).flat = some fm →
-      FlatBaseOK PairU32ArcDecl.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries)
-    (hnm : NameMapFlatOK ev)
-    (legal : AllReplies (LegalReply pureClosures own) q)
-    (run : (Twin.Body.Kernel.inductive.Gadgets.find t ev ctx).eval
-      (Twin.Body.Kernel.inductive.Gadgets.find t ev ctx).entry q = Result.ok (r, rest)) :
-    inductive.Gadgets.find t ev ctx = Result.ok r := by
-  rw [Twin.Body.Kernel.inductive.Gadgets.find.eq_body] at run
-  unfold inductive.Gadgets.find
-  repeat' (
-    obtain ⟨_, _, cRun, run⟩ := body_bind_ok run
-    rw [gadgets_find_closure_flat_src ht hl hdecls hnm legal cRun, bind_ok]
-    obtain ⟨_, pre⟩ := body_prefix _ _ cRun
-    replace legal := allReplies_suffix (pre ▸ legal))
-  exact (body_lift_ok run).1
-
 private abbrev UnannotatedLoopIn :=
   term.Terms × env.Environment × synthetic.Context × nbe.Store × alloc.vec.Vec U32 ×
   alloc.vec.Vec (U32 × Option U32) × alloc.vec.Vec (U32 × U32) × table.Table nbe.V ×
@@ -2309,7 +2153,7 @@ theorem inductive_unannotated_flat_src
   | none =>
     rw [hck] at gRun; dsimp only at gRun ⊢
     obtain ⟨g1, _, fRun, gRun⟩ := body_bind_ok gRun
-    have hf := gadgets_find_flat_src hwf.storeWF hwf.termLevelsWF hwf.declsFlat hwf.nameMapFlat legal fRun
+    have hf := inductive.Gadgets.find_src hwf.storeWF.packed hwf.storeWF.extra hwf.termLevelsWF hwf.declsFlat hwf.nameMapFlat legal fRun
     erw [hf, bind_ok]
     have hg := (body_lift_ok gRun).1
     erw [hg, bind_ok]

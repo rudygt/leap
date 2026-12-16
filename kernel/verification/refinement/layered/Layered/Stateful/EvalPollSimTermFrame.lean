@@ -132,7 +132,7 @@ private theorem l014_lam_domain_term_frame_run
   exact .of_teuc laws wf post.1.2 post.2.2
 
 open Twin.Body.Kernel.nbe.Engine.quote in
-private def quoteEngineIn : (i : Fin 4) → In i → nbe.Engine
+def quoteEngineIn : (i : Fin 4) → In i → nbe.Engine
   | ⟨0, _⟩, x => x.1
   | ⟨1, _⟩, x => x.2
   | ⟨2, _⟩, x => x.1
@@ -140,7 +140,7 @@ private def quoteEngineIn : (i : Fin 4) → In i → nbe.Engine
   | ⟨n + 4, h⟩, _ => (show False by omega).elim
 
 open Twin.Body.Kernel.nbe.Engine.quote in
-private def quoteEngineOut : (i : Fin 4) → Out i → nbe.Engine
+def quoteEngineOut : (i : Fin 4) → Out i → nbe.Engine
   | ⟨0, _⟩, out => out.2
   | ⟨1, _⟩, out => out.2
   | ⟨2, _⟩, out => out.2
@@ -176,10 +176,10 @@ private theorem term_node_run_post
   exact ⟨EvalTransferWF.withTerms wf terms levels, mode,
     checkerBackingFrame.node source, laws.node source⟩
 
-private noncomputable abbrev quoteLoop0Body :=
+noncomputable abbrev quoteLoop0Body :=
   Twin.Body.Kernel.nbe.Engine.quote.closure.Insts.CoreOpsFunctionFnOnceTupleMut3EngineResultU32Fail.call_once_loop0
 
-private abbrev QuoteLoop0In :=
+abbrev QuoteLoop0In :=
   core.ops.range.Range Usize × nbe.V × nbe.Engine × nbe.Head × U32 × U32 × nbe.List × nbe.Class ×
     U32 × U32 × nbe.List × alloc.vec.Vec U32 × env.Environment × synthetic.Context
 

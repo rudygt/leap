@@ -103,7 +103,7 @@ private theorem str_name_in_loop_decls_kept (part : Str)
     | (cases Result.ok_injective call
        exact record_name_decls_kept (by assumption))
 
-private theorem str_name_kept {before after : env.Environment} {pre key : U32} {text : Str}
+theorem str_name_kept {before after : env.Environment} {pre key : U32} {text : Str}
     (call : env.Environment.str_name before pre text = Result.ok (key, after)) :
     DeclsKept before after := by
   unfold env.Environment.str_name at call

@@ -1,4 +1,5 @@
 import Layered.Stateful.DeclareInstallP
+import Layered.Stateful.EvalPollSimInductive
 import Layered.Stateful.InductiveFrontP
 import Layered.Stateful.PackedPhys
 import Layered.Check.AddTyped
@@ -302,7 +303,7 @@ theorem BlockInputNeutral.param_levels {s : parse.Input} {k : Model.K} {g : RepG
       checkers := envGrow hin.checkers
       marks := ⟨hin.marks.holders, hin.marks.savedUndo, hin.marks.journaled, hin.marks.readers,
         hin.marks.transaction, hin.marks.depUndo, hin.marks.outermost⟩
-      views := ⟨hin.views.localMap, hin.views.closures, hin.views.copyMapsUnpacked⟩
+      views := ⟨hin.views.localMap, hin.views.closures⟩
       identity := hin.identity.of_arenasExtend grow
       forward := fun r mem => by
         obtain ⟨h, raw, row, den⟩ := hin.forward r mem
@@ -610,6 +611,31 @@ theorem generate_nested_run_frame {s₀ s s' : parse.Input} {checks checks' : nb
       res.val < arenaLen s'.t.u.levels ∧ ∀ lv ∈ idx.val, lv.val < arenaLen s'.t.u.levels) := by
   sorry
 
+/-- m3-inductive §1.8: an accepted legal generated `generate_nested` run on the flat branch (`may_have_nested = false`)
+replays to `generateNestedReply deviceReply`, using only the §6.1 stage and store invariants. -/
+private theorem generate_nested_accepted_replay_flat {s₀ s s' : parse.Input} {checks checks' : nbe.Store} {g : RepGhost}
+    {rows : List Model.Row} {inds : Slice inductive.Ind} {ctors : Slice inductive.Ctor} {recnames : Slice U32}
+    {generated : alloc.vec.Vec env.Decl} {recursive reflexive : Bool} {nested : Usize} {result : U32}
+    {idx : alloc.vec.Vec U32} {o : Option InputId} {q rest : Cursor pureSignature}
+    (hstage : BlockStageCore s₀ g rows List.nil s checks)
+    (hstoreLevels : ArenaWF checks.u.levels) (hstoreMap : Layered.Nbe.LevelMapFlatOK checks.u)
+    (hflat : inductive.may_have_nested s inds ctors .Generated = .ok false)
+    (hq : AllReplies (LegalReply pureClosures o) q)
+    (hrun : let body := Twin.Body.Kernel.inductive.generate_nested s checks inds ctors recnames .Generated
+      body.eval body.entry q = .ok ((.Ok (generated, recursive, reflexive, nested, result, idx), s', checks'), rest)) :
+    ∃ reply : env.Environment → DeclMapReply, (∀ ev, Leap.Host.Transfer.ArcReplyOK ev.decls (reply ev)) ∧
+      generateNestedReply reply s checks inds ctors recnames .Generated =
+        .ok (.Ok (generated, recursive, reflexive, nested, result, idx), s', checks') := by
+  refine ⟨deviceReply, deviceReply_arcReplyOK, ?_⟩
+  rw [generate_nested_eq_deviceReply]
+  have hterms : EvalPollSim.TermsFlatWF s.t :=
+    ⟨hstage.store.terms.store.terms.store, hstage.store.terms.levels.mem,
+      ⟨fun fm h => (by rw [hstage.store.hintBasesUnpacked.1] at h; cases h),
+       fun fm h => (by rw [hstage.store.hintBasesUnpacked.2] at h; cases h)⟩⟩
+  exact EvalPollSim.inductive_generate_nested_flat_accepted hterms hstage.store.levelMap hstage.store.keys.tables.1
+    hstage.store.keys.tables.2.1.base hstage.store.nameIntern hstage.store.declMap hstage.store.nameMap
+    hstage.views.localMap hstage.views.closures hstoreLevels hstoreMap hflat hq hrun
+
 /-- m3-inductive §2.2 S0: the recorded input of the package-store split is the block's entry stage, with no rows
 declared yet. -/
 theorem BlockStageCore.of_split {s taken : parse.Input} {k : Model.K} {g : RepGhost} {rows : List Model.Row}
@@ -637,7 +663,7 @@ theorem BlockStageCore.of_split {s taken : parse.Input} {k : Model.K} {g : RepGh
       kept := ⟨rfl, rfl⟩
       marks := core.marks
       views := ⟨fun len => sameViews ▸ hin.views.localMap len,
-        fun current => sameViews ▸ hin.views.closures current, sameViews ▸ hin.views.copyMapsUnpacked⟩
+        fun current => sameViews ▸ hin.views.closures current⟩
       nameMapTotal := sameEnv ▸ hin.nameMapTotal
       spellingRoute := hin.spellingRoute.of_frame sameViews (fun text _ => by rw [sameEnv])
       context := CachedContextOK.congr hin.caches.cached sameEnv (by rw [shape]) (by rw [shape]) sameViews
@@ -919,8 +945,7 @@ private theorem check_block_with_store_run_frame {s taken checked : parse.Input}
   have track5 := install_inductive_metadata_trackP cacheTracked_trackPred installSrc track4 present4
   have views5 : BlockViewReads input5 := by
     have same : input5.views = taken.views := core5.frame.1
-    exact ⟨fun len => same ▸ entry.views.localMap len, fun current => same ▸ entry.views.closures current,
-      same ▸ entry.views.copyMapsUnpacked⟩
+    exact ⟨fun len => same ▸ entry.views.localMap len, fun current => same ▸ entry.views.closures current⟩
   obtain ⟨⟨answer, out⟩, q₁₀, validate, hrun⟩ := body_bind_ok hrun
   have validateSrc := Leap.Host.Transfer.inductive.validate_all_src store5 views5.localMap views5.closures hq₉ validate
   obtain ⟨-, -, core6, packed6⟩ := validate_all_neutral_frame core5 track5 validateSrc

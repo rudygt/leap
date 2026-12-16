@@ -261,25 +261,6 @@ private theorem packed_agree_of_panic_core (k : PageRecordKind) {own : Option In
       · replace h := (body_dite_neg hp).symm.trans h
         exact ⟨[], (body_lift_ok h).2.symm, by simp [Matches]⟩
 
-private theorem baseIndex_agree_of_panic_PairU32U32 {own : Option InputId}
-    {b : storage.Base (U32 × U32)} {i : Usize} :
-    PureReplyAgreement own
-      ((Leap.Host.Twin.Body.Kernel.storage.Base.Insts.CoreOpsIndexIndexUsizeT.index.Prod_U32_PairU32U32 b i).eval
-        (Leap.Host.Twin.Body.Kernel.storage.Base.Insts.CoreOpsIndexIndexUsizeT.index.Prod_U32_PairU32U32 b i).entry) := by
-  rw [Leap.Host.Twin.Body.Kernel.storage.Base.Insts.CoreOpsIndexIndexUsizeT.index.Prod_U32_PairU32U32.eq_body]
-  refine PrefixAgreement.bind ?_ fun _ _ _ _ => PrefixAgreement.lift
-  change PureReplyAgreement own
-    ((Leap.Host.Twin.Body.Kernel.storage.Base.get.Prod_U32_PairU32U32 b i).eval
-      (Leap.Host.Twin.Body.Kernel.storage.Base.get.Prod_U32_PairU32U32 b i).entry)
-  rw [Leap.Host.Twin.Body.Kernel.storage.Base.get.Prod_U32_PairU32U32.eq_body]
-  refine PrefixAgreement.bind PrefixAgreement.lift fun vo _ _ _ => ?_
-  cases vo with
-  | some _ => exact PrefixAgreement.lift
-  | none =>
-    refine PrefixAgreement.dite (fun _ => PrefixAgreement.lift) fun _ => ?_
-    exact packed_agree_of_panic_core .PairU32U32 (fun _ _ => rfl)
-      (Leap.Host.Twin.Body.Kernel.storage.Base.get_packed.Prod_U32_PairU32U32.eq_body b i)
-
 private theorem baseIndex_agree_of_panic_PairU32ArcInstalled {own : Option InputId}
     {b : storage.Base (U32 × alloc.sync.Arc parse.artifact.Installed)} {i : Usize} :
     PureReplyAgreement own
@@ -298,18 +279,6 @@ private theorem baseIndex_agree_of_panic_PairU32ArcInstalled {own : Option Input
     refine PrefixAgreement.dite (fun _ => PrefixAgreement.lift) fun _ => ?_
     exact packed_agree_of_panic_core .PairU32ArcInstalled (fun _ _ => rfl)
       (Leap.Host.Twin.Body.Kernel.storage.Base.get_packed.Prod_U32_Arc_Installed_PairU32ArcInstalled.eq_body b i)
-
-private theorem mapGet_agree_PairU32U32 {own : Option InputId}
-    {m : storage.Map U32 U32} {key : U32} :
-    PureReplyAgreement own
-      ((Twin.Body.Kernel.storage.Map.get.U32_EqU32_Blanket_PairU32U32 m key).eval
-        (Twin.Body.Kernel.storage.Map.get.U32_EqU32_Blanket_PairU32U32 m key).entry) := by
-  prove_mapGet_agree_panic baseIndex_agree_of_panic_PairU32U32
-    Twin.Body.Kernel.storage.Map.get_base_loop.U32_EqU32_Blanket_PairU32U32
-    Twin.Body.Kernel.storage.Map.get_base_loop.U32_EqU32_Blanket_PairU32U32.eq_body
-    Twin.Body.Kernel.storage.Map.get_base.U32_EqU32_Blanket_PairU32U32
-    Twin.Body.Kernel.storage.Map.get_base.U32_EqU32_Blanket_PairU32U32.eq_body
-    Twin.Body.Kernel.storage.Map.get.U32_EqU32_Blanket_PairU32U32.eq_body
 
 private theorem mapGet_agree_PairU32ArcInstalled {own : Option InputId}
     {m : storage.Map U32 (alloc.sync.Arc parse.artifact.Installed)} {key : U32} :
@@ -366,7 +335,7 @@ private theorem mapGet_agree_PairU32U32_L000_6 {own : Option InputId}
     PureReplyAgreement own
       ((Twin.Body.Kernel.storage.Map.get.i2580547887.LeapRefinement.Host.Twin.Bodies.L000_6 m key).eval
         (Twin.Body.Kernel.storage.Map.get.i2580547887.LeapRefinement.Host.Twin.Bodies.L000_6 m key).entry) := by
-  prove_mapGet_agree_panic baseIndex_agree_of_panic_PairU32U32
+  prove_mapGet_agree_panic baseIndex_PairU32U32_agree
     Twin.Body.Kernel.storage.Map.get_base_loop.i4057340134.LeapRefinement.Host.Twin.Bodies.L000_6
     Twin.Body.Kernel.storage.Map.get_base_loop.i4057340134.LeapRefinement.Host.Twin.Bodies.L000_6.eq_body
     Twin.Body.Kernel.storage.Map.get_base.i3639011747.LeapRefinement.Host.Twin.Bodies.L000_6
@@ -507,11 +476,11 @@ private theorem artifact_imports_agree {own : Option InputId}
       ((Twin.Body.Kernel.parse.views.Input.artifact_imports s mod dep).eval
         (Twin.Body.Kernel.parse.views.Input.artifact_imports s mod dep).entry) := by
   rw [Twin.Body.Kernel.parse.views.Input.artifact_imports.eq_body]
-  refine PrefixAgreement.bind mapGet_agree_PairU32U32 fun o _ _ _ => ?_
+  refine PrefixAgreement.bind mapGet_PairU32U32_agree fun o _ _ _ => ?_
   cases o with
   | none => exact PrefixAgreement.lift
   | some m1 =>
-    refine PrefixAgreement.bind mapGet_agree_PairU32U32 fun o1 _ _ _ => ?_
+    refine PrefixAgreement.bind mapGet_PairU32U32_agree fun o1 _ _ _ => ?_
     cases o1 with
     | none => exact PrefixAgreement.lift
     | some d1 =>

@@ -1,4 +1,6 @@
-import Layered.Check.ValidateAllLits
+import Layered.Check.QuotientDecls
+import Layered.Check.ValidateAllDeps
+import Layered.Check.DepForLiterals
 
 /-!
 # The Roots `validate_all` Marks (`inductive.rs:981-1000`)

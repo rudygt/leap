@@ -225,32 +225,6 @@ private theorem logical_subset_allRows {es : List Model.Entry} :
 
 /-! ### 2. Term/level/row coupling and `staticWorld` helpers -/
 
-private theorem staticWorld_decl_rows {t : term.Terms} {ev : env.Environment}
-    {ctx : synthetic.Context} {kn : nbe.Known} {rows : U32 → Option env.Decl}
-    (table : EnvRows ev rows) (n : U32) :
-    (staticWorld t ev ctx kn).decl n = (rows n).map declInfo := by
-  classical
-  unfold staticWorld
-  dsimp only
-  cases hr : rows n with
-  | none =>
-    simp only [Option.map_none]
-    split
-    · rename_i h
-      obtain ⟨d, hd⟩ := h
-      rw [env_get_opt_rows table n, hr] at hd
-      cases Result.ok_injective hd
-    · rfl
-  | some d =>
-    simp only [Option.map_some]
-    split
-    · rename_i h
-      have hread : ev.get_opt n = .ok (some d) := by rw [env_get_opt_rows table n, hr]
-      have eq := Option.some.inj (Result.ok_injective (h.choose_spec.symm.trans hread))
-      rw [eq]
-    · rename_i h
-      exact (h ⟨d, by rw [env_get_opt_rows table n, hr]⟩).elim
-
 private theorem staticWorld_decl_some {t : term.Terms} {ev : env.Environment}
     {ctx : synthetic.Context} {kn : nbe.Known} {rows : U32 → Option env.Decl}
     (table : EnvRows ev rows) {n : U32} {d : DeclInfo}

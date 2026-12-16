@@ -19,7 +19,7 @@ private abbrev RecursorResult :=
   core.result.Result (alloc.vec.Vec U32 × alloc.vec.Vec (U32 × U32)) (error_ast.Error error.Diagnostic)
 
 private def RecursorReads (ev : env.Environment) : Prop :=
-  NameReadsOK ev ∧ (∀ fm, ev.decls.deref.flat = some fm →
+  NameBasesOK ev ∧ (∀ fm, ev.decls.deref.flat = some fm →
     FlatBaseOK PairU32ArcDecl.Insts.Leap_kernelStoragePageRecord fm.deref.entries)
 
 private theorem RecursorReads.after_name {before after : env.Environment} {pre r : U32}

@@ -12,7 +12,6 @@ import Layered.Check.CheckBlock
 import Layered.Check.CheckBlockNested
 import Layered.Check.CheckLevels
 import Layered.Check.CheckSoundness
-import Layered.Check.CommitRewind
 import Layered.Check.Continuing
 import Layered.Check.CtorFieldsWF
 import Layered.Check.CtorRecFields
@@ -53,9 +52,7 @@ import Layered.Check.NativeMatches
 import Layered.Check.NativeVerdicts
 import Layered.Check.NdjsonBuilders
 import Layered.Check.NdjsonDeps
-import Layered.Check.NdjsonFootprint
 import Layered.Check.NdjsonInductive
-import Layered.Check.NdjsonInstall
 import Layered.Check.NdjsonRecords
 import Layered.Check.NdjsonTables
 import Layered.Check.NestedRestoreBasics
@@ -138,7 +135,6 @@ import Layered.Check.StageLit
 import Layered.Check.StageNat
 import Layered.Check.StageTransport
 import Layered.Check.InductiveFront
-import Layered.Check.NameBuilderVerdicts
 import Layered.Check.PagesUnpacked
 import Layered.Check.QuotientName
 import Layered.Check.SchemaClosed
@@ -156,15 +152,12 @@ import Layered.Session.Bridge
 import Layered.Session.CheckerRun
 import Layered.Session.CoreCalls
 import Layered.Session.Declare
-import Layered.Session.DeclareInner
 import Layered.Session.FailureOK
 import Layered.Session.Flush
 import Layered.Session.FootIn
 import Layered.Session.Import
-import Layered.Session.Install
 import Layered.Session.InstallFrames
 import Layered.Session.MapKeep
-import Layered.Session.Mutual
 import Layered.Session.Names
 import Layered.Session.Reach
 import Layered.Session.Rollback
@@ -228,7 +221,6 @@ import Layered.Stateful.EvalPollSimWorkerSpecs
 import Layered.Stateful.PureSim
 import Layered.Stateful.ModuleFlush
 import Layered.Stateful.M6Unreached
-import Layered.Check.DeclareDecls
 import Layered.Check.JobsReady
 import Layered.Check.ModuleDirectImports
 import Layered.Check.ModuleManifestWrites

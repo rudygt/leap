@@ -1,5 +1,6 @@
 import LeapRefinement.Transfer.Twin.ProjectionReplay
 import LeapRefinement.Transfer.Twin.Synthetic
+import LeapRefinement.Transfer.Twin.ParseInstallM4
 
 /-! Packed table reads for declaration names and copy screening. -/
 
@@ -16,6 +17,18 @@ derive_transfer_source Layered.Stateful.DeclareTransfer.contains_copy_route_src
   from Leap.Host.Twin.Body.Kernel.storage.Map.contains_key.i2134027708.LeapRefinement.Host.Twin.Bodies.L000_7
   with "0"
 
-derive_transfer_source Layered.Stateful.DeclareTransfer.screen_copy_names_src
-  from Leap.Host.Twin.Body.Kernel.parse.views.Input.screen_copy_names
-  with "0.1.1.0" "0.1.3.0" "0.31.15" "0.31.19"
+open Aeneas Aeneas.Std Result Kernel Leap.Host Leap.Host.Occurrence Leap.Host.PureRun
+open Leap.Statement Leap.EndStatement Leap.Refinement.Terms Leap.Host.Transfer
+
+theorem Layered.Stateful.DeclareTransfer.screen_copy_names_src {s : parse.Input} {ns : Slice U32}
+    {o : Option InputId} {q rest : Cursor pureSignature}
+    {out : core.result.Result Unit (error_ast.Error error.Diagnostic)}
+    (names : FlatBaseOK alloc.sync.ArcStr.Insts.Leap_kernelStoragePageRecord s.env.names.base)
+    (keys : FlatBaseOK env.NameKey.Insts.Leap_kernelStoragePageRecord s.env.name_keys.base)
+    (legal : AllReplies (LegalReply pureSessionProgram.closures o) q)
+    (run : (Twin.Body.Kernel.parse.views.Input.screen_copy_names s ns).eval
+      (Twin.Body.Kernel.parse.views.Input.screen_copy_names s ns).entry q = ok (out, rest)) :
+    parse.views.Input.screen_copy_names s ns = ok out := by
+  rw [Twin.Body.Kernel.parse.views.Input.screen_copy_names.eq_body] at run
+  unfold parse.views.Input.screen_copy_names
+  exact parse.views.Input.screen_copy_names_loop_src keys names legal run

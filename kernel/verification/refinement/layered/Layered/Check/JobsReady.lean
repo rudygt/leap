@@ -1,4 +1,5 @@
-import Layered.Check.DeclareDecls
+import Layered.Check.CallDecls
+import Layered.Check.IntoDecl
 import Layered.Check.NestedRestore
 
 /-!
@@ -35,11 +36,6 @@ theorem JobsReady.empty {a : parse.Input} (h : a.jobs.val = []) : JobsReady a :=
   intro j hj
   rw [h] at hj
   cases hj
-
-/-- `flush` drains the queue (`parse.rs:1996`). -/
-theorem flush_jobsReady {inp out : parse.Input} (h : parse.Input.flush inp = Result.ok (.Ok (), out)) :
-    JobsReady out := by
-  sorry
 
 /-- A safe `install` (`parse.rs:1196-1237`) keeps the queued jobs ready: it queues the row's job with the context it has
 just captured, which is dead and resolves the known names, over a type and a value `check_closed` found closed; a
@@ -96,18 +92,6 @@ theorem node_jobsReady {inp out : parse.Input} {nd : expr_ast.Node} {idx : U32}
     JobsReady out ∧ ∀ j ∈ out.jobs.val, j.context.live = false :=
   hj.store_grow hdead (node_frame h) (node_baseFrame hok h).2.1
 
-theorem str_name_jobsReady {inp out : parse.Input} {pre n : U32} {part : Str}
-    (hj : JobsReady inp) (hdead : ∀ j ∈ inp.jobs.val, j.context.live = false)
-    (h : parse.Input.str_name inp pre part = Result.ok (n, out)) :
-    JobsReady out ∧ ∀ j ∈ out.jobs.val, j.context.live = false := by
-  sorry
-
-theorem num_name_jobsReady {inp out : parse.Input} {pre n : U32} {part : num_bigint.biguint.BigUint}
-    (hj : JobsReady inp) (hdead : ∀ j ∈ inp.jobs.val, j.context.live = false)
-    (h : parse.Input.num_name inp pre part = Result.ok (n, out)) :
-    JobsReady out ∧ ∀ j ∈ out.jobs.val, j.context.live = false := by
-  sorry
-
 /-- An accepted `install` names a row of the name arena: its first check walks the name's keys from `d.name`
 (`env.rs:610-618`). -/
 theorem install_named {inp out : parse.Input} {d : env.Decl} {value : Option U32} {thm fp : Bool}
@@ -157,23 +141,6 @@ theorem quotient_jobsReady {inp out : parse.Input} {d : env.Decl} {kind : Str} {
     JobsReady out ∧ ∀ j ∈ out.jobs.val, j.context.live = false := by
   obtain ⟨hx, -, hjobs⟩ := quotient_grows hnt hok hlw hinst henv hroot hk hks h
   exact ⟨hj.transport hjobs hx hdead, fun j hj' => hdead j (by rw [← hjobs]; exact hj')⟩
-
-/-- `Input::declare` of a constant or a quotient primitive at an idle session input keeps the queued jobs ready: an
-installed constant through `install_any_jobsReady`, a quotient primitive through `quotient_jobsReady` and
-`finish_package`, which keeps the queue and the store. -/
-theorem declare_jobsReady {inp out : parse.Input} {d : declaration.Declaration} {rows : U32 → Option env.Decl}
-    (hnt : NameTablesOK inp.env) (hok : StoreOK inp.t.u.levels inp.t.scope) (hlw : LevelArenaWF inp.t.u.levels)
-    (hinst : InstOK inp.t) (hE : EnvOK inp.t inp.env inp.context rows) (hlive : inp.context.live = false)
-    (hknOK : KnownOK inp.env inp.context inp.context.known)
-    (hkr : KnownResolutions inp.env inp.context inp.context.known)
-    (hNoLoc : storage.Map.impl.len U32.Insts.CoreHashHash core.cmp.EqU32
-      U32.Insts.Leap_kernelStorageStableHash inp.views.«local» = Result.ok 0#usize)
-    (hroot : inp.root = false) (hidle : inp.views.current = none)
-    (hnotInd : ∀ blk, d ≠ .Inductive blk) (hnotMut : ∀ defs safety, d ≠ .MutualDefinitions defs safety)
-    (hj : JobsReady inp) (hdead : ∀ j ∈ inp.jobs.val, j.context.live = false)
-    (h : declaration.Input.declare inp d = Result.ok (.Ok (), out)) :
-    JobsReady out ∧ ∀ j ∈ out.jobs.val, j.context.live = false := by
-  sorry
 
 /-- `Input::declare` of an inductive block at an idle session input (`declaration.rs:223-245`) keeps the queued jobs
 ready once `inductive::add_typed`'s output extends the input's nodes: an identical redeclaration keeps the input, and

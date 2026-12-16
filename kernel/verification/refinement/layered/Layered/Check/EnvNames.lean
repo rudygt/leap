@@ -507,6 +507,13 @@ private theorem str_name_all {ev ev' : env.Environment} {pre n : U32} {part : St
     obtain ⟨_, -, run⟩ := bind_eq_ok run
     exact compactStrNameLoopAll _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ run ev rfl rfl rfl
 
+/-- `Environment::str_name` interns a structural name. -/
+theorem str_name_interns {ev ev' : env.Environment} {pre n : U32} {part : Str}
+    (h : env.Environment.str_name ev pre part = Result.ok (n, ev')) :
+    DeclsKept ev ev' ∧ NamesGrow ev ev' ∧ NamesKeep ev ev' ∧ NewCells ev ev' := by
+  obtain ⟨frame, keep, cells⟩ := str_name_all h
+  exact ⟨str_name_kept h, frame.grow, keep, cells⟩
+
 private theorem name_loop_all (s : Str) (bytes : Slice U8) :
     ∀ (ev : env.Environment) (n : U32) (start i : Usize) (res : U32 × env.Environment),
       env.Environment.name_loop s ev bytes n start i = Result.ok res →

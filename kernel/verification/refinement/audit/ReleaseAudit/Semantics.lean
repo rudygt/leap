@@ -86,6 +86,38 @@ def contractReachable (env : Environment) (roots : Array Name) : Array Name × A
         queue := queue.push d
   return (visited, missing)
 
+/-- Match numeric-suffixed internal auxiliary theorem leaves (`_proof_N`, `_simp_N`, `_simp_N_M`). -/
+private def isDigitSegments (s : String) : Bool :=
+  !s.isEmpty && (s.splitOn "_").all fun seg => !seg.isEmpty && seg.all Char.isDigit
+
+private def isAuxTheoremLeaf (s : String) : Bool :=
+  if let some rest := s.dropPrefix? "_proof_" then isDigitSegments rest.toString
+  else if let some rest := s.dropPrefix? "_simp_" then isDigitSegments rest.toString
+  else false
+
+/-- Whether `name` is a compiler-generated auxiliary declaration whose name/numbering may vary
+between elaborators without changing the semantic contract:
+- definitions registered as matchers (`Meta.isMatcherCore`) or sparse cases-on helpers
+  (`Meta.getSparseCasesOnInfoCore`), never ordinary user definitions;
+- internal `_proof_*` / `_simp_*` theorems that carry no distinct user source range of their own. -/
+def isGeneratedAux (roots : NameSet) (name : Name) (ci : ConstantInfo) : CoreM Bool := do
+  if roots.contains name then return false
+  let env ← getEnv
+  match ci with
+  | .defnInfo _ =>
+    return Meta.isMatcherCore env name || (Meta.getSparseCasesOnInfoCore env name).isSome
+  | .thmInfo _ =>
+    let user := (privateToUserName? name).getD name
+    let leaf := match user with | .str _ s => s | _ => ""
+    unless user.isInternalDetail && isAuxTheoremLeaf leaf do return false
+    match ← findDeclarationRanges? name with
+    | none => return true
+    | some r =>
+      match ← findDeclarationRanges? name.getPrefix with
+      | some pr => return r.range == pr.range
+      | none => return false
+  | _ => return false
+
 /-- Start from claim types, following definitions, nested type arguments and each constructor.
 Proof bodies have a separate transitive axiom check. -/
 def writeContracts (env : Environment) (roots : Array Name) (out : IO.FS.Handle) : IO Unit := do
@@ -103,20 +135,38 @@ def writeContracts (env : Environment) (roots : Array Name) (out : IO.FS.Handle)
     out.putStrLn row.compress
   out.flush
 
+/-- Write the JSON list of compiler-generated auxiliary declarations reached from `roots`. -/
+def writeGeneratedAux (roots : Array Name) (out : IO.FS.Handle) : CoreM Unit := do
+  let env ← getEnv
+  let rootSet := NameSet.ofList roots.toList
+  let (visited, missing) := contractReachable env roots
+  if let some name := missing[0]? then
+    throwError "missing contract dependency {name}"
+  let mut aux : Array String := #[]
+  for name in visited do
+    let some ci := env.find? name | throwError "missing contract dependency {name}"
+    if ← isGeneratedAux rootSet name ci then
+      aux := aux.push (toString name)
+  out.putStrLn (toJson aux).compress
+  out.flush
+
 /-- The expected manifest is an input to Lake. A mismatch leaves the candidate beside
 the build artifacts so a reviewer can see the exact changes before updating the baseline. -/
 elab "#audit_contracts " path:str : command => do
   let env ← getEnv
+  let roots := claimRoots.getState env
   let expected : System.FilePath := path.getString
   let output := System.FilePath.mk ".lake/build/release-audit" / expected.fileName.get!
   IO.FS.createDirAll output.parent.get!
   IO.FS.withTempFile fun handle tmp => do
-    writeContracts env (claimRoots.getState env) handle
-    let result ← IO.Process.output { cmd := "python3", args := #[
-      "audit/contracts/manifest.py", tmp.toString, output.toString] }
-    unless result.exitCode == 0 do throwError "could not encode contract manifest: {result.stderr}"
+    IO.FS.withTempFile fun auxHandle auxTmp => do
+      writeContracts env roots handle
+      liftCoreM (writeGeneratedAux roots auxHandle)
+      let result ← IO.Process.output { cmd := "python3", args := #[
+        "audit/contracts/manifest.py", tmp.toString, auxTmp.toString, output.toString] }
+      unless result.exitCode == 0 do throwError "could not encode contract manifest: {result.stderr}"
   unless (← IO.FS.readFile expected) == (← IO.FS.readFile output) do
     throwError "contract manifest changed; compare {expected} and {output}"
-  logInfo m!"Checked the semantic contracts of {(claimRoots.getState env).size} registered exports."
+  logInfo m!"Checked the semantic contracts of {roots.size} registered exports."
 
 end ReleaseAudit
