@@ -34,10 +34,12 @@ theorem term_spine_srcP {t : term.Terms} {e : U32}
   unfold term.Terms.spine
   exact Leap.Host.Transfer.verified_structural.spine_src wf.packed.base wf.extra.base legal run
 
-theorem native_fix_functional_srcP {rows : U32 → Option env.Decl}
-    {t : term.Terms} {ev : env.Environment} {ctx : synthetic.Context} {u : U32} {over : Bool}
+theorem native_fix_functional_srcP
+    {t : term.Terms} {ev : env.Environment} {u : U32} {over : Bool}
     {out : Option (Option U32 × U32)} {o : Option InputId} {q rest : Cursor pureSignature}
-    (wf : TermStoreWF t.scope) (envOK : EnvOK t ev ctx rows)
+    (wf : TermStoreWF t.scope)
+    (declsFlat : ∀ fm, (alloc.sync.Arc.deref ev.decls).flat = some fm →
+      FlatBaseOK PairU32ArcDecl.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries)
     (legal : AllReplies (LegalReply pureSessionProgram.closures o) q)
     (run : (Twin.Body.Kernel.native.fix_functional t ev u over).eval
       (Twin.Body.Kernel.native.fix_functional t ev u over).entry q = Result.ok (out, rest)) :
@@ -49,7 +51,7 @@ theorem native_fix_functional_srcP {rows : U32 → Option env.Decl}
   simp only [env.Environment.impl.decls] at hm
   cases Result.ok_injective hm
   obtain ⟨opt, mid, hget, run⟩ := body_bind_ok run
-  have hgetEq := mapGet_U32_Arc_Decl_EqU32_Blanket_PairU32ArcDecl envOK.declsFlat legal hget
+  have hgetEq := mapGet_U32_Arc_Decl_EqU32_Blanket_PairU32ArcDecl declsFlat legal hget
   rw [hgetEq, bind_ok]
   obtain ⟨_, cut⟩ := body_prefix _ _ hget
   replace legal := allReplies_suffix (cut ▸ legal)
@@ -109,86 +111,40 @@ theorem c {rows Δ} {v w : native.Verifier} {n r : U32}
     (hv : VS rows Δ v) (legal : AllReplies (LegalReply pureSessionProgram.closures o) q := by assumption)
     (call : (Twin.Body.Kernel.native.Verifier.c v n).eval
       (Twin.Body.Kernel.native.Verifier.c v n).entry q = Result.ok ((r, w), rest)) :
-    Step v w ∧ VS rows Δ w ∧ Live w r := by
-  rw [Twin.Body.Kernel.native.Verifier.c.eq_body] at call
-  have src : native.Verifier.c v n = Result.ok (r, w) := by
-    unfold native.Verifier.c
-    obtain ⟨s, hs, call⟩ := body_bind_lift_ok call
-    obtain ⟨⟨i, t⟩, _, hc, call⟩ := body_bind_ok call
-    have hcEq := Leap.Host.Transfer.term.Terms.constant_src hv.store.terms.store hv.levels.mem
-      legal hc
-    rw [hs, bind_ok, hcEq, bind_ok]
-    exact (body_lift_ok call).1
-  exact VF.c hv src
+    Step v w ∧ VS rows Δ w ∧ Live w r :=
+  VF.c hv (Leap.Host.Transfer.native.Verifier.c_src hv.store.terms.store hv.levels.mem legal call).1
 
 theorem lit {rows Δ} {v w : native.Verifier} {k r : U32}
     {o : Option InputId} {q rest : Cursor pureSignature}
     (hv : VS rows Δ v) (legal : AllReplies (LegalReply pureSessionProgram.closures o) q := by assumption)
     (call : (Twin.Body.Kernel.native.Verifier.lit v k).eval
       (Twin.Body.Kernel.native.Verifier.lit v k).entry q = Result.ok ((r, w), rest)) :
-    Step v w ∧ VS rows Δ w ∧ Live w r := by
-  rw [Twin.Body.Kernel.native.Verifier.lit.eq_body] at call
-  have src : native.Verifier.lit v k = Result.ok (r, w) := by
-    unfold native.Verifier.lit
-    obtain ⟨bu, hbu, call⟩ := body_bind_lift_ok call
-    obtain ⟨a, ha, call⟩ := body_bind_lift_ok call
-    obtain ⟨⟨i, t⟩, _, hn, call⟩ := body_bind_ok call
-    have hnEq := Leap.Host.Transfer.term.Terms.node_src hv.store.terms.store hv.levels.mem
-      legal hn
-    rw [hbu, bind_ok, ha, bind_ok, hnEq, bind_ok]
-    exact (body_lift_ok call).1
-  exact VF.lit hv src
+    Step v w ∧ VS rows Δ w ∧ Live w r :=
+  VF.lit hv (Leap.Host.Transfer.native.Verifier.lit_src hv.store.terms.store hv.levels.mem legal call).1
 
 theorem prop {rows Δ} {v w : native.Verifier} {r : U32}
     {o : Option InputId} {q rest : Cursor pureSignature}
     (hv : VS rows Δ v) (legal : AllReplies (LegalReply pureSessionProgram.closures o) q := by assumption)
     (call : (Twin.Body.Kernel.native.Verifier.prop v).eval
       (Twin.Body.Kernel.native.Verifier.prop v).entry q = Result.ok ((r, w), rest)) :
-    Step v w ∧ VS rows Δ w ∧ Live w r := by
-  rw [Twin.Body.Kernel.native.Verifier.prop.eq_body] at call
-  have src : native.Verifier.prop v = Result.ok (r, w) := by
-    unfold native.Verifier.prop
-    obtain ⟨⟨i, t⟩, _, hn, call⟩ := body_bind_ok call
-    have hnEq := Leap.Host.Transfer.term.Terms.node_src hv.store.terms.store hv.levels.mem
-      legal hn
-    rw [hnEq, bind_ok]
-    exact (body_lift_ok call).1
-  exact VF.prop hv src
+    Step v w ∧ VS rows Δ w ∧ Live w r :=
+  VF.prop hv (Leap.Host.Transfer.native.Verifier.prop_src hv.store.terms.store hv.levels.mem legal call).1
 
 theorem c1 {rows Δ} {v w : native.Verifier} {n r : U32} {k : Usize}
     {o : Option InputId} {q rest : Cursor pureSignature}
     (hv : VS rows Δ v) (legal : AllReplies (LegalReply pureSessionProgram.closures o) q := by assumption)
     (call : (Twin.Body.Kernel.native.Verifier.c1 v n k).eval
       (Twin.Body.Kernel.native.Verifier.c1 v n k).entry q = Result.ok ((r, w), rest)) :
-    Step v w ∧ VS rows Δ w ∧ Live w r := by
-  rw [Twin.Body.Kernel.native.Verifier.c1.eq_body] at call
-  have src : native.Verifier.c1 v n k = Result.ok (r, w) := by
-    unfold native.Verifier.c1
-    obtain ⟨lv, hlv, call⟩ := body_bind_lift_ok call
-    obtain ⟨⟨i, t⟩, _, hc, call⟩ := body_bind_ok call
-    have hcEq := Leap.Host.Transfer.term.Terms.constant_src hv.store.terms.store hv.levels.mem
-      legal hc
-    rw [hlv, bind_ok]
-    simp only [hcEq, bind_ok]
-    exact (body_lift_ok call).1
-  exact VF.c1 hv src
+    Step v w ∧ VS rows Δ w ∧ Live w r :=
+  VF.c1 hv (Leap.Host.Transfer.native.Verifier.c1_src hv.store.terms.store hv.levels.mem legal call).1
 
 theorem hole {rows Δ} {v w : native.Verifier} {r : U32 × U32}
     {o : Option InputId} {q rest : Cursor pureSignature}
     (hv : VS rows Δ v) (legal : AllReplies (LegalReply pureSessionProgram.closures o) q := by assumption)
     (call : (Twin.Body.Kernel.native.Verifier.hole v).eval
       (Twin.Body.Kernel.native.Verifier.hole v).entry q = Result.ok ((r, w), rest)) :
-    Step v w ∧ VS rows Δ w ∧ Live w r.2 := by
-  rw [Twin.Body.Kernel.native.Verifier.hole.eq_body] at call
-  have src : native.Verifier.hole v = Result.ok (r, w) := by
-    unfold native.Verifier.hole
-    obtain ⟨i, hi, call⟩ := body_bind_lift_ok call
-    obtain ⟨⟨i1, t⟩, _, hn, call⟩ := body_bind_ok call
-    have hnEq := Leap.Host.Transfer.term.Terms.node_src hv.store.terms.store hv.levels.mem
-      legal hn
-    rw [hi, bind_ok, hnEq, bind_ok]
-    exact (body_lift_ok call).1
-  exact VF.hole hv src
+    Step v w ∧ VS rows Δ w ∧ Live w r.2 :=
+  VF.hole hv (Leap.Host.Transfer.native.Verifier.hole_src hv.store.terms.store hv.levels.mem legal call).1
 
 theorem app {rows Δ} {v w : native.Verifier} {f r : U32} {args : Slice U32}
     {o : Option InputId} {q rest : Cursor pureSignature}
@@ -196,15 +152,8 @@ theorem app {rows Δ} {v w : native.Verifier} {f r : U32} {args : Slice U32}
     (call : (Twin.Body.Kernel.native.Verifier.app v f args).eval
       (Twin.Body.Kernel.native.Verifier.app v f args).entry q = Result.ok ((r, w), rest))
     (hf : Live v f := by vlive) (hargs : ∀ a ∈ args.val, Live v a := by vlive_slice) :
-    Step v w ∧ VS rows Δ w ∧ Live w r := by
-  rw [Twin.Body.Kernel.native.Verifier.app.eq_body] at call
-  have src : native.Verifier.app v f args = Result.ok (r, w) := by
-    unfold native.Verifier.app
-    obtain ⟨⟨i, t⟩, _, ha, call⟩ := body_bind_ok call
-    have haEq := Leap.Host.Transfer.term.Terms.apps_src hv.store.terms.store hv.levels.mem legal ha
-    rw [haEq, bind_ok]
-    exact (body_lift_ok call).1
-  exact VF.app hv src hf hargs
+    Step v w ∧ VS rows Δ w ∧ Live w r :=
+  VF.app hv (Leap.Host.Transfer.native.Verifier.app_src hv.store.terms.store hv.levels.mem legal call).1 hf hargs
 
 theorem arrow {rows Δ} {v w : native.Verifier} {dom body r : U32}
     {o : Option InputId} {q rest : Cursor pureSignature}
@@ -212,16 +161,8 @@ theorem arrow {rows Δ} {v w : native.Verifier} {dom body r : U32}
     (call : (Twin.Body.Kernel.native.Verifier.arrow v dom body).eval
       (Twin.Body.Kernel.native.Verifier.arrow v dom body).entry q = Result.ok ((r, w), rest))
     (hd : Live v dom := by vlive) (hb : Live v body := by vlive) :
-    Step v w ∧ VS rows Δ w ∧ Live w r := by
-  rw [Twin.Body.Kernel.native.Verifier.arrow.eq_body] at call
-  have src : native.Verifier.arrow v dom body = Result.ok (r, w) := by
-    unfold native.Verifier.arrow
-    obtain ⟨⟨i, t⟩, _, hn, call⟩ := body_bind_ok call
-    have hnEq := Leap.Host.Transfer.term.Terms.node_src hv.store.terms.store hv.levels.mem
-      legal hn
-    rw [hnEq, bind_ok]
-    exact (body_lift_ok call).1
-  exact VF.arrow hv src hd hb
+    Step v w ∧ VS rows Δ w ∧ Live w r :=
+  VF.arrow hv (Leap.Host.Transfer.native.Verifier.arrow_src hv.store.terms.store hv.levels.mem legal call).1 hd hb
 
 theorem konst {rows Δ} {v w : native.Verifier} {dom body r : U32}
     {o : Option InputId} {q rest : Cursor pureSignature}
@@ -229,16 +170,8 @@ theorem konst {rows Δ} {v w : native.Verifier} {dom body r : U32}
     (call : (Twin.Body.Kernel.native.Verifier.konst v dom body).eval
       (Twin.Body.Kernel.native.Verifier.konst v dom body).entry q = Result.ok ((r, w), rest))
     (hd : Live v dom := by vlive) (hb : Live v body := by vlive) :
-    Step v w ∧ VS rows Δ w ∧ Live w r := by
-  rw [Twin.Body.Kernel.native.Verifier.konst.eq_body] at call
-  have src : native.Verifier.konst v dom body = Result.ok (r, w) := by
-    unfold native.Verifier.konst
-    obtain ⟨⟨i, t⟩, _, hn, call⟩ := body_bind_ok call
-    have hnEq := Leap.Host.Transfer.term.Terms.node_src hv.store.terms.store hv.levels.mem
-      legal hn
-    rw [hnEq, bind_ok]
-    exact (body_lift_ok call).1
-  exact VF.konst hv src hd hb
+    Step v w ∧ VS rows Δ w ∧ Live w r :=
+  VF.konst hv (Leap.Host.Transfer.native.Verifier.konst_src hv.store.terms.store hv.levels.mem legal call).1 hd hb
 
 theorem pi {rows Δ} {v w : native.Verifier} {p dom body r : U32}
     {o : Option InputId} {q rest : Cursor pureSignature}
@@ -247,7 +180,7 @@ theorem pi {rows Δ} {v w : native.Verifier} {p dom body r : U32}
       (Twin.Body.Kernel.native.Verifier.pi v p dom body).entry q = Result.ok ((r, w), rest))
     (hd : Live v dom := by vlive) (hb : Live v body := by vlive) :
     Step v w ∧ VS rows Δ w ∧ Live w r :=
-  VF.pi hv (verifier_pi_srcP hv.store hv.levels legal call).1 hd hb
+  VF.pi hv (Leap.Host.Transfer.native.Verifier.pi_src hv.store.terms.store hv.levels.mem legal call).1 hd hb
 
 theorem lam {rows Δ} {v w : native.Verifier} {p dom body r : U32}
     {o : Option InputId} {q rest : Cursor pureSignature}
@@ -256,38 +189,15 @@ theorem lam {rows Δ} {v w : native.Verifier} {p dom body r : U32}
       (Twin.Body.Kernel.native.Verifier.lam v p dom body).entry q = Result.ok ((r, w), rest))
     (hd : Live v dom := by vlive) (hb : Live v body := by vlive) :
     Step v w ∧ VS rows Δ w ∧ Live w r :=
-  VF.lam hv (verifier_lam_srcP hv.store hv.levels legal call).1 hd hb
+  VF.lam hv (Leap.Host.Transfer.native.Verifier.lam_src hv.store.terms.store hv.levels.mem legal call).1 hd hb
 
 theorem bool_lit {rows Δ} {v w : native.Verifier} {bit : Bool} {r : Option U32}
     {o : Option InputId} {q rest : Cursor pureSignature}
     (hv : VS rows Δ v) (legal : AllReplies (LegalReply pureSessionProgram.closures o) q := by assumption)
     (call : (Twin.Body.Kernel.native.Verifier.bool_lit v bit).eval
       (Twin.Body.Kernel.native.Verifier.bool_lit v bit).entry q = Result.ok ((r, w), rest)) :
-    Step v w ∧ VS rows Δ w ∧ ∀ i, r = some i → Live w i := by
-  rw [Twin.Body.Kernel.native.Verifier.bool_lit.eq_body] at call
-  generalize v.boolean = bopt at call
-  cases bopt with
-  | none =>
-    obtain ⟨fin, _⟩ := body_lift_ok call
-    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
-    exact ⟨Step.refl hv, hv, fun _ h => by cases h⟩
-  | some val =>
-    obtain ⟨b, no, yes⟩ := val
-    cases bit with
-    | true =>
-      replace call := (body_dite_pos rfl).symm.trans call
-      obtain ⟨⟨i, w1⟩, _, hc, call⟩ := body_bind_ok call
-      obtain ⟨fin, _⟩ := body_lift_ok call
-      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
-      obtain ⟨st, vs, li⟩ := VFP.c hv legal hc
-      exact ⟨st, vs, fun _ h => by cases h; exact li⟩
-    | false =>
-      replace call := (body_dite_neg (by decide)).symm.trans call
-      obtain ⟨⟨i, w1⟩, _, hc, call⟩ := body_bind_ok call
-      obtain ⟨fin, _⟩ := body_lift_ok call
-      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
-      obtain ⟨st, vs, li⟩ := VFP.c hv legal hc
-      exact ⟨st, vs, fun _ h => by cases h; exact li⟩
+    Step v w ∧ VS rows Δ w ∧ ∀ i, r = some i → Live w i :=
+  VF.bool_lit hv (Leap.Host.Transfer.native.Verifier.bool_lit_src hv.store.terms.store hv.levels.mem legal call).1
 
 theorem holds {rows Δ} {v w : native.Verifier} {ctx : Slice (U32 × U32)} {ty lhs rhs : U32}
     {r : Option Unit} {o : Option InputId} {q rest : Cursor pureSignature}
@@ -318,7 +228,7 @@ theorem fix_functional_live {rows Δ ev} {v : native.Verifier} {u : U32} {over :
       (Twin.Body.Kernel.native.fix_functional v.en.t ev u over).entry q = Result.ok (res, rest)) :
     ∀ x, res = some x → Live v x.2 ∧ ∀ y, x.1 = some y → Live v y := by
   obtain ⟨ctx, hE⟩ := he
-  exact VF.fix_functional_live hv ⟨ctx, hE⟩ (native_fix_functional_srcP hv.store.terms.store hE legal call)
+  exact VF.fix_functional_live hv ⟨ctx, hE⟩ (native_fix_functional_srcP hv.store.terms.store hE.declsFlat legal call)
 
 theorem bitwise_function_live {rows Δ ev} {v : native.Verifier} {op b : U32}
     {res : Option U32} {o : Option InputId} {q rest : Cursor pureSignature}

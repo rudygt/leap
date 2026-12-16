@@ -729,7 +729,7 @@ private theorem holds_schema_ty_rowP {rows Δ v out ctx ty lhs rhs n} {o : Optio
     · exact ht
   obtain ⟨entered, p, l, r, level, checkedType, checkedLhs, afterWrap, afterType, afterLhs,
     wrapRun, typedRun, _, _, _⟩ := nativeHolds_positive_callsP call
-  have wrap := verifier_holds_loop_srcP hv.store hv.levels legal wrapRun
+  have wrap := (Leap.Host.Transfer.native.Verifier.holds_loop_src hv.store.terms.store hv.levels.mem legal wrapRun).1
   obtain ⟨_, cutWrap⟩ := body_prefix _ _ wrapRun
   have legalWrap := allReplies_suffix (cutWrap ▸ legal)
   obtain ⟨hb, ext, _⟩ := holds_loop_frame ctx v ty lhs rhs _ _ wrap base ht hl hr domains
@@ -796,7 +796,7 @@ private theorem holds_schema_rowP {rows Δ v out ctx ty lhs rhs n} {o : Option I
   have hl := rawTermDenotes_lt base.1.terms.store read
   obtain ⟨entered, p, l, r, level, checkedType, checkedLhs, afterWrap, afterType, afterLhs,
     wrapRun, typedRun, lhsRun, _, _⟩ := nativeHolds_positive_callsP call
-  have wrap := verifier_holds_loop_srcP hv.store hv.levels legal wrapRun
+  have wrap := (Leap.Host.Transfer.native.Verifier.holds_loop_src hv.store.terms.store hv.levels.mem legal wrapRun).1
   obtain ⟨_, cutWrap⟩ := body_prefix _ _ wrapRun
   have legalWrap := allReplies_suffix (cutWrap ▸ legal)
   obtain ⟨hb, ext, _⟩ := holds_loop_frame ctx v ty lhs rhs _ _ wrap base ht hl hr domains
@@ -891,7 +891,7 @@ private theorem schema_holdP {rows Δ v w ctx ty lhs rhs} {o : Option InputId}
   obtain ⟨step, hvs⟩ := verifier_holds_frameP state ht hl hr domains legal call
   obtain ⟨entered, _, _, _, _, _, _, _, _, _, wrapRun, _, _, hwEq, _⟩ :=
     nativeHolds_positive_callsP call
-  have wrap := verifier_holds_loop_srcP state.store state.levels legal wrapRun
+  have wrap := (Leap.Host.Transfer.native.Verifier.holds_loop_src state.store.terms.store state.levels.mem legal wrapRun).1
   obtain ⟨hb, _, _⟩ := holds_loop_frame ctx v ty lhs rhs _ _ wrap state.base ht hl hr domains
   dsimp only at hb
   exact ⟨step, hvs rfl, by rw [hwEq, hb]; exact ⟨rfl, rfl⟩⟩

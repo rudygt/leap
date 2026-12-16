@@ -263,6 +263,7 @@ import Layered.Nbe.Physical.Knot
 import Layered.Check.TermArenasEq
 import Layered.Check.VerifierLevelP
 import Layered.Check.VerifierInstP
+import Layered.Check.VerifierBuildersSrcP
 import Layered.Check.VerifierHoldsP
 import Layered.Check.VerifierOpPrimP
 import Layered.Check.VerifierOpMethodsP

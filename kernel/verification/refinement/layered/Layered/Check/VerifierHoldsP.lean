@@ -1,6 +1,7 @@
 import Layered.Check.VerifierInstP
 import Layered.Check.VerifierFrameCore
 import Layered.Check.VerifierBinders
+import Layered.Check.VerifierBuildersSrcP
 import LeapRefinement.Transfer.Twin.TermLevels
 import Layered.Stateful.DeclareNodeP
 import Layered.Stateful.WorkerSubstituteP
@@ -3117,115 +3118,6 @@ namespace Layered.Check
 
 open Leap.Host.Occurrence Leap.Host.Accessors Layered.Session Layered.Stateful.VerifierHoldsImpl
 
-/-! ### `Verifier.pi`, `Verifier.lam`, and `Verifier.holds_loop` source replay without `LevelMapBaseOK` -/
-
-/-- `Verifier.pi` replays to its source equation and preserves `StoreOK` + `LevelArenaWF`. -/
-theorem verifier_pi_srcP {v : native.Verifier} {p dom body : U32} {out : U32 × native.Verifier}
-    {o : Option InputId} {q rest : Cursor pureSignature}
-    (store : StoreOK v.en.t.u.levels v.en.t.scope) (levels : LevelArenaWF v.en.t.u.levels)
-    (legal : AllReplies (LegalReply pureSessionProgram.closures o) q)
-    (run : (Twin.Body.Kernel.native.Verifier.pi v p dom body).eval
-      (Twin.Body.Kernel.native.Verifier.pi v p dom body).entry q = Result.ok (out, rest)) :
-    native.Verifier.pi v p dom body = Result.ok out ∧
-      StoreOK out.2.en.t.u.levels out.2.en.t.scope ∧ LevelArenaWF out.2.en.t.u.levels := by
-  rw [Twin.Body.Kernel.native.Verifier.pi.eq_body] at run
-  unfold native.Verifier.pi
-  obtain ⟨⟨b1, t1⟩, _, absRun, run⟩ := body_bind_ok run
-  have absEq := Leap.Host.Transfer.term.Terms.abstract_free_src store.terms.store levels.mem legal absRun
-  obtain ⟨_, cut⟩ := body_prefix _ _ absRun
-  obtain ⟨store1, _, hu1, _⟩ := abstract_free_ok store absEq
-  obtain ⟨⟨i, t2⟩, _, nodeRun, run⟩ := body_bind_ok run
-  have nodeEq := Leap.Host.Transfer.term.Terms.node_src store1.terms.store (hu1.symm ▸ levels.mem)
-    (allReplies_suffix (cut ▸ legal)) nodeRun
-  obtain ⟨store2, _, hu2, _⟩ := terms_node_store_ok store1 nodeEq
-  rcases out with ⟨outI, outV⟩
-  obtain ⟨fin, _⟩ := body_lift_ok run
-  obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
-  refine ⟨?_, store2, by rw [hu2, hu1]; exact levels⟩
-  simp only [absEq, bind_ok, Aeneas.Std.uncurry_apply_pair, nodeEq]
-
-/-- `Verifier.lam` replays to its source equation and preserves `StoreOK` + `LevelArenaWF`. -/
-theorem verifier_lam_srcP {v : native.Verifier} {p dom body : U32} {out : U32 × native.Verifier}
-    {o : Option InputId} {q rest : Cursor pureSignature}
-    (store : StoreOK v.en.t.u.levels v.en.t.scope) (levels : LevelArenaWF v.en.t.u.levels)
-    (legal : AllReplies (LegalReply pureSessionProgram.closures o) q)
-    (run : (Twin.Body.Kernel.native.Verifier.lam v p dom body).eval
-      (Twin.Body.Kernel.native.Verifier.lam v p dom body).entry q = Result.ok (out, rest)) :
-    native.Verifier.lam v p dom body = Result.ok out ∧
-      StoreOK out.2.en.t.u.levels out.2.en.t.scope ∧ LevelArenaWF out.2.en.t.u.levels := by
-  rw [Twin.Body.Kernel.native.Verifier.lam.eq_body] at run
-  unfold native.Verifier.lam
-  obtain ⟨⟨b1, t1⟩, _, absRun, run⟩ := body_bind_ok run
-  have absEq := Leap.Host.Transfer.term.Terms.abstract_free_src store.terms.store levels.mem legal absRun
-  obtain ⟨_, cut⟩ := body_prefix _ _ absRun
-  obtain ⟨store1, _, hu1, _⟩ := abstract_free_ok store absEq
-  obtain ⟨⟨i, t2⟩, _, nodeRun, run⟩ := body_bind_ok run
-  have nodeEq := Leap.Host.Transfer.term.Terms.node_src store1.terms.store (hu1.symm ▸ levels.mem)
-    (allReplies_suffix (cut ▸ legal)) nodeRun
-  obtain ⟨store2, _, hu2, _⟩ := terms_node_store_ok store1 nodeEq
-  rcases out with ⟨outI, outV⟩
-  obtain ⟨fin, _⟩ := body_lift_ok run
-  obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective fin)
-  refine ⟨?_, store2, by rw [hu2, hu1]; exact levels⟩
-  simp only [absEq, bind_ok, Aeneas.Std.uncurry_apply_pair, nodeEq]
-
-/-- `Verifier.holds_loop` replays to its source equation under `StoreOK` + `LevelArenaWF`. -/
-theorem verifier_holds_loop_srcP {ctx : Slice (U32 × U32)} {v : native.Verifier}
-    {pi l r : U32} {i : Usize} {out : native.Verifier × U32 × U32 × U32}
-    {o : Option InputId} {q rest : Cursor pureSignature}
-    (store : StoreOK v.en.t.u.levels v.en.t.scope) (levels : LevelArenaWF v.en.t.u.levels)
-    (legal : AllReplies (LegalReply pureSessionProgram.closures o) q)
-    (run : (Twin.Body.Kernel.native.Verifier.holds_loop ctx v pi l r i).eval
-      (Twin.Body.Kernel.native.Verifier.holds_loop ctx v pi l r i).entry q = Result.ok (out, rest)) :
-    native.Verifier.holds_loop ctx v pi l r i = Result.ok out := by
-  rw [Twin.Body.Kernel.native.Verifier.holds_loop.eq_body] at run
-  refine (Body.mutual_spec
-    (spec := fun (_ : Unit) (p : Slice (U32 × U32) × native.Verifier × U32 × U32 × U32 × Usize)
-      qc (out : native.Verifier × U32 × U32 × U32) tail =>
-      (∃ pre, qc = pre ++ tail) ∧
-      (StoreOK p.2.1.en.t.u.levels p.2.1.en.t.scope → LevelArenaWF p.2.1.en.t.u.levels →
-        AllReplies (LegalReply pureSessionProgram.closures o) qc →
-        native.Verifier.holds_loop p.1 p.2.1 p.2.2.1 p.2.2.2.1 p.2.2.2.2.1 p.2.2.2.2.2 = Result.ok out))
-    _ ?_ () (ctx, v, pi, l, r, i) q out rest run).2 store levels legal
-  intro _ ⟨ctx, v, pi, l, r, i⟩ calls ih q out rest run
-  refine ⟨member_prefix (fun j x q w mid call => (ih j x q w mid call).1) _ _ run, ?_⟩
-  intro store levels legal
-  rw [native.Verifier.holds_loop.eq_def]
-  dsimp only at run ⊢
-  by_cases hpos : i > 0#usize
-  · rw [ite_eq_left hpos]
-    replace run := (evalWith_dite_pos hpos).symm.trans run
-    obtain ⟨i1, hi1, run⟩ := bind_lift_ok run
-    obtain ⟨⟨p, x⟩, hpx, run⟩ := bind_lift_ok run
-    obtain ⟨⟨y, dom⟩, hd, run⟩ := bind_lift_ok run
-    obtain ⟨⟨pi1, v1⟩, q1, c1Run, run⟩ := bind_body_ok run
-    obtain ⟨c1Eq, st1, lv1⟩ := verifier_pi_srcP store levels legal c1Run
-    obtain ⟨_, cut1⟩ := body_prefix _ _ c1Run
-    have legal1 := allReplies_suffix (cut1 ▸ legal)
-    obtain ⟨⟨l1, v2⟩, q2, c2Run, run⟩ := bind_body_ok run
-    obtain ⟨c2Eq, st2, lv2⟩ := verifier_lam_srcP st1 lv1 legal1 c2Run
-    obtain ⟨_, cut2⟩ := body_prefix _ _ c2Run
-    have legal2 := allReplies_suffix (cut2 ▸ legal1)
-    obtain ⟨⟨r1, v3⟩, q3, c3Run, run⟩ := bind_body_ok run
-    obtain ⟨c3Eq, st3, lv3⟩ := verifier_lam_srcP st2 lv2 legal2 c3Run
-    obtain ⟨_, cut3⟩ := body_prefix _ _ c3Run
-    have legal3 := allReplies_suffix (cut3 ▸ legal2)
-    have tailEq := (ih () (ctx, v3, pi1, l1, r1, i1) q3 out rest (MBody.evalWith_call_ok run)).2
-      st3 lv3 legal3
-    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective (hpx.symm.trans hd))
-    rw [hi1, bind_ok, hpx, bind_ok]
-    simp only [Aeneas.Std.uncurry_apply_pair, bind_ok]
-    rw [c1Eq, bind_ok]
-    simp only [Aeneas.Std.uncurry_apply_pair]
-    rw [c2Eq, bind_ok]
-    simp only [Aeneas.Std.uncurry_apply_pair]
-    rw [c3Eq, bind_ok]
-    simp only [Aeneas.Std.uncurry_apply_pair]
-    exact tailEq
-  · rw [ite_eq_right hpos]
-    replace run := (evalWith_dite_neg hpos).symm.trans run
-    exact (MBody.evalWith_lift_ok run).1
-
 /-! ### Full run-level frame of `Verifier.holds` (both `some ()` and `none`) -/
 
 private theorem verifierState_of_enginePost {rows : U32 → Option env.Decl} {G G' : Ghost} {Δ : Ctx}
@@ -3367,7 +3259,7 @@ theorem verifier_holds_frameP {rows : U32 → Option env.Decl} {Δ : Ctx}
   obtain ⟨G, state⟩ := hv
   rw [Twin.Body.Kernel.native.Verifier.holds.eq_body] at run
   obtain ⟨⟨built, pi, l, r⟩, afterWrap, wrapRun, run⟩ := body_bind_ok run
-  have wrapEq := verifier_holds_loop_srcP state.store state.levels legal wrapRun
+  have wrapEq := (Leap.Host.Transfer.native.Verifier.holds_loop_src state.store.terms.store state.levels.mem legal wrapRun).1
   obtain ⟨_, cutWrap⟩ := body_prefix _ _ wrapRun
   have legal := allReplies_suffix (cutWrap ▸ legal)
   obtain ⟨same, ext, sameU⟩ := holds_loop_frame ctx v ty lhs rhs _ (built, pi, l, r) wrapEq

@@ -7938,7 +7938,7 @@ theorem fix_functional_closed_readP {v : native.Verifier} {G : Ghost} {Δ : Laye
     (Layered.Check.CTermHasStr (fun x => termCell v.en.t.scope x.val) gv →
       Layered.Check.StringKnownClean (maskedNatFree v S_drop) S_drop) := by
   obtain ⟨rows, st⟩ := hst.vs
-  have hsrc := Layered.Check.native_fix_functional_srcP st.store.terms.store st.envOK legal hcall
+  have hsrc := Layered.Check.native_fix_functional_srcP st.store.terms.store st.envOK.declsFlat legal hcall
   obtain ⟨d, val, hints, body, head, args, sl, hrow, hkind, harm, hspine, hsliced, hfour, hlast⟩ :=
     Layered.Check.fix_functional_row st.envOK.table hsrc
   rcases harm with ⟨-, -, hbv⟩ | ⟨habs, _⟩; swap; cases habs
@@ -8078,7 +8078,7 @@ theorem fix_functional_wrapped_readP {v : native.Verifier} {G : Ghost} {Δ : Lay
     (Layered.Check.CTermHasStr (fun x => termCell w.en.t.scope x.val) wrapped →
       Layered.Check.StringKnownClean (maskedNatFree w S_drop) S_drop) := by
   obtain ⟨rows, st⟩ := hst.vs
-  have hsrc := Layered.Check.native_fix_functional_srcP st.store.terms.store st.envOK legal1 hcall
+  have hsrc := Layered.Check.native_fix_functional_srcP st.store.terms.store st.envOK.declsFlat legal1 hcall
   obtain ⟨d, val, hints, body, head, args, sl, hrow, hkind, harm, hspine, hsliced, hfour, hlast⟩ :=
     Layered.Check.fix_functional_row st.envOK.table hsrc
   rcases harm with ⟨habs, _⟩ | ⟨-, dom', hdomEq, hlamCell⟩
@@ -9004,7 +9004,7 @@ start_proof verifier_gcd_soundP_parts {v w : native.Verifier} {G : Ghost} {Δ : 
   -- Note: `fix_functional ... false` always returns `dom = none`!
   have hdomNone : dom = none := by
     obtain ⟨rows1, st1⟩ := hst1.vs
-    have hsrc := Layered.Check.native_fix_functional_srcP st1.store.terms.store st1.envOK l1 hff'
+    have hsrc := Layered.Check.native_fix_functional_srcP st1.store.terms.store st1.envOK.declsFlat l1 hff'
     obtain ⟨_, _, _, _, _, _, _, _, _, harm, _, _, _, _⟩ :=
       Layered.Check.fix_functional_row st1.envOK.table hsrc
     rcases harm with ⟨-, h, -⟩ | ⟨h, _⟩
@@ -10757,7 +10757,7 @@ resume_proof verifier_bitwise_soundP_parts := by
     have h1 : z = fn := by simpa [Array.to_slice, Array.make] using hz
     subst h1; exact hfn1'.lt hst1') l4 happG
   have hgvCell : termCell v2.en.t.scope gv.val = some (.App func1 fn) := by
-    have hsrc := verifier_app_srcP hst1'.storeOK hst1'.levelsWF l4 happG
+    have hsrc := (Leap.Host.Transfer.native.Verifier.app_src hst1'.storeOK.terms.store hst1'.levelsWF.mem l4 happG).1
     unfold native.Verifier.app at hsrc
     obtain ⟨⟨g0, t2⟩, happs, hsrc⟩ := bind_eq_ok hsrc
     obtain ⟨h1, h2⟩ := Prod.mk.inj (Result.ok_injective hsrc)

@@ -3224,140 +3224,7 @@ theorem v_lam {v w : native.Verifier} {G : Ghost} {Δ : Layered.Nbe.Ctx}
     | lamBody hc' h => rw [hcell] at hc'; cases hc'; exact hstr1 h
     | _ => simp only [hcell, Option.some.injEq, reduceCtorEq] at *
 
-/-! ### Twin-to-source transfers and Twin builder wrappers (`v_*P`) -/
-
-theorem verifier_c_srcP {v w : native.Verifier} {n i : U32}
-    {o : Option Leap.EndStatement.InputId} {q rest : Cursor pureSignature}
-    (store : Layered.Terms.StoreOK v.en.t.u.levels v.en.t.scope)
-    (levels : LevelArenaWF v.en.t.u.levels)
-    (legal : AllReplies (LegalReply pureClosures o) q)
-    (call : (Twin.Body.Kernel.native.Verifier.c v n).eval
-      (Twin.Body.Kernel.native.Verifier.c v n).entry q = .ok ((i, w), rest)) :
-    native.Verifier.c v n = Result.ok (i, w) := by
-  rw [Twin.Body.Kernel.native.Verifier.c.eq_body] at call
-  unfold native.Verifier.c
-  obtain ⟨s, hs, call⟩ := body_bind_lift_ok call
-  obtain ⟨⟨j, t⟩, _, hc, call⟩ := body_bind_ok call
-  have hcEq := Leap.Host.Transfer.term.Terms.constant_src store.terms.store levels.mem
-    legal hc
-  rw [hs, bind_ok, hcEq, bind_ok]
-  exact (body_lift_ok call).1
-
-theorem verifier_c1_srcP {v w : native.Verifier} {n i : U32} {k : Usize}
-    {o : Option Leap.EndStatement.InputId} {q rest : Cursor pureSignature}
-    (store : Layered.Terms.StoreOK v.en.t.u.levels v.en.t.scope)
-    (levels : LevelArenaWF v.en.t.u.levels)
-    (legal : AllReplies (LegalReply pureClosures o) q)
-    (call : (Twin.Body.Kernel.native.Verifier.c1 v n k).eval
-      (Twin.Body.Kernel.native.Verifier.c1 v n k).entry q = .ok ((i, w), rest)) :
-    native.Verifier.c1 v n k = Result.ok (i, w) := by
-  rw [Twin.Body.Kernel.native.Verifier.c1.eq_body] at call
-  unfold native.Verifier.c1
-  obtain ⟨lv, hlv, call⟩ := body_bind_lift_ok call
-  obtain ⟨⟨j, t⟩, _, hc, call⟩ := body_bind_ok call
-  have hcEq := Leap.Host.Transfer.term.Terms.constant_src store.terms.store levels.mem
-    legal hc
-  rw [hlv, bind_ok]
-  simp only [hcEq, bind_ok]
-  exact (body_lift_ok call).1
-
-theorem verifier_hole_srcP {v w : native.Verifier} {p i : U32}
-    {o : Option Leap.EndStatement.InputId} {q rest : Cursor pureSignature}
-    (store : Layered.Terms.StoreOK v.en.t.u.levels v.en.t.scope)
-    (levels : LevelArenaWF v.en.t.u.levels)
-    (legal : AllReplies (LegalReply pureClosures o) q)
-    (call : (Twin.Body.Kernel.native.Verifier.hole v).eval
-      (Twin.Body.Kernel.native.Verifier.hole v).entry q = .ok (((p, i), w), rest)) :
-    native.Verifier.hole v = Result.ok ((p, i), w) := by
-  rw [Twin.Body.Kernel.native.Verifier.hole.eq_body] at call
-  unfold native.Verifier.hole
-  obtain ⟨j, hj, call⟩ := body_bind_lift_ok call
-  obtain ⟨⟨i1, t⟩, _, hn, call⟩ := body_bind_ok call
-  have hnEq := Leap.Host.Transfer.term.Terms.node_src store.terms.store levels.mem
-    legal hn
-  rw [hj, bind_ok, hnEq, bind_ok]
-  exact (body_lift_ok call).1
-
-theorem verifier_lit_srcP {v w : native.Verifier} {k i : U32}
-    {o : Option Leap.EndStatement.InputId} {q rest : Cursor pureSignature}
-    (store : Layered.Terms.StoreOK v.en.t.u.levels v.en.t.scope)
-    (levels : LevelArenaWF v.en.t.u.levels)
-    (legal : AllReplies (LegalReply pureClosures o) q)
-    (call : (Twin.Body.Kernel.native.Verifier.lit v k).eval
-      (Twin.Body.Kernel.native.Verifier.lit v k).entry q = .ok ((i, w), rest)) :
-    native.Verifier.lit v k = Result.ok (i, w) := by
-  rw [Twin.Body.Kernel.native.Verifier.lit.eq_body] at call
-  unfold native.Verifier.lit
-  obtain ⟨bu, hbu, call⟩ := body_bind_lift_ok call
-  obtain ⟨a, ha, call⟩ := body_bind_lift_ok call
-  obtain ⟨⟨j, t⟩, _, hn, call⟩ := body_bind_ok call
-  have hnEq := Leap.Host.Transfer.term.Terms.node_src store.terms.store levels.mem
-    legal hn
-  rw [hbu, bind_ok, ha, bind_ok, hnEq, bind_ok]
-  exact (body_lift_ok call).1
-
-theorem verifier_prop_srcP {v w : native.Verifier} {i : U32}
-    {o : Option Leap.EndStatement.InputId} {q rest : Cursor pureSignature}
-    (store : Layered.Terms.StoreOK v.en.t.u.levels v.en.t.scope)
-    (levels : LevelArenaWF v.en.t.u.levels)
-    (legal : AllReplies (LegalReply pureClosures o) q)
-    (call : (Twin.Body.Kernel.native.Verifier.prop v).eval
-      (Twin.Body.Kernel.native.Verifier.prop v).entry q = .ok ((i, w), rest)) :
-    native.Verifier.prop v = Result.ok (i, w) := by
-  rw [Twin.Body.Kernel.native.Verifier.prop.eq_body] at call
-  unfold native.Verifier.prop
-  obtain ⟨⟨j, t⟩, _, hn, call⟩ := body_bind_ok call
-  have hnEq := Leap.Host.Transfer.term.Terms.node_src store.terms.store levels.mem
-    legal hn
-  rw [hnEq, bind_ok]
-  exact (body_lift_ok call).1
-
-theorem verifier_app_srcP {v w : native.Verifier} {f i : U32} {args : Slice U32}
-    {o : Option Leap.EndStatement.InputId} {q rest : Cursor pureSignature}
-    (store : Layered.Terms.StoreOK v.en.t.u.levels v.en.t.scope)
-    (levels : LevelArenaWF v.en.t.u.levels)
-    (legal : AllReplies (LegalReply pureClosures o) q)
-    (call : (Twin.Body.Kernel.native.Verifier.app v f args).eval
-      (Twin.Body.Kernel.native.Verifier.app v f args).entry q = .ok ((i, w), rest)) :
-    native.Verifier.app v f args = Result.ok (i, w) := by
-  rw [Twin.Body.Kernel.native.Verifier.app.eq_body] at call
-  unfold native.Verifier.app
-  obtain ⟨⟨j, t⟩, _, ha, call⟩ := body_bind_ok call
-  have haEq := Leap.Host.Transfer.term.Terms.apps_src store.terms.store levels.mem legal ha
-  rw [haEq, bind_ok]
-  exact (body_lift_ok call).1
-
-theorem verifier_arrow_srcP {v w : native.Verifier} {dom body i : U32}
-    {o : Option Leap.EndStatement.InputId} {q rest : Cursor pureSignature}
-    (store : Layered.Terms.StoreOK v.en.t.u.levels v.en.t.scope)
-    (levels : LevelArenaWF v.en.t.u.levels)
-    (legal : AllReplies (LegalReply pureClosures o) q)
-    (call : (Twin.Body.Kernel.native.Verifier.arrow v dom body).eval
-      (Twin.Body.Kernel.native.Verifier.arrow v dom body).entry q = .ok ((i, w), rest)) :
-    native.Verifier.arrow v dom body = Result.ok (i, w) := by
-  rw [Twin.Body.Kernel.native.Verifier.arrow.eq_body] at call
-  unfold native.Verifier.arrow
-  obtain ⟨⟨j, t⟩, _, hn, call⟩ := body_bind_ok call
-  have hnEq := Leap.Host.Transfer.term.Terms.node_src store.terms.store levels.mem
-    legal hn
-  rw [hnEq, bind_ok]
-  exact (body_lift_ok call).1
-
-theorem verifier_konst_srcP {v w : native.Verifier} {dom body i : U32}
-    {o : Option Leap.EndStatement.InputId} {q rest : Cursor pureSignature}
-    (store : Layered.Terms.StoreOK v.en.t.u.levels v.en.t.scope)
-    (levels : LevelArenaWF v.en.t.u.levels)
-    (legal : AllReplies (LegalReply pureClosures o) q)
-    (call : (Twin.Body.Kernel.native.Verifier.konst v dom body).eval
-      (Twin.Body.Kernel.native.Verifier.konst v dom body).entry q = .ok ((i, w), rest)) :
-    native.Verifier.konst v dom body = Result.ok (i, w) := by
-  rw [Twin.Body.Kernel.native.Verifier.konst.eq_body] at call
-  unfold native.Verifier.konst
-  obtain ⟨⟨j, t⟩, _, hn, call⟩ := body_bind_ok call
-  have hnEq := Leap.Host.Transfer.term.Terms.node_src store.terms.store levels.mem
-    legal hn
-  rw [hnEq, bind_ok]
-  exact (body_lift_ok call).1
+/-! ### Twin builder wrappers (`v_*P`) -/
 
 theorem v_cP {v w : native.Verifier} {G : Ghost} {Δ : Layered.Nbe.Ctx}
     {S_drop : U32 → Bool} {g : GenContextC} {K₀ : U32 → Prop}
@@ -3372,7 +3239,7 @@ theorem v_cP {v w : native.Verifier} {G : Ghost} {Δ : Layered.Nbe.Ctx}
     (hcall : (Twin.Body.Kernel.native.Verifier.c v n).eval
       (Twin.Body.Kernel.native.Verifier.c v n).entry q = .ok ((i, w), rest)) :
     VState G Δ w ∧ VExt v w ∧ w.next = v.next ∧ VRead L w S_drop g K₀ ps Γ i (Model.Native.w h) :=
-  v_c hst hps hfoot hkept hhead (verifier_c_srcP hst.storeOK hst.levelsWF legal hcall)
+  v_c hst hps hfoot hkept hhead (Leap.Host.Transfer.native.Verifier.c_src hst.storeOK.terms.store hst.levelsWF.mem legal hcall).1
 
 theorem v_c1P {v w : native.Verifier} {G : Ghost} {Δ : Layered.Nbe.Ctx}
     {S_drop : U32 → Bool} {g : GenContextC} {K₀ : U32 → Prop}
@@ -3387,7 +3254,7 @@ theorem v_c1P {v w : native.Verifier} {G : Ghost} {Δ : Layered.Nbe.Ctx}
     (hcall : (Twin.Body.Kernel.native.Verifier.c1 v n k).eval
       (Twin.Body.Kernel.native.Verifier.c1 v n k).entry q = .ok ((i, w), rest)) :
     VState G Δ w ∧ VExt v w ∧ w.next = v.next ∧ VRead L w S_drop g K₀ ps Γ i (Model.Native.w h) :=
-  v_c1 hst hW hps hfoot hkept hhead (verifier_c1_srcP hst.storeOK hst.levelsWF legal hcall)
+  v_c1 hst hW hps hfoot hkept hhead (Leap.Host.Transfer.native.Verifier.c1_src hst.storeOK.terms.store hst.levelsWF.mem legal hcall).1
 
 theorem v_holeP {v w : native.Verifier} {G : Ghost} {Δ : Layered.Nbe.Ctx}
     {S_drop : U32 → Bool} {g : GenContextC} {K₀ : U32 → Prop}
@@ -3403,7 +3270,7 @@ theorem v_holeP {v w : native.Verifier} {G : Ghost} {Δ : Layered.Nbe.Ctx}
     VState G Δ w ∧ VExt v w ∧ p = v.next ∧ p ∉ ps ∧ w.next.val = v.next.val + 1 ∧ p.val < w.next.val ∧
     VRead L w S_drop g K₀ (ps ++ [p]) (by simpa [List.length_append] using Γ.snoc D) i
       (by simpa [List.length_append] using (Expr.var (Fin.last ps.length) : Expr L.ζ 0 (ps.length + 1))) :=
-  v_hole hst hps hnext (verifier_hole_srcP hst.storeOK hst.levelsWF legal hcall)
+  v_hole hst hps hnext (Leap.Host.Transfer.native.Verifier.hole_src hst.storeOK.terms.store hst.levelsWF.mem legal hcall).1
 
 theorem v_litP {v w : native.Verifier} {G : Ghost} {Δ : Layered.Nbe.Ctx}
     {S_drop : U32 → Bool} {g : GenContextC} {K₀ : U32 → Prop}
@@ -3416,7 +3283,7 @@ theorem v_litP {v w : native.Verifier} {G : Ghost} {Δ : Layered.Nbe.Ctx}
     (hcall : (Twin.Body.Kernel.native.Verifier.lit v k).eval
       (Twin.Body.Kernel.native.Verifier.lit v k).entry q = .ok ((i, w), rest)) :
     VState G Δ w ∧ VExt v w ∧ w.next = v.next ∧ VRead L w S_drop g K₀ ps Γ i (P.L k.val) :=
-  v_lit hst hW hps (verifier_lit_srcP hst.storeOK hst.levelsWF legal hcall)
+  v_lit hst hW hps (Leap.Host.Transfer.native.Verifier.lit_src hst.storeOK.terms.store hst.levelsWF.mem legal hcall).1
 
 theorem v_propP {v w : native.Verifier} {G : Ghost} {Δ : Layered.Nbe.Ctx}
     {S_drop : U32 → Bool} {g : GenContextC} {K₀ : U32 → Prop}
@@ -3429,7 +3296,7 @@ theorem v_propP {v w : native.Verifier} {G : Ghost} {Δ : Layered.Nbe.Ctx}
     (hcall : (Twin.Body.Kernel.native.Verifier.prop v).eval
       (Twin.Body.Kernel.native.Verifier.prop v).entry q = .ok ((i, w), rest)) :
     VState G Δ w ∧ VExt v w ∧ w.next = v.next ∧ VRead L w S_drop g K₀ ps Γ i Model.Native.prop :=
-  v_prop hst hW hps (verifier_prop_srcP hst.storeOK hst.levelsWF legal hcall)
+  v_prop hst hW hps (Leap.Host.Transfer.native.Verifier.prop_src hst.storeOK.terms.store hst.levelsWF.mem legal hcall).1
 
 theorem v_appP {v w : native.Verifier} {G : Ghost} {Δ : Layered.Nbe.Ctx}
     {S_drop : U32 → Bool} {g : GenContextC} {K₀ : U32 → Prop}
@@ -3444,7 +3311,7 @@ theorem v_appP {v w : native.Verifier} {G : Ghost} {Δ : Layered.Nbe.Ctx}
     (hcall : (Twin.Body.Kernel.native.Verifier.app v f args).eval
       (Twin.Body.Kernel.native.Verifier.app v f args).entry q = .ok ((i, w), rest)) :
     VState G Δ w ∧ VExt v w ∧ w.next = v.next ∧ VRead L w S_drop g K₀ ps Γ i (Model.Native.ap fE argsE) :=
-  v_app hst hf hargs (verifier_app_srcP hst.storeOK hst.levelsWF legal hcall)
+  v_app hst hf hargs (Leap.Host.Transfer.native.Verifier.app_src hst.storeOK.terms.store hst.levelsWF.mem legal hcall).1
 
 theorem v_app2P {v w : native.Verifier} {G : Ghost} {Δ : Layered.Nbe.Ctx}
     {S_drop : U32 → Bool} {g : GenContextC} {K₀ : U32 → Prop}
@@ -3571,7 +3438,7 @@ theorem v_arrowP {v w : native.Verifier} {G : Ghost} {Δ : Layered.Nbe.Ctx}
     (hcall : (Twin.Body.Kernel.native.Verifier.arrow v dom body).eval
       (Twin.Body.Kernel.native.Verifier.arrow v dom body).entry q = .ok ((i, w), rest)) :
     VState G Δ w ∧ VExt v w ∧ w.next = v.next ∧ VRead L w S_drop g K₀ ps Γ i (Model.Native.arrow dE bE) :=
-  v_arrow hst hd hb (verifier_arrow_srcP hst.storeOK hst.levelsWF legal hcall)
+  v_arrow hst hd hb (Leap.Host.Transfer.native.Verifier.arrow_src hst.storeOK.terms.store hst.levelsWF.mem legal hcall).1
 
 theorem v_konstP {v w : native.Verifier} {G : Ghost} {Δ : Layered.Nbe.Ctx}
     {S_drop : U32 → Bool} {g : GenContextC} {K₀ : U32 → Prop}
@@ -3585,7 +3452,7 @@ theorem v_konstP {v w : native.Verifier} {G : Ghost} {Δ : Layered.Nbe.Ctx}
     (hcall : (Twin.Body.Kernel.native.Verifier.konst v dom body).eval
       (Twin.Body.Kernel.native.Verifier.konst v dom body).entry q = .ok ((i, w), rest)) :
     VState G Δ w ∧ VExt v w ∧ w.next = v.next ∧ VRead L w S_drop g K₀ ps Γ i (Model.Native.konst dE bE) :=
-  v_konst hst hd hb (verifier_konst_srcP hst.storeOK hst.levelsWF legal hcall)
+  v_konst hst hd hb (Leap.Host.Transfer.native.Verifier.konst_src hst.storeOK.terms.store hst.levelsWF.mem legal hcall).1
 
 theorem v_bool_arrow2P {v w : native.Verifier} {G : Ghost} {Δ : Layered.Nbe.Ctx}
     {S_drop : U32 → Bool} {g : GenContextC} {K₀ : U32 → Prop}
@@ -3633,7 +3500,7 @@ theorem v_piP {v w : native.Verifier} {G : Ghost} {Δ : Layered.Nbe.Ctx}
     (hcall : (Twin.Body.Kernel.native.Verifier.pi v p dom body).eval
       (Twin.Body.Kernel.native.Verifier.pi v p dom body).entry q = .ok ((i, w), rest)) :
     VState G Δ w ∧ VExt v w ∧ w.next = v.next ∧ VRead L w S_drop g K₀ ps Γ i (.forallE dE bE) :=
-  v_pi hst hfresh hd hb (Layered.Check.verifier_pi_srcP hst.storeOK hst.levelsWF legal hcall).1
+  v_pi hst hfresh hd hb (Leap.Host.Transfer.native.Verifier.pi_src hst.storeOK.terms.store hst.levelsWF.mem legal hcall).1
 
 theorem v_lamP {v w : native.Verifier} {G : Ghost} {Δ : Layered.Nbe.Ctx}
     {S_drop : U32 → Bool} {g : GenContextC} {K₀ : U32 → Prop}
@@ -3650,7 +3517,7 @@ theorem v_lamP {v w : native.Verifier} {G : Ghost} {Δ : Layered.Nbe.Ctx}
     (hcall : (Twin.Body.Kernel.native.Verifier.lam v p dom body).eval
       (Twin.Body.Kernel.native.Verifier.lam v p dom body).entry q = .ok ((i, w), rest)) :
     VState G Δ w ∧ VExt v w ∧ w.next = v.next ∧ VRead L w S_drop g K₀ ps Γ i (.lam dE bE) :=
-  v_lam hst hfresh hd hb (Layered.Check.verifier_lam_srcP hst.storeOK hst.levelsWF legal hcall).1
+  v_lam hst hfresh hd hb (Leap.Host.Transfer.native.Verifier.lam_src hst.storeOK.terms.store hst.levelsWF.mem legal hcall).1
 
 /-! ### 4. Master `Verifier.holds` → `Model.Native.ClosedCheck` bridge (Twin + masked) -/
 
@@ -3930,7 +3797,7 @@ theorem holds_certificateP {v out : native.Verifier} {ctx : Slice (U32 × U32)}
           Layered.Check.SchemaCert W G'.locals Δ pi l r := by
   obtain ⟨built, pi, l, r, level, checkedType, checkedLhs, afterWrap, afterType, afterLhs,
     wrapRun, typeRun, lhsRun, houtEq, tail⟩ := Layered.Check.nativeHolds_positive_callsP call
-  have wrapSrc := Layered.Check.verifier_holds_loop_srcP store levels legal wrapRun
+  have wrapSrc := (Leap.Host.Transfer.native.Verifier.holds_loop_src store.terms.store levels.mem legal wrapRun).1
   obtain ⟨_, cut0⟩ := body_prefix _ _ wrapRun
   have legal1 := allReplies_suffix (cut0 ▸ legal)
   obtain ⟨_, cut1⟩ := body_prefix _ _ typeRun
@@ -4598,7 +4465,7 @@ theorem v_c_rawP {v w : native.Verifier} {G : Ghost} {Δ : Layered.Nbe.Ctx} {c i
       (Twin.Body.Kernel.native.Verifier.c v c).entry q = .ok ((i, w), rest)) :
     VState G Δ w ∧ VExt v w ∧ w.next = v.next ∧ i.val < termLen w.en.t.scope ∧
     SchemaConstArity (fun x => termCell w.en.t.scope x.val) c 0 i := by
-  have hsrc := verifier_c_srcP hst.storeOK hst.levelsWF legal hcall
+  have hsrc := (Leap.Host.Transfer.native.Verifier.c_src hst.storeOK.terms.store hst.levelsWF.mem legal hcall).1
   obtain ⟨hw, built⟩ := Layered.Check.verifier_c_term hst.privBase hsrc
   obtain ⟨us, hcell, hus⟩ := rawDenotes_inv_const built.reads
   exact ⟨hst.of_privExt (w := w) (hw := by rw [hw]) built.growth built.u,
@@ -4612,7 +4479,7 @@ theorem v_c1_rawP {v w : native.Verifier} {G : Ghost} {Δ : Layered.Nbe.Ctx} {c 
       (Twin.Body.Kernel.native.Verifier.c1 v c k).entry q = .ok ((i, w), rest)) :
     VState G Δ w ∧ VExt v w ∧ w.next = v.next ∧ i.val < termLen w.en.t.scope ∧
     SchemaConstArity (fun x => termCell w.en.t.scope x.val) c k.val i := by
-  have hsrc := verifier_c1_srcP hst.storeOK hst.levelsWF legal hcall
+  have hsrc := (Leap.Host.Transfer.native.Verifier.c1_src hst.storeOK.terms.store hst.levelsWF.mem legal hcall).1
   obtain ⟨hw, built⟩ := Layered.Check.verifier_c1_term hst.privBase hsrc
   obtain ⟨us, hcell, hus⟩ := rawDenotes_inv_const built.reads
   exact ⟨hst.of_privExt (w := w) (hw := by rw [hw]) built.growth built.u,
@@ -4630,7 +4497,7 @@ theorem v_app_rawP {v w : native.Verifier} {G : Ghost} {Δ : Layered.Nbe.Ctx} {f
     ∀ c k, (SchemaConstArity (fun x => termCell v.en.t.scope x.val) c k f ∨
       ∃ a ∈ args.val, SchemaConstArity (fun x => termCell v.en.t.scope x.val) c k a) →
       SchemaConstArity (fun x => termCell w.en.t.scope x.val) c k i := by
-  have hsrc := verifier_app_srcP hst.storeOK hst.levelsWF legal hcall
+  have hsrc := (Leap.Host.Transfer.native.Verifier.app_src hst.storeOK.terms.store hst.levelsWF.mem legal hcall).1
   obtain ⟨rf, hrf⟩ := hst.storeOK.terms.decodes f hf
   have hargsRaw : ∃ rargs, List.Forall₂ (RawTermDenotes (termCell v.en.t.scope)) args.val rargs := by
     clear hcall hsrc
@@ -4696,7 +4563,7 @@ theorem v_arrow_rawP {v w : native.Verifier} {G : Ghost} {Δ : Layered.Nbe.Ctx} 
     ∀ c k, (SchemaConstArity (fun x => termCell v.en.t.scope x.val) c k dom ∨
       SchemaConstArity (fun x => termCell v.en.t.scope x.val) c k body) →
       SchemaConstArity (fun x => termCell w.en.t.scope x.val) c k i := by
-  have hsrc := verifier_arrow_srcP hst.storeOK hst.levelsWF legal hcall
+  have hsrc := (Leap.Host.Transfer.native.Verifier.arrow_src hst.storeOK.terms.store hst.levelsWF.mem legal hcall).1
   obtain ⟨rd, hrd⟩ := hst.storeOK.terms.decodes dom hd
   obtain ⟨rb, hrb⟩ := hst.storeOK.terms.decodes body hb
   obtain ⟨hw, built⟩ := Layered.Check.verifier_arrow_term hst.privBase hrd hrb hsrc
@@ -4721,7 +4588,7 @@ theorem v_konst_rawP {v w : native.Verifier} {G : Ghost} {Δ : Layered.Nbe.Ctx} 
     VState G Δ w ∧ VExt v w ∧ w.next = v.next ∧ i.val < termLen w.en.t.scope ∧
     ∀ c k, SchemaConstArity (fun x => termCell v.en.t.scope x.val) c k body →
       SchemaConstArity (fun x => termCell w.en.t.scope x.val) c k i := by
-  have hsrc := verifier_konst_srcP hst.storeOK hst.levelsWF legal hcall
+  have hsrc := (Leap.Host.Transfer.native.Verifier.konst_src hst.storeOK.terms.store hst.levelsWF.mem legal hcall).1
   obtain ⟨rd, hrd⟩ := hst.storeOK.terms.decodes dom hd
   obtain ⟨rb, hrb⟩ := hst.storeOK.terms.decodes body hb
   obtain ⟨hw, built⟩ := Layered.Check.verifier_konst_term hst.privBase hrd hrb hsrc
@@ -4743,7 +4610,7 @@ theorem v_lam_rawP {v w : native.Verifier} {G : Ghost} {Δ : Layered.Nbe.Ctx} {p
     VState G Δ w ∧ VExt v w ∧ w.next = v.next ∧ i.val < termLen w.en.t.scope ∧
     ∀ c k, SchemaConstArity (fun x => termCell v.en.t.scope x.val) c k body →
       SchemaConstArity (fun x => termCell w.en.t.scope x.val) c k i := by
-  have hsrc := (Layered.Check.verifier_lam_srcP hst.storeOK hst.levelsWF legal hcall).1
+  have hsrc := (Leap.Host.Transfer.native.Verifier.lam_src hst.storeOK.terms.store hst.levelsWF.mem legal hcall).1
   obtain ⟨rd, hrd⟩ := hst.storeOK.terms.decodes dom hd
   obtain ⟨rb, hrb⟩ := hst.storeOK.terms.decodes body hb
   obtain ⟨hw, built⟩ := Layered.Check.verifier_lam_term hst.privBase hrd hrb hsrc
@@ -4763,7 +4630,7 @@ theorem v_pi_rawP {v w : native.Verifier} {G : Ghost} {Δ : Layered.Nbe.Ctx} {p 
     ∀ c k, (SchemaConstArity (fun x => termCell v.en.t.scope x.val) c k dom ∨
       SchemaConstArity (fun x => termCell v.en.t.scope x.val) c k body) →
       SchemaConstArity (fun x => termCell w.en.t.scope x.val) c k i := by
-  have hsrc := (Layered.Check.verifier_pi_srcP hst.storeOK hst.levelsWF legal hcall).1
+  have hsrc := (Leap.Host.Transfer.native.Verifier.pi_src hst.storeOK.terms.store hst.levelsWF.mem legal hcall).1
   obtain ⟨rd, hrd⟩ := hst.storeOK.terms.decodes dom hd
   obtain ⟨rb, hrb⟩ := hst.storeOK.terms.decodes body hb
   obtain ⟨hw, built⟩ := Layered.Check.verifier_pi_term hst.privBase hrd hrb hsrc
@@ -4784,7 +4651,7 @@ theorem v_hole_rawP {v w : native.Verifier} {G : Ghost} {Δ : Layered.Nbe.Ctx} {
     (hcall : (Twin.Body.Kernel.native.Verifier.hole v).eval
       (Twin.Body.Kernel.native.Verifier.hole v).entry q = .ok (((p, i), w), rest)) :
     VState G Δ w ∧ VExt v w ∧ w.next.val = v.next.val + 1 ∧ i.val < termLen w.en.t.scope := by
-  have hsrc := verifier_hole_srcP hst.storeOK hst.levelsWF legal hcall
+  have hsrc := (Leap.Host.Transfer.native.Verifier.hole_src hst.storeOK.terms.store hst.levelsWF.mem legal hcall).1
   obtain ⟨rfl, hw, built⟩ := Layered.Check.verifier_hole_term hst.privBase hsrc
   have hnextVal : w.next.val = v.next.val + 1 := by
     rw [hw]; change (U32.wrapping_add v.next 1#u32).val = v.next.val + 1

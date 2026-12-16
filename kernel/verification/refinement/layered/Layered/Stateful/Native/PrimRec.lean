@@ -289,10 +289,10 @@ start_proof verifier_sub_soundP_parts {v w : native.Verifier} {G : Ghost} {Δ : 
   obtain ⟨⟨o1, v5⟩, _, hh1, legal5, hcall⟩ := body_bind_legal legal4 hcall
   cases o1
   · obtain ⟨fin, _⟩ := body_lift_ok hcall; cases (Prod.mk.inj (Result.ok_injective fin)).1
-  have hcSrc := verifier_c_srcP hst2.storeOK hst2.levelsWF legal2 hc
+  have hcSrc := (Leap.Host.Transfer.native.Verifier.c_src hst2.storeOK.terms.store hst2.levelsWF.mem legal2 hc).1
   obtain ⟨hw3, b3⟩ := Layered.Check.verifier_c_term hst2.privBase hcSrc
   have hst3Tmp := hst2.of_privExt (w := v3) (hw := by rw [hw3]) b3.growth b3.u
-  have happSrc := verifier_app_srcP hst3Tmp.storeOK hst3Tmp.levelsWF legal3 happ
+  have happSrc := (Leap.Host.Transfer.native.Verifier.app_src hst3Tmp.storeOK.terms.store hst3Tmp.levelsWF.mem legal3 happ).1
   obtain ⟨rz, hrz⟩ := hst2.storeOK.terms.decodes zero (hrZ.lt hst2)
   obtain ⟨_, b4⟩ := Layered.Check.verifier_app_term hst3Tmp.privBase b3.reads
     (by exact .cons (hrz.mono b3.growth.nodesExt.cells) .nil) happSrc
