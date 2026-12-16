@@ -458,22 +458,111 @@ theorem GenFrame.refl (a : parse.Input) : GenFrame a a := ⟨InputOuterEq.refl a
 theorem GenFrame.trans {a b c : parse.Input} (h1 : GenFrame a b) (h2 : GenFrame b c) : GenFrame a c :=
   ⟨h1.1.trans h2.1, h1.2.trans h2.2⟩
 
-/-- `GenFrame` extended with unchanged `context` and `generations` for scratch-only nested steps. -/
+/-- Additional `parse.Input` fields kept by `BlockInputFrame` beyond `InputOuterEq`. -/
+private def BlockExtraFields (a b : parse.Input) : Prop :=
+  a.count = b.count ∧ a.threads = b.threads ∧ a.checkers = b.checkers ∧
+  a.recording_deps = b.recording_deps ∧ a.import_hints = b.import_hints ∧
+  a.stream_memo = b.stream_memo ∧ a.large_checking_release = b.large_checking_release ∧
+  a.fingerprints = b.fingerprints ∧ a.root = b.root ∧ a.root_view = b.root_view
+
+private theorem BlockExtraFields.refl (a : parse.Input) : BlockExtraFields a a :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+private theorem BlockExtraFields.trans {a b c : parse.Input}
+    (h1 : BlockExtraFields a b) (h2 : BlockExtraFields b c) : BlockExtraFields a c := by
+  obtain ⟨a1, a2, a3, a4, a5, a6, a7, a8, a9, a10⟩ := h1
+  obtain ⟨b1, b2, b3, b4, b5, b6, b7, b8, b9, b10⟩ := h2
+  exact ⟨a1.trans b1, a2.trans b2, a3.trans b3, a4.trans b4, a5.trans b5, a6.trans b6, a7.trans b7,
+    a8.trans b8, a9.trans b9, a10.trans b10⟩
+
+private theorem blockInputFrame_of_outer_extra {a b : parse.Input}
+    (ho : InputOuterEq a b) (he : BlockExtraFields a b) : BlockInputFrame b a := by
+  cases a; cases b
+  simp only [InputOuterEq, BlockExtraFields, BlockInputFrame] at ho he ⊢
+  rcases ho with ⟨rfl, rfl, rfl, rfl, _, rfl, rfl, rfl, rfl, rfl⟩
+  rcases he with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  rfl
+
+/-- `GenFrame` extended with `BlockExtraFields` (giving `BlockInputFrame`) and unchanged `context`
+and `generations` for scratch-only nested steps. -/
 private def GenCtxFrame (a b : parse.Input) : Prop :=
-  GenFrame a b ∧ a.context = b.context ∧ a.generations = b.generations
+  GenFrame a b ∧ BlockExtraFields a b ∧ a.context = b.context ∧ a.generations = b.generations
 
 private theorem GenCtxFrame.refl (a : parse.Input) : GenCtxFrame a a :=
-  ⟨GenFrame.refl a, rfl, rfl⟩
+  ⟨GenFrame.refl a, BlockExtraFields.refl a, rfl, rfl⟩
 
 private theorem GenCtxFrame.trans {a b c : parse.Input} (h1 : GenCtxFrame a b) (h2 : GenCtxFrame b c) :
     GenCtxFrame a c :=
-  ⟨h1.1.trans h2.1, h1.2.1.trans h2.2.1, h1.2.2.trans h2.2.2⟩
+  ⟨h1.1.trans h2.1, h1.2.1.trans h2.2.1, h1.2.2.1.trans h2.2.2.1, h1.2.2.2.trans h2.2.2.2⟩
 
 private theorem GenCtxFrame.of_eq {a b : parse.Input} (h : a = b) : GenCtxFrame a b := by
   subst h; exact GenCtxFrame.refl _
 
 private theorem GenCtxFrame.with_terms (a : parse.Input) (t : term.Terms) : GenCtxFrame { a with t } a :=
   GenCtxFrame.refl a
+
+private theorem GenFrame.of_eq {a b : parse.Input} (h : a = b) : GenFrame a b := by
+  subst h
+  exact GenFrame.refl _
+
+open Lean Elab Tactic Meta in
+/-- Close `GenFrame out start` or `GenCtxFrame out start` by chaining the frame facts and input equalities in context.
+A structure update of an input that keeps the framed fields steps to the updated input. -/
+local elab "chain_gen_frame" : tactic => liftMetaTactic1 fun goal => goal.withContext do
+  let ty := (← instantiateMVars (← goal.getType)).consumeMData
+  let isCtx := ty.isAppOfArity ``GenCtxFrame 2
+  unless isCtx || ty.isAppOfArity ``GenFrame 2 do
+    throwError "chain_gen_frame: expected a GenFrame or GenCtxFrame goal"
+  let frameNm := if isCtx then ``GenCtxFrame else ``GenFrame
+  let reflNm := if isCtx then ``GenCtxFrame.refl else ``GenFrame.refl
+  let transNm := if isCtx then ``GenCtxFrame.trans else ``GenFrame.trans
+  let ofEqNm := if isCtx then ``GenCtxFrame.of_eq else ``GenFrame.of_eq
+  let start ← whnfR ty.appArg!
+  let mut frames : Array (Expr × Expr × Expr) := #[]
+  for decl in ← getLCtx do
+    if decl.isImplementationDetail then continue
+    let dty := (← instantiateMVars decl.type).consumeMData
+    if dty.isAppOfArity frameNm 2 then
+      frames := frames.push (← whnfR dty.appFn!.appArg!, ← whnfR dty.appArg!, decl.toExpr)
+    else if !isCtx && dty.isAppOfArity ``GenCtxFrame 2 then
+      frames := frames.push (← whnfR dty.appFn!.appArg!, ← whnfR dty.appArg!, Expr.proj ``And 0 decl.toExpr)
+    else if let some (t, l, r) := dty.eq? then
+      if t.isConstOf ``parse.Input then
+        let wl ← whnfR l
+        let wr ← whnfR r
+        frames := frames.push (wl, wr, ← mkAppM ofEqNm #[decl.toExpr])
+        frames := frames.push (wr, wl, ← mkAppM ofEqNm #[← mkAppM ``Eq.symm #[decl.toExpr]])
+  let updateBase (out : Expr) : MetaM (Option Expr) := do
+    unless out.isAppOf ``parse.Input.mk do return none
+    for arg in out.getAppArgs do
+      let a := arg.consumeMData
+      if let .proj ``parse.Input _ b := a then return some b
+      if let some fn := a.getAppFn.constName? then
+        if let some info ← getProjectionFnInfo? fn then
+          if info.ctorName == ``parse.Input.mk && a.getAppNumArgs == info.numParams + 1 then
+            return some a.appArg!
+    return none
+  let rec prove (frames : Array (Expr × Expr × Expr)) (fuel : Nat) (out : Expr) : MetaM (Option Expr) := do
+    if ← withReducible (isDefEq out start) then
+      return some (← mkAppM reflNm #[out])
+    match fuel with
+    | 0 => return none
+    | fuel + 1 =>
+      for (lhs, rhs, frame) in frames do
+        if ← withReducible (isDefEq out lhs) then
+          if let some tail ← prove frames fuel rhs then
+            return some (← mkAppM transNm #[frame, tail])
+      if let some base ← updateBase out then
+        let stepTy ← mkAppM frameNm #[out, base]
+        if ← isDefEq stepTy (← mkAppM frameNm #[base, base]) then
+          if let some tail ← prove frames fuel (← whnfR base) then
+            let step ← mkExpectedTypeHint (← mkAppM reflNm #[base]) stepTy
+            return some (← mkAppM transNm #[step, tail])
+      return none
+  let some h ← prove frames (frames.size + 4) (← whnfR ty.appFn!.appArg!) |
+    throwError "chain_gen_frame: no chain of frames"
+  goal.assign h
+  pure none
 
 private theorem validate_all_rules_outer_eq (n0 : U32)
     (iter1 : std.collections.hash.set.IntoIter U32 alloc.alloc.Global)
@@ -570,7 +659,7 @@ private theorem nested_add_auxiliary_ctor_outer_eq {self : inductive.Nested} {in
     GenCtxFrame out.2.2 input := by
   unfold inductive.Nested.add_auxiliary_ctor at hc
   unwind hc using [nested_instantiate_params_outer_eq, nested_bind_outer_eq]
-  all_goals (cases Result.ok_injective hc; clear_steps; simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, and_self])
+  all_goals (cases Result.ok_injective hc; clear_steps; simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, BlockExtraFields, and_self])
 
 private abbrev addAuxOut
     (out : _root_.Sum (inductive.Nested × parse.Input × alloc.vec.Vec U32)
@@ -588,8 +677,8 @@ private theorem nested_add_auxiliary_loop_outer_eq (us params : Slice U32) (j au
   intro loop ih iter self input auxctors out hl
   unwind hl using [nested_add_auxiliary_ctor_outer_eq]
   all_goals first
-    | (cases Result.ok_injective hl; clear_steps; simp_all only [addAuxOut, GenCtxFrame, GenFrame, InputOuterEq, DepFields, and_self])
-    | (have h1 := ih _ _ _ _ _ hl; clear_steps; simp_all only [addAuxOut, GenCtxFrame, GenFrame, InputOuterEq, DepFields, and_self])
+    | (cases Result.ok_injective hl; clear_steps; simp_all only [addAuxOut, GenCtxFrame, GenFrame, InputOuterEq, DepFields, BlockExtraFields, and_self])
+    | (have h1 := ih _ _ _ _ _ hl; clear_steps; simp_all only [addAuxOut, GenCtxFrame, GenFrame, InputOuterEq, DepFields, BlockExtraFields, and_self])
 
 private theorem nested_add_auxiliary_loop_outer_eq' {us params : Slice U32} {j aux : U32}
     {iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter U32)}
@@ -609,11 +698,11 @@ private theorem nested_add_auxiliary_outer_eq {ns0 ns1 : inductive.Nested} {s0 s
       (h : inductive.Nested.auxiliary_name n i j = Result.ok out) : GenCtxFrame out.2.2 i := by
     unfold inductive.Nested.auxiliary_name at h
     unwind h using [nested_auxiliary_name_loop_outer_eq']
-    all_goals (cases Result.ok_injective h; clear_steps; simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, and_self])
+    all_goals (cases Result.ok_injective h; clear_steps; simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, BlockExtraFields, and_self])
   unfold inductive.Nested.add_auxiliary at ha
   unwind ha using [nameFrame, nested_instantiate_params_outer_eq, nested_bind_outer_eq,
     nested_add_auxiliary_loop_outer_eq']
-  all_goals (cases Result.ok_injective ha; clear_steps; simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, addAuxOut, and_self])
+  all_goals (cases Result.ok_injective ha; clear_steps; simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, BlockExtraFields, addAuxOut, and_self])
 
 private theorem replace_uncached_loop_outer_eq (e f n : U32) (empty : Bool) (np : Usize) (f1 n1 : U32)
     (empty1 : Bool) (np1 : Usize) (args : small_args.Arguments) (d : alloc.sync.Arc env.Decl)
@@ -629,8 +718,8 @@ private theorem replace_uncached_loop_outer_eq (e f n : U32) (empty : Bool) (np 
   intro loop ih self input result atIndex out h
   unwind h using [nested_add_auxiliary_outer_eq]
   all_goals first
-    | (cases Result.ok_injective h; clear_steps; simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, and_self])
-    | (have step := ih _ _ _ _ _ h; clear_steps; simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, and_self])
+    | (cases Result.ok_injective h; clear_steps; simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, BlockExtraFields, and_self])
+    | (have step := ih _ _ _ _ _ h; clear_steps; simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, BlockExtraFields, and_self])
 
 private theorem replace_uncached_loop_outer_eq' {self : inductive.Nested} {input : parse.Input}
     {e f n : U32} {empty : Bool} {np : Usize} {f1 n1 : U32} {empty1 : Bool} {np1 : Usize}
@@ -685,15 +774,14 @@ private theorem nested_replace_outer_eq {ns ns' : inductive.Nested} {s s' : pars
     · intro replace ih n i e out h
       unwind h
       all_goals recursive_frames replace ih
-      all_goals (cases Result.ok_injective h; clear_steps; simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, and_self])
+      all_goals (cases Result.ok_injective h; chain_gen_frame)
     · intro replace ih n i e out h
       unwind h using [replace_uncached_loop_outer_eq']
       all_goals recursive_frames replace ih
       all_goals first
         | (simp at h; done)
-        | (have frame := replace_uncached_loop_outer_eq' h; clear_steps;
-           simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, and_self])
-        | (cases Result.ok_injective h; clear_steps; simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, and_self])
+        | (have frame := replace_uncached_loop_outer_eq' h; chain_gen_frame)
+        | (cases Result.ok_injective h; chain_gen_frame)
   exact preserve ns s e (r0, ns', s') hr
 
 private theorem nested_replace_ctors_outer_eq {ns ns' : inductive.Nested} {s s' : parse.Input} {r0}
@@ -705,8 +793,8 @@ private theorem nested_replace_ctors_outer_eq {ns ns' : inductive.Nested} {s s' 
     intro loop ih ns s idx out hl
     unwind hl using [nested_instantiate_params_outer_eq, nested_replace_outer_eq, nested_bind_outer_eq]
     all_goals first
-      | (cases Result.ok_injective hl; clear_steps; simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, and_self])
-      | (have h1 := ih _ _ _ _ hl; clear_steps; simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, and_self])
+      | (cases Result.ok_injective hl; clear_steps; simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, BlockExtraFields, and_self])
+      | (have h1 := ih _ _ _ _ hl; clear_steps; simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, BlockExtraFields, and_self])
   exact hLoop ns s 0#usize (r0, ns', s') hr
 
 private theorem nested_recursor_names_outer_eq {ns : inductive.Nested} {s s' : parse.Input}
@@ -727,23 +815,23 @@ private theorem nested_recursor_names_outer_eq {ns : inductive.Nested} {s s' : p
   exact hLoop _ s _ _ (r0, s') hr
 
 private theorem insert_gen_frame {i i' : parse.Input} {d : env.Decl} {r}
-    (h : parse.Input.insert_decl i d = Result.ok (r, i')) : GenFrame i' i := by
+    (h : parse.Input.insert_decl i d = Result.ok (r, i')) : GenFrame i' i ∧ BlockExtraFields i' i := by
   rw [(insert_decl_frame h).1]
-  exact GenFrame.refl _
+  exact ⟨GenFrame.refl _, BlockExtraFields.refl _⟩
 
 private theorem declare_inductives_outer_eq {s s' : parse.Input} {is0 : Slice inductive.Ind}
     {rec : Bool} {res0 : U32} {ils : Slice U32} {r0}
     (hd : inductive.declare_inductives s is0 rec res0 ils = Result.ok (r0, s')) :
-    GenFrame s' s := by
+    GenFrame s' s ∧ BlockExtraFields s' s := by
   have loopFrame (names : alloc.vec.Vec U32) : ∀ iter i r,
       inductive.declare_inductives_loop is0 iter i rec res0 names = Result.ok r →
-      GenFrame r.2 i := by
+      GenFrame r.2 i ∧ BlockExtraFields r.2 i := by
     partial_induct inductive.declare_inductives_loop
     intro loop ih iter i r h
     unwind h using [insert_gen_frame]
     all_goals first
-      | (cases Result.ok_injective h; clear_steps; simp_all only [GenFrame, InputOuterEq, DepFields, and_self])
-      | exact (ih _ _ _ h).trans (insert_gen_frame ‹_›)
+      | (cases Result.ok_injective h; clear_steps; simp_all only [GenFrame, InputOuterEq, DepFields, BlockExtraFields, and_self])
+      | (have h1 := ih _ _ _ h; have h2 := insert_gen_frame ‹_›; exact ⟨h1.1.trans h2.1, h1.2.trans h2.2⟩)
   unfold inductive.declare_inductives at hd
   unwind hd
   exact loopFrame _ _ s (r0, s') hd
@@ -764,7 +852,7 @@ theorem declare_checked_inductives_outer_eq {s s' : parse.Input} {is0 : Slice in
     unwind h using [insert_gen_frame]
     all_goals first
       | (cases Result.ok_injective h; clear_steps; simp_all only [litOut, GenFrame, InputOuterEq, DepFields, and_self])
-      | exact (ih _ _ _ _ _ h).trans (insert_gen_frame ‹_›)
+      | exact (ih _ _ _ _ _ h).trans (insert_gen_frame ‹_›).1
   have checked {i i' : parse.Input} {inds : Slice inductive.Ind}
       {cs : Slice inductive.Ctor} {names : Slice U32} {rec : Bool} {res : U32} {ls : Slice U32} {r}
       (h : inductive.declare_checked_inductives i inds cs names rec res ls = Result.ok (r, i')) :
@@ -791,7 +879,7 @@ theorem declare_constructors_outer_eq {s s' : parse.Input} {cs0 : Slice inductiv
     unwind h using [insert_gen_frame]
     all_goals first
       | (cases Result.ok_injective h; clear_steps; simp_all only [GenFrame, InputOuterEq, DepFields, and_self])
-      | exact (ih _ _ _ h).trans (insert_gen_frame ‹_›)
+      | exact (ih _ _ _ h).trans (insert_gen_frame ‹_›).1
   have ctors {i i' : parse.Input} {cs : Slice inductive.Ctor} {np : Usize} {r}
       (h : inductive.declare_constructors i cs np = Result.ok (r, i')) : GenFrame i' i := by
     unfold inductive.declare_constructors at h
@@ -810,7 +898,7 @@ private theorem inductive_declare_outer_eq {s s' : parse.Input} {ds : Slice env.
     unwind h using [insert_gen_frame]
     all_goals first
       | (cases Result.ok_injective h; clear_steps; simp_all only [GenFrame, InputOuterEq, DepFields, and_self])
-      | exact (ih _ _ _ h).trans (insert_gen_frame ‹_›)
+      | exact (ih _ _ _ h).trans (insert_gen_frame ‹_›).1
   have declare {i i' : parse.Input} {ds : Slice env.Decl} {r}
       (h : inductive.declare i ds = Result.ok (r, i')) : GenFrame i' i := by
     unfold inductive.declare at h
@@ -893,69 +981,6 @@ private theorem install_rules_outer_eq {s s' : parse.Input} {ds : Slice env.Decl
   obtain ⟨_, _, hi⟩ := bind_eq_ok hi
   cases Result.ok_injective hi
   exact install_rules_loop_outer_eq iter s _ replaced
-
-private theorem GenFrame.of_eq {a b : parse.Input} (h : a = b) : GenFrame a b := by
-  subst h
-  exact GenFrame.refl _
-
-open Lean Elab Tactic Meta in
-/-- Close `GenFrame out start` by chaining the `GenFrame` facts and input equalities in context. A structure
-update of an input that keeps the framed fields steps to the updated input. -/
-local elab "chain_gen_frame" : tactic => liftMetaTactic1 fun goal => goal.withContext do
-  let ty := (← instantiateMVars (← goal.getType)).consumeMData
-  let isCtx := ty.isAppOfArity ``GenCtxFrame 2
-  unless isCtx || ty.isAppOfArity ``GenFrame 2 do
-    throwError "chain_gen_frame: expected a GenFrame or GenCtxFrame goal"
-  let frameNm := if isCtx then ``GenCtxFrame else ``GenFrame
-  let reflNm := if isCtx then ``GenCtxFrame.refl else ``GenFrame.refl
-  let transNm := if isCtx then ``GenCtxFrame.trans else ``GenFrame.trans
-  let ofEqNm := if isCtx then ``GenCtxFrame.of_eq else ``GenFrame.of_eq
-  let start ← whnfR ty.appArg!
-  let mut frames : Array (Expr × Expr × Expr) := #[]
-  for decl in ← getLCtx do
-    if decl.isImplementationDetail then continue
-    let dty := (← instantiateMVars decl.type).consumeMData
-    if dty.isAppOfArity frameNm 2 then
-      frames := frames.push (← whnfR dty.appFn!.appArg!, ← whnfR dty.appArg!, decl.toExpr)
-    else if !isCtx && dty.isAppOfArity ``GenCtxFrame 2 then
-      frames := frames.push (← whnfR dty.appFn!.appArg!, ← whnfR dty.appArg!, Expr.proj ``And 0 decl.toExpr)
-    else if let some (t, l, r) := dty.eq? then
-      if t.isConstOf ``parse.Input then
-        let wl ← whnfR l
-        let wr ← whnfR r
-        frames := frames.push (wl, wr, ← mkAppM ofEqNm #[decl.toExpr])
-        frames := frames.push (wr, wl, ← mkAppM ofEqNm #[← mkAppM ``Eq.symm #[decl.toExpr]])
-  let updateBase (out : Expr) : MetaM (Option Expr) := do
-    unless out.isAppOf ``parse.Input.mk do return none
-    for arg in out.getAppArgs do
-      let a := arg.consumeMData
-      if let .proj ``parse.Input _ b := a then return some b
-      if let some fn := a.getAppFn.constName? then
-        if let some info ← getProjectionFnInfo? fn then
-          if info.ctorName == ``parse.Input.mk && a.getAppNumArgs == info.numParams + 1 then
-            return some a.appArg!
-    return none
-  let rec prove (frames : Array (Expr × Expr × Expr)) (fuel : Nat) (out : Expr) : MetaM (Option Expr) := do
-    if ← withReducible (isDefEq out start) then
-      return some (← mkAppM reflNm #[out])
-    match fuel with
-    | 0 => return none
-    | fuel + 1 =>
-      for (lhs, rhs, frame) in frames do
-        if ← withReducible (isDefEq out lhs) then
-          if let some tail ← prove frames fuel rhs then
-            return some (← mkAppM transNm #[frame, tail])
-      if let some base ← updateBase out then
-        let stepTy ← mkAppM frameNm #[out, base]
-        if ← isDefEq stepTy (← mkAppM frameNm #[base, base]) then
-          if let some tail ← prove frames fuel (← whnfR base) then
-            let step ← mkExpectedTypeHint (← mkAppM reflNm #[base]) stepTy
-            return some (← mkAppM transNm #[step, tail])
-      return none
-  let some h ← prove frames (frames.size + 4) (← whnfR ty.appFn!.appArg!) |
-    throwError "chain_gen_frame: no chain of frames"
-  goal.assign h
-  pure none
 
 /-- The installation tail of `inductive::generate_inner`: declare, check the computation rules, install them. -/
 private theorem generate_inner_tail_outer_eq {inp s' : parse.Input} {checks4 c' : nbe.Store}
@@ -1392,8 +1417,8 @@ private theorem nested_restore_binders_outer_eq {n0 : inductive.Nested} {s0 s1 :
     intro loop ih it s e out hl
     unwind hl using [nested_restore_outer_eq, nested_bind_outer_eq]
     all_goals first
-      | (cases Result.ok_injective hl; clear_steps; simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, and_self])
-      | (have h1 := ih _ _ _ _ hl; clear_steps; simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, and_self])
+      | (cases Result.ok_injective hl; clear_steps; simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, BlockExtraFields, and_self])
+      | (have h1 := ih _ _ _ _ hl; clear_steps; simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, BlockExtraFields, and_self])
   unfold inductive.Nested.restore_binders at hb
   unwind hb
   all_goals exact hBindLoop _ _ s0 e0 (r1, s1) hb
@@ -1418,8 +1443,8 @@ private theorem nested_restore_recursor_loop_outer_eq {rm : Slice (U32 × U32)}
     intro loop ih it s rs out h0
     unwind h0 using [nested_restore_binders_outer_eq]
     all_goals first
-      | (cases Result.ok_injective h0; clear_steps; simp_all only [rrOut, GenCtxFrame, GenFrame, InputOuterEq, DepFields, and_self])
-      | (have h1 := ih _ _ _ _ h0; clear_steps; simp_all only [rrOut, GenCtxFrame, GenFrame, InputOuterEq, DepFields, and_self])
+      | (cases Result.ok_injective h0; clear_steps; simp_all only [rrOut, GenCtxFrame, GenFrame, InputOuterEq, DepFields, BlockExtraFields, and_self])
+      | (have h1 := ih _ _ _ _ h0; clear_steps; simp_all only [rrOut, GenCtxFrame, GenFrame, InputOuterEq, DepFields, BlockExtraFields, and_self])
   exact hL it s0 rs out hl
 
 private theorem nested_restore_recursor_outer_eq {n0 : inductive.Nested} {s0 s1 : parse.Input}
@@ -1430,7 +1455,7 @@ private theorem nested_restore_recursor_outer_eq {n0 : inductive.Nested} {s0 s1 
   unwind h1 using [nested_restore_binders_outer_eq, nested_restore_recursor_loop_outer_eq]
   all_goals first
     | (simp at h1; done)
-    | (cases Result.ok_injective h1; clear_steps; simp_all only [rrOut, GenCtxFrame, GenFrame, InputOuterEq, DepFields, and_self])
+    | (cases Result.ok_injective h1; clear_steps; simp_all only [rrOut, GenCtxFrame, GenFrame, InputOuterEq, DepFields, BlockExtraFields, and_self])
 
 private theorem nested_restore_recursors_outer_eq {ns : inductive.Nested} {s s' : parse.Input}
     {gen : alloc.vec.Vec env.Decl} {rm : Slice (U32 × U32)} {r0}
@@ -1443,8 +1468,8 @@ private theorem nested_restore_recursors_outer_eq {ns : inductive.Nested} {s s' 
     intro loop ih it s0 rs out hl
     unwind hl using [nested_restore_recursor_outer_eq]
     all_goals first
-      | (cases Result.ok_injective hl; clear_steps; simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, and_self])
-      | (have h1 := ih _ _ _ _ hl; clear_steps; simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, and_self])
+      | (cases Result.ok_injective hl; clear_steps; simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, BlockExtraFields, and_self])
+      | (have h1 := ih _ _ _ _ hl; clear_steps; simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, BlockExtraFields, and_self])
   unfold inductive.Nested.restore_recursors at hrr
   unwind hrr
   exact hRestAll _ s _ (r0, s') hrr
@@ -1470,7 +1495,7 @@ private theorem generate_nested_aux_outer_eq {s0 s1 : parse.Input} {ns : inducti
       GenFrame o i := by
     unfold inductive.generate_auxiliary at h
     unwind h using [generate_outer_eq, nested_check_container_levels_outer_eq, nested_restore_recursors_outer_eq]
-    all_goals (cases Result.ok_injective h; clear_steps; simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, and_self])
+    all_goals (cases Result.ok_injective h; clear_steps; simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, BlockExtraFields, and_self])
   have refresh {i o force} (h : parse.views.Input.refresh_context i force = Result.ok o) : GenFrame o i := by
     rw [(refresh_context_progress h).1]
     exact GenFrame.refl _
@@ -1528,8 +1553,8 @@ private theorem zero_rank_find_outer_eq {all aux us ps k_np inds ctors}
   intro loop ih it input target store template found out h
   unwind h using [nested_bind_outer_eq, nested_instantiate_params_outer_eq]
   all_goals first
-    | (have frame := ih _ _ _ _ _ _ _ h; clear_steps; simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, and_self])
-    | (cases Result.ok_injective h; clear_steps; simp_all only [zeroRankFindInput, GenCtxFrame, GenFrame, InputOuterEq, DepFields, and_self])
+    | (have frame := ih _ _ _ _ _ _ _ h; clear_steps; simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, BlockExtraFields, and_self])
+    | (cases Result.ok_injective h; clear_steps; simp_all only [zeroRankFindInput, GenCtxFrame, GenFrame, InputOuterEq, DepFields, BlockExtraFields, and_self])
 
 private abbrev zeroRankCtorInput (out : _root_.Sum
     (parse.Input × alloc.vec.Vec inductive.Ind × alloc.vec.Vec inductive.Ctor)
@@ -1567,12 +1592,9 @@ private theorem zero_rank_family_outer_eq {i o n np all aux us ps target target'
     intro loop ih it input inds ctors out h0
     unwind h0 using [zero_rank_template_outer_eq, nested_replace_ctors_outer_eq, found, ctorFrame]
     all_goals first
-      | (have frame := ih _ _ _ _ _ h0; clear_steps; dsimp only [zeroRankCtorInput, zeroRankFindInput] at *;
-         exact ⟨by simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, and_self],
-                by simp_all only [GenCtxFrame, and_self]⟩)
-      | (cases Result.ok_injective h0; clear_steps; dsimp only [zeroRankCtorInput, zeroRankFindInput] at *;
-         exact ⟨by simp_all only [GenCtxFrame, GenFrame, InputOuterEq, DepFields, and_self],
-                by simp_all only [GenCtxFrame, and_self]⟩)
+      | (have frame := ih _ _ _ _ _ h0; clear_steps; simp_all only [zeroRankCtorInput, zeroRankFindInput])
+      | (cases Result.ok_injective h0; clear_steps; simp_all only [zeroRankCtorInput, zeroRankFindInput]; done)
+      | (cases Result.ok_injective h0; clear_steps; simp_all only [zeroRankCtorInput, zeroRankFindInput]; chain_gen_frame)
   unfold inductive.Nested.zero_rank_nested_family at h
   unwind h
   exact loopFrame _ _ _ _ _ h
@@ -1619,33 +1641,71 @@ theorem nested_new_context_eq {s s' : parse.Input} {is0 : Slice inductive.Ind}
     {cs0 : Slice inductive.Ctor} {r0} {c c' : nbe.Store}
     (hn : inductive.Nested.new s c is0 cs0 = Result.ok (r0, s', c')) :
     s'.context = s.context ∧ s'.generations = s.generations :=
-  (nested_new_outer_eq hn).2
+  (nested_new_outer_eq hn).2.2
 
 /-- `inductive.Nested.replace_ctors` leaves `context` and `generations` unchanged. -/
 theorem nested_replace_ctors_context_eq {ns ns' : inductive.Nested} {s s' : parse.Input} {r0}
     (hr : inductive.Nested.replace_ctors ns s = Result.ok (r0, ns', s')) :
     s'.context = s.context ∧ s'.generations = s.generations :=
-  (nested_replace_ctors_outer_eq hr).2
+  (nested_replace_ctors_outer_eq hr).2.2
 
 /-- `inductive.Nested.recursor_names` leaves `context` and `generations` unchanged. -/
 theorem nested_recursor_names_context_eq {ns : inductive.Nested} {s s' : parse.Input}
     {is0 : Slice inductive.Ind} {rn : Slice U32} {r0}
     (hr : inductive.Nested.recursor_names ns s is0 rn = Result.ok (r0, s')) :
     s'.context = s.context ∧ s'.generations = s.generations :=
-  (nested_recursor_names_outer_eq hr).2
+  (nested_recursor_names_outer_eq hr).2.2
 
 /-- `inductive.Nested.restore_recursors` leaves `context` and `generations` unchanged. -/
 theorem nested_restore_recursors_context_eq {ns : inductive.Nested} {s s' : parse.Input}
     {gen : alloc.vec.Vec env.Decl} {rm : Slice (U32 × U32)} {r0}
     (hrr : inductive.Nested.restore_recursors ns s gen rm = Result.ok (r0, s')) :
     s'.context = s.context ∧ s'.generations = s.generations :=
-  (nested_restore_recursors_outer_eq hrr).2
+  (nested_restore_recursors_outer_eq hrr).2.2
 
 /-- `inductive.Nested.check_zero_rank` leaves `context` and `generations` unchanged. -/
 theorem check_zero_rank_context_eq {i o : parse.Input} {n : inductive.Nested} {result : U32} {r}
     (h : inductive.Nested.check_zero_rank n i result = Result.ok (r, o)) :
     o.context = i.context ∧ o.generations = i.generations :=
-  (check_zero_rank_outer_eq h).2
+  (check_zero_rank_outer_eq h).2.2
+
+/-- `inductive.Nested.replace_ctors` preserves `BlockInputFrame`. -/
+theorem nested_replace_ctors_block_input_frame {ns ns' : inductive.Nested} {s s' : parse.Input} {r0}
+    (hr : inductive.Nested.replace_ctors ns s = Result.ok (r0, ns', s')) :
+    BlockInputFrame s s' :=
+  have h := nested_replace_ctors_outer_eq hr
+  blockInputFrame_of_outer_extra h.1.1 h.2.1
+
+/-- `inductive.Nested.recursor_names` preserves `BlockInputFrame`. -/
+theorem nested_recursor_names_block_input_frame {ns : inductive.Nested} {s s' : parse.Input}
+    {is0 : Slice inductive.Ind} {rn : Slice U32} {r0}
+    (hr : inductive.Nested.recursor_names ns s is0 rn = Result.ok (r0, s')) :
+    BlockInputFrame s s' :=
+  have h := nested_recursor_names_outer_eq hr
+  blockInputFrame_of_outer_extra h.1.1 h.2.1
+
+/-- `inductive.Nested.restore_recursors` preserves `BlockInputFrame`. -/
+theorem nested_restore_recursors_block_input_frame {ns : inductive.Nested} {s s' : parse.Input}
+    {gen : alloc.vec.Vec env.Decl} {rm : Slice (U32 × U32)} {r0}
+    (hrr : inductive.Nested.restore_recursors ns s gen rm = Result.ok (r0, s')) :
+    BlockInputFrame s s' :=
+  have h := nested_restore_recursors_outer_eq hrr
+  blockInputFrame_of_outer_extra h.1.1 h.2.1
+
+/-- `inductive.Nested.check_zero_rank` preserves `BlockInputFrame`. -/
+theorem check_zero_rank_block_input_frame {i o : parse.Input} {n : inductive.Nested} {result : U32} {r}
+    (h : inductive.Nested.check_zero_rank n i result = Result.ok (r, o)) :
+    BlockInputFrame i o :=
+  have h0 := check_zero_rank_outer_eq h
+  blockInputFrame_of_outer_extra h0.1.1 h0.2.1
+
+/-- `inductive.declare_inductives` preserves `BlockInputFrame`. -/
+theorem declare_inductives_block_input_frame {s s' : parse.Input} {is0 : Slice inductive.Ind}
+    {rec : Bool} {res0 : U32} {ils : Slice U32} {r0}
+    (hd : inductive.declare_inductives s is0 rec res0 ils = Result.ok (r0, s')) :
+    BlockInputFrame s s' :=
+  have h := declare_inductives_outer_eq hd
+  blockInputFrame_of_outer_extra h.1.1 h.2
 
 theorem generate_nested_outer_eq {inp inp' : parse.Input}
     {inds : Slice inductive.Ind} {ctors : Slice inductive.Ctor}
@@ -1737,7 +1797,7 @@ theorem generate_nested_outer_eq {inp inp' : parse.Input}
   | Ok _ =>
   obtain ⟨_, -, h⟩ := bind_eq_ok h
   obtain ⟨⟨_, input6⟩, hdi, h⟩ := bind_eq_ok h
-  have f6 := (declare_inductives_outer_eq hdi).trans f5
+  have f6 := (declare_inductives_outer_eq hdi).1.trans f5
   obtain ⟨r7, -, h⟩ := bind_eq_ok h
   cases r7 with
   | Err _ =>

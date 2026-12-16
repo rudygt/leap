@@ -37,61 +37,6 @@ theorem rowsAfter_of_mem {rows : U32 → Option env.Decl} :
     · exact (rowsAfter_not_mem (rows := Function.update rows d.«name» (some d)) L hnd.1).trans (by simp)
     · exact ih (rows := Function.update rows x.«name» (some x)) hnd.2 d hd
 
-/-- A name mentioned below a handle in a grown term store is mentioned there in the store the handle
-already decodes in. -/
-theorem mentionsName_shrink {t t' : term.Terms}
-    (hx : ∀ i x, termCell t.scope i = some x → termCell t'.scope i = some x) {e m : U32}
-    (hm : MentionsName t' e m) : ∀ {raw : RawTerm}, RawTermDenotes (termCell t.scope) e raw → MentionsName t e m := by
-  induction hm with
-  | const hcell =>
-    intro raw hd
-    cases hd <;> (have h2 := hx _ _ ‹termCell t.scope _ = some _›; rw [h2] at hcell; cases hcell)
-    exact .const ‹_›
-  | projOwner hcell =>
-    intro raw hd
-    cases hd <;> (have h2 := hx _ _ ‹termCell t.scope _ = some _›; rw [h2] at hcell; cases hcell)
-    exact .projOwner ‹_›
-  | projArg hcell _ ih =>
-    intro raw hd
-    cases hd <;> (have h2 := hx _ _ ‹termCell t.scope _ = some _›; rw [h2] at hcell; cases hcell)
-    exact .projArg ‹_› (ih (by assumption))
-  | appL hcell _ ih =>
-    intro raw hd
-    cases hd <;> (have h2 := hx _ _ ‹termCell t.scope _ = some _›; rw [h2] at hcell; cases hcell)
-    exact .appL ‹_› (ih (by assumption))
-  | appR hcell _ ih =>
-    intro raw hd
-    cases hd <;> (have h2 := hx _ _ ‹termCell t.scope _ = some _›; rw [h2] at hcell; cases hcell)
-    exact .appR ‹_› (ih (by assumption))
-  | lamT hcell _ ih =>
-    intro raw hd
-    cases hd <;> (have h2 := hx _ _ ‹termCell t.scope _ = some _›; rw [h2] at hcell; cases hcell)
-    exact .lamT ‹_› (ih (by assumption))
-  | lamB hcell _ ih =>
-    intro raw hd
-    cases hd <;> (have h2 := hx _ _ ‹termCell t.scope _ = some _›; rw [h2] at hcell; cases hcell)
-    exact .lamB ‹_› (ih (by assumption))
-  | piT hcell _ ih =>
-    intro raw hd
-    cases hd <;> (have h2 := hx _ _ ‹termCell t.scope _ = some _›; rw [h2] at hcell; cases hcell)
-    exact .piT ‹_› (ih (by assumption))
-  | piB hcell _ ih =>
-    intro raw hd
-    cases hd <;> (have h2 := hx _ _ ‹termCell t.scope _ = some _›; rw [h2] at hcell; cases hcell)
-    exact .piB ‹_› (ih (by assumption))
-  | letT hcell _ ih =>
-    intro raw hd
-    cases hd <;> (have h2 := hx _ _ ‹termCell t.scope _ = some _›; rw [h2] at hcell; cases hcell)
-    exact .letT ‹_› (ih (by assumption))
-  | letV hcell _ ih =>
-    intro raw hd
-    cases hd <;> (have h2 := hx _ _ ‹termCell t.scope _ = some _›; rw [h2] at hcell; cases hcell)
-    exact .letV ‹_› (ih (by assumption))
-  | letB hcell _ ih =>
-    intro raw hd
-    cases hd <;> (have h2 := hx _ _ ‹termCell t.scope _ = some _›; rw [h2] at hcell; cases hcell)
-    exact .letB ‹_› (ih (by assumption))
-
 theorem zip_mem_of_mem_left {α β : Type} {l₁ : List α} {l₂ : List β} (hlen : l₂.length = l₁.length)
     {a : α} (ha : a ∈ l₁) : ∃ b, (a, b) ∈ l₁.zip l₂ := by
   obtain ⟨j, hj, rfl⟩ := List.getElem_of_mem ha

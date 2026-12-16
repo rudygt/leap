@@ -35,6 +35,32 @@ theorem InputOuterEq.trans {a b c : parse.Input}
   exact ⟨a1.trans b1, a2.trans b2, a3.trans b3, a4.trans b4, a5.trans b5, a6.trans b6, a7.trans b7,
     a8.trans b8, a9.trans b9, a10.trans b10⟩
 
+/-- m3-inductive §2.4: the fields of the input a block check may change between its entry `s` and a stage `cur`: the
+terms, the environment, the cached context and its generation counter, the package verdicts, the string-package flag,
+the dependency, level-parameter and parameter-mask memos with their work lists and undo log, and the transaction flag.
+Every other field (the jobs, the store pool, the fingerprints, the views, the parser maps, the base verdicts, the
+transaction, …) is `s`'s, so the positive clauses of `Rep` that read only those transport from the entry `Rep`. S0 and the routes carry it
+beside the stage invariant (`BlockFrontOut.frame`, `BlockRouteOk`). -/
+def BlockInputFrame (s cur : parse.Input) : Prop :=
+  cur = { s with
+    t := cur.t, env := cur.env, context := cur.context, generations := cur.generations,
+    package_verdicts := cur.package_verdicts, string_package := cur.string_package,
+    dependencies := cur.dependencies, dep_todo := cur.dep_todo, level_param_ids := cur.level_param_ids,
+    level_masks := cur.level_masks, param_mask_table := cur.param_mask_table, param_mask_ids := cur.param_mask_ids,
+    expr_param_ok := cur.expr_param_ok, param_todo := cur.param_todo, dependency_undo := cur.dependency_undo,
+    transaction_failed := cur.transaction_failed }
+
+/-- Reflexivity of `BlockInputFrame`. -/
+theorem BlockInputFrame.refl (s : parse.Input) : BlockInputFrame s s := by
+  unfold BlockInputFrame
+  cases s; rfl
+
+/-- Transitivity of `BlockInputFrame`. -/
+theorem BlockInputFrame.trans {a b c : parse.Input}
+    (h1 : BlockInputFrame a b) (h2 : BlockInputFrame b c) : BlockInputFrame a c := by
+  unfold BlockInputFrame at h1 h2 ⊢
+  rw [h2, h1]
+
 /-- Core fields of `parse.Input` untouched by dependency/scope/fingerprint passes inside `parse.Input.install`. -/
 def InputInstallCoreEq (a b : parse.Input) : Prop :=
   a.t = b.t ∧ a.env = b.env ∧ a.package_verdicts = b.package_verdicts ∧
