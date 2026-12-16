@@ -120,6 +120,24 @@ theorem authorized_verdictsP {t out : term.Terms} {ev : env.Environment} {ctx : 
     · exact post.verdicts _ old
 
 /-- The generated recording loop preserves the entry cells and supplies provenance for its entire output map. -/
+theorem record_loop_frame_verdictsP {t out : term.Terms} {ev : env.Environment} {ctx : synthetic.Context}
+    {rows : U32 → Option env.Decl} {kn : nbe.Known} {vs after : NativeVerdicts} {ops : Slice U32}
+    {i : Usize} {owner : Option InputId} {q rest : Cursor pureSignature}
+    (store : StoreOK t.u.levels t.scope) (levels : LevelArenaWF t.u.levels) (inst : InstOK t)
+    (env : EnvOK t ev ctx rows)
+    (keysBase : FlatBaseOK Kernel.env.NameKey.Insts.Leap_kernelStoragePageRecord ev.name_keys.base)
+    (known : nbe.Known.new ev ctx = .ok kn) (resolved : KnownResolutions ev ctx kn)
+    (closed : DeclsClosed t ev) (prior : VerdictsOK t ev ctx vs)
+    (legal : AllReplies (LegalReply pureClosures owner) q)
+    (run : let body := Twin.Body.Kernel.native.record_loop ops t ev ctx vs i
+      body.eval body.entry q = .ok ((out, after), rest)) :
+    NativeRecordPost t out ev ctx rows after := by
+  refine nativeRecord_loopP (P := fun next verdicts => NativeRecordPost t next ev ctx rows verdicts)
+    (fun first legal step => ?_) (.refl store levels inst env closed prior) legal run
+  exact first.trans (authorized_verdictsP first.store first.levels first.inst first.env keysBase known resolved
+    first.closed first.verdicts legal step).1
+
+/-- The generated recording entrypoint preserves the entry cells and supplies provenance for its entire output map. -/
 theorem record_frame_verdictsP {t out : term.Terms} {ev : env.Environment} {ctx : synthetic.Context}
     {rows : U32 → Option env.Decl} {kn : nbe.Known} {vs after : NativeVerdicts} {ops : Slice U32}
     {owner : Option InputId} {q rest : Cursor pureSignature}
@@ -132,9 +150,8 @@ theorem record_frame_verdictsP {t out : term.Terms} {ev : env.Environment} {ctx 
     (run : let body := Twin.Body.Kernel.native.record t ev ctx vs ops
       body.eval body.entry q = .ok ((out, after), rest)) :
     NativeRecordPost t out ev ctx rows after := by
-  refine nativeRecord_frameP (P := fun next verdicts => NativeRecordPost t next ev ctx rows verdicts)
-    (fun first legal step => ?_) (.refl store levels inst env closed prior) legal run
-  exact first.trans (authorized_verdictsP first.store first.levels first.inst first.env keysBase known resolved
-    first.closed first.verdicts legal step).1
+  dsimp only at run
+  rw [Twin.Body.Kernel.native.record.eq_body] at run
+  exact record_loop_frame_verdictsP store levels inst env keysBase known resolved closed prior legal run
 
 end Layered.Check

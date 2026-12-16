@@ -82,7 +82,7 @@ theorems = [{ theorem = "Layered.Check.authorized_verdictsP" }]
 theorems = [{ theorem = "Layered.Check.record_frame_verdictsP" }]
 
 [contracts."Kernel.native.record_loop"]
-theorems = [{ theorem = "Layered.Check.nativeRecord_loopP" }]
+theorems = [{ theorem = "Layered.Check.record_loop_frame_verdictsP" }]
 
 [contracts."Kernel.native.verify"]
 theorems = [
