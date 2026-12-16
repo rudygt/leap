@@ -370,6 +370,13 @@ fn let_rec_parameter_info() {
     check_project(&[("CompPoly", include_str!("../fixtures/let_rec_parameter_info.lean"))]);
 }
 
+/// Syntax commands (`elab`, `elab_rules`) wrap their bodies in `BodyInfo` like `def`, so `let rec` parameters
+/// inside `do` with tactics match stock's `unusedVariables` linter while genuine unused variables still warn.
+#[test]
+fn elab_let_rec_body_info() {
+    check_project(&[("CompPoly", include_str!("../fixtures/elab_let_rec_body_info.lean"))]);
+}
+
 /// A delayed let value records the uses of its binders when it is elaborated after the body.
 #[test]
 fn let_delayed_binder_info() {

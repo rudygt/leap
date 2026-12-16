@@ -20,6 +20,15 @@ namespace Leap.Host.Transfer
 abbrev nameBacking (ev : env.Environment) :=
   (ev.names.base, ev.name_keys.base, ev.name_map.flat, ev.name_intern.flat, ev.decls)
 
+/-- The flat bases a name lookup or interning reads. -/
+def NameBasesOK (ev : env.Environment) : Prop :=
+  FlatBaseOK alloc.sync.ArcStr.Insts.Leap_kernelStoragePageRecord ev.names.base ∧
+  FlatBaseOK env.NameKey.Insts.Leap_kernelStoragePageRecord ev.name_keys.base ∧
+  (∀ fm, ev.name_intern.flat = some fm →
+    FlatBaseOK PairNameKeyU32.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries) ∧
+  (∀ fm, ev.name_map.flat = some fm →
+    FlatBaseOK PairArcStrU32.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries)
+
 private theorem record_new_name_backing {before after : env.Environment} {n found : U32}
     {key : env.NameKey} {display : alloc.sync.Arc Str}
     (h : env.Environment.record_new_name before n key display true = ok (found, after)) :
@@ -96,7 +105,7 @@ theorem str_name_backing {before after : env.Environment} {pre r : U32} {part : 
     obtain ⟨_, _, run⟩ := bind_eq_ok run
     exact str_probe_backing _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ run rfl
 
-private theorem num_name_backing {before after : env.Environment} {pre r : U32}
+theorem num_name_backing {before after : env.Environment} {pre r : U32}
     {num : num_bigint.biguint.BigUint} (h : env.Environment.num_name before pre num = ok (r, after)) :
     nameBacking after = nameBacking before := by
   unfold env.Environment.num_name at h
@@ -135,6 +144,137 @@ theorem nameBacking_reads {before after : env.Environment}
   have mapEq : after.name_map.flat = before.name_map.flat := congrArg (·.2.2.1) frame
   have internEq : after.name_intern.flat = before.name_intern.flat := congrArg (·.2.2.2.1) frame
   exact ⟨namesEq.symm ▸ hnames, keysEq.symm ▸ hkeys, internEq.symm ▸ hintern, mapEq.symm ▸ hmap⟩
+
+/-- Transfer `Environment::name_loop` on legal replies, preserving the backing read by name and declaration transfers. -/
+theorem env.Environment.name_loop_src {own : Option InputId} {ev : env.Environment} {text : Str}
+    {bytes : Slice U8} {pre : U32} {start index : Usize} {q rest : Cursor pureSignature}
+    {out : U32 × env.Environment}
+    (hnames : FlatBaseOK alloc.sync.ArcStr.Insts.Leap_kernelStoragePageRecord ev.names.base)
+    (hkeys : FlatBaseOK env.NameKey.Insts.Leap_kernelStoragePageRecord ev.name_keys.base)
+    (hintern : ∀ fm, ev.name_intern.flat = some fm →
+      FlatBaseOK PairNameKeyU32.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries)
+    (hmap : ∀ fm, ev.name_map.flat = some fm →
+      FlatBaseOK PairArcStrU32.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries)
+    (legal : AllReplies (LegalReply pureClosures own) q)
+    (run : (Leap.Host.Twin.Body.Kernel.env.Environment.name_loop text ev bytes pre start index).eval
+      (Leap.Host.Twin.Body.Kernel.env.Environment.name_loop text ev bytes pre start index).entry q =
+      ok (out, rest)) :
+    env.Environment.name_loop text ev bytes pre start index = ok out ∧
+      nameBacking out.2 = nameBacking ev := by
+  rw [Leap.Host.Twin.Body.Kernel.env.Environment.name_loop.eq_body] at run
+  refine (Body.mutual_spec
+    (spec := fun _ (a : Str × env.Environment × Slice U8 × U32 × Usize × Usize) q result rest =>
+      (∃ front, q = front ++ rest) ∧ (NameBasesOK a.2.1 → AllReplies (LegalReply pureClosures own) q →
+        env.Environment.name_loop a.1 a.2.1 a.2.2.1 a.2.2.2.1 a.2.2.2.2.1 a.2.2.2.2.2 = ok result ∧
+        nameBacking result.2 = nameBacking a.2.1))
+    _ ?_ () (text, ev, bytes, pre, start, index) q out rest run).2 ⟨hnames, hkeys, hintern, hmap⟩ legal
+  intro _ ⟨text, ev, bytes, pre, start, index⟩ calls ih q out rest run
+  have prefixOf := fun c a q r rest run => (ih c a q r rest run).1
+  refine ⟨member_prefix prefixOf _ _ run, ?_⟩
+  intro backing legal
+  rw [env.Environment.name_loop.eq_def]
+  dsimp only at run ⊢
+  by_cases more : index ≤ bytes.len
+  · rw [ite_eq_left more]
+    rw [dite_eq_left more] at run
+    obtain ⟨part, partAt, run⟩ := bind_lift_ok run
+    obtain ⟨⟨next, key, start'⟩, _, step, run⟩ := MBody.evalWith_bind_ok run
+    obtain ⟨_, split⟩ := member_prefix prefixOf _ _ step
+    have later := allReplies_suffix (split ▸ legal)
+    have hstep : NameBasesOK next ∧ nameBacking next = nameBacking ev := by
+      cases part with
+      | inr saved =>
+        have result := (MBody.evalWith_lift_ok step).1
+        split at partAt
+        · cases Result.ok_injective partAt
+        · obtain ⟨_, _, partAt⟩ := bind_eq_ok partAt
+          split at partAt
+          · cases Result.ok_injective partAt
+          · cases Result.ok_injective partAt
+            cases Result.ok_injective result
+            exact ⟨backing, rfl⟩
+      | inl complete =>
+        cases complete
+        obtain ⟨⟨midEv, midKey⟩, _, place, step⟩ := MBody.evalWith_bind_ok step
+        have hmid : NameBasesOK midEv ∧ nameBacking midEv = nameBacking ev := by
+          by_cases nonempty : index > start
+          · rw [dite_eq_left nonempty] at place
+            obtain ⟨s, _, place⟩ := bind_lift_ok place
+            obtain ⟨⟨key', interned⟩, _, intern, place⟩ := bind_body_ok place
+            have source := env.Environment.str_name_src backing.1 backing.2.1 backing.2.2.1 backing.2.2.2 legal intern
+            have result := (MBody.evalWith_lift_ok place).1
+            cases Result.ok_injective result
+            have frame := str_name_backing source
+            exact ⟨nameBacking_reads frame backing.1 backing.2.1 backing.2.2.1 backing.2.2.2, frame⟩
+          · rw [dite_eq_right nonempty] at place
+            have result := (MBody.evalWith_lift_ok place).1
+            cases Result.ok_injective result
+            exact ⟨backing, rfl⟩
+        have result := (MBody.evalWith_lift_ok step).1
+        obtain ⟨_, _, result⟩ := bind_eq_ok result
+        cases Result.ok_injective result
+        exact hmid
+    obtain ⟨_, advance, run⟩ := bind_lift_ok run
+    obtain ⟨hrec, hback⟩ := (ih () _ _ _ _ (MBody.evalWith_call_ok run)).2 hstep.1 later
+    refine ⟨?_, hback.trans hstep.2⟩
+    refine (bind_ok_of partAt).trans ((bind_ok_of (a := (next, key, start')) ?_).trans ((bind_ok_of advance).trans hrec))
+    cases part with
+    | inr saved => exact (MBody.evalWith_lift_ok step).1
+    | inl complete =>
+      cases complete
+      obtain ⟨⟨midEv, midKey⟩, _, place, step⟩ := MBody.evalWith_bind_ok step
+      refine (bind_ok_of (a := (midEv, midKey)) ?_).trans (MBody.evalWith_lift_ok step).1
+      by_cases nonempty : index > start
+      · rw [ite_eq_left nonempty]
+        rw [dite_eq_left nonempty] at place
+        obtain ⟨s, sliceAt, place⟩ := bind_lift_ok place
+        obtain ⟨⟨key', interned⟩, _, intern, place⟩ := bind_body_ok place
+        have source := env.Environment.str_name_src backing.1 backing.2.1 backing.2.2.1 backing.2.2.2 legal intern
+        have result := (MBody.evalWith_lift_ok place).1
+        cases Result.ok_injective result
+        exact (bind_ok_of sliceAt).trans ((bind_ok_of source).trans rfl)
+      · rw [ite_eq_right nonempty]
+        rw [dite_eq_right nonempty] at place
+        have result := (MBody.evalWith_lift_ok place).1
+        cases Result.ok_injective result
+        rfl
+  · rw [ite_eq_right more]
+    rw [dite_eq_right more] at run
+    have hret := (MBody.evalWith_lift_ok run).1
+    cases Result.ok_injective hret
+    exact ⟨rfl, rfl⟩
+
+/-- Transfer `Environment::name` on legal replies, preserving the backing read by name and declaration transfers. -/
+theorem env.Environment.name_src {own : Option InputId} {ev : env.Environment} {text : Str}
+    {q rest : Cursor pureSignature} {out : U32 × env.Environment}
+    (hnames : FlatBaseOK alloc.sync.ArcStr.Insts.Leap_kernelStoragePageRecord ev.names.base)
+    (hkeys : FlatBaseOK env.NameKey.Insts.Leap_kernelStoragePageRecord ev.name_keys.base)
+    (hintern : ∀ fm, ev.name_intern.flat = some fm →
+      FlatBaseOK PairNameKeyU32.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries)
+    (hmap : ∀ fm, ev.name_map.flat = some fm →
+      FlatBaseOK PairArcStrU32.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries)
+    (legal : AllReplies (LegalReply pureClosures own) q)
+    (run : (Leap.Host.Twin.Body.Kernel.env.Environment.name ev text).eval
+      (Leap.Host.Twin.Body.Kernel.env.Environment.name ev text).entry q = ok (out, rest)) :
+    env.Environment.name ev text = ok out ∧ nameBacking out.2 = nameBacking ev := by
+  rw [Leap.Host.Twin.Body.Kernel.env.Environment.name.eq_body] at run
+  unfold env.Environment.name
+  obtain ⟨m, mapAt, run⟩ := body_bind_lift_ok run
+  have mapEq : m = ev.name_map.deref := (Result.ok_injective mapAt).symm
+  subst m
+  obtain ⟨found, _, read, run⟩ := body_bind_ok run
+  have source := mapGet_Arc_Str_U32_Global_ArcStr_BorrowArc_PairArcStrU32 hmap legal read
+  obtain ⟨_, pre⟩ := body_prefix _ _ read
+  have legal1 := allReplies_suffix (pre ▸ legal)
+  cases found with
+  | none =>
+    obtain ⟨bytes, hbytes, run⟩ := body_bind_lift_ok run
+    obtain ⟨hloop, hback⟩ := env.Environment.name_loop_src hnames hkeys hintern hmap legal1 run
+    exact ⟨(bind_ok_of mapAt).trans ((bind_ok_of source).trans ((bind_ok_of hbytes).trans hloop)), hback⟩
+  | some found =>
+    have hret := (body_lift_ok run).1
+    cases Result.ok_injective hret
+    exact ⟨(bind_ok_of mapAt).trans ((bind_ok_of source).trans rfl), rfl⟩
 
 /-- A returning display run preserves the backing for name reads and the view maps. -/
 theorem parse.views.Input.display_replay {self : parse.Input} {n : U32}

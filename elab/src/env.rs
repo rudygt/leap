@@ -1391,6 +1391,14 @@ impl Env {
         e
     }
 
+    pub(crate) fn lazy_constants(&self, st: &Store, module: u32, root: u32) -> Vec<Name> {
+        let m = &self.mapped[module as usize];
+        let section = m.section();
+        m.with_memo(module, self.lane_memos.as_ref(), |memo| {
+            section.used_constants(root, &mut crate::build::const_section::SharedStoreSink { st }, memo)
+        })
+    }
+
     /// Decode an expression node from a mapped module artifact into the persistent segment of `st`.
     #[cold]
     #[inline(never)]

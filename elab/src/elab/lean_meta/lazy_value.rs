@@ -131,6 +131,28 @@ fn decode<C: Core>(h: &mut H<C>, l: &LazyValue) -> Expr {
     e
 }
 
+lean_rt::prim! {
+    pub(super) fn fold_result[C: Core](rt: H<C>) for lean_rt::overrides::FoldConstsResult => (f, e, init, state) -> Obj {
+        let Some(root) = e.borrow().erase().external::<LazyValue>() else {
+            return rt.fallback_fn((f, e, init, state));
+        };
+        // Both FoldConstsImpl.State sets are hash maps. A nonempty state needs Lean's pointer membership.
+        if !(0..2).all(|i| state.borrow().field(i).field(0).same(Ref::scalar(0))) {
+            return rt.fallback_fn((f, e, init, state));
+        }
+        let root = root.get();
+        let m = module(&mut rt.host, root);
+        let meta = &rt.host.elab_ref().m;
+        let names = meta.env().lazy_constants(meta.st_ref(), m, root.source.1);
+        let mut acc = init;
+        for n in names {
+            let name = super::syntax::lean_name_owned(&mut rt.host, n).erase();
+            acc = rt.apply_obj(f.clone(), [name, acc])?;
+        }
+        Ok(acc)
+    }
+}
+
 /// Resolve a lazy value to its shared expression graph, or a lazy type to the lasting handle of this runtime.
 #[inline(always)]
 pub(in crate::elab::lean_meta) fn resolve<'a, C: Core>(rt: &mut Rt<H<C>>, o: Ref<'a>) -> R<Ref<'a>> {

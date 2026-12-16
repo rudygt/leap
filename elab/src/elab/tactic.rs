@@ -1387,9 +1387,7 @@ impl<C: Core> Elab<C> {
                 } else {
                     let saved = self.m.lctx();
                     self.m.set_lctx(d.lctx);
-                    let ty = self.m.instantiate_mvars(d.ty);
-                    let cache = !self.has_sorry(e);
-                    let r = self.with_aux_name_base(name, |me| me.mk_aux_theorem(ty, e, name, cache));
+                    let r = self.with_aux_name_base(name, |me| me.abstract_proof_plain(e, name, true));
                     self.m.set_lctx(saved);
                     r?
                 };

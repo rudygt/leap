@@ -160,6 +160,8 @@ derive_pages_rel Leap.Host.Twin.Body.Kernel.snapshot.thaw.freeze
 derive_pages_rel_deps Leap.Host.Twin.Body.Kernel.snapshot.thaw.thaw' 40
 derive_pages_rel Leap.Host.Twin.Body.Kernel.snapshot.thaw.thaw'
 
+derive_pages_rel Leap.Host.Twin.Body.Kernel.parse.checkers.pool
+
 /-! ### Uniform wrappers for worker/catch closures -/
 
 open Aeneas Aeneas.Std Result Kernel Leap.Host Leap.Host.Occurrence Leap.Statement

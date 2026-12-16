@@ -53,7 +53,7 @@ The current whole-crate Aeneas extraction (`kernel/verification/aeneas/translate
 
 #### 2.1 `M4InputCoupled`: safe projection, `Context::LIVE` vs. view-scoped support, and `fingerprints`
 
-`M1InputCoupled` (`Layered/Check/M1Coupling.lean:66-91`) hard-codes `inp.views.current = none` and empty `inp.views.local`, and does not carry an `inp.root` conjunct. Consequently, `enter_module`, `enter_root_view`, root inputs, and copy-minting calls to `declaration_name` require a **view-parameterized coupling `M4InputCoupled inp T`** (whose restriction to `inp.views.current = none ∧ inp.views.local = ∅` implies `M1InputCoupled inp T`):
+The coupling `M4InputCoupled inp T` tracks both the active view and the root flag. The idle case has `inp.views.current = none` and an empty `inp.views.local`. For `enter_module`, `enter_root_view` and calls to `declaration_name` that mint copies, use the bindings visible in the selected view. Track `inp.root` independently of that selection.
 
 1. **Core physical invariants and root flag:** `StoreOK`, `LevelArenaWF`, `InstOK`, `NameTablesOK`, `EnvOK inp.t inp.env inp.context rows`, `KnownOK`, `StorePoolEntryOK` on `inp.stores`, fresh `StoreInv` on `inp.checks`, queued-job generation uniqueness, settled safe-declaration coverage, and explicit tracking of `inp.root = T.isRoot`.
 2. **Physical `BindingTableAt` and its safe projection:**

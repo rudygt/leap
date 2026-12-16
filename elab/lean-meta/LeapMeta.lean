@@ -5662,4 +5662,9 @@ unsafe def stockModuleRecords (env : Environment) (levels : Array ModuleData) (m
       emit [("namespace", nameToJson n)]
   out.get
 
+/-- The accumulator of a constant fold whose caller discards the traversal state. -/
+@[noinline] unsafe def foldConstsResult {α : Type} (f : Name → α → α) (e : Expr) (init : α)
+    (s : Expr.FoldConstsImpl.State) : α :=
+  (Expr.FoldConstsImpl.fold f e init s).1
+
 end Leap

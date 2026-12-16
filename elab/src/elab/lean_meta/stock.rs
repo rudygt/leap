@@ -27,6 +27,7 @@ pub struct StockModule {
     pub parser: Vec<(Option<Name>, crate::parse::state::Entry)>,
     pub visibility: serde_json::Value,
     pub wf: Vec<(Name, WfEqnInfo)>,
+    pub wf_packers: Vec<(Name, Vec<Vec<Name>>)>,
     pub structural: Vec<(Name, StructuralEqnInfo)>,
     /// The functions its compiled code (its IR declarations) calls, its own among them.
     pub ir_uses: Vec<Name>,
@@ -259,12 +260,16 @@ pub(super) fn read<C: Core>(rt: &mut Rt<H<C>>, image: &Image, olean: usize, modu
         }
     }
     let mut wf = Vec::new();
+    let mut wf_packers = Vec::new();
     for e in entries_of::<Prod<lean::Name, lean::WfEqnInfo>>(private, "Lean.Elab.WF.eqnInfoExt")? {
         let info = e.snd();
         let (num_fixed, perms, rev_deps) = perms(info.fixed_param_perms())?;
-        wf.push((native_name_ref(h, info.decl_name()), WfEqnInfo { lparams: names(h, info.level_params()),
+        let decl_name = native_name_ref(h, info.decl_name());
+        let var_namess: Vec<Vec<Name>> = info.args_packer().iter().map(|ns| name_array(h, ns)).collect();
+        wf.push((decl_name, WfEqnInfo { lparams: names(h, info.level_params()),
             ty: expr(h, info.type_())?, value: expr(h, info.value())?, decl_names: name_array(h, info.decl_names()),
             non_rec: native_name_ref(h, info.decl_name_non_rec()), num_fixed, perms, rev_deps, module }));
+        wf_packers.push((decl_name, var_namess));
     }
     let mut structural = Vec::new();
     for e in entries_of::<Prod<lean::Name, lean::StructuralEqnInfo>>(private, "Lean.Elab.Structural.eqnInfoExt")? {
@@ -300,7 +305,7 @@ pub(super) fn read<C: Core>(rt: &mut Rt<H<C>>, image: &Image, olean: usize, modu
     } else {
         serde_json::json!({"module": false})
     };
-    Ok(StockModule { consts, parser, visibility, wf, structural, ir_uses: Vec::new(), own_ir: Vec::new(), compiler_uses: (Vec::new(), Vec::new()) })
+    Ok(StockModule { consts, parser, visibility, wf, wf_packers, structural, ir_uses: Vec::new(), own_ir: Vec::new(), compiler_uses: (Vec::new(), Vec::new()) })
 }
 
 /// `consts` in an order the kernel admits them in: each unit after the module's own constants its members mention,

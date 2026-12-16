@@ -1271,10 +1271,12 @@ private theorem siteEffect_preserves_staging_mutex {p : Nat} {owner : Activation
     cases m with
     | staging => exact absurd rfl hneNew
     | idle =>
-      obtain ⟨_, ht, _⟩ := heff
-      rw [congrArg CellState.stdMutexes ht]; dsimp only; split
-      · rfl
-      · funext c'; exact stdMutexes_set_other_kind s.stdMutexes (by intro h; cases h) 0 c' _
+      rcases heff.1 with ⟨_, ht⟩ | ⟨_, ht⟩
+      · rw [congrArg CellState.stdMutexes ht]; dsimp only; split
+        · rfl
+        · funext c'; exact stdMutexes_set_other_kind s.stdMutexes (by intro h; cases h) 0 c' _
+      · rw [congrArg CellState.stdMutexes ht]; funext id
+        simp [StdMutexState.allocPrivateIdle, StdMutexState.set]
     | residents _ | claimQueue | handle =>
       obtain ⟨_, ht, _⟩ := heff
       rw [congrArg CellState.stdMutexes ht]
@@ -1367,7 +1369,9 @@ private theorem siteEffect_preserves_files_nonFile {p : Nat} {owner : Activation
     obtain ⟨_, ⟨hfe, _⟩, ht, _⟩ := heff
     rw [congrArg (fun c : CellState p => c.files) ht]; exact hfe
   | mutexNew m =>
-    cases m <;> (obtain ⟨_, ht, _⟩ := heff; have h := congrArg (fun c : CellState p => c.files) ht; exact h)
+    cases m with
+    | idle => rcases heff.1 with ⟨_, ht⟩ | ⟨_, ht⟩ <;> (have h := congrArg (fun c : CellState p => c.files) ht; exact h)
+    | _ => obtain ⟨_, ht, _⟩ := heff; have h := congrArg (fun c : CellState p => c.files) ht; exact h
   | mutexLock _ =>
     obtain ⟨_, _, _, _, _, _, _, ht, _⟩ := heff; have h := congrArg (fun c : CellState p => c.files) ht; exact h
   | mutexUnlock _ =>
@@ -2837,7 +2841,7 @@ private theorem regSite_fineOp_readsWithin {k : PureSite} (hk : regSite k = true
   cases k with
   | vecCapacity vk => cases vk <;> reads_within
   | mapCapacity mk => cases mk <;> reads_within
-  | storeSize | claimRange | claimQueueNew | mappedAligned | arcPtrEqImage
+  | storeSize | claimRange | claimQueueNew | mappedAligned | arcPtrEqImage | idleMutexNew
   | limitsDeclaring | cancelNever | cancelPoll => reads_within
   | arcGetMut ak => cases ak <;> reads_within
   | arcStrongCount ak => cases ak <;> reads_within

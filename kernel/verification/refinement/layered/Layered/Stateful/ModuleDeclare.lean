@@ -417,7 +417,7 @@ private theorem accepting_ite_neg {β : Type} {c : Prop} [Decidable c] {t e : Re
   exact tail
 
 private theorem RepM.quotientNameBases {s : parse.Input} {k : Model.KM} {g : RepGhost} {ctr : Nat}
-    (rep : RepM s k g ctr) : QuotNameBasesOK s.env :=
+    (rep : RepM s k g ctr) : Leap.Host.Transfer.NameBasesOK s.env :=
   ⟨rep.packed.keys.keys.tables.1.base, rep.packed.keys.keys.tables.2.1.base,
     fun fm hf => (rep.packed.nameInternFlat.flatOK fm hf).1, fun fm hf => (rep.packed.nameMapFlat.flatOK fm hf).1⟩
 
@@ -431,7 +431,8 @@ private theorem quotient_prerequisite_twin_src {owner : Option InputId} {s : par
   rw [Twin.Body.Kernel.quotient.prerequisite.eq_body] at run
   unfold quotient.prerequisite
   obtain ⟨⟨named, ev⟩, cursor, nameRun, run⟩ := body_bind_ok run
-  rw [quotient_env_name_src rep.quotientNameBases legal nameRun, bind_ok]
+  have hb := rep.quotientNameBases
+  rw [(Leap.Host.Transfer.env.Environment.name_src hb.1 hb.2.1 hb.2.2.1 hb.2.2.2 legal nameRun).1, bind_ok]
   have legal := quotientSourceRest legal nameRun
   obtain ⟨isRoot, rootAt, run⟩ := body_bind_lift_ok run
   simp only [Aeneas.Std.uncurry_apply_pair]
@@ -4434,22 +4435,18 @@ theorem BlockInputNeutral.of_repM {s : parse.Input} {k : Model.KM} {g : RepGhost
       context := ContextWellFormed.of_cached hrep.caches.cached
       views :=
         { localMap := fun _ _ _ fm hfm => by rw [hrep.views.localFlatNone] at hfm; cases hfm
-          closures := fun _ _ => hrep.views.viewsBases.2
-          copyMapsUnpacked := hrep.views.copyMapsUnpacked }
+          closures := fun _ _ => hrep.views.viewsBases.2 }
       nameMapTotal := nameTotal
       spellingRoute := routeTotal }
 
 /-- A packed module input supplies the reads needed by `identical_redeclaration_reads_src`. -/
-theorem IdenticalReads.of_repM {o : Option InputId} {s : parse.Input} {k : Model.KM} {g : RepGhost} {ctr : Nat}
-    (hrep : RepM s k g ctr) : IdenticalReads o s where
+theorem IdenticalReads.of_repM {s : parse.Input} {k : Model.KM} {g : RepGhost} {ctr : Nat}
+    (hrep : RepM s k g ctr) : IdenticalReads s where
   levels := hrep.packed.terms.phys.levels.mem
   scope := hrep.packed.terms.phys.store.terms.store
   keys := hrep.packed.keys.keys.tables.2.1
   names := hrep.packed.keys.keys.tables.1
   declMap := fun fm hfm => (hrep.packed.declsFlat.flatOK fm hfm).1
-  identity := fun hq hrun =>
-    Leap.Host.Transfer.parse.views.Input.declaration_identity_encode_src
-      (fun fm hfm => (hrep.packed.declsFlat.flatOK fm hfm).1) hq hrun
 
 /-- Transport `RepMarksM` across the view-neutral checked-block frame when only `rows` and
 `k.failed` change (refusal path). -/
@@ -9394,8 +9391,6 @@ theorem declare_wrapper_repM_P {s s' : parse.Input} {k : Model.KM} {g : RepGhost
     have hq3 := allReplies_suffix (hu3 ▸ hq2)
     have hscrSrc := DeclareTransfer.screen_copy_names_src
       hrep.packed.keys.keys.tables.1.base hrep.packed.keys.keys.tables.2.1.base
-      (fun fm hf => by change s.views.copy_of.flat = some fm at hf; rw [hrep.views.copyMapsUnpacked.2] at hf; cases hf)
-      (fun fm hf => by change s.views.minted.flat = some fm at hf; rw [hrep.views.copyMapsUnpacked.1] at hf; cases hf)
       hq2 hscrRun
     obtain ⟨⟨answer, outC⟩, mid4, hdisp, h⟩ := body_bind_ok h
     obtain ⟨u4, hu4⟩ := body_prefix _ _ hdisp
@@ -9625,8 +9620,8 @@ private theorem install_flagged_packed_run {s s₁ : parse.Input}
     refine ⟨fun _ _ => hs1 ▸ hsp, fun h => by rw [hans] at h; cases h⟩
   rw [Twin.Body.Kernel.parse.Input.install.eq_body] at hrun
   obtain ⟨rScr, mid1, hscrRun, hrun⟩ := body_bind_ok hrun
-  have hscrSrc := Leap.Host.Transfer.parse.views.Input.reject_copy_name_src hky hnm
-    hrep.views.copyMapsUnpacked.1 hrep.views.copyMapsUnpacked.2 hq hscrRun
+  have hscrSrc := Leap.Host.Transfer.parse.views.Input.reject_copy_name_src hky.base hnm.base
+    hq hscrRun
   obtain ⟨_, hpre1⟩ := body_prefix _ _ hscrRun
   have hq1 := allReplies_suffix (hpre1 ▸ hq)
   cases rScr with
@@ -10435,21 +10430,11 @@ private theorem fingerprint_of_repM_frame {s s' : parse.Input} {k : Model.KM}
     (hrun : (Twin.Body.Kernel.declaration.identical.fingerprint_of s e).eval
       (Twin.Body.Kernel.declaration.identical.fingerprint_of s e).entry q = .ok ((r, s'), rest)) :
     s' = { s with fingerprints := s'.fingerprints } ∧ RepM s' k g ctr := by
-  have hcall : declaration.identical.fingerprint_of s e = .ok (r, s') := by
-    rw [Twin.Body.Kernel.declaration.identical.fingerprint_of.eq_body] at hrun
-    rw [declaration.identical.fingerprint_of.eq_def]
-    obtain ⟨⟨fp, empty⟩, takeRun, afterTake⟩ := body_bind_lift_ok hrun
-    obtain ⟨_, _, exprRun, finish⟩ := body_bind_ok afterTake
-    have hreads := IdenticalReads.of_repM (o := o) hrep
-    have source := declaration.identical.Fingerprints.expr_src
-      (input := { s with fingerprints := empty })
+  have hcall : declaration.identical.fingerprint_of s e = .ok (r, s') :=
+    Leap.Host.Transfer.declaration.identical.fingerprint_of_src
       hrep.packed.terms.phys.levels.mem hrep.packed.terms.phys.store.terms.store
       hrep.packed.keys.keys.tables.2.1 hrep.packed.keys.keys.tables.1
-      (fun legal run => hreads.identity legal run) hq exprRun
-    rw [takeRun, bind_ok]
-    simp only [Aeneas.Std.uncurry_apply_pair]
-    rw [show fp.expr { s with fingerprints := empty } e = _ from source, bind_ok]
-    exact (body_lift_ok finish).1
+      (fun fm hfm => (hrep.packed.declsFlat.flatOK fm hfm).1) hq hrun
   obtain ⟨eq, valid⟩ := fingerprint_of_valid hcall
   have hfp := (valid hrep.packed.terms.phys.store.terms.store hrep.caches.fingerprints).1
   refine ⟨eq, ?_⟩
@@ -12134,7 +12119,6 @@ theorem declare_noninductive_repM_runP {blake3 : List UInt8 → Model.Digest}
           (fun fm hf => (hp.declsFlat.flatOK fm hf).1)
           (fun _ _ _ fm hf => by rw [hrep.views.localFlatNone] at hf; cases hf)
           (fun _ _ => hrep.views.viewsBases.2)
-          hrep.views.copyMapsUnpacked.1 hrep.views.copyMapsUnpacked.2
           (allReplies_suffix (hpreId ▸ hq)) run
       obtain ⟨hrEq, hs'Eq⟩ := transaction_result_eq htx
       cases answer with

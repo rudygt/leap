@@ -27,5 +27,8 @@ def fineM6Impl : (c : CallM6) → (args : SimpleArgsM6 c) → Implementation Lea
   | .loadBootstrapMappedRoot _ secs tc threads, args => Leap.Host.Twin.fineImpl (BodyImplementation.mk (Leap.Host.Twin.Body.Kernel.snapshot.load_bootstrap_mapped_root args.1.val (abiSections secs args.2.down) (Layered.Stateful.abiDigest tc) threads) (Leap.Host.Twin.Body.Kernel.snapshot.load_bootstrap_mapped_root.recovers args.1.val (abiSections secs args.2.down) (Layered.Stateful.abiDigest tc) threads))
   | .freeze _, args => Leap.Host.Twin.fineImpl (BodyImplementation.mk (Leap.Host.Twin.Body.Kernel.snapshot.thaw.freeze args.down) (Leap.Host.Twin.Body.Kernel.snapshot.thaw.freeze.recovers args.down))
   | .thaw _ threads, args => Leap.Host.Twin.fineImpl (BodyImplementation.mk (Leap.Host.Twin.Body.Kernel.snapshot.thaw.thaw' args.down threads) (Leap.Host.Twin.Body.Kernel.snapshot.thaw.thaw'.recovers args.down threads))
+  | .checkerPool nm, _ => Leap.Host.Twin.fineImpl (BodyImplementation.mk (Leap.Host.Twin.Body.Kernel.parse.checkers.pool nm) (Leap.Host.Twin.Body.Kernel.parse.checkers.pool.recovers nm))
+  | .cloneCheckers _, args => Implementation.lift (parse.checkers.Checkers.Insts.CoreCloneClone.clone args.down)
+  | .bindCheckers _ _, args => Implementation.lift (parse.Input.bind_checkers args.down.1 args.down.2)
 
 end Leap.Statement

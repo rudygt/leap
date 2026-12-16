@@ -1,6 +1,6 @@
 import Layered.Check.ModuleImportBridge
 import Layered.Check.ModuleOwnerTrace
-import Layered.Check.DeclareDecls
+import Layered.Check.CallDecls
 import Layered.Check.MutualDecls
 import Layered.Check.CallFacts
 import LeapRefinement.EndStatement.ModulePlans
@@ -28,8 +28,8 @@ import LeapRefinement.EndStatement.ModulePlans
 3. **`quotient.declare` on an import-root input (`inp.root = true`) and full `declare`:**
    - `quotient_nameMapFlat_anyRoot` and `quotient_declsClosed_anyRoot`: lift `quotient_nameMapFlat`
      and `quotient_declsClosed` to arbitrary `inp.root : Bool`.
-   - `declare_declsClosed_full` and `declare_nameMapFlat_full`: remove both `(hroot : inp.root = false)`
-     and `(hidle : inp.views.current = none)` from `declare_declsClosed` and `declare_nameMapFlat`.
+   - `declare_nameMapFlat_full`: removes both `(hroot : inp.root = false)` and
+     `(hidle : inp.views.current = none)` from `declare`'s name-map preservation.
 -/
 
 set_option autoImplicit false
@@ -2701,146 +2701,7 @@ theorem mutual_definition_block_nameMap {inp out : parse.Input}
       obtain ⟨_, rfl⟩ := Prod.mk.inj (Result.ok_injective hmd)
       exact mutual_loop0_nameMap decls _ _ inp _ (.inr self1) hs3 self1 (.inl rfl)
 
-/-! ### 5. Full `declare_declsClosed` and `declare_nameMapFlat` (active module view & import root) -/
-
-/-- `Input::declare` (`declaration.rs:202-247`) of a constant, quotient primitive, or mutual
-definition block preserves `DeclsClosed`, `DepClosed`, and `LiteralAdmission` under both idle and
-active module views (`inp.views.current = none` or `some c` with self-inclusive closure) and on
-both session (`inp.root = false`) and import-root (`inp.root = true`) inputs. -/
-theorem declare_declsClosed_full (hArc : ArcBaseGetMutLaw) {inp out : parse.Input}
-    {d : declaration.Declaration} {ctx : synthetic.Context} {rows : U32 → Option env.Decl}
-    (hnt : NameTablesOK inp.env) (hc : inp.env.compact_name_intern = none)
-    (hok : StoreOK inp.t.u.levels inp.t.scope) (hlw : LevelArenaWF inp.t.u.levels)
-    (hinst : InstOK inp.t) (henv : EnvOK inp.t inp.env ctx rows)
-    (hdc : DeclsClosed inp.t inp.env) (hdep : DepClosed inp) (hlit : LiteralAdmission inp)
-    (hSelfInc : ∀ c, inp.views.current = some c →
-      parse.views.ModuleViews.includes inp.views c c = Result.ok true)
-    (hnotInd : ∀ blk, d ≠ .Inductive blk)
-    (h : declaration.Input.declare inp d = Result.ok (.Ok (), out)) :
-    DeclsClosed out.t out.env ∧ DepClosed out ∧ LiteralAdmission out := by
-  obtain ⟨checked, -, inner, registration⟩ := declare_success_calls h
-  have hVFrame : checked.views = inp.views :=
-    (declare_inner_views_frame inner).1
-  have hInnerFacts : DeclsClosed checked.t checked.env ∧ DepClosed checked ∧ LiteralAdmission checked ∧
-      NameTablesOK checked.env ∧ checked.env.compact_name_intern = none ∧
-      StoreOK checked.t.u.levels checked.t.scope ∧
-      ∃ rows', EnvRows checked.env rows' := by
-    rcases declare_inner_arms inner with ⟨-, rfl⟩ | ⟨-, arm⟩
-    · exact ⟨hdc, hdep, hlit, hnt, hc, hok, rows, henv.table⟩
-    · cases d with
-      | Axiom sig uns =>
-        obtain ⟨decl, hdecl, hi⟩ := arm
-        obtain ⟨a, b, c⟩ := install_declsClosed hnt hok hlw hinst henv hdc hdep hlit
-          (.inl (signature_into_decl_ok hdecl).2.2.2.1) hi
-        obtain ⟨nt', hc', ok', rw'⟩ := install_tables_store_rows hArc henv.table hnt hok hlw hinst hi
-        exact ⟨a, b, c, nt', hc'.trans hc, ok', rw'⟩
-      | Definition sig val hints safety =>
-        obtain ⟨-, decl, hdecl, hi⟩ := arm
-        obtain ⟨a, b, c⟩ := install_declsClosed hnt hok hlw hinst henv hdc hdep hlit
-          (.inr (.inl ⟨val, hints, (signature_into_decl_ok hdecl).2.2.2.1, rfl⟩)) hi
-        obtain ⟨nt', hc', ok', rw'⟩ := install_tables_store_rows hArc henv.table hnt hok hlw hinst hi
-        exact ⟨a, b, c, nt', hc'.trans hc, ok', rw'⟩
-      | Theorem sig val =>
-        obtain ⟨-, decl, hdecl, hi⟩ := arm
-        obtain ⟨a, b, c⟩ := install_declsClosed hnt hok hlw hinst henv hdc hdep hlit
-          (.inr (.inr (signature_into_decl_ok hdecl).2.2.2.1)) hi
-        obtain ⟨nt', hc', ok', rw'⟩ := install_tables_store_rows hArc henv.table hnt hok hlw hinst hi
-        exact ⟨a, b, c, nt', hc'.trans hc, ok', rw'⟩
-      | Opaque sig val uns =>
-        obtain ⟨-, decl, hdecl, hi⟩ := arm
-        obtain ⟨a, b, c⟩ := install_declsClosed hnt hok hlw hinst henv hdc hdep hlit
-          (.inr (.inr (signature_into_decl_ok hdecl).2.2.2.1)) hi
-        obtain ⟨nt', hc', ok', rw'⟩ := install_tables_store_rows hArc henv.table hnt hok hlw hinst hi
-        exact ⟨a, b, c, nt', hc'.trans hc, ok', rw'⟩
-      | Inductive block => exact absurd rfl (hnotInd block)
-      | Quotient sig kind =>
-        obtain ⟨kindStr, s, decl, inp1, -, hinto, hdecl, hq, hf⟩ := arm
-        have hStr : StdModel.strOfString s = Result.ok kindStr := by
-          unfold core.convert.IntoFrom.into alloc.string.String.Insts.CoreConvertFromShared0Str
-            alloc.string.String.Insts.CoreConvertFromShared0Str.from at hinto
-          exact strOfString_stringOfStr hinto
-        have hSig := signature_into_decl_ok hdecl
-        obtain ⟨a, b, c⟩ := quotient_declsClosed_anyRoot hnt hc hok hlw hinst henv hdc hdep hlit
-          hSig.2.2.2.1 ⟨kindStr, hStr⟩ ⟨hSig.2.2.2.2.1, hSig.2.2.2.2.2.1⟩ hSig.2.2.2.2.2.2.2.1 hq
-        obtain ⟨a', b', c'⟩ := finish_package_facts hf a b c
-        have hNtRwQ : NameTablesOK inp1.env ∧ inp1.env.compact_name_intern = none ∧
-            ∃ rows', EnvRows inp1.env rows' := by
-          obtain ⟨_, _, first, _, selected, _, atMk, _, atEq, _, ch, _,
-            -, -, route, -, family, nameMk, -, -, nameEq, -, -, -, prim, -, -, ins⟩ :=
-            quotient_declare_calls hq
-          have st0 : NameStep inp.env first.env ∧ first.env.compact_name_intern = none := by
-            rcases route with ⟨-, rfl, -⟩ | ⟨-, hDisp⟩
-            · exact ⟨NameStep.refl hnt, hc⟩
-            · obtain ⟨st, _, hc', _⟩ := display_name_step_and_flat hnt hc hDisp
-              exact ⟨st, hc'⟩
-          have st1 : NameStep first.env selected.env ∧ selected.env.compact_name_intern = none := by
-            rcases family with ⟨-, -, rfl⟩ | ⟨-, hPr⟩
-            · exact ⟨NameStep.refl st0.1.2.2.1, st0.2⟩
-            · obtain ⟨st, _, hc', _⟩ := quotient_prerequisite_step_flat st0.1.2.2.1 st0.2 hPr
-              exact ⟨st, hc'⟩
-          obtain ⟨st2, _, hc2, _⟩ := quotient_prerequisite_step_flat st1.1.2.2.1 st1.2 nameMk
-          obtain ⟨st3, _, hc3, _⟩ := quotient_prerequisite_step_flat st2.2.2.1 hc2 nameEq
-          have stepC := st0.1.trans (st1.1.trans (st2.trans st3))
-          have hcEnv : ch.env = atEq.env := by rw [quotient_primitive_frame prim]
-          obtain ⟨insEnv, _, _, _, _, insComp⟩ := insert_decl_arc_all_frame ins
-          obtain ⟨-, outRows, hN, hM, hK, hI⟩ := env_insert_rows (henv.table.kept stepC.1) (hcEnv ▸ insEnv)
-          exact ⟨st3.2.2.1.congr hN hM hK hI, insComp.trans (hcEnv.symm ▸ hc3), _, outRows⟩
-        have hOkQ : StoreOK inp1.t.u.levels inp1.t.scope := by
-          obtain ⟨_, _, first, _, selected, _, atMk, _, atEq, _, ch, tV,
-            closed, -, route, -, family, nameMk, -, -, nameEq, -, -, -, prim, -, val, ins⟩ :=
-            quotient_declare_calls hq
-          have st0 : NameStep inp.env first.env ∧ first.env.compact_name_intern = none ∧ first.t = inp.t := by
-            rcases route with ⟨-, rfl, -⟩ | ⟨-, hDisp⟩
-            · exact ⟨NameStep.refl hnt, hc, rfl⟩
-            · obtain ⟨st, _, hc', ht, _⟩ := display_name_step_and_flat hnt hc hDisp
-              exact ⟨st, hc', ht⟩
-          have st1 : NameStep first.env selected.env ∧ selected.env.compact_name_intern = none ∧
-              selected = { first with env := selected.env } := by
-            rcases family with ⟨-, -, rfl⟩ | ⟨-, hPr⟩
-            · exact ⟨NameStep.refl st0.1.2.2.1, st0.2.1, rfl⟩
-            · obtain ⟨st, _, hc', hs⟩ := quotient_prerequisite_step_flat st0.1.2.2.1 st0.2.1 hPr
-              exact ⟨st, hc', hs⟩
-          obtain ⟨st2, _, hc2, hAtMk⟩ := quotient_prerequisite_step_flat st1.1.2.2.1 st1.2.1 nameMk
-          obtain ⟨st3, _, _, hAtEq⟩ := quotient_prerequisite_step_flat st2.2.2.1 hc2 nameEq
-          have stepC := st0.1.trans (st1.1.trans (st2.trans st3))
-          have hAtEqT : atEq.t = inp.t := by rw [hAtEq, hAtMk, st1.2.2]; exact st0.2.2
-          have hrowsC : EnvRows atEq.env rows := henv.table.kept stepC.1
-          obtain ⟨T, hT, -⟩ := check_closed_ok hok closed
-          obtain ⟨_, okP, lwP, instP⟩ := check_primitive_grows prim
-            (hAtEqT.symm ▸ hok) (hAtEqT.symm ▸ hlw) (hAtEqT.symm ▸ hinst)
-            (fun key row hget => by
-              obtain ⟨raw, hraw, -⟩ := henv.tyClosed key row ((env_get_rows hrowsC key row).mp hget)
-              exact ⟨raw, hAtEqT.symm ▸ hraw⟩)
-            (hAtEqT.symm ▸ hT)
-          obtain ⟨okV, _⟩ := builtinsValidateFrame _ _ _ _ _ _ val okP lwP instP
-          obtain ⟨_, _, insT, _⟩ := insert_decl_arc_all_frame ins
-          rw [insT]
-          exact okV
-        have hFp := finish_package_ok hf
-        exact ⟨a', b', c', hFp.2.2.1.symm ▸ hNtRwQ.1, hFp.2.2.1.symm ▸ hNtRwQ.2.1,
-          hFp.2.1.symm ▸ hOkQ, hFp.2.2.1.symm ▸ hNtRwQ.2.2⟩
-      | MutualDefinitions defs safety =>
-        obtain ⟨hDcM, hLitM⟩ := mutual_definition_block_facts hnt hok henv hdc hlit arm
-        have hMutComp := (mutual_definition_block_nameMap arm).2
-        obtain ⟨u, p, decls, -, hf, hmd⟩ := mutual_definition_block_calls arm
-        obtain ⟨selfE, ⟨_, _, _, hselfE⟩, hout, hE2, -, hN, hM, hK, hI, hold⟩ :=
-          mutual_definitions_ok hok henv (fun q hq => by
-            obtain ⟨m, -, -, -, -, hk, -, -, hv, x, hx⟩ := forall₂_mem_in hf q hq
-            exact ⟨⟨m.hints, by rw [hk, hv]⟩, henv.namesWF.some_lt hx⟩) hmd
-        subst hselfE
-        have hTM : checked.t = inp.t := by rw [hout]
-        have hDepM : DepClosed checked := by
-          refine DepClosed.grow hdep (hTM.symm ▸ TermArenasExtend.refl _) (fun n hn => ?_)
-            (by rw [hout]) (by rw [hout]) (by rw [hout])
-          obtain ⟨x, hx⟩ := declared_rows henv.table hn
-          exact declared_of_rows hE2.table hVFrame hn ⟨x, hold n x hx⟩
-        exact ⟨hDcM, hDepM, hLitM, hnt.congr hN hM hK hI, hMutComp.trans hc, hTM.symm ▸ hok, _, hE2.table⟩
-  obtain ⟨hDcC, hDepC, hLitC, hNtC, hCompC, hOkC, rowsC, hRowsC⟩ := hInnerFacts
-  rcases registration with rfl | ⟨_, _, -, -, hReg⟩
-  · exact ⟨hDcC, hDepC, hLitC⟩
-  · obtain ⟨hDcO, hDepO, hLitO, _⟩ :=
-      register_installed_facts hRowsC hNtC hCompC hOkC hDcC hDepC hLitC (hVFrame.symm ▸ hSelfInc) hReg
-    exact ⟨hDcO, hDepO, hLitO⟩
+/-! ### 5. Full `declare_nameMapFlat_full` (active module view & import root) -/
 
 /-- `Input::declare` of a constant, quotient primitive, or mutual definition block preserves
 `env.name_map.flat` under both idle and active module views and on both session and import-root

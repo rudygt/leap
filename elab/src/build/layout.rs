@@ -204,6 +204,116 @@ impl Layout {
         take
     }
 
+    /// Align workspace module indices (`self.deps..`) to match a cached workspace-prefix kernel image whose
+    /// workspace entries occupy contiguous indices `self.deps .. self.deps + ws_names.len()`.
+    ///
+    /// Selected modules present in `ws_names` are placed at their exact image indices; image entries absent from
+    /// this build (or unselected) occupy unselected placeholder slots so kernel indices stay identical without
+    /// installing or touching them in the elaborator; remaining modules are appended in their existing order.
+    /// Returns the `old_k -> new_k` map on success, or `None` (leaving `self` and `selected` unchanged) if the
+    /// mapping would violate uniqueness or topological import order.
+    pub fn align_to_ws_kernel(
+        &mut self,
+        ws_names: &[String],
+        selected: &mut Vec<bool>,
+    ) -> Option<Vec<Option<usize>>> {
+        if self.dep_end != self.deps || ws_names.is_empty() || selected.len() != self.names.len() {
+            return None;
+        }
+        let dep_names: rustc_hash::FxHashSet<&str> = self.names[..self.deps].iter().map(String::as_str).collect();
+        let mut seen_ws = rustc_hash::FxHashSet::with_capacity_and_hasher(ws_names.len(), Default::default());
+        for w in ws_names {
+            if dep_names.contains(w.as_str()) || !seen_ws.insert(w.as_str()) {
+                return None;
+            }
+        }
+        let old_n = self.names.len();
+        let mut old_by_name: rustc_hash::FxHashMap<&str, usize> =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(old_n - self.deps, Default::default());
+        for k in self.deps..old_n {
+            old_by_name.insert(self.names[k].as_str(), k);
+        }
+        let mut old_to_new: Vec<Option<usize>> = vec![None; old_n];
+        for k in 0..self.deps {
+            old_to_new[k] = Some(k);
+        }
+        let mut placed_old = vec![false; old_n];
+        let mut names = self.names[..self.deps].to_vec();
+        let mut imports = self.imports[..self.deps].to_vec();
+        let mut stock = self.stock[..self.deps].to_vec();
+        let mut files = self.files[..self.deps].to_vec();
+        let mut module = self.module[..self.deps].to_vec();
+        let mut sourceless = self.sourceless[..self.deps].to_vec();
+        let mut oleans = self.oleans[..self.deps].to_vec();
+        let mut new_selected = selected[..self.deps].to_vec();
+
+        for w in ws_names {
+            let new_k = names.len();
+            if let Some(&old_k) = old_by_name.get(w.as_str()) {
+                placed_old[old_k] = true;
+                if selected[old_k] {
+                    old_to_new[old_k] = Some(new_k);
+                    names.push(self.names[old_k].clone());
+                    imports.push(Vec::new());
+                    stock.push(self.stock[old_k]);
+                    files.push(self.files[old_k].clone());
+                    module.push(self.module[old_k]);
+                    sourceless.push(self.sourceless[old_k]);
+                    oleans.push(self.oleans[old_k].clone());
+                    new_selected.push(true);
+                    continue;
+                }
+            }
+            names.push(w.clone());
+            imports.push(Vec::new());
+            stock.push(usize::MAX);
+            files.push(PathBuf::new());
+            module.push(false);
+            sourceless.push(true);
+            oleans.push(None);
+            new_selected.push(false);
+        }
+        for old_k in self.deps..old_n {
+            if placed_old[old_k] {
+                continue;
+            }
+            let new_k = names.len();
+            old_to_new[old_k] = Some(new_k);
+            names.push(self.names[old_k].clone());
+            imports.push(Vec::new());
+            stock.push(self.stock[old_k]);
+            files.push(self.files[old_k].clone());
+            module.push(self.module[old_k]);
+            sourceless.push(self.sourceless[old_k]);
+            oleans.push(self.oleans[old_k].clone());
+            new_selected.push(selected[old_k]);
+        }
+        for old_k in self.deps..old_n {
+            let Some(new_k) = old_to_new[old_k] else { continue };
+            if !new_selected[new_k] {
+                continue;
+            }
+            let mut remapped = Vec::with_capacity(self.imports[old_k].len());
+            for (j, flags) in &self.imports[old_k] {
+                let nj = old_to_new[*j]?;
+                if nj >= new_k {
+                    return None;
+                }
+                remapped.push((nj, flags.clone()));
+            }
+            imports[new_k] = remapped;
+        }
+        self.names = names;
+        self.imports = imports;
+        self.stock = stock;
+        self.files = files;
+        self.module = module;
+        self.sourceless = sourceless;
+        self.oleans = oleans;
+        *selected = new_selected;
+        Some(old_to_new)
+    }
+
     /// The dependency modules the selected build imports directly, in build order.
     pub fn roots(&self, order: &[usize]) -> Vec<&str> {
         let mut is_root = vec![false; self.deps];
@@ -221,4 +331,74 @@ impl Layout {
 /// The source file of module `m` in the checkout at `project`.
 pub fn source(project: &Path, m: &str) -> PathBuf {
     project.join(m.replace('.', "/") + ".lean")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_layout(deps: usize, ws: &[(&str, &[usize])]) -> Layout {
+        let mut names: Vec<String> = (0..deps).map(|i| format!("Dep{i}")).collect();
+        let mut imports: Vec<Vec<(usize, String)>> = vec![Vec::new(); deps];
+        for (name, imps) in ws {
+            names.push((*name).to_string());
+            imports.push(imps.iter().map(|&j| (j, String::new())).collect());
+        }
+        let n = names.len();
+        Layout {
+            deps,
+            dep_end: deps,
+            names,
+            imports,
+            stock: vec![usize::MAX; n],
+            files: (0..n).map(|i| PathBuf::from(format!("m{i}.lean"))).collect(),
+            module: vec![false; n],
+            unbuildable: Default::default(),
+            sourceless: vec![false; n],
+            oleans: vec![None; n],
+        }
+    }
+
+    #[test]
+    fn align_to_ws_kernel_reuses_superset_and_leaves_extras_unselected() {
+        // Cached image had [Extra, A, B] at indices [2, 3, 4].
+        // Sibling build has [A, B, Target] at indices [2, 3, 4].
+        let mut layout = test_layout(2, &[("A", &[0]), ("B", &[2]), ("Target", &[3])]);
+        let mut selected = layout.closure(&["Target".into()]);
+        let ws_names: Vec<String> = ["Extra", "A", "B"].into_iter().map(String::from).collect();
+        let remap = layout.align_to_ws_kernel(&ws_names, &mut selected).expect("superset alignment");
+        assert_eq!(layout.names, vec!["Dep0", "Dep1", "Extra", "A", "B", "Target"]);
+        assert_eq!(selected, vec![false, false, false, true, true, true]);
+        assert_eq!(layout.imports[2], vec![]);
+        assert_eq!(layout.imports[3], vec![(0, String::new())]);
+        assert_eq!(layout.imports[4], vec![(3, String::new())]);
+        assert_eq!(layout.imports[5], vec![(4, String::new())]);
+        assert_eq!(remap, vec![Some(0), Some(1), Some(3), Some(4), Some(5)]);
+    }
+
+    #[test]
+    fn align_to_ws_kernel_appends_delta_for_partial_prefix() {
+        // Cached image had [A, B] at [2, 3]; build has [Extra, A, B, Delta, Target].
+        let mut layout = test_layout(2, &[("Extra", &[0]), ("A", &[1]), ("B", &[3]), ("Delta", &[2, 4]), ("Target", &[5])]);
+        let mut selected = layout.closure(&["Target".into()]);
+        let ws_names: Vec<String> = ["A", "B"].into_iter().map(String::from).collect();
+        layout.align_to_ws_kernel(&ws_names, &mut selected).expect("partial prefix alignment");
+        assert_eq!(layout.names, vec!["Dep0", "Dep1", "A", "B", "Extra", "Delta", "Target"]);
+        assert_eq!(selected, vec![false, false, true, true, true, true, true]);
+        assert_eq!(layout.imports[5], vec![(4, String::new()), (3, String::new())]);
+        assert_eq!(layout.imports[6], vec![(5, String::new())]);
+    }
+
+    #[test]
+    fn align_to_ws_kernel_rejects_topological_inversion_without_mutating() {
+        // Image order [B, A] conflicts with B importing A.
+        let mut layout = test_layout(1, &[("A", &[0]), ("B", &[1])]);
+        let orig_names = layout.names.clone();
+        let mut selected = layout.closure(&["B".into()]);
+        let orig_selected = selected.clone();
+        let ws_names: Vec<String> = ["B", "A"].into_iter().map(String::from).collect();
+        assert!(layout.align_to_ws_kernel(&ws_names, &mut selected).is_none());
+        assert_eq!(layout.names, orig_names);
+        assert_eq!(selected, orig_selected);
+    }
 }

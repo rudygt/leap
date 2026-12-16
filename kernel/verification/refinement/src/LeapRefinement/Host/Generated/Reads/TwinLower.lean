@@ -73,6 +73,7 @@ derive_reads_for Generated LeapRefinement.Host.Generated.Bodies.TwinLower TwinLo
 derive_reads_for Generated LeapRefinement.Host.Generated.Bodies.TwinLower TwinLower.arcStrongCount_flatArtifact
 derive_reads_for Generated LeapRefinement.Host.Generated.Bodies.TwinLower TwinLower.arcStrongCount_flatCopies
 derive_reads_for Generated LeapRefinement.Host.Generated.Bodies.TwinLower TwinLower.arcPtrEqImage
+derive_reads_for Generated LeapRefinement.Host.Generated.Bodies.TwinLower TwinLower.idleMutexNew
 derive_reads_for Generated LeapRefinement.Host.Generated.Bodies.TwinLower TwinLower.pagesNew_ArrayU322
 derive_reads_for Generated LeapRefinement.Host.Generated.Bodies.TwinLower TwinLower.pagesNew_PairArcStrU32
 derive_reads_for Generated LeapRefinement.Host.Generated.Bodies.TwinLower TwinLower.pagesNew_PairNameKeyU32

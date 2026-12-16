@@ -1774,6 +1774,24 @@ impl Modules {
             Exported::Absent => None,
         }
     }
+    /// Whether the `i`-th constant is already exported as `Exported::AsIs` (or by a non-`module` file) by any module
+    /// in `loaded`. Used when validating duplicate theorem realizations behind private imports so an already-public
+    /// realization can be adopted without leaking a module-private theorem body.
+    pub fn exported_as_is_in(&self, loaded: &ModuleSet, i: usize) -> bool {
+        let owner = self.of_const[i];
+        if loaded.contains(owner) && (self.form[i] == Exported::AsIs || !self.is_module[owner as usize]) {
+            return true;
+        }
+        if !self.has_adopted(i) {
+            return false;
+        }
+        self.adopted.get(&(i as u32)).is_some_and(|adopters| {
+            adopters
+                .iter()
+                .any(|&(m, form)| loaded.contains(m) && (form == Exported::AsIs || !self.is_module[m as usize]))
+        })
+    }
+
     /// The `i`-th constant `c` as a declaration seeing `v` sees it: itself, its axiom form, or nothing.
     #[inline]
     pub fn as_seen<'a>(&'a self, v: &ModuleSet, i: usize, c: &'a Const) -> Option<&'a Const> {

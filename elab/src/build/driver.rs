@@ -161,7 +161,7 @@ impl Stages {
 }
 
 pub fn build(inputs: &super::Inputs, out: &Path, targets: &super::Targets) {
-    build_with(inputs, out, targets, None, None);
+    build_with(inputs, out, targets, None, None, None);
 }
 
 /// Build in `lanes` forked from this process once it has loaded the dependencies, which the lanes then share: the
@@ -170,11 +170,12 @@ pub(super) fn build_lanes(
     inputs: &super::Inputs,
     out: &Path,
     targets: &super::Targets,
-    lanes: &recovery::Lanes,
+    lanes: &mut recovery::Lanes,
+    out_selected: &mut Vec<bool>,
     preloaded: (super::deps::DependencySet, Layout),
 ) -> i32 {
     let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        build_with(inputs, out, targets, Some(lanes), Some(preloaded))
+        build_with(inputs, out, targets, Some(lanes), Some(out_selected), Some(preloaded))
     }));
     match built {
         Ok(Some(code)) => code,
@@ -192,7 +193,8 @@ fn build_with(
     inputs: &super::Inputs,
     out: &Path,
     targets: &super::Targets,
-    lanes: Option<&recovery::Lanes>,
+    mut lanes: Option<&mut recovery::Lanes>,
+    out_selected: Option<&mut Vec<bool>>,
     preloaded: Option<(super::deps::DependencySet, Layout)>,
 ) -> Option<i32> {
     let super::Targets { only, parser_bootstrap, lake_workspace, toolchain, header_references, startup_only, run_main, app_path } = targets;
@@ -290,21 +292,14 @@ fn build_with(
         super::Inputs::Stock { export, .. } => export.as_path(),
         super::Inputs::Plan { .. } => user_cache_source.as_path(),
     };
-    let selected = layout.closure(only);
+    let mut selected = layout.closure(only);
     let mut stripe = Stripe::from_env();
-    // The modules of the build this process holds: a lane's process inherits those its zygote installed.
-    let mut held = super::checkpoint::Held::new(layout.names.len());
-    let (order, mut lane) = stripe.as_ref().map_or_else(
-        || ((full_deps..layout.names.len()).filter(|&k| selected[k]).collect(), None),
-        |stripe| { let (order, lane) = stripe.plan(&layout, &selected, &held.present); (order, Some(lane)) },
-    );
-    if stripe.is_some() && order.is_empty() { return None; }
-    let targets: Vec<_> = (full_deps..layout.names.len()).filter(|&k| selected[k]).map(|k| layout.names[k].as_str()).collect();
     let deps = out.join("deps");
     std::fs::create_dir_all(&deps).expect("create OUT/deps");
     let _set_reader_lease = super::deps::acquire_reader_lease(&set.dir);
     let (mut settings, leap_only, olean_only, skip_precompile, native_keys) = match inputs {
         super::Inputs::Stock { project, .. } => {
+            let targets: Vec<_> = (full_deps..layout.names.len()).filter(|&k| selected[k]).map(|k| layout.names[k].as_str()).collect();
             let mut settings = super::options::resolve(project, lake_workspace, &targets);
             if super::plan::synchronous_pass() {
                 for &m in &targets {
@@ -327,6 +322,64 @@ fn build_with(
         .filter(|(m, row)| !skip_precompile.contains(m.as_str())
             && serde_json::from_str::<Precompile>(row.get()).expect("a resolved module's precompile flag").precompile)
         .map(|(m, _)| m.clone()));
+    // `leap build`'s cache of module artifacts across builds, from which a plan's build takes the modules it has; a
+    // program's run builds its one module afresh.
+    let cache = (matches!(inputs, super::Inputs::Plan { .. }) && run_main.is_none()).then(super::user_cache::UserCache::open);
+    let workspace = std::env::current_dir().unwrap_or_default();
+    let set_hashes: Vec<crate::artifact::Hash> = set.modules.iter().map(|m| m.hash).collect();
+    // The toolchain's set the build lies over, which its artifacts and cache keys name, whatever of the rest the
+    // dependency set holds.
+    let base = set.toolchain_key();
+    let mut precomputed_user_cache = None;
+    let mut preselected_ws_kernel = None;
+    if lanes.is_some()
+        && matches!(inputs, super::Inputs::Plan { .. })
+        && !toolchain
+        && parser_bootstrap.is_none()
+        && program_extra.is_empty()
+        && layout.dep_end == layout.deps
+        && kernel_worker.is_ok()
+        && let Some(cache_ref) = cache.as_ref()
+        && super::checkpoint::has_ws_kernel_candidates(cache_source)
+        && let Some(dep_sections) = try_read_dep_kernel_sections(&set, cache_source)
+    {
+        let ci = super::checkpoint::CacheInputs {
+            cache: cache_ref,
+            base,
+            set_hashes: &set_hashes,
+            settings: &settings,
+            native_keys: &native_keys,
+            leap_only,
+        };
+        let mut precomputed = super::checkpoint::precompute_user_cache(&layout, &selected, &ci);
+        if let Some(pre) = super::checkpoint::select_reusable_ws_kernel(
+            cache_source,
+            &dep_sections,
+            &layout,
+            &selected,
+            &precomputed,
+        ) {
+            let ws_names = pre.manifest_names();
+            if let Some(old_to_new) = layout.align_to_ws_kernel(&ws_names, &mut selected) {
+                precomputed.remap(&old_to_new, layout.names.len());
+                if let Some(l) = lanes.as_deref_mut() {
+                    l.names = layout.names.clone();
+                }
+                if let Some(out_sel) = out_selected {
+                    *out_sel = selected.clone();
+                }
+                preselected_ws_kernel = Some(pre);
+            }
+        }
+        precomputed_user_cache = Some(precomputed);
+    }
+    // The modules of the build this process holds: a lane's process inherits those its zygote installed.
+    let mut held = super::checkpoint::Held::new(layout.names.len());
+    let (order, mut lane) = stripe.as_ref().map_or_else(
+        || ((full_deps..layout.names.len()).filter(|&k| selected[k]).collect(), None),
+        |stripe| { let (order, lane) = stripe.plan(&layout, &selected, &held.present); (order, Some(lane)) },
+    );
+    if stripe.is_some() && order.is_empty() { return None; }
     let static_roots: Vec<String> = if program_extra.is_empty() {
         layout.roots(&order).into_iter().map(str::to_owned).collect()
     } else {
@@ -350,15 +403,7 @@ fn build_with(
     let snap = deps.join("snap");
     // Held to the end of the build, so that no other process prunes the snapshot meanwhile.
     let _cache_lease = deps_snapshot(&set, &snap, cache_source);
-    // `leap build`'s cache of module artifacts across builds, from which a plan's build takes the modules it has; a
-    // program's run builds its one module afresh.
-    let cache = (matches!(inputs, super::Inputs::Plan { .. }) && run_main.is_none()).then(super::user_cache::UserCache::open);
-    let workspace = std::env::current_dir().unwrap_or_default();
-    let set_hashes: Vec<crate::artifact::Hash> = set.modules.iter().map(|m| m.hash).collect();
     startup_phase("dependency snapshot", &mut phase);
-    // The toolchain's set the build lies over, which its artifacts and cache keys name, whatever of the rest the
-    // dependency set holds.
-    let base = set.toolchain_key();
     let partial_axioms = bincode::deserialize(&std::fs::read(snap.join(SET_PARTIAL_AXIOMS)).expect("the set's partial axiom exports"))
         .expect("the set's partial axiom exports");
     let mut artifacts = super::artifacts::Artifacts::new(stripe.as_ref().map_or_else(|| out.join("artifacts"), Stripe::artifacts), &set, &layout, partial_axioms);
@@ -622,7 +667,7 @@ fn build_with(
     let top_out = out;
     let lane_out;
     let mut save_lane_learning = false;
-    let out: &Path = if let Some(lanes) = lanes {
+    let out: &Path = if let Some(lanes) = lanes.as_deref() {
         assert!(memory.is_none(), "the lanes' parent forks before starting a sampler");
         let dep_kernel_cache = (matches!(inputs, super::Inputs::Plan { .. })
             && !toolchain
@@ -640,15 +685,15 @@ fn build_with(
             && matches!(inputs, super::Inputs::Plan { .. })
             && !toolchain
             && parser_bootstrap.is_none()
-            && dep_kernel_cache.is_none()
             && cached.is_some())
             .then_some(cache_source);
-        let mut zygote = super::checkpoint::Zygote::new(&mut cx, &layout, &selected, lanes, &mut held, cached, dep_kernel_cache, defer_kernel_init);
+        let mut zygote = super::checkpoint::Zygote::new(&mut cx, &layout, &selected, lanes, &mut held, cached, dep_kernel_cache, defer_kernel_init, precomputed_user_cache);
         zygote.publish_cached();
         let _ws_kernel_lease = if defer_kernel_init {
             zygote.init_kernel_image(
                 bootstrap_lease.as_ref().expect("the dependencies' kernel image"),
                 ws_kernel_source,
+                preselected_ws_kernel,
             )
         } else {
             None
@@ -692,7 +737,7 @@ fn build_with(
         crate::instr::after_fork();
         // Small objects from chunks of the lane's own: a lane that filled the inherited chunks' free cells would copy them.
         lean_rt::obj::after_fork();
-        // Isolate post-fork mimalloc allocations in a fresh arena so lanes do not CoW-dirty inherited zygote slabs.
+        // Isolate post-fork mimalloc allocations in a fresh heap so lanes do not CoW-dirty inherited zygote slabs.
         crate::elab::allocator_after_fork();
         cx.e.m.info.layer_for_lane();
         cx.e.m.xcache.freeze_for_lane();
@@ -1644,6 +1689,22 @@ impl KernelImagePrep {
     }
 }
 
+fn try_read_dep_kernel_sections(
+    set: &super::deps::DependencySet,
+    source: &Path,
+) -> Option<Vec<(u32, crate::artifact::Hash)>> {
+    let abi = leap_kernel::snapshot::path(Path::new(""))
+        .to_string_lossy()
+        .trim_start_matches(".kernelbase-")
+        .to_string();
+    let key = format!("{}-image-{abi}", crate::artifact::hex(&set.key()));
+    let root = super::cache::cache_root(source);
+    let (dir, _lease) = super::cache::try_lease_existing(&root, &key)?;
+    let bytes = std::fs::read(dir.join(KERNEL_SECTIONS_FILE)).ok()?;
+    let secs = decode_kernel_sections(&bytes)?;
+    (secs.len() == set.modules.len()).then_some(secs)
+}
+
 fn start_prepare_dependencies(
     artifacts: &mut super::artifacts::Artifacts,
     modules: &crate::modules::Modules,
@@ -2441,6 +2502,7 @@ impl OleanError {
 struct StandIn {
     consts: Vec<crate::env::Const>,
     wf: Vec<(Name, crate::env::WfEqnInfo)>,
+    wf_packers: Vec<(Name, Vec<Vec<Name>>)>,
     structural: Vec<(Name, crate::env::StructuralEqnInfo)>,
     visibility: serde_json::Value,
     records: Records,
@@ -2504,7 +2566,7 @@ fn stand_in(cx: &mut Cx, m: &str, k: usize, stock: usize, visibility: &str, star
     // `Limits::NONE` is strictly confined to this non-CLI validation-reference stand-in path (`Inputs::Stock`);
     // all CLI stock `.olean` reuse goes through `from_olean` with the module's effective `Limits::from_options`.
     assert!(cx.reference.is_some(), "reference-only stand-in requires cx.reference");
-    install_stand_in(cx, m, k, StandIn { consts, wf: wf.into_iter().collect(), structural: structural.into_iter().collect(),
+    install_stand_in(cx, m, k, StandIn { consts, wf: wf.into_iter().collect(), wf_packers: Vec::new(), structural: structural.into_iter().collect(),
         visibility, records: Records::Lines(lines), parse, regions }, &crate::kernel::worker::Limits::NONE, stages)
         .map_err(OleanError::into_reason)
 }
@@ -2558,7 +2620,7 @@ fn from_olean(cx: &mut Cx, m: &str, k: usize, olean: &std::path::Path, file: &st
             c
         }).collect();
         let parse = crate::parse::state::Module { imports, entries: stock.parser };
-        install_stand_in(cx, m, k, StandIn { consts, wf: stock.wf, structural: stock.structural, visibility: stock.visibility,
+        install_stand_in(cx, m, k, StandIn { consts, wf: stock.wf, wf_packers: stock.wf_packers, structural: stock.structural, visibility: stock.visibility,
             records, parse, regions: Some(regions) }, &limits, stages)?;
         olean_fault("install", m);
         Ok((files.messages(), consumed))
@@ -3013,7 +3075,8 @@ fn same_interfaces(cx: &mut Cx, sources: &FxHashMap<Name, &std::path::Path>, cal
 /// artifact of its own (origin `StandIn`).
 fn install_stand_in(cx: &mut Cx, m: &str, k: usize, s: StandIn, limits: &crate::kernel::worker::Limits, stages: &mut Stages) -> Result<(), OleanError> {
     use crate::modules::Exported;
-    let StandIn { consts, wf, structural, visibility: mut v, records, parse, regions } = s;
+    let StandIn { consts, wf, wf_packers, structural, visibility: mut v, records, parse, regions } = s;
+    let prev_rec = cx.e.install_stand_in_recursion(&wf, &wf_packers, &structural);
     let mut prev_wf: Vec<(Name, Option<crate::env::WfEqnInfo>)> = Vec::with_capacity(wf.len());
     let mut prev_structural: Vec<(Name, Option<crate::env::StructuralEqnInfo>)> = Vec::with_capacity(structural.len());
     let meta = &mut cx.e.m;
@@ -3169,6 +3232,7 @@ fn install_stand_in(cx: &mut Cx, m: &str, k: usize, s: StandIn, limits: &crate::
         Ok(())
     })();
     if matches!(attempt, Err(OleanError::Retryable { .. })) {
+        cx.e.rollback_stand_in_recursion(prev_rec);
         let meta = &mut cx.e.m;
         for (n, prev) in prev_wf.into_iter().rev() {
             match prev {

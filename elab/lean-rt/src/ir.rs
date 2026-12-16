@@ -668,6 +668,30 @@ impl<R: Resolve> Dec<'_, R> {
     }
 }
 
+/// Fuse a fold with taking its first projection. The immediate release of the unique pair
+/// proves that no caller can observe the visited expressions or constant set.
+pub(crate) fn project_constant_folds(code: &mut Code, mut replacement: impl FnMut(u32) -> Option<u32>) {
+    fn visit(b: &mut Block, replacement: &mut impl FnMut(u32) -> Option<u32>) {
+        let mut i = 0;
+        while i + 4 <= b.instrs.len() {
+            if let [Instr::VDecl(pair, _, Expr::Fap(g, args)), Instr::VDecl(x, ty, Expr::Proj(0, p)),
+                    Instr::Inc(y, 1, _), Instr::Dec(q, 1, _)] = &b.instrs[i..i+4]
+                && args.len() == 4 && pair == p && p == q && x == y
+                && let Some(result) = replacement(*g)
+            {
+                let ins = Instr::VDecl(*x, *ty, Expr::Fap(result, args.clone()));
+                b.instrs.splice(i..i+4, [ins]);
+            }
+            i += 1;
+        }
+        if let Term::Case(_, _, _, alts) = &mut *b.term {
+            for (_, _, alt) in alts { visit(alt, replacement); }
+        }
+    }
+    visit(&mut code.body, &mut replacement);
+    for jp in &mut code.jps { visit(&mut jp.body, &mut replacement); }
+}
+
 /// The body of `head`, a declaration Lean defines, with its function names resolved by `r`.
 pub fn decode_code<R: Resolve>(head: &DeclHead, r: &mut R) -> Code {
     let mut d = Dec { r, jps: Vec::new(), scope: Vec::new(), nvars: 0 };
@@ -710,6 +734,29 @@ pub fn head_string(h: &DeclHead) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_discarded_fold_state_can_be_elided() {
+        let fold = |field, pair, count| Code {
+            body: Block {
+                instrs: vec![
+                    Instr::VDecl(4, Ty::Object, Expr::Fap(10, (0..4).map(Arg::Var).collect())),
+                    Instr::VDecl(5, Ty::Object, Expr::Proj(field, 4)),
+                    Instr::Inc(5, 1, false),
+                    Instr::Dec(pair, count, true),
+                ],
+                term: Box::new(Term::Ret(Arg::Var(5))),
+            },
+            jps: vec![], nvars: 6, params: vec![0, 1, 2, 3],
+        };
+        let mut code = fold(0, 4, 1);
+        project_constant_folds(&mut code, |g| (g == 10).then_some(11));
+        assert!(matches!(&code.body.instrs[..], [Instr::VDecl(5, _, Expr::Fap(11, a))] if a.len() == 4));
+        for mut code in [fold(1, 4, 1), fold(0, 3, 1), fold(0, 4, 2)] {
+            project_constant_folds(&mut code, |g| (g == 10).then_some(11));
+            assert_eq!(code.body.instrs.len(), 4);
+        }
+    }
 
     #[test]
     fn a_packed_signature_unpacks_to_the_one_packed() {

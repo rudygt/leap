@@ -34,6 +34,10 @@
 - Auxiliary declarations and compilation queue entries created during a Lean command are restored across speculative environment rollbacks and tactic-state replays even when a nested Lean callback commits them inside a rolled-back branch. User command elaborators also run under the module-scoped `_private.<Module>.0` auxiliary name generator, matching Lean's `Command.mkState` and preventing cross-module collisions on `_proof_*` / `match_*` names.
 - Tactics that backtrack, including `repeat`, `repeat'`, `try`, `first` and `any_goals`, stop on interrupts and on heartbeat or recursion limits. Leap preserves the diagnostics from the interrupted attempt.
 - `leap lean` reuses valid cached workspace plans across targets for owned source files without invoking Lake, stripping unrelated custom targets, executables, and native libraries while keeping default `.lake/leap/` state and dependency memos isolated from `-D` overrides; repeat edits validate unchanged cached inputs via compact per-workspace file stamps.
+- Stock `.olean` conversion preserves well-founded and structural recursion metadata so downstream source builds can realize `.induct` and `.mutual_induct` principles, and adopts already-public realized theorems behind private imports cleanly.
+- Leap can use several times as much memory as stock Lean on modules that traverse every declaration in a large import closure. In one such project, Leap's whole-project build peaked at 3.9–5.2 GB where stock Lean peaked at 1.5 GB.
+- Leap elaborates the proofs within a module one at a time. On modules with many independent proofs, the wait after an edit can be up to twice as long as with stock Lean, which elaborates them in parallel.
+- The unused-variables linter can warn about parameters of a `let rec` inside a `do` block in the body of `elab`, `elab_rules`, `macro` or `macro_rules`, even when they are used.
 
 ## 4.36-0.6
 

@@ -549,29 +549,25 @@ private noncomputable def identicalSource : (i : Fin 3) → IdenticalIn i → Re
         fun i => i.elim0))
 
 /-- The reads of the identical-redeclaration check, in either storage representation and any view state. -/
-structure IdenticalReads (o : Option InputId) (s : parse.Input) : Prop where
+structure IdenticalReads (s : parse.Input) : Prop where
   levels : ArenaWF s.t.u.levels
   scope : TermStoreWF s.t.scope
   keys : ArenaWF s.env.name_keys
   names : ArenaWF s.env.names
   declMap : ∀ fm, s.env.decls.flat = some fm → FlatBaseOK PairU32ArcDecl.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries
-  identity : ∀ {n q rest answer}, AllReplies (LegalReply pureSessionProgram.closures o) q →
-    (Twin.Body.Kernel.parse.views.Input.declaration_identity s n).eval
-      (Twin.Body.Kernel.parse.views.Input.declaration_identity s n).entry q = .ok (answer, rest) →
-    parse.views.Input.declaration_identity s n = .ok answer
 
 private abbrev IdenticalSpec (o : Option InputId)
     (i : Fin 3) (p : IdenticalIn i) (q : Cursor pureSignature) (out : IdenticalOut i)
     (rest : Cursor pureSignature) : Prop :=
   (∃ front, q = front ++ rest) ∧
-    (AllReplies (LegalReply pureSessionProgram.closures o) q → IdenticalReads o (identicalInput i p) →
+    (AllReplies (LegalReply pureSessionProgram.closures o) q → IdenticalReads (identicalInput i p) →
       identicalSource i p = .ok out)
 
 /-- A returning duplicate check on the pure host agrees with the extracted source, from the reads it makes. -/
 theorem identical_redeclaration_reads_src {s : parse.Input} {raw : declaration.Declaration}
     {o : Option InputId} {q rest : Cursor pureSignature}
     {out : core.result.Result Bool (error_ast.Error error.Diagnostic)}
-    (reads : IdenticalReads o s)
+    (reads : IdenticalReads s)
     (hq : AllReplies (LegalReply pureSessionProgram.closures o) q)
     (h : (Twin.Body.Kernel.declaration.identical.Input.identical_redeclaration s raw).eval
       (Twin.Body.Kernel.declaration.identical.Input.identical_redeclaration s raw).entry q = .ok (out, rest)) :
@@ -590,7 +586,7 @@ theorem identical_redeclaration_reads_src {s : parse.Input} {raw : declaration.D
           declaration.identical.Input.identical_block_src reads.levels reads.scope reads.declMap
         have fingerprint : FingerprintExprTransfer o s' :=
           declaration.identical.Fingerprints.expr_src reads.levels reads.scope reads.keys reads.names
-            reads.identity
+            reads.declMap
         exact (identical_redeclaration_roundP reads.levels reads.scope reads.declMap block fingerprint
           (fun defs sf q w rest run => ⟨(ih Twin.Body.Kernel.declaration.identical.Input.identical_mutual_definitions.index (s', defs, sf) q w rest run).1,
             fun legal => (ih Twin.Body.Kernel.declaration.identical.Input.identical_mutual_definitions.index (s', defs, sf) q w rest run).2 legal reads⟩)
@@ -626,8 +622,6 @@ theorem identical_redeclaration_src {s : parse.Input} {raw : declaration.Declara
     exact flat
   exact identical_redeclaration_reads_src
     ⟨phys.terms.levels.mem, phys.terms.store.terms.store, phys.keys.tables.2.1, phys.keys.tables.1,
-      (fun fm flat => by rw [noFlat] at flat; cases flat),
-      (fun legal run => Leap.Host.Transfer.parse.views.Input.declaration_identity_encode_src
-        (fun fm flat => by rw [noFlat] at flat; cases flat) legal run)⟩ hq h
+      (fun fm flat => by rw [noFlat] at flat; cases flat)⟩ hq h
 
 end Layered.Stateful

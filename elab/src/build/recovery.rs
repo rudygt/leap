@@ -1318,9 +1318,9 @@ mod lanes {
         };
         // The lanes elaborate in this process's file-build allocator, set up before any Lean object.
         lean_rt::obj::prepare_file_build_allocator();
-        let selected = layout.closure(&targets.only);
-        let lane_set = super::Lanes { count: lanes, root: root.clone(), checkpoints, names: layout.names.clone() };
-        let code = super::super::driver::build_lanes(&inputs, out, &targets, &lane_set, (set, layout));
+        let mut selected = layout.closure(&targets.only);
+        let mut lane_set = super::Lanes { count: lanes, root: root.clone(), checkpoints, names: layout.names.clone() };
+        let code = super::super::driver::build_lanes(&inputs, out, &targets, &mut lane_set, &mut selected, (set, layout));
         // A startup-only build forks no lane: there are no rows, outputs or traces to collect.
         if targets.startup_only { return code; }
         let super::Lanes { checkpoints, names, .. } = lane_set;

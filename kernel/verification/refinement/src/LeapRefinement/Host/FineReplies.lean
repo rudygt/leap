@@ -99,7 +99,9 @@ theorem siteEffect_fineRowOK {p : Nat} {owner : Activation p} {tls : ThreadLocal
   case hintTailCapacity => exact h.1
   case cacheCapacity => exact h.1
   case mutexNew m =>
-    cases m <;> (obtain ⟨rfl, -⟩ := h; rfl)
+    cases m with
+    | idle => rcases h.1 with ⟨rfl, -⟩ | ⟨rfl, -⟩ <;> rfl
+    | _ => obtain ⟨rfl, -⟩ := h; rfl
   all_goals trivial
 
 theorem FineRowOK.exclusiveOK {r : ReplyAt Generated.signature} (h : FineRowOK r) : FinePages.ExclusiveOK r := by
@@ -152,7 +154,7 @@ and limits. -/
 def keepsReplyState : PureSite → Bool
   | .vecCapacity _ | .mapCapacity _ | .storeSize | .claimRange | .claimQueueNew | .bufNew | .mappedAligned
   | .stagingLockNew | .stagingLock | .stagingUnlock
-  | .arcGetMut _ | .arcStrongCount _ | .arcPtrEqImage
+  | .arcGetMut _ | .arcStrongCount _ | .arcPtrEqImage | .idleMutexNew
   | .pagesNew _ | .pagesTrim _ | .pagesShare _ | .pagesRenewed _ | .pagesBytes _ | .pagesIsShared _
   | .limitsDeclaring | .cancelNever | .cancelPoll => true
   | .nextCheckpoint | .checkersRun | .handleWait | .catchWorker _ | .stagedCreate | .bufWriteAll
@@ -195,6 +197,7 @@ theorem fineOp_replyOK_stateless (closures : PureClosures) (owner : Option Input
   case mappedAligned => exact .mappedAligned
   case arcStrongCount => exact .arcStrongCount
   case arcPtrEqImage => exact .arcPtrEqImage
+  case idleMutexNew => exact .idleMutexNew
   case pagesBytes => exact .pagesBytes
   case pagesIsShared => exact .pagesIsShared
   case limitsDeclaring => exact .limitsDeclaring

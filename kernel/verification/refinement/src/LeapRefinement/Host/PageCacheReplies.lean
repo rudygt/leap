@@ -2444,12 +2444,40 @@ private theorem step_returnSite_sameTags {A : ABI} {p : Nat} {code : CodeTable A
     cases m with
     | residents k => exact (hnotRes k rfl).elim
     | idle =>
-      obtain ⟨_, ht, _⟩ := heff
       refine ⟨?_, trivial⟩
-      split at ht
-      · exact inv.cells.of_eq (t := t.cells) (by rw [ht]) (by rw [ht]) (by rw [ht])
-      · exact pageCellsInv_stdMutex_set_other (m := .idle) (fun _ h => by cases h) inv.cells
-          (by rw [ht]) (by rw [ht]) (by rw [ht])
+      rcases heff.1 with ⟨_, ht⟩ | ⟨_, ht⟩
+      · split at ht
+        · exact inv.cells.of_eq (t := t.cells) (by rw [ht]) (by rw [ht]) (by rw [ht])
+        · exact pageCellsInv_stdMutex_set_other (m := .idle) (fun _ h => by cases h) inv.cells
+            (by rw [ht]) (by rw [ht]) (by rw [ht])
+      · have hm : t.cells.stdMutexes = s.cells.stdMutexes.allocPrivateIdle sarg := by rw [ht]
+        have ho : t.cells.onceLocks = s.cells.onceLocks := by rw [ht]
+        have hh : t.cells.heap = s.cells.heap := by rw [ht]
+        exact {
+          resFresh := fun id hid => by
+            rw [hm] at hid; dsimp only [StdMutexState.allocPrivateIdle] at hid
+            exact inv.cells.resFresh id (by omega)
+          superFresh := ho ▸ inv.cells.superFresh
+          pageFresh := ho ▸ inv.cells.pageFresh
+          resEntryFresh := fun k id hid => by
+            rw [hm] at hid ⊢; dsimp only [StdMutexState.allocPrivateIdle] at hid ⊢
+            rw [StdMutexState.set_entries_ne (.inl (by intro h; cases h))]
+            exact inv.cells.resEntryFresh k id (by omega)
+          olEntryFresh := ho ▸ inv.cells.olEntryFresh
+          resAlloc := fun k id c h' => by
+            rw [hm] at h'; dsimp only [StdMutexState.allocPrivateIdle] at h'
+            rw [StdMutexState.set_entries_ne (.inl (by intro h; cases h))] at h'
+            exact inv.cells.resAlloc k id c h'
+          resInv := fun k id c img h' hpois htag => by
+            rw [hm] at h'; dsimp only [StdMutexState.allocPrivateIdle] at h'
+            rw [StdMutexState.set_entries_ne (.inl (by intro h; cases h))] at h'
+            exact inv.cells.resInv k id c img h' hpois htag
+          superAlloc := ho ▸ inv.cells.superAlloc
+          superInv := ho ▸ inv.cells.superInv
+          pageAlloc := ho ▸ inv.cells.pageAlloc
+          pageInv := ho ▸ inv.cells.pageInv
+          heapMsgs := hh ▸ inv.cells.heapMsgs
+        }
     | staging =>
       obtain ⟨_, ht, _⟩ := heff
       refine ⟨?_, trivial⟩

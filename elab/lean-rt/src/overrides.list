@@ -374,3 +374,4 @@ _private.Lean.Compiler.LCNF.Specialize.0.Lean.Compiler.LCNF.Specialize.main as L
 _private.Lean.Compiler.LCNF.CoalesceRC.0.Lean.Compiler.LCNF.Decl.coalesceRC as LcnfDeclCoalesceRc
 Lean.Compiler.LCNF.toposortDecls as LcnfToposortDecls
 _private.Lean.Compiler.LCNF.ExplicitBoxing.0.Lean.Compiler.LCNF.run as LcnfExplicitBoxingRun
+Leap.foldConstsResult._redArg as FoldConstsResult

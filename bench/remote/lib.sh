@@ -677,12 +677,22 @@ busy_sample() {
 # (rk-lake), whose hard links into the builds a restore without them would turn into stale copies. Its resume line in
 # leases.log gives the VM 30 minutes before stop_idle may stop it again.
 vm_resume() {
-  local id=$1 i=0 status start=$SECONDS end=$((SECONDS + 3600)) restored last=
+  local id=$1 i=0 status start=$SECONDS end=$((SECONDS + 3600)) restored last= state seen= moved=$SECONDS
   say "resuming $id, stopped while idle"
   bo resume "$id" --ttl 2592000 > /dev/null 2>&1 || true
   while [ "$SECONDS" -lt "$end" ]; do
     i=$((i + 1))
-    case $(vm_state "$id") in
+    state=$(vm_state "$id")
+    # A VM that has not come to run and whose state and restore have not moved for ten minutes hangs (one stayed
+    # `starting` with no restore for half an hour): it fails this lease, and the lease takes another VM of the role. One
+    # that runs waits out its disk's restore, which can take most of the hour.
+    case $state in ready|idle|running) moved=$SECONDS ;; esac
+    [ "$state" = "$seen" ] || { seen=$state; moved=$SECONDS; }
+    if [ $((SECONDS - moved)) -ge 600 ]; then
+      say "$id hangs while resuming: $state for $(( (SECONDS - moved) / 60 )) minutes, its disk's restore ${last:-not started}"
+      return 1
+    fi
+    case $state in
     # A resume request the API refused leaves the VM stopped: it is asked again, every two minutes.
     stopped) [ $((i % 6)) != 0 ] || bo resume "$id" --ttl 2592000 > /dev/null 2>&1 || true ;;
     ready|idle|running)
@@ -711,7 +721,7 @@ vm_resume() {
     esac
     restored=$(bo info "$id" 2> /dev/null | jq -r '.sandbox.hydration | select(.) | "\(.phase) \(.entriesDone) \(.percent)"')
     if [ -n "$restored" ] && [ "$restored" != "$last" ]; then
-      last=$restored
+      last=$restored moved=$SECONDS
       [ "$end" -ge $((SECONDS + 1200)) ] || end=$((SECONDS + 1200))
     fi
     sleep 20

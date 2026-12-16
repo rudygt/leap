@@ -359,66 +359,77 @@ impl<C: Core> Elab<C> {
                     Vec::new()
                 }
             };
-            for c in cs {
-                let cmods = c.arg(2);
-                let cname = self.inductive_ctor_name(v, &c, &cmods)?;
-                let csig = c.arg(4);
-                let (cbinders, binders) = self.with_deprecation_context(v.deprecated, |me| {
-                    me.elab_param_info_updates(&params, csig.arg(0).args(), |_, _| true)
-                })?;
-                let cspec = csig.arg(1);
-                let cty_stx = if cspec.kind() == self.k.type_spec {
-                    Some(cspec.arg(1))
-                } else if cspec.nargs() > 0 {
-                    Some(cspec.arg(0).arg(1))
-                } else {
-                    None
-                };
-                let lctx = self.m.lctx();
-                let exporting = self.exporting();
-                if self.m.st_ref().names.is_private(cname) { self.set_exporting(false); }
-                let result = self.with_deprecation_context(v.deprecated, |me| me.with_auto_bound(|me| me.elab_binders_then(&cbinders, |me, xs| {
-                    let t = match &cty_stx {
-                        Some(t) => {
-                            let t = me.elab_type(t)?;
-                            me.synthesize(Postpone::Yes)?;
-                            t
-                        }
-                        None if nindices > 0 => {
-                            // At the constructor (`withRef ctorView.ref`).
-                            return me.with_ref(&c, |me| err(format!(
-                                "Missing resulting type for constructor `{}`: Its resulting type must be specified because it is part of an inductive family declaration",
-                                me.m.st_ref().names.display(cname)
-                            )));
-                        }
-                        None => ind_params,
+            if !cs.is_empty() {
+                // Lean's `elabCtors`: `withExplicitToImplicit params` so auxiliary proofs and
+                // terms elaborated inside constructors see explicit header parameters as implicit.
+                let ctor_outer = self.m.lctx();
+                self.enter_explicit_to_implicit(&params);
+                let ctor_res: R<()> = (|| {
+                for c in cs {
+                    let cmods = c.arg(2);
+                    let cname = self.inductive_ctor_name(v, &c, &cmods)?;
+                    let csig = c.arg(4);
+                    let (cbinders, binders) = self.with_deprecation_context(v.deprecated, |me| {
+                        me.elab_param_info_updates(&params, csig.arg(0).args(), |_, _| true)
+                    })?;
+                    let cspec = csig.arg(1);
+                    let cty_stx = if cspec.kind() == self.k.type_spec {
+                        Some(cspec.arg(1))
+                    } else if cspec.nargs() > 0 {
+                        Some(cspec.arg(0).arg(1))
+                    } else {
+                        None
                     };
-                    let mut t = me.m.instantiate_mvars(t);
-                    if cty_stx.is_some() {
-                        t = me.check_ctor_param_occs(t, &inds, &params)?;
-                        let ctx = me.m.lctx();
-                        let (_, result) = me.m.forall_telescope_reducing(t)?;
-                        // `throwNamedErrorAt ctorType`.
-                        let result_check = me.with_ref(cty_stx.as_ref().expect("a constructor type"), |me| me.check_ctor_result(cname, ind, result));
-                        me.m.set_lctx(ctx);
-                        result_check?;
-                    }
-                    me.synthesize(Postpone::No)?;
-                    Ok((xs, t))
-                })));
-                self.set_exporting(exporting);
-                let ((xs, t), cautos) = result?;
-                let mut t = t;
-                let ctor_mvars = self.auto_bound_mvars(&cautos);
-                let xs = self.add_auto_bound(cautos, xs, std::slice::from_mut(&mut t))?;
-                // `extraCtorParams`: the type's unassigned metavariables become the first fields.
-                let t0 = t;
-                let xs = self.bind_unassigned_before(t0, xs, ctor_mvars, std::slice::from_mut(&mut t));
-                let t = self.m.instantiate_mvars(t);
-                let cty = self.m.mk_forall(&xs, t)?;
-                let cty = self.reorder_ctor_args(cty, ind)?;
-                self.m.set_lctx(lctx);
-                ctors.push(Constructor { name: cname, ty: cty, binders, reference: c.clone() });
+                    let lctx = self.m.lctx();
+                    let exporting = self.exporting();
+                    if self.m.st_ref().names.is_private(cname) { self.set_exporting(false); }
+                    let result = self.with_deprecation_context(v.deprecated, |me| me.with_auto_bound(|me| me.elab_binders_then(&cbinders, |me, xs| {
+                        let t = match &cty_stx {
+                            Some(t) => {
+                                let t = me.elab_type(t)?;
+                                me.synthesize(Postpone::Yes)?;
+                                t
+                            }
+                            None if nindices > 0 => {
+                                // At the constructor (`withRef ctorView.ref`).
+                                return me.with_ref(&c, |me| err(format!(
+                                    "Missing resulting type for constructor `{}`: Its resulting type must be specified because it is part of an inductive family declaration",
+                                    me.m.st_ref().names.display(cname)
+                                )));
+                            }
+                            None => ind_params,
+                        };
+                        let mut t = me.m.instantiate_mvars(t);
+                        if cty_stx.is_some() {
+                            t = me.check_ctor_param_occs(t, &inds, &params)?;
+                            let ctx = me.m.lctx();
+                            let (_, result) = me.m.forall_telescope_reducing(t)?;
+                            // `throwNamedErrorAt ctorType`.
+                            let result_check = me.with_ref(cty_stx.as_ref().expect("a constructor type"), |me| me.check_ctor_result(cname, ind, result));
+                            me.m.set_lctx(ctx);
+                            result_check?;
+                        }
+                        me.synthesize(Postpone::No)?;
+                        Ok((xs, t))
+                    })));
+                    self.set_exporting(exporting);
+                    let ((xs, t), cautos) = result?;
+                    let mut t = t;
+                    let ctor_mvars = self.auto_bound_mvars(&cautos);
+                    let xs = self.add_auto_bound(cautos, xs, std::slice::from_mut(&mut t))?;
+                    // `extraCtorParams`: the type's unassigned metavariables become the first fields.
+                    let t0 = t;
+                    let xs = self.bind_unassigned_before(t0, xs, ctor_mvars, std::slice::from_mut(&mut t));
+                    let t = self.m.instantiate_mvars(t);
+                    let cty = self.m.mk_forall(&xs, t)?;
+                    let cty = self.reorder_ctor_args(cty, ind)?;
+                    self.m.set_lctx(lctx);
+                    ctors.push(Constructor { name: cname, ty: cty, binders, reference: c.clone() });
+                }
+                    Ok(())
+                })();
+                self.m.set_lctx(ctor_outer);
+                ctor_res?;
             }
             ctors_of.push(ctors);
         }
@@ -1345,6 +1356,38 @@ impl<C: Core> Elab<C> {
         let E::Lam(x, _, d, b) = self.m.st_ref().get(v) else { return v };
         let b = self.lambda_implicit(b, n - 1);
         self.m.st().lam(x, BI::Implicit, d, b)
+    }
+
+    /// Switch the current local context so any explicit local in `xs` has `BI::Implicit`
+    /// (Lean's `withExplicitToImplicit`). Callers save and restore `self.m.lctx()`.
+    pub(super) fn enter_explicit_to_implicit(&mut self, xs: &[Expr]) {
+        let saved = self.m.lctx();
+        let targets: Vec<u32> = xs
+            .iter()
+            .map(|&x| self.m.fvar_id(x))
+            .filter(|&id| self.m.local_bi(saved, id) == BI::Default)
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let fvars = self.m.ctx_fvars(saved);
+        let Some(first) = fvars.iter().position(|id| targets.contains(id)) else {
+            return;
+        };
+        let mut ctx = saved;
+        let mut suffix = Vec::with_capacity(fvars.len() - first);
+        for &x in fvars[first..].iter().rev() {
+            let (prev, local) = self.m.ctx_tail(ctx).expect("inductive parameter context");
+            assert_eq!(local, x);
+            let name = self.m.local_name(ctx, x);
+            let bi = if targets.contains(&x) { BI::Implicit } else { self.m.local_bi(ctx, x) };
+            suffix.push((x, name, bi));
+            ctx = prev;
+        }
+        for (x, name, bi) in suffix.into_iter().rev() {
+            ctx = self.m.ctx_push_bi(ctx, x, name, bi);
+        }
+        self.m.set_lctx(ctx);
     }
 
     /// The first `n` binders of `t`, explicit ones made implicit.

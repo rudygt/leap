@@ -199,8 +199,7 @@ theorem RepPhysFailed.of_core_frame {s s' : parse.Input} {rows rows' : U32 → O
       hintBasesUnpacked := core.hintBasesUnpacked }
 
 /-- m3-inductive §1.8: the reads the block makes of the views. The S0 literal check and the S7 dependency walks read a
-flat local map when it is nonempty and the closure table when a view is current; the copy-name screening reads the
-copy maps. -/
+flat local map when it is nonempty and the closure table when a view is current. -/
 structure BlockViewReads (s : parse.Input) : Prop where
   localMap : ∀ len, storage.Map.impl.len U32.Insts.CoreHashHash core.cmp.EqU32
       U32.Insts.Leap_kernelStorageStableHash s.views.«local» = .ok len → len ≠ 0#usize →
@@ -208,7 +207,6 @@ structure BlockViewReads (s : parse.Input) : Prop where
       FlatBaseOK PairU32U32.Insts.Leap_kernelStoragePageRecord (alloc.sync.Arc.deref fm).entries
   closures : ∀ current, s.views.current = some current →
     FlatBaseOK GetKind.VecU64.kind.record s.views.closures
-  copyMapsUnpacked : s.views.minted.flat = none ∧ s.views.copy_of.flat = none
 
 /-- m3-inductive §1.8: the reads of the marks that the block makes. -/
 structure BlockMarksReads (s : parse.Input) (g : RepGhost) : Prop where

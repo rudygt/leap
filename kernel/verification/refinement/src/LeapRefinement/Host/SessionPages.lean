@@ -73,7 +73,11 @@ private theorem siteEffect_superNone {p : Nat} {owner : Activation p} {tls : Thr
   | catchWorker_parse_Input_recheck_0 =>
     exact superNone_of_onceLocks_eq (congrArg CellState.onceLocks heff.1) hs
   | mutexNew m =>
-    cases m <;> exact superNone_of_onceLocks_eq (congrArg CellState.onceLocks heff.2.1) hs
+    cases m with
+    | idle =>
+      rcases heff.1 with ⟨_, ht⟩ | ⟨_, ht⟩ <;>
+        exact superNone_of_onceLocks_eq (congrArg CellState.onceLocks ht) hs
+    | _ => exact superNone_of_onceLocks_eq (congrArg CellState.onceLocks heff.2.1) hs
   | mutexLock _ =>
     obtain ⟨_, _, _, _, -, -, -, ht, -⟩ := heff
     exact superNone_of_onceLocks_eq (congrArg CellState.onceLocks ht) hs

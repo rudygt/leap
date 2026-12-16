@@ -1750,6 +1750,18 @@ impl<H: Host> Rt<H> {
                 b
             });
         }
+        crate::ir::project_constant_folds(&mut tree, |g| {
+            let mut name = self.fns[g as usize].name();
+            for component in ["_redArg", "fold", "FoldConstsImpl", "Expr", "Lean"] {
+                let (part, pre) = str_part(name)?;
+                if part != component.as_bytes() { return None; }
+                name = pre;
+            }
+            if !matches!(name.view(), NameView::Anonymous) { return None; }
+            // The helper's own IR is the fallback for ordinary expressions and nonempty states.
+            let result = self.find_str("Leap.foldConstsResult._redArg")?;
+            (f != result && self.fns[result as usize].host).then_some(result)
+        });
         let lits = if self.prepared.is_some() { crate::prepared::literals(&tree) } else { Vec::new() };
         let bi = |g: u32| self.builtin(g);
         let c: &'static Prog = Box::leak(Box::new(flatten(f, tree, &bi)));

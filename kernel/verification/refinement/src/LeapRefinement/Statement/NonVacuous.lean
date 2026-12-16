@@ -12578,7 +12578,7 @@ private theorem flush_oneWorker_phase1_disp {p : Nat} {code : CodeTable sessionA
     (st := st0) (parent := none) (restStack := []) (pdrops := []) (pdrops' := [])
     (hist := hist1 ++ lD0) (preds := []) hprefD1
     hreg1 rfl rfl rfl rfl rfl rfl
-    ⟨rfl, by simp [hcs0_m, hm0, hm1, StdMutexState.empty], rfl⟩ rfl
+    ⟨Or.inl ⟨rfl, by simp [hcs0_m, hm0, hm1, StdMutexState.empty]⟩, rfl⟩ rfl
     (by rw [show (hist1 ++ lD0).length = base + 2 by simp [hhist1_len, hlenD0]]; exact hatDisp 2 (by omega))
     (by rw [show (hist1 ++ lD0).length + 1 = base + 3 by simp [hhist1_len, hlenD0]]; exact hatDisp 3 (by omega))
   obtain ⟨lD2, sD3, hlenD2, hpropD2, hprefD3, hrepD2⟩ := prim_pair_replay (atom := atom') (owner := ⟨ol, ot⟩) (tls := tls₀)
@@ -12627,7 +12627,7 @@ private theorem flush_oneWorker_phase1_disp {p : Nat} {code : CodeTable sessionA
     (st := st0) (parent := none) (restStack := []) (pdrops := []) (pdrops' := [])
     (hist := hist1 ++ lD0 ++ lD1 ++ lD2 ++ lD3 ++ lD4 ++ lD5) (preds := []) hprefD6
     hreg3 rfl rfl rfl rfl rfl rfl
-    ⟨rfl, by simp [hm3_e], rfl⟩ rfl
+    ⟨Or.inl ⟨rfl, by simp [hm3_e]⟩, rfl⟩ rfl
     (by rw [show (hist1 ++ lD0 ++ lD1 ++ lD2 ++ lD3 ++ lD4 ++ lD5).length = base + 12 by simp [hhist1_len, hlenD0, hlenD1, hlenD2, hlenD3, hlenD4, hlenD5]]; exact hatDisp 12 (by omega))
     (by rw [show (hist1 ++ lD0 ++ lD1 ++ lD2 ++ lD3 ++ lD4 ++ lD5).length + 1 = base + 13 by simp [hhist1_len, hlenD0, hlenD1, hlenD2, hlenD3, hlenD4, hlenD5]]; exact hatDisp 13 (by omega))
   obtain ⟨lD7, sD8, hlenD7, hpropD7, hprefD8, hrepD7⟩ := prim_pair_replay (atom := atom') (owner := ⟨ol, ot⟩) (tls := tls₀)
@@ -12733,7 +12733,7 @@ private theorem flush_oneWorker_phase2_wpost {p : Nat} {code : CodeTable session
     (st := st1) (parent := none) (restStack := []) (pdrops := []) (pdrops' := [])
     (hist := histW2) (preds := []) hprefW2
     (by rw [hcs10_h]; exact hh5_regW) rfl rfl rfl rfl rfl rfl
-    ⟨rfl, by cases cs10; dsimp only at hcs10_m; subst hcs10_m; simp [hm4_eIdle], rfl⟩ rfl
+    ⟨Or.inl ⟨rfl, by cases cs10; dsimp only at hcs10_m; subst hcs10_m; simp [hm4_eIdle]⟩, rfl⟩ rfl
     (by rw [show histW2.length = wbase + 0 by omega]; exact hatWPost 0 (by omega))
     (by rw [show histW2.length + 1 = wbase + 1 by omega]; exact hatWPost 1 (by omega))
   obtain ⟨lW3, sW4, hlenW3, hpropW3, hprefW4, hrepW3⟩ := prim_pair_replay (atom := atom') (owner := ⟨ol, ot⟩) (tls := ThreadLocal.initial p)

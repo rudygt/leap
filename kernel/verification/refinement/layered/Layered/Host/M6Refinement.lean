@@ -63,13 +63,15 @@ def _root_.Layered.Stateful.HostStateM6.toSimple (st : HostStateM6) : SimpleStat
   nextModToken := st.nextModToken
   frozens := st.frozens
   nextFrozenId := st.nextFrozenId
+  pools := st.pools
+  nextPoolId := st.nextPoolId
 
 theorem hostStateM6_empty_toSimple : HostStateM6.empty.toSimple = SimpleStateM6.empty := rfl
 
 /-- Applying caller drops and limit updates between M6 calls satisfies `SimpleStateM6.AfterCallerOps`. -/
 theorem hostObsM6_apply_afterCallerOps (obs : HostObsM6) (st : HostStateM6) :
     SimpleStateM6.AfterCallerOps st.toSimple (obs.apply st).toSimple := by
-  refine ⟨rfl, rfl, rfl, rfl, ?_, ?_, ?_, ?_⟩
+  refine ⟨rfl, rfl, rfl, rfl, rfl, ?_, ?_, ?_, ?_, ?_⟩
   · intro i inp hi
     simp only [HostStateM6.toSimple, HostObsM6.apply] at hi
     split at hi
@@ -90,6 +92,11 @@ theorem hostObsM6_apply_afterCallerOps (obs : HostObsM6) (st : HostStateM6) :
     split at hf
     · cases hf
     · exact hf
+  · intro p ch hp
+    simp only [HostStateM6.toSimple, HostObsM6.apply] at hp
+    split at hp
+    · cases hp
+    · exact hp
 
 /-- `MappedBytes` coincides with `BackingBytes` by unfolding `Kernel.flat.mapped_bytes`. -/
 theorem mappedBytes_to_backingBytes {backing : Backing} {bytes : List UInt8}
@@ -112,6 +119,9 @@ def argsM6ToSimple : (c : CallM6) → ArgsM6 c → SimpleArgsM6 c
   | .loadBootstrapMappedRoot .., a => (⟨a.1.val, mappedBytes_to_backingBytes a.1.property⟩, a.2)
   | .freeze _, a => PLift.up a.down
   | .thaw .., a => PLift.up a.down
+  | .checkerPool _, _ => PUnit.unit
+  | .cloneCheckers _, a => PLift.up a.down
+  | .bindCheckers .., a => PLift.up a.down
 
 /-- Convert fine M6 writebacks to simple-host M6 writebacks. -/
 def writebackM6ToSimple : (c : CallM6) → (a : ArgsM6 c) → (ret : CallReturnM6 c) →
@@ -129,6 +139,9 @@ def writebackM6ToSimple : (c : CallM6) → (a : ArgsM6 c) → (ret : CallReturnM
   | .loadBootstrapMappedRoot .., _, _, w => w
   | .freeze _, _, _, w => w
   | .thaw .., _, _, w => w
+  | .checkerPool _, _, _, w => w
+  | .cloneCheckers _, _, _, w => w
+  | .bindCheckers .., _, _, w => w
 
 /-- Fine M6 argument resolution maps directly to `simpleArgsAtM6` on `st.toSimple`. -/
 theorem m6ArgsAt_toSimple {st : HostStateM6} {c : CallM6} {a : ArgsM6 c}
@@ -194,6 +207,19 @@ theorem m6LeaveState_toSimple {st st' : HostStateM6} {c : CallM6} {a : ArgsM6 c}
       · cases h
         simp_all [simpleLeaveStateM6, simpleLoadLeaveState, writebackM6ToSimple]
       · cases h
+  | checkerPool _ | cloneCheckers _ =>
+    simp only [m6LeaveState] at h
+    split at h
+    · cases h
+      simp_all [simpleLeaveStateM6, HostStateM6.toSimple, HostStateM6.allocPool,
+        SimpleStateM6.allocPool, writebackM6ToSimple]
+    · cases h
+  | bindCheckers _ _ =>
+    cases ret
+    simp only [m6LeaveState] at h
+    cases Option.some.inj h
+    simp [simpleLeaveStateM6, HostStateM6.toSimple, HostStateM6.updateInput, HostStateM6.dropPool,
+      SimpleStateM6.updateInput, SimpleStateM6.dropPool, writebackM6ToSimple]
   | _ =>
     simp only [m6LeaveState] at h
     repeat' split at h
@@ -245,6 +271,12 @@ noncomputable def m6CoarseBody (c : CallM6) (args : ArgsM6 c) :
       Leap.Host.Twin.Body.Kernel.snapshot.thaw.freeze args.down
   | .thaw _ threads, args =>
       Leap.Host.Twin.Body.Kernel.snapshot.thaw.thaw' args.down threads
+  | .checkerPool nm, _ =>
+      Leap.Host.Twin.Body.Kernel.parse.checkers.pool nm
+  | .cloneCheckers _, args =>
+      Body.lift (parse.checkers.Checkers.Insts.CoreCloneClone.clone args.down)
+  | .bindCheckers _ _, args =>
+      Body.lift (parse.Input.bind_checkers args.down.1 args.down.2)
 
 private theorem m6CoarseBody_pure_newRoot (threads : NonZeroUsize)
     (args : ArgsM6 (.newRoot threads)) (cs : Cursor pureSignature)
@@ -436,6 +468,44 @@ private theorem m6CoarseBody_pure_thaw (fid : FrozenId) (threads : NonZeroUsize)
     m6CoarseBody, m6EntryCode, argsM6ToSimple, writebackM6ToSimple, simplePackM6] at h ⊢
   exact h
 
+private theorem m6CoarseBody_pure_checkerPool (nm : String)
+    (args : ArgsM6 (.checkerPool nm)) (cs : Cursor pureSignature)
+    (ret : CallReturnM6 (.checkerPool nm)) (out : WritebackM6 (.checkerPool nm) args ret)
+    (h : (m6CoarseBody (.checkerPool nm) args).eval (m6CoarseBody (.checkerPool nm) args).entry cs =
+      .ok ((m6EntryCode (.checkerPool nm) args).pack ⟨ret, out⟩, List.nil)) :
+    pureM6Program.entry (.checkerPool nm) (argsM6ToSimple (.checkerPool nm) args) cs =
+      .ok (simplePackM6 (.checkerPool nm) (argsM6ToSimple (.checkerPool nm) args) ret
+        (writebackM6ToSimple (.checkerPool nm) args ret out), List.nil) := by
+  dsimp only [pureM6Program, pureM6Impl, BodyImplementation.implementation,
+    m6CoarseBody, m6EntryCode, argsM6ToSimple, writebackM6ToSimple, simplePackM6] at h ⊢
+  exact h
+
+private theorem m6CoarseBody_pure_cloneCheckers (pid : PoolId)
+    (args : ArgsM6 (.cloneCheckers pid)) (cs : Cursor pureSignature)
+    (ret : CallReturnM6 (.cloneCheckers pid)) (out : WritebackM6 (.cloneCheckers pid) args ret)
+    (h : (m6CoarseBody (.cloneCheckers pid) args).eval (m6CoarseBody (.cloneCheckers pid) args).entry cs =
+      .ok ((m6EntryCode (.cloneCheckers pid) args).pack ⟨ret, out⟩, List.nil)) :
+    pureM6Program.entry (.cloneCheckers pid) (argsM6ToSimple (.cloneCheckers pid) args) cs =
+      .ok (simplePackM6 (.cloneCheckers pid) (argsM6ToSimple (.cloneCheckers pid) args) ret
+        (writebackM6ToSimple (.cloneCheckers pid) args ret out), List.nil) := by
+  dsimp only [pureM6Program, pureM6Impl, Implementation.lift,
+    m6CoarseBody, m6EntryCode, argsM6ToSimple, writebackM6ToSimple, simplePackM6] at h ⊢
+  rw [← Body.lift_eval]
+  exact h
+
+private theorem m6CoarseBody_pure_bindCheckers (iid : InputId) (pid : PoolId)
+    (args : ArgsM6 (.bindCheckers iid pid)) (cs : Cursor pureSignature)
+    (ret : CallReturnM6 (.bindCheckers iid pid)) (out : WritebackM6 (.bindCheckers iid pid) args ret)
+    (h : (m6CoarseBody (.bindCheckers iid pid) args).eval (m6CoarseBody (.bindCheckers iid pid) args).entry cs =
+      .ok ((m6EntryCode (.bindCheckers iid pid) args).pack ⟨ret, out⟩, List.nil)) :
+    pureM6Program.entry (.bindCheckers iid pid) (argsM6ToSimple (.bindCheckers iid pid) args) cs =
+      .ok (simplePackM6 (.bindCheckers iid pid) (argsM6ToSimple (.bindCheckers iid pid) args) ret
+        (writebackM6ToSimple (.bindCheckers iid pid) args ret out), List.nil) := by
+  dsimp only [pureM6Program, pureM6Impl, Implementation.lift,
+    m6CoarseBody, m6EntryCode, argsM6ToSimple, writebackM6ToSimple, simplePackM6] at h ⊢
+  rw [← Body.lift_eval]
+  exact h
+
 /-- Evaluating `m6CoarseBody` yields an evaluation of `pureM6Program.entry`. -/
 theorem m6CoarseBody_pure (c : CallM6) (args : ArgsM6 c) (cs : Cursor pureSignature)
     (ret : CallReturnM6 c) (out : WritebackM6 c args ret)
@@ -457,12 +527,21 @@ theorem m6CoarseBody_pure (c : CallM6) (args : ArgsM6 c) (cs : Cursor pureSignat
   | loadBootstrapMappedRoot bytes secs tc threads => exact m6CoarseBody_pure_loadBootstrapMappedRoot bytes secs tc threads args cs ret out h
   | freeze iid => exact m6CoarseBody_pure_freeze iid args cs ret out h
   | thaw fid threads => exact m6CoarseBody_pure_thaw fid threads args cs ret out h
+  | checkerPool nm => exact m6CoarseBody_pure_checkerPool nm args cs ret out h
+  | cloneCheckers pid => exact m6CoarseBody_pure_cloneCheckers pid args cs ret out h
+  | bindCheckers iid pid => exact m6CoarseBody_pure_bindCheckers iid pid args cs ret out h
 
 /-- Every M6 entry body admits the same histories as its expanded coarse body. -/
 theorem m6Entry_sameHistories (c : CallM6) (args : ArgsM6 c) :
     Body.SameHistories (m6EntryCode c args).body ((m6CoarseBody c args).expand Twin.fineOp) := by
   cases c with
   | session sc => exact sessionEntry_sameHistories sc args.down
+  | cloneCheckers _ =>
+    dsimp only [m6EntryCode, m6CoarseBody]
+    exact (Body.expand_lift _ Twin.fineOp).symm
+  | bindCheckers _ _ =>
+    dsimp only [m6EntryCode, m6CoarseBody]
+    exact (Body.expand_lift _ Twin.fineOp).symm
   | _ => same_histories
 
 /-- Pure sites reachable outside `writeBootstrap` (no file-staging or rename sites). -/
@@ -482,6 +561,12 @@ theorem m6CoarseBody_nonFile (c : CallM6) (args : ArgsM6 c)
     | viewOp _ op => cases op <;> reads_within
     | _ => reads_within
   | writeBootstrap iid p secs tc => exact (h iid p secs tc rfl).elim
+  | cloneCheckers _ =>
+    dsimp only [m6CoarseBody]
+    exact Body.ReadsWithin.lift _
+  | bindCheckers _ _ =>
+    dsimp only [m6CoarseBody]
+    exact Body.ReadsWithin.lift _
   | _ => reads_within
 
 /-- Every M6 entry with `CallM6.targetInput c = none` reads no `.nextCheckpoint` site. -/
@@ -497,6 +582,10 @@ theorem m6CoarseBody_noTarget_noDraw (c : CallM6) (args : ArgsM6 c)
   | loadBootstrapMapped _ _ _ _ => reads_within
   | loadBootstrapMappedRoot _ _ _ _ => reads_within
   | thaw _ _ => reads_within
+  | checkerPool _ => reads_within
+  | cloneCheckers _ =>
+    dsimp only [m6CoarseBody]
+    exact Body.ReadsWithin.lift _
   | _ => simp [CallM6.targetInput] at h
 
 /-- `write_bootstrap`'s fine body reads no `.atomicUpdate` site. -/
@@ -1090,6 +1179,9 @@ private def m6ArgsOK (P : PagesPred) : (c : CallM6) → ArgsM6 c → Prop
   | .loadBootstrapMappedRoot .., _ => True
   | .freeze _, args => InputOK P args.down
   | .thaw .., args => FrozenOK P args.down
+  | .checkerPool _, _ => True
+  | .cloneCheckers _, _ => True
+  | .bindCheckers .., args => InputOK P args.down.1
 
 open Leap.Host.PagesRel Leap.Host.PageCacheReplies Leap.Host.SessionPagesABI in
 private theorem m6ArgsOK_mono {P Q : PagesPred} (h : PagesPred.Le P Q)
@@ -1097,7 +1189,8 @@ private theorem m6ArgsOK_mono {P Q : PagesPred} (h : PagesPred.Le P Q)
     m6ArgsOK Q c args := by
   cases c with
   | session sc => exact sessionArgsOK_mono h ha
-  | newRoot _ | loadBootstrapMapped _ _ _ _ | loadBootstrapMappedRoot _ _ _ _ => trivial
+  | newRoot _ | loadBootstrapMapped _ _ _ _ | loadBootstrapMappedRoot _ _ _ _
+  | checkerPool _ | cloneCheckers _ => trivial
   | thaw _ _ => exact FrozenOK.mono h ha
   | _ => exact InputOK.mono h ha
 
@@ -1117,6 +1210,9 @@ private def m6RetOK (P : PagesPred) :
   | .loadBootstrapMappedRoot .., _, r => CoreResultOK (InputOK P) (fun _ => True) r
   | .freeze _, _, r => CoreResultOK (FrozenOK P) (ProdSndOK (InputOK P)) r
   | .thaw .., _, inp => InputOK P inp
+  | .checkerPool _, _, _ => True
+  | .cloneCheckers _, _, _ => True
+  | .bindCheckers .., _, inp => InputOK P inp
 
 open Leap.Host.PagesRel Leap.Host.PageCacheReplies Leap.Host.SessionPagesABI in
 private theorem m6Entry_relOK (P : PagesPred) (c : CallM6) (args : ArgsM6 c)
@@ -1169,6 +1265,17 @@ private theorem m6Entry_relOK (P : PagesPred) (c : CallM6) (args : ArgsM6 c)
     exact Leap.Host.PagesRel.Body.Kernel.snapshot.thaw.freeze P args.down ha
   | thaw _ threads =>
     exact Leap.Host.PagesRel.Body.Kernel.snapshot.thaw.thaw' P args.down ha threads
+  | checkerPool nm =>
+    exact Leap.Host.PagesRel.Body.Kernel.parse.checkers.pool P nm
+  | cloneCheckers _ =>
+    dsimp only [m6CoarseBody]
+    exact Body.RelOK.lift (fun _ _ => trivial)
+  | bindCheckers _ _ =>
+    dsimp only [m6CoarseBody]
+    exact Body.RelOK.lift fun v hv => by
+      unfold parse.Input.bind_checkers at hv
+      cases Result.ok_injective hv
+      exact ha
 
 open Leap.Host.PagesRel Leap.Host.PageCacheReplies Leap.Host.SessionPagesABI in
 private theorem m6HostStateOK_updateInput {P : PagesPred} {st : HostStateM6}
@@ -1253,6 +1360,8 @@ private theorem m6Enter_ok (P : PagesPred) {st : HostStateM6} {c : CallM6} {args
   | rollbackModuleArtifact iid _ => exact hs.1 iid args.down.1 hat.1
   | freeze iid => exact hs.1 iid args.down hat
   | thaw fid _ => exact hs.2 fid args.down hat
+  | checkerPool _ | cloneCheckers _ => trivial
+  | bindCheckers iid _ => exact hs.1 iid args.down.1 hat.1
 
 open Leap.Host.PagesRel Leap.Host.PageCacheReplies Leap.Host.SessionPagesABI in
 private theorem m6SessionLeave_ok (P : PagesPred) {st st' : HostStateM6} {c : Call}
@@ -1436,6 +1545,15 @@ private theorem m6Leave_ok (P : PagesPred) {st st' : HostStateM6} {c : CallM6}
         split at hlv
         · cases Option.some.inj hlv; exact m6HostStateOK_updateInput hs hret
         · cases hlv
+  | checkerPool _ | cloneCheckers _ =>
+    dsimp only [m6LeaveState] at hlv
+    split at hlv
+    · cases Option.some.inj hlv; exact hs
+    · cases hlv
+  | bindCheckers _ _ =>
+    cases ret
+    cases Option.some.inj hlv
+    exact m6HostStateOK_updateInput hs hret
 
 open Leap.Host.PagesRel Leap.Host.PageCacheReplies Leap.Host.SessionPagesABI in
 private theorem m6Drop_ok (P : PagesPred) {st : HostStateM6} {d : DropM6}
@@ -1444,6 +1562,7 @@ private theorem m6Drop_ok (P : PagesPred) {st : HostStateM6} {d : DropM6}
   | input iid => exact m6HostStateOK_dropInput hs
   | token _ => exact hs
   | modToken _ => exact hs
+  | pool _ => exact hs
   | frozen fid =>
     refine ⟨hs.1, fun j x hj => ?_⟩
     unfold m6DropState setFnM6 at hj
@@ -1472,8 +1591,17 @@ private noncomputable def m6PagesABI (p : Nat) :
   leave_ok P _ _ c args ret out s t hs hret hlv :=
     m6Leave_ok P hs hret hlv
   drop_ok P _ _ d s t hs hd := by
-    cases Option.some.inj hd
-    exact m6Drop_ok P hs
+    dsimp only [m6PublicOps] at hd
+    cases d with
+    | pool pid =>
+      by_cases hpool : (s.pools pid).isSome
+      · simp only [hpool, ↓reduceIte] at hd
+        cases Option.some.inj hd; exact hs
+      · simp only [hpool, Bool.false_eq_true, ↓reduceIte] at hd
+        cases hd
+    | _ =>
+      cases Option.some.inj hd
+      exact m6Drop_ok P hs
 
 /-- M6 §8.1 page-cache reply rule (`stateful-layer-m6.md` §8.1): at any realized `.pagesGet k` step
 along any activation `owner` (ABI, caught closure, or worker thread) at log prefix
@@ -1662,6 +1790,13 @@ theorem m6_coarseEntry_handlesBalanced (c : CallM6) (a : ArgsM6 c)
   | loadBootstrapMappedRoot _ _ _ _ => exact HandlesBalanced.of_readsWithin (by reads_within)
   | freeze _ => exact HandlesBalanced.of_readsWithin (by reads_within)
   | thaw _ _ => exact HandlesBalanced.of_readsWithin (by reads_within)
+  | checkerPool _ => exact HandlesBalanced.of_readsWithin (by reads_within)
+  | cloneCheckers _ =>
+    dsimp only [m6CoarseBody]
+    exact HandlesBalanced.lift _
+  | bindCheckers _ _ =>
+    dsimp only [m6CoarseBody]
+    exact HandlesBalanced.lift _
   | beginModuleArtifact _ _ =>
     dsimp only [m6CoarseBody]
     unfold Leap.Host.Twin.Body.Kernel.parse.artifact.Input.begin_module_artifact
@@ -2132,7 +2267,7 @@ private theorem m6No_enter_while_exclusive (σ : ConcurrentRuntimeM6)
   have hPref : (prior ++ ⟨owner, .enterABI c args⟩ :: xs) ++ [l] <+: σ.log := by
     rw [hlog]
     exact ⟨ys ++ ⟨owner, .leaveABI c args ret out⟩ :: later, by simp [List.append_assoc]⟩
-  have hd := (σ.disjoint.1 _ l hPref c' args' hobs).2
+  have hd := (σ.disjoint.1 _ l hPref c' args' hobs).2.1
   rcases hacc' with h1 | h2
   · rw [h1] at hd; exact (hd owner).1 hOwnerIn
   · rw [h2] at hd; exact hd owner hOwnerIn
@@ -2370,6 +2505,11 @@ private theorem m6Entry_noAtomicUpdate_of_nonExclusive (c : CallM6) (a : ArgsM6 
   | rollbackModuleArtifact iid _ => exact (hno iid rfl).elim
   | importModuleArtifact iid _ _ _ => exact (hno iid rfl).elim
   | freeze iid => exact (hno iid rfl).elim
+  | checkerPool _ => reads_within
+  | cloneCheckers _ =>
+    dsimp only [m6EntryCode]
+    exact Body.ReadsWithin.lift _
+  | bindCheckers iid _ => exact (hno iid rfl).elim
 
 private theorem m6TargetInput_of_receiverAccess_exclusive {c : CallM6} {iid : InputId}
     (h : receiverAccessM6 c = .exclusive iid) : CallM6.targetInput c = some iid := by
@@ -2789,12 +2929,24 @@ private theorem m6Entry_noHandleOrResultClone (c : CallM6) (a : ArgsM6 c) :
         s ≠ .mutexLock .handle ∧ s ≠ .mutexUnlock .handle ∧ s ≠ .senderClone .result) := by
   cases c with
   | session sc => exact sessionEntry_noHandleOrResultClone sc a.down
+  | cloneCheckers _ =>
+    dsimp only [m6EntryCode]
+    exact Body.ReadsWithin.lift _
+  | bindCheckers _ _ =>
+    dsimp only [m6EntryCode]
+    exact Body.ReadsWithin.lift _
   | _ => reads_within
 
 private theorem m6Entry_noSendResult (c : CallM6) (a : ArgsM6 c) :
     (m6EntryCode c a).body.ReadsWithin (fun (s : Generated.Site) => s ≠ .send .result) := by
   cases c with
   | session sc => exact sessionEntry_noSendResult sc a.down
+  | cloneCheckers _ =>
+    dsimp only [m6EntryCode]
+    exact Body.ReadsWithin.lift _
+  | bindCheckers _ _ =>
+    dsimp only [m6EntryCode]
+    exact Body.ReadsWithin.lift _
   | _ => reads_within
 
 private theorem m6ReturnSite_readsWithin (σ : ConcurrentRuntimeM6) {P : Generated.Site → Prop}

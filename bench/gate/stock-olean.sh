@@ -4256,15 +4256,24 @@ lean_lib Adopt
 lean_lib Mismatch
 """)
 
-# Suite 1: legitimate duplicate realization behind a private import + replay + public view.
+# Suite 1: legitimate duplicate realization behind a private import + replay + public view,
+# plus well-founded `.induct` realization over a stock-converted `.olean` (both adoption and source build).
 (ws / "Adopt/Base.lean").write_text("""module
 @[expose] public def adoptF : Nat → Nat
   | 0 => 1
   | n + 1 => adoptF n + 2
+
+@[expose] public def adoptWf : Nat → Nat
+  | 0 => 0
+  | 1 => 1
+  | n + 2 => adoptWf n + 1
+termination_by n => n
 """)
 (ws / "Adopt/Origin.lean").write_text("""module
 public import Adopt.Base
 public theorem origin_uses : adoptF 1 = 3 := by simp [adoptF]
+public theorem origin_wf (n : Nat) : adoptWf n ≤ n := by
+  induction n using adoptWf.induct <;> simp_all [adoptWf] <;> omega
 """)
 (ws / "Adopt/Mid.lean").write_text("""module
 import Adopt.Origin
@@ -4275,10 +4284,13 @@ public def adoptMidVal : Nat := 7
 public import Adopt.Mid
 public import Adopt.Base
 public theorem right_uses : adoptF 2 = 5 := by simp [adoptF]
+public theorem right_wf (n : Nat) : adoptWf n ≤ n := by
+  induction n using adoptWf.induct <;> simp_all [adoptWf] <;> omega
 """)
 (ws / "Adopt/Top.lean").write_text("""module
 public import Adopt.Right
 public theorem top_ok : adoptF 2 = 5 := right_uses
+public theorem top_wf (n : Nat) : adoptWf n ≤ n := right_wf n
 """)
 
 # Suite 2: non-Prop (Axiom, Axiom) and mismatched Def body behind a private import.
@@ -4327,7 +4339,8 @@ def read_rows(path):
 # Stock Lake builds both suites.
 run(["lake", "build", "Adopt.Top", "Mismatch.BadAxiom", "Mismatch.BadDef", "Mismatch.Sibling"])
 
-# 1. Matching duplicate realization behind private import converts, stores k, and replays cleanly.
+# 1. Matching duplicate realization behind private import (Leap-built Origin -> stock Right) converts, stores k,
+# and replays cleanly.
 run(["leap", "build", "--no-olean", "Adopt.Mid"])
 p_adopt = run(["leap", "build", "--olean-only", "Adopt.Top"])
 rows1 = read_rows(ws / ".lake/leap/build/status.jsonl")
@@ -4337,6 +4350,34 @@ assert rows1.get("Adopt.Top", {}).get("olean") is True, (rows1.get("Adopt.Top"),
 shutil.rmtree(ws / ".lake/leap/build", ignore_errors=True)
 p_replay = run(["leap", "build", "--olean-only", "Adopt.Top"])
 assert "Converting Adopt.Right" not in p_replay.stdout and "Building Adopt.Right" not in p_replay.stdout, p_replay.stdout
+# 1b. Stock-converted `Adopt.Base` + `Adopt.Origin` -> stock `Adopt.Right` adopts WF `.induct` cleanly AND a
+# downstream source build over stock-converted `Adopt.Base` realizes `adoptWf.induct`.
+home_stock_adopt = tmp / "home-stock-adopt"
+(home_stock_adopt / ".cache/leap/toolchains").mkdir(parents=True, exist_ok=True)
+(home_stock_adopt / ".cache/leap/toolchains" / ELAN_NAME).symlink_to(TC_SET)
+if (Path.home() / ".elan").exists() and not (home_stock_adopt / ".elan").exists():
+    (home_stock_adopt / ".elan").symlink_to(Path.home() / ".elan")
+for sub in ("native", "prepared", "image-hashes"):
+    src = Path.home() / ".cache/leap" / sub
+    dst = home_stock_adopt / ".cache/leap" / sub
+    if src.exists() and not dst.exists():
+        dst.symlink_to(src)
+env_stock = dict(env, HOME=str(home_stock_adopt))
+shutil.rmtree(ws / ".lake/leap/build", ignore_errors=True)
+p_stock_top = sp.run(["leap", "build", "--olean-only", "Adopt.Top"], cwd=ws, env=env_stock, text=True, stdout=sp.PIPE, stderr=sp.STDOUT)
+assert p_stock_top.returncode == 0, p_stock_top.stdout
+rows_st = read_rows(ws / ".lake/leap/build/status.jsonl")
+assert rows_st.get("Adopt.Base", {}).get("olean") is True and rows_st.get("Adopt.Right", {}).get("olean") is True, (rows_st, p_stock_top.stdout)
+(ws / "Adopt/SourceInd.lean").write_text("""module
+public import Adopt.Base
+public theorem source_wf (n : Nat) : adoptWf n ≤ n := by
+  induction n using adoptWf.induct <;> simp_all [adoptWf] <;> omega
+""")
+shutil.rmtree(ws / ".lake/leap/build", ignore_errors=True)
+p_src_ind = sp.run(["leap", "build", "Adopt.SourceInd"], cwd=ws, env=env_stock, text=True, stdout=sp.PIPE, stderr=sp.STDOUT)
+assert p_src_ind.returncode == 0, p_src_ind.stdout
+rows_src_ind = read_rows(ws / ".lake/leap/build/status.jsonl")
+assert rows_src_ind.get("Adopt.SourceInd", {}).get("status") == "built" and not rows_src_ind.get("Adopt.SourceInd", {}).get("olean"), (rows_src_ind, p_src_ind.stdout)
 
 # 2. Mismatched non-Prop axiom pair & mismatched Def body refuse cleanly before commit with kind == "adoption".
 run(["leap", "build", "--no-olean", "Mismatch.Mid"])

@@ -360,6 +360,15 @@ theorem cellEffect_heap_fresh {A : ABI} {p : Nat} {pos : Nat} {s t : CellState p
         obtain ⟨ht, -⟩ := heff
         have hhe : th = s.heap := congrArg CellState.heap ht
         rw [hhe]; exact ⟨hf, fun _ => Nat.le_refl _⟩
+    case mutexNew m =>
+      cases m with
+      | idle =>
+        rcases heff.1 with ⟨-, ht⟩ | ⟨-, ht⟩ <;>
+          (have hhe : th = s.heap := congrArg CellState.heap ht; rw [hhe]; exact ⟨hf, fun _ => Nat.le_refl _⟩)
+      | _ =>
+        obtain ⟨-, ht, -⟩ := heff
+        have hhe : th = s.heap := congrArg CellState.heap ht
+        rw [hhe]; exact ⟨hf, fun _ => Nat.le_refl _⟩
     case mutexLock m =>
       obtain ⟨_, _, _, _, -, -, -, ht, -⟩ := heff
       have hhe : th = s.heap := congrArg CellState.heap ht
@@ -555,7 +564,20 @@ theorem cellEffect_handleMutex_step {A : ABI} {p : Nat} {pos : Nat} {s t : CellS
           have hne : cid ≠ s.stdMutexes.nextId := Nat.ne_of_lt (hlt cid rx htr)
           simp only [hne, ite_false] at h
           exact hval cid rx htr cell h
-      | idle | staging =>
+      | idle =>
+        rcases heff.1 with ⟨-, ht⟩ | ⟨-, ht⟩
+        · have hm : tm = _ := congrArg CellState.stdMutexes ht
+          rw [HandleMutexInv, hm]
+          split
+          · exact ⟨hhold, hval⟩
+          · exact ⟨fun c cell₀ h => by rw [StdMutexState.set_handle_other _ (by simp)] at h; exact hhold c cell₀ h,
+                   fun c rx htr cell₀ h => by rw [StdMutexState.set_handle_other _ (by simp)] at h; exact hval c rx htr cell₀ h⟩
+        · have hm : tm = _ := congrArg CellState.stdMutexes ht
+          rw [HandleMutexInv, hm]
+          unfold StdMutexState.allocPrivateIdle
+          exact ⟨fun c cell₀ h => by rw [StdMutexState.set_handle_other _ (by simp)] at h; exact hhold c cell₀ h,
+                 fun c rx htr cell₀ h => by rw [StdMutexState.set_handle_other _ (by simp)] at h; exact hval c rx htr cell₀ h⟩
+      | staging =>
         obtain ⟨-, ht, -⟩ := heff
         have hm : tm = _ := congrArg CellState.stdMutexes ht
         rw [HandleMutexInv, hm]
@@ -1067,6 +1089,13 @@ theorem cellEffect_endpointsBelow {A : ABI} {p : Nat} {pos : Nat} {s t : CellSta
         exact hb kind' role e ch hr
       | Err e =>
         obtain ⟨ht, -⟩ := heff; have hhe : th = s.heap := congrArg CellState.heap ht; rw [hhe]; exact hb
+    case mutexNew m =>
+      cases m with
+      | idle =>
+        rcases heff.1 with ⟨-, ht⟩ | ⟨-, ht⟩ <;>
+          (have hhe : th = s.heap := congrArg CellState.heap ht; rw [hhe]; exact hb)
+      | _ =>
+        obtain ⟨-, ht, -⟩ := heff; have hhe : th = s.heap := congrArg CellState.heap ht; rw [hhe]; exact hb
     case mutexLock m =>
       obtain ⟨_, _, _, _, -, -, -, ht, -⟩ := heff; have hhe : th = s.heap := congrArg CellState.heap ht; rw [hhe]; exact hb
     case mutexUnlock m =>
@@ -1139,7 +1168,9 @@ private theorem siteEffect_classify {p : Nat} {owner : Activation p} {tls : Thre
   | onceLockGetMut _ | onceLockGetMutBack _ | onceLockTake _ =>
     exact .inr (.inr (.inr (.inr (.inr (by rw [heff.2.2.1])))))
   | mutexNew m =>
-    cases m <;> exact .inr (.inr (.inr (.inr (.inr (by rw [heff.2.1])))))
+    cases m with
+    | idle => rcases heff.1 with ⟨_, ht⟩ | ⟨_, ht⟩ <;> exact .inr (.inr (.inr (.inr (.inr (by rw [ht])))))
+    | _ => exact .inr (.inr (.inr (.inr (.inr (by rw [heff.2.1])))))
   | mutexLock _ =>
     obtain ⟨_, _, _, _, -, -, -, ht, -⟩ := heff
     exact .inr (.inr (.inr (.inr (.inr (by rw [ht])))))

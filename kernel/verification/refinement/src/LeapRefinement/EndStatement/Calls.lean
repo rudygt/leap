@@ -681,6 +681,7 @@ inductive AbiEntry where
   | snapshotFreeze | snapshotThaw
   | getDecl | nameKey | nameText | nameCount | getLevel | getNode | termCounts | count
   | releaseCheckingMemory | takeLargeCheckingRelease
+  | checkerPool | checkersClone | bindCheckers
   deriving DecidableEq
 
 /-- One consumer of a build in one `argv[0]` mode: its executable and the kernel ABI entries the

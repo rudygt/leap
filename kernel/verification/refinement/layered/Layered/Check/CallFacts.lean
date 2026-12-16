@@ -180,7 +180,7 @@ def JobsReady (inp : parse.Input) : Prop :=
   ∀ j ∈ inp.jobs.val, KnownResolutions inp.env j.context j.context.known ∧ TermClosed inp.t j.decl.ty ∧
     ∀ v ∈ j.value.toList, TermClosed inp.t v
 
-/-- What the declaration entries read of an input beside `M1InputCoupled`: the cached context, closed
+/-- What the declaration entries read of an unfailed, idle-view input: the cached context, closed
 declarations, the unpacked name map, an empty base verdict map, the dependency marks closed over declared
 constants, the literal support of the marked roots and the cached string flag spelled, and the queued jobs ready.
 
@@ -188,10 +188,9 @@ The base verdicts are written only by `Input::new`, with an empty map, and by `t
 start at `Input.new` and never thaw, so the map stays empty. An input that came from `thaw` does not satisfy this
 predicate.
 
-The dependency marks hold of unfailed inputs only: a refused walk leaves marks whose descendants it never
-checked, and the refused declaration fails the input until a rollback restores the marks. `M1InputCoupled`
-requires `transaction_failed = false`. A spelled name stays spelled because the environment only grows and the
-idle view of `M1InputCoupled` masks nothing.
+The dependency marks hold of unfailed inputs only (`transaction_failed = false`): a refused walk leaves marks
+whose descendants it never checked, and the refused declaration fails the input until a rollback restores the
+marks. A spelled name stays spelled because the environment only grows and an idle view masks nothing.
 
 A job is queued by a safe `install` (`parse.rs:1209`) with the context it has just captured, which is dead; a
 rollback clears the queue (`transaction.rs:568`) and a flush drains it (`parse.rs:1996`). A dead context's
@@ -224,10 +223,6 @@ theorem finish_package_base {inp : parse.Input} {r} {p : core.result.Result Unit
   unfold parse.Input.finish_package at h
   unwind h
   all_goals (cases Result.ok_injective h; rfl)
-
-theorem release_batch_base {inp out : parse.Input} {b : parse.Batch}
-    (h : parse.Input.release_batch inp b = Result.ok out) : out.base_verdicts = inp.base_verdicts := by
-  sorry
 
 theorem pooled_store_base {inp : parse.Input} {p : nbe.Store × parse.Input}
     (h : parse.Input.pooled_store inp = Result.ok p) : p.2.base_verdicts = inp.base_verdicts := by
@@ -268,18 +263,6 @@ theorem dispatch_base {T1 : Type} {i2} {inp : parse.Input} {workers : Usize} {wo
     (h : @parse.Input.dispatch T1 i2 inp workers work = Result.ok p) : p.2.base_verdicts = inp.base_verdicts := by
   unfold parse.Input.dispatch at h
   exact dispatch_loop_base _ _ _ _ _ h
-
-theorem dispatch_batch_base {inp : parse.Input} {budgets : Usize × Usize} {useNsLex : Bool} {p}
-    (h : parse.Input.dispatch_batch inp budgets useNsLex = Result.ok p) : p.2.base_verdicts = inp.base_verdicts := by
-  sorry
-
-theorem recheck_base {inp : parse.Input} {batch : parse.Batch} {seen : Slice Bool} {before : Usize} {p}
-    (h : parse.Input.recheck inp batch seen before = Result.ok p) : p.2.base_verdicts = inp.base_verdicts := by
-  sorry
-
-theorem settle_batch_base {inp : parse.Input} {dispatched : alloc.vec.Vec parse.Dispatched} {batch : parse.Batch} {p}
-    (h : parse.Input.settle_batch inp dispatched batch = Result.ok p) : p.2.base_verdicts = inp.base_verdicts := by
-  sorry
 
 theorem check_queued_base {inp : parse.Input} {budgets : Usize × Usize} {useNsLex : Bool} {p}
     (h : parse.Input.check_queued_with_order inp budgets useNsLex = Result.ok p) :
@@ -342,14 +325,6 @@ theorem check_universe_scope_base {inp : parse.Input} {root : U32} {params : Sli
   obtain ⟨_, _⟩ := p
   exact (check_universe_scope_install_core h).base
 
-theorem refresh_context_base {inp out : parse.Input} {force : Bool}
-    (h : parse.views.Input.refresh_context inp force = Result.ok out) : out.base_verdicts = inp.base_verdicts := by
-  sorry
-
-theorem install_base {inp : parse.Input} {d : env.Decl} {value : Option U32} {thm fp : Bool} {r inp'}
-    (h : parse.Input.install inp d value thm fp = Result.ok (r, inp')) : inp'.base_verdicts = inp.base_verdicts := by
-  sorry
-
 /-! ### The name map
 
 Calls that intern no name keep the environment's name map as it is. -/
@@ -394,10 +369,6 @@ theorem retire_snapshot_nameMap {ev ev' : env.Environment} {lease : env.Snapshot
   cases Result.ok_injective h
   rfl
 
-theorem release_batch_nameMap {inp out : parse.Input} {b : parse.Batch}
-    (h : parse.Input.release_batch inp b = Result.ok out) : out.env.name_map = inp.env.name_map := by
-  sorry
-
 theorem pooled_store_nameMap {inp : parse.Input} {p : nbe.Store × parse.Input}
     (h : parse.Input.pooled_store inp = Result.ok p) : p.2.env.name_map = inp.env.name_map := by
   unfold parse.Input.pooled_store at h
@@ -437,18 +408,6 @@ theorem dispatch_nameMap {T1 : Type} {i2} {inp : parse.Input} {workers : Usize} 
   unfold parse.Input.dispatch at h
   exact dispatch_loop_nameMap _ _ _ _ _ h
 
-theorem dispatch_batch_nameMap {inp : parse.Input} {budgets : Usize × Usize} {useNsLex : Bool} {p}
-    (h : parse.Input.dispatch_batch inp budgets useNsLex = Result.ok p) : p.2.env.name_map = inp.env.name_map := by
-  sorry
-
-theorem recheck_nameMap {inp : parse.Input} {batch : parse.Batch} {seen : Slice Bool} {before : Usize} {p}
-    (h : parse.Input.recheck inp batch seen before = Result.ok p) : p.2.env.name_map = inp.env.name_map := by
-  sorry
-
-theorem settle_batch_nameMap {inp : parse.Input} {dispatched : alloc.vec.Vec parse.Dispatched} {batch : parse.Batch}
-    {p} (h : parse.Input.settle_batch inp dispatched batch = Result.ok p) : p.2.env.name_map = inp.env.name_map := by
-  sorry
-
 theorem check_queued_nameMap {inp : parse.Input} {budgets : Usize × Usize} {useNsLex : Bool} {p}
     (h : parse.Input.check_queued_with_order inp budgets useNsLex = Result.ok p) :
     p.2.env.name_map = inp.env.name_map := by
@@ -459,10 +418,6 @@ theorem flush_nameMap {inp : parse.Input} {p}
   obtain ⟨verdict, out⟩ := p
   exact input_flush_preserves (fun s => s.env.name_map = inp.env.name_map)
     (fun ha hq => (check_queued_nameMap hq).trans ha) (fun ha _ => ha) rfl h
-
-theorem refresh_context_nameMap {inp out : parse.Input} {force : Bool}
-    (h : parse.views.Input.refresh_context inp force = Result.ok out) : out.env.name_map = inp.env.name_map := by
-  sorry
 
 theorem install_nameMap {inp : parse.Input} {d : env.Decl} {value : Option U32} {thm fp : Bool} {r inp'}
     (h : parse.Input.install inp d value thm fp = Result.ok (r, inp')) : inp'.env.name_map = inp.env.name_map := by

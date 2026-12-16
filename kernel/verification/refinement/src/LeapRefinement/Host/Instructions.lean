@@ -29,8 +29,8 @@ def OnceLockLevel.init (k : PageRecordKind) :
   | .super => storage.page_cache.Cache.get.closure.Insts.CoreOpsFunctionFnOnceTupleBoxSliceOnceLockBoxSlice k.record
   | .page => storage.page_cache.Cache.get.closure_1.Insts.CoreOpsFunctionFnOnceTupleBoxSlice k.record
 
-/-- The mutexes the kernel creates: a page cache's residents, a claim queue, the pool's idle list (the `CHECKERS`
-static's, which Aeneas evaluates at every use), a work's result handle, and the process-wide `STAGING_LOCK`
+/-- The mutexes the kernel creates: a page cache's residents, a claim queue, a checking pool's idle list
+(the `CHECKERS` static's or a private pool's), a work's result handle, and the process-wide `STAGING_LOCK`
 static (uniqueness checked by `check-staging-lock.py`). -/
 inductive MutexKind where
   | residents (k : PageRecordKind)

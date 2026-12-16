@@ -12,6 +12,20 @@ git -C "$repo" merge-base --is-ancestor "$revision" origin/main ||
 lean_of() { git -C "$repo" show "$1:elab/lean-meta/lean-toolchain" | sed -n 's/.*:v\([0-9]*\.[0-9]*\)\..*/\1/p'; }
 lean=$(lean_of "$revision")
 [ "${tag%%-*}" = "$lean" ] || { echo "release-tag.sh: $tag is on Lean $lean, not ${tag%%-*}" >&2; exit 1; }
+key=$(python3 -B "$repo/bench/remote/leapmeta-key.py" dir "$revision")
+source "$repo/bench/remote/lib.sh"
+# The shared data of TAG's Lean version.
+shared_series "$repo" "$revision"
+generation=$(shared_generation)
+[ -s "$GENERATIONS/$generation/deps/leap/$key/format" ] ||
+  { echo "release-tag.sh: shared data generation $generation has no toolchain set deps/leap/$key for $tag" >&2; exit 1; }
+# The toolchain set ships the Lean core it was built over: it must be TAG's own (its core-key, leapmeta-key.py core), in
+# the generation and in the working copy the build reads, or the release would ship an earlier core's build.
+core=$(python3 -B "$repo/bench/remote/leapmeta-key.py" core "$revision")
+for set in "$GENERATIONS/$generation/deps/leap/$key" "$HOME/code/leap-scratch/deps/leap/$key"; do
+  [ "$(cat "$set/core-key" 2>/dev/null)" = "$core" ] ||
+    { echo "release-tag.sh: $set was built over Lean core $(cat "$set/core-key" 2>/dev/null || echo '(none recorded)'), not $tag's $core" >&2; exit 1; }
+done
 notes=$HOME/scratch/release-notes-$tag
 git -C "$repo" worktree add -q --detach "$notes" origin/main
 trap 'git -C "$repo" worktree remove --force "$notes"' EXIT
@@ -22,13 +36,6 @@ if ! grep -qx "## $tag" "$notes/release/CHANGELOG.md"; then
   git -C "$notes" commit -q -m "release/CHANGELOG.md: $tag" release/CHANGELOG.md
   git -C "$notes" push -q origin HEAD:main
 fi
-key=$(python3 -B "$repo/bench/remote/leapmeta-key.py" dir "$revision")
-source "$repo/bench/remote/lib.sh"
-# The shared data of TAG's Lean version.
-shared_series "$repo" "$revision"
-generation=$(shared_generation)
-[ -s "$GENERATIONS/$generation/deps/leap/$key/format" ] ||
-  { echo "release-tag.sh: shared data generation $generation has no toolchain set deps/leap/$key for $tag" >&2; exit 1; }
 tree=$HOME/scratch/release-$tag
 dist=$HOME/artifacts/leap-releases/$tag
 [ ! -e "$dist" ] || { echo "release-tag.sh: $dist exists" >&2; exit 1; }

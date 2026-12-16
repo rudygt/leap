@@ -226,13 +226,31 @@ impl<C: Core> Elab<C> {
         self.mentions_any(e, &[sorry])
     }
 
+    /// Lean's `abstractProof` (`postprocessType := pure`): infer the proof's type outside the exporting context,
+    /// beta/zeta-reduce it, and close it as an auxiliary theorem.
+    pub(crate) fn abstract_proof_plain(&mut self, proof: Expr, base: Name, cache: bool) -> R<Expr> {
+        let saved = self.exporting();
+        self.set_exporting(false);
+        let ty = self.m.infer(proof);
+        self.set_exporting(saved);
+        let ty = self.m.instantiate_mvars(ty?);
+        let ty = self.beta_reduce(ty);
+        let ty = self.zeta_reduce(ty);
+        let cache = cache && !self.has_sorry(proof);
+        self.mk_aux_theorem(ty, proof, base, cache)
+    }
+
     /// Lean's `abstractProof` with `postprocessType` the nested-proof visit.
     fn abstract_proof(&mut self, proof: Expr, base: Name, cache: bool, memo: &mut AnpMemo) -> R<Expr> {
-        let ty = self.m.infer(proof)?;
-        let ty = self.m.instantiate_mvars(ty);
+        let saved = self.exporting();
+        self.set_exporting(false);
+        let ty = self.m.infer(proof);
+        self.set_exporting(saved);
+        let ty = self.m.instantiate_mvars(ty?);
         let ty = self.beta_reduce(ty);
         let ty = self.zeta_reduce(ty);
         let ty = self.anp_visit(ty, base, cache, memo)?;
+        let cache = cache && !self.has_sorry(proof);
         self.mk_aux_theorem(ty, proof, base, cache)
     }
 
@@ -450,5 +468,63 @@ mod tests {
         let (_, args) = e.m.st_ref().app_args(r);
         assert_eq!(args[0], args[1]);
         assert_eq!(e.module_aux_lemmas.len(), 1);
+    }
+
+    /// `mk_value_type_closure` preserves a context's overridden binder info (`withExplicitToImplicit`),
+    /// so auxiliary proofs abstracted inside inductive constructors bind header parameters implicitly.
+    #[test]
+    fn closure_respects_context_overridden_binder_info() {
+        let mut e = Elab::new(Meta::new(Store::empty(), Env::new(vec![]), Default::default()));
+        let prop = e.m.st.prop();
+        let one = e.m.st.lv.of_nat(1);
+        let type0 = e.m.st.sort(one);
+        let a_ty = axiom(&mut e, "A", type0);
+        let p_ty = e.m.st.pi(Name::ANON, BI::Default, a_ty, prop);
+        let p = axiom(&mut e, "P", p_ty);
+        let b0 = e.m.st.bvar(0);
+        let pb0 = e.m.st.app(p, b0);
+        let mk_ty = e.m.st.pi(Name::ANON, BI::Default, a_ty, pb0);
+        let mk = axiom(&mut e, "mkP", mk_ty);
+
+        let x_name = e.m.n("ps");
+        let x = e.m.push_local(x_name, a_ty, None, BI::Default, false);
+        let proof = e.m.st.app(mk, x);
+        let ty = e.m.st.app(p, x);
+
+        let outer = e.m.lctx();
+        e.enter_explicit_to_implicit(&[x]);
+        let cl = e.mk_value_type_closure(ty, proof, true).unwrap();
+        e.m.set_lctx(outer);
+
+        match e.m.st_ref().get(cl.ty) {
+            E::Pi(n, bi, _, _) => {
+                assert_eq!(n, x_name);
+                assert_eq!(bi, BI::Implicit);
+            }
+            other => panic!("expected Pi with implicit binder, got {other:?}"),
+        }
+    }
+
+    /// `abstract_proof_plain` infers the proof's actual type (under `withoutExporting`), matching
+    /// Lean's `Meta.abstractProof` used by `fillHolesFromWhereFinally`.
+    #[test]
+    fn abstract_proof_plain_uses_inferred_type() {
+        let mut e = Elab::new(Meta::new(Store::empty(), Env::new(vec![]), Default::default()));
+        let prop = e.m.st.prop();
+        let unfolded = axiom(&mut e, "Unfolded", prop);
+        let folded_name = e.m.n("Folded");
+        e.m.env.push(Const {
+            name: folded_name,
+            lparams: vec![],
+            ty: prop,
+            kind: Kind::Def { value: unfolded, hints: crate::env::Hints::Regular(1), all: crate::env::Block::Alone, partial: false },
+            unsafe_: false,
+        });
+        let pf = axiom(&mut e, "pf", unfolded);
+        let base = e.m.n("D");
+        let call = e.abstract_proof_plain(pf, base, false).unwrap();
+        let aux_name = e.m.st_ref().const_name(call).expect("aux theorem const");
+        let aux = e.m.find(aux_name).expect("aux theorem added");
+        assert_eq!(aux.ty, unfolded);
     }
 }

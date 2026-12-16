@@ -22,6 +22,7 @@ open Aeneas Aeneas.Std Kernel Leap.EndStatement Leap.Statement Layered.Sim Layer
 
 abbrev ModuleTokenId := Nat
 abbrev FrozenId := Nat
+abbrev PoolId := Nat
 abbrev IoError := core.io.error.Error
 
 /-- A module argument at the Rust ABI boundary (`artifact/mod.rs:29-37`, `stateful-layer-m6.md`
@@ -54,6 +55,9 @@ inductive CallM6 where
       (secs : List (U32 × Model.Digest)) (tc : Model.Digest) (threads : NonZeroUsize)
   | freeze (iid : InputId)
   | thaw (fid : FrozenId) (threads : NonZeroUsize)
+  | checkerPool («name» : String)
+  | cloneCheckers (pid : PoolId)
+  | bindCheckers (iid : InputId) (pid : PoolId)
 
 /-- Return type of each M6 call. -/
 abbrev CallReturnM6 : CallM6 → Type
@@ -70,6 +74,9 @@ abbrev CallReturnM6 : CallM6 → Type
   | .loadBootstrapMappedRoot .. => core.result.Result InputId IoError
   | .freeze _ => core.result.Result FrozenId IoError
   | .thaw .. => InputId
+  | .checkerPool _ => PoolId
+  | .cloneCheckers _ => PoolId
+  | .bindCheckers .. => Unit
 
 structure EventM6 where
   call : CallM6
@@ -119,6 +126,8 @@ structure HostStateM6 where
   nextModToken : ModuleTokenId
   frozens : FrozenId → Option (alloc.sync.Arc snapshot.thaw.Frozen)
   nextFrozenId : FrozenId
+  pools : PoolId → Option parse.checkers.Checkers
+  nextPoolId : PoolId
   nextOwner : U64
   limits : ThreadLimits
 
@@ -131,6 +140,8 @@ def HostStateM6.empty : HostStateM6 where
   nextModToken := 0
   frozens := fun _ => none
   nextFrozenId := 0
+  pools := fun _ => none
+  nextPoolId := 0
   nextOwner := 0#u64
   limits := { maxRecDepth := none, cancel := false }
 
@@ -140,6 +151,7 @@ structure HostObsM6 where
   droppedTokens : List TokenId
   droppedModTokens : List ModuleTokenId
   droppedFrozens : List FrozenId
+  droppedPools : List PoolId
   limitsBefore : ThreadLimits
 
 def HostObsM6.apply (obs : HostObsM6) (st : HostStateM6) : HostStateM6 where
@@ -151,6 +163,8 @@ def HostObsM6.apply (obs : HostObsM6) (st : HostStateM6) : HostStateM6 where
   nextModToken := st.nextModToken
   frozens := fun f => if f ∈ obs.droppedFrozens then none else st.frozens f
   nextFrozenId := st.nextFrozenId
+  pools := fun p => if p ∈ obs.droppedPools then none else st.pools p
+  nextPoolId := st.nextPoolId
   nextOwner := st.nextOwner
   limits := obs.limitsBefore
 
@@ -184,6 +198,12 @@ def HostStateM6.dropModToken (st : HostStateM6) (cp : ModuleTokenId) : HostState
 def HostStateM6.allocFrozen (st : HostStateM6) (fr : alloc.sync.Arc snapshot.thaw.Frozen) :
     HostStateM6 :=
   { st with frozens := setFnM6 st.frozens st.nextFrozenId (some fr), nextFrozenId := st.nextFrozenId + 1 }
+
+def HostStateM6.allocPool (st : HostStateM6) (c : parse.checkers.Checkers) : HostStateM6 :=
+  { st with pools := setFnM6 st.pools st.nextPoolId (some c), nextPoolId := st.nextPoolId + 1 }
+
+def HostStateM6.dropPool (st : HostStateM6) (pid : PoolId) : HostStateM6 :=
+  { st with pools := setFnM6 st.pools pid none }
 
 /-- One atomic draw from `CHECKPOINTS` (`parse/transaction.rs:8-14`, `stateful-layer-m6.md` §4.1):
 returns `none` at `U64.max`, otherwise `some (c + 1)` and advances the counter. -/
@@ -272,18 +292,32 @@ def endStateM6 (p : List CallEventM6) : HostStateM6 :=
 /-- Rust aliasing discipline for concurrent overlapping M6 spans (`stateful-layer-m6.md` §4.1). -/
 def receiverAccessM6 : CallM6 → ReceiverAccess
   | .session c => receiverAccess c
-  | .newRoot _ | .loadBootstrapMapped .. | .loadBootstrapMappedRoot .. | .thaw .. => .none
+  | .newRoot _ | .loadBootstrapMapped .. | .loadBootstrapMappedRoot .. | .thaw ..
+  | .checkerPool _ | .cloneCheckers _ => .none
   | .writeBootstrap iid .. => .shared iid
   | .nameNativeModule iid .. | .enterRootView iid .. | .beginModuleArtifact iid _
   | .commitModuleArtifact iid .. | .rollbackModuleArtifact iid _ | .importModuleArtifact iid ..
-  | .freeze iid => .exclusive iid
+  | .freeze iid | .bindCheckers iid _ => .exclusive iid
+
+/-- Pool-handle borrow/move discipline for concurrent overlapping M6 spans (`stateful-layer-m6.md` §1). -/
+inductive PoolAccess where
+  | none
+  | shared (pid : PoolId)
+  | exclusive (pid : PoolId)
+  deriving DecidableEq
+
+def poolAccessM6 : CallM6 → PoolAccess
+  | .cloneCheckers pid => .shared pid
+  | .bindCheckers _ pid => .exclusive pid
+  | _ => .none
 
 def CallM6.targetInput : CallM6 → Option InputId
   | .session c => Leap.Statement.Call.targetInput c
-  | .newRoot _ | .loadBootstrapMapped .. | .loadBootstrapMappedRoot .. | .thaw .. => none
+  | .newRoot _ | .loadBootstrapMapped .. | .loadBootstrapMappedRoot .. | .thaw ..
+  | .checkerPool _ | .cloneCheckers _ => none
   | .nameNativeModule iid .. | .enterRootView iid .. | .beginModuleArtifact iid _
   | .commitModuleArtifact iid .. | .rollbackModuleArtifact iid _ | .importModuleArtifact iid ..
-  | .writeBootstrap iid .. | .freeze iid => some iid
+  | .writeBootstrap iid .. | .freeze iid | .bindCheckers iid _ => some iid
 
 def EventM6.input? (ev : EventM6) : Option InputId :=
   match ev.call, ev.ret with

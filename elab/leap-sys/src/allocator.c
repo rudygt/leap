@@ -7,22 +7,10 @@ void leap_configure_build_allocator(void) {
 }
 
 void leap_allocator_after_fork(void) {
-    mi_arena_id_t arena = 0;
-    mi_heap_t* h = NULL;
-    static const size_t sizes[] = {
-        8ULL * 1024 * 1024 * 1024,
-        4ULL * 1024 * 1024 * 1024,
-        1ULL * 1024 * 1024 * 1024,
-    };
-    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
-        if (mi_reserve_os_memory_ex(sizes[i], false, false, true, &arena) == 0) {
-            h = mi_heap_new_in_arena(arena);
-            if (h != NULL) break;
-        }
-    }
-    if (h == NULL) {
-        h = mi_heap_new();
-    }
+    // A fresh heap owns its pages independently of the parent. Let mimalloc
+    // acquire arenas as it grows: a heap bound to an exclusive arena cannot
+    // satisfy a request outside that arena even when the OS has free memory.
+    mi_heap_t* h = mi_heap_new();
     if (h != NULL) {
         mi_theap_t* t = mi_heap_theap(h);
         if (t != NULL) {

@@ -1597,7 +1597,21 @@ theorem ResidentsHolderNormal.of_siteEffect {p : Nat} {owner : Activation p} {tl
     exact residentsHolderNormal_of_stdMutexes_eq (by rw [ht]) hs
   | mutexNew m =>
     cases m with
-    | idle | staging =>
+    | idle =>
+      intro k id cell own onE hent hhold
+      rcases heff.1 with ⟨_, ht⟩ | ⟨_, ht⟩
+      · have hm := congrArg CellState.stdMutexes ht; dsimp only at hm
+        rw [hm] at hent
+        split at hent
+        · exact hs k id cell own onE hent hhold
+        · rw [StdMutexState.set_entries_ne (.inl (by intro h; cases h))] at hent
+          exact hs k id cell own onE hent hhold
+      · have hm := congrArg CellState.stdMutexes ht; dsimp only at hm
+        rw [hm] at hent
+        dsimp only [StdMutexState.allocPrivateIdle] at hent
+        rw [StdMutexState.set_entries_ne (.inl (by intro h; cases h))] at hent
+        exact hs k id cell own onE hent hhold
+    | staging =>
       have hm := congrArg CellState.stdMutexes heff.2.1; dsimp only at hm
       intro k id cell own onE hent hhold
       rw [hm] at hent

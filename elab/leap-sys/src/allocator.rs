@@ -1,4 +1,4 @@
-//! Mimalloc tuning, post-fork arena isolation, and page collection.
+//! Mimalloc tuning, post-fork heap isolation, and page collection.
 
 // SAFETY: `leap_configure_build_allocator`, `leap_allocator_after_fork`, `mi_collect`, `leap_profile_after_fork`
 // and `leap_profile_flush` take no pointers and are defined by `allocator.c`, `libmimalloc-sys` and `profile.c`.
@@ -27,7 +27,7 @@ pub fn configure_build_allocator() {
     leap_configure_build_allocator();
 }
 
-/// Switch a forked child's default mimalloc heap to a fresh arena so post-fork allocations do not CoW-dirty
+/// Switch a forked child's default mimalloc heap to a fresh heap so post-fork allocations do not CoW-dirty
 /// inherited slabs.
 pub fn after_fork() {
     leap_allocator_after_fork();

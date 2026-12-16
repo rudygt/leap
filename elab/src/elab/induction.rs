@@ -502,7 +502,8 @@ impl<C: Core> Elab<C> {
         }
         let target = self.goal_type(g);
         let h = self.m.st().fvar(h);
-        let rev = if symm { h } else { self.mk_eq_symm(h)? };
+        let h = if symm { self.mk_eq_symm(h)? } else { h };
+        let rev = self.mk_eq_symm(h)?;
         let E::App(size, _) = self.m.st_ref().get(a) else { unreachable!("sizeOf application") };
         let eq = self.mk_congr_arg(size, rev)?;
         let lt_self = self.mk_app_m("Nat.lt_of_lt_of_eq", &[hlt, eq])?;

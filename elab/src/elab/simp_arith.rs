@@ -519,13 +519,6 @@ impl<C: Core> Elab<C> {
         self.m.st().nat_lit(k)
     }
 
-    fn coeff_nat(&mut self, k: &Coeff) -> Expr {
-        match k {
-            Coeff::Small(n) => self.raw_nat(*n),
-            Coeff::Big(n) => self.m.mk_nat_big(n.clone()),
-        }
-    }
-
     fn coeff_nat_lit(&mut self, k: &Coeff) -> Expr {
         match k {
             Coeff::Small(n) => self.mk_nat_lit_pub(*n),
@@ -542,11 +535,11 @@ impl<C: Core> Elab<C> {
     fn lexpr_to_expr(&mut self, e: &LExpr) -> Expr {
         match e {
             LExpr::Num(v) => {
-                let v = self.coeff_nat(v);
+                let v = self.coeff_nat_lit(v);
                 self.mk_const_app("Nat.Internal.Linear.Expr.num", &[], &[v])
             }
             LExpr::Var(i) => {
-                let i = self.raw_nat(*i);
+                let i = self.mk_nat_lit(*i);
                 self.mk_const_app("Nat.Internal.Linear.Expr.var", &[], &[i])
             }
             LExpr::Add(a, b) => {
@@ -554,11 +547,11 @@ impl<C: Core> Elab<C> {
                 self.mk_const_app("Nat.Internal.Linear.Expr.add", &[], &[a, b])
             }
             LExpr::MulL(k, a) => {
-                let (k, a) = (self.coeff_nat(k), self.lexpr_to_expr(a));
+                let (k, a) = (self.coeff_nat_lit(k), self.lexpr_to_expr(a));
                 self.mk_const_app("Nat.Internal.Linear.Expr.mulL", &[], &[k, a])
             }
             LExpr::MulR(a, k) => {
-                let (a, k) = (self.lexpr_to_expr(a), self.coeff_nat(k));
+                let (a, k) = (self.lexpr_to_expr(a), self.coeff_nat_lit(k));
                 self.mk_const_app("Nat.Internal.Linear.Expr.mulR", &[], &[a, k])
             }
         }
@@ -1513,5 +1506,37 @@ impl<C: Core> Elab<C> {
         let eq = self.mk_int_eq(lhs, rhs);
         let h = self.mk_const_app("id", &[crate::level::LevelStore::ZERO], &[eq, h]);
         Ok(Some((rhs, h)))
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::env::{Env, Store};
+    use crate::meta::Meta;
+
+    #[test]
+    fn nat_linear_expr_uses_of_nat_literals() {
+        let mut e = Elab::new(Meta::new(Store::empty(), Env::new(vec![]), Default::default()));
+        let zero = e.mk_nat_lit(0);
+        let two = e.mk_nat_lit(2);
+        let three = e.mk_nat_lit(3);
+
+        let v = e.lexpr_to_expr(&LExpr::Var(0));
+        let expected_v = e.mk_const_app("Nat.Internal.Linear.Expr.var", &[], &[zero]);
+        assert_eq!(v, expected_v);
+
+        let n = e.lexpr_to_expr(&LExpr::Num(Coeff::Small(2)));
+        let expected_n = e.mk_const_app("Nat.Internal.Linear.Expr.num", &[], &[two]);
+        assert_eq!(n, expected_n);
+
+        let ml = e.lexpr_to_expr(&LExpr::MulL(Coeff::Small(3), Box::new(LExpr::Var(0))));
+        let expected_ml = e.mk_const_app("Nat.Internal.Linear.Expr.mulL", &[], &[three, expected_v]);
+        assert_eq!(ml, expected_ml);
+
+        let mr = e.lexpr_to_expr(&LExpr::MulR(Box::new(LExpr::Var(0)), Coeff::Small(3)));
+        let expected_mr = e.mk_const_app("Nat.Internal.Linear.Expr.mulR", &[], &[expected_v, three]);
+        assert_eq!(mr, expected_mr);
     }
 }

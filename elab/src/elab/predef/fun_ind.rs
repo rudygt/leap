@@ -56,6 +56,71 @@ impl<C: Core> Elab<C> {
         }).collect()
     }
 
+    /// Install `rec_eqn_infos` for a stand-in module's well-founded and structurally recursive definitions so
+    /// [`Self::recursion_json`] persists them into the stand-in artifact and downstream modules can realize
+    /// `.induct` / `.mutual_induct` principles. Returns previous entries for transactional rollback.
+    pub fn install_stand_in_recursion(
+        &mut self,
+        wf: &[(Name, crate::env::WfEqnInfo)],
+        wf_packers: &[(Name, Vec<Vec<Name>>)],
+        structural: &[(Name, crate::env::StructuralEqnInfo)],
+    ) -> Vec<(Name, Option<std::rc::Rc<RecEqnInfo>>)> {
+        let to_perms = |num_fixed: u32, perms: &[Vec<Option<u32>>], rev_deps: &[Vec<Vec<u32>>]| FixedParamPerms {
+            num_fixed: num_fixed as usize,
+            perms: perms.iter().map(|p| p.iter().map(|x| x.map(|k| k as usize)).collect()).collect(),
+            rev_deps: rev_deps.iter().map(|ds| ds.iter().map(|d| d.iter().map(|&k| k as usize).collect()).collect()).collect(),
+        };
+        let mut prev = Vec::new();
+        let packer_map: rustc_hash::FxHashMap<Name, &Vec<Vec<Name>>> = wf_packers.iter().map(|(n, p)| (*n, p)).collect();
+        let mut seen_wf = rustc_hash::FxHashSet::default();
+        for (n, w) in wf {
+            if !seen_wf.insert(*n) {
+                continue;
+            }
+            let Some(&var_namess) = packer_map.get(n) else {
+                continue;
+            };
+            let info = std::rc::Rc::new(RecEqnInfo::Wf {
+                decl_names: w.decl_names.clone(),
+                non_rec: w.non_rec,
+                ap: ArgsPacker { var_namess: var_namess.clone() },
+                perms: to_perms(w.num_fixed, &w.perms, &w.rev_deps),
+            });
+            for &dn in &w.decl_names {
+                seen_wf.insert(dn);
+                prev.push((dn, self.rec_eqn_infos.insert(dn, info.clone())));
+            }
+        }
+        let struct_pos: rustc_hash::FxHashMap<Name, usize> = structural.iter().map(|(n, s)| (*n, s.rec_arg_pos as usize)).collect();
+        let mut seen_struct = rustc_hash::FxHashSet::default();
+        for (n, s) in structural {
+            if !seen_struct.insert(*n) {
+                continue;
+            }
+            let rec_arg_pos = s.decl_names.iter().map(|dn| struct_pos.get(dn).copied().unwrap_or(s.rec_arg_pos as usize)).collect();
+            let info = std::rc::Rc::new(RecEqnInfo::Structural {
+                decl_names: s.decl_names.clone(),
+                rec_arg_pos,
+                perms: to_perms(s.num_fixed, &s.perms, &s.rev_deps),
+            });
+            for &dn in &s.decl_names {
+                seen_struct.insert(dn);
+                prev.push((dn, self.rec_eqn_infos.insert(dn, info.clone())));
+            }
+        }
+        prev
+    }
+
+    /// Roll back [`Self::install_stand_in_recursion`] on a retryable stand-in failure.
+    pub fn rollback_stand_in_recursion(&mut self, prev: Vec<(Name, Option<std::rc::Rc<RecEqnInfo>>)>) {
+        for (n, old) in prev.into_iter().rev() {
+            match old {
+                Some(info) => { self.rec_eqn_infos.insert(n, info); }
+                None => { self.rec_eqn_infos.remove(&n); }
+            }
+        }
+    }
+
     /// Install the recursion metadata [`Self::recursion_json`] recorded under each function of its clique.
     pub fn restore_recursion(&mut self, cliques: &serde_json::Value) {
         fn parse<T: serde::de::DeserializeOwned>(v: &serde_json::Value) -> T { serde_json::from_value(v.clone()).expect("recursion metadata") }

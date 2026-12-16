@@ -80,6 +80,7 @@ def fineOp : (k : cutSignature.Site) → cutSignature.Arg k → Body Generated.s
   | .arcStrongCount .flatArtifact, a => Leap.Host.Generated.Body.TwinLower.arcStrongCount_flatArtifact a
   | .arcStrongCount .flatCopies, a => Leap.Host.Generated.Body.TwinLower.arcStrongCount_flatCopies a
   | .arcPtrEqImage, (a, b) => Leap.Host.Generated.Body.TwinLower.arcPtrEqImage a b
+  | .idleMutexNew, v => Leap.Host.Generated.Body.TwinLower.idleMutexNew v
   | .pagesNew .ArrayU322, (img, len) => Leap.Host.Generated.Body.TwinLower.pagesNew_ArrayU322 img len
   | .pagesNew .PairArcStrU32, (img, len) => Leap.Host.Generated.Body.TwinLower.pagesNew_PairArcStrU32 img len
   | .pagesNew .PairNameKeyU32, (img, len) => Leap.Host.Generated.Body.TwinLower.pagesNew_PairNameKeyU32 img len
@@ -291,6 +292,7 @@ theorem fineOp.recovers : (k : cutSignature.Site) → (a : cutSignature.Arg k) �
   | .arcStrongCount .flatArtifact, a => Leap.Host.Generated.Body.TwinLower.arcStrongCount_flatArtifact.recovers a
   | .arcStrongCount .flatCopies, a => Leap.Host.Generated.Body.TwinLower.arcStrongCount_flatCopies.recovers a
   | .arcPtrEqImage, (a, b) => Leap.Host.Generated.Body.TwinLower.arcPtrEqImage.recovers a b
+  | .idleMutexNew, v => Leap.Host.Generated.Body.TwinLower.idleMutexNew.recovers v
   | .pagesNew .ArrayU322, (img, len) => Leap.Host.Generated.Body.TwinLower.pagesNew_ArrayU322.recovers img len
   | .pagesNew .PairArcStrU32, (img, len) => Leap.Host.Generated.Body.TwinLower.pagesNew_PairArcStrU32.recovers img len
   | .pagesNew .PairNameKeyU32, (img, len) => Leap.Host.Generated.Body.TwinLower.pagesNew_PairNameKeyU32.recovers img len

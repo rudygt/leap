@@ -39,7 +39,7 @@ def statelessPureSite : PureSite → Bool
   | .arcGetMut _ | .arcStrongCount _ | .arcPtrEqImage
   | .pagesNew _ | .pagesGet _ | .pagesTrim _ | .pagesShare _ | .pagesRenewed _
   | .pagesBytes _ | .pagesIsShared _
-  | .limitsDeclaring | .cancelNever | .cancelPoll => true
+  | .limitsDeclaring | .cancelNever | .cancelPoll | .idleMutexNew => true
   | .nextCheckpoint | .checkersRun | .handleWait | .catchWorker _
   | .stagedCreate | .bufWriteAll | .bufStreamPosition | .bufSeek | .bufFlush
   | .bufIntoInner | .fileSyncAll | .fsRename | .fsRemoveFile => false
@@ -986,6 +986,74 @@ private theorem writer_u64s_sim {own : Option InputId} {σ σ_end : ReplyState}
   rw [hsl, Std.bind_ok]
   exact hbuf hcap
 
+private theorem writer_finish_loop0_byteBuf_ok
+    {w0 : flat.writer.Writer (alloc.io.buffered.bufwriter.BufWriter std.fs.File)}
+    {cnt : Usize} {src0 src1 : U64}
+    {s0 : Sink} (hcap0 : s0.pos ≤ U64.max)
+    {val : U64} (hvalPos : val.val = s0.pos)
+    (hle : ¬ w0.current ≤ flat.SECTIONS)
+    {imax : U64} (himax : lift (IScalar.hcast .U64 core.num.Isize.MAX) = .ok imax)
+    (hgt : ¬ val > imax)
+    {i1 : U64} {i2 : Usize} {sm : Slice U8} {hd1 : alloc.vec.Vec U8}
+    {av : Array U8 8#usize} {s1 : Slice U8} {hd2 : alloc.vec.Vec U8}
+    {s2 : Slice U8} {hd3 : alloc.vec.Vec U8} {i3 i6 i7 : U64}
+    {it : core.array.iter.IntoIter U64 6#usize} {hd4 : alloc.vec.Vec U8}
+    {off : U64} {ii : core.array.iter.IntoIter U64 20#usize}
+    {it1 : core.iter.adapters.enumerate.Enumerate (core.array.iter.IntoIter U64 20#usize)}
+    {hd5 : alloc.vec.Vec U8}
+    (hi1 : flat.HEADER = .ok i1)
+    (hi2 : lift (UScalar.cast .Usize i1) = .ok i2)
+    (hsm : lift (Array.to_slice flat.MAGIC) = .ok sm)
+    (hhd1 : alloc.vec.Vec.extend_from_slice core.clone.CloneU8
+      (alloc.vec.Vec.with_capacity U8 i2) sm = .ok hd1)
+    (hav : lift (core.num.U64.to_le_bytes flat.VERSION) = .ok av)
+    (hs1 : lift (Array.to_slice av) = .ok s1)
+    (hhd2 : alloc.vec.Vec.extend_from_slice core.clone.CloneU8 hd1 s1 = .ok hd2)
+    (hs2 : lift (Array.to_slice flat.HASH) = .ok s2)
+    (hhd3 : alloc.vec.Vec.extend_from_slice core.clone.CloneU8 hd2 s2 = .ok hd3)
+    (hi3 : flat.fingerprint = .ok i3)
+    (hi6 : lift (UScalar.cast .U64 cnt) = .ok i6)
+    (hi7 : lift (UScalar.cast .U64 flat.SECTIONS) = .ok i7)
+    (hit : Array.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter
+      (Array.make 6#usize (i3 :: src0 :: src1 :: i6 :: i7 :: val :: [])) = .ok it)
+    (hhd4 : flat.writer.Writer.finish_loop0_loop0 it hd3 = .ok hd4)
+    (hoff : flat.HEADER = .ok off)
+    (hii : Array.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter w0.lens = .ok ii)
+    (hit1 : core.iter.traits.iterator.Iterator.enumerate.trait_default
+      (core.array.iter.IntoIter.Insts.CoreIterTraitsIteratorIterator U64 20#usize) ii = .ok it1)
+    (hhd5 : flat.writer.Writer.finish_loop0_loop1 it1 hd4 off = .ok hd5) :
+    flat.writer.Writer.finish_loop0 (ByteBuf.writeInst defaultIoErr) (ByteBuf.seekInst defaultIoErr)
+      (writerOfSink w0 s0) cnt (src0, src1) =
+    .ok (.Ok (byteBufOfSink { { s0 with pos := 0 }.write (alloc.vec.Vec.deref hd5).val with pos := val.val })) := by
+  have hvalEq : (⟨BitVec.ofNat 64 s0.pos⟩ : U64) = val :=
+    UScalar.eq_of_val_eq ((u64_ofNat_eq hcap0).trans hvalPos.symm)
+  have hhd5Len : ({ s0 with pos := 0 } : Sink).pos + (alloc.vec.Vec.deref hd5).val.length ≤ U64.max := by
+    simp only [Nat.zero_add]
+    exact Nat.le_trans (alloc.vec.Vec.deref hd5).property usize_max_le_u64_max
+  have hsp := byteBuf_stream_position defaultIoErr s0 hcap0
+  rw [hvalEq] at hsp
+  have hsk0 := byteBuf_seek_start defaultIoErr s0 0#u64
+  have hwr := byteBuf_write_all defaultIoErr { s0 with pos := 0 } (alloc.vec.Vec.deref hd5) hhd5Len
+  have hsk1 := byteBuf_seek_start defaultIoErr ({ s0 with pos := 0 }.write (alloc.vec.Vec.deref hd5).val) val
+  have hfl := byteBuf_flush defaultIoErr { { s0 with pos := 0 }.write (alloc.vec.Vec.deref hd5).val with pos := val.val }
+  have hoffEq : off = i1 := Result.ok_injective (hoff.symm.trans hi1)
+  rw [hoffEq] at hhd5
+  have h0v : (0#u64).val = 0 := rfl
+  rw [flat.writer.Writer.finish_loop0]
+  simp only [writerOfSink, hle, ↓reduceIte]
+  rw [hsp]
+  simp only [Std.bind_ok, Std.uncurry, himax, hgt, ↓reduceIte, hi1, hi2, hsm,
+    hhd1, hav, hs1, hhd2, hs2, hhd3, hi3, hi6, hi7, hit, hhd4, hii,
+    hit1, hhd5]
+  rw [hsk0]
+  simp only [Std.bind_ok, Std.uncurry, h0v]
+  rw [hwr]
+  simp only [Std.bind_ok, Std.uncurry]
+  rw [hsk1]
+  simp only [Std.bind_ok, Std.uncurry]
+  rw [hfl]
+  simp only [Std.bind_ok, Std.uncurry]
+
 private theorem writer_finish_loop0_sim {own : Option InputId}
     {w : flat.writer.Writer (alloc.io.buffered.bufwriter.BufWriter std.fs.File)}
     {count : Usize} {source : U64 × U64}
@@ -1148,35 +1216,9 @@ private theorem writer_finish_loop0_sim {own : Option InputId}
                           refine ⟨_, hrel5, fun bw' hbw' => ?_⟩
                           cases hbw'
                           refine ⟨_, hs4b, hcap0, ?_⟩
-                          have hvalEq : (⟨BitVec.ofNat 64 s0.pos⟩ : U64) = val :=
-                            UScalar.eq_of_val_eq ((u64_ofNat_eq hcap0).trans hvalPos.symm)
-                          have hhd5Len : ({ s0 with pos := 0 } : Sink).pos + (alloc.vec.Vec.deref hd5).val.length ≤ U64.max := by
-                            simp only [Nat.zero_add]
-                            exact Nat.le_trans (alloc.vec.Vec.deref hd5).property usize_max_le_u64_max
-                          have hsp := byteBuf_stream_position defaultIoErr s0 hcap0
-                          rw [hvalEq] at hsp
-                          have hsk0 := byteBuf_seek_start defaultIoErr s0 0#u64
-                          have hwr := byteBuf_write_all defaultIoErr { s0 with pos := 0 } (alloc.vec.Vec.deref hd5) hhd5Len
-                          have hsk1 := byteBuf_seek_start defaultIoErr ({ s0 with pos := 0 }.write (alloc.vec.Vec.deref hd5).val) val
-                          have hfl := byteBuf_flush defaultIoErr { { s0 with pos := 0 }.write (alloc.vec.Vec.deref hd5).val with pos := val.val }
-                          have hoffEq : off = i1 := Result.ok_injective (hoff.symm.trans hi1)
-                          rw [hoffEq] at hhd5
-                          have h0v : (0#u64).val = 0 := rfl
                           rcases p with ⟨w0, cnt, src0, src1⟩
-                          rw [flat.writer.Writer.finish_loop0]
-                          simp only [writerOfSink, hle, ↓reduceIte]
-                          rw [hsp]
-                          simp only [Std.bind_ok, Std.uncurry, himax, hgt, ↓reduceIte, hi1, hi2, hsm,
-                            hhd1, hav, hs1, hhd2, hs2, hhd3, hi3, hi6, hi7, hit, hhd4, hii,
-                            hit1, hhd5]
-                          rw [hsk0]
-                          simp only [Std.bind_ok, Std.uncurry, h0v]
-                          rw [hwr]
-                          simp only [Std.bind_ok, Std.uncurry]
-                          rw [hsk1]
-                          simp only [Std.bind_ok, Std.uncurry]
-                          rw [hfl]
-                          simp only [Std.bind_ok, Std.uncurry]
+                          exact writer_finish_loop0_byteBuf_ok hcap0 hvalPos hle himax hgt
+                            hi1 hi2 hsm hhd1 hav hs1 hhd2 hs2 hhd3 hi3 hi6 hi7 hit hhd4 hoff hii hit1 hhd5
                       · cases hstep3
                 · cases hstep1
           · cases hstep0)

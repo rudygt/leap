@@ -15,105 +15,6 @@ open Aeneas Aeneas.Std Result Kernel Leap.Refinement.Fixpoint
 open Leap.Host Leap.Host.Occurrence Leap.Host.PureRun Leap.Statement Leap.EndStatement
 open Leap.Refinement.Terms Leap.Host.Accessors Layered.Stateful
 
-private theorem scope_backend.Storage.find_hinted_loop0_src
-    {next : Option U32} {s : scope_backend.Storage} {hash : U64} {includeBase leaf : Bool}
-    {node : expr_ast.Node} {o : Option InputId} {q rest : Cursor pureSignature} {out : Option U32}
-    (wf : TermStoreWF s)
-    (previous : (alloc.sync.Arc.deref s.hints.previous.base).flat = none)
-    (legal : AllReplies (LegalReply pureSessionProgram.closures o) q)
-    (run : (Twin.Body.Kernel.scope_backend.Storage.find_hinted_loop0 next s hash includeBase node leaf).eval
-      (Twin.Body.Kernel.scope_backend.Storage.find_hinted_loop0 next s hash includeBase node leaf).entry q =
-        Result.ok (out, rest)) :
-    scope_backend.Storage.find_hinted_loop0 next s hash includeBase node leaf = Result.ok out := by
-  rw [Twin.Body.Kernel.scope_backend.Storage.find_hinted_loop0.eq_body] at run
-  let spec : (i : Unit) → (Option U32 × scope_backend.Storage × U64 × Bool × expr_ast.Node × Bool) →
-      Cursor pureSignature → Option U32 → Cursor pureSignature → Prop :=
-    fun _ p q out _ =>
-      TermStoreWF p.2.1 →
-      (alloc.sync.Arc.deref p.2.1.hints.previous.base).flat = none →
-      AllReplies (LegalReply pureSessionProgram.closures o) q →
-      scope_backend.Storage.find_hinted_loop0 p.1 p.2.1 p.2.2.1 p.2.2.2.1 p.2.2.2.2.1 p.2.2.2.2.2 =
-        Result.ok out
-  refine Body.mutual_spec (spec := spec) _ ?_ () (next, s, hash, includeBase, node, leaf) q out rest run
-    wf previous legal
-  intro _ ⟨next', s', hash', hInclude', node', leaf'⟩ callCore ih q' out' rest' run' wf' previous' legal'
-  dsimp only at run' wf' previous' ⊢
-  rw [scope_backend.Storage.find_hinted_loop0.eq_def]
-  cases next' with
-  | none =>
-    cases hInclude' with
-    | false =>
-      dsimp only at run' ⊢
-      exact (MBody.evalWith_lift_ok run').1
-    | true =>
-      dsimp only at run' ⊢
-      obtain ⟨entry, read, run'⟩ := bind_lift_ok run'
-      rw [read, bind_ok]
-      cases entry with
-      | none => exact (MBody.evalWith_lift_ok run').1
-      | some val =>
-        dsimp only at run' ⊢
-        obtain ⟨index, deref, run'⟩ := bind_lift_ok run'
-        obtain ⟨iter, candidates, run'⟩ := bind_lift_ok run'
-        obtain ⟨found, _, search, run'⟩ := bind_body_ok run'
-        have source := scope_backend.Storage.find_hinted_loop0_loop0_src
-          wf'.packed wf'.extra wf'.level_args wf'.nats wf'.strs legal' search
-        simp only [↓reduceIte, deref, candidates, source, bind_ok]
-        exact (MBody.evalWith_lift_ok run').1
-  | some id =>
-    dsimp only at run' ⊢
-    obtain ⟨matched, midMatch, check, run'⟩ := bind_body_ok run'
-    rw [scope_backend.Storage.matches_hint_src wf'.packed wf'.extra wf'.level_args
-      wf'.nats wf'.strs legal' check, bind_ok]
-    by_cases found : matched = true
-    · rw [ite_eq_left found]
-      exact (MBody.evalWith_lift_ok ((evalWith_dite_pos found).symm.trans run')).1
-    · rw [ite_eq_right found]
-      replace run' := (evalWith_dite_neg found).symm.trans run'
-      obtain ⟨_, preMatch⟩ := body_prefix _ _ check
-      have legalMatch := allReplies_suffix (preMatch ▸ legal')
-      obtain ⟨nextId, midNext, get, run'⟩ := bind_body_ok run'
-      rw [verified_interner.Interner.get_U32_src (fun _ flat => by rw [previous'] at flat; cases flat)
-        legalMatch get, bind_ok]
-      obtain ⟨_, preNext⟩ := body_prefix _ _ get
-      exact ih () (nextId, s', hash', hInclude', node', leaf') _ _ _
-        (MBody.evalWith_call_ok run') wf' previous' (allReplies_suffix (preNext ▸ legalMatch))
-
-private theorem scope_backend.Storage.find_hinted_src
-    {s : scope_backend.Storage} {hash : U64} {includeBase leaf : Bool}
-    {node : expr_ast.Node} {o : Option InputId} {q rest : Cursor pureSignature} {out : Option U32}
-    (wf : TermStoreWF s)
-    (heads : (alloc.sync.Arc.deref s.hints.heads.base).flat = none)
-    (previous : (alloc.sync.Arc.deref s.hints.previous.base).flat = none)
-    (legal : AllReplies (LegalReply pureSessionProgram.closures o) q)
-    (run : (Twin.Body.Kernel.scope_backend.Storage.find_hinted s hash includeBase node leaf).eval
-      (Twin.Body.Kernel.scope_backend.Storage.find_hinted s hash includeBase node leaf).entry q =
-        Result.ok (out, rest)) :
-    s.find_hinted hash includeBase node leaf = Result.ok out := by
-  rw [Twin.Body.Kernel.scope_backend.Storage.find_hinted.eq_body] at run
-  rw [scope_backend.Storage.find_hinted.eq_def]
-  obtain ⟨tag, cast, run⟩ := body_bind_lift_ok run
-  rw [cast, bind_ok]
-  obtain ⟨next, mid, get, run⟩ := body_bind_ok run
-  have source :
-      (if includeBase then
-        verified_interner.Interner.get U32.Insts.CoreHashHash core.cmp.EqU32
-          U32.Insts.Leap_kernelStorageStableHash core.clone.CloneU32
-          PairU32U32.Insts.Leap_kernelStoragePageRecord s.hints.heads tag
-      else
-        verified_interner.Interner.get_local U32.Insts.CoreHashHash core.cmp.EqU32
-          U32.Insts.Leap_kernelStorageStableHash core.clone.CloneU32 s.hints.heads tag) = Result.ok next := by
-    by_cases hInclude : includeBase = true
-    · rw [ite_eq_left hInclude]
-      exact verified_interner.Interner.get_U32_src (fun _ flat => by rw [heads] at flat; cases flat)
-        legal ((body_dite_pos hInclude).symm.trans get)
-    · rw [ite_eq_right hInclude]
-      exact (body_lift_ok ((body_dite_neg hInclude).symm.trans get)).1
-  rw [source, bind_ok]
-  obtain ⟨_, pre⟩ := body_prefix _ _ get
-  exact scope_backend.Storage.find_hinted_loop0_src wf previous
-    (allReplies_suffix (pre ▸ legal)) run
-
 set_option hygiene false in
 local macro "nodeInsert " bases:term : tactic => `(tactic| (
   dsimp only [Aeneas.Std.uncurry_apply_pair] at run ⊢
@@ -147,7 +48,7 @@ local macro "prepareNodeLookup" : tactic => `(tactic| (
     obtain ⟨_, includeRun, search⟩ := body_bind_lift_ok search
     rw [includeRun, bind_ok]
     obtain ⟨_, _, find, search⟩ := body_bind_ok search
-    rw [scope_backend.Storage.find_hinted_src wf bases.1 bases.2 legal find, bind_ok]
+    rw [scope_backend.Storage.find_hinted_src wf.packed wf.extra wf.level_args wf.nats wf.strs legal find, bind_ok]
     exact (body_lift_ok search).1
   obtain ⟨_, preLookup⟩ := body_prefix _ _ search
   replace legal := allReplies_suffix (preLookup ▸ legal)
@@ -471,8 +372,7 @@ private theorem intern_bound_loop_src {s : scope_backend.Storage} {next : Option
     | inr _ => exact (MBody.evalWith_lift_ok run).1
     | inl _ =>
       obtain ⟨_, _, previous, run⟩ := bind_body_ok run
-      rw [verified_interner.Interner.get_U32_src (fun _ flat => by rw [bases.2] at flat; cases flat)
-        legal previous, bind_ok]
+      rw [verified_interner.Interner.get_U32_src legal previous, bind_ok]
       obtain ⟨_, pre⟩ := body_prefix _ _ previous
       replace legal := allReplies_suffix (pre ▸ legal)
       obtain ⟨next, copied, run⟩ := bind_lift_ok run
@@ -566,8 +466,7 @@ private theorem scope_backend.Storage.intern_bound_src {s : scope_backend.Storag
     obtain ⟨_, lifted, run⟩ := body_bind_lift_ok run
     rw [lifted, bind_ok]
   obtain ⟨_, _, heads, run⟩ := body_bind_ok run
-  rw [verified_interner.Interner.get_U32_src (fun _ flat => by rw [bases.1] at flat; cases flat)
-    legal heads, bind_ok]
+  rw [verified_interner.Interner.get_U32_src legal heads, bind_ok]
   obtain ⟨_, pre⟩ := body_prefix _ _ heads
   replace legal := allReplies_suffix (pre ▸ legal)
   obtain ⟨_, copied, run⟩ := body_bind_lift_ok run
@@ -652,8 +551,7 @@ private theorem intern_binary_loop_src {s : scope_backend.Storage} {kind : scope
       exact (MBody.evalWith_lift_ok finish).1
     | inl _ =>
       obtain ⟨_, _, prev, work⟩ := bind_body_ok work
-      rw [verified_interner.Interner.get_U32_src (fun _ flat => by rw [bases.2] at flat; cases flat)
-        legal prev, bind_ok]
+      rw [verified_interner.Interner.get_U32_src legal prev, bind_ok]
       obtain ⟨_, pre⟩ := body_prefix _ _ prev
       replace legal := allReplies_suffix (pre ▸ legal)
       obtain ⟨eq, rfl⟩ := MBody.evalWith_lift_ok work
@@ -827,7 +725,7 @@ private theorem scope_backend.Storage.intern_binary_src {s : scope_backend.Stora
     by_cases included : inc = true
     · replace heads := (body_dite_pos included).symm.trans heads
       obtain ⟨_, _, entry, heads⟩ := body_bind_ok heads
-      have eq := verified_interner.Interner.get_U32_src (fun _ flat => by rw [bases.1] at flat; cases flat) legal entry
+      have eq := verified_interner.Interner.get_U32_src legal entry
       rw [ite_eq_left included, eq, bind_ok]
       exact (body_lift_ok heads).1
     · rw [ite_eq_right included]

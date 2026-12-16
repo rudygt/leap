@@ -2,6 +2,8 @@
 
 An elaborator for Lean 4 in Rust, part of [a Lean stack in Rust](../ideas/rust-stack.md). It builds whole files of Lean projects from their source ([file builds](../bench/file-build.md)), and leap-kernel checks the results.
 
+When changing kernel calls, worker sessions or artifact replay, see [Calling the kernel from the elaborator](KERNEL-CALLERS.md).
+
 ```sh
 cargo build --release && ./target/release/leap-elab build-env MODULES META ENV_DIR   # environment snapshot from the modules' binary exports and the elaboration data (reusing ENV_DIR's snapshot up to the first changed module)
 ./target/release/leap-elab build-meta META ENV_DIR             # replace a snapshot's elaboration data (after META changes)

@@ -27,6 +27,8 @@ structure SimpleStateM6 where
   nextModToken : ModuleTokenId
   frozens : FrozenId → Option (alloc.sync.Arc snapshot.thaw.Frozen)
   nextFrozenId : FrozenId
+  pools : PoolId → Option parse.checkers.Checkers
+  nextPoolId : PoolId
 
 def SimpleStateM6.empty : SimpleStateM6 where
   inputs := fun _ => none
@@ -37,6 +39,8 @@ def SimpleStateM6.empty : SimpleStateM6 where
   nextModToken := 0
   frozens := fun _ => none
   nextFrozenId := 0
+  pools := fun _ => none
+  nextPoolId := 0
 
 /-- Between consecutive calls, the caller may drop any subset of its live handles. A frozen handle keeps the
 identity of the `freeze` that returned it: every clone of it is the same id, which stays live while any clone does. -/
@@ -45,10 +49,12 @@ def SimpleStateM6.AfterCallerOps (st pre : SimpleStateM6) : Prop :=
   pre.nextTokenEvent = st.nextTokenEvent ∧
   pre.nextModToken = st.nextModToken ∧
   pre.nextFrozenId = st.nextFrozenId ∧
+  pre.nextPoolId = st.nextPoolId ∧
   (∀ i inp, pre.inputs i = some inp → st.inputs i = some inp) ∧
   (∀ t cp, pre.tokens t = some cp → st.tokens t = some cp) ∧
   (∀ m mcp, pre.modTokens m = some mcp → st.modTokens m = some mcp) ∧
-  (∀ f fr, pre.frozens f = some fr → st.frozens f = some fr)
+  (∀ f fr, pre.frozens f = some fr → st.frozens f = some fr) ∧
+  (∀ p ch, pre.pools p = some ch → st.pools p = some ch)
 
 def SimpleStateM6.toSession (st : SimpleStateM6) : SimpleState where
   inputs := st.inputs
@@ -89,6 +95,14 @@ def SimpleStateM6.allocFrozen (st : SimpleStateM6) (fr : alloc.sync.Arc snapshot
     frozens := setFnM6 st.frozens st.nextFrozenId (some fr)
     nextFrozenId := st.nextFrozenId + 1 }
 
+def SimpleStateM6.allocPool (st : SimpleStateM6) (c : parse.checkers.Checkers) : SimpleStateM6 :=
+  { st with
+    pools := setFnM6 st.pools st.nextPoolId (some c)
+    nextPoolId := st.nextPoolId + 1 }
+
+def SimpleStateM6.dropPool (st : SimpleStateM6) (pid : PoolId) : SimpleStateM6 :=
+  { st with pools := setFnM6 st.pools pid none }
+
 /-! ### M6 entry arguments, writebacks, and leave states -/
 
 /-- Resolved entry arguments for each `CallM6`. For `loadBootstrapMapped*`, carries the caller's
@@ -117,6 +131,9 @@ def SimpleArgsM6 : CallM6 → Type 1
       Subtype (fun b : Layered.Stateful.Backing => Layered.Stateful.BackingBytes b bytes) × PLift (secs.length ≤ Usize.max)
   | .freeze _ => PLift parse.Input
   | .thaw _ _ => PLift (alloc.sync.Arc snapshot.thaw.Frozen)
+  | .checkerPool _ => PUnit
+  | .cloneCheckers _ => PLift parse.checkers.Checkers
+  | .bindCheckers _ _ => PLift (parse.Input × parse.checkers.Checkers)
 
 /-- Raw output type of the extracted `Kernel.Funs` entry function for each `CallM6`. -/
 def SimpleOutputM6 : CallM6 → Type
@@ -134,6 +151,8 @@ def SimpleOutputM6 : CallM6 → Type
   | .loadBootstrapMappedRoot .. => core.result.Result parse.Input IoError
   | .freeze _ => core.result.Result (alloc.sync.Arc snapshot.thaw.Frozen) (IoError × parse.Input)
   | .thaw .. => parse.Input
+  | .checkerPool _ | .cloneCheckers _ => parse.checkers.Checkers
+  | .bindCheckers .. => parse.Input
 
 /-- Writeback produced by a `CallM6` alongside its public return value. -/
 def SimpleWritebackM6 (c : CallM6) (args : SimpleArgsM6 c) (ret : CallReturnM6 c) : Type :=
@@ -150,7 +169,8 @@ def SimpleWritebackM6 (c : CallM6) (args : SimpleArgsM6 c) (ret : CallReturnM6 c
   | .writeBootstrap .. => core.result.Result Unit IoError
   | .loadBootstrapMapped .. | .loadBootstrapMappedRoot .. => core.result.Result parse.Input IoError
   | .freeze _ => core.result.Result (alloc.sync.Arc snapshot.thaw.Frozen) (IoError × parse.Input)
-  | .thaw .. => parse.Input
+  | .thaw .. | .bindCheckers .. => parse.Input
+  | .checkerPool _ | .cloneCheckers _ => parse.checkers.Checkers
 
 def simplePackM6 : (c : CallM6) → (args : SimpleArgsM6 c) → (ret : CallReturnM6 c) →
     SimpleWritebackM6 c args ret → SimpleOutputM6 c
@@ -167,6 +187,9 @@ def simplePackM6 : (c : CallM6) → (args : SimpleArgsM6 c) → (ret : CallRetur
   | .loadBootstrapMappedRoot .., _, _, raw => raw
   | .freeze _, _, _, raw => raw
   | .thaw .., _, _, inp' => inp'
+  | .checkerPool _, _, _, c => c
+  | .cloneCheckers _, _, _, c => c
+  | .bindCheckers .., _, _, inp' => inp'
 
 /-- The extracted `Kernel.Funs` entry function for each `CallM6`. -/
 noncomputable def m6SourceCall : (c : CallM6) → SimpleArgsM6 c → Result (SimpleOutputM6 c)
@@ -198,6 +221,9 @@ noncomputable def m6SourceCall : (c : CallM6) → SimpleArgsM6 c → Result (Sim
       snapshot.load_bootstrap_mapped_root args.1.val (abiSections secs args.2.down) (Layered.Stateful.abiDigest tc) threads
   | .freeze _, args => snapshot.thaw.freeze args.down
   | .thaw _ threads, args => snapshot.thaw.thaw' args.down threads
+  | .checkerPool nm, _ => parse.checkers.pool nm
+  | .cloneCheckers _, args => parse.checkers.Checkers.Insts.CoreCloneClone.clone args.down
+  | .bindCheckers _ _, args => parse.Input.bind_checkers args.down.1 args.down.2
 
 /-- `args` are the resolved operands of `c` in `st`. -/
 def simpleArgsAtM6 (st : SimpleStateM6) : (c : CallM6) → SimpleArgsM6 c → Prop
@@ -216,6 +242,9 @@ def simpleArgsAtM6 (st : SimpleStateM6) : (c : CallM6) → SimpleArgsM6 c → Pr
   | .loadBootstrapMappedRoot .., _ => True
   | .freeze i, args => st.inputs i = some args.down
   | .thaw f _, args => st.frozens f = some args.down
+  | .checkerPool _, _ => True
+  | .cloneCheckers pid, args => st.pools pid = some args.down
+  | .bindCheckers iid pid, args => st.inputs iid = some args.down.1 ∧ st.pools pid = some args.down.2
 
 /-- Leave state for a `loadBootstrapMapped*` call. -/
 noncomputable def simpleLoadLeaveState (st : SimpleStateM6)
@@ -276,6 +305,12 @@ noncomputable def simpleLeaveStateM6 (st : SimpleStateM6) :
         | _, _ => none
     | .thaw .., _, retId, inp' =>
         if retId = st.nextInputId then some (st.allocInput inp') else none
+    | .checkerPool _, _, retId, c =>
+        if retId = st.nextPoolId then some (st.allocPool c) else none
+    | .cloneCheckers _, _, retId, c =>
+        if retId = st.nextPoolId then some (st.allocPool c) else none
+    | .bindCheckers iid pid, _, (), inp' =>
+        some ((st.updateInput iid inp').dropPool pid)
 
 /-- The bytes a successful `writeBootstrap` event reports as published. -/
 def _root_.Layered.Stateful.EventM6.published : EventM6 → Option (List U8)

@@ -549,28 +549,6 @@ derive_transfer_source Leap.Host.Transfer.verified_interner.Interner.entries_u32
   from Leap.Host.Twin.Body.Kernel.verified_interner.Interner.entries.i163062859.LeapRefinement.Host.Twin.Bodies.L005_5
   with "0.0"
 
-private theorem baseIndex_PairU32U32_agree {own : Option InputId}
-    {b : storage.Base (U32 × U32)} {i : Usize} :
-    PureReplyAgreement own
-      ((Twin.Body.Kernel.storage.Base.Insts.CoreOpsIndexIndexUsizeT.index.Prod_U32_PairU32U32 b i).eval
-        (Twin.Body.Kernel.storage.Base.Insts.CoreOpsIndexIndexUsizeT.index.Prod_U32_PairU32U32 b i).entry) := by
-  prove_baseIndex_agree_panic i
-    Twin.Body.Kernel.storage.Base.get_packed.i1869615108.LeapRefinement.Host.Twin.Bodies.L000_11.eq_body
-    Twin.Body.Kernel.storage.Base.get.i240141980.LeapRefinement.Host.Twin.Bodies.L000_11.eq_body
-    Twin.Body.Kernel.storage.Base.Insts.CoreOpsIndexIndexUsizeT.index.Prod_U32_PairU32U32.eq_body
-
-private theorem mapGet_PairU32U32_agree {own : Option InputId}
-    {m : storage.Map U32 U32} {key : U32} :
-    PureReplyAgreement own
-      ((Twin.Body.Kernel.storage.Map.get.U32_EqU32_Blanket_PairU32U32 m key).eval
-        (Twin.Body.Kernel.storage.Map.get.U32_EqU32_Blanket_PairU32U32 m key).entry) := by
-  prove_mapGet_agree_panic baseIndex_PairU32U32_agree
-    Twin.Body.Kernel.storage.Map.get_base_loop.U32_EqU32_Blanket_PairU32U32
-    Twin.Body.Kernel.storage.Map.get_base_loop.U32_EqU32_Blanket_PairU32U32.eq_body
-    Twin.Body.Kernel.storage.Map.get_base.U32_EqU32_Blanket_PairU32U32
-    Twin.Body.Kernel.storage.Map.get_base.U32_EqU32_Blanket_PairU32U32.eq_body
-    Twin.Body.Kernel.storage.Map.get.U32_EqU32_Blanket_PairU32U32.eq_body
-
 private theorem interner_get_U32_agree {own : Option InputId}
     {self : verified_interner.Interner U32 U32} {key : U32} :
     PureReplyAgreement own

@@ -4,6 +4,7 @@ import Layered.Stateful.Module
 import Layered.Check.ModuleDirectory
 import Layered.Stateful.DeclareNodeP
 import LeapRefinement.Transfer.Twin.ParseViewNames
+import LeapRefinement.Transfer.Twin.ParseInstallM4
 import LeapRefinement.Transfer.Twin.DeclarationM4
 
 /-! Source replay for the artifact reader's packed table and declaration operands. -/
@@ -128,113 +129,9 @@ private theorem replay_level_loop_src {owner : Option InputId}
     simp only [more, ↓reduceIte]
     exact (MBody.evalWith_lift_ok run).1
 
-private theorem record_new_name_backing {before after : env.Environment} {n found : U32}
-    {key : env.NameKey} {display : alloc.sync.Arc Str}
-    (h : env.Environment.record_new_name before n key display true = Result.ok (found, after)) :
-    nameBacking after = nameBacking before := by
-  obtain ⟨_, _, _, _, _, rfl, _, hn, _, hk, hm, _⟩ := Layered.Check.record_new_name_frame h
-  simp only [nameBacking, hn, hk, hm]
-
-private theorem intern_name_in_backing {before after : env.Environment} {key : env.NameKey}
-    {n : U32} {buf buf' : String} (nonroot : key ≠ .Root)
-    (h : env.Environment.intern_name_in before key buf true = Result.ok (n, after, buf')) :
-    nameBacking after = nameBacking before := by
-  obtain ⟨_, _, _, _, _, _, _, rfl, _, _, hn, _, hk, hm, hi, _⟩ := Layered.Check.intern_name_in_frame nonroot h
-  simp only [nameBacking, hn, hk, hm, hi]
-
-private theorem str_probe_backing (part : Str) (put : Option env.CompactNameIntern → Option env.CompactNameIntern) :
-    ∀ (decls : alloc.sync.Arc (storage.Map U32 (alloc.sync.Arc env.Decl)))
-      (names : verified_arena.Arena (alloc.sync.Arc Str))
-      (nm : alloc.sync.Arc (storage.Map (alloc.sync.Arc Str) U32))
-      (keys : verified_arena.Arena env.NameKey) (ni : storage.Map env.NameKey U32)
-      (cache : Option (alloc.sync.Arc env.CheckingCache)) (dl nl : env.MapLedger)
-      (label : U64) (undo : Usize) (written : Option (alloc.vec.Vec U32))
-      (pre : U32) (buffer : String) (track : Bool) (compact : env.CompactNameIntern)
-      (code : U32) (filter slot : Usize) (tail : Slice env.NameKey) (out : U32 × env.Environment × String),
-      env.Environment.str_name_in_loop part put decls names nm keys ni cache dl nl label undo written
-        pre buffer track compact code filter slot tail = Result.ok out →
-        track = true → nameBacking out.2.1 = (names.base, keys.base, nm.flat, ni.flat, decls) := by
-  partial_induct env.Environment.str_name_in_loop
-  intro recur ih decls names nm keys ni cache dl nl label undo written pre buffer track compact code filter slot tail out h trackEq
-  subst track
-  unwind h
-  all_goals first
-  | (cases Result.ok_injective h; rfl)
-  | (cases Result.ok_injective h; exact record_new_name_backing (by assumption))
-  | exact ih _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h rfl
-
-private theorem replay_str_name_backing {before after : env.Environment} {pre r : U32} {part : Str}
-    (h : env.Environment.str_name before pre part = Result.ok (r, after)) :
-    nameBacking after = nameBacking before := by
-  unfold env.Environment.str_name at h
-  obtain ⟨_, _, h⟩ := bind_eq_ok h
-  obtain ⟨⟨_, _, _⟩, run, h⟩ := bind_eq_ok h
-  cases Result.ok_injective h
-  unfold env.Environment.str_name_in at run
-  obtain ⟨⟨table, put⟩, _, run⟩ := bind_eq_ok run
-  cases table with
-  | none =>
-    obtain ⟨text, _, run⟩ := bind_eq_ok run
-    exact intern_name_in_backing (before := { before with compact_name_intern := put none })
-      (key := .Str pre text) (by intro h; cases h) run
-  | some compact =>
-    obtain ⟨_, _, run⟩ := bind_eq_ok run
-    simp only [lift, bind_ok] at run
-    obtain ⟨_, _, run⟩ := bind_eq_ok run
-    exact str_probe_backing _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ run rfl
-
-private theorem num_probe_backing (put : Option env.CompactNameIntern → Option env.CompactNameIntern) :
-    ∀ (decls : alloc.sync.Arc (storage.Map U32 (alloc.sync.Arc env.Decl)))
-      (names : verified_arena.Arena (alloc.sync.Arc Str))
-      (nm : alloc.sync.Arc (storage.Map (alloc.sync.Arc Str) U32))
-      (keys : verified_arena.Arena env.NameKey) (ni : storage.Map env.NameKey U32)
-      (cache : Option (alloc.sync.Arc env.CheckingCache)) (dl nl : env.MapLedger)
-      (label : U64) (undo : Usize) (written : Option (alloc.vec.Vec U32))
-      (pre : U32) (num : num_bigint.biguint.BigUint) (buffer : String) (track : Bool) (compact : env.CompactNameIntern)
-      (code : U32) (filter slot : Usize) (tail : Slice env.NameKey) (out : U32 × env.Environment × String),
-      env.Environment.num_name_in_loop put decls names nm keys ni cache dl nl label undo written
-        pre num buffer track compact code filter slot tail = Result.ok out →
-        track = true → nameBacking out.2.1 = (names.base, keys.base, nm.flat, ni.flat, decls) := by
-  partial_induct env.Environment.num_name_in_loop
-  intro recur ih decls names nm keys ni cache dl nl label undo written pre num buffer track compact code filter slot tail out h trackEq
-  subst track
-  unwind h
-  all_goals first
-  | (cases Result.ok_injective h; rfl)
-  | (cases Result.ok_injective h; exact record_new_name_backing (by assumption))
-  | exact ih _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h rfl
-
-private theorem num_name_backing {before after : env.Environment} {pre r : U32}
-    {num : num_bigint.biguint.BigUint} (h : env.Environment.num_name before pre num = Result.ok (r, after)) :
-    nameBacking after = nameBacking before := by
-  unfold env.Environment.num_name at h
-  obtain ⟨_, _, h⟩ := bind_eq_ok h
-  obtain ⟨⟨_, _, _⟩, run, h⟩ := bind_eq_ok h
-  cases Result.ok_injective h
-  unfold env.Environment.num_name_in at run
-  obtain ⟨⟨table, put⟩, _, run⟩ := bind_eq_ok run
-  cases table with
-  | none =>
-    exact intern_name_in_backing (before := { before with compact_name_intern := put none })
-      (key := .Num pre num) (by intro h; cases h) run
-  | some compact =>
-    obtain ⟨_, _, run⟩ := bind_eq_ok run
-    simp only [lift, bind_ok] at run
-    obtain ⟨_, _, run⟩ := bind_eq_ok run
-    exact num_probe_backing _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ run rfl
-
-
-private def ReplayNameBasesOK (ev : env.Environment) : Prop :=
-  FlatBaseOK alloc.sync.ArcStr.Insts.Leap_kernelStoragePageRecord ev.names.base ∧
-  FlatBaseOK env.NameKey.Insts.Leap_kernelStoragePageRecord ev.name_keys.base ∧
-  (∀ fm, ev.name_intern.flat = some fm →
-    FlatBaseOK PairNameKeyU32.Insts.Leap_kernelStoragePageRecord fm.deref.entries) ∧
-  (∀ fm, ev.name_map.flat = some fm →
-    FlatBaseOK PairArcStrU32.Insts.Leap_kernelStoragePageRecord fm.deref.entries)
-
 private theorem replay_name_bases_frame {before after : env.Environment}
-    (phys : ReplayNameBasesOK before)
-    (frame : nameBacking after = nameBacking before) : ReplayNameBasesOK after :=
+    (phys : NameBasesOK before)
+    (frame : nameBacking after = nameBacking before) : NameBasesOK after :=
   nameBacking_reads frame phys.1 phys.2.1 phys.2.2.1 phys.2.2.2
 
 private theorem replay_name_bv {a b : U8} (same : a.bv = b.bv) : a = b :=
@@ -253,7 +150,7 @@ private theorem replay_name_loop_src {owner : Option InputId}
     {input : parse.Input} {reader : parse.artifact.wire.Reader}
     {imports : Slice parse.artifact.InstalledRows} {rows : parse.artifact.arena.Rows}
     {nameCount i : Usize} {q rest : Cursor pureSignature} {out}
-    (phys : ReplayNameBasesOK input.env ∧ ReplayLevelsOK input.t.u)
+    (phys : NameBasesOK input.env ∧ ReplayLevelsOK input.t.u)
     (legal : AllReplies (LegalReply pureClosures owner) q)
     (ran : (Twin.Body.Kernel.parse.artifact.arena.read_tables_loop0
       imports input reader rows nameCount i).eval
@@ -263,7 +160,7 @@ private theorem replay_name_loop_src {owner : Option InputId}
   rw [Twin.Body.Kernel.parse.artifact.arena.read_tables_loop0.eq_body] at ran
   refine (Body.mutual_spec (spec := fun _ (a : _ × _ × _ × _ × _ × _) q result rest =>
     (∃ used, q = used ++ rest) ∧
-    ((ReplayNameBasesOK a.2.1.env ∧ ReplayLevelsOK a.2.1.t.u) →
+    ((NameBasesOK a.2.1.env ∧ ReplayLevelsOK a.2.1.t.u) →
       AllReplies (LegalReply pureClosures owner) q →
       parse.artifact.arena.read_tables_loop0 a.1 a.2.1 a.2.2.1 a.2.2.2.1
         a.2.2.2.2.1 a.2.2.2.2.2 = .ok result)) _
@@ -284,7 +181,7 @@ private theorem replay_name_loop_src {owner : Option InputId}
     obtain ⟨_, split⟩ := member_prefix prefixOf _ _ stepRun
     have legalTail := allReplies_suffix (split ▸ legal)
     refine Layered.Check.bind_ok_step (a := step)
-      (P := fun found => ∀ next, found = .inr next → ReplayNameBasesOK next.1.env ∧ ReplayLevelsOK next.1.t.u) ?_ ?_
+      (P := fun found => ∀ next, found = .inr next → NameBasesOK next.1.env ∧ ReplayLevelsOK next.1.t.u) ?_ ?_
     · cases read with
       | Err err =>
         have stepAt := (MBody.evalWith_lift_ok stepRun).1
@@ -295,7 +192,7 @@ private theorem replay_name_loop_src {owner : Option InputId}
         obtain ⟨candidate, _, candidateRun, pushRun⟩ := MBody.evalWith_bind_ok stepRun
         have pushed := (MBody.evalWith_lift_ok pushRun).1
         refine replay_source_left_step (step := candidate)
-          (keeps := fun next => ReplayNameBasesOK next.1.env ∧ ReplayLevelsOK next.1.t.u) ?_ ?_
+          (keeps := fun next => NameBasesOK next.1.env ∧ ReplayLevelsOK next.1.t.u) ?_ ?_
         · by_cases zero : code.bv = 0#8
           · have codeEq : code = 0#u8 := replay_name_bv zero
             subst code
@@ -319,8 +216,8 @@ private theorem replay_name_loop_src {owner : Option InputId}
               obtain ⟨resolved, _, resolvedRun, closedRun⟩ := MBody.evalWith_bind_ok focused
               have closed := (MBody.evalWith_lift_ok closedRun).1
               refine Layered.Check.bind_ok_path (a := resolved) (b := candidate)
-                  (Q := fun value => ∀ named, value = .inl named → ReplayNameBasesOK named.1.env ∧ ReplayLevelsOK named.1.t.u) (P := fun value =>
-                ∀ named, value = .inr (.inr named) → ReplayNameBasesOK named.1.env ∧ ReplayLevelsOK named.1.t.u) ?_ ?_
+                  (Q := fun value => ∀ named, value = .inl named → NameBasesOK named.1.env ∧ ReplayLevelsOK named.1.t.u) (P := fun value =>
+                ∀ named, value = .inr (.inr named) → NameBasesOK named.1.env ∧ ReplayLevelsOK named.1.t.u) ?_ ?_
               · cases row with
                 | Err err =>
                   have resultAt := (MBody.evalWith_lift_ok resolvedRun).1
@@ -350,8 +247,8 @@ private theorem replay_name_loop_src {owner : Option InputId}
                       obtain ⟨interned, _, internRun, finish⟩ := MBody.evalWith_bind_ok resolvedRun
                       have finished := (MBody.evalWith_lift_ok finish).1
                       refine Layered.Check.bind_ok_path (a := interned) (b := resolved)
-                              (Q := fun value => ∀ named, value = .inr (.inr named) → ReplayNameBasesOK named.1.env ∧ ReplayLevelsOK named.1.t.u) (P := fun value =>
-                        ∀ named, value = .inl named → ReplayNameBasesOK named.1) ?_ ?_
+                              (Q := fun value => ∀ named, value = .inr (.inr named) → NameBasesOK named.1.env ∧ ReplayLevelsOK named.1.t.u) (P := fun value =>
+                        ∀ named, value = .inl named → NameBasesOK named.1) ?_ ?_
                       · replace internRun := (evalWith_dite_pos rfl).symm.trans internRun
                         simp only [ite_true]
                         obtain ⟨⟨part, tail⟩, partAt, internRun⟩ := bind_lift_ok internRun
@@ -371,7 +268,7 @@ private theorem replay_name_loop_src {owner : Option InputId}
                           intro named h
                           have same := Sum.inl.inj (Result.ok_injective (resultAt.trans (congrArg Result.ok h)))
                           cases same
-                          exact replay_name_bases_frame phys.1 (replay_str_name_backing atName)
+                          exact replay_name_bases_frame phys.1 (str_name_backing atName)
                       · intro preserve
                         refine ⟨finished, ?_⟩
                         intro named h
@@ -420,8 +317,8 @@ private theorem replay_name_loop_src {owner : Option InputId}
                 obtain ⟨resolved, _, resolvedRun, closedRun⟩ := MBody.evalWith_bind_ok focused
                 have closed := (MBody.evalWith_lift_ok closedRun).1
                 refine Layered.Check.bind_ok_path (a := resolved) (b := candidate)
-                  (Q := fun value => ∀ named, value = .inl named → ReplayNameBasesOK named.1.env ∧ ReplayLevelsOK named.1.t.u) (P := fun value =>
-                  ∀ named, value = .inr (.inr named) → ReplayNameBasesOK named.1.env ∧ ReplayLevelsOK named.1.t.u) ?_ ?_
+                  (Q := fun value => ∀ named, value = .inl named → NameBasesOK named.1.env ∧ ReplayLevelsOK named.1.t.u) (P := fun value =>
+                  ∀ named, value = .inr (.inr named) → NameBasesOK named.1.env ∧ ReplayLevelsOK named.1.t.u) ?_ ?_
                 · cases row with
                   | Err err =>
                     have resultAt := (MBody.evalWith_lift_ok resolvedRun).1
@@ -451,8 +348,8 @@ private theorem replay_name_loop_src {owner : Option InputId}
                         obtain ⟨interned, _, internRun, finish⟩ := MBody.evalWith_bind_ok resolvedRun
                         have finished := (MBody.evalWith_lift_ok finish).1
                         refine Layered.Check.bind_ok_path (a := interned) (b := resolved)
-                              (Q := fun value => ∀ named, value = .inr (.inr named) → ReplayNameBasesOK named.1.env ∧ ReplayLevelsOK named.1.t.u) (P := fun value =>
-                          ∀ named, value = .inl named → ReplayNameBasesOK named.1) ?_ ?_
+                              (Q := fun value => ∀ named, value = .inr (.inr named) → NameBasesOK named.1.env ∧ ReplayLevelsOK named.1.t.u) (P := fun value =>
+                          ∀ named, value = .inl named → NameBasesOK named.1) ?_ ?_
                         · replace internRun := (evalWith_dite_neg (by decide : (2#u8 : U8) ≠ 1#u8)).symm.trans internRun
                           simp only [ite_eq_right (by decide : (2#u8 : U8) ≠ 1#u8)]
                           obtain ⟨⟨part, tail⟩, partAt, internRun⟩ := bind_lift_ok internRun
@@ -560,7 +457,7 @@ private theorem replay_read_tables_src {owner : Option InputId}
     {input : parse.Input} {reader : parse.artifact.wire.Reader}
     {imports : Slice parse.artifact.InstalledRows} {rows : parse.artifact.arena.Rows}
     {q rest : Cursor pureSignature} {out}
-    (phys : ReplayNameBasesOK input.env ∧ ReplayLevelsOK input.t.u)
+    (phys : NameBasesOK input.env ∧ ReplayLevelsOK input.t.u)
     (legal : AllReplies (LegalReply pureClosures owner) q)
     (ran : (Twin.Body.Kernel.parse.artifact.arena.read_tables input reader imports rows).eval
       (Twin.Body.Kernel.parse.artifact.arena.read_tables input reader imports rows).entry q = .ok (out, rest)) :
@@ -588,15 +485,6 @@ private theorem next_replay_replies {owner : Option InputId} {α : Type}
     AllReplies (LegalReply pureClosures owner) rest := by
   obtain ⟨_, split⟩ := body_prefix _ _ run
   exact allReplies_suffix (split ▸ legal)
-
-private theorem replay_has_copy_component_src {own : Option InputId} {s : parse.Input} {key : U32}
-    (phys : FlatBaseOK env.NameKey.Insts.Leap_kernelStoragePageRecord s.env.name_keys.base) :
-    ReplayTransfer own (Twin.Body.Kernel.parse.views.Input.artifact_has_copy_component s key)
-      (parse.views.Input.artifact_has_copy_component s key) := by
-  intro q rest out legal ran
-  rw [Twin.Body.Kernel.parse.views.Input.artifact_has_copy_component.eq_body] at ran
-  rw [parse.views.Input.artifact_has_copy_component.eq_def]
-  exact parse.views.has_copy_component_src phys legal ran
 
 private theorem replay_check_relocation_src {own : Option InputId} {s : parse.Input} {disp key : U32}
     (phys : FlatBaseOK alloc.sync.ArcStr.Insts.Leap_kernelStoragePageRecord s.env.names.base) :
@@ -1614,7 +1502,7 @@ private theorem replay_directory_block_with_backing {owner : Option InputId}
     (seen := seen) (block := ordinal) (tag := tag) (imports := imports) (reader := rd)
     (fun _ _ _ _ _ _ _ _ q rest out legal ran => by
       exact (replay_directory_members_src ReplayDirectoryOK
-        (fun s key p => replay_has_copy_component_src (s := s) (key := key) p.2.2.2.2.2.2.2.1)
+        (fun _ _ p _ _ _ legal ran => parse.views.Input.artifact_has_copy_component_src p.2.2.2.2.2.2.2.1 legal ran)
         (fun _ _ p _ _ _ legal ran => env.Environment.name_key_src p.2.2.2.2.2.2.2.1 legal ran)
         (fun s key text p q rest out legal ran => by
           have backing := p
@@ -3163,108 +3051,5 @@ theorem validate_links_src {owner : Option InputId}
       (Twin.Body.Kernel.parse.artifact.decls.validate_inductive_links input declarations)
       (parse.artifact.decls.validate_inductive_links input declarations) :=
   replay_validate_links_src (packed_literal_reads packed localNone closures)
-
-private theorem replay_env_name_loop_src {owner : Option InputId}
-    {ev : env.Environment} {text : Str} {bytes : Slice U8} {pre : U32}
-    {start index : Usize} (backing : ReplayNameBasesOK ev) :
-    ReplayTransfer owner
-      (Twin.Body.Kernel.env.Environment.name_loop text ev bytes pre start index)
-      (env.Environment.name_loop text ev bytes pre start index) := by
-  intro q rest out legal run
-  rw [Twin.Body.Kernel.env.Environment.name_loop.eq_body] at run
-  refine (Body.mutual_spec
-    (spec := fun _ (a : Str × env.Environment × Slice U8 × U32 × Usize × Usize) q result rest =>
-      (∃ front, q = front ++ rest) ∧ (ReplayNameBasesOK a.2.1 →
-      AllReplies (LegalReply pureClosures owner) q →
-      env.Environment.name_loop a.1 a.2.1 a.2.2.1 a.2.2.2.1 a.2.2.2.2.1 a.2.2.2.2.2 = .ok result))
-    _ ?_ () (text, ev, bytes, pre, start, index) q out rest run).2 backing legal
-  intro _ ⟨text, ev, bytes, pre, start, index⟩ calls ih q out rest run
-  have prefixOf := fun c a q r rest run => (ih c a q r rest run).1
-  refine ⟨member_prefix prefixOf _ _ run, ?_⟩
-  intro backing legal
-  rw [env.Environment.name_loop.eq_def]
-  dsimp only at run ⊢
-  by_cases more : index ≤ bytes.len
-  · rw [ite_eq_left more]
-    replace run := (evalWith_dite_pos more).symm.trans run
-    obtain ⟨part, partAt, run⟩ := bind_lift_ok run
-    refine Layered.Check.bind_ok_of partAt ?_
-    obtain ⟨⟨next, key, start'⟩, mid, step, run⟩ := MBody.evalWith_bind_ok run
-    obtain ⟨_, split⟩ := member_prefix prefixOf _ _ step
-    have later := allReplies_suffix (split ▸ legal)
-    refine Layered.Check.bind_ok_step (P := fun step => ReplayNameBasesOK step.1) (a := (next, key, start')) ?_ ?_
-    · cases part with
-      | inr saved =>
-        have result := (MBody.evalWith_lift_ok step).1
-        refine ⟨result, ?_⟩
-        split at partAt
-        · cases Result.ok_injective partAt
-        · obtain ⟨_, _, partAt⟩ := bind_eq_ok partAt
-          split at partAt
-          · cases Result.ok_injective partAt
-          · cases Result.ok_injective partAt
-            cases Result.ok_injective result
-            exact backing
-      | inl complete =>
-        cases complete
-        obtain ⟨⟨mid, key⟩, _, place, step⟩ := MBody.evalWith_bind_ok step
-        change Aeneas.Std.bind
-          (if index > start then do
-            let part ← Str.Insts.CoreOpsIndexIndex.index
-              core.ops.range.RangeUsize.Insts.CoreSliceIndexSliceIndexStrStr text { start, «end» := index }
-            let (n, env) ← ev.str_name pre part
-            .ok (env, n)
-          else .ok (ev, pre)) _ = .ok (next, _, start') ∧ ReplayNameBasesOK next
-        refine Layered.Check.bind_ok_path (P := fun p : env.Environment × U32 => ReplayNameBasesOK p.1)
-          (Q := fun p : env.Environment × U32 × Usize => ReplayNameBasesOK p.1) (a := (mid, key)) ?_ ?_
-        · by_cases nonempty : index > start
-          · rw [ite_eq_left nonempty]
-            replace place := (evalWith_dite_pos nonempty).symm.trans place
-            obtain ⟨_, sliceAt, place⟩ := bind_lift_ok place
-            obtain ⟨⟨key', interned⟩, _, intern, place⟩ := bind_body_ok place
-            have source := env.Environment.str_name_src backing.1 backing.2.1 backing.2.2.1
-              backing.2.2.2 legal intern
-            have result := (MBody.evalWith_lift_ok place).1
-            cases Result.ok_injective result
-            exact ⟨Layered.Check.bind_ok_of sliceAt (Layered.Check.bind_ok_of source rfl),
-              replay_name_bases_frame backing (replay_str_name_backing source)⟩
-          · rw [ite_eq_right nonempty]
-            have result := (MBody.evalWith_lift_ok ((evalWith_dite_neg nonempty).symm.trans place)).1
-            cases Result.ok_injective result
-            exact ⟨rfl, backing⟩
-        · intro midBacking
-          have result := (MBody.evalWith_lift_ok step).1
-          refine ⟨result, ?_⟩
-          obtain ⟨_, _, result⟩ := bind_eq_ok result
-          cases Result.ok_injective result
-          exact midBacking
-    · intro nextBacking
-      obtain ⟨_, advance, run⟩ := bind_lift_ok run
-      exact Layered.Check.bind_ok_of advance ((ih () _ _ _ _ (MBody.evalWith_call_ok run)).2 nextBacking later)
-  · rw [ite_eq_right more]
-    exact (MBody.evalWith_lift_ok ((evalWith_dite_neg more).symm.trans run)).1
-
-/-- Transfer a spelling lookup and name interning on the packed name tables. -/
-theorem env_name_src {owner : Option InputId} {s : parse.Input}
-    {rows : U32 → Option env.Decl} {text : Str} (packed : RepPacked s rows) :
-    ReplayTransfer owner (Twin.Body.Kernel.env.Environment.name s.env text) (env.Environment.name s.env text) := by
-  intro q rest out legal run
-  rw [Twin.Body.Kernel.env.Environment.name.eq_body] at run
-  unfold env.Environment.name
-  obtain ⟨m, mapAt, run⟩ := body_bind_lift_ok run
-  have mapEq : m = s.env.name_map.deref := (Result.ok_injective mapAt).symm
-  subst m
-  obtain ⟨found, _, read, run⟩ := body_bind_ok run
-  have backing : ReplayNameBasesOK s.env :=
-    ⟨packed.keys.keys.tables.1.base, packed.keys.keys.tables.2.1.base,
-      fun fm hf => (packed.nameInternFlat.flatOK fm hf).1, fun fm hf => (packed.nameMapFlat.flatOK fm hf).1⟩
-  have source := mapGet_Arc_Str_U32_Global_ArcStr_BorrowArc_PairArcStrU32 backing.2.2.2 legal read
-  have legal := next_replay_replies legal read
-  refine Layered.Check.bind_ok_of mapAt (Layered.Check.bind_ok_of source ?_)
-  cases found with
-  | none =>
-    obtain ⟨_, bytes, run⟩ := body_bind_lift_ok run
-    exact Layered.Check.bind_ok_of bytes (replay_env_name_loop_src backing _ _ _ legal run)
-  | some _ => exact (body_lift_ok run).1
 
 end Layered.Stateful.ImportTransfer

@@ -2475,8 +2475,10 @@ impl<C: Core> Elab<C> {
             E::FVar(x) => {
                 let d = self.m.fdecl(x).clone();
                 let saved = self.m.lctx();
+                let name = self.m.local_name(saved, x);
+                let bi = self.m.local_bi(saved, x);
                 self.m.set_lctx(crate::meta::Ctx(0));
-                let y = self.m.push_local(d.name, d.ty, None, d.bi, false);
+                let y = self.m.push_local(name, d.ty, None, bi, false);
                 self.m.set_lctx(saved);
                 let E::FVar(yid) = self.m.st_ref().get(y) else { unreachable!() };
                 cl.to_process.push((x, yid));
@@ -2526,7 +2528,7 @@ impl<C: Core> Elab<C> {
                 continue;
             }
             let ty = self.closure_expr(cl, d.ty)?;
-            let bi = if d.val.is_some() { BI::Default } else { d.bi };
+            let bi = if d.val.is_some() { BI::Default } else { self.m.local_bi(self.m.lctx(), x) };
             cl.new_decls.push(ClosureDecl { id: y, name, ty, val: None, bi });
             cl.fvar_args.push(self.m.st().fvar(x));
         }

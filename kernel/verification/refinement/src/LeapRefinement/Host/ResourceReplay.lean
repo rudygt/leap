@@ -78,6 +78,14 @@ noncomputable def StdMutexState.alloc {p : Nat} (s : StdMutexState p)
     (m : Generated.MutexKind) (init : m.Value) : StdMutexState p :=
   { (s.set m s.nextId (some ⟨init, none, false, none⟩)) with nextId := s.nextId + 1 }
 
+/-- Allocate a fresh positive idle-mutex cell (`id = max s.nextId 1 ≥ 1`), reserving cell `0`
+for the process static `CHECKERS` even when a private pool is created first from
+`StdMutexState.empty`. -/
+noncomputable def StdMutexState.allocPrivateIdle {p : Nat} (s : StdMutexState p)
+    (init : Generated.MutexKind.idle.Value) : StdMutexState p :=
+  let id := max s.nextId 1
+  { (s.set .idle id (some ⟨init, none, false, none⟩)) with nextId := id + 1 }
+
 structure CellState (p : Nat) where
   heap : WorkerHeap p
   draws : DrawState p
@@ -209,12 +217,17 @@ def SiteEffect {p : Nat} (owner : Activation p) (tls : ThreadLocal p) (pos : Nat
           onceLocks := s.onceLocks.set k .page arg.cell (some ⟨none, none⟩) } ∧
         preds = []
   | ⟨.mutexNew .idle, arg, reply, _⟩ =>
-      -- The `CHECKERS` static's idle list, which Aeneas creates at every use: one cell, allocated at the first.
-      reply = ⟨0, arg⟩ ∧
+      -- Either the process static's idle cell (cell `0`, initialized once and preserving existing contents)
+      -- or a fresh unlocked allocation (positive cell `max nextId 1`, leaving cell `0` and all other cells unchanged).
+      ((reply = ⟨0, arg⟩ ∧
         t = { s with
           draws := t.draws
           stdMutexes := if (s.stdMutexes.entries .idle 0).isSome then s.stdMutexes
-            else s.stdMutexes.set .idle 0 (some ⟨arg, none, false, none⟩) } ∧
+            else s.stdMutexes.set .idle 0 (some ⟨arg, none, false, none⟩) }) ∨
+       (reply = ⟨max s.stdMutexes.nextId 1, arg⟩ ∧
+        t = { s with
+          draws := t.draws
+          stdMutexes := s.stdMutexes.allocPrivateIdle arg })) ∧
         preds = []
   | ⟨.mutexNew (.residents k), arg, reply, _⟩ =>
       reply = ⟨s.stdMutexes.nextId, arg⟩ ∧

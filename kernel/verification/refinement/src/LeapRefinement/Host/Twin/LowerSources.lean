@@ -203,6 +203,9 @@ def arcStrongCount_flatCopies (a : PureSite.Arg (PureSite.arcStrongCount (.flatC
 def arcPtrEqImage (a : alloc.sync.Arc flat.Image) (b : alloc.sync.Arc flat.Image) :=
   alloc.sync.Arc.ptr_eq alloc.alloc.Global a b
 
+def idleMutexNew (v : PureSite.Arg PureSite.idleMutexNew) :=
+  std.sync.poison.mutex.Mutex.new v
+
 def pagesNew_ArrayU322 (img : alloc.sync.Arc flat.Image) (len : Usize) :=
   storage.page_cache.Pages.new (.ArrayU322 : PageRecordKind).record img len
 

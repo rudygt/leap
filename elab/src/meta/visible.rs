@@ -377,7 +377,8 @@ impl Meta {
                 if c.unsafe_ != k.unsafe_ || x != y {
                     return Err(format!("stand-in adoption mismatch for '{name}': theorem block or safety differs from imported declaration"));
                 }
-                let needs_same_proof = replay || (is_module && export == Exported::AsIs && seen_in_m != Some(false));
+                let already_exposed = seen_in_m == Some(false) || modules.exported_as_is_in(loaded, i);
+                let needs_same_proof = replay || (is_module && export == Exported::AsIs && !already_exposed);
                 if needs_same_proof {
                     let c_val = self.env.thm_value(&self.st, a);
                     let k_val = self.env.thm_value(&self.st, b);
@@ -1014,6 +1015,7 @@ mod tests {
         let ax_def_n = meta.st.names.of("Origin.ax_def");
         let dup_opaque_n = meta.st.names.of("Origin.dup_opaque");
         let dup_thm_n = meta.st.names.of("Origin.dup_thm");
+        let pub_realized_thm_n = meta.st.names.of("Origin.pub_realized_thm");
         let priv_thm_n = meta.st.names.of("Origin.priv_thm");
         let prop_ax_n = meta.st.names.of("Origin.prop_ax");
         let nat_ax_n = meta.st.names.of("Origin.nat_ax");
@@ -1047,6 +1049,7 @@ mod tests {
         meta.add_const(mk_def(ax_def_n, zero), Exported::Axiom);
         meta.add_const(mk_opaque(dup_opaque_n, zero), Exported::AsIs);
         meta.add_const(mk_thm(dup_thm_n, pf1), Exported::Axiom);
+        meta.add_const(mk_thm(pub_realized_thm_n, pf1), Exported::AsIs);
         meta.add_const(mk_thm(priv_thm_n, pf1), Exported::Absent);
         meta.add_const(Const { name: prop_ax_n, lparams: vec![], ty: my_prop, kind: Kind::Axiom, unsafe_: false }, Exported::AsIs);
         meta.add_const(Const { name: nat_ax_n, lparams: vec![], ty: my_nat, kind: Kind::Axiom, unsafe_: false }, Exported::AsIs);
@@ -1066,6 +1069,17 @@ mod tests {
         assert_eq!(adopted_def.export, Exported::AsIs);
         let adopted_op = meta.adopt_stand_in_const(&mk_opaque(dup_opaque_n, zero), Exported::AsIs, false).unwrap().unwrap();
         assert!(matches!(adopted_op.installed.kind, Kind::Opaque { value, .. } if value == zero));
+        // Duplicate realized theorem already exported `AsIs` by privately-imported `Origin` adopts installed `pf1`
+        // (even when `PrivStandIn`'s stock proof `pf2` has different private auxiliaries), and replay still rejects `pf2`.
+        assert!(!meta.sees_name(pub_realized_thm_n));
+        let adopted_pub_thm = meta.adopt_stand_in_const(&mk_thm(pub_realized_thm_n, pf2), Exported::AsIs, false).unwrap().unwrap();
+        assert_eq!(adopted_pub_thm.export, Exported::AsIs);
+        match &adopted_pub_thm.installed.kind {
+            Kind::Thm { value, .. } => assert_eq!(value.expect_ready(), pf1, "must serialize installed proof pf1, not unchecked pf2"),
+            other => panic!("expected Thm, got {other:?}"),
+        }
+        assert!(meta.adopt_stand_in_const(&mk_thm(pub_realized_thm_n, pf2), Exported::AsIs, true).is_err(), "replay must reject unchecked pf2");
+        assert!(meta.adopt_stand_in_const(&mk_thm(pub_realized_thm_n, pf1), Exported::AsIs, true).unwrap().is_some());
 
         // 2. Direct stand-in tests for matching/mismatched adoption & private/public view rules.
         meta.enter_module(direct_stand_in_m);

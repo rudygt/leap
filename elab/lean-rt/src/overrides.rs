@@ -5908,3 +5908,19 @@ impl Signature for LcnfExplicitBoxingRun {
     fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), args.get(2), args.get(3), args.get(4), args.get(5), ) }
 }
 
+/// `Leap.foldConstsResult._redArg`, of `Leap.foldConstsResult : {α : Type} → (Lean.Name → α → α) → Lean.Expr → α → Lean.Expr.FoldConstsImpl.State → α`
+pub enum FoldConstsResult {}
+
+impl ParamAt<0> for FoldConstsResult { type T = Any; }
+impl ParamAt<1> for FoldConstsResult { type T = Expr; }
+impl ParamAt<2> for FoldConstsResult { type T = Any; }
+impl ParamAt<3> for FoldConstsResult { type T = Any; }
+impl Signature for FoldConstsResult {
+    const NAME: &'static str = "Leap.foldConstsResult._redArg";
+    const SIG: &'static Sig = &Sig { params: &[<Obj<Any> as Param>::PASS, <Obj<Expr> as Param>::PASS, <Obj<Any> as Param>::PASS, <Obj<Any> as Param>::PASS], result: <Obj<Any> as Give>::PASS };
+    type Params<'a> = (Obj<Any>, Obj<Expr>, Obj<Any>, Obj<Any>, );
+    type Result = Obj<Any>;
+    #[inline(always)]
+    fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), args.get(2), args.get(3), ) }
+}
+

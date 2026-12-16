@@ -2,6 +2,8 @@
 
 The goal is a machine-checked theorem about the Rust code of leap-kernel as leap calls it: every safe declaration it accepts through its entry points is derivable in Lean's typing rules, relative to explicitly stated premises for what the process did not check itself (imports, snapshots). Separately, those rules are consistent. The kernel is written to fit the proof, not the other way round: the proof says what a kernel must check, and checks it shows to be unnecessary are removed from the kernel.
 
+[Assumptions and evidence](ASSUMPTIONS.md) explains what the theorems say, what a release needs to establish and how to inspect the evidence.
+
 [PROOF-STATUS.md](PROOF-STATUS.md) describes an earlier attempt on the `kernel-proof` branch, which simulated the existing kernel against a set model and is paused. Nothing here builds on its Lean code.
 
 ## Layers

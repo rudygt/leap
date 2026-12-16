@@ -2616,6 +2616,7 @@ Kernel.Funs	def	Kernel.parse.IndexMap.rollback_loop0.mutual	public
 Kernel.Funs	def	Kernel.parse.IndexMap.rollback_loop1	public
 Kernel.Funs	def	Kernel.parse.IndexMap.rollback_loop1.mutual	public
 Kernel.Funs	def	Kernel.parse.IndexUndo.Insts.CoreDefaultDefault.default	public
+Kernel.Funs	def	Kernel.parse.Input.bind_checkers	public
 Kernel.Funs	def	Kernel.parse.Input.check_closed	public
 Kernel.Funs	def	Kernel.parse.Input.check_dependencies	public
 Kernel.Funs	def	Kernel.parse.Input.check_dependencies_loop_loop	public
@@ -2971,6 +2972,7 @@ Kernel.Funs	def	Kernel.parse.checkers.Pool.impl.idle	public
 Kernel.Funs	def	Kernel.parse.checkers.Pool.new	public
 Kernel.Funs	def	Kernel.parse.checkers.Thread.Insts.CoreCloneClone.clone	public
 Kernel.Funs	def	Kernel.parse.checkers.deliver	public
+Kernel.Funs	def	Kernel.parse.checkers.pool	public
 Kernel.Funs	def	Kernel.parse.checkers.send	public
 Kernel.Funs	def	Kernel.parse.checkers.serve_loop	public
 Kernel.Funs	def	Kernel.parse.checkers.spawn	public
@@ -6480,6 +6482,7 @@ Layered.Stateful.DagHost	constructor	Layered.Stateful.ConcurrentRuntimeM6.mk	pub
 Layered.Stateful.DagHost	constructor	Layered.Stateful.DropM6.frozen	public
 Layered.Stateful.DagHost	constructor	Layered.Stateful.DropM6.input	public
 Layered.Stateful.DagHost	constructor	Layered.Stateful.DropM6.modToken	public
+Layered.Stateful.DagHost	constructor	Layered.Stateful.DropM6.pool	public
 Layered.Stateful.DagHost	constructor	Layered.Stateful.DropM6.token	public
 Layered.Stateful.DagHost	constructor	Layered.Stateful.EnvFilePreservesStaging.cons	public
 Layered.Stateful.DagHost	constructor	Layered.Stateful.EnvFilePreservesStaging.nil	public
@@ -6489,6 +6492,7 @@ Layered.Stateful.DagHost	def	Layered.Stateful.ExecToConcurrentM6	public
 Layered.Stateful.DagHost	def	Layered.Stateful.MappedBytes	public
 Layered.Stateful.DagHost	def	Layered.Stateful.NoReuseAfterUnwindM6	public
 Layered.Stateful.DagHost	def	Layered.Stateful.OpenPublicM6	public
+Layered.Stateful.DagHost	def	Layered.Stateful.OpenPublicPoolM6	public
 Layered.Stateful.DagHost	def	Layered.Stateful.PublicWellBracketedM6	public
 Layered.Stateful.DagHost	def	Layered.Stateful.RenamedContentM6	public
 Layered.Stateful.DagHost	def	Layered.Stateful.RetainedFrameM6	public
@@ -6503,11 +6507,13 @@ Layered.Stateful.DagHost	def	Layered.Stateful.m6EntryCode	public
 Layered.Stateful.DagHost	def	Layered.Stateful.m6LeaveState	public
 Layered.Stateful.DagHost	def	Layered.Stateful.m6PublicOps	public
 Layered.Stateful.DagHost	def	Layered.Stateful.m6SessionLeaveState	public
+Layered.Stateful.DagHost	def	Layered.Stateful.openPublicPoolStepM6	public
 Layered.Stateful.DagHost	def	Layered.Stateful.openPublicStepM6	public
 Layered.Stateful.DagHost	def	Layered.Stateful.pathOfString	public
 Layered.Stateful.DagHost	def	Layered.Stateful.projectLeaveReturnsM6	public
 Layered.Stateful.DagHost	def	Layered.Stateful.retiredOnUnwindM6	public
 Layered.Stateful.DagHost	def	Layered.Stateful.sessionArgsAtM6	public
+Layered.Stateful.DagHost	def	Layered.Stateful.usesHandleM6	public
 Layered.Stateful.DagHost	field	Layered.Stateful.ConcurrentRuntimeM6.atom	public
 Layered.Stateful.DagHost	field	Layered.Stateful.ConcurrentRuntimeM6.base	public
 Layered.Stateful.DagHost	field	Layered.Stateful.ConcurrentRuntimeM6.bracketed	public
@@ -6528,6 +6534,16 @@ Layered.Stateful.DagHost	import	LeapRefinement.Host.SessionProgram	-
 Layered.Stateful.DagHost	inductive	Layered.Stateful.ConcurrentRuntimeM6	public
 Layered.Stateful.DagHost	inductive	Layered.Stateful.DropM6	public
 Layered.Stateful.DagHost	inductive	Layered.Stateful.EnvFilePreservesStaging	public
+Layered.Stateful.DagHost	theorem	Layered.Stateful.boundaryReplay_pools_lt_nextPoolId	public
+Layered.Stateful.DagHost	theorem	Layered.Stateful.boundaryReplay_start_pools_lt_nextPoolId	public
+Layered.Stateful.DagHost	theorem	Layered.Stateful.boundaryStep_pools_lt_nextPoolId	public
+Layered.Stateful.DagHost	theorem	Layered.Stateful.concurrentRuntimeM6_pool_lookup_survives	public
+Layered.Stateful.DagHost	theorem	Layered.Stateful.loadLeaveState_pools	private
+Layered.Stateful.DagHost	theorem	Layered.Stateful.m6LeaveState_pool_props	public
+Layered.Stateful.DagHost	theorem	Layered.Stateful.m6SessionLeaveState_pools	private
+Layered.Stateful.DagHost	theorem	Layered.Stateful.openPublicPool_foldl_mem	private
+Layered.Stateful.DagHost	theorem	Layered.Stateful.openPublicPool_mem_after_enter	public
+Layered.Stateful.DagHost	theorem	Layered.Stateful.poolAccessM6_argsAt	public
 Layered.Stateful.DagHost	theorem	Layered.Stateful.receiverAccessM6_argsAt	public
 Layered.Stateful.DagSim	constructor	Layered.Stateful.AcceptedStateM6.mk	public
 Layered.Stateful.DagSim	constructor	Layered.Stateful.OpenCp.modInner	public
@@ -6569,10 +6585,14 @@ Layered.Stateful.DagTypes	abbrev	Layered.Stateful.CallReturnM6	public
 Layered.Stateful.DagTypes	abbrev	Layered.Stateful.FrozenId	public
 Layered.Stateful.DagTypes	abbrev	Layered.Stateful.IoError	public
 Layered.Stateful.DagTypes	abbrev	Layered.Stateful.ModuleTokenId	public
+Layered.Stateful.DagTypes	abbrev	Layered.Stateful.PoolId	public
 Layered.Stateful.DagTypes	abbrev	Layered.Stateful.TranscriptM6	public
 Layered.Stateful.DagTypes	constructor	Layered.Stateful.AbiModuleArg.mk	public
 Layered.Stateful.DagTypes	constructor	Layered.Stateful.CallEventM6.mk	public
 Layered.Stateful.DagTypes	constructor	Layered.Stateful.CallM6.beginModuleArtifact	public
+Layered.Stateful.DagTypes	constructor	Layered.Stateful.CallM6.bindCheckers	public
+Layered.Stateful.DagTypes	constructor	Layered.Stateful.CallM6.checkerPool	public
+Layered.Stateful.DagTypes	constructor	Layered.Stateful.CallM6.cloneCheckers	public
 Layered.Stateful.DagTypes	constructor	Layered.Stateful.CallM6.commitModuleArtifact	public
 Layered.Stateful.DagTypes	constructor	Layered.Stateful.CallM6.enterRootView	public
 Layered.Stateful.DagTypes	constructor	Layered.Stateful.CallM6.freeze	public
@@ -6589,6 +6609,9 @@ Layered.Stateful.DagTypes	constructor	Layered.Stateful.DagWiring.mk	public
 Layered.Stateful.DagTypes	constructor	Layered.Stateful.EventM6.mk	public
 Layered.Stateful.DagTypes	constructor	Layered.Stateful.HostObsM6.mk	public
 Layered.Stateful.DagTypes	constructor	Layered.Stateful.HostStateM6.mk	public
+Layered.Stateful.DagTypes	constructor	Layered.Stateful.PoolAccess.exclusive	public
+Layered.Stateful.DagTypes	constructor	Layered.Stateful.PoolAccess.none	public
+Layered.Stateful.DagTypes	constructor	Layered.Stateful.PoolAccess.shared	public
 Layered.Stateful.DagTypes	def	Layered.Stateful.AbiModuleArg.AtABI	public
 Layered.Stateful.DagTypes	def	Layered.Stateful.CallM6.targetInput	public
 Layered.Stateful.DagTypes	def	Layered.Stateful.DagWiring.lt	public
@@ -6599,9 +6622,11 @@ Layered.Stateful.DagTypes	def	Layered.Stateful.HostObsM6.apply	public
 Layered.Stateful.DagTypes	def	Layered.Stateful.HostStateM6.allocFrozen	public
 Layered.Stateful.DagTypes	def	Layered.Stateful.HostStateM6.allocInput	public
 Layered.Stateful.DagTypes	def	Layered.Stateful.HostStateM6.allocModToken	public
+Layered.Stateful.DagTypes	def	Layered.Stateful.HostStateM6.allocPool	public
 Layered.Stateful.DagTypes	def	Layered.Stateful.HostStateM6.allocToken	public
 Layered.Stateful.DagTypes	def	Layered.Stateful.HostStateM6.dropInput	public
 Layered.Stateful.DagTypes	def	Layered.Stateful.HostStateM6.dropModToken	public
+Layered.Stateful.DagTypes	def	Layered.Stateful.HostStateM6.dropPool	public
 Layered.Stateful.DagTypes	def	Layered.Stateful.HostStateM6.dropToken	public
 Layered.Stateful.DagTypes	def	Layered.Stateful.HostStateM6.empty	public
 Layered.Stateful.DagTypes	def	Layered.Stateful.HostStateM6.updateInput	public
@@ -6614,6 +6639,8 @@ Layered.Stateful.DagTypes	def	Layered.Stateful.abiProvenance	public
 Layered.Stateful.DagTypes	def	Layered.Stateful.abiSections	public
 Layered.Stateful.DagTypes	def	Layered.Stateful.abiSlice	public
 Layered.Stateful.DagTypes	def	Layered.Stateful.endStateM6	public
+Layered.Stateful.DagTypes	def	Layered.Stateful.instDecidableEqPoolAccess.decEq	public
+Layered.Stateful.DagTypes	def	Layered.Stateful.poolAccessM6	public
 Layered.Stateful.DagTypes	def	Layered.Stateful.receiverAccessM6	public
 Layered.Stateful.DagTypes	def	Layered.Stateful.setFnM6	public
 Layered.Stateful.DagTypes	field	Layered.Stateful.AbiModuleArg.imports	public
@@ -6638,6 +6665,7 @@ Layered.Stateful.DagTypes	field	Layered.Stateful.EventM6.ret	public
 Layered.Stateful.DagTypes	field	Layered.Stateful.HostObsM6.droppedFrozens	public
 Layered.Stateful.DagTypes	field	Layered.Stateful.HostObsM6.droppedInputs	public
 Layered.Stateful.DagTypes	field	Layered.Stateful.HostObsM6.droppedModTokens	public
+Layered.Stateful.DagTypes	field	Layered.Stateful.HostObsM6.droppedPools	public
 Layered.Stateful.DagTypes	field	Layered.Stateful.HostObsM6.droppedTokens	public
 Layered.Stateful.DagTypes	field	Layered.Stateful.HostObsM6.limitsBefore	public
 Layered.Stateful.DagTypes	field	Layered.Stateful.HostStateM6.frozens	public
@@ -6648,7 +6676,9 @@ Layered.Stateful.DagTypes	field	Layered.Stateful.HostStateM6.nextFrozenId	public
 Layered.Stateful.DagTypes	field	Layered.Stateful.HostStateM6.nextInputId	public
 Layered.Stateful.DagTypes	field	Layered.Stateful.HostStateM6.nextModToken	public
 Layered.Stateful.DagTypes	field	Layered.Stateful.HostStateM6.nextOwner	public
+Layered.Stateful.DagTypes	field	Layered.Stateful.HostStateM6.nextPoolId	public
 Layered.Stateful.DagTypes	field	Layered.Stateful.HostStateM6.nextTokenEvent	public
+Layered.Stateful.DagTypes	field	Layered.Stateful.HostStateM6.pools	public
 Layered.Stateful.DagTypes	field	Layered.Stateful.HostStateM6.tokens	public
 Layered.Stateful.DagTypes	import	Init	-
 Layered.Stateful.DagTypes	import	Layered.Stateful.Module	-
@@ -6665,6 +6695,8 @@ Layered.Stateful.DagTypes	inductive	Layered.Stateful.DagWiring	public
 Layered.Stateful.DagTypes	inductive	Layered.Stateful.EventM6	public
 Layered.Stateful.DagTypes	inductive	Layered.Stateful.HostObsM6	public
 Layered.Stateful.DagTypes	inductive	Layered.Stateful.HostStateM6	public
+Layered.Stateful.DagTypes	inductive	Layered.Stateful.PoolAccess	public
+Layered.Stateful.DagTypes	instance	Layered.Stateful.instDecidableEqPoolAccess	public
 Layered.Stateful.DagTypes	theorem	Layered.Stateful.DagWiring.runMono	public
 Layered.Stateful.DagTypes	theorem	Layered.Stateful.DagWiring.wf	public
 Layered.Stateful.DagTypes	theorem	Layered.Stateful.drawOwner_pair_strict	public
@@ -6678,6 +6710,9 @@ Layered.Stateful.Module	def	Layered.Stateful.u8OfUInt8	public
 LeapRefinement.Decode	def	Leap.EndStatement.UniverseArgs.toList	public
 LeapRefinement.Decode	def	Leap.EndStatement.strToUTF8?	public
 LeapRefinement.EndStatement.Calls	constructor	Leap.EndStatement.AbiEntry.beginModuleArtifact	public
+LeapRefinement.EndStatement.Calls	constructor	Leap.EndStatement.AbiEntry.bindCheckers	public
+LeapRefinement.EndStatement.Calls	constructor	Leap.EndStatement.AbiEntry.checkerPool	public
+LeapRefinement.EndStatement.Calls	constructor	Leap.EndStatement.AbiEntry.checkersClone	public
 LeapRefinement.EndStatement.Calls	constructor	Leap.EndStatement.AbiEntry.checkpoint	public
 LeapRefinement.EndStatement.Calls	constructor	Leap.EndStatement.AbiEntry.commitCheckpoint	public
 LeapRefinement.EndStatement.Calls	constructor	Leap.EndStatement.AbiEntry.commitModuleArtifact	public
@@ -7371,6 +7406,7 @@ LeapRefinement.Host.Generated.Bodies.L000_11	def	Leap.Host.Generated.Body.Kernel
 LeapRefinement.Host.Generated.Bodies.L000_11	def	Leap.Host.Generated.Body.Kernel.verified_interner.Interner.get.i2660750862.LeapRefinement.Host.Generated.Bodies.L000_11	public
 LeapRefinement.Host.Generated.Bodies.L000_11	def	Leap.Host.Generated.Body.Kernel.verified_interner.Interner.insert.i255101086.LeapRefinement.Host.Generated.Bodies.L000_11	public
 LeapRefinement.Host.Generated.Bodies.L000_11	def	Leap.Host.Generated.Body.Kernel.verified_interner.Interner.remove_exact.i1859673287.LeapRefinement.Host.Generated.Bodies.L000_11	public
+LeapRefinement.Host.Generated.Bodies.L000_12	def	Leap.Host.Generated.Body.Kernel.parse.checkers.pool	public
 LeapRefinement.Host.Generated.Bodies.L000_12	def	Leap.Host.Generated.Body.Kernel.storage.Base.Insts.CoreOpsIndexIndexUsizeT.index.i2262948478.LeapRefinement.Host.Generated.Bodies.L000_12	public
 LeapRefinement.Host.Generated.Bodies.L000_12	def	Leap.Host.Generated.Body.Kernel.storage.Base.get.i1853375836.LeapRefinement.Host.Generated.Bodies.L000_12	public
 LeapRefinement.Host.Generated.Bodies.L000_12	def	Leap.Host.Generated.Body.Kernel.storage.Base.get_packed.i1257635860.LeapRefinement.Host.Generated.Bodies.L000_12	public
@@ -9552,6 +9588,7 @@ LeapRefinement.Host.Generated.Bodies.Sites	def	Leap.Host.Generated.Body.StdModel
 LeapRefinement.Host.Generated.Bodies.Sites	def	Leap.Host.Generated.Body.StdModel.extendLoop.i740199576.LeapRefinement.Host.Generated.Bodies.Sites	public
 LeapRefinement.Host.Generated.Bodies.Sites	def	Leap.Host.Generated.Body.StdModel.extendLoop.i799271490.LeapRefinement.Host.Generated.Bodies.Sites	public
 LeapRefinement.Host.Generated.Bodies.Sites	def	Leap.Host.Generated.Body.StdModel.extendLoop.i990931049.LeapRefinement.Host.Generated.Bodies.Sites	public
+LeapRefinement.Host.Generated.Recovers.L000_12	theorem	Leap.Host.Generated.Body.Kernel.parse.checkers.pool.recovers	public
 LeapRefinement.Host.Generated.Recovers.L000_5	theorem	Leap.Host.Generated.Body.Kernel.parse.Input.get_level.recovers	public
 LeapRefinement.Host.Generated.Recovers.L000_5	theorem	Leap.Host.Generated.Body.Kernel.parse.Input.name_text.recovers	public
 LeapRefinement.Host.Generated.Recovers.L000_6	theorem	Leap.Host.Generated.Body.Kernel.parse.views.Input.repeated.recovers	public
@@ -9771,6 +9808,7 @@ LeapRefinement.Host.ResourceReplay	def	Leap.Host.Occurrence.OnceLockState.empty	
 LeapRefinement.Host.ResourceReplay	def	Leap.Host.Occurrence.OnceLockState.set	public
 LeapRefinement.Host.ResourceReplay	def	Leap.Host.Occurrence.SiteEffect	public
 LeapRefinement.Host.ResourceReplay	def	Leap.Host.Occurrence.StdMutexState.alloc	public
+LeapRefinement.Host.ResourceReplay	def	Leap.Host.Occurrence.StdMutexState.allocPrivateIdle	public
 LeapRefinement.Host.ResourceReplay	def	Leap.Host.Occurrence.StdMutexState.empty	public
 LeapRefinement.Host.ResourceReplay	def	Leap.Host.Occurrence.StdMutexState.set	public
 LeapRefinement.Host.ResourceReplay	def	Leap.Host.Occurrence.ThreadStarts.empty	public

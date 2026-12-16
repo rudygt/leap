@@ -1,11 +1,9 @@
 import Layered.Check.RawReaders
 import Layered.Check.Instantiate
-import Layered.Check.NdjsonFootprint
 import Layered.Check.DeclInsertDeps
 import Layered.Check.DepForLiterals
 import Layered.Check.InstallUninterpreted
-import Layered.Check.CommitRewind
-import Layered.Check.NdjsonInstall
+import Layered.Check.NdjsonInductive
 import Layered.Check.FlushFields
 import Layered.Session.Declare
 import LeapRefinement.Models.Host
@@ -623,94 +621,11 @@ theorem uninterp_ok {self self' : parse.Input} {root : U32} {params : Slice U32}
 
 /-! ### The checks of `install` -/
 
-/-- What the checks of `install` keep: the input's core, the dependency mode, and closed marks with their literal
-support. -/
-structure IChecked (inp s : parse.Input) : Prop where
-  core : InputInstallCoreEq s inp
-  mode : s.recording_deps = inp.recording_deps
-  closed : DepClosed s
-  literals : LiteralAdmission s
-
 /-- A root whose constants are declared or are the row `self` itself, and whose literals have their support
 spelled. -/
 def RootOK (inp : parse.Input) (self root : U32) : Prop :=
   (∀ n, ConstReach (termCell inp.t.scope) root n → Declared inp n ∨ n = self) ∧
     ∀ nm, LiteralAt (termCell inp.t.scope) root nm → Spelled inp.env nm
-
-theorem LiteralAdmission.tables {a b : parse.Input} (eq : DepTablesEq b a) (flag : b.string_package = a.string_package)
-    (lit : LiteralAdmission a) : LiteralAdmission b := by
-  obtain ⟨ht, he, _, hr, ho, hd⟩ := eq
-  refine ⟨fun h => he ▸ lit.cached (flag ▸ h), fun root nm marked literal => ?_⟩
-  apply he ▸ lit.memo root nm _ (ht ▸ literal)
-  simpa only [DepMarked, hr, ho, hd] using marked
-
-theorem IChecked.t {inp s : parse.Input} (hk : IChecked inp s) : s.t = inp.t := hk.core.1
-
-theorem IChecked.env {inp s : parse.Input} (hk : IChecked inp s) : s.env = inp.env := hk.core.2.1
-
-theorem IChecked.views {inp s : parse.Input} (hk : IChecked inp s) : s.views = inp.views :=
-  hk.core.2.2.2.2.2.2.2.1
-
-theorem IChecked.declared {inp s : parse.Input} (hk : IChecked inp s) {n : U32} (h : Declared s n) : Declared inp n :=
-  (declared_congr hk.views hk.env).mp h
-
-theorem IChecked.tables {inp s s' : parse.Input} (hk : IChecked inp s) (hc : InputInstallCoreEq s' s)
-    (ht : DepTablesEq s' s) (flag : s'.string_package = s.string_package) : IChecked inp s' :=
-  ⟨hc.trans hk.core, ht.2.2.2.1.trans hk.mode, hk.closed.tables ht, LiteralAdmission.tables ht flag hk.literals⟩
-
-private theorem universe_scope_flag {a b : parse.Input} {root : U32} {params : Slice U32} {nm : U32}
-    (call : parse.Input.check_universe_scope a root params nm = Result.ok (.Ok (), b)) :
-    b.string_package = a.string_package := by
-  have fastWithin {i j : parse.Input} {root params flag} (h : parse.Input.params_within_fast i root params = Result.ok (flag, j)) :
-      j.string_package = i.string_package := by
-    change (restoreUniverseScopeCaches i j).string_package = _
-    rw [params_within_fast_frame h]
-  unfold parse.Input.check_universe_scope at call
-  unwind call using [fastWithin]
-  all_goals first
-    | (simp at call; done)
-    | (cases (Prod.mk.inj (Result.ok_injective call)).1; done)
-    | (cases Result.ok_injective call; clear_steps; simp_all only)
-
-theorem IChecked.scope {inp s s' : parse.Input} {root : U32} {params : Slice U32} {nm : U32} (hk : IChecked inp s)
-    (h : parse.Input.check_universe_scope s root params nm = Result.ok (.Ok (), s')) : IChecked inp s' :=
-  hk.tables (check_universe_scope_install_core h) (universe_scope_tables h) (universe_scope_flag h)
-
-theorem IChecked.dep {inp s s' : parse.Input} {root self : U32} (hk : IChecked inp s) (hplain : inp.recording_deps = false)
-    (hnt : NameTablesOK inp.env) (hwf : TermStoreWF inp.t.scope) (hcells : TermCellsDecode inp.t.scope)
-    (h : parse.Input.check_dependencies s root = Result.ok (.Ok (), s')) : IChecked inp s' ∧ RootOK inp self root := by
-  have ht := hk.t
-  have he := hk.env
-  have hwf' : TermStoreWF s.t.scope := ht ▸ hwf
-  have hcells' : TermCellsDecode s.t.scope := ht ▸ hcells
-  obtain ⟨-, -, -, hr, hdc', hreach, -⟩ := dep_ok hwf' hcells' hk.closed h
-  obtain ⟨-, hlit', hroot⟩ := plain_dependencies_literals (hk.mode.trans hplain) (he ▸ hnt) hwf' hcells' hk.closed
-    hk.literals h
-  refine ⟨⟨(check_dependencies_install_core h).trans hk.core, hr.trans hk.mode, hdc', hlit'⟩,
-    fun n hn => .inl (hk.declared (hreach n (ht ▸ hn))), fun nm hl => he ▸ hroot nm (ht ▸ hl)⟩
-
-theorem IChecked.dep_mono {inp s s' : parse.Input} {root self : U32} (hk : IChecked inp s)
-    (hrec : s.recording_deps = true)
-    (hnt : NameTablesOK inp.env) (hwf : TermStoreWF inp.t.scope) (hcells : TermCellsDecode inp.t.scope)
-    (h : parse.Input.check_dependencies_monotonic s root = Result.ok (.Ok (), s')) :
-    IChecked inp s' ∧ RootOK inp self root := by
-  sorry
-
-theorem IChecked.uninterp {inp s s' : parse.Input} {root : U32} {params : Slice U32} {scope : Slice (U32 × Usize)}
-    {rej : Bool} (hk : IChecked inp s) (hnt : NameTablesOK inp.env)
-    (h : parse.Input.check_uninterpreted_expr s root params scope rej = Result.ok (.Ok (), s')) :
-    IChecked inp s' ∧ (∀ n, ConstReach (termCell inp.t.scope) root n → Declared inp n ∨ ∃ p ∈ scope.val, p.1 = n) ∧
-      ∀ nm, LiteralAt (termCell inp.t.scope) root nm → Spelled inp.env nm := by
-  have ht := hk.t
-  have he := hk.env
-  obtain ⟨⟨sp, hsp⟩, hc', hreach, hlits⟩ := uninterp_ok (he ▸ hnt) hk.literals.cached h
-  have core' := check_uninterpreted_expr_install_core h
-  subst hsp
-  refine ⟨⟨core'.trans hk.core, hk.mode, hk.closed.tables ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩,
-    ⟨hc', fun root nm m l => hk.literals.memo root nm m l⟩⟩, fun n hn => ?_, fun nm hl => he ▸ hlits nm (ht ▸ hl)⟩
-  rcases hreach n (ht ▸ hn) with hd | hs
-  · exact .inl (hk.declared hd)
-  · exact .inr hs
 
 /-! ### Inserting the row -/
 
@@ -781,67 +696,5 @@ theorem DeclsClosed.insert_row {t : term.Terms} {a b : env.Environment} {rows : 
     rcases source hit with rfl | old
     · exact literals root mem nm ⟨e, below, .inr ⟨⟨val, cell⟩, need⟩⟩
     · exact h.str m x old root mem e val below cell nm need
-
-/-- The three facts after inserting a checked plain row into the environment of the checked input `s`, into an input
-`b` that keeps the cells, views and dependency tables of `s`. -/
-theorem insert_facts {inp s b : parse.Input} {rows : U32 → Option env.Decl} {d : env.Decl}
-    (hok : StoreOK inp.t.u.levels inp.t.scope) (hrows : EnvRows inp.env rows) (hdc : DeclsClosed inp.t inp.env)
-    (hts : s.t = inp.t) (hes : s.env = inp.env) (hcl : DepClosed s) (hlt : LiteralAdmission s)
-    (plain : plainKind d.kind) (hroots : ∀ root ∈ declRoots d, RootOK inp d.name root)
-    (hins : Kernel.env.Environment.insert s.env d = Result.ok (.Ok (), b.env))
-    (ht : b.t = s.t) (hv : b.views = s.views) (hr : b.recording_deps = s.recording_deps)
-    (hsm : b.stream_memo = s.stream_memo) (hd : b.dependencies = s.dependencies)
-    (hf : b.string_package = s.string_package) :
-    DeclsClosed b.t b.env ∧ DepClosed b ∧ LiteralAdmission b := by
-  sorry
-
-/-! ### A full batch -/
-
-theorem settle_map_err_ok {r : core.result.Result Unit (error_ast.Error error.Diagnostic)} {t t' : term.Terms}
-    (h : core.result.Result.map_errT0ErrorDiagnosticErrorDiagnosticsettle_batchclosure_1 r t =
-      Result.ok (.Ok (), t')) : r = .Ok () ∧ t' = t := by
-  cases r with
-  | Ok u =>
-    rw [Leap.Host.mapErrDiag_ok] at h
-    cases Result.ok_injective h
-    exact ⟨rfl, rfl⟩
-  | Err e =>
-    rw [Leap.Host.mapErrDiag_err] at h
-    obtain ⟨⟨_, _⟩, _, h⟩ := bind_eq_ok h
-    cases Result.ok_injective h
-
-/-- Checking the queued jobs (`parse.rs`) keeps the three facts: it keeps the cells, the declarations, the name
-tables and the views, may only reset the stream memo, and keeps the string-package flag. -/
-theorem check_queued_facts {a b : parse.Input} {budgets : Usize × Usize}
-    {useNsLex : Bool}
-    (hok : StoreOK a.t.u.levels a.t.scope) (hlw : LevelArenaWF a.t.u.levels) (hinst : InstOK a.t)
-    (hnt : FlushNameTablesOK a.env) (hdc : DeclsClosed a.t a.env) (hdep : DepClosed a) (hlit : LiteralAdmission a)
-    (h : parse.Input.check_queued_with_order a budgets useNsLex = Result.ok (.Ok (), b)) :
-    DeclsClosed b.t b.env ∧ DepClosed b ∧ LiteralAdmission b := by
-  sorry
-
-theorem fingerprint_flag {self self' : parse.Input} {e : U32}
-    {r : core.result.Result U128 (error_ast.Error error.Diagnostic)}
-    (h : declaration.identical.fingerprint_of self e = Result.ok (r, self')) :
-    self'.string_package = self.string_package := by
-  unfold declaration.identical.fingerprint_of at h
-  unwind h
-  (cases Result.ok_injective h; rfl)
-
-/-! ### `install` -/
-
-/-- `install` (`parse.rs:1121-1239`) keeps the declarations closed, the dependency marks closed and their literal
-support: the installed row's type and value were walked, its kind is plain and holds the walked value, and a
-definition's body may name the row itself only on the structural walk of an unsafe or partial row, where the
-inserted row declares it. -/
-theorem install_declsClosed {inp out : parse.Input} {d : env.Decl} {value : Option U32}
-    {thm fp : Bool} {ctx : synthetic.Context} {rows : U32 → Option env.Decl}
-    (hnt : NameTablesOK inp.env) (hok : StoreOK inp.t.u.levels inp.t.scope) (hlw : LevelArenaWF inp.t.u.levels)
-    (hinst : InstOK inp.t) (henv : EnvOK inp.t inp.env ctx rows)
-    (hdc : DeclsClosed inp.t inp.env) (hdep : DepClosed inp) (hlit : LiteralAdmission inp)
-    (hkind : d.kind = .Axiom ∨ (∃ v hh, d.kind = .Definition v hh ∧ value = some v) ∨ d.kind = .Opaque)
-    (h : parse.Input.install inp d value thm fp = Result.ok (.Ok (), out)) :
-    DeclsClosed out.t out.env ∧ DepClosed out ∧ LiteralAdmission out := by
-  sorry
 
 end Layered.Check

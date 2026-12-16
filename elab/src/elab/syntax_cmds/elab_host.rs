@@ -215,14 +215,15 @@ impl<C: Core> Elab<C> {
         self.set_exporting(!private && self.syntax_exposed(attrs));
         let ty = self.m.st().cnst(ty, &[]);
         let value = self.expand_term_macros(value)?;
-        let r: crate::meta::R<_> = (|| {
-            let x = self.elab(&value, Some(ty))?;
+        // Retain the instantiated body (`mkBodyInfo`) for consumers of the info tree, as `elabFunValues` does.
+        let r: crate::meta::R<_> = self.with_body_info(&value, |me| {
+            let x = me.elab(&value, Some(ty))?;
             // `elabMutualDef`'s `synthesizeSyntheticMVarsNoPostponing`.
-            self.synthesize(crate::elab::Postpone::No)?;
-            Ok(x)
-        })();
+            me.synthesize(crate::elab::Postpone::No)?;
+            Ok(me.m.instantiate_mvars(x))
+        });
         let mut x = match r {
-            Ok(x) => self.m.instantiate_mvars(x),
+            Ok(x) => x,
             Err(e) => return Err(match e.report_message() {
                 Ok(m) => format!("elaboration: {}", self.error_text(&m)),
                 Err(_) => "elaboration: postponed or out of fuel".into(),

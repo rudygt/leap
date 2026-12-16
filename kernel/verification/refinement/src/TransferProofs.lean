@@ -56,3 +56,5 @@ import LeapRefinement.Transfer.Twin.InductiveHeader
 import LeapRefinement.Transfer.Twin.InductiveDeclare
 import LeapRefinement.Transfer.Twin.InductiveGroupOrder
 import LeapRefinement.Transfer.Twin.InductiveRecursorNames
+import LeapRefinement.Transfer.Twin.Native
+import LeapRefinement.Transfer.Twin.Quotient

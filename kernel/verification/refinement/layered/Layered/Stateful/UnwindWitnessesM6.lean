@@ -828,11 +828,12 @@ private theorem c1Log_props (inp : parse.Input) (path : String)
   have hAllLane := c1Log_allLane inp path secs hsecs tc pid stagedPath err
   have hsplit := c1Log_split inp path secs hsecs tc pid stagedPath err
   have hDisj : DisjointLivePublicM6 log := by
-    refine ⟨?_, ?_⟩
+    refine ⟨?_, ?_, ?_⟩
     · intro pre l hp c' args' hobs
       rcases hsplit pre l hp with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨habi, _⟩
       · cases hobs
-        exact ⟨fun _ _ h => by simp [OpenPublicM6] at h, fun _ h => by simp [OpenPublicM6] at h⟩
+        exact ⟨fun _ _ h => by simp [OpenPublicM6] at h,
+          fun _ h => by simp [OpenPublicM6] at h, trivial⟩
       · cases hobs
       · rw [Label.isABI, hobs] at habi; cases habi
     · intro pre l hp id hobs
@@ -840,6 +841,11 @@ private theorem c1Log_props (inp : parse.Input) (path : String)
       · cases hobs
       · cases hobs
       · exact absurd hobs (hnd (.input id))
+    · intro pre l hp pid' hobs
+      rcases hsplit pre l hp with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨_, hnd⟩
+      · cases hobs
+      · cases hobs
+      · exact absurd hobs (hnd (.pool pid'))
   have hBrack : PublicWellBracketedM6 log := by
     refine ⟨?_, ?_, ?_⟩
     · intro pre l hp c' args' ret out hobs
@@ -1226,12 +1232,12 @@ private theorem c2Log_props
   have hOpenPre2 : OpenPublicM6 pre2 = ([] : List _) := by
     simp [pre2, c2Pre2, c2Call1Seg, c2UnwindSeg, OpenPublicM6, openPublicStepM6]
   have hDisj : DisjointLivePublicM6 log := by
-    refine ⟨?_, ?_⟩
+    refine ⟨?_, ?_, ?_⟩
     · intro pre l hp c' args' hobs
       rcases hsplit pre l hp with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨habi, _⟩
-      · cases hobs; exact ⟨fun _ _ h => by simp [OpenPublicM6] at h, fun _ h => by simp [OpenPublicM6] at h⟩
+      · cases hobs; exact ⟨fun _ _ h => by simp [OpenPublicM6] at h, fun _ h => by simp [OpenPublicM6] at h, trivial⟩
       · cases hobs
-      · cases hobs; exact ⟨fun _ _ h => by rw [hOpenPre2] at h; simp at h, fun _ h => by rw [hOpenPre2] at h; simp at h⟩
+      · cases hobs; exact ⟨fun _ _ h => by rw [hOpenPre2] at h; simp at h, fun _ h => by rw [hOpenPre2] at h; simp at h, trivial⟩
       · cases hobs
       · rw [Label.isABI, hobs] at habi; cases habi
     · intro pre l hp id hobs
@@ -1241,6 +1247,13 @@ private theorem c2Log_props
       · cases hobs
       · cases hobs
       · exact absurd hobs (hnd (.input id))
+    · intro pre l hp pid' hobs
+      rcases hsplit pre l hp with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨_, hnd⟩
+      · cases hobs
+      · cases hobs
+      · cases hobs
+      · cases hobs
+      · exact absurd hobs (hnd (.pool pid'))
   have hBrack : PublicWellBracketedM6 log := by
     refine ⟨?_, ?_, ?_⟩
     · intro pre l hp c' args' ret out hobs
@@ -1273,7 +1286,7 @@ private theorem c2Log_props
       · cases hobs
       · rw [Label.isABI, hobs] at habi; cases habi
   have hNoReuse : NoReuseAfterUnwindM6 log := by
-    intro pre l post heq c' args' hobs h hu l' hl' c'' args'' hobs'
+    intro pre l post heq c' args' hobs h hu l' hl'
     have hp : pre ++ ([l] : List _) <+: log := ⟨post, by simpa [List.append_assoc] using heq.symm⟩
     rcases hsplit pre l hp with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨habi, _⟩
     · cases hobs
@@ -1285,22 +1298,25 @@ private theorem c2Log_props
           simp [log, c2Log, c2Pre2, c2Call1Seg, c2UnwindSeg, c2Call2Seg, wbErrSiteSeg]
         exact (List.cons.inj (List.append_cancel_left h1)).2
       rw [hpost] at hl'
+      simp only [retiredOnUnwindM6, receiverAccessM6, poolAccessM6, List.append_nil,
+        List.mem_singleton] at hu
+      subst hu
+      refine ⟨fun c'' args'' hobs' => ?_, fun _ hEq => by cases hEq⟩
       simp only [c2Call2Seg, wbErrSiteSeg, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hl'
       rcases hl' with (rfl | (rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl)) | rfl <;> cases hobs'
-      simp [retiredOnUnwindM6, receiverAccessM6] at hu ⊢
-      subst hu; intro hm; cases hm
+      simp [usesHandleM6, receiverAccessM6, poolAccessM6]
     · cases hobs
     · cases hobs
     · rw [Label.isABI, hobs] at habi; cases habi
   have hBanReuse : ¬ NoReuseAfterUnwindM6 (log ++ ([wbEnterLabel 0 inp0 path secs hsecs tc 14] : List _)) := by
     intro hno
-    have hforbid := hno (log.take 17) (wbLeaveUnwoundLabel 0 inp0 path secs hsecs tc 0)
+    have hforbid := (hno (log.take 17) (wbLeaveUnwoundLabel 0 inp0 path secs hsecs tc 0)
       (c2Call2Seg inp1 path secs hsecs tc pid stagedPath err ++ ([wbEnterLabel 0 inp0 path secs hsecs tc 14] : List _))
       (by simp [log, c2Log, c2Pre2, c2Call1Seg, c2UnwindSeg, c2Call2Seg, wbErrSiteSeg])
       (.writeBootstrap 0 path secs tc) ⟨⟨inp0, ⟨hsecs⟩⟩⟩ rfl (.input 0)
-      (by simp [retiredOnUnwindM6, receiverAccessM6])
-      (wbEnterLabel 0 inp0 path secs hsecs tc 14) (by simp) (.writeBootstrap 0 path secs tc) ⟨⟨inp0, ⟨hsecs⟩⟩⟩ rfl
-    exact hforbid (by simp [retiredOnUnwindM6, receiverAccessM6])
+      (by simp [retiredOnUnwindM6, receiverAccessM6, poolAccessM6])
+      (wbEnterLabel 0 inp0 path secs hsecs tc 14) (by simp)).1 (.writeBootstrap 0 path secs tc) ⟨⟨inp0, ⟨hsecs⟩⟩⟩ rfl
+    exact hforbid (by simp [usesHandleM6, receiverAccessM6, poolAccessM6])
   exact ⟨hDisj, hBrack, hNoReuse,
     by simp [log, c2Log, c2Pre2, c2Call1Seg, c2UnwindSeg, c2Call2Seg, wbErrSiteSeg, OpenPublicM6, openPublicStepM6],
     hBanReuse⟩
@@ -1910,5 +1926,169 @@ theorem witness_prod_writeBootstrap_unwind_then_resumed_call
     by simp [cellsUnl2, m6SmReleased, StdMutexState.set],
     by simp [cellsUnl2, m6FsAfterRemove],
     hBanReuse⟩
+
+/-! ### Private checker-pool handle lifetime properties (7 cases, `stateful-layer-m6.md` §1) -/
+
+section PoolHandleLifetimeCases
+
+open Leap.EndStatement
+
+/-- Case 1 (live/drop): dropping a live pool handle removes it from `pools`. -/
+theorem m6Pool_live_drop {p : Nat} (history : List (Label m6ABI p)) (act : Activation p)
+    (st : HostStateM6) (pid : PoolId) (ch : parse.checkers.Checkers) (hlive : st.pools pid = some ch) :
+    (m6PublicOps p).drop history act (.pool pid) st = some (st.dropPool pid) ∧
+      (st.dropPool pid).pools pid = none := by
+  exact ⟨by simp only [m6PublicOps, hlive]; rfl, by simp [HostStateM6.dropPool, setFnM6]⟩
+
+/-- Case 2 (double drop): dropping an already-dropped pool handle is rejected (`none`). -/
+theorem m6Pool_double_drop_rejected {p : Nat} (history : List (Label m6ABI p)) (act : Activation p)
+    (st : HostStateM6) (pid : PoolId) :
+    (m6PublicOps p).drop history act (.pool pid) (st.dropPool pid) = none := by
+  simp [m6PublicOps, HostStateM6.dropPool, setFnM6]
+
+/-- Case 3 (moved/drop): after `bindCheckers iid pid` returns normally, dropping `pid` is rejected. -/
+theorem m6Pool_moved_drop_rejected {p : Nat} (history : List (Label m6ABI p)) (act : Activation p)
+    (st : HostStateM6) (iid : InputId) (pid : PoolId)
+    (args : ArgsM6 (.bindCheckers iid pid)) (inp' : parse.Input) :
+    ∃ post,
+      m6LeaveState st (.bindCheckers iid pid) args () inp' = some post ∧
+      post.pools pid = none ∧
+      (m6PublicOps p).drop history act (.pool pid) post = none := by
+  refine ⟨(st.updateInput iid inp').dropPool pid, rfl, ?_, ?_⟩
+  · simp [HostStateM6.dropPool, setFnM6]
+  · simp [m6PublicOps, HostStateM6.dropPool, setFnM6]
+
+/-- Case 4a (unwound move/drop & reuse): after `bindCheckers iid pid` leaves unwound,
+`NoReuseAfterUnwindM6` forbids later `dropPublic (.pool pid)` as well as later `cloneCheckers pid`
+and `bindCheckers iid' pid`. -/
+theorem m6Pool_unwound_move_excludes_drop_and_reuse {p : Nat} (pre post : List (Label m6ABI p))
+    (act : Activation p) (iid iid' : InputId) (pid : PoolId)
+    (args : ArgsM6 (.bindCheckers iid pid))
+    (hNoReuse : NoReuseAfterUnwindM6
+      (pre ++ ⟨act, .leaveUnwoundABI (.bindCheckers iid pid) args⟩ :: post))
+    (l' : Label m6ABI p) (hl' : l' ∈ post) :
+    l'.observation ≠ .dropPublic (.pool pid) ∧
+    (∀ a, l'.observation ≠ .enterABI (.cloneCheckers pid) a) ∧
+    (∀ a, l'.observation ≠ .enterABI (.bindCheckers iid' pid) a) := by
+  have hmem : DropM6.pool pid ∈ retiredOnUnwindM6 (.bindCheckers iid pid) := by
+    simp [retiredOnUnwindM6, poolAccessM6]
+  have hspec := hNoReuse pre ⟨act, .leaveUnwoundABI (.bindCheckers iid pid) args⟩ post rfl
+    (.bindCheckers iid pid) args rfl (.pool pid) hmem l' hl'
+  refine ⟨hspec.2 pid rfl, fun a hobs => ?_, fun a hobs => ?_⟩
+  · exact hspec.1 (.cloneCheckers pid) a hobs (by simp [usesHandleM6, poolAccessM6])
+  · exact hspec.1 (.bindCheckers iid' pid) a hobs (by simp [usesHandleM6, poolAccessM6])
+
+/-- Case 4b (unwound clone reusable): an unwound `cloneCheckers pid` retires no handle, so
+`NoReuseAfterUnwindM6` permits subsequent reuse or drop of `pid`. -/
+theorem m6Pool_unwound_clone_reusable {p : Nat} (act : Activation p) (pid : PoolId)
+    (args : ArgsM6 (.cloneCheckers pid)) (l' : Label m6ABI p)
+    (hl' : l'.observation = .enterABI (.cloneCheckers pid) args ∨
+           l'.observation = .dropPublic (.pool pid)) :
+    NoReuseAfterUnwindM6 [⟨act, .leaveUnwoundABI (.cloneCheckers pid) args⟩, l'] := by
+  intro pre l post heq c a hobs h hmem
+  cases pre with
+  | nil =>
+    cases heq
+    cases hobs
+    simp [retiredOnUnwindM6, receiverAccessM6, poolAccessM6] at hmem
+  | cons x pre' =>
+    cases pre' with
+    | nil =>
+      cases heq
+      rcases hl' with h1 | h2
+      · simp [h1] at hobs
+      · simp [h2] at hobs
+    | cons _ _ =>
+      have hlen := congrArg List.length heq
+      simp at hlen
+
+/-- Case 5 (two overlapping clones): two distinct lanes may concurrently enter `cloneCheckers pid`
+under `DisjointLivePublicM6`, while a concurrent `bindCheckers` or `dropPublic (.pool pid)` is excluded. -/
+theorem m6Pool_overlapping_clones_admitted {p : Nat}
+    (lane1 lane2 : ResourceId p .lane) (hne : lane1 ≠ lane2) (t1 t2 : ResourceId p .invocation)
+    (pid : PoolId) (ch : parse.checkers.Checkers) :
+    let l1 : Label m6ABI p := ⟨⟨lane1, t1⟩, .enterABI (.cloneCheckers pid) ⟨ch⟩⟩
+    let l2 : Label m6ABI p := ⟨⟨lane2, t2⟩, .enterABI (.cloneCheckers pid) ⟨ch⟩⟩
+    DisjointLivePublicM6 [l1, l2] ∧
+    (∀ (act3 : Activation p),
+      ¬ DisjointLivePublicM6 [l1, ⟨act3, .dropPublic (.pool pid)⟩]) ∧
+    (∀ (act3 : Activation p) (iid : InputId) (inp : parse.Input),
+      ¬ DisjointLivePublicM6 [l1, ⟨act3, .enterABI (.bindCheckers iid pid) ⟨(inp, ch)⟩⟩]) := by
+  intro l1 l2
+  refine ⟨?_, ?_, ?_⟩
+  · refine ⟨?_, ?_, ?_⟩
+    · intro pre l hpref c args hobs
+      cases pre with
+      | nil =>
+        obtain ⟨_, heq⟩ := hpref; cases heq; cases hobs
+        simp [OpenPublicM6, OpenPublicPoolM6, receiverAccessM6, poolAccessM6]
+      | cons x pre' =>
+        cases pre' with
+        | nil =>
+          obtain ⟨_, heq⟩ := hpref; cases heq; cases hobs
+          refine ⟨?_, trivial, ?_⟩
+          · intro t' a' hmem
+            simp only [OpenPublicM6, List.foldl_cons, List.foldl_nil, openPublicStepM6, l1,
+              List.mem_singleton, Prod.mk.injEq, Activation.mk.injEq] at hmem
+            exact hne hmem.1.1.symm
+          · intro act' hmem
+            simp [OpenPublicPoolM6, openPublicPoolStepM6, l1, poolAccessM6] at hmem
+        | cons _ _ =>
+          obtain ⟨tail, heq⟩ := hpref
+          have hlen := congrArg List.length heq
+          simp at hlen
+    · intro pre l hpref id hobs
+      cases pre with
+      | nil => obtain ⟨_, heq⟩ := hpref; cases heq; cases hobs
+      | cons _ pre' =>
+        cases pre' with
+        | nil => obtain ⟨_, heq⟩ := hpref; cases heq; cases hobs
+        | cons _ _ =>
+          obtain ⟨tail, heq⟩ := hpref; have hlen := congrArg List.length heq; simp at hlen
+    · intro pre l hpref pid' hobs
+      cases pre with
+      | nil => obtain ⟨_, heq⟩ := hpref; cases heq; cases hobs
+      | cons _ pre' =>
+        cases pre' with
+        | nil => obtain ⟨_, heq⟩ := hpref; cases heq; cases hobs
+        | cons _ _ =>
+          obtain ⟨tail, heq⟩ := hpref; have hlen := congrArg List.length heq; simp at hlen
+  · intro act3 hdisj
+    have h := hdisj.2.2 [l1] ⟨act3, .dropPublic (.pool pid)⟩ ⟨[], rfl⟩ pid rfl ⟨lane1, t1⟩
+    exact h.2 (by simp [OpenPublicPoolM6, openPublicPoolStepM6, l1, poolAccessM6])
+  · intro act3 iid inp hdisj
+    have h := (hdisj.1 [l1] ⟨act3, .enterABI (.bindCheckers iid pid) ⟨(inp, ch)⟩⟩ ⟨[], rfl⟩
+      (.bindCheckers iid pid) ⟨(inp, ch)⟩ rfl).2.2 ⟨lane1, t1⟩
+    exact h.2 (by simp [OpenPublicPoolM6, openPublicPoolStepM6, l1, poolAccessM6])
+
+/-- Case 6 (distinct handles on one `Arc`) and Case 7 (persistent slot reuse across different
+session serials): a single created slot `pid0` may be cloned to `pid1 ≠ pid0` (aliasing the same
+`Checkers` value), bound to input `iid0`, and after `iid0` is replaced by a fresh session serial
+`iid1`, cloned again to `pid2 ≠ pid0` and bound to `iid1` while `pid0` stays live throughout. -/
+theorem m6Pool_distinct_handles_and_slot_reuse
+    (ch : parse.checkers.Checkers) (inp0 inp1 : parse.Input) :
+    let st0 := HostStateM6.empty
+    let pid0 := st0.nextPoolId
+    let st1 := st0.allocPool ch
+    let iid0 := st1.nextInputId
+    let st2 := st1.allocInput inp0
+    let pid1 := st2.nextPoolId
+    let st3 := st2.allocPool ch
+    let st4 := (st3.updateInput iid0 { inp0 with checkers := ch }).dropPool pid1
+    let st5 := st4.dropInput iid0
+    let iid1 := st5.nextInputId
+    let st6 := st5.allocInput inp1
+    let pid2 := st6.nextPoolId
+    let st7 := st6.allocPool ch
+    let st8 := (st7.updateInput iid1 { inp1 with checkers := ch }).dropPool pid2
+    pid0 ≠ pid1 ∧ pid0 ≠ pid2 ∧ pid1 ≠ pid2 ∧ iid0 ≠ iid1 ∧
+    st3.pools pid0 = some ch ∧ st3.pools pid1 = some ch ∧
+    st4.pools pid0 = some ch ∧ st4.pools pid1 = none ∧
+    st8.pools pid0 = some ch ∧ st8.pools pid2 = none ∧
+    st8.inputs iid1 = some { inp1 with checkers := ch } := by
+  simp [HostStateM6.empty, HostStateM6.allocPool, HostStateM6.allocInput,
+    HostStateM6.updateInput, HostStateM6.dropPool, HostStateM6.dropInput, setFnM6]
+
+end PoolHandleLifetimeCases
 
 end Layered.Stateful.UnwindWitnessesM6

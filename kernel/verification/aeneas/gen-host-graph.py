@@ -410,6 +410,46 @@ def check_site_functions(bodies):
     if unlock != "do core.mem.drop guard" or "(guard : std.sync.poison.mutex.MutexGuard" not in bodies["storage.page_cache.unlock.source"]:
         raise ValueError(f"page_cache::unlock is not the drop of its guard: {unlock}")
 
+    # Verify every `Mutex::new` call in the extracted definitions: the two idle-list creations
+    # (`parse.checkers.Pool.new` confined to `CHECKERS`, and `parse.checkers.pool`) plus the four
+    # non-idle kinds, each with exact multiplicity 1. Fail closed on any other creation.
+    expected_mutex_news = {
+        "parse.checkers.Pool.new": ("alloc.vec.Vec.new parse.checkers.Thread", 1),
+        "parse.checkers.pool": ("alloc.vec.Vec.new parse.checkers.Thread", 1),
+        "parse.checkers.Checkers.run": (None, 1),
+        "parse.Input.dispatch_batch.closure_2.Insts.CoreOpsFunctionFnMutTupleUsizeMutexPairUsizeUsize.call_mut": (None, 1),
+        "storage.page_cache.Cache.new": (None, 1),
+        "snapshot.STAGING_LOCK": (None, 1),
+    }
+    actual_mutex_news = {
+        name: len(re.findall(r"\bstd\.sync\.poison\.mutex\.Mutex\.new\b", text.partition(":=")[2]))
+        for name, text in bodies.items()
+        if not name.startswith("std.sync.poison.mutex.Mutex.new")
+        and re.search(r"\bstd\.sync\.poison\.mutex\.Mutex\.new\b", text.partition(":=")[2])
+    }
+    if set(actual_mutex_news) != set(expected_mutex_news):
+        raise ValueError(
+            f"unexpected Mutex::new call sites: got {sorted(actual_mutex_news)}, "
+            f"expected {sorted(expected_mutex_news)}"
+        )
+    for name, (req_arg, req_count) in expected_mutex_news.items():
+        if actual_mutex_news[name] != req_count:
+            raise ValueError(f"{name}: expected {req_count} Mutex::new call, got {actual_mutex_news[name]}")
+        rhs = " ".join(bodies[name].partition(":=")[2].split())
+        if req_arg is not None and f"std.sync.poison.mutex.Mutex.new ({req_arg})" not in rhs:
+            raise ValueError(f"{name}: idle Mutex::new argument changed from ({req_arg})")
+    pool_new_callers = {
+        name: len(re.findall(r"\bparse\.checkers\.Pool\.new\b", text.partition(":=")[2]))
+        for name, text in bodies.items()
+        if name != "parse.checkers.Pool.new"
+        and re.search(r"\bparse\.checkers\.Pool\.new\b", text.partition(":=")[2])
+    }
+    if pool_new_callers != {"parse.checkers.CHECKERS": 1}:
+        raise ValueError(f"parse.checkers.Pool.new must be called only once from CHECKERS, got {pool_new_callers}")
+    checkers_rhs = " ".join(bodies["parse.checkers.CHECKERS"].partition(":=")[2].split())
+    if checkers_rhs != "parse.checkers.Pool.new":
+        raise ValueError(f"parse.checkers.CHECKERS is no longer parse.checkers.Pool.new: {checkers_rhs}")
+
 def instructions(bodies):
     check_site_functions(bodies)
     with (ROOT / "inventory/m1-callsites.tsv").open() as f:
@@ -605,8 +645,8 @@ def OnceLockLevel.init (k : PageRecordKind) :
   | .super => storage.page_cache.Cache.get.closure.Insts.CoreOpsFunctionFnOnceTupleBoxSliceOnceLockBoxSlice k.record
   | .page => storage.page_cache.Cache.get.closure_1.Insts.CoreOpsFunctionFnOnceTupleBoxSlice k.record
 
-/-- The mutexes the kernel creates: a page cache's residents, a claim queue, the pool's idle list (the `CHECKERS`
-static's, which Aeneas evaluates at every use), a work's result handle, and the process-wide `STAGING_LOCK`
+/-- The mutexes the kernel creates: a page cache's residents, a claim queue, a checking pool's idle list
+(the `CHECKERS` static's or a private pool's), a work's result handle, and the process-wide `STAGING_LOCK`
 static (uniqueness checked by `check-staging-lock.py`). -/
 inductive MutexKind where
   | residents (k : PageRecordKind)
@@ -697,7 +737,7 @@ def emit_instructions(bodies, sites):
     once = "std.sync.once_lock.OnceLock"
     mutex = "std.sync.poison.mutex"
     for ctor, arg, reply, call in (
-        ("onceLockNew (k : PageRecordKind) (l : OnceLockLevel)", ".onceLockNew k l => Unit",
+        ("onceLockNew (k : PageRecordKind) (l : OnceLockLevel)", ".onceLockNew _ _ => Unit",
          f".onceLockNew k l => {once} (l.Value k)", f".onceLockNew k l, () => {once}.new (l.Value k)"),
         ("onceLockGetOrInit (k : PageRecordKind) (l : OnceLockLevel)",
          f".onceLockGetOrInit k l => {once} (l.Value k) × l.Closure k", ".onceLockGetOrInit k l => l.Value k",
@@ -900,6 +940,7 @@ MODULE_ENTRIES = [
     "snapshot.load_bootstrap_mapped_root",
     "snapshot.thaw.freeze",
     "snapshot.thaw.thaw'",
+    "parse.checkers.pool",
 ]
 
 
@@ -1116,7 +1157,7 @@ def plan_modules(bodies, reaching, graph):
     chunk = 12
     modules, module_of = [], {}
     for d in range(max(layer.values()) + 1):
-        level = sorted(g for g in groups if layer[g] == d)
+        level = sorted((g for g in groups if layer[g] == d), key=lambda g: (g == "parse.checkers.pool", g))
         for i in range(0, len(level), chunk):
             name = f"L{d:03d}_{i // chunk}"
             modules.append((name, level[i:i + chunk]))
