@@ -78,6 +78,5 @@ theorem partitionPerm_rec (k : Nat) (rec : Fin k → Bool) (o : Fin k) :
     simp only [List.mem_filter] at hm
     simp [hm.2, ho]
 
-#print axioms partitionPerm_rec
 
 end Layered.Check

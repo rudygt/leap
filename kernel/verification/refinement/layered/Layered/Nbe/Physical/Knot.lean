@@ -127,11 +127,5 @@ theorem engine_source_sort_level_soundP (W : World) (o : Option InputId) (q : Cu
     SourceSortLevelSpec W (fun en v env e => bodyAt (Leap.Host.Twin.Body.Kernel.nbe.Engine.source_sort_level en v env e) q) :=
   of_post.Engine_source_sort_level (fun x w mid h => (evaluator_twin_spec W o Engine.source_sort_level.index x q w mid h).2 hq)
 
-#print axioms evaluator_twin_spec
-#print axioms engine_eval_soundP
-#print axioms engine_whnf_soundP
-#print axioms engine_infer_soundP
-#print axioms engine_conv_soundP
-#print axioms engine_conv_types_soundP
 
 end Layered.Nbe.Physical.Knot

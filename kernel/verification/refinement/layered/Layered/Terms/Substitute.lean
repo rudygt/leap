@@ -91,7 +91,6 @@ theorem terms_subst_ok {t t' : term.Terms} {e v r : U32} {te tv : RawTerm}
   unfold term.Terms.subst at h
   exact terms_subst_at_ok hok he hv h
 
-#print axioms terms_subst_ok
 
 /-! ### Simultaneous substitution -/
 
@@ -346,7 +345,6 @@ theorem terms_subst_many_ok {t t' : term.Terms} {e r : U32} {values : Slice U32}
       cases Result.ok_injective hi
       exact ⟨rfl, hst, hx, hr _ rfl⟩
 
-#print axioms terms_subst_many_ok
 
 /-! ### Name handles through substitution -/
 

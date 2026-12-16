@@ -412,7 +412,5 @@ theorem QuotePost.named {G G' : Ghost} {Δ : Ctx} {en en' : nbe.Engine} (hq : Qu
     (cleanWorld_of_named hq.inv hfr' (hLS.grow hq.xN hq.locals hFlt) (hLN.grow hq.xN hq.locals hFlt))
     (RawNamed.clean hfr'.2.2 (hRS.mono hq.xN fun _ h => h) (hRN.mono hq.xN)))
 
-#print axioms cleanWorld_of_named
-#print axioms QuotePost.named
 
 end Layered.Check

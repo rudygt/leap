@@ -401,7 +401,5 @@ theorem terms_node_ok {t t' : term.Terms} {node : expr_ast.Node} {i : U32} {r : 
       exact (storage_node_ok hok (fun hf => parameters_false (hf ▸ hleaf)) hin hc).1
     · cases Result.ok_injective hc
 
-#print axioms storage_node_ok
-#print axioms terms_node_ok
 
 end Layered.Terms

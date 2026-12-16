@@ -1167,6 +1167,5 @@ theorem recrHeadSpecWithPerm_wf {E : Env ζ} {ι : IndSig} {η : Head ζ (.induc
   · simp only [recrHeadSpec, IndSig.recrBody, Inductive.motiveResult_subst, Expr.subst_var, hi, hj, hm]
     rfl
 
-#print axioms recrHeadSpecWithPerm_wf
 
 end Layered.Check

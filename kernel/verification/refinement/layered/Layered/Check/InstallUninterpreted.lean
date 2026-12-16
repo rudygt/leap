@@ -1,4 +1,5 @@
 import Layered.Check.InstallFrame
+import Layered.Check.Bind
 import Layered.Check.EnvOKSteps
 import Layered.Check.QuotientDeclare
 import Layered.Builtins.Validate
@@ -21,26 +22,6 @@ open Aeneas Aeneas.Std Result Kernel Leap.Refinement.Fixpoint Leap.EndStatement
 open Leap.Refinement.Terms Layered.Terms Layered.Builtins
 
 namespace Layered.Check
-
-private theorem err_ne_ok {α β : Type} {e : β} {x : α} : (core.result.Result.Err e : core.result.Result α β) ≠ .Ok x :=
-  fun h => by cases h
-
-/-- `install` on an unsafe or partial declaration (`parse.rs`): the type and value are closed in the input's
-store, and the row, the declaration with its kind and an identity, has its signature validated and is inserted
-after passes that keep the input's core fields. -/
-theorem install_uninterpreted_eq {inp inp' : parse.Input} {d : env.Decl} {value : Option U32} {thm fp : Bool}
-    (hu : d.unsafe_ = true ∨ d.«partial» = true)
-    (h : parse.Input.install inp d value thm fp = Result.ok (.Ok (), inp')) :
-    ∃ (self2 self3 : parse.Input) (ctx : synthetic.Context) (d' : env.Decl) (t1 : term.Terms),
-      inp' = { self3 with count := inp'.count } ∧ InputInstallCoreEq self2 inp ∧
-      parse.views.Input.context self2 = Result.ok ctx ∧
-      parse.Input.check_closed inp d.name d.ty = Result.ok (.Ok ()) ∧
-      (∀ v, value = some v → parse.Input.check_closed inp d.name v = Result.ok (.Ok ())) ∧
-      d'.name = d.name ∧ d'.params = d.params ∧ d'.ty = d.ty ∧ d'.kind = d.kind ∧ d'.unsafe_ = d.unsafe_ ∧
-      d'.«partial» = d.«partial» ∧
-      parse.validate_signature self2.t self2.env ctx d' = Result.ok (.Ok (), t1) ∧
-      parse.Input.insert_decl { self2 with t := t1 } d' = Result.ok (.Ok (), self3) := by
-  sorry
 
 /-- `validate` accepts a row with a reserved name only when it is safe. -/
 theorem validate_reserved_row {t t' : term.Terms} {ev : env.Environment} {ctx : synthetic.Context} {d : env.Decl}
@@ -313,7 +294,6 @@ theorem check_uninterpreted_expr_sp {self self' : parse.Input}
     | (cases Result.ok_injective h
        exact check_uninterpreted_expr_loop0_sp params scope root rejects_unsafe _ _ _ _ _ ‹_›)
 
-#print axioms check_uninterpreted_expr_sp
 
 
 /-- `builtins::validate` (`builtins.rs:68-137`) on a definition row returns the terms unchanged: a reserved shape
@@ -508,7 +488,6 @@ theorem mutual_check_loop_ok {t0 : term.Terms} {env0 : env.Environment}
       unwind hs
       all_goals cases Result.ok_injective hs
 
-#print axioms mutual_insert_loop_ok
 
 /-- `Input::mutual_definitions` (`parse.rs:1284-1309`): members that are definitions of their values with
 interned names are written as admissible rows in the input's term store, after checks that keep the
@@ -566,7 +545,6 @@ theorem mutual_definitions_ok {inp inp' : parse.Input} {decls : alloc.vec.Vec (e
   rw [hiv] at e2 e3 e8
   exact ⟨_, SPCapture.of_sp ⟨sp, rfl⟩, e1, e2, e3, e4, e5, e6, e7, e8⟩
 
-#print axioms mutual_definitions_ok
 
 /-- The member of a mutual block that `mutual_definition_block` builds from the record `m`: its
 signature as a definition of `m`'s value, with the block's flags and an interned name. -/

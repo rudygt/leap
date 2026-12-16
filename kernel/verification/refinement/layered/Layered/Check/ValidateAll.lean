@@ -392,7 +392,5 @@ theorem validate_all_safe {inp inp' : parse.Input} {rows : U32 → Option env.De
   exact ⟨he, hc, ht, fun n hn => hs n ((KernelModel.setOrder_perm used).mem_iff.mpr hn),
     fun n hn => hv n ((KernelModel.setOrder_perm used).mem_iff.mpr hn)⟩
 
-#print axioms check_dependencies_frame
-#print axioms validate_all_safe
 
 end Layered.Check

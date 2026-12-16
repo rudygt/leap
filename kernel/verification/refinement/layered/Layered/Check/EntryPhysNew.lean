@@ -76,6 +76,5 @@ theorem input_new_entryPhys {threads : core.num.nonzero.NonZero Usize core.num.n
   exact ⟨fun u x hm => by simp [MarkedB, memoFlag, alloc.vec.Vec.new] at hm,
     fun u hm => by simp [MarkedB, memoFlag, alloc.vec.Vec.new] at hm, fun _ _ => rfl⟩
 
-#print axioms input_new_entryPhys
 
 end Layered.Check

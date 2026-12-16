@@ -199,6 +199,5 @@ theorem ind_app_some {ck ck' : check.Checker} {e : U32} {inds : Slice inductive.
       exact has_occ_false hrx (hocc x hx')
   | _ => dsimp only at h; cases (Prod.mk.inj (Result.ok_injective h)).1
 
-#print axioms ind_app_some
 
 end Layered.Check

@@ -5103,7 +5103,6 @@ theorem exprDenotes_openFree_aux {ζ : Sigs} {E : Env ζ} {K : HeadRuleSet ζ}
         .proj hc2 hres hco hdec huniq hlt hfi ps' hptok⟩
     | _ => simp_all
 
-#print axioms exprDenotes_openFree_aux
 
 theorem closeStack_app (f a : RawTerm) : ∀ (clos : List U32) (D : Nat),
     closeStack (.app f a) clos D = .app (closeStack f clos D) (closeStack a clos D)
@@ -5196,7 +5195,6 @@ theorem closeStack_substBlock_free {xs : List U32} (hnd : xs.Nodup) :
     simp only [RawTerm.substBlock, closeStack_proj]
     rw [closeStack_substBlock_free hnd s D (fun i h => hf i h) (by omega)]
 
-#print axioms closeStack_substBlock_free
 
 /-- Substituting free variables for the block of bound variables at `d` leaves no loose bound
 variable at or above `d`. -/
@@ -9037,51 +9035,6 @@ theorem publicRule_iota_sound_aux {ζ₀ : Sigs} {ι : IndSig} {E₀ : Env ζ₀
   rw [hBodyEq] at hBeta
   exact hBeta.trans hIota
 
-#print axioms cleanTerm_of_noOcc_noFreeIn
-#print axioms avoids_of_maxBound
-#print axioms avoids_of_infer_full
-#print axioms exprDenotes_substOne_free
-#print axioms exprDenotes_close_free
-#print axioms exprDenotes_foldl_app
-#print axioms exprDenotes_closeStack
-#print axioms exprDenotes_bindRaw_stack
-#print axioms exprDenotes_bindRaw_closed_cont
-#print axioms exprDenotes_bindRaw_closed
-#print axioms unary_gadget_beta
-#print axioms binary_gadget_beta
-#print axioms unannotates_defeq
-#print axioms worldSubClosed_refl
-#print axioms localsOK_filterMask_of_partialOK
-#print axioms repC_node_congr
-#print axioms WorldAgreesC.mask
-#print axioms binderLocal_of_open_eval
-#print axioms teleSteps_to_teleWF
-#print axioms formerCert_to_teleWF
-#print axioms levelOK_of_fieldCert
-#print axioms teleWF_ctxEquiv_transport
-#print axioms paramCert_to_typeEq
-#print axioms ctxEquiv_of_pointwise_typeEq
-#print axioms ctxEquiv_of_pointwise_typeEq_left
-#print axioms exprDenotes_substBlock_free
-#print axioms exposeStep_defeq
-#print axioms posWalk_to_recField
-#print axioms ctorTele_to_fields
-#print axioms denoteCoord_map_env
-#print axioms exprDenotes_map_env
-#print axioms exprProjTeleOK_map_env
-#print axioms rowReadsAsC_lift_step
-#print axioms reservedBuiltins_lift_step
-#print axioms nativeSound_lift_step
-#print axioms ctorCoordKind_lift_step
-#print axioms propProjMotiveOK_lift_step
-#print axioms worldAgrees_extend_step
-#print axioms worldAgrees_extend_step_lifted
-#print axioms rowReadsAsC_new_axiom
-#print axioms rowReadsAsC_new_opaque
-#print axioms rowReadsAsC_new_def
-#print axioms rowReadsAsC_new_quot
-#print axioms rowReadsAsC_new_inductive
-#print axioms rowReadsAsC_new_constructor
 /-- Helper: build a `U32 → Nat` valuation matching `ν : Param ps.length → Nat` on duplicate-free `ps`. -/
 theorem exists_u32_valuation {ps : List U32} (hnd : ps.Nodup) (ν : Param ps.length → Nat) :
     ∃ φ : U32 → Nat, ∀ i : Param ps.length, φ (ps[i.val]'i.isLt) = ν i := by
@@ -9250,8 +9203,5 @@ theorem splitTele0_succ {ζ : Sigs} {ℓ : Nat} :
         rw [splitTele0_snoc_lt hlt1 Δ' B]
         exact splitTele0_succ Δ' k hlt
 
-#print axioms rowReadsAsC_new_recursor
-#print axioms publicRule_iota_sound_primary
-#print axioms publicRule_iota_sound_aux
 
 end Layered.Check

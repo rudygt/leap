@@ -647,8 +647,5 @@ theorem witness_localsOK_binder_and_let :
   | n + 3 =>
     simp [witnessLocalMap] at hL
 
-#print axioms witness_worldAgreesC
-#print axioms witness_D_defeq_P
-#print axioms witness_localsOK_binder_and_let
 
 end Layered.Nbe.Witness

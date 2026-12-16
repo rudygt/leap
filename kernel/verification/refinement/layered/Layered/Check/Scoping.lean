@@ -140,9 +140,6 @@ theorem freeIn_unannotates {un bin : List (Option U32)} {r r' : RawTerm} (h : Un
   | unary _ _ ih => exact .inr (ih hi)
   | binary _ _ ih => exact .inl (.inr (ih hi))
 
-#print axioms freeIn_bindRaw
-#print axioms freeIn_substBlock
-#print axioms freeBound_eq_zero_iff
 
 /-! ### Free locals of a term DAG and of its raw term -/
 
@@ -216,7 +213,6 @@ theorem freeBound_zero_iff_noFrees (hn : ∀ e, node e = nodes e.val) {e : U32} 
 
 end
 
-#print axioms freeBound_zero_iff_noFrees
 
 /-! ### Term DAG facts over a larger node arena -/
 
@@ -382,7 +378,6 @@ theorem CleanTerm.mono_nodes {W W' : World} {S_new : U32 → Bool} {F_ok : Nat �
 
 end
 
-#print axioms CleanTerm.mono_nodes
 
 /-! ### Cleanliness without new names -/
 
@@ -713,9 +708,5 @@ theorem cleanWorld_of_scoped {rows : U32 → Option env.Decl} {G : Ghost} {Δ : 
   obtain ⟨h1, h2⟩ := hk _ lid l hl rfl hF
   exact ⟨CleanVal.mono_free (fun i hi => hi.1) h1, fun e he => (h2 e he).mono_free (fun i hi => hi.1)⟩
 
-#print axioms worldSubClosed_engine
-#print axioms clean_out
-#print axioms cleanWorld_of_scoped
-#print axioms CleanTerm.of_same
 
 end Layered.Check

@@ -417,7 +417,5 @@ theorem same_true (sc : scope_backend.Storage) (hwf : TermStoreWF sc) :
         obtain ⟨r, hlb⟩ := rawTermDenotes_cell hrb
         exact nodeSame_raw hla hlb (nodes_equal_true hwf hsame hla hlb) hra hrb
 
-#print axioms nodes_equal_true
-#print axioms same_true
 
 end Layered.Terms

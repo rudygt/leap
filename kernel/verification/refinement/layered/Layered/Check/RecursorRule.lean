@@ -246,6 +246,5 @@ theorem rule_ok {self : inductive.Recursors} {ck ck' : check.Checker} {ctor mino
     rw [hu6, hu5, hu4, hu3, hu2, hu1, huc]
   · simpa [ruleRaw, List.foldl_append] using hr6
 
-#print axioms rule_ok
 
 end Layered.Check

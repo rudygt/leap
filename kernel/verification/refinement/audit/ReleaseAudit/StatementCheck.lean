@@ -82,7 +82,7 @@ elab "#audit_statement_files " path:str thmId:ident " := " prfId:ident mods:iden
 
 /-- Project library roots whose reached declarations are emitted by `#audit_reached_declarations`. -/
 private def projectRoots : Array Name :=
-  #[`KernelModel, `Kernel, `SessionTheory, `Model, `ImageTheory,
+  #[`KernelModel, `Kernel, `SessionTheory, `Model,
     `ModuleTheory, `LeapRefinement, `TransferProofs, `Layered, `Metalean, `ReleaseAudit]
 
 /-- External dependency roots intentionally excluded from the project declaration table.

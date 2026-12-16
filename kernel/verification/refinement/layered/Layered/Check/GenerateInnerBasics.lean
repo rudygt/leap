@@ -40,15 +40,6 @@ theorem foldl_update_some {α : Type} (g : α → U32) (f : α → env.Decl) {n 
         exact .inl h1
     · exact .inr ⟨y, List.mem_cons_of_mem _ hy, hgy, rfl⟩
 
-theorem forall₂_exists_left {α β : Type} {R : α → β → Prop} :
-    ∀ {l1 : List α} {l2 : List β}, List.Forall₂ R l1 l2 → ∀ b ∈ l2, ∃ a ∈ l1, R a b
-  | _, _, .nil, _, h => by cases h
-  | _, _, .cons hr t, b, h => by
-    rcases List.mem_cons.mp h with rfl | h
-    · exact ⟨_, List.mem_cons_self, hr⟩
-    · obtain ⟨a, ha, hab⟩ := forall₂_exists_left t b h
-      exact ⟨a, List.mem_cons_of_mem _ ha, hab⟩
-
 theorem vec_insert_zero {α : Type} {v v' : alloc.vec.Vec α} {x : α}
     (h : alloc.vec.Vec.insert v 0#usize x = Result.ok v') : v'.val = x :: v.val := by
   unfold alloc.vec.Vec.insert at h
@@ -1019,85 +1010,6 @@ theorem computationRulesFrame : ComputationRulesFrame := by
   exact ⟨same, final.storeOK, final.levelWF, final.instOK, xN, xL, verdicts, final,
     by simpa [sliceRest] using heads⟩
 
-#print axioms computationRulesFrame
-
-/-- The type and the rule right-hand sides of a recursor whose computation rules were checked. -/
-private def RecursorSafeHeads (nodes : Nat → Option expr_ast.Node) (rows : U32 → Option env.Decl)
-    (d : env.Decl) : Prop :=
-  SafeHeads nodes rows d.ty ∧
-    ∀ params indices motives minors rules k owner,
-      d.kind = .Recursor params indices motives minors rules k owner →
-      ∀ rule ∈ rules.val, SafeHeads nodes rows rule.rhs
-
-private theorem RecursorSafeHeads.shrink {nodes nodes' : Nat → Option expr_ast.Node}
-    (hn : ∀ i x, nodes i = some x → nodes' i = some x) {d : env.Decl}
-    (h : RecursorSafeHeads nodes' rows d) : RecursorSafeHeads nodes rows d :=
-  ⟨h.1.shrink hn, fun params indices motives minors rules k owner kind rule mem =>
-    (h.2 params indices motives minors rules k owner kind rule mem).shrink hn⟩
-
-private theorem computationLoopHeads :
-    ∀ (iter : core.slice.iter.Iter env.Decl) (inp : parse.Input) (checks : nbe.Store) out,
-      inductive.check_computation_rules_loop iter inp checks = Result.ok out →
-      ∀ inp' checks', out = (.Ok (), inp', checks') → GenerationCheckInput inp checks rows →
-        (∀ d ∈ sliceRest iter, d.ty.val < termLen inp.t.scope ∧
-          ∀ np ni nm nmin rules k ind, d.kind = .Recursor np ni nm nmin rules k ind →
-            ∀ rule ∈ rules.val, rule.rhs.val < termLen inp.t.scope) →
-        ∀ d ∈ sliceRest iter, d.unsafe_ = false → RecursorSafeHeads (termCell inp.t.scope) rows d := by
-  partial_induct inductive.check_computation_rules_loop
-  intro loop ih iter inp checks out run inp' checks' eq entry hterms
-  subst eq
-  obtain ⟨⟨next, iter'⟩, pop, run⟩ := bind_eq_ok run
-  obtain ⟨head, tail⟩ := slice_next_rest pop
-  cases remaining : sliceRest iter with
-  | nil => intro d mem; simp at mem
-  | cons d more =>
-    simp only [remaining, List.head?_cons, List.tail_cons] at head tail
-    cases head
-    obtain ⟨⟨status, inp1, store1⟩, check, run⟩ := bind_eq_ok run
-    cases status with
-    | Err _ => cases (Prod.mk.inj (Result.ok_injective run)).1
-    | Ok done =>
-      cases done
-      obtain ⟨bound, rhs⟩ := hterms d (by rw [remaining]; exact List.mem_cons_self)
-      obtain ⟨heads, step, xn, _, _, entry1⟩ := computationRecursorFrame check entry bound rhs
-      have keepsBound : ∀ {i : U32}, i.val < termLen inp.t.scope → i.val < termLen inp1.t.scope := by
-        intro i hi
-        obtain ⟨raw, den⟩ := entry.storeOK.terms.decodes i hi
-        exact rawTermDenotes_lt entry1.storeOK.terms.store (den.mono xn.cells)
-      have later := ih iter' inp1 store1 _ run inp' checks' rfl entry1 (by
-        intro row hmem
-        obtain ⟨old, oldRhs⟩ := hterms row (by rw [remaining]; exact List.mem_cons_of_mem _ (tail ▸ hmem))
-        exact ⟨keepsBound old, fun np ni nm nmin rules k ind kind rule mem =>
-          keepsBound (oldRhs np ni nm nmin rules k ind kind rule mem)⟩)
-      intro row mem safe
-      rcases List.mem_cons.mp mem with rfl | rest
-      · exact heads safe
-      · exact (later row (tail ▸ rest) safe).shrink xn.cells
-
-/-- `inductive::check_computation_rules` (`inductive.rs:1978-1998`): each recursor is checked by a
-fresh checker at its own safety, which infers its type (`infer_sort(d.ty, true)`) and each rule's
-right-hand side applied to locals (`infer(rhs, true)`) in check mode. For a safe recursor every constant
-head and projection owner of the type and of the rule right-hand sides is a row with both flags
-clear. -/
-theorem computation_rules_safe_heads {rows : U32 → Option env.Decl} {inp inp' : parse.Input}
-    {checks checks' : nbe.Store} {recs : Slice env.Decl}
-    (run : inductive.check_computation_rules inp checks recs = Result.ok (.Ok (), inp', checks'))
-    (entry : GenerationCheckInput inp checks rows)
-    (hterms : ∀ d ∈ recs.val, d.ty.val < termLen inp.t.scope ∧
-      ∀ np ni nm nmin rules k ind, d.kind = .Recursor np ni nm nmin rules k ind →
-        ∀ rule ∈ rules.val, rule.rhs.val < termLen inp.t.scope) :
-    ∀ d ∈ recs.val, d.unsafe_ = false →
-      SafeHeads (termCell inp.t.scope) rows d.ty ∧
-        ∀ params indices motives minors rules k owner,
-          d.kind = .Recursor params indices motives minors rules k owner →
-          ∀ rule ∈ rules.val, SafeHeads (termCell inp.t.scope) rows rule.rhs := by
-  unfold inductive.check_computation_rules at run
-  obtain ⟨iter, start, run⟩ := bind_eq_ok run
-  simp only [SharedSlice.Insts.CoreIterTraitsCollectIntoIteratorSharedIter.into_iter] at start
-  cases Result.ok_injective start
-  intro d mem safe
-  exact computationLoopHeads _ _ _ _ run _ _ rfl entry (by simpa [sliceRest] using hterms) d
-    (by simpa [sliceRest] using mem) safe
 
 end
 
@@ -1129,13 +1041,14 @@ theorem RowOK.computationHandles {t : term.Terms} {ev : env.Environment} {d : en
   obtain ⟨r, hr, _⟩ := h.2.2.1 np ni nm nmin rules k ind rule hk hm
   exact rawTermDenotes_lt hw hr
 
-theorem foldl_update_not_mem {n : U32} :
-    ∀ (ds : List env.Decl) (r : U32 → Option env.Decl), n ∉ ds.map (·.name) →
-      ds.foldl (fun (r : U32 → Option env.Decl) (d : env.Decl) => Function.update r d.name (some d)) r n = r n
-  | [], _, _ => rfl
-  | d :: ds, r, hn => by
-    simp only [List.map_cons, List.mem_cons, not_or] at hn
-    rw [List.foldl_cons, foldl_update_not_mem ds _ hn.2, Function.update_of_ne hn.1]
+theorem foldl_update_eq_of_forall_ne {α : Type} (key : α → U32) (val : α → env.Decl) :
+    ∀ (xs : List α) (base : U32 → Option env.Decl) (n : U32),
+      (∀ x ∈ xs, key x ≠ n) →
+      xs.foldl (fun (r : U32 → Option env.Decl) (x : α) => Function.update r (key x) (some (val x))) base n = base n
+  | [], _, _, _ => rfl
+  | x :: xs, base, n, hne => by
+    rw [List.foldl_cons, foldl_update_eq_of_forall_ne key val xs _ n (fun y hy => hne y (List.mem_cons_of_mem _ hy))]
+    exact Function.update_of_ne (Ne.symm (hne x List.mem_cons_self)) _ _
 
 theorem foldl_update_congr :
     ∀ (ds : List env.Decl) (r r' : U32 → Option env.Decl), (∀ n, n ∉ ds.map (·.name) → r n = r' n) →
@@ -1158,8 +1071,11 @@ theorem foldl_update_clearRules (ds : List env.Decl) (r : U32 → Option env.Dec
     ds.foldl (fun (r : U32 → Option env.Decl) (d : env.Decl) => Function.update r d.name (some d))
         ((ds.map clearRules).foldl (fun (r : U32 → Option env.Decl) (d : env.Decl) => Function.update r d.name (some d)) r) =
       ds.foldl (fun (r : U32 → Option env.Decl) (d : env.Decl) => Function.update r d.name (some d)) r :=
-  foldl_update_congr ds _ _ fun n hn => foldl_update_not_mem _ r (by
-    rw [List.map_map]; simpa only [Function.comp_def, clearRules_name] using hn)
+  foldl_update_congr ds _ _ fun n hn => foldl_update_eq_of_forall_ne (·.name) id (ds.map clearRules) r n (by
+    intro d hd hdn
+    obtain ⟨x, hx, rfl⟩ := List.mem_map.mp hd
+    have hxn : x.name = n := (clearRules_name x).symm.trans hdn
+    exact hn (List.mem_map.mpr ⟨x, hx, hxn⟩))
 
 /-- Native authorization reads the environment only through its declarations and name tables. -/
 def AuthorizedEnvCongr : Prop :=

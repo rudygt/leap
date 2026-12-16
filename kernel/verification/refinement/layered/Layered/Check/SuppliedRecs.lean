@@ -241,7 +241,5 @@ theorem exprDenotes_rename {ζ : Sigs} {E : Env ζ} {K : HeadRuleSet ζ}
           | exact isEmptyElim a
           | exact (Expr.instL_subst ls _ _).symm
 
-#print axioms univDenotes_rename
-#print axioms exprDenotes_rename
 
 end Layered.Check

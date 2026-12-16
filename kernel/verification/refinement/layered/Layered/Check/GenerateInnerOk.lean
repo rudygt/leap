@@ -140,7 +140,6 @@ theorem generate_phase2 {ctxW : synthetic.Context} {rows1 : U32 → Option env.D
     hinp2, hprogress, hn2, hm2', hk2', hi2', hsub2, hE2, hEL2, hnext,
     hq3.generation.trans (checker_continuing_generation hc2), hq3.native, hq3.verdictKnown⟩
 
-#print axioms generate_phase2
 
 /-- The third phase of `generate_inner` (`inductive.rs:1036-1048`): a checker continuing from the second
 phase's locals over the environment with the constructors, at the captured context `ctx` and the selected
@@ -211,7 +210,6 @@ theorem generate_phase3 {rows1 rows2 : U32 → Option env.Decl} {ck3 : check.Che
   · exact .inr (.inl h)
   · exact .inr (.inr ⟨h1, c0, rc, hc0, by rw [ht4] at hr; exact hr, hf⟩)
 
-#print axioms generate_phase3
 
 /-- A telescope walk of `check_ctor` appends one bound handle per step. -/
 theorem ctorTele_grow {nodes : Nat → Option expr_ast.Node} {W : World} {T : LocalTable} {Δ : Ctx}
@@ -404,7 +402,6 @@ theorem generate_phase4 {rows2 : U32 → Option env.Decl} {ck5 : check.Checker} 
     obtain ⟨G7, Δ7, hinv7, ho7, hst7, ht7, hev7, hctx7, hkn7', hloc7, hp7, hu7, hpa7, -⟩ :=
       phase_selected_fresh_reset hok7 hlw7 hinst7 hE7 hkn7 hKO7 hg hne hsel native nativeOld hNat hws
     exact ⟨G7, Δ7, hinv7, ho7, fun h => absurd h hr, hst7, ht7, hev7, hctx7, hkn7', hloc7, hp7, hu7, hpa7⟩
-#print axioms generate_phase4
 
 /-- The last phase of `generate_inner` (`inductive.rs:1061-1072`): the generated recursors are declared
 without their rules, the computation rules are checked, and the rules are installed, resetting the
@@ -483,14 +480,15 @@ theorem generate_phase5 {ctx : synthetic.Context} {rows2 : U32 → Option env.De
   · intro n d hd
     have hf : n ∉ decls.val.map (·.name) := by
       simpa only [List.map_map, Function.comp_def, clearRules_name] using hFresh n d hd
-    exact (foldl_update_not_mem _ _ hf).trans hd
+    exact (foldl_update_eq_of_forall_ne (·.name) id decls.val _ n (by
+      intro x hx hxn
+      exact hf (List.mem_map.mpr ⟨x, hx, hxn⟩))).trans hd
   · rw [foldl_update_clearRules] at hE5
     rw [ht5]
     exact hE5
   · rw [h5, h4, h3]
 
 
-#print axioms generate_phase5
 
 /-- A recursor row whose type and rule right-hand sides are closed is admissible when its name is an
 interned name, reserved names are safe, and it is not partial. -/
@@ -549,7 +547,6 @@ theorem declOut_rowOK {self : inductive.Recursors} {inds : List inductive.Ind}
     (fun text hc ht => by rw [hunsafe]; exact hrsv ik.2 d.name ik.1 hname hget text hc ht) hpart
     (hnm _ (List.mem_of_getElem? hname))
 
-#print axioms declOut_rowOK
 
 private theorem captured_nat_reserved {entry : parse.Input} {checks : nbe.Store}
     (p : PackageCapture entry checks) (track : CacheTracked entry)
@@ -1253,7 +1250,9 @@ resume_proof generate_inner_ok_parts := by
     (fun (r : U32 → Option env.Decl) d => Function.update r d.name (some d)) rows3)
   have hsubD : ∀ n d, rows3 n = some d → rowsD n = some d := by
     intro n d hd
-    exact (foldl_update_not_mem _ _ (freshD n d hd)).trans hd
+    exact (foldl_update_eq_of_forall_ne (·.name) id (alloc.vec.Vec.deref without).val rows3 n (by
+      intro x hx hxn
+      exact freshD n d hd (List.mem_map.mpr ⟨x, hx, hxn⟩))).trans hd
   have hkeysI : IndexExtends inp.env.name_keys e7.name_keys := by
     rw [← hkeys2, ← hkeys3]
     exact maps4.2
@@ -1368,7 +1367,12 @@ resume_proof generate_inner_ok_parts := by
     (fun n h => by
       by_cases hn : n ∈ ds.map (·.name)
       · exact .inr hn
-      · rw [foldl_update_not_mem ds rows hn] at h; exact .inl h)
+      · have hfold : List.foldl (fun (r : U32 → Option env.Decl) (d : env.Decl) =>
+            Function.update r d.name (some d)) rows ds n = rows n :=
+          foldl_update_eq_of_forall_ne (·.name) id ds rows n (by
+            intro x hx hxn
+            exact hn (List.mem_map.mpr ⟨x, hx, hxn⟩))
+        rw [hfold] at h; exact .inl h)
     hk1s hk3s
   have hX13k : WorldExtends (engineWorld ck1.en) (engineWorld { ck3.en with known := ck1.en.known }) :=
     engineWorld_extends_known (added := ds.map (·.name)) hxN3 hxL3
@@ -1636,9 +1640,5 @@ theorem generate_inner_ok {ctx : synthetic.Context}
     rulesChecks checksOut without hi0 hpl hws hfd hrec hdci hc2 hcc hdc hc4 heo
     hk hbr hws7 hrd hdep hwr hdcl hcr hir T holder base W0 hW0 hst
 
-#print axioms generate_inner_ok
-#print axioms ctorRaw_of_certs
-#print axioms elim_universe_ok
-#print axioms known_new_name_map
 
 end Layered.Check

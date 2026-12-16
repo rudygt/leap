@@ -157,17 +157,6 @@ theorem foldl_update_cases {α : Type} (key : α → U32) (val : α → env.Decl
       · rw [Function.update_of_ne hn] at hR
         exact .inr hR
 
-theorem foldl_update_keep {α : Type} (key : α → U32) (val : α → env.Decl) :
-    ∀ (ds : List α) {R : U32 → Option env.Decl} {n : U32}, (∀ x ∈ ds, key x ≠ n) →
-      ds.foldl (fun (r : U32 → Option env.Decl) (x : α) => Function.update r (key x) (some (val x))) R n = R n := by
-  intro ds
-  induction ds with
-  | nil => intro R n _; rfl
-  | cons x xs ih =>
-    intro R n hk
-    rw [List.foldl_cons, ih (fun y hy => hk y (List.mem_cons_of_mem _ hy))]
-    exact Function.update_of_ne (fun h => hk x List.mem_cons_self h.symm) _ _
-
 /-- The tail of `check_block` (`install_inductive_metadata`, `validate_all`) keeps the declarations closed: the earlier
 rows grow with the store; a member's metadata row and every row the block adds is walked by `validate_all`, so its
 constants are declared and its literals spelled through the marks, and its metadata names rows of the block. -/
@@ -236,7 +225,7 @@ theorem block_tail_declsClosed {input out4 input5 out : parse.Input}
       have hi : ik.1 ∈ inds.val := (List.of_mem_zip hik).1
       rw [hfreshB _ (by simpa [← hxn] using indName ik.1 hi)] at hd
       cases hd
-    exact (foldl_update_keep (·.name) id ds (R := R) hne).trans (hkeep n d hd)
+    exact (foldl_update_eq_of_forall_ne (·.name) id ds R n hne).trans (hkeep n d hd)
   · rcases foldl_update_cases (·.name) id ds (R := R) hR' with ⟨x, hx, hxn, hxd⟩ | hRn
     · simp only [id] at hxd
       subst hxd

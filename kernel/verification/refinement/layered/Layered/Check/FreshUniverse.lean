@@ -489,6 +489,5 @@ theorem fresh_universe_ok {ctx : synthetic.Context} {ev ev' : env.Environment} {
       rw [hdisp _ _ hd, hxN' _ _ ha] at hcd
       exact hae (Option.some.inj hcd)
 
-#print axioms fresh_universe_ok
 
 end Layered.Check

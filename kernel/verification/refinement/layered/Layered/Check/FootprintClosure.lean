@@ -2126,9 +2126,5 @@ theorem dropOfKeep_eq_true_iff {resOcc : U32 → Option Leap.EndStatement.Occurr
   | none => simp
   | some occ => simp
 
-#print axioms preErasureClosed_worldSubClosed
-#print axioms derives_swap_nat_known
-#print axioms derives_strengthen_cond
-#print axioms closedDeclDerives_strengthen_cond
 
 end Layered.Check

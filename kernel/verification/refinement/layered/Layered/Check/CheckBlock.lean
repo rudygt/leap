@@ -287,7 +287,6 @@ theorem block_tail_ok {inX input5 out : parse.Input}
   obtain rfl := Option.some.inj (hd.symm.trans hd')
   exact ⟨d, hd, fun text hc ht => hs text (by rw [← hev6]; exact hc) ht, t, t', c, by rw [hev6]; exact hv⟩
 
-#print axioms block_tail_ok
 
 /-- A successful block check with generated recursors preserves total name-map lookups. -/
 theorem check_block_generated_name_map_total {input out : parse.Input}

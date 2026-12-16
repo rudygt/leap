@@ -72,9 +72,5 @@ theorem batch_c1_delta_arith_steps {W : World} {fs : Proof.Core.Functions}
    native_arithmetic_step hc,
    unfold_step hc⟩
 
-#print axioms CoreContract_admissible
-#print axioms batch_c1_locals_steps
-#print axioms batch_c1_strings_nats_steps
-#print axioms batch_c1_delta_arith_steps
 
 end Layered.Nbe.Physical

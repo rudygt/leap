@@ -118,7 +118,6 @@ theorem install_inductive_metadata_ok {t : term.Terms} {ctx : synthetic.Context}
       (by simpa [sliceRest] using hfs)
   exact ⟨hinp, hn, hm, hk, hi, ds, by simpa [sliceRest] using hds, hE2⟩
 
-#print axioms install_inductive_metadata_ok
 
 /-- `inductive::reserved_recursor_names` loop (`inductive.rs:796-802`): each type gets a recursor name,
 interned into the environment, and only the environment changes. -/
@@ -177,7 +176,6 @@ theorem reserved_recursor_names_ok {t : term.Terms} {ctx : synthetic.Context} {r
   exact ⟨by simpa [sliceRest, alloc.vec.Vec.with_capacity, alloc.vec.Vec.new] using hlen, hout,
     (hkeep hE.namesWF).2, hE.intern hk hg hkeep hc hmf⟩
 
-#print axioms reserved_recursor_names_ok
 
 /-- The input an early-exit loop over an input ends with. -/
 def litOut : _root_.Sum parse.Input (core.result.Result Unit (error_ast.Error error.Diagnostic) × parse.Input) →
@@ -337,7 +335,6 @@ theorem check_block_literals_input {input input' : parse.Input} {inds : Slice in
       | inl input2 => cases Result.ok_injective h3; exact hf.trans hf1
       | inr p => cases Result.ok_injective h3; exact hf.trans hf1
 
-#print axioms check_block_literals_input
 
 /-- `inductive::generate` (`inductive.rs`) accepts what `generate_inner` accepts. -/
 theorem generate_ok {inp out : parse.Input} {checks checksOut : nbe.Store} {inds : Slice inductive.Ind}
@@ -448,7 +445,6 @@ theorem generate_nested_flat {input out : parse.Input} {checks checksOut : nbe.S
                          exact nonzero ((congrArg (fun x => x.2.2.2.1) fields).trans flat))
                       | cases returned
 
-#print axioms generate_nested_flat
 
 /-- `inductive::reserved_recursor_names` interns the structural names `X.rec` over environments whose
 name tables are consistent: a name already interned is found again without touching the name map, and a
@@ -772,7 +768,6 @@ theorem recursorNamesFrame : RecursorNamesFrame := by
     exact h1
   exact recursorNamesAuthFrame ctx inp inp' names recnames hnt hc hfull
 
-#print axioms recursorNamesFrame
 
 /-- The world of an engine over the environment with the recursor names interned extends the world of
 the same engine over the environment before. -/

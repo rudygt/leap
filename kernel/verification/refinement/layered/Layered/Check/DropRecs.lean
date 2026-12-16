@@ -192,7 +192,6 @@ theorem exprDenotes_constIn_resolve {ζ : Sigs} {E : Env ζ} {K : HeadRuleSet ζ
     · exact ⟨_, hres⟩
     · exact ihs rs hs c h
 
-#print axioms exprDenotes_constIn_resolve
 
 /-- `ExprProjTeleOK` of a term naming no dropped constant holds under the smaller table. -/
 theorem exprProjTeleOK_drop {ζ : Sigs} {E : Env ζ} {pre : Metalean.Checker.Value.punitEnv.as ⟶ E.as}
@@ -231,8 +230,6 @@ theorem exprProjTeleOK_drop {ζ : Sigs} {E : Env ζ} {pre : Metalean.Checker.Val
     exact .proj hc (by rw [drop_resolve (hav _ (.inl rfl))]; exact hres) hco hdec huniq hlt hfi
       (ihs rs hs fun c h => hav c (.inr h)) hpt
 
-#print axioms exprDenotes_drop
-#print axioms exprProjTeleOK_drop
 
 /-- The logical world `L` with the names `D` unresolved and the spellings `S` unsupported. -/
 noncomputable def _root_.Layered.Nbe.LogicalWorld.drop (L : LogicalWorld) (D : U32 → Prop) (S : Lean.Name → Prop) : LogicalWorld :=
@@ -280,7 +277,6 @@ theorem rowReadsAsC_drop {L : LogicalWorld} {D : U32 → Prop} {S : Lean.Name �
     exact ⟨c, occC, rhs₀, hnf, (drop_resolve (B := L.B) (S := S) hcD).trans hres, hco', exprDenotes_drop hS hdenR rr hrr havr,
       exprProjTeleOK_drop hptR rr hrr havr, htyR, hdefR⟩
 
-#print axioms rowReadsAsC_drop
 
 /-- The fixed spellings `g` resolves to a dropped name. -/
 def DroppedSpelling (g : GenContextC) (D : U32 → Prop) (sp : Lean.Name) : Prop := ∃ n, g.resolve sp = some n ∧ D n
@@ -454,7 +450,6 @@ theorem worldAgreesC_drop {W W' : Layered.Nbe.World} {g : GenContextC} {K : U32 
     subst hbr
     exact ⟨bocc, brc, (hres bname (hnativeName op x y bname cls hnr)).trans hbo, hbc, hbd⟩
 
-#print axioms worldAgreesC_drop
 
 /-- A supplied recursor row whose type and rule right-hand sides are the generated row's with its
 parameters substituted by the generated ones (`LevelSubst`, as `verify_recs` certifies), whose levels
@@ -494,6 +489,5 @@ theorem rowReadsAsC_supplied_drop {L : LogicalWorld} {D : U32 → Prop} {S : Lea
   obtain ⟨r_g, -, _, _, hcD, raw₁, -, hr1, -, -, -, hav⟩ := forall₂_left_exists hrules r hr
   exact ⟨hcD, raw₁, hr1, hav⟩
 
-#print axioms rowReadsAsC_supplied_drop
 
 end Layered.Check

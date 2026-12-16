@@ -1184,9 +1184,5 @@ theorem forget_fingerprints_valid {inp inp' : parse.Input}
   cases Result.ok_injective h
   exact ⟨rfl, FingerprintsValidFor.empty hf⟩
 
-#print axioms ExprFp.det
-#print axioms FingerprintsAgree.of_arenaExtends
-#print axioms fingerprints_expr_loop_sound
-#print axioms fingerprint_of_valid
 
 end Layered.Check

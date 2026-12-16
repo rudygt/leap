@@ -975,6 +975,5 @@ theorem Derives.lit_transport {W : World} {g : LitGate} {F : Nat → Prop} {k' :
       (ih12 hΔ ⟨litEnvFor_push (litEnvFor_lamBody h1 hin.1) (o6.rigidVar _),
         litEnvFor_push (litEnvFor_piBody h2 hin.2.1) (o6.rigidVar _), lbody, ltb⟩).2⟩
 
-#print axioms Derives.lit_transport
 
 end Layered.Nbe

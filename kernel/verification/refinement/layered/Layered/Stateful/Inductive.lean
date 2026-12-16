@@ -2,7 +2,6 @@ import Layered.Stateful.InductiveZeroRank
 import Layered.Stateful.NestedGroupOrder
 import LeapRefinement.Host.Transfer.Exclusive
 import Model.Module.Cone
-import Layered.Check.InductiveDeclareEntry
 import Layered.Check.CheckBlockNested
 import Layered.Check.NestedSetSupported
 import Layered.Check.InputShape
@@ -47,7 +46,7 @@ Row N4 `check_zero_rank` / `check_zero_rank_inner` lives in `Layered.Stateful.In
   the frames take in place of a source equation for `take_package_store`;
 - §§2.4–2.6: `BlockStageInv`, body-level `save_decls`-chain frames (`generateNestedReply`,
   `checkBlockWithStoreReply`), and the split form `check_block_split_route`;
-- §2.9: `ConeReachable` (`RefsInCone`).
+- §2.9: `RefsInCone` through `BlockRouteOk`.
 
 The run-form statements over the generated bodies are in `Layered.Stateful.InductiveRunP`. The Reply functions
 `declareReply`, `declareInnerReply`, `declareAndThenReply`, `checkBlockReply` and `addTypedReply` with their
@@ -6502,22 +6501,6 @@ private theorem recursor_declarations_struct {ck ck' : check.Checker}
     by rw [← hopenP.1.length_eq, hlenP], hIlen, hqsM, hEntLen, hshEnt,
     by rw [← hself]; simp [alloc.vec.Vec.deref, hlenMin', hEntLen], hpwAll,
     hselfNames ▸ hRlink, hdecls⟩
-
-/-- S6.7 `without_rules`: strips `rules` from each recursor declaration without altering `name`,
-`params`, `ty`, `unsafe_`, or `partial`. -/
-theorem without_rules_spec {recs : Slice env.Decl} {out : alloc.vec.Vec env.Decl}
-    (hcall : inductive.without_rules recs = .ok out) :
-    out.val.length = recs.val.length ∧
-    ∀ (i : Nat) (d d' : env.Decl),
-      recs.val[i]? = some d → out.val[i]? = some d' →
-      d'.«name» = d.«name» ∧ d'.params = d.params ∧ d'.ty = d.ty ∧
-      d'.unsafe_ = d.unsafe_ ∧ d'.«partial» = d.«partial» := by
-  have h := Layered.Check.without_rules_val hcall
-  refine ⟨by rw [h, List.length_map], fun i d d' hd hd' => ?_⟩
-  rw [h, List.getElem?_map, hd, Option.map_some, Option.some.injEq] at hd'
-  subst hd'
-  unfold Layered.Check.clearRules
-  split <;> exact ⟨rfl, rfl, rfl, rfl, rfl⟩
 
 end
 
@@ -16840,354 +16823,6 @@ theorem check_block_eq_deviceReply
   unfold checkBlockReply inductive.check_block
   simp only [check_block_with_store_eq_deviceReply]
 
-/-! ### §2.9 `RefsInCone` decomposition for safe inductive blocks (`stateful-layer-m3-inductive.md`) -/
-
-/-- A name is cone-reachable from `d.mentions ++ sp` in `logical before`, or is a stage row of the
-block (`blockHeads`) or a private auxiliary head (`privHeads`). -/
-def ConeReachable (before : List Model.Entry) (d : Model.Decl) (sp : List Model.Name)
-    (blockHeads privHeads : List Model.Name) (n : Model.Name) : Prop :=
-  n ∈ blockHeads ∨ n ∈ privHeads ∨ n ∈ d.mentions ∨ n ∈ sp ∨
-    ∃ r ∈ Model.cone sp before d List.nil, r.name = n
-
-/-- All 14 optional name slots of `nbe.Known` (`Types.lean:337-351`). -/
-def Known.slots (known : nbe.Known) : List (Option U32) :=
-  [known.nat, known.nat_zero, known.nat_succ, known.string, known.string_of_list,
-   known.char_, known.char_of_nat, known.list, known.list_nil, known.list_cons,
-   known.bool_true, known.bool_false, known.eager_reduce, known.and]
-
-/-- Every populated slot of `known : nbe.Known` denotes a `ConeReachable` name. -/
-def KnownConeClosed (s : parse.Input) (before : List Model.Entry) (d : Model.Decl)
-    (sp blockHeads privHeads : List Model.Name) (known : nbe.Known) : Prop :=
-  ∀ opt ∈ Known.slots known, ∀ h, opt = some h →
-    ∃ nm, DenotesName s h nm ∧ ConeReachable before d sp blockHeads privHeads nm
-
-/-- Every populated slot of `ctx.known` and `ctx.names` denotes a `ConeReachable` name. -/
-def ContextConeClosed (s : parse.Input) (before : List Model.Entry) (d : Model.Decl)
-    (sp blockHeads privHeads : List Model.Name) (ctx : synthetic.Context) : Prop :=
-  KnownConeClosed s before d sp blockHeads privHeads ctx.known ∧
-  ∀ opt ∈ ctx.names.val, ∀ h, opt = some h →
-    ∃ nm, DenotesName s h nm ∧ ConeReachable before d sp blockHeads privHeads nm
-
-/-- Shared row-table cone closure (matching every `Row.refs` edge the engine or `dependencies::check`
-reads: `raw.ty`, safe `.Definition` values, `.Inductive` `ctors`/`all`, `.Constructor` `parent`,
-and `.Recursor` `ind`/`rule.ctor`/`rule.rhs`). -/
-def RowsConeClosed (s : parse.Input) (rows : U32 → Option env.Decl)
-    (before : List Model.Entry) (d : Model.Decl)
-    (sp blockHeads privHeads : List Model.Name) : Prop :=
-  ∀ n raw nm, rows n = some raw → DenotesName s n nm →
-    ConeReachable before d sp blockHeads privHeads nm →
-    (∀ tm, DenotesTerm s raw.ty tm →
-      ∀ m ∈ tm.mentions, ConeReachable before d sp blockHeads privHeads m) ∧
-    (∀ val h, raw.kind = .Definition val h → raw.unsafe_ = false → raw.«partial» = false →
-      ∀ tm, DenotesTerm s val tm →
-        ∀ m ∈ tm.mentions, ConeReachable before d sp blockHeads privHeads m) ∧
-    (∀ ps ix ctors rec refl nst all res idx,
-      raw.kind = .Inductive ps ix ctors rec refl nst all res idx →
-      (∀ c ∈ ctors.val, ∃ m, DenotesName s c m ∧ ConeReachable before d sp blockHeads privHeads m) ∧
-      (∀ a ∈ all.val, ∃ m, DenotesName s a m ∧ ConeReachable before d sp blockHeads privHeads m)) ∧
-    (∀ parent ps flds, raw.kind = .Constructor parent ps flds →
-      ∃ m, DenotesName s parent m ∧ ConeReachable before d sp blockHeads privHeads m) ∧
-    (∀ ps ix mt mn rules rk ind, raw.kind = .Recursor ps ix mt mn rules rk ind →
-      (∃ m, DenotesName s ind m ∧ ConeReachable before d sp blockHeads privHeads m) ∧
-      ∀ rl ∈ rules.val,
-        (∃ m, DenotesName s rl.ctor m ∧ ConeReachable before d sp blockHeads privHeads m) ∧
-        ∀ tm, DenotesTerm s rl.rhs tm →
-          ∀ m ∈ tm.mentions, ConeReachable before d sp blockHeads privHeads m)
-
-/-- Value-level and local-let cone closure inside `nbe::Store`:
-- every `Name` and `Expr` stored in `st.vals` (neutral `Const`/`Proj` heads, both `dom` and `body`
-  of `Lam`/`Pi`, `body` of `LamType`, and the `Expr` of `Str`) mentions only `ConeReachable` names;
-- every raw let-value `loc.value = some val` in `st.locals` (`nbe.rs:510-516, 4081-4085`) mentions
-  only `ConeReachable` names.
-(`Slot.whnf_or_domain` and `Slot.red` are `V` indices pointing back into `st.vals`; `Sort` carries
-a level and `Nat` indexes `st.nats`.) -/
-def StoreConeClosed (s : parse.Input) (before : List Model.Entry) (d : Model.Decl)
-    (sp blockHeads privHeads : List Model.Name) (st : nbe.Store) : Prop :=
-  (∀ (i : Nat) (slot : nbe.Slot), st.vals.val[i]? = some slot → match slot.val with
-    | .Neutral (.Const n _ _) _ | .Neutral (.Proj n _ _) _ =>
-      ∃ nm, DenotesName s n nm ∧ ConeReachable before d sp blockHeads privHeads nm
-    | .Lam dom _ body | .Pi dom _ body =>
-      (∀ tm, DenotesTerm s dom tm →
-        ∀ nm ∈ tm.mentions, ConeReachable before d sp blockHeads privHeads nm) ∧
-      (∀ tm, DenotesTerm s body tm →
-        ∀ nm ∈ tm.mentions, ConeReachable before d sp blockHeads privHeads nm)
-    | .LamType _ _ body | .Str body =>
-      ∀ tm, DenotesTerm s body tm →
-        ∀ nm ∈ tm.mentions, ConeReachable before d sp blockHeads privHeads nm
-    | _ => True) ∧
-  (∀ loc ∈ st.locals.val, ∀ val, loc.value = some val →
-    ∀ tm, DenotesTerm s val tm →
-      ∀ nm ∈ tm.mentions, ConeReachable before d sp blockHeads privHeads nm)
-
-/-- Active engine context (`en.env = s.env`, `en.locals`, `RowsConeClosed`, `en.known`,
-`en.context`, and resolved spellings in `sp`) stays within `ConeReachable` so unfolding
-definitions, locals, projections (`projection_type`/`k_constructor`/`reducible_structure`),
-ι-rules, or literal/native names never escapes the cone. -/
-def EngineConeClosed (s : parse.Input) (rows : U32 → Option env.Decl)
-    (before : List Model.Entry) (d : Model.Decl)
-    (sp blockHeads privHeads : List Model.Name) (en : nbe.Engine) : Prop :=
-  en.env = s.env ∧
-  en.context.live = false ∧
-  (∀ loc ∈ en.locals.val, ∀ tm, DenotesTerm { s with t := en.t } loc.1 tm →
-    ∀ nm ∈ tm.mentions, ConeReachable before d sp blockHeads privHeads nm) ∧
-  (∀ loc ∈ en.locals.val, ∀ val, loc.2 = some val → ∀ tm, DenotesTerm { s with t := en.t } val tm →
-    ∀ nm ∈ tm.mentions, ConeReachable before d sp blockHeads privHeads nm) ∧
-  RowsConeClosed { s with t := en.t } rows before d sp blockHeads privHeads ∧
-  KnownConeClosed s before d sp blockHeads privHeads en.known ∧
-  ContextConeClosed s before d sp blockHeads privHeads en.context ∧
-  (∀ n nm, DenotesName s n nm →
-    (∃ r, rows n = some r ∧ nm ∈ Model.spelledNames) →
-    nm ∈ sp ∨ nm ∈ blockHeads ∨ nm ∈ privHeads)
-
-/-- §2.9 item 2a (`Proof.Core.induct`): core `Engine` evaluation preserves `StoreConeClosed`
-whenever every constant in the input term, active `en.locals`, active `rows`, `en.known`,
-`en.context`, and resolved context spellings `sp` is `ConeReachable` (valid both outside and inside
-`with_saved_decls`, requiring no `Rep`). -/
-theorem core_preserves_storeConeClosed {s : parse.Input} {rows : U32 → Option env.Decl}
-    {en en' : nbe.Engine} {envId : nbe.EnvId} {e : U32} {tm : Model.Term}
-    {r : core.result.Result nbe.V nbe.Fail}
-    {before : List Model.Entry} {d : Model.Decl} {sp blockHeads privHeads : List Model.Name}
-    (hp : EnginePhysOK rows en)
-    (hden : DenotesTerm { s with t := en.t } e tm)
-    (hin : ∀ n ∈ tm.mentions, ConeReachable before d sp blockHeads privHeads n)
-    (hen : EngineConeClosed s rows before d sp blockHeads privHeads en)
-    (hst : StoreConeClosed { s with t := en.t } before d sp blockHeads privHeads en.s)
-    (hcall : nbe.Engine.eval en envId e = .ok (r, en')) :
-    StoreConeClosed { s with t := en'.t } before d sp blockHeads privHeads en'.s := by
-  sorry
-
-/-- §2.9 item 2b (`Proof.Quote` induct): quoting any value from a `StoreConeClosed` store emits
-a term whose constant mentions all satisfy `ConeReachable`. -/
-theorem quote_preserves_coneReachable {s : parse.Input} {rows : U32 → Option env.Decl}
-    {en en' : nbe.Engine} {v : nbe.V} {out : U32} {outTm : Model.Term}
-    {before : List Model.Entry} {d : Model.Decl} {sp blockHeads privHeads : List Model.Name}
-    (hp : EnginePhysOK rows en)
-    (hen : EngineConeClosed s rows before d sp blockHeads privHeads en)
-    (hst : StoreConeClosed { s with t := en.t } before d sp blockHeads privHeads en.s)
-    (hcall : nbe.Engine.quote en v = .ok (.Ok out, en'))
-    (hden : DenotesTerm { s with t := en'.t } out outTm) :
-    ∀ n ∈ outTm.mentions, ConeReachable before d sp blockHeads privHeads n := by
-  sorry
-
-/-- §2.9 item 2c (`check.Checker.whnf` footprint): WHNF preserves `StoreConeClosed` and emits a
-term whose constant mentions all stay inside `ConeReachable`. -/
-theorem checker_whnf_cone_reachable {s : parse.Input} {rows : U32 → Option env.Decl}
-    {ck ck' : check.Checker} {e out : U32} {tm outTm : Model.Term}
-    {before : List Model.Entry} {d : Model.Decl} {sp blockHeads privHeads : List Model.Name}
-    (hp : EnginePhysOK rows ck.en)
-    (hden : DenotesTerm { s with t := ck.en.t } e tm)
-    (hin : ∀ n ∈ tm.mentions, ConeReachable before d sp blockHeads privHeads n)
-    (hen : EngineConeClosed s rows before d sp blockHeads privHeads ck.en)
-    (hst : StoreConeClosed { s with t := ck.en.t } before d sp blockHeads privHeads ck.en.s)
-    (hcall : check.Checker.whnf ck e = .ok (.Ok out, ck'))
-    (hout : DenotesTerm { s with t := ck'.en.t } out outTm) :
-    StoreConeClosed { s with t := ck'.en.t } before d sp blockHeads privHeads ck'.en.s ∧
-    ∀ n ∈ outTm.mentions, ConeReachable before d sp blockHeads privHeads n := by
-  sorry
-
-/-- §2.9 item 2d (`check.Checker.infer` footprint): type inference preserves `StoreConeClosed` and
-emits a type whose constant mentions all stay inside `ConeReachable`. -/
-theorem checker_infer_cone_reachable {s : parse.Input} {rows : U32 → Option env.Decl}
-    {ck ck' : check.Checker} {e out : U32} {chk : Bool} {tm outTm : Model.Term}
-    {before : List Model.Entry} {d : Model.Decl} {sp blockHeads privHeads : List Model.Name}
-    (hp : EnginePhysOK rows ck.en)
-    (hden : DenotesTerm { s with t := ck.en.t } e tm)
-    (hin : ∀ n ∈ tm.mentions, ConeReachable before d sp blockHeads privHeads n)
-    (hen : EngineConeClosed s rows before d sp blockHeads privHeads ck.en)
-    (hst : StoreConeClosed { s with t := ck.en.t } before d sp blockHeads privHeads ck.en.s)
-    (hcall : check.Checker.infer ck e chk = .ok (.Ok out, ck'))
-    (hout : DenotesTerm { s with t := ck'.en.t } out outTm) :
-    StoreConeClosed { s with t := ck'.en.t } before d sp blockHeads privHeads ck'.en.s ∧
-    ∀ n ∈ outTm.mentions, ConeReachable before d sp blockHeads privHeads n := by
-  sorry
-
-/-- §2.9 item 2 (set-level glue): any output whose mentions fall in `sp`, an input term, or the
-cone stays in `ConeReachable`. -/
-theorem engine_output_cone_reachable {k : Model.K}
-    {d : Model.Decl} {sp blockHeads privHeads : List Model.Name}
-    {inputs : List Model.Term} {out : Model.Term}
-    (hin : ∀ t ∈ inputs, ∀ n ∈ t.mentions, ConeReachable k.entries d sp blockHeads privHeads n)
-    (hfoot : ∀ n ∈ out.mentions, n ∈ sp ∨ (∃ t ∈ inputs, n ∈ t.mentions) ∨
-      ∃ r ∈ Model.cone sp k.entries d List.nil, r.name = n) :
-    ∀ n ∈ out.mentions, ConeReachable k.entries d sp blockHeads privHeads n := by
-  intro n hn
-  rcases hfoot n hn with hsp | ⟨t, ht, hnt⟩ | hcone
-  · exact Or.inr (Or.inr (Or.inr (Or.inl hsp)))
-  · exact hin t ht n hnt
-  · exact Or.inr (Or.inr (Or.inr (Or.inr hcone)))
-
-/-- §2.9 item 4: every container former and constructor head recorded for a nested occurrence is
-reached along `Row.refs` from the constructor type after `expose_head`, so its former, constructors,
-and expanded roots stay inside `ConeReachable`. -/
-theorem nested_container_cone_reachable {before : List Model.Entry} {d : Model.Decl}
-    {sp blockHeads privHeads : List Model.Name} {cFormer : Model.Name} {rF : Model.Row}
-    (hdisj : ∀ r ∈ Model.logical before, r.name ∉ blockHeads ∧ r.name ∉ privHeads)
-    (hclosed : ∀ r ∈ Model.logical before, ∀ n ∈ r.refs, ∃ r' ∈ Model.logical before, r'.name = n)
-    (hc : ConeReachable before d sp blockHeads privHeads cFormer)
-    (hmem : rF ∈ Model.logical before) (hname : rF.name = cFormer) :
-    ∀ n ∈ rF.refs, ConeReachable before d sp blockHeads privHeads n := by
-  have hrF : rF ∈ Model.cone sp before d List.nil := by
-    have ⟨hnb, hnp⟩ := hdisj rF hmem
-    rcases hc with hb | hp | hm | hsp | ⟨r, hr, hrn⟩
-    · exact absurd (hname ▸ hb) hnb
-    · exact absurd (hname ▸ hp) hnp
-    · exact Model.mem_cone_of_seed hmem (by simp [hname, hm])
-    · exact Model.mem_cone_of_seed hmem (by simp [hname, hsp])
-    · obtain ⟨_, hrS⟩ := Model.mem_cone_iff.mp hr
-      exact Model.mem_cone_iff.mpr ⟨hmem, by rw [hname, ← hrn]; exact hrS⟩
-  intro n hn
-  obtain ⟨r', hr'mem, hr'n⟩ := hclosed rF hmem n hn
-  have hr'cone : r' ∈ Model.cone sp before d List.nil :=
-    Model.cone_closed_refs hrF (by rw [hr'n]; exact hn) hr'mem
-  exact Or.inr (Or.inr (Or.inr (Or.inr ⟨r', hr'cone, hr'n⟩)))
-
-/-- §2.9 item 3 (set-level glue): one step whose new mentions come from `r.refs` of a row named in
-`t` preserves `ConeReachable`. -/
-theorem expose_head_cone_reachable {before : List Model.Entry} {d : Model.Decl}
-    {sp blockHeads privHeads : List Model.Name} {t t' : Model.Term}
-    (hdisj : ∀ r ∈ Model.logical before, r.name ∉ blockHeads ∧ r.name ∉ privHeads)
-    (hclosed : ∀ r ∈ Model.logical before, ∀ n ∈ r.refs, ∃ r' ∈ Model.logical before, r'.name = n)
-    (ht : ∀ n ∈ t.mentions, ConeReachable before d sp blockHeads privHeads n)
-    (hstep : ∀ n ∈ t'.mentions, n ∈ t.mentions ∨
-      ∃ r ∈ Model.logical before, r.name ∈ t.mentions ∧ n ∈ r.refs) :
-    ∀ n ∈ t'.mentions, ConeReachable before d sp blockHeads privHeads n := by
-  intro n hn
-  rcases hstep n hn with hm | ⟨r, hrmem, hrt, hrn⟩
-  · exact ht n hm
-  · exact nested_container_cone_reachable hdisj hclosed (ht r.name hrt) hrmem rfl n hrn
-
-/-- §2.9 item 3a (`inductive.expose_head` kernel footprint): unfolding a safe non-partial
-definition head introduces only names from that definition row's `refs` (valid inside
-`check_ctors` and `with_saved_decls`, requiring no `Rep`). -/
-theorem expose_head_footprint {s : parse.Input} {k : Model.K}
-    {rows : U32 → Option env.Decl} {ck ck' : check.Checker}
-    {e e' : U32} {t t' : Model.Term}
-    (hp : EnginePhysOK rows ck.en)
-    (henv : ck.en.env = s.env)
-    (hrows : ∀ n raw val hints, rows n = some raw → raw.kind = .Definition val hints →
-      raw.unsafe_ = false → raw.«partial» = false →
-      ∃ r ∈ Model.logical k.entries, DenotesRow { s with t := ck.en.t } raw r)
-    (hden : DenotesTerm { s with t := ck.en.t } e t)
-    (hcall : inductive.expose_head ck e = .ok (some e', ck'))
-    (hden' : DenotesTerm { s with t := ck'.en.t } e' t') :
-    ∀ n ∈ t'.mentions, n ∈ t.mentions ∨
-      ∃ r ∈ Model.logical k.entries, r.name ∈ t.mentions ∧ n ∈ r.refs := by
-  sorry
-
-/-- §2.9 item 3b (`inductive.unannotated` kernel footprint): stripping unary/binary gadget
-applications returns a subterm of `ty`, introducing no new constant names. -/
-theorem unannotated_footprint {s : parse.Input} {rows : U32 → Option env.Decl}
-    {ck ck' : check.Checker} {ty e' : U32} {t t' : Model.Term}
-    (hp : EnginePhysOK rows ck.en)
-    (hden : DenotesTerm { s with t := ck.en.t } ty t)
-    (hcall : inductive.unannotated ck ty = .ok (e', ck'))
-    (hden' : DenotesTerm { s with t := ck'.en.t } e' t') :
-    ∀ n ∈ t'.mentions, n ∈ t.mentions := by
-  intro n hn
-  obtain ⟨raw, hraw⟩ := DenotesTerm.exists_raw hden
-  obtain ⟨g, hck, -, -, hloop⟩ := Layered.Check.unannotated_ok (phys_termStoreWF hp) hcall
-  subst hck
-  obtain ⟨raw', hraw', hun⟩ := hloop raw hraw
-  obtain ⟨h, hh, hhn⟩ :=
-    RawTermDenotes.mentions_subset (s := { s with t := ck.en.t }) hraw' hden' n hn
-  obtain ⟨m, hm, hmn⟩ := RawTermDenotes.nameHandles_mem hraw hden h
-    (Layered.Check.Unannotates.nameHandles hun h hh)
-  rw [DenotesName.functional hmn hhn] at hm
-  exact hm
-
-
-/-- §2.9 item 3c (`term.Terms.subst` kernel footprint): substituting `val` for bound 0 mentions
-only constants already in `e` or `val`. -/
-theorem subst_footprint {s : parse.Input} {t' : term.Terms} {e val out : U32}
-    {tm valTm outTm : Model.Term}
-    (ht : TermsPhysOK s.t)
-    (he : DenotesTerm s e tm) (hv : DenotesTerm s val valTm)
-    (hcall : term.Terms.subst s.t e val = .ok (out, t'))
-    (hout : DenotesTerm { s with t := t' } out outTm) :
-    ∀ n ∈ outTm.mentions, n ∈ tm.mentions ∨ n ∈ valTm.mentions := by
-  intro n hn
-  obtain ⟨raw, hraw⟩ := DenotesTerm.exists_raw he
-  obtain ⟨rawv, hrawv⟩ := DenotesTerm.exists_raw hv
-  obtain ⟨-, -, -, hres⟩ := Layered.Terms.terms_subst_ok ht.store hraw hrawv hcall
-  obtain ⟨h, hh, hhn⟩ :=
-    RawTermDenotes.mentions_subset (s := { s with t := t' }) hres hout n hn
-  rcases RawTerm.substOne_nameHandles h hh with hh | hh
-  · left
-    obtain ⟨m, hm, hmn⟩ := RawTermDenotes.nameHandles_mem hraw he h hh
-    rw [DenotesName.functional hmn hhn] at hm
-    exact hm
-  · right
-    obtain ⟨m, hm, hmn⟩ := RawTermDenotes.nameHandles_mem hrawv hv h hh
-    rw [DenotesName.functional hmn hhn] at hm
-    exact hm
-
-
-/-- §2.9 item 3d (`term.Terms.instantiate_levels` kernel footprint): universe-level instantiation
-does not alter constant names. -/
-theorem instantiate_levels_footprint {s : parse.Input} {t' : term.Terms}
-    {e out : U32} {ps us : Slice U32} {tm outTm : Model.Term}
-    (ht : TermsPhysOK s.t)
-    (he : DenotesTerm s e tm)
-    (hcall : term.Terms.instantiate_levels s.t e ps us = .ok (out, t'))
-    (hout : DenotesTerm { s with t := t' } out outTm) :
-    ∀ n ∈ outTm.mentions, n ∈ tm.mentions := by
-  sorry
-
-/-- §2.9 item 3e (`term.Terms.abstract_free` kernel footprint): abstracting a free variable does
-not introduce any constant name. -/
-theorem abstract_free_footprint {s : parse.Input} {t' : term.Terms}
-    {e var depth out : U32} {tm outTm : Model.Term}
-    (ht : TermsPhysOK s.t)
-    (he : DenotesTerm s e tm)
-    (hcall : term.Terms.abstract_free s.t e var depth = .ok (out, t'))
-    (hout : DenotesTerm { s with t := t' } out outTm) :
-    ∀ n ∈ outTm.mentions, n ∈ tm.mentions := by
-  intro n hn
-  obtain ⟨raw, hraw⟩ := DenotesTerm.exists_raw he
-  obtain ⟨-, -, -, hres⟩ := Layered.Terms.abstract_free_ok ht.store hcall
-  obtain ⟨h, hh, hhn⟩ :=
-    RawTermDenotes.mentions_subset (s := { s with t := t' }) (hres raw hraw) hout n hn
-  rw [RawTerm.close_nameHandles var] at hh
-  obtain ⟨m, hm, hmn⟩ := RawTermDenotes.nameHandles_mem hraw he h hh
-  rw [DenotesName.functional hmn hhn] at hm
-  exact hm
-
-
-/-- §2.9 item 3f (`term.Terms.abstract_range` kernel footprint): abstracting a free-variable range
-does not introduce any constant name. -/
-theorem abstract_range_footprint {s : parse.Input} {t' : term.Terms}
-    {e lo hi out : U32} {tm outTm : Model.Term}
-    (ht : TermsPhysOK s.t)
-    (he : DenotesTerm s e tm)
-    (hcall : term.Terms.abstract_range s.t e lo hi = .ok (out, t'))
-    (hout : DenotesTerm { s with t := t' } out outTm) :
-    ∀ n ∈ outTm.mentions, n ∈ tm.mentions := by
-  intro n hn
-  obtain ⟨raw, hraw⟩ := DenotesTerm.exists_raw he
-  obtain ⟨-, -, -, -, hres⟩ := Layered.Terms.abstract_range_ok ht.store hcall
-  obtain ⟨h, hh, hhn⟩ :=
-    RawTermDenotes.mentions_subset (s := { s with t := t' }) (hres raw hraw) hout n hn
-  obtain ⟨m, hm, hmn⟩ := RawTermDenotes.nameHandles_mem hraw he h
-    (RawTerm.absRange_nameHandles lo.val (hi.val + 1) raw 0 h hh)
-  rw [DenotesName.functional hmn hhn] at hm
-  exact hm
-
-
-/-- §2.9 item 5 (set-level glue): recursor rows whose `refs` stay in `ConeReachable` (with empty
-`privHeads`) satisfy `Model.RefsInCone`. -/
-theorem generate_restore_cone_reachable {before : List Model.Entry} {d : Model.Decl}
-    {sp : List Model.Name} {rs : List Model.Row}
-    (hreach : ∀ r ∈ rs, ∀ n ∈ r.refs,
-      ConeReachable before d sp (rs.map (·.name)) List.nil n) :
-    Model.RefsInCone sp before d rs := by
-  intro r hr n hn
-  rcases hreach r hr n hn with hb | hp | hm | hsp | hcone
-  · exact Or.inl hb
-  · cases hp
-  · exact Or.inr (Or.inl hm)
-  · exact Or.inr (Or.inr (Or.inl hsp))
-  · exact Or.inr (Or.inr (Or.inr hcone))
-
 /-! ### §3 Top of the 11-function `save_decls` body-level chain (`add_typed` → `declare_inner` → `declare`)
 
 Single body-level formulation of the entire `save_decls` chain (`host-interface.md:225`):
@@ -22750,7 +22385,12 @@ private theorem n6_safe_refs {restoredChecked out : parse.Input} {g : RepGhost}
   · have hnotW : m ∉ (alloc.vec.Vec.deref without).val.map (·.name) := by
       simpa only [hwithoutVal, List.map_map, Function.comp_def, Layered.Check.clearRules_name] using hmem
     have hbase : rowsAfter g.rows ds m = some d0 := by
-      simpa only [rowsAfter, foldl_update_not_mem _ _ hnotW] using hd0
+      have hnotW' : ∀ x ∈ (alloc.vec.Vec.deref without).val, x.name ≠ m := by
+        intro x hx hxm
+        exact hnotW (List.mem_map.mpr ⟨x, hx, hxm⟩)
+      have hfl := foldl_update_eq_of_forall_ne (·.name) id (alloc.vec.Vec.deref without).val
+        (rowsAfter g.rows ds) m hnotW'
+      simpa only [rowsAfter] using hfl.symm.trans hd0
     exact ⟨d0, hsubCurOut m d0 hbase, hsafe0, hpart0⟩
 
 /-- m3-inductive §2.2 N6. The restored checks can refuse. On success the installed rows denote
@@ -22833,7 +22473,10 @@ private theorem block_stage_install_restored {s cur declared restoredChecked rul
   have subCurDecl : ∀ n d, rowsAfter g.rows ds n = some d → rowsDecl n = some d := by
     intro n d hnd
     have hnot : n ∉ (alloc.vec.Vec.deref without).val.map (·.name) := disjDecl n d hnd
-    exact (foldl_update_not_mem (alloc.vec.Vec.deref without).val _ hnot).trans hnd
+    exact (foldl_update_eq_of_forall_ne (·.name) id (alloc.vec.Vec.deref without).val
+      (rowsAfter g.rows ds) n (by
+        intro x hx hxn
+        exact hnot (List.mem_map.mpr ⟨x, hx, hxn⟩))).trans hnd
   have rowsKeptDecl : RowsKept cur.env declared.env := by
     intro n d hd
     have hnd := Result.ok_injective ((hmid.store.envRows.map n).symm.trans hd)
@@ -23008,7 +22651,9 @@ private theorem block_stage_install_restored {s cur declared restoredChecked rul
     have hnot : n ∉ restored.val.map (·.name) := by
       simpa only [hwithoutVal, List.map_map, Function.comp_def, Layered.Check.clearRules_name] using disjDecl n d hnd
     rw [rowsAfter_append]
-    exact (foldl_update_not_mem restored.val _ hnot).trans hnd
+    exact (foldl_update_eq_of_forall_ne (·.name) id restored.val (rowsAfter g.rows ds) n (by
+      intro x hx hxn
+      exact hnot (List.mem_map.mpr ⟨x, hx, hxn⟩))).trans hnd
   have rowsKeptCurOut : RowsKept cur.env out.env := by
     intro n d hd
     have hnd := Result.ok_injective ((hmid.store.envRows.map n).symm.trans hd)
@@ -23055,8 +22700,20 @@ private theorem block_stage_install_restored {s cur declared restoredChecked rul
             simp [rowsAfter_append, rowsDecl, hr, hrw]
           · have hnotW : n ∉ (alloc.vec.Vec.deref without).val.map (·.name) := by
               simpa only [hwithoutVal, List.map_map, Function.comp_def, Layered.Check.clearRules_name] using hm
-            simp [rowsDecl, rowsAfter, foldl_update_not_mem _ _ hm,
-              foldl_update_not_mem _ _ hnotW]
+            have hm' : ∀ x ∈ restored.val, x.name ≠ n := by
+              intro x hx hxn
+              exact hm (List.mem_map.mpr ⟨x, hx, hxn⟩)
+            have hnotW' : ∀ x ∈ (alloc.vec.Vec.deref without).val, x.name ≠ n := by
+              intro x hx hxn
+              exact hnotW (List.mem_map.mpr ⟨x, hx, hxn⟩)
+            have hfold1 : rowsAfter (rowsAfter g.rows ds) restored.val n = rowsAfter g.rows ds n :=
+              foldl_update_eq_of_forall_ne (fun d : env.Decl => d.name) id restored.val
+                (rowsAfter g.rows ds) n hm'
+            have hfold2 : rowsAfter (rowsAfter g.rows ds) (alloc.vec.Vec.deref without).val n =
+                rowsAfter g.rows ds n :=
+              foldl_update_eq_of_forall_ne (fun d : env.Decl => d.name) id
+                (alloc.vec.Vec.deref without).val (rowsAfter g.rows ds) n hnotW'
+            simp [rowsAfter_append, rowsDecl, hfold1, hfold2]
         have hck : ∀ n,
             storage.Map.contains_key U32.Insts.CoreHashHash core.cmp.EqU32 U32.Insts.Leap_kernelStorageStableHash
               U32.Insts.CoreHashHash core.cmp.EqU32 U32.Insts.Leap_kernelStorageStableHash (core.borrow.Borrow.Blanket U32)

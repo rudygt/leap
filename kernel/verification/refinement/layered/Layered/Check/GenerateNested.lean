@@ -180,7 +180,6 @@ theorem declare_inductives_ok {ctx : synthetic.Context} {t : term.Terms} {inp in
   rw [hnv] at hds
   exact ⟨hinp, hprog, hn, hm', hk, hint, ds, by simpa [sliceRest] using hds, hsub, hE2, hcontinue⟩
 
-#print axioms declare_inductives_ok
 
 private theorem paramLocalsLoopFrame {rows : U32 → Option env.Decl} :
     ∀ (iter : core.ops.range.Range Usize) (ck : check.Checker) (ty : U32)
@@ -780,7 +779,9 @@ theorem generate_nested_tail_ok
   have hSub9 : ∀ n d, rows5 n = some d → rows9 n = some d := by
     intro n d hd
     have hh := hSub8 n d hd
-    exact (foldl_update_not_mem _ _ (hFresh n d hh)).trans hh
+    exact (foldl_update_eq_of_forall_ne (·.name) id (alloc.vec.Vec.deref v).val rows8 n (by
+      intro x hx hxn
+      exact hFresh n d hh (List.mem_map.mpr ⟨x, hx, hxn⟩))).trans hh
   have hEnv9 : EnvOK input9.t input9.env input9.context rows9 :=
     ht9.symm ▸ hE9own (hE8own hEntry7.envOK hE7) hE8
   have hEntry9 := hEntry7.afterDeclare hEnv9 (ht9.symm ▸ hE9) hSub9 ht9 (hn9.trans hn8) (hk9.trans hk8) hb9 hCache9 hNat9
@@ -819,7 +820,9 @@ theorem generate_nested_tail_ok
     have hh := hFresh n d (hSub8 n d (hSub5 n d hd))
     have hf : n ∉ restored.val.map (·.name) := by
       simpa only [hv, hRest, List.map_map, Function.comp_def, clearRules_name] using hh
-    exact (foldl_update_not_mem _ _ hf).trans (hSub8 n d (hSub5 n d hd))
+    exact (foldl_update_eq_of_forall_ne (·.name) id restored.val rows8 n (by
+      intro x hx hxn
+      exact hf (List.mem_map.mpr ⟨x, hx, hxn⟩))).trans (hSub8 n d (hSub5 n d hd))
   · dsimp only [rows9] at hE12
     rw [hv, foldl_update_clearRules, hRest] at hE12
     rw [ht12]
@@ -830,7 +833,6 @@ theorem generate_nested_tail_ok
     rw [ht12, hCtx12]
     exact hE12own
 
-#print axioms generate_nested_tail_ok
 
 private theorem map_err_eq {T E F O : Type} {inst : core.ops.function.FnOnce O E F}
     {r : core.result.Result T E} {op : O} {r' : core.result.Result T F}
@@ -905,7 +907,6 @@ theorem generate_auxiliary_split {inp out : parse.Input} {checks checksOut : nbe
   exact ⟨inpA, inpB, generated, ilsA, hgen, hccl, by rw [hilsv, hs3v.1],
     by rw [hilsv, hs3v.1, List.length_take, Nat.min_eq_left hs3v.2], hrr⟩
 
-#print axioms generate_auxiliary_split
 
 /-- `inductive::generate_nested` (`inductive.rs`) on a block of generated recursors with nested types: the nested
 pass builds its state and replaces the constructors' nested occurrences, the auxiliary types record their count,
@@ -1058,7 +1059,6 @@ theorem generate_nested_split {input out : parse.Input} {checks checksOut : nbe.
         by simpa only [hoccOk] using hocc, slice_index_usize_eq hi0, by simpa only [hctorsOk] using hctors,
         hctx, hknown, hdepsOk ▸ hdeps, hwithout, hdeclOk ▸ hdecl, hrestOk ▸ hrest, hrulesOk ▸ hrules, hinstall⟩
 
-#print axioms generate_nested_split
 
 /-- Restoring the saved declarations after a step that grew the terms and interned names: the rows are
 the saved ones, read over the grown terms and the grown, consistent name tables. -/
@@ -1203,10 +1203,6 @@ theorem generate_nested_restored_ok {ctx : synthetic.Context}
     hn.symm ▸ hxC, ?_, hstore, hsub, hEOut, hEOutOwn⟩
   exact hntC.congr hn hm hk hi
 
-#print axioms generate_nested_restored_ok
-#print axioms EnvOK.restored
-#print axioms DeclFacts.grow
-#print axioms former_pairwise
 
 /-- Substituting universe arguments of the arena into a level of the arena keeps the term invariants
 and only grows the levels. -/
@@ -1386,7 +1382,6 @@ theorem generate_nested_middle_ok
   rw [hevC]
   exact hrowsC d hd
 
-#print axioms generate_nested_middle_ok
 
 section SavedDeclarations
 
@@ -2261,6 +2256,5 @@ theorem with_saved_decls_auxiliary {inp inp' : parse.Input} {f c' : inductive.ge
 
 end SavedDeclarations
 
-#print axioms with_saved_decls_auxiliary
 
 end Layered.Check

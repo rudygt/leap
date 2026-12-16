@@ -1886,16 +1886,6 @@ theorem RecDeclCerts.ck5Out
 
 end RecDeclCertsLemmas
 
-private theorem cast_ctx_teleWF {ζ : Sigs} {E : Env ζ} {ℓ₁ ℓ₂ n₁ n₂ m₁ m₂ : Nat}
-    {P : Level ℓ₁ → Prop} {Q : Level ℓ₂ → Prop}
-    (hℓ : ℓ₁ = ℓ₂) (hn : n₁ = n₂) (hm : m₁ = m₂)
-    {Γ : Metalean.Ctx ζ ℓ₁ 0 n₁} {Δ : Metalean.Ctx ζ ℓ₁ n₁ m₁}
-    (hPQ : ∀ u, P u → Q (hℓ ▸ u))
-    (h : TeleWF E P Γ Δ) :
-    TeleWF E Q (hℓ ▸ hn ▸ Γ) (hℓ ▸ hn ▸ hm ▸ Δ) := by
-  subst hℓ; subst hn; subst hm
-  exact h.mono (fun {u} hu => hPQ u hu)
-
 private theorem staticWorld_decl_of_envOK {t : term.Terms} {ev : env.Environment}
     {ctx : synthetic.Context} {kn : nbe.Known} {rows : U32 → Option env.Decl}
     (hE : EnvOK t ev ctx rows) {n : U32} {d : DeclInfo}
@@ -2299,7 +2289,6 @@ theorem ordinaryFields_of_phase2
     (by rw [hdIty]; exact hty'P) hty'Eq hPI (hXI _) hlvD hul
   exact ⟨hres.1, idx₀, hidxR, hres.2⟩
 
-#print axioms ordinaryFields_of_phase2
 
 /-- With distinct names, folding the rows `ds` into a table finds each row under its name. -/
 theorem foldl_update_getElem_of_nodup :
@@ -2312,8 +2301,12 @@ theorem foldl_update_getElem_of_nodup :
     rw [List.foldl_cons]
     simp only [List.map_cons, List.nodup_cons, List.mem_map, not_exists, not_and] at hnd
     simp only [List.getElem_cons_zero]
-    rw [foldl_update_eq_of_forall_ne (fun d : env.Decl => d.name) (fun d => d) ds _ d.name
-      (fun x hx h => hnd.1 x hx h)]
+    have hfold : List.foldl (fun (r : U32 → Option env.Decl) (d : env.Decl) =>
+        Function.update r d.name (some d)) (Function.update r d.name (some d)) ds d.name =
+        (Function.update r d.name (some d)) d.name :=
+      foldl_update_eq_of_forall_ne (fun d : env.Decl => d.name) (fun d => d) ds _ d.name
+        (fun x hx h => hnd.1 x hx h)
+    rw [hfold]
     simp
   | d :: ds, r, k + 1, hk, hnd => by
     rw [List.foldl_cons]
@@ -2464,7 +2457,6 @@ theorem targetIndices_of_phase2
   · rw [hdIty]
     exact cleanTerm_of_exprDenotes hnd₀ hty'D (fun _ _ h => by simp at h) hRes3 (fun _ => hStr3)
 
-#print axioms targetIndices_of_phase2
 
 /-- The parameter telescope, levels and indices read from the former certificates agree with the logical block. -/
 def FormerTelescopeMatch
@@ -3738,7 +3730,6 @@ theorem inductive_generate_inner_to_metalean_rows
     hdecSome hDecOnlyProp hext hdecInj hIndRows hCtorRowBind hRecrRows hOldResolve hResolveSafe
     hResolvesFoot hSpellings hKnown hCtorNew hNatNew hNatZeroNew hNatSuccNew hBoolNew hNativeSplit
     hReflect hPropNew
-#print axioms inductive_generate_inner_to_metalean_rows
 
 start_proof generateInner
     {rows : U32 → Option env.Decl} {input out : parse.Input}
@@ -4236,23 +4227,5 @@ theorem inductive_generate_inner_to_metalean
     hdecInj hIndRows hCtorRowBind hRecrRows hOldResolve hResolveSafe hResolvesFoot hSpellings hKnown
     hCtorNew hNatNew hNatZeroNew hNatSuccNew hBoolNew hNativeSplit hReflect hPropNew
 
-#print axioms denoteCoord_level_arity_unique
-#print axioms unary_gadget_exprDenotes
-#print axioms binary_gadget_exprDenotes
-#print axioms gadgetsSound_of_gadgetsOK
-#print axioms gadgetsSound_of_gadgetsInv
-#print axioms former_binders_distinct_of_pairwise
-#print axioms level_eq_zero_of_terms_level_eq
-#print axioms one_le_of_terms_positive
-#print axioms kLike_of_generate_inner
-#print axioms recAllowed_of_generate_phase3
-#print axioms formers_of_generate_inner
-#print axioms ordinary_block_admit_and_setSupported
-#print axioms nat_block_admit_and_setSupported
-#print axioms bool_block_admit_and_setSupported
-#print axioms ctorCert_to_ctorTele_and_pos
-#print axioms rowReadsAsC_new_recursor_primary_iota
-#print axioms storeInv_of_meta_replace
-#print axioms inductive_generate_inner_to_metalean
 
 end Layered.Check

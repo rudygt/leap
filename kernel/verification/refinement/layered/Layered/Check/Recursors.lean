@@ -1491,19 +1491,5 @@ theorem ctor_fields_ok {G : Ghost} {Δ : Ctx} {ck ck' : check.Checker} {c : indu
       obtain ⟨added, hadd⟩ := this
       have : ck.en.locals.val.length ≤ ck1.en.locals.val.length := by rw [hadd]; simp
       omega
-#print axioms checker_pi_ok
-#print axioms binder_locals_loop_ok
-#print axioms scope_write_post
-#print axioms apps_post
-#print axioms constant_post
-#print axioms instantiate_pis_loop_ok
-#print axioms index_locals_loop_ok
-#print axioms motive_info_ok
-#print axioms motive_infos_loop_ok
-#print axioms tele_params_loop_ok
-#print axioms tele_fields_loop_ok
-#print axioms ctor_fields_ok
-#print axioms rec_tail_loop_ok
-#print axioms rec_field_tele_loop_ok
 
 end Layered.Check

@@ -81,7 +81,6 @@ theorem LocalsRead.bind {L : LogicalWorld} {k : Nat} {φ₀ : U32 → Option (Va
     · rw [hassoc]
       simpa [hassocP] using hctx
 
-#print axioms LocalsRead.bind
 
 
 /-- **The positivity walk's final free map is a stack map.** A map sending the walk's locals `qs` to the variables
@@ -117,7 +116,6 @@ theorem stack_map_of_walk {k₀ : Nat} (φ₀ : U32 → Option (Var k₀)) (clos
     rw [extendFreeStack_append_lift φ₀ _ clos hfvS, Option.map_map]
     rfl
 
-#print axioms stack_map_of_walk
 
 /-- **A recorded shape's body, read.** The body of a shape past the locals `q0` opened before its field, a binder
 list over the field's argument locals `qsP` closing the family `raw'`, reads over a frame `Γ` for `q0` as a type
@@ -179,7 +177,6 @@ theorem shape_tail_read {L : LogicalWorld} {q0 qsP : List (U32 × RawTerm)}
   rw [pi_teleRecast] at h
   exact h
 
-#print axioms shape_tail_read
 
 /-- A peeled Π chain has a handle under any handle of the chain. -/
 theorem PeelRaw.handle {nodes : Nat → Option expr_ast.Node} {r r' : RawTerm} {n : Nat} (hp : PeelRaw r n r') :
@@ -233,8 +230,5 @@ theorem freeMapOfList_stack {qs : List (U32 × RawTerm)} {k : Nat} (hlen : qs.le
     | some v =>
       exact absurd ⟨v.val, by omega, freeMapOfList_spec hlen hf⟩ hm
 
-#print axioms PeelRaw.handle
-#print axioms shape_tail_handle
-#print axioms freeMapOfList_stack
 
 end Layered.Check

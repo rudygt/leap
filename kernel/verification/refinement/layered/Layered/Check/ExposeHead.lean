@@ -240,6 +240,5 @@ theorem expose_head_ok {ck ck' : check.Checker} {e : U32} {o : Option U32} {raw 
     exact ⟨_, hres, .inr (.inl ⟨rty, rv, rb, by rw [hS], by rw [hS]⟩)⟩
 
 
-#print axioms expose_head_ok
 
 end Layered.Check

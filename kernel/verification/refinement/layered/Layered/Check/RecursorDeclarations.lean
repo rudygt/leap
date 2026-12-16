@@ -201,9 +201,6 @@ theorem motive_infos_ok {G : Ghost} {Δ : Ctx} {ck ck' : check.Checker} {inds : 
   refine ⟨G', qs', hq, hgR, hstR, ?_, by simpa using hrun, hfr⟩
   rw [hinf]
   simpa [sliceRest] using hall
-#print axioms terms_param_levels_steps
-#print axioms binder_locals_ok
-#print axioms motive_infos_ok
 
 theorem forall₂_append_left_inv {α β : Type} {R : α → β → Prop} :
     ∀ {l1 l2 : List α} {qs : List β}, List.Forall₂ R (l1 ++ l2) qs →
@@ -351,8 +348,6 @@ theorem forall₂_zip_zip_fst {α β γ ρ : Type} {P : α × β → ρ → Prop
     cases h with
     | cons hr ht => exact .cons hr (forall₂_zip_zip_fst (by simpa using hl) ht)
 
-#print axioms infos_split
-#print axioms MinorCert.ruleIn
 
 /-- Opened recursor parameter handles are strictly increasing below `limit`, bounding `pqs.length < 2 ^ 32`. -/
 theorem recursor_params_small
@@ -589,6 +584,5 @@ theorem recursor_declarations_ok {G : Ghost} {Δ : Ctx} {ck ck' : check.Checker}
     by rw [hL]; exact hR.imp fun _ _ hr => hr.mono hq4'.xN, hpw, hdecls, hTP⟩
   obtain ⟨e', hpe, -⟩ := hpeelP
   exact ⟨e', hpe.mono hq13'.wx hq13'.ghost.locals hq13'.xN fun g hg => hst24 g (hst2 g hg)⟩
-#print axioms recursor_declarations_ok
 
 end Layered.Check

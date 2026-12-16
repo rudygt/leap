@@ -47,7 +47,6 @@ theorem exprDenotes_levelShift {ζ : Sigs} {E : Env ζ} {K : HeadRuleSet ζ}
   obtain ⟨r', hr'', he⟩ := rawUnivDenotes_rename (hqs := hnd') hshift hr'
   exact ⟨r', hr'', he.symm⟩
 
-#print axioms exprDenotes_levelShift
 
 /-- Instantiating the outermost loose index after a block of closed arguments extends the block. -/
 theorem substBlock_substOne_closed {vs : List RawTerm} {v : RawTerm} (hvs : ∀ x ∈ vs, x.maxBound = 0)
@@ -144,7 +143,6 @@ theorem PiPeel.literal {W : World} {T : LocalTable} {Δ : Ctx} {nodes : Nat → 
         obtain ⟨g, hg, hU⟩ := hdom k (by simp at hk; omega) ra rb (by simpa [rawPiPeel] using hk')
         exact ⟨g, hg, by simpa using hU⟩
 
-#print axioms PiPeel.literal
 
 theorem liftFreeN_none' {n : Nat} (d : Nat) :
     liftFreeN (n := n) d (fun _ => none) = fun _ => none := by
@@ -276,7 +274,6 @@ theorem piPeel_read {L : LogicalWorld} {W : World} {T : LocalTable} {Δ₀ : Ctx
       · exact hmbq
       · exact hmbR q' hq'
 
-#print axioms piPeel_read
 
 /-- Π types over telescopes of the same length are convertible only binder by binder: the telescopes are
 entrywise convertible and so are the bodies. -/
@@ -291,7 +288,6 @@ theorem ctx_pi_inj {ζ : Sigs} {E : Env ζ} (hE : EnvWF E) {ℓ : Nat} :
       obtain ⟨hAC, htB⟩ := TypeEq.forallE_inj hE hΓ0 hfa
       exact ⟨.snoc hctx hAC, htB⟩
 
-#print axioms ctx_pi_inj
 
 /-- On a literal Π chain `R` instantiated at the locals `pre`, an `InstPis` walk is syntactic: it ends at the
 chain's tail instantiated at `pre` and the instantiating locals. -/
@@ -353,8 +349,6 @@ theorem exprDenotes_peel {L : LogicalWorld} {n : Nat} (Γ : Metalean.Ctx L.ζ L.
     rw [liftFree_none] at hdb
     exact ⟨Δ.snoc d', cb, b, b', rawPiPeel_succ hR', hcb, hdb, hpb, heq⟩
 
-#print axioms InstPis.literal
-#print axioms exprDenotes_peel
 
 theorem ctxEquiv_symm {ζ : Sigs} {E : Env ζ} {ℓ : Nat} :
     ∀ {n : Nat} {Γ₁ Γ₂ : Metalean.Ctx ζ ℓ 0 n}, CtxEquiv E Γ₁ Γ₂ → CtxEquiv E Γ₂ Γ₁
@@ -397,7 +391,6 @@ theorem family_tail_read {L : LogicalWorld} {k m : Nat} (hm : 0 + k = m) {ty : U
   rw [varTele_toCtx, varTele_letSubst, Expr.subst_id]
   exact hu
 
-#print axioms family_tail_read
 
 /-- A head applied to free locals reads as the head's reading applied to the locals' variables. -/
 theorem exprDenotes_freeSpine {ζ : Sigs} {E : Env ζ} {pre : punitEnv.as ⟶ E.as} {B : BindingTable E pre}
@@ -420,7 +413,6 @@ theorem exprDenotes_freeSpine {ζ : Sigs} {E : Env ζ} {pre : punitEnv.as ⟶ E.
           obtain ⟨hdf, hpf⟩ := hhead _ hf
           exact ⟨.app hc hdf (.free hca hxv), .app hc hpf (.free hca)⟩) e he
 
-#print axioms exprDenotes_freeSpine
 
 /-- The arguments of a typed inductive family form a substitution into its argument telescope. -/
 theorem ind_args_substWF {ζ : Sigs} {E : Env ζ} (hE : EnvWF E) {ℓ n : Nat} {Γ : Metalean.Ctx ζ ℓ 0 n}
@@ -457,7 +449,6 @@ theorem indHead_apps_typeEq {ζ : Sigs} {E : Env ζ} (hE : EnvWF E) {ℓ n : Nat
     exact (TypeEq.ofDefEq (HeadSpec.body_defeq_apps _ hE hΓ hTele hBody hxs hX)).symm
   exact key _ hsub.symm hind
 
-#print axioms indHead_apps_typeEq
 
 theorem rawPiPeel_add : ∀ (a b : Nat) (R R' : RawTerm), rawPiPeel R a = some R' → rawPiPeel R (a + b) = rawPiPeel R' b
   | 0, b, R, R', h => by
@@ -560,7 +551,6 @@ theorem indices_read {L : LogicalWorld} {W : World} {T : LocalTable} {Δ₀ : Ct
         exact ⟨_, _, rawPiPeel_substBlock _ j R' _ 0 hab⟩)
   exact ⟨clos', Δ, t', T', by simpa using hclos', hbind, hok, hpi, hTB, hmbq⟩
 
-#print axioms indices_read
 
 /-- The renaming that moves the variables past the first `n` to start at `N`, inserting `N - n` binders. -/
 def midRen {n N : Nat} (h : n ≤ N) (k : Nat) : Ren (n + k) (N + k) :=
@@ -603,7 +593,6 @@ theorem exprDenotes_weaken_mid {L : LogicalWorld} {n N k : Nat} {Γ : Metalean.C
   · rw [varTele_toCtx]; exact hΓΔ
   · rw [varTele_toCtx, varTele_letSubst, Expr.subst_id]; exact hty
 
-#print axioms exprDenotes_weaken_mid
 
 theorem ctxWF_append_left {ζ : Sigs} {E : Env ζ} {ℓ n : Nat} {Γ : Metalean.Ctx ζ ℓ 0 n} :
     ∀ {m : Nat} {Δ : Metalean.Ctx ζ ℓ n m}, E[Γ ++ Δ] ⊢ ok → E[Γ] ⊢ ok
@@ -701,7 +690,6 @@ theorem bindRaw_weaken_mid {L : LogicalWorld} {n N : Nat} {Γ : Metalean.Ctx L.�
     rw [hΔeq]
     exact .cons (hfr _ List.mem_cons_self) hxiNot hTyR hA' hpA' hbindR
 
-#print axioms bindRaw_weaken_mid
 
 /-- A binder list extends by one binder read over the whole list. -/
 theorem BindRawDenotes.snoc {ζ : Sigs} {E : Env ζ} {K : HeadRuleSet ζ}
@@ -724,7 +712,6 @@ theorem BindRawDenotes.snoc {ζ : Sigs} {E : Env ζ} {K : HeadRuleSet ζ}
     rw [Tele.append_assoc]
     exact .cons hf hn hr hd hp (ih hxiNot hTyD hTyP)
 
-#print axioms BindRawDenotes.snoc
 
 theorem closeStack_sort (l : U32) : ∀ (cs : List U32) (d : Nat), closeStack (.sort l) cs d = .sort l
   | [], _ => rfl
@@ -758,7 +745,6 @@ theorem motive_read {L : LogicalWorld} {K0 : Nat} {φC : U32 → Option (Var K0)
   simp only [Bool.false_eq_true, ↓reduceIte] at h
   exact h
 
-#print axioms motive_read
 
 /-- **A major premise's type.** The family constant at its level list applied to the parameter and index
 locals reads, when the constant resolves to the family and its levels read as `ls`, as the family's head applied to
@@ -777,7 +763,6 @@ theorem major_read {L : LogicalWorld} {n m : Nat} {Ξ : LocalTele L.ζ L.ps.leng
     cases hr with
     | const hc => exact ⟨.const hc hres hco hus hden, .const hc⟩) e he
 
-#print axioms major_read
 
 private theorem substBlock_free_not_app {xs : List U32} {d : Nat} {i : Nat} {f a : RawTerm}
     (h : (RawTerm.bound i).substBlock (xs.map RawTerm.free) d = .app f a) : False := by
@@ -840,7 +825,6 @@ theorem unannotates_substBlock_inv {un bin : List (Option U32)} {xs : List U32} 
       | _ => simp [RawTerm.substBlock] at hf
     | _ => simp [RawTerm.substBlock] at hr
 
-#print axioms unannotates_substBlock_inv
 
 /-- **Reading a minor premise's field walk.** A `FieldPeel` walk over a constructor type, whose form with the
 walk's locals closed reads as `t` over `Γ` (the base locals read through `φ₀`), opens field locals whose types
@@ -950,7 +934,6 @@ theorem fieldPeel_read {L : LogicalWorld} {gs : Option inductive.Gadgets}
       · exact hmbq
       · exact hmbR q' hq'
 
-#print axioms fieldPeel_read
 
 /-- Stripping gadget annotations leaves a term headed by a constant that is no gadget unchanged. -/
 theorem unannotates_spine_head {un bin : List (Option U32)} {r r' : RawTerm} (h : Unannotates un bin r r')
@@ -967,7 +950,6 @@ theorem unannotates_spine_head {un bin : List (Option U32)} {r r' : RawTerm} (h 
     obtain ⟨rfl, -⟩ := hhead
     exact absurd hm hbin
 
-#print axioms unannotates_spine_head
 
 /-- Instantiating the outer block of loose indices after an inner block of closed arguments is instantiating
 both blocks at once. -/
@@ -1018,7 +1000,6 @@ theorem substBlock_substBlock_closed {xa xb : List RawTerm} (hxa : ∀ x ∈ xa,
   | .proj n i s, d => by
     simp only [RawTerm.substBlock, substBlock_substBlock_closed hxa hxb s d]
 
-#print axioms substBlock_substBlock_closed
 
 /-- Peeling the Π binders of a binder list leaves its body with the list's locals closed. -/
 theorem peelRaw_bindRaw (B : RawTerm) : ∀ (xs : List (U32 × RawTerm)) (cs : List U32),
@@ -1033,7 +1014,6 @@ theorem peelRaw_bindRaw (B : RawTerm) : ∀ (xs : List (U32 × RawTerm)) (cs : L
     simp only [List.map_cons, List.reverse_cons, List.append_assoc, List.singleton_append]
     exact .succ h
 
-#print axioms peelRaw_bindRaw
 
 /-- No head contraction applies to a term headed by a constant without a definition row. -/
 theorem exposeStep_const_none {nodes : Nat → Option expr_ast.Node} {levels : Nat → Option level_ast.Univ}
@@ -1057,7 +1037,6 @@ theorem posSteps_const_nil {nodes : Nat → Option expr_ast.Node} {levels : Nat 
   | refl => rfl
   | expose hs _ => exact absurd hs (exposeStep_const_none hhead hrow)
 
-#print axioms posSteps_const_nil
 
 /-- Instantiating a constant-headed application keeps its head and instantiates its arguments. -/
 theorem spine_substBlock_const (args : List RawTerm) (d : Nat) {n : U32} {us : List U32} :
@@ -1074,7 +1053,6 @@ theorem spine_substBlock_const (args : List RawTerm) (d : Nat) {n : U32} {us : L
   | .bound _, h | .free _, h | .sort _, h | .natLit _, h | .strLit _, h | .lam _ _, h | .pi _ _, h
   | .letE _ _ _, h | .proj _ _ _, h => by simp [RawTerm.spine] at h
 
-#print axioms spine_substBlock_const
 
 theorem PeelRaw.functional {r a b : RawTerm} {n : Nat} (ha : PeelRaw r n a) (hb : PeelRaw r n b) : a = b := by
   induction ha with
@@ -1108,7 +1086,6 @@ theorem shape_reopen {gs : Option inductive.Gadgets} {raf rfam rsh rbM rbF : Raw
   have hFeq : rbF = rbM := by cases hfp; rfl
   rw [hFeq, hM, hcl']
 
-#print axioms shape_reopen
 
 /-- **An induction hypothesis's type** (argument-free recursive field): the motive applied to the field's index
 arguments, applied to the field, reads as the motive's variable applied to the indices' readings and the field's
@@ -1131,7 +1108,6 @@ theorem ih_read {ζ : Sigs} {E : Env ζ} {pre : punitEnv.as ⟶ E.as} {B : Bindi
     cases ha with
     | free hca => exact ⟨.app hc hdf (.free hca hF), .app hc hpf (.free hca)⟩
 
-#print axioms ih_read
 
 /-- **A Π over opened locals.** A term binding locals over a body reads, over `Γ` (its free locals read through
 `φC`), as the locals' telescope `Δ` over the body's reading, given the locals' binder list and the body read with the
@@ -1155,7 +1131,6 @@ theorem bindRaw_read {L : LogicalWorld} {K0 : Nat} {φC : U32 → Option (Var K0
   simp only [Bool.false_eq_true, ↓reduceIte] at h
   exact h
 
-#print axioms bindRaw_read
 
 /-- Π types over relative telescopes on a common base are convertible when the extended contexts are entrywise
 convertible and the bodies are. -/
@@ -1178,7 +1153,6 @@ theorem relPi_congr {ζ : Sigs} {E : Env ζ} (hE : EnvWF E) {ℓ n : Nat} {Γ : 
         | snoc hok0 _ =>
           exact ih Δ₂ hpre hok0 (TypeEq.forallE_congr' hE hok0 hA h)
 
-#print axioms relPi_congr
 
 /-- A reading moves to another binder count. -/
 theorem exprDenotes_recast {L : LogicalWorld} {n n' : Nat} (hn : n = n') {Γ : Metalean.Ctx L.ζ L.ps.length 0 n}
@@ -1206,7 +1180,6 @@ theorem ctxWF_recast {ζ : Sigs} {E : Env ζ} {ℓ n n' : Nat} (hn : n = n') {Γ
     (h : E[Γ] ⊢ ok) : E[ctxRecast rfl hn Γ] ⊢ ok := by
   subst hn; exact h
 
-#print axioms exprDenotes_recast
 
 theorem exprProjTeleOK_recast {ζ : Sigs} {E : Env ζ} {pre : punitEnv.as ⟶ E.as} {B : BindingTable E pre}
     {nodes : Nat → Option expr_ast.Node} {ℓ n n' : Nat} (hn : n = n') {e : U32} {A : Expr ζ ℓ n}
@@ -1290,7 +1263,6 @@ theorem BindRawDenotes.rebase {L : LogicalWorld} {k : Nat} {φ₀ : U32 → Opti
       rw [he, hsn]
       exact Tele.append_assoc (ctxRecast rfl h₁ Γ) (Tele.nil.snoc (exprRecast rfl h₁ A)) Δ'r
 
-#print axioms BindRawDenotes.rebase
 
 /-- Closed-form variant of `BindRawDenotes`: each binder's type is read at every handle of its raw type with
 the stacked locals closed, over the binders before it. -/
@@ -1389,6 +1361,5 @@ theorem exprDenotes_bindRawC_stack {ζ : Sigs} {E : Env ζ} {K : HeadRuleSet ζ}
       rw [ctx_pi_cons]
       exact ⟨.pi hc dA dB, .pi hc pA pB⟩
 
-#print axioms exprDenotes_bindRawC_stack
 
 end Layered.Check

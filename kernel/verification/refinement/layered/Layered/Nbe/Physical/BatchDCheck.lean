@@ -106,9 +106,5 @@ theorem batch_d_infer_steps {W : World} {fs : Proof.Core.Functions}
    infer_c2_step hc,
    infer_step hc⟩
 
-#print axioms CoreContract_admissible
-#print axioms batch_d_spine_checked_steps
-#print axioms batch_d_projection_steps
-#print axioms batch_d_infer_steps
 
 end Layered.Nbe.Physical

@@ -362,8 +362,5 @@ theorem check_typed_metalean_sound {W : World} {g : GenContextC} {G : Ghost} {Δ
     EnvWF.snoc L.hE (.«def» ⟨lv, htySort⟩ hvTy),
     EnvWF.snoc L.hE (.«opaque» hvTy ⟨lv, htySort⟩), huniqV⟩
 
-#print axioms declCertificate_metalean_sound
-#print axioms declCertificate_envWF
-#print axioms check_typed_metalean_sound
 
 end Layered.Check

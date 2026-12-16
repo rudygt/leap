@@ -97,7 +97,6 @@ theorem indexMap_get_ok {P : U32 → Prop} {m : parse.IndexMap} {i : ingest.Inde
   · obtain ⟨o, ho, hg⟩ := bind_eq_ok hg
     exact sparse_copied h _ ho hg
 
-#print axioms indexMap_get_ok
 
 
 /-- A dense index map lookup returns a handle the map holds. -/
@@ -335,7 +334,6 @@ theorem indexMap_insert_ok {P : U32 → Prop} {m m' : parse.IndexMap} {i : inges
   · cases Result.ok_injective hi
     exact hS _ rfl
 
-#print axioms indexMap_insert_ok
 
 
 

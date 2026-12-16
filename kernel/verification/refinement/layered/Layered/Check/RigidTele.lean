@@ -90,7 +90,6 @@ theorem rigidBinder_step {W : World} {g : GenContextC} {Δ : Ctx} {σ : CEnv} {d
       ⟨D'.wk, by simpa [Metalean.Ctx.get_last] using hΓD'.var (Fin.last n)⟩
     rwa [subst_wk_extend_last] at h1
 
-#print axioms rigidBinder_step
 
 /-- A binder whose rigid variable the rest of the telescope never reads: the frame takes it as a let-bound
 variable with a placeholder value, leaving the context unchanged. -/
@@ -116,7 +115,6 @@ theorem rigidBinder_skip {W : World} {L : LogicalWorld} {σ : CEnv} {n len : Nat
     simp only [LocalTele.letSubst, Subst.extend_castSucc]
     exact hsubEq w
 
-#print axioms rigidBinder_skip
 
 /-- The names of a masked environment avoid the mask. -/
 theorem cEnvNames_maskEnv_clean {W : World} {S : U32 → Bool} {F : Nat → Prop} {c : U32} :
@@ -218,7 +216,6 @@ theorem rigidPi_keep {W₀ W : World} {S : U32 → Bool} {F : Nat → Prop} {g :
   exact hpush _ (cEnvRepOn_frame (ρ₁ := ρ) (ρ₂ := ρr) ((mask_below).2.2 hσ'B) rfl (restrictRigid_agree ρ.rigid k)
     (hσ'Rep.mono (fun _ hi hav => hi (avoids_pi_body' hnd₀ hav))))
 
-#print axioms rigidPi_keep
 
 /-- A frame represents an environment extended at the front by a cell that its support never reads. -/
 theorem cEnvRepOn_cons_unused {W : World} {L : LogicalWorld} {n : Nat}
@@ -293,7 +290,6 @@ theorem rigidPi_skip {W₀ W : World} {S : U32 → Bool} {F : Nat → Prop} {Δ 
   exact cEnvRepOn_cons_unused o (fun h => h hav0₀)
     (hσ'Rep.mono (fun _ hi hav => hi (avoids_pi_body' hnd₀ hav))) ⟨.sort (.succ .zero), .sortDF⟩
 
-#print axioms rigidPi_skip
 
 /-- The application spine of a node: the head `h` applied to `args`, outermost argument last. -/
 inductive NodeSpine (node : U32 → Option expr_ast.Node) (h : U32) : U32 → List U32 → Prop
@@ -503,7 +499,6 @@ theorem rigidSpine_read {W₀ W : World} {S : U32 → Bool} {F : Nat → Prop} {
     simp only [List.map_append, List.map_cons, List.map_nil]
     exact hPA.snoc (TypeEq.ofDefEq hRP') haD₀ (TypeEq.ofDefEq hBR)
 
-#print axioms rigidSpine_read
 
 theorem PiApps.nil_inv {ζ : Sigs} {E : Env ζ} {ℓ n : Nat} {Γ : Metalean.Ctx ζ ℓ 0 n} {H R : Expr ζ ℓ n}
     (h : PiApps E Γ H List.nil R) : R = H := by
@@ -873,6 +868,5 @@ theorem rigidPis_walk {W₀ W : World} {S : U32 → Bool} {F : Nat → Prop} {g 
     exact ⟨eF, σF, τF, nF, lenF, ΓF, ρF, ΞF, φF, subF, hrF, by rw [show j + (k + 1) = j + 1 + k by omega]; exact hQF,
       hrest⟩
 
-#print axioms rigidPis_walk
 
 end Layered.Check

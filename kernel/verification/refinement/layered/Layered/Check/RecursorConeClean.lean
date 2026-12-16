@@ -2043,7 +2043,7 @@ theorem safeAllowed_to_K_of_clearRules {rows : U32 → Option env.Decl} {en : nb
       exact hInGen dg hdgMem ((clearRules_name dg).symm.trans hEq)
     obtain ⟨rowC, hRow4C, hRowU, hRowP⟩ := hSafeH c hNames
     have hRowC : rows c = some rowC :=
-      (foldl_update_keep env.Decl.name id (decls.map clearRules) hNoGen).symm.trans hRow4C
+      (foldl_update_eq_of_forall_ne env.Decl.name id (decls.map clearRules) rows c hNoGen).symm.trans hRow4C
     exact hSA ⟨declInfo rowC, by rw [engineWorld_decl_rows htab, hRowC]; rfl, ⟨hRowU, hRowP⟩⟩
 
 end Layered.Check

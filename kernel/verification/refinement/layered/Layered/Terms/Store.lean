@@ -363,6 +363,5 @@ theorem storage_node_store_ok {L : verified_arena.Arena level_ast.Univ}
       | Free w => exact hnf w rfl
       | _ => simp [NodeSame] at hsame
 
-#print axioms storage_node_store_ok
 
 end Layered.Terms

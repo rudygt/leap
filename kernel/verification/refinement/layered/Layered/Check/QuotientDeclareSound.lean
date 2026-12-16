@@ -1085,6 +1085,5 @@ theorem quotient_declare_sound {inp inp' : parse.Input} {d : env.Decl} {kind : S
   exact quotient_declare_primitive_tail hok hlw hinst family nameMk nameEq primitive qname startEnv
     hE3 requiredQ requiredMk keeps safe absent namesOut mapOut keysOut package termsOut closed hEOut
 
-#print axioms quotient_declare_sound
 
 end Layered.Check

@@ -1822,10 +1822,5 @@ theorem check_telescope_sound (W : World)
                  exact FailureOK.mono (hpT.ext.trans hp03.ext) (hpT.ghost.trans hp03.ghost hpT.ext)
                    (fun _ he => he) hfeOK)
 
-#print axioms Derives.with_context
-#print axioms store_clear_inv
-#print axioms store_release_values_inv
-#print axioms check_value_sound
-#print axioms check_telescope_sound
 
 end Layered.Nbe.Physical

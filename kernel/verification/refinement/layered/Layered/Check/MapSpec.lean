@@ -682,13 +682,6 @@ theorem map_get_entry_occupied_val [DecidableEq K] (C : core.clone.Clone K) (CV 
   · exact hover he
 end
 
-#print axioms map_get_insert
-#print axioms map_get_insert_if_absent
-#print axioms map_get_entry_occupied_val
-#print axioms map_entry_with_key
-#print axioms map_get_entry_vacant_none
-#print axioms map_get_entry_occupied
-#print axioms map_get_entry_vacant
 
 /-- Membership in a hash set. -/
 def SetMem {K S A : Type} (st : std.collections.hash.set.HashSet K S A) (k : K) : Prop :=

@@ -234,11 +234,5 @@ theorem engine_local_sound (W : World) :
     LocalSpec W nbe.Engine.local :=
   Proof.Core.local.eq_functions ▸ (core_fixpoint_contract W).local_
 
-#print axioms core_fixpoint_contract
-#print axioms engine_eval_sound
-#print axioms engine_whnf_sound
-#print axioms engine_infer_sound
-#print axioms engine_conv_sound
-#print axioms engine_conv_types_sound
 
 end Layered.Nbe.Physical

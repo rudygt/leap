@@ -180,8 +180,5 @@ theorem constant_raw {t t' : term.Terms} {n i : U32} {us : Slice U32} (hwf : Ter
   rw [universe_args_toList hua] at this
   exact this
 
-#print axioms node_raw
-#print axioms apps_raw
-#print axioms constant_raw
 
 end Layered.Terms

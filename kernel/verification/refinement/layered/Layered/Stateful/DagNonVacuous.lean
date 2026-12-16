@@ -143,62 +143,6 @@ private theorem callerSerialM6_nil {b : BuildIdentity} {relied : Nat → Prop}
   change callerHeap.read ⟨.lane, callerLane, .threadLocal⟩ = some (ThreadLocal.initial 0)
   exact Heap.read_allocated _ _ _ _
 
-private theorem boundaryReplayM6_atom_congr {code : CodeTable m6ABI} {p : Nat}
-    {a₁ a₂ : AtomicExecution p} {hist : List (Label m6ABI p)}
-    {r₀ r₁ : Resources code p} {ls : List (Label m6ABI p)}
-    (heq : ∀ pos, hist.length ≤ pos → pos < hist.length + ls.length →
-      a₁.event pos = a₂.event pos ∧ a₁.source pos = a₂.source pos)
-    (h : BoundaryReplay (m6PublicOps p) a₁ hist r₀ ls r₁) :
-    BoundaryReplay (m6PublicOps p) a₂ hist r₀ ls r₁ := by
-  induction h with
-  | nil _ _ => exact .nil _ _
-  | @cons hist r l mid steps rEnd head tail ih =>
-    have h0 := heq hist.length (Nat.le_refl _) (by simp)
-    have hcells : CellStep a₂ hist.length r.cells l mid.cells := by
-      refine ⟨head.cells.draw, ?_, ?_⟩
-      · obtain ⟨preds, heff, hev⟩ := head.cells.heapAndAtomic
-        exact ⟨preds, heff, h0.1 ▸ hev⟩
-      · intro loc src bit hobs
-        exact h0.2 ▸ head.cells.readSource loc src bit hobs
-    refine .cons ⟨head.publicEffect, hcells, head.stack⟩ (ih ?_)
-    intro pos h1 h2
-    simp only [List.length_append, List.length_singleton] at h1 h2
-    exact heq pos (by omega) (by simp; omega)
-
-private theorem quietCursorOK_cellEffectM6 {p : Nat} {cells : CellState p} {tls : ThreadLocal p}
-    {owner : Activation p} (hreg : cells.heap.read ⟨.lane, owner.lane, .threadLocal⟩ = some tls)
-    {k : Generated.Site} {a : Generated.Arg k} {v : Generated.Reply k} {t t' : Nat}
-    (hok : QuietCursorOK tls (List.cons ⟨k, a, v, t⟩ List.nil)) (pos : Nat) :
-    CellEffect (A := m6ABI) cells ⟨owner, .returnSite ⟨k, a, v, t'⟩⟩ pos cells List.nil ∧
-    (⟨owner, .returnSite ⟨k, a, v, t'⟩⟩ : Label m6ABI p).drawEvent = none ∧
-    isOnceLockGetOrInit k = false ∧
-    isCatchErr ⟨k, a, v, t'⟩ = false ∧
-    bodySite k = false ∧
-    UpdateDrops ([] : List DropItem) ⟨k, a, v, t'⟩ List.nil := by
-  have hr := hok _ List.mem_cons_self
-  cases k with
-  | localKeyGet => exact ⟨⟨tls, hreg, hr, rfl, rfl⟩, rfl, rfl, rfl, rfl, rfl⟩
-  | atomicBoolLoad =>
-    exact ⟨⟨tls, hreg, by simp [SiteEffect, CellState.FlagLive, hr.1]⟩, rfl, rfl, rfl, rfl, rfl⟩
-  | exclusive _ => exact ⟨⟨tls, hreg, hr, rfl, rfl⟩, rfl, rfl, rfl, rfl, rfl⟩
-  | vecCapacity _ => exact ⟨⟨tls, hreg, hr, rfl, rfl⟩, rfl, rfl, rfl, rfl, rfl⟩
-  | hintTailCapacity => exact ⟨⟨tls, hreg, hr, rfl, rfl⟩, rfl, rfl, rfl, rfl, rfl⟩
-  | cacheCapacity => exact ⟨⟨tls, hreg, hr, rfl, rfl⟩, rfl, rfl, rfl, rfl, rfl⟩
-  | storeSize => exact ⟨⟨tls, hreg, rfl, rfl⟩, rfl, rfl, rfl, rfl, rfl⟩
-  | decodedBytes _ => exact ⟨⟨tls, hreg, rfl, rfl⟩, rfl, rfl, rfl, rfl, rfl⟩
-  | _ => exact hr.elim
-
-private theorem siteAction_ticket_irrel_m6 {p : Nat} {k : Generated.Site} {a : Generated.Arg k}
-    {v : Generated.Reply k} (t₁ t₂ : Nat) :
-    siteAction (p := p) ⟨k, a, v, t₁⟩ = siteAction (p := p) ⟨k, a, v, t₂⟩ := by
-  cases k <;> rfl
-
-private theorem finishedFrom_entry_congr_m6 {A : ABI} {e : Entry A} {E₁ E₂ : EntryCode e}
-    (h : E₁ = E₂) {evs : List BindEvent} {r : e.Return}
-    (hfin : FinishedFrom E₂.body (.running E₂.body.entry) evs (E₂.pack r)) :
-    FinishedFrom E₁.body (.running E₁.body.entry) evs (E₁.pack r) := by
-  subst h; exact hfin
-
 /-- Replays a `QuietOrDrawCursorOK` cursor `q` on a registered caller lane, advancing
 `cells.draws` along each checkpoint draw while leaving all other `CellState` fields and `public`
 unchanged, and advancing `nextTicket` by `q.length`. -/
@@ -300,13 +244,22 @@ private theorem quiet_or_draw_replay {p : Nat} {code : CodeTable m6ABI}
           (some (.beginSite ⟨j⟩ k a)) (j + 1) (Function.update R.stack owner.lane _ owner.lane)
         rw [Function.update_self, Function.update_self]
         exact .beginSite hleaf rfl hEnter
-    have hce := quietCursorOK_cellEffectM6 (owner := owner) (t' := j) hreg hr (hist.length + 1)
+    have hce4 := quietCursorOK_cellEffect (A := m6ABI) (owner := owner) (t' := j) hreg hr (hist.length + 1)
+    have hce :
+        CellEffect (A := m6ABI) R.cells ⟨owner, .returnSite ⟨k, a, v, j⟩⟩ (hist.length + 1) R.cells List.nil ∧
+        (⟨owner, .returnSite ⟨k, a, v, j⟩⟩ : Label m6ABI p).drawEvent = none ∧
+        isOnceLockGetOrInit k = false ∧
+        isCatchErr ⟨k, a, v, j⟩ = false ∧
+        bodySite k = false ∧
+        UpdateDrops ([] : List DropItem) ⟨k, a, v, j⟩ List.nil :=
+      ⟨hce4.1, hce4.2.1, hce4.2.2.1, hce4.2.2.2, quietCursorOK_bodySite_false hr,
+        quietCursorOK_updateDrops hr ([] : List DropItem)⟩
     have hstep2 : BoundaryStep (m6PublicOps p) atom (hist ++ [l₁]) R₁ l₂ R₂ := by
       refine ⟨rfl, ?_, ?_⟩
       · refine ⟨?_, ⟨[], by simpa [List.length_append] using hce.1, ?_⟩, fun _ _ _ h => by cases h⟩
         · change DrawAt R.cells.draws l₂ R.cells.draws
           unfold DrawAt; rw [hce.2.1]
-        · have hact : l₂.action = siteAction ⟨k, a, v, t⟩ := siteAction_ticket_irrel_m6 j t
+        · have hact : l₂.action = siteAction ⟨k, a, v, t⟩ := siteAction_ticket_irrel j t
           simpa [l₂, hact, List.length_append] using hat1
       · refine ⟨?_, fun l hl => by
           change Function.update R.stack owner.lane _ l = Function.update R.stack owner.lane _ l
@@ -316,7 +269,7 @@ private theorem quiet_or_draw_replay {p : Nat} {code : CodeTable m6ABI}
         rw [Function.update_self, Function.update_self]
         have hfin : FinishedFrom (code (.site k a)).body (.running (code (.site k a)).body.entry)
             (returnInputs ⟨k, a, v, j⟩) ((code (.site k a)).pack v) :=
-          finishedFrom_entry_congr_m6 (hsite k a)
+          finishedFrom_entry_congr (hsite k a)
             (siteEntryCode_finished k a v j hce.2.2.2.2.1)
         exact .returnSite hce.2.2.1 hce.2.2.2.1 hfin hLeave hce.2.2.2.2.2
     have hatTail : ∀ i (hi : i < (qdLabelActions owner.lane rs).length),
@@ -482,37 +435,6 @@ private theorem quiet_or_draw_replay {p : Nat} {code : CodeTable m6ABI}
         simpa [R₃, R₃base, Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using hrep
       exact .cons hstep1 (.cons hstep2 (.cons hstep3 hrep'))
 
-private theorem prefix_append_cases_m6 {α : Type _} {xs ys pre : List α} {l : α}
-    (h : pre ++ [l] <+: xs ++ ys) :
-    (pre ++ [l] <+: xs) ∨ ∃ mid, pre = xs ++ mid ∧ mid ++ [l] <+: ys := by
-  obtain ⟨rest, hEq⟩ := h
-  by_cases hlt : pre.length < xs.length
-  · left
-    have hlen : (pre ++ [l]).length ≤ xs.length := by simp; omega
-    have h2 : pre ++ [l] = xs.take (pre ++ [l]).length := by
-      have hEq1 : (pre ++ [l]) ++ rest = xs ++ ys := by simpa [List.append_assoc] using hEq
-      have := congrArg (List.take (pre ++ [l]).length) hEq1
-      rw [List.take_left, List.take_append_of_le_length hlen] at this
-      exact this
-    refine ⟨xs.drop (pre ++ [l]).length, ?_⟩
-    have h3 : (pre ++ [l]) ++ xs.drop (pre ++ [l]).length =
-        xs.take (pre ++ [l]).length ++ xs.drop (pre ++ [l]).length := by rw [← h2]
-    exact h3.trans (List.take_append_drop _ xs)
-  · right
-    have hle : xs.length ≤ pre.length := Nat.le_of_not_lt hlt
-    have hxs : pre.take xs.length = xs := by
-      have := congrArg (List.take xs.length) hEq
-      rw [List.append_assoc, List.take_append_of_le_length hle, List.take_left] at this
-      exact this
-    have hpre : pre = xs ++ pre.drop xs.length := by
-      conv_lhs => rw [← List.take_append_drop xs.length pre]
-      rw [hxs]
-    refine ⟨pre.drop xs.length, hpre, rest, ?_⟩
-    have hEq' : xs ++ (pre.drop xs.length ++ [l] ++ rest) = xs ++ ys := by
-      rw [hpre] at hEq
-      simpa [List.append_assoc] using hEq
-    exact List.append_cancel_left hEq'
-
 private theorem openPublicM6_nonABI_fold {p : Nat} (acc : List (Activation p × ReceiverAccess))
     {ls : List (Label m6ABI p)} (h : ∀ l ∈ ls, l.isABI = false) :
     ls.foldl openPublicStepM6 acc = acc := by
@@ -564,12 +486,6 @@ private def QDM6EntryEval {p : Nat} (tls : ThreadLocal p) (c0 : UInt64) (c : Cal
     entry.body.eval entry.body.entry q = Result.ok (entry.pack ⟨ret, out⟩, []) ∧
     QuietOrDrawCursorOK tls c0 q c1
 
-private theorem entryEval_congr_m6 {A : ABI} {e : Entry A} {E₁ E₂ : EntryCode e}
-    (h : E₁ = E₂) {q : Cursor Generated.signature} {r : e.Return}
-    (heval : E₂.body.eval E₂.body.entry q = Result.ok (E₂.pack r, [])) :
-    E₁.body.eval E₁.body.entry q = Result.ok (E₁.pack r, []) := by
-  subst h; exact heval
-
 /-- Appends one serial non-`writeBootstrap` M6 call to a `CallerSerialM6` runtime, replaying any
 quiet immediate sites and checkpoint draws in its cursor and advancing `cells.draws.counter` from
 `σ.now.cells.draws.counter` to `c1`. -/
@@ -595,7 +511,7 @@ private theorem callerSerialM6_snoc {b : BuildIdentity} {relied : Nat → Prop}
   let l_leave : Label m6ABI σ.p := ⟨owner, .leaveABI c args ret out⟩
   have hEvalCode : (σ.code (.abi c args)).body.eval (σ.code (.abi c args)).body.entry q =
       .ok ((σ.code (.abi c args)).pack ⟨ret, out⟩, List.nil) :=
-    entryEval_congr_m6 (σ.pinned.abi c args) hEvalM6
+    entryEval_congr (σ.pinned.abi c args) hEvalM6
   obtain ⟨last, hpref0, hdone⟩ := Body.finished_of_eval hEvalCode
   have hpref : BodyPrefix (σ.code (.abi c args)).body (.running (σ.code (.abi c args)).body.entry)
       (cursorEvents (reticket id (j0 + 1) q)) (.running last) := by
@@ -685,7 +601,7 @@ private theorem callerSerialM6_snoc {b : BuildIdentity} {relied : Nat → Prop}
   have hlabelsAct : ∀ l ∈ labels, l.activation = owner := fun l hl => (hlabelsProp l hl).1
   let suffix : List (Label m6ABI σ.p) := l_enter :: (labels ++ [l_leave])
   have hrepOld : BoundaryReplay (m6PublicOps σ.p) atom' List.nil σ.base σ.log σ.now := by
-    refine boundaryReplayM6_atom_congr (fun pos _ h2 => ?_) σ.replay
+    refine boundaryReplay_atom_congr (fun pos _ h2 => ?_) σ.replay
     simp only [List.length_nil, Nat.zero_add] at h2
     exact ⟨by dsimp only [atom', n0]; simp only [h2, ↓reduceIte], rfl⟩
   have hrepAll : BoundaryReplay (m6PublicOps σ.p) atom' List.nil σ.base (σ.log ++ suffix) R_final :=
@@ -727,7 +643,7 @@ private theorem callerSerialM6_snoc {b : BuildIdentity} {relied : Nat → Prop}
       (l ∈ labels ∧ ∃ m, pre = σ.log ++ l_enter :: m) ∨
       (pre = σ.log ++ l_enter :: labels ∧ l = l_leave) := by
     intro pre l hpr
-    rcases prefix_append_cases_m6 hpr with h1 | ⟨m0, rfl, h2⟩
+    rcases prefix_append_cases hpr with h1 | ⟨m0, rfl, h2⟩
     · exact .inl h1
     · cases m0 with
       | nil =>
@@ -738,7 +654,7 @@ private theorem callerSerialM6_snoc {b : BuildIdentity} {relied : Nat → Prop}
         obtain ⟨rest, hEq⟩ := h2
         simp only [List.cons_append, suffix, List.cons.injEq] at hEq
         obtain ⟨rfl, htail⟩ := hEq
-        rcases prefix_append_cases_m6 (xs := labels) (ys := [l_leave]) ⟨rest, htail⟩ with h3 | ⟨m', rfl, h4⟩
+        rcases prefix_append_cases (xs := labels) (ys := [l_leave]) ⟨rest, htail⟩ with h3 | ⟨m', rfl, h4⟩
         · obtain ⟨r3, hr3⟩ := h3
           have hlmem : l ∈ labels := by rw [← hr3]; simp
           exact .inr (.inr (.inl ⟨hlmem, xs, rfl⟩))

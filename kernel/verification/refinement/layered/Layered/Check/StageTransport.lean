@@ -198,7 +198,12 @@ theorem stage2_transport {inp : parse.Input} {rows : U32 → Option env.Decl} {c
       rcases hz' with h | h
       · exact hres z hm _ h (by unfold reservedCtorTexts; exact List.mem_cons_self)
       · exact hres z hm _ h (by unfold reservedCtorTexts; exact List.mem_cons_of_mem _ List.mem_cons_self)
-    rw [foldl_update_not_mem ds rows hzn]
+    have hfold : List.foldl (fun (r : U32 → Option env.Decl) (d : env.Decl) =>
+        Function.update r d.name (some d)) rows ds z = rows z :=
+      foldl_update_eq_of_forall_ne (·.name) id ds rows z (by
+        intro x hx hxz
+        exact hzn (List.mem_map.mpr ⟨x, hx, hxz⟩))
+    rw [hfold]
     exact hz z hz'
   obtain ⟨hA31, hA13⟩ := stageGate_agrees (names := fun i => arenaCell inp.env.names i) hcls hres' hnatCtors
   -- the first stage's world has no `Nat` for the `Nat` gate and no string schema for the string gate

@@ -364,9 +364,5 @@ theorem check_job_verdicts {t ev} {s : nbe.Store} {job : parse.Job} {result gen 
   obtain ⟨selected, hs, rest⟩ := bind_eq_ok run
   exact ⟨selected, hs, rest, worker_for_context_verdicts hc owner hs⟩
 
-#print axioms pooled_store_holder
-#print axioms check_job_verdicts
-#print axioms query_loop_entry_verdicts
-#print axioms worker_for_context_verdicts
 
 end Layered.Check

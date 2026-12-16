@@ -151,11 +151,7 @@ theorem intern_fresh_tables {ev ev' : env.Environment} (hnt : NameTablesOK ev) {
         by rw [hn']; exact xN _ _ hcd⟩
   · exact (hng q).imp_right fun ⟨eq, hm⟩ => ⟨display, hkd, eq, hm⟩
 
-#print axioms intern_fresh_tables
 
-#print axioms nameKey_clone
-#print axioms lawfulEq_nameKey
-#print axioms keyDisplay_extend
 
 /-! ### Display texts and the known constants -/
 
@@ -278,8 +274,6 @@ theorem keyDisplay_lit {ev : env.Environment} {pre : U32} {p : String} {d : allo
       rw [String.empty_append] at hs3
       exact ⟨p, .inl rfl, .inr ⟨P0, hs3⟩⟩
 
-#print axioms keyDisplay_lit
-#print axioms known_new_of_texts
 
 theorem string_size_le (l : List Char) : (String.ofList l).toByteArray.size ≤ 4 * l.length := by
   induction l using List.reverseRecOn with
@@ -578,11 +572,6 @@ theorem rec_name_unreserved {ev : env.Environment} {pre n : U32} (hnt : NameTabl
   obtain ⟨K, hK, hKe⟩ := hr
   exact recDisplay_safe hd (List.mem_append_right _ hK) hKe.symm
 
-#print axioms str_name_flat
-#print axioms str_name_compact
-#print axioms num_name_compact
-#print axioms reserved_recursor_names_loop_fixed
-#print axioms rec_name_unreserved
 
 /-- The display `env::format_str_display` builds does not depend on the scratch buffer it is given. -/
 private theorem format_str_display_buf {names : verified_arena.Arena (alloc.sync.Arc Str)} {pre : U32}
@@ -749,7 +738,6 @@ theorem intern_name_old_or_display {ev ev' : env.Environment} {key : env.NameKey
     arenaCell ev.name_keys n.val = some key ∨ ∃ display, keyDisplay ev key = Result.ok (some display) :=
   (intern_name_spec tables run).2
 
-#print axioms intern_name_tables
 
 /-- After `Environment::intern_name_in` each key cell is an old cell or, on a fresh key, the interned key at the
 old length, which is the returned name, beside its display cell; with every display tracked the name map answers
@@ -788,7 +776,6 @@ theorem intern_name_facts {ev ev' : env.Environment} {key : env.NameKey} {n : U3
   rw [hmn] at hm
   exact ⟨hm, (intern_name_keep h hnt.1).2, intern_name_kept h⟩
 
-#print axioms intern_name_facts
 
 /-- `str_name` without a compact interning table is `intern_name_in` at the structural key. -/
 theorem str_name_intern {ev ev' : env.Environment} {pre n : U32} {part : Str}
@@ -839,7 +826,6 @@ theorem str_name_tables {ev ev' : env.Environment} {pre n : U32} {part : Str} (h
   obtain ⟨_, _, run⟩ := str_name_intern hc h
   exact intern_name_tables hnt run
 
-#print axioms str_name_tables
 
 theorem num_name_tables {ev ev' : env.Environment} {pre n : U32} {num : num_bigint.biguint.BigUint}
     (hnt : NameTablesOK ev) (hc : ev.compact_name_intern = none)

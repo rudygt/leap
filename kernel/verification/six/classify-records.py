@@ -21,7 +21,7 @@ def basis(mod):
  if mod in ['Kernel.Funs','Kernel.Types']:return 'generated Rust body or type'
  if mod.startswith('Kernel.'):return 'linked kernel image: '+mod
  if mod.startswith('KernelModel.'):return 'linked library model'
- if mod.startswith(('LeapRefinement.','Layered.','SessionTheory.','ModuleTheory.','ImageTheory.')):return 'specification or proof declaration'
+ if mod.startswith(('LeapRefinement.','Layered.','SessionTheory.','ModuleTheory.')):return 'specification or proof declaration'
  return 'Lean, Aeneas, Metalean or library dependency'
 rows=list(csv.DictReader((out/'per-root-records.tsv').open(),delimiter='\t'))
 counts=Counter()

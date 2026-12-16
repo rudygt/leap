@@ -260,6 +260,5 @@ theorem TableClearable.default {t : table.Table T}
   cases Result.ok_injective h
   rfl
 
-#print axioms TableClearable.insert
 
 end Layered.Nbe

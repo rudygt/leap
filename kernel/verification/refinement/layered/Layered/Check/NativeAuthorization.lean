@@ -35,6 +35,5 @@ theorem nativeMatch_env_congr {t : term.Terms} {ev ev' : env.Environment}
 
 theorem authorizedEnvCongr : AuthorizedEnvCongr := fun _ _ _ _ _ hd _ hn hm hk _ => nativeMatch_env_congr hd hn hm hk
 
-#print axioms authorizedEnvCongr
 
 end Layered.Check

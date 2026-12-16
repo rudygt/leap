@@ -521,7 +521,5 @@ theorem probe_vacant {t t' : table.Table T} {key j} (h : table.Table.probe C D t
   obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
   exact probe_loop_vacant _ _ searched
 
-#print axioms table_grow_counter
-#print axioms probe_vacant
 
 end Layered.Nbe
