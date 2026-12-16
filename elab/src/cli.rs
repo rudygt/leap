@@ -2824,6 +2824,7 @@ impl Workspace {
         let cached = plan_cache::lookup_for_file(&self.state.join("plans"), &ctx, file, &resolver_given(&resolver), &skip_refs);
         self.cached_plan.set(cached.is_some());
         *self.inline_natives.borrow_mut() = None;
+        *self.inline_stock.borrow_mut() = None;
         cached
     }
 
@@ -2946,6 +2947,7 @@ impl Workspace {
                 }
                 self.cached_plan.set(true);
                 *self.inline_natives.borrow_mut() = None;
+                *self.inline_stock.borrow_mut() = None;
                 if plan_cache::can_cache(&plan_obs)
                     && std::fs::create_dir_all(entry.parent().expect("the plans' directory")).is_ok()
                 {
@@ -2981,6 +2983,7 @@ impl Workspace {
         let cached = if cfg.reconfigure { None } else { plan_cache::lookup(&entry, &given) };
         self.cached_plan.set(cached.is_some());
         *self.inline_natives.borrow_mut() = None;
+        *self.inline_stock.borrow_mut() = None;
         *self.plan_entry.borrow_mut() = cached.is_some().then(|| entry.clone());
         let is_no_targets = targets == [NO_TARGETS_SPEC];
         if let Some(plan) = cached {
@@ -3602,7 +3605,26 @@ impl Workspace {
 
         let cache = crate::build::user_cache::UserCache::open();
         let settings = plan.settings();
-        let hits = cached_prefix(&cache, &base_set, &unbuilt, &settings, native_keys, &self.dir, cfg.no_olean, true, !is_deps);
+        let hits = {
+            let inline_guard = self.inline_stock.borrow();
+            let fetch_stock = |missing: &[&crate::build::plan::Module]| self.query_stock_oleans(&unbuilt, missing);
+            let fetcher: Option<&dyn Fn(&[&crate::build::plan::Module]) -> rustc_hash::FxHashMap<String, PathBuf>> =
+                (inline_guard.is_none() && !cfg.no_olean && self.has_lake_build() && cache.has_index_entries())
+                    .then_some(&fetch_stock as _);
+            cached_prefix(
+                &cache,
+                &base_set,
+                &unbuilt,
+                &settings,
+                native_keys,
+                &self.dir,
+                cfg.no_olean,
+                true,
+                !is_deps,
+                inline_guard.as_ref(),
+                fetcher,
+            )
+        };
         let any_iface_hit = hits.iter().any(|(_, _, _, is_iface)| *is_iface);
         if hits.len() == unbuilt.len() && (!exact_set || !any_iface_hit) {
             let hits: Vec<(String, crate::build::user_cache::Entry, bool)> =
@@ -3764,9 +3786,19 @@ impl Workspace {
             map.retain(|k, _| wanted.contains(k.as_str()));
             return map;
         }
-        let fresh = lake_fresh_for(modules, &uncached);
+        self.query_stock_oleans(modules, &uncached)
+    }
+
+    fn query_stock_oleans(
+        &self,
+        all_modules: &[&crate::build::plan::Module],
+        uncached: &[&crate::build::plan::Module],
+    ) -> rustc_hash::FxHashMap<String, PathBuf> {
+        if uncached.is_empty() || !self.has_lake_build() { return Default::default(); }
+        let fresh = lake_fresh_for(all_modules, uncached);
         let modules: Vec<&crate::build::plan::Module> = uncached
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|m| fresh.contains(m.name.as_str()))
             .collect();
         if modules.is_empty() { return Default::default(); }
@@ -4477,7 +4509,25 @@ impl Workspace {
         let taken = crate::build::plan_cache::now();
         let base = load_set(&self.base);
         let cache = crate::build::user_cache::UserCache::open();
-        let entries = cached_entries(&cache, &base, &dependencies, &settings, native_keys, &self.dir, leap_only, check_stock_oleans)?;
+        let entries = {
+            let inline_guard = self.inline_stock.borrow();
+            let fetch_stock = |missing: &[&crate::build::plan::Module]| self.query_stock_oleans(&dependencies, missing);
+            let fetcher: Option<&dyn Fn(&[&crate::build::plan::Module]) -> rustc_hash::FxHashMap<String, PathBuf>> =
+                (inline_guard.is_none() && !leap_only && check_stock_oleans && self.has_lake_build() && cache.has_index_entries())
+                    .then_some(&fetch_stock as _);
+            cached_entries(
+                &cache,
+                &base,
+                &dependencies,
+                &settings,
+                native_keys,
+                &self.dir,
+                leap_only,
+                check_stock_oleans,
+                inline_guard.as_ref(),
+                fetcher,
+            )?
+        };
         let mut seen_files: rustc_hash::FxHashSet<PathBuf> = Default::default();
         let mut files: Vec<PathBuf> = Vec::new();
         for p in dependencies
@@ -4782,7 +4832,7 @@ impl Workspace {
         let (native_rows, verified_natives) = self.available_natives(&plan);
         let native_keys = plan.native_fingerprints(&native_rows, &verified_natives);
         let cache = crate::build::user_cache::UserCache::open();
-        let entries = cached_entries(&cache, &load_set(&self.base), &dependencies, &plan.settings(), &native_keys, &self.dir, true, true)
+        let entries = cached_entries(&cache, &load_set(&self.base), &dependencies, &plan.settings(), &native_keys, &self.dir, true, true, None, None)
             .unwrap_or_else(|| fail("the user's cache lacks a dependency module: build the workspace (`leap build`) first"));
         let root = crate::elab::lean_meta::cache_dir();
         let kept = portable_pack_indices(&dependencies, &entries);
@@ -5511,7 +5561,7 @@ fn cached_artifacts(cache: &crate::build::user_cache::UserCache, base: &crate::b
     native_keys: &std::collections::HashMap<String, String>,
     workspace: &Path, leap_only: bool, check_stock_oleans: bool) -> Option<Vec<(String, crate::build::user_cache::Entry)>>
 {
-    Some(cached_entries(cache, base, modules, settings, native_keys, workspace, leap_only, check_stock_oleans)?.into_iter().map(|(m, _, entry)| (m, entry)).collect())
+    Some(cached_entries(cache, base, modules, settings, native_keys, workspace, leap_only, check_stock_oleans, None, None)?.into_iter().map(|(m, _, entry)| (m, entry)).collect())
 }
 
 /// Indices of portable dependency entries to include in a release dependency archive: omits any module that is itself
@@ -5535,12 +5585,16 @@ fn portable_pack_indices(
 }
 
 /// [`cached_artifacts`], with each module's key in the user's cache.
+#[allow(clippy::too_many_arguments)]
 fn cached_entries(cache: &crate::build::user_cache::UserCache, base: &crate::build::deps::DependencySet,
     modules: &[&crate::build::plan::Module], settings: &std::collections::HashMap<String, Box<serde_json::value::RawValue>>,
     native_keys: &std::collections::HashMap<String, String>,
-    workspace: &Path, leap_only: bool, check_stock_oleans: bool) -> Option<Vec<(String, crate::artifact::Hash, crate::build::user_cache::Entry)>>
+    workspace: &Path, leap_only: bool, check_stock_oleans: bool,
+    inline_stock: Option<&rustc_hash::FxHashMap<String, PathBuf>>,
+    fetch_stock: Option<&dyn Fn(&[&crate::build::plan::Module]) -> rustc_hash::FxHashMap<String, PathBuf>>,
+) -> Option<Vec<(String, crate::artifact::Hash, crate::build::user_cache::Entry)>>
 {
-    let entries = cached_prefix(cache, base, modules, settings, native_keys, workspace, leap_only, check_stock_oleans, false);
+    let entries = cached_prefix(cache, base, modules, settings, native_keys, workspace, leap_only, check_stock_oleans, false, inline_stock, fetch_stock);
     (entries.len() == modules.len()).then(|| entries.into_iter().map(|(m, k, e, _)| (m, k, e)).collect())
 }
 
@@ -5555,7 +5609,10 @@ fn cached_entries(cache: &crate::build::user_cache::UserCache, base: &crate::bui
 fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: &crate::build::deps::DependencySet,
     modules: &[&crate::build::plan::Module], settings: &std::collections::HashMap<String, Box<serde_json::value::RawValue>>,
     native_keys: &std::collections::HashMap<String, String>,
-    workspace: &Path, leap_only: bool, check_stock_oleans: bool, allow_interface: bool) -> Vec<(String, crate::artifact::Hash, crate::build::user_cache::Entry, bool)>
+    workspace: &Path, leap_only: bool, check_stock_oleans: bool, allow_interface: bool,
+    inline_stock: Option<&rustc_hash::FxHashMap<String, PathBuf>>,
+    fetch_stock: Option<&dyn Fn(&[&crate::build::plan::Module]) -> rustc_hash::FxHashMap<String, PathBuf>>,
+) -> Vec<(String, crate::artifact::Hash, crate::build::user_cache::Entry, bool)>
 {
     if modules.is_empty() {
         return Vec::new();
@@ -5564,8 +5621,8 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: &crate::buil
     let canon_ws = crate::build::user_cache::canonical_path(workspace);
     cache.preload_stamps(&canon_ws);
 
-    // Phase 1: read & hash each `.lean` source and canonicalize its path in parallel (dropping source bytes immediately).
-    let pre: Vec<Option<(crate::artifact::Hash, PathBuf, PathBuf)>> = crate::build::par::map(modules, |m| {
+    // Phase 1: read & hash each `.lean` source, canonicalize its path, and probe module presence in parallel.
+    let pre: Vec<Option<(crate::artifact::Hash, PathBuf, PathBuf, bool)>> = crate::build::par::map(modules, |m| {
         let source = std::fs::read(&m.file).ok()?;
         let mk = crate::build::user_cache::UserCache::module_key_with_natives(
             &key,
@@ -5577,7 +5634,8 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: &crate::buil
         drop(source);
         let norm_src = crate::build::user_cache::normalize_source(&m.file);
         let real_src = crate::build::user_cache::canonical_path(&norm_src);
-        Some((mk, norm_src, real_src))
+        let has_mod = cache.has_module(&mk);
+        Some((mk, norm_src, real_src, has_mod))
     });
 
     // Phase 2: topological index walk to collect candidate entries without reading/hashing `stock_files` or `reads`.
@@ -5591,45 +5649,116 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: &crate::buil
         Default::default()
     };
     let mut iface_hit: rustc_hash::FxHashSet<&str> = Default::default();
-    let mut candidates: Vec<Option<(crate::artifact::Hash, crate::build::user_cache::CandidateEntry, bool)>> =
+    let mut candidates: Vec<Option<(crate::artifact::Hash, Option<crate::artifact::Hash>, crate::build::user_cache::CandidateEntry, bool)>> =
         Vec::with_capacity(modules.len());
-    for (m, pre_m) in modules.iter().zip(&pre) {
-        let Some((mk, norm_src, real_src)) = pre_m else {
+    // Lazily populated once (in parallel) only if a recorded module misses workspace lookup in a worktree with stock `.olean`s.
+    let mut owned_stock_map: Option<rustc_hash::FxHashMap<String, PathBuf>> = None;
+    let mut local_payloads: Option<Vec<Option<crate::build::user_cache::LocalStockPayload>>> = None;
+
+    for (i, (m, pre_m)) in modules.iter().zip(&pre).enumerate() {
+        let Some((mk, norm_src, real_src, has_mod)) = pre_m else {
             candidates.push(None);
             continue;
         };
-        let Some(imports) = m.imports.iter().map(|i| hashes.get(i.module.as_str()).copied()).collect::<Option<Vec<_>>>() else {
+        let Some(imports) = m.imports.iter().map(|imp| hashes.get(imp.module.as_str()).copied()).collect::<Option<Vec<_>>>() else {
             candidates.push(None);
             continue;
         };
         let exact_key = crate::build::user_cache::UserCache::key(mk, &imports);
-        let dep_iface = allow_interface && m.imports.iter().any(|i| iface_hit.contains(i.module.as_str()));
+        let dep_iface = allow_interface && m.imports.iter().any(|imp| iface_hit.contains(imp.module.as_str()));
         let trans_info = if allow_interface {
-            m.imports.iter().map(|i| {
-                let d = digests.get(i.module.as_str()).copied()?;
-                Some((crate::build::interface::ImportEdge { module: &i.module, public: i.is_exported, all: i.import_all, meta: i.is_meta }, d))
+            m.imports.iter().map(|imp| {
+                let d = digests.get(imp.module.as_str()).copied()?;
+                Some((crate::build::interface::ImportEdge { module: &imp.module, public: imp.is_exported, all: imp.import_all, meta: imp.is_meta }, d))
             }).collect::<Option<Vec<_>>>().map(|edges| crate::build::interface::compute_import_and_trans(m.module, edges))
         } else {
             None
         };
-        let (cache_key, cand, is_iface) = if !dep_iface
+        let iface_key_opt = trans_info
+            .as_ref()
+            .map(|(trace, _)| crate::build::user_cache::UserCache::interface_key(mk, m.module, trace));
+
+        let mut hit = if !dep_iface
             && let Some(c) = cache.read_candidate(&exact_key, norm_src, real_src, &canon_ws, leap_only)
         {
-            (exact_key, c, false)
-        } else if let Some((trace, _)) = trans_info.as_ref() {
-            let ik = crate::build::user_cache::UserCache::interface_key(mk, m.module, trace);
-            let Some(c) = cache.read_candidate(&ik, norm_src, real_src, &canon_ws, leap_only) else {
-                candidates.push(None);
-                continue;
-            };
-            (ik, c, true)
+            Some((exact_key, c, false))
+        } else if let Some(ik) = iface_key_opt {
+            cache.read_candidate(&ik, norm_src, real_src, &canon_ws, leap_only).map(|c| (ik, c, true))
         } else {
+            None
+        };
+
+        // Cross-worktree content-verified stand-in fallback: only when `!leap_only`, this module exists in
+        // `UserCache`, is not an ad-hoc override, and has a Lake-verified fresh local stock `.olean`.
+        if hit.is_none() && !leap_only && *has_mod && !m.is_ad_hoc_override() {
+            if local_payloads.is_none() {
+                if inline_stock.is_none()
+                    && let Some(fetch) = fetch_stock
+                {
+                    let eligible: Vec<&crate::build::plan::Module> = modules[i..]
+                        .iter()
+                        .zip(&pre[i..])
+                        .filter_map(|(mm, pm)| {
+                            let (_, _, _, hm) = pm.as_ref()?;
+                            (*hm && !mm.is_ad_hoc_override()).then_some(*mm)
+                        })
+                        .collect();
+                    if !eligible.is_empty() {
+                        owned_stock_map = Some(fetch(&eligible));
+                    }
+                }
+                let stock_map = inline_stock.or(owned_stock_map.as_ref());
+                let mut payloads: Vec<Option<crate::build::user_cache::LocalStockPayload>> =
+                    (0..modules.len()).map(|_| None).collect();
+                if let Some(sm) = stock_map
+                    && !sm.is_empty()
+                {
+                    let to_hash: Vec<(usize, &Path)> = modules[i..]
+                        .iter()
+                        .zip(&pre[i..])
+                        .enumerate()
+                        .filter_map(|(off, (mm, pm))| {
+                            let (_, _, _, hm) = pm.as_ref()?;
+                            if !*hm || mm.is_ad_hoc_override() {
+                                return None;
+                            }
+                            let olean = sm.get(&mm.name)?;
+                            Some((i + off, olean.as_path()))
+                        })
+                        .collect();
+                    let computed = crate::build::par::map(&to_hash, |&(_, olean)| {
+                        cache.local_stock_payload(olean, &canon_ws)
+                    });
+                    for ((idx, _), payload) in to_hash.into_iter().zip(computed) {
+                        payloads[idx] = payload;
+                    }
+                }
+                local_payloads = Some(payloads);
+            }
+            if let Some(payload) = local_payloads.as_ref().and_then(|v| v[i].as_ref()) {
+                hit = if !dep_iface
+                    && let Some(c) = cache.read_stand_in_content_candidate(&exact_key, payload, norm_src, leap_only)
+                {
+                    Some((exact_key, c, false))
+                } else if let Some(ik) = iface_key_opt {
+                    cache.read_stand_in_content_candidate(&ik, payload, norm_src, leap_only).map(|c| (ik, c, true))
+                } else {
+                    None
+                };
+            }
+        }
+
+        let Some((cache_key, cand, is_iface)) = hit else {
             candidates.push(None);
             continue;
         };
+        let stock_map_has = inline_stock
+            .or(owned_stock_map.as_ref())
+            .is_some_and(|sm| sm.contains_key(&m.name));
         if check_stock_oleans
             && native_keys.get(&m.name).is_some_and(|k| k.starts_with("u:"))
             && m.olean.is_none()
+            && !stock_map_has
             && (cand.from_stand_in || crate::build::user_cache::stand_in_artifact(cache, &cand.artifact))
         {
             candidates.push(None);
@@ -5643,24 +5772,25 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: &crate::buil
             let self_d = cand.self_digests.unwrap_or_else(|| crate::build::interface::SelfDigests::opaque(cand.artifact));
             digests.insert(&m.name, crate::build::interface::ModuleDigests { self_d, trans_d });
         }
-        candidates.push(Some((cache_key, cand, is_iface)));
+        candidates.push(Some((cache_key, iface_key_opt, cand, is_iface)));
     }
 
-    // Phase 3: validate all candidate entries' `stock_files`, `reads`, and `missing_reads` in parallel.
+    // Phase 3: validate all candidate entries' `stock_files`, `reads`, and `missing_reads` (and seed
+    // workspace-scoped stand-in entries for content-matched hits) in parallel.
     let mut had_candidate = vec![false; modules.len()];
     let mut active_indices = Vec::new();
     let mut active_cands = Vec::new();
     for (i, slot) in candidates.into_iter().enumerate() {
-        if let Some((ck, cand, is_iface)) = slot {
+        if let Some((ck, ik, cand, is_iface)) = slot {
             had_candidate[i] = true;
             active_indices.push((i, ck, is_iface));
-            active_cands.push(cand);
+            active_cands.push((i, ck, ik, cand));
         }
     }
     let validated_active: Vec<Option<crate::build::user_cache::Entry>> =
-        crate::build::par::map(&active_cands, |cand| {
-            // Validate using borrowed references without cloning `CandidateEntry`.
-            cache.validate_candidate_ref(cand, &canon_ws)
+        crate::build::par::map(&active_cands, |(i, ck, ik, cand)| {
+            let (mk, _, real_src, _) = pre[*i].as_ref().expect("precomputed module key");
+            cache.validate_and_seed_candidate(cand, mk, ck, ik.as_ref(), real_src, &canon_ws)
         });
     let mut validated: Vec<Option<(crate::artifact::Hash, crate::build::user_cache::Entry, bool)>> =
         (0..modules.len()).map(|_| None).collect();
@@ -5714,7 +5844,7 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: &crate::buil
             continue;
         }
         tainted.insert(&m.name);
-        let Some((mk, norm_src, real_src)) = pre_m else { continue };
+        let Some((mk, norm_src, real_src, _)) = pre_m else { continue };
         let Some(imports) = m.imports.iter().map(|imp| final_hashes.get(imp.module.as_str()).copied()).collect::<Option<Vec<_>>>() else { continue };
         let exact_ck = crate::build::user_cache::UserCache::key(mk, &imports);
         let dep_iface = allow_interface && m.imports.iter().any(|imp| final_iface.contains(imp.module.as_str()));
@@ -5726,20 +5856,33 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: &crate::buil
         } else {
             None
         };
+        let iface_ck_opt = trans_info
+            .as_ref()
+            .map(|(trace, _)| crate::build::user_cache::UserCache::interface_key(mk, m.module, trace));
+        let payload = local_payloads.as_ref().and_then(|v| v[i].as_ref());
+        let lookup_key = |k: &crate::artifact::Hash| {
+            cache.lookup_in_precomputed(k, norm_src, real_src, &canon_ws, leap_only).or_else(|| {
+                let p = payload?;
+                cache.lookup_stand_in_by_content(mk, k, iface_ck_opt.as_ref(), p, norm_src, real_src, &canon_ws, leap_only)
+            })
+        };
         let (ck, entry, is_iface) = if !dep_iface
-            && let Some(e) = cache.lookup_in_precomputed(&exact_ck, norm_src, real_src, &canon_ws, leap_only)
+            && let Some(e) = lookup_key(&exact_ck)
         {
             (exact_ck, e, false)
-        } else if let Some((trace, _)) = trans_info.as_ref() {
-            let ik = crate::build::user_cache::UserCache::interface_key(mk, m.module, trace);
-            let Some(e) = cache.lookup_in_precomputed(&ik, norm_src, real_src, &canon_ws, leap_only) else { continue };
+        } else if let Some(ik) = iface_ck_opt {
+            let Some(e) = lookup_key(&ik) else { continue };
             (ik, e, true)
         } else {
             continue;
         };
+        let stock_map_has = inline_stock
+            .or(owned_stock_map.as_ref())
+            .is_some_and(|sm| sm.contains_key(&m.name));
         if check_stock_oleans
             && native_keys.get(&m.name).is_some_and(|k| k.starts_with("u:"))
             && m.olean.is_none()
+            && !stock_map_has
             && crate::build::user_cache::stand_in(cache, &entry)
         {
             continue;

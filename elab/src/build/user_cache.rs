@@ -78,37 +78,43 @@ impl FileStampStore {
             .map(|idx| self.loaded[idx].file)
     }
 
-    fn verify_blake3(&self, path: &Path, expected_hex: &str) -> bool {
-        let Ok(expected) = crate::artifact::of_hex(expected_hex) else { return false };
-        let Some((cur_lstat, cur_stat)) = crate::build::plan_cache::file_stamps(path) else {
-            return false;
-        };
+    fn hash_blake3(&self, path: &Path, require_stable: bool) -> Option<Hash> {
+        let (cur_lstat, cur_stat) = crate::build::plan_cache::file_stamps(path)?;
         let key = path_stamp_key(path);
         if let Some(rec) = self.lookup_loaded(&key)
             && rec.lstat == cur_lstat
             && rec.stat == cur_stat
         {
-            return rec.hash == expected;
+            return Some(rec.hash);
         }
         if let Ok(dirty) = self.dirty.lock()
             && let Some(rec) = dirty.get(&key)
             && rec.lstat == cur_lstat
             && rec.stat == cur_stat
         {
-            return rec.hash == expected;
+            return Some(rec.hash);
         }
         let before = crate::build::plan_cache::now();
-        let Ok(bytes) = std::fs::read(path) else { return false };
+        let bytes = std::fs::read(path).ok()?;
         let actual = *blake3::hash(&bytes).as_bytes();
+        let stable = crate::build::plan_cache::file_stamps(path) == Some((cur_lstat, cur_stat));
+        if require_stable && !stable {
+            return None;
+        }
         if cur_stat.settled(before)
             && cur_lstat.settled(before)
-            && crate::build::plan_cache::file_stamps(path) == Some((cur_lstat, cur_stat))
+            && stable
             && let Ok(mut dirty) = self.dirty.lock()
             && dirty.len() < MAX_STAMP_ENTRIES
         {
             dirty.insert(key, VerifiedFile { stat: cur_stat, lstat: cur_lstat, hash: actual });
         }
-        actual == expected
+        Some(actual)
+    }
+
+    fn verify_blake3(&self, path: &Path, expected_hex: &str) -> bool {
+        let Ok(expected) = crate::artifact::of_hex(expected_hex) else { return false };
+        self.hash_blake3(path, false) == Some(expected)
     }
 
     fn flush(&self) {
@@ -190,7 +196,17 @@ pub(crate) struct CandidateEntry {
     norm_src: PathBuf,
     path_dependent: bool,
     pub(crate) from_stand_in: bool,
+    pub(crate) from_content_stand_in: bool,
     pub(crate) self_digests: Option<crate::build::interface::SelfDigests>,
+}
+
+/// Verified local stock `.trace`/`.olean*`/`.ir*` hashes and path-stripped trace messages for one module in the
+/// current workspace, used to probe content-addressed stand-in entries across checkouts/worktrees.
+pub(crate) struct LocalStockPayload {
+    pub(crate) payload_digest: Hash,
+    pub(crate) messages: String,
+    /// `[trace, olean_parts..., ir_parts...]` with each file's current workspace path and BLAKE3 hash.
+    pub(crate) stock_files: Vec<(PathBuf, Hash)>,
 }
 
 /// What the cache has for a module's key.
@@ -253,12 +269,12 @@ impl UserCache {
         std::fs::read_dir(&self.index).ok().and_then(|mut it| it.next()).is_some()
     }
 
-    fn verify_blake3(&self, path: &Path, expected_hex: &str, canon_ws: Option<&Path>) -> bool {
+    fn hash_blake3_inner(&self, path: &Path, canon_ws: Option<&Path>, require_stable: bool) -> Option<Hash> {
         if let (Some(dir), Some(ws)) = (&self.stamps_dir, canon_ws) {
             if let Ok(guard) = self.file_stamps.read()
                 && let Some(store) = guard.as_ref()
             {
-                return store.verify_blake3(path, expected_hex);
+                return store.hash_blake3(path, require_stable);
             }
             if let Ok(mut w) = self.file_stamps.write()
                 && w.is_none()
@@ -268,11 +284,46 @@ impl UserCache {
             if let Ok(guard) = self.file_stamps.read()
                 && let Some(store) = guard.as_ref()
             {
-                return store.verify_blake3(path, expected_hex);
+                return store.hash_blake3(path, require_stable);
             }
         }
-        std::fs::metadata(path).is_ok_and(|m| m.is_file())
-            && std::fs::read(path).is_ok_and(|bytes| blake3::hash(&bytes).to_hex().as_str() == expected_hex)
+        if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+            return None;
+        }
+        let before = if require_stable { crate::build::plan_cache::file_stamps(path) } else { None };
+        if require_stable && before.is_none() {
+            return None;
+        }
+        let bytes = std::fs::read(path).ok()?;
+        if require_stable && crate::build::plan_cache::file_stamps(path) != before {
+            return None;
+        }
+        Some(*blake3::hash(&bytes).as_bytes())
+    }
+
+    fn verify_blake3(&self, path: &Path, expected_hex: &str, canon_ws: Option<&Path>) -> bool {
+        let Ok(expected) = crate::artifact::of_hex(expected_hex) else { return false };
+        self.hash_blake3_inner(path, canon_ws, false) == Some(expected)
+    }
+
+    /// Read and hash a Lake-verified local stock `.olean` (its `.trace`, `.olean*`, and `.ir*` files) using the
+    /// workspace's `FileStampStore`. Fails closed (`None`) if any file is missing, unreadable, or modified concurrently.
+    pub(crate) fn local_stock_payload(&self, olean: &Path, canon_ws: &Path) -> Option<LocalStockPayload> {
+        let abs_olean = if olean.is_absolute() { olean.to_path_buf() } else { canon_ws.join(olean) };
+        let sf = crate::elab::lean_meta::StockFiles::of(&abs_olean).ok()?;
+        let messages = sf.messages();
+        let mut stock_files = Vec::with_capacity(1 + sf.olean.len() + sf.ir.len());
+        let trace_hash = self.hash_blake3_inner(&sf.trace.0, Some(canon_ws), true)?;
+        if trace_hash != sf.trace.1 {
+            return None;
+        }
+        stock_files.push((sf.trace.0, trace_hash));
+        for (path, _) in sf.olean.into_iter().chain(sf.ir) {
+            let hash = self.hash_blake3_inner(&path, Some(canon_ws), true)?;
+            stock_files.push((path, hash));
+        }
+        let payload_digest = stock_payload_digest(&stock_files, &messages)?;
+        Some(LocalStockPayload { payload_digest, messages, stock_files })
     }
 
     /// The module key of module `module`, built over the toolchain's set `base` (its identity), with source `source` and
@@ -445,6 +496,126 @@ impl UserCache {
         self.parse_candidate(&entry, &path, norm_src, Some((norm_src, real_src)), stock_files, true, true)
     }
 
+    /// Phase 1 fallback for cross-worktree stand-in reuse: probe the content-addressed stand-in index entry for
+    /// `key` and a Lake-verified local `payload`. Never writes index files; [`UserCache::validate_and_seed_candidate`]
+    /// verifies `Origin::StandIn` and seeds the current workspace's `stand_in_key` in parallel during Phase 3.
+    pub(crate) fn read_stand_in_content_candidate(
+        &self,
+        key: &Hash,
+        payload: &LocalStockPayload,
+        norm_src: &Path,
+        leap_only: bool,
+    ) -> Option<CandidateEntry> {
+        if leap_only {
+            return None;
+        }
+        let ckey = stand_in_content_key(key, &payload.payload_digest);
+        let (path, entry) = self.read_index(&ckey)?;
+        let expected_digest = crate::artifact::hex(&payload.payload_digest);
+        if entry.get("payload_digest").and_then(|v| v.as_str()) != Some(expected_digest.as_str()) {
+            return None;
+        }
+        let messages = entry.get("messages").and_then(|v| v.as_str())?;
+        if messages != payload.messages {
+            return None;
+        }
+        let artifact = crate::artifact::of_hex(entry["artifact"].as_str().expect("an index entry's artifact"))
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let stored = crate::artifact::path(&self.store, &artifact);
+        if !stored.is_file() {
+            return None;
+        }
+        let self_digests = entry.get("self_digests").and_then(|v| serde_json::from_value(v.clone()).ok());
+        let stock_files_json = payload
+            .stock_files
+            .iter()
+            .map(|(p, h)| (p.to_string_lossy().into_owned(), crate::artifact::hex(h)))
+            .collect();
+        Some(CandidateEntry {
+            artifact,
+            messages: messages.to_owned(),
+            reads_json: Vec::new(),
+            stock_files_json,
+            norm_src: norm_src.to_path_buf(),
+            path_dependent: true,
+            from_stand_in: true,
+            from_content_stand_in: true,
+            self_digests,
+        })
+    }
+
+    /// Direct lookup of a content-addressed `Origin::StandIn` entry matching `key` and a Lake-verified local
+    /// `payload`, seeding the current workspace's `stand_in_key` (and optional `iface_key`) on hit so subsequent
+    /// lookups in this workspace hit directly via `stand_in_key` + `FileStampStore`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn lookup_stand_in_by_content(
+        &self,
+        module: &Hash,
+        key: &Hash,
+        iface_key: Option<&Hash>,
+        payload: &LocalStockPayload,
+        norm_src: &Path,
+        real_src: &Path,
+        canon_ws: &Path,
+        leap_only: bool,
+    ) -> Option<Entry> {
+        let cand = self.read_stand_in_content_candidate(key, payload, norm_src, leap_only)?;
+        self.validate_and_seed_candidate(&cand, module, key, iface_key, real_src, canon_ws)
+    }
+
+    /// Phase 2 of batch lookup: validate a [`CandidateEntry`] (and for content-matched stand-ins, verify
+    /// `Origin::StandIn` and seed this workspace's `stand_in_key` so subsequent lookups hit directly).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn validate_and_seed_candidate(
+        &self,
+        cand: &CandidateEntry,
+        module: &Hash,
+        key: &Hash,
+        iface_key: Option<&Hash>,
+        real_src: &Path,
+        canon_ws: &Path,
+    ) -> Option<Entry> {
+        if !cand.from_content_stand_in {
+            return self.validate_candidate_ref(cand, canon_ws);
+        }
+        if !stand_in_artifact(self, &cand.artifact) {
+            return None;
+        }
+        let hashed: Vec<[&str; 2]> = cand
+            .stock_files_json
+            .iter()
+            .map(|(p, h)| [p.as_str(), h.as_str()])
+            .collect();
+        let mut ws_entry = serde_json::json!({
+            "artifact": crate::artifact::hex(&cand.artifact),
+            "messages": cand.messages,
+            "reads": [],
+            "workspace": canon_ws.to_string_lossy(),
+            "source_path": cand.norm_src.to_string_lossy(),
+            "real_source_path": real_src.to_string_lossy(),
+            "stock_files": hashed,
+        });
+        if let Some(d) = cand.self_digests {
+            ws_entry["self_digests"] = serde_json::to_value(d).expect("self_digests");
+        }
+        self.write_index(&stand_in_key(key, canon_ws, &cand.norm_src, real_src), &ws_entry);
+        if let Some(ik) = iface_key
+            && ik != key
+        {
+            self.write_index(&stand_in_key(ik, canon_ws, &cand.norm_src, real_src), &ws_entry);
+        }
+        self.touch_module_mark(module);
+        Some(Entry {
+            artifact: cand.artifact,
+            messages: cand.messages.clone(),
+            reads: Vec::new(),
+            missing_reads: Vec::new(),
+            stock_files: cand.stock_files_json.iter().map(|(p, _)| PathBuf::from(p)).collect(),
+            path_dependent: true,
+            self_digests: cand.self_digests,
+        })
+    }
+
     /// Phase 2 of batch lookup: validate `stock_files`, `reads`, and `missing_reads` of a [`CandidateEntry`].
     pub(crate) fn validate_candidate_ref(&self, cand: &CandidateEntry, canon_ws: &Path) -> Option<Entry> {
         let mut stock_files = Vec::with_capacity(cand.stock_files_json.len());
@@ -507,6 +678,7 @@ impl UserCache {
             norm_src: source.to_path_buf(),
             path_dependent,
             from_stand_in,
+            from_content_stand_in: false,
             self_digests,
         })
     }
@@ -856,6 +1028,7 @@ impl UserCache {
         }
         let canon_ws = canonical_path(workspace);
         let mut hashed = Vec::with_capacity(stock_files.len());
+        let mut verified_pairs = Vec::with_capacity(stock_files.len());
         for (file, consumed_hash) in stock_files {
             let current = if file.is_absolute() { file.clone() } else { canon_ws.join(file) };
             let Ok(bytes) = std::fs::read(&current) else { return false };
@@ -863,6 +1036,7 @@ impl UserCache {
                 return false;
             }
             hashed.push([current.to_string_lossy().into_owned(), crate::artifact::hex(consumed_hash)]);
+            verified_pairs.push((current, *consumed_hash));
         }
         link(&crate::artifact::path(build, artifact), &crate::artifact::path(&self.store, artifact));
         let norm_src = normalize_source(source);
@@ -882,6 +1056,20 @@ impl UserCache {
         self.write_index(&stand_in_key(key, &canon_ws, &norm_src, &real_src), &entry);
         if let Some(ik) = iface_key {
             self.write_index(&stand_in_key(ik, &canon_ws, &norm_src, &real_src), &entry);
+        }
+        if let Some(payload_digest) = stock_payload_digest(&verified_pairs, messages) {
+            let mut content_entry = serde_json::json!({
+                "artifact": crate::artifact::hex(artifact),
+                "messages": messages,
+                "payload_digest": crate::artifact::hex(&payload_digest),
+            });
+            if let Some(d) = self_digests {
+                content_entry["self_digests"] = serde_json::to_value(d).expect("self_digests");
+            }
+            self.write_index(&stand_in_content_key(key, &payload_digest), &content_entry);
+            if let Some(ik) = iface_key {
+                self.write_index(&stand_in_content_key(ik, &payload_digest), &content_entry);
+            }
         }
         self.touch_module_mark(module);
         true
@@ -955,9 +1143,32 @@ impl UserCache {
                 self.write_index(iface_key, &serde_json::json!({"path_dependent": true}));
             }
             Kind::StandIn(mut e) => {
-                e["artifact"] = serde_json::Value::String(new_hex);
+                e["artifact"] = serde_json::Value::String(new_hex.clone());
                 self.write_index(&stand_in_key(exact_key, &canon_ws, &norm_src, &real_src), &e);
                 self.write_index(&stand_in_key(iface_key, &canon_ws, &norm_src, &real_src), &e);
+                if let Some(messages) = e.get("messages").and_then(|v| v.as_str())
+                    && let Some(arr) = e.get("stock_files").and_then(|v| v.as_array())
+                    && let Some(pairs) = arr
+                        .iter()
+                        .map(|item| {
+                            let file = item[0].as_str()?;
+                            let hash = crate::artifact::of_hex(item[1].as_str()?).ok()?;
+                            Some((PathBuf::from(file), hash))
+                        })
+                        .collect::<Option<Vec<_>>>()
+                    && let Some(payload_digest) = stock_payload_digest(&pairs, messages)
+                {
+                    let mut content_entry = serde_json::json!({
+                        "artifact": new_hex,
+                        "messages": messages,
+                        "payload_digest": crate::artifact::hex(&payload_digest),
+                    });
+                    if let Some(d) = e.get("self_digests") {
+                        content_entry["self_digests"] = d.clone();
+                    }
+                    self.write_index(&stand_in_content_key(exact_key, &payload_digest), &content_entry);
+                    self.write_index(&stand_in_content_key(iface_key, &payload_digest), &content_entry);
+                }
             }
         }
         self.touch_module_mark(module);
@@ -1036,6 +1247,51 @@ fn stand_in_key(key: &Hash, workspace: &Path, source: &Path, real_source: &Path)
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part);
     }
+    *h.finalize().as_bytes()
+}
+
+fn stock_file_role(path: &Path) -> Option<&'static str> {
+    let name = path.file_name()?.to_str()?;
+    for role in ["olean.server", "olean.private", "olean", "ir.sig", "ir"] {
+        if name.len() > role.len()
+            && name.ends_with(role)
+            && name.as_bytes()[name.len() - role.len() - 1] == b'.'
+        {
+            return Some(role);
+        }
+    }
+    None
+}
+
+/// Content digest of a converted stock module's workspace-independent inputs: its `.olean*` and `.ir*` payload files
+/// (excluding `.trace`, which embeds workspace paths in Lake's build log) plus its path-stripped `messages`.
+/// Fails closed (`None`) if there are no payload files or any non-`.trace` file has an unrecognized role.
+pub(crate) fn stock_payload_digest(stock_files: &[(PathBuf, Hash)], messages: &str) -> Option<Hash> {
+    let mut h = blake3::Hasher::new_derive_key("leap module cache v4: stock payload");
+    let mut count = 0u64;
+    for (path, hash) in stock_files {
+        if path.extension().is_some_and(|e| e == "trace") {
+            continue;
+        }
+        let role = stock_file_role(path)?;
+        h.update(&(role.len() as u64).to_le_bytes());
+        h.update(role.as_bytes());
+        h.update(hash);
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    h.update(&count.to_le_bytes());
+    h.update(&(messages.len() as u64).to_le_bytes());
+    h.update(messages.as_bytes());
+    Some(*h.finalize().as_bytes())
+}
+
+fn stand_in_content_key(key: &Hash, payload_digest: &Hash) -> Hash {
+    let mut h = blake3::Hasher::new_derive_key("leap module cache v4: stand-in content");
+    h.update(key);
+    h.update(payload_digest);
     *h.finalize().as_bytes()
 }
 
@@ -1882,6 +2138,137 @@ mod tests {
         // Mutating the observed read invalidates the repacked exact entry as well.
         std::fs::write(&extra, b"changed").unwrap();
         assert!(cache.lookup_in(&exact_new, &src, &ws, false).is_none());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Cross-worktree content-verified stand-in reuse shares an `Origin::StandIn` artifact across distinct checkouts
+    /// ONLY when the target checkout supplies Lake-verified local `.olean*`/`.ir*` files with byte-identical contents
+    /// and identical path-stripped trace messages, while preserving strict isolation when `.olean`s are absent,
+    /// differ in bytes or messages, or `--no-olean` (`leap_only`) is active.
+    #[test]
+    fn stand_in_content_reuse_verifies_payload_messages_and_seeds_workspace() {
+        use crate::artifact::{Header, Origin, Section};
+        let root = std::env::temp_dir().join(format!("leap-user-cache-wt-standin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cache = UserCache {
+            store: root.join("artifacts"),
+            index: root.join("index"),
+            modules: root.join("modules"),
+            stamps_dir: Some(root.join("file-stamps")),
+            file_stamps: std::sync::RwLock::new(None),
+        };
+        let build = root.join("build");
+        let (ws_a, ws_b, ws_c, ws_empty) = (root.join("ws-a"), root.join("ws-b"), root.join("ws-c"), root.join("ws-empty"));
+        for d in [&cache.store, &cache.index, &cache.modules, &build, &ws_a, &ws_b, &ws_c, &ws_empty] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let write_stock = |ws: &std::path::Path, olean_bytes: &[u8], ir_bytes: &[u8], log_msg: &str| {
+            let base = ws.join("M");
+            let olean = base.with_extension("olean");
+            let ir_sig = std::path::PathBuf::from(format!("{}.ir.sig", base.display()));
+            let ir = base.with_extension("ir");
+            let trace = base.with_extension("trace");
+            std::fs::write(&olean, olean_bytes).unwrap();
+            std::fs::write(&ir_sig, b"sig-bytes").unwrap();
+            std::fs::write(&ir, ir_bytes).unwrap();
+            let trace_json = serde_json::json!({
+                "outputs": {
+                    "o": ["0000000000000001.olean"],
+                    "rs": "0000000000000002.ir.sig",
+                    "r": "0000000000000003.ir"
+                },
+                "log": [
+                    {"level": "warning", "message": format!("{}/M.lean:3:1: {}", ws.display(), log_msg)}
+                ]
+            });
+            std::fs::write(&trace, trace_json.to_string()).unwrap();
+            let trace_hash = *blake3::hash(std::fs::read(&trace).unwrap().as_slice()).as_bytes();
+            let consumed = vec![
+                (trace, trace_hash),
+                (olean.clone(), *blake3::hash(olean_bytes).as_bytes()),
+                (ir_sig, *blake3::hash(b"sig-bytes").as_bytes()),
+                (ir, *blake3::hash(ir_bytes).as_bytes()),
+            ];
+            (olean, consumed)
+        };
+        let src_a = ws_a.join("M.lean");
+        let src_b = ws_b.join("M.lean");
+        let src_c = ws_c.join("M.lean");
+        let src_empty = ws_empty.join("M.lean");
+        for s in [&src_a, &src_b, &src_c, &src_empty] {
+            std::fs::write(s, "def m := 1
+").unwrap();
+        }
+        let (_olean_a, consumed_a) = write_stock(&ws_a, b"stock-olean-v1", b"stock-ir-v1", "unused variable `x`");
+        let (olean_b, _consumed_b) = write_stock(&ws_b, b"stock-olean-v1", b"stock-ir-v1", "unused variable `x`");
+        let (olean_c, _consumed_c) = write_stock(&ws_c, b"stock-olean-v1", b"stock-ir-v1", "different warning");
+
+        let mk_art = |origin: Origin, body: &[u8]| {
+            let hdr = Header { module: "M".into(), origin, base: [1; 32], direct: Vec::new() };
+            crate::artifact::store(&build, &hdr, &[], &[(Section::Constants, body)]).unwrap()
+        };
+        let standin_art = mk_art(Origin::StandIn, b"standin-payload");
+        let repacked_art = mk_art(Origin::StandIn, b"standin-repacked");
+        let mod_key = [101; 32];
+        let exact_key = [102; 32];
+        let exact_new = [103; 32];
+        let iface_key = [104; 32];
+        let digests = crate::build::interface::SelfDigests {
+            pub_hash: [1; 32], meta_hash: [2; 32], all_hash: [3; 32], kernel_pub_hash: [4; 32],
+        };
+        assert!(cache.record_stand_in_with_interface(
+            &mod_key, &exact_key, Some(&iface_key), Some(digests),
+            &standin_art, "3:1: warning: unused variable `x`
+", &src_a, &ws_a, &consumed_a, &build,
+        ));
+
+        // 1. Plain workspace lookup in ws_b still misses before content verification.
+        assert!(cache.lookup_in(&exact_key, &src_b, &ws_b, false).is_none());
+
+        // 2. Empty checkout (no .olean) fails `local_stock_payload`.
+        let canon_empty = super::canonical_path(&ws_empty);
+        assert!(cache.local_stock_payload(&ws_empty.join("M.olean"), &canon_empty).is_none());
+
+        // 3. Different messages in ws_c miss even with byte-identical .olean and .ir.
+        let canon_c = super::canonical_path(&ws_c);
+        let norm_c = super::normalize_source(&src_c);
+        let real_c = super::canonical_path(&norm_c);
+        let payload_c = cache.local_stock_payload(&olean_c, &canon_c).expect("ws_c local stock payload");
+        assert!(cache.lookup_stand_in_by_content(&mod_key, &exact_key, None, &payload_c, &norm_c, &real_c, &canon_c, false).is_none());
+
+        // 4. Matching bytes and stripped messages in ws_b HIT despite ws_b having a different .trace path!
+        let canon_b = super::canonical_path(&ws_b);
+        let norm_b = super::normalize_source(&src_b);
+        let real_b = super::canonical_path(&norm_b);
+        let payload_b = cache.local_stock_payload(&olean_b, &canon_b).expect("ws_b local stock payload");
+        // `--no-olean` (`leap_only = true`) must STILL miss.
+        assert!(cache.lookup_stand_in_by_content(&mod_key, &exact_key, Some(&iface_key), &payload_b, &norm_b, &real_b, &canon_b, true).is_none());
+        let hit_b = cache.lookup_stand_in_by_content(&mod_key, &exact_key, Some(&iface_key), &payload_b, &norm_b, &real_b, &canon_b, false)
+            .expect("content-verified stand-in hit in ws_b");
+        assert_eq!(hit_b.artifact, standin_art);
+        assert_eq!(hit_b.messages, "3:1: warning: unused variable `x`
+");
+        assert_eq!(hit_b.self_digests, Some(digests));
+        assert!(hit_b.path_dependent);
+        assert!(hit_b.stock_files.iter().all(|p| p.starts_with(&canon_b)), "stock_files must point to ws_b");
+
+        // 5. Seeding lets subsequent plain `lookup_in` in ws_b hit directly (both exact and iface keys).
+        assert_eq!(cache.lookup_in(&exact_key, &src_b, &ws_b, false).expect("seeded exact hit").artifact, standin_art);
+        assert_eq!(cache.lookup_in(&iface_key, &src_b, &ws_b, false).expect("seeded iface hit").artifact, standin_art);
+
+        // 6. Repacking in ws_a also refreshes the content-addressed key for ws_b's matching stock files.
+        assert!(cache.record_repacked(&mod_key, &exact_new, &iface_key, &standin_art, &repacked_art, &src_a, &ws_a, &build, false));
+        let repacked_hit = cache.lookup_stand_in_by_content(&mod_key, &exact_new, Some(&iface_key), &payload_b, &norm_b, &real_b, &canon_b, false)
+            .expect("repacked stand-in hits by content in ws_b");
+        assert_eq!(repacked_hit.artifact, repacked_art);
+
+        // 7. Modifying ws_b's .olean invalidates BOTH ws_b's seeded workspace key and content lookup without affecting ws_a.
+        std::fs::write(&olean_b, b"stock-olean-v2-modified").unwrap();
+        assert!(cache.lookup_in(&exact_key, &src_b, &ws_b, false).is_none());
+        let payload_b2 = cache.local_stock_payload(&olean_b, &canon_b).expect("modified ws_b payload");
+        assert!(cache.lookup_stand_in_by_content(&mod_key, &exact_key, None, &payload_b2, &norm_b, &real_b, &canon_b, false).is_none());
+        assert_eq!(cache.lookup_in(&exact_key, &src_a, &ws_a, false).expect("ws_a stays intact").artifact, standin_art);
 
         std::fs::remove_dir_all(&root).unwrap();
     }

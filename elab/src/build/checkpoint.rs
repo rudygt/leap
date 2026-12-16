@@ -1583,12 +1583,24 @@ impl<'a> Zygote<'a> {
                     preloaded = true;
                 }
                 let module_keys = &self.module_keys;
+                let unrecorded = &self.unrecorded;
                 let lookup_one = |k: usize, imports: &[(usize, Option<crate::artifact::Hash>, Option<super::interface::ModuleDigests>, bool)]| {
                     let module = module_keys[k].as_ref().expect("a selected module's module key");
                     let artifact = |j| imports.iter().find(|&&(i, _, _, _)| i == j).and_then(|&(_, hash, _, _)| hash);
                     let dep_iface = imports.iter().any(|&(_, _, _, iface)| iface);
+                    let norm_src = super::user_cache::normalize_source(&layout.files[k]);
+                    let real_src = super::user_cache::canonical_path(&norm_src);
+                    let local_payload = std::cell::OnceCell::new();
                     let try_lookup = |key: &crate::artifact::Hash| -> Option<super::user_cache::Entry> {
-                        c.cache.lookup_in(key, &layout.files[k], &workspace, c.leap_only)
+                        c.cache.lookup_in_precomputed(key, &norm_src, &real_src, &canon_ws, c.leap_only)
+                            .or_else(|| {
+                                if c.leap_only || unrecorded[k] {
+                                    return None;
+                                }
+                                let olean = layout.oleans[k].as_deref()?;
+                                let payload = local_payload.get_or_init(|| c.cache.local_stock_payload(olean, &canon_ws)).as_ref()?;
+                                c.cache.lookup_stand_in_by_content(module, key, None, payload, &norm_src, &real_src, &canon_ws, c.leap_only)
+                            })
                             .filter(|entry| {
                                 !(c.native_keys.get(&layout.names[k]).is_some_and(|nk| nk.starts_with("u:"))
                                     && layout.oleans[k].is_none()
@@ -3915,8 +3927,19 @@ pub(super) fn precompute_user_cache(
             let module = module_keys[k].as_ref().expect("a selected module's module key");
             let artifact = |j| resolved_art[j];
             let dep_iface = layout.imports[k].iter().any(|&(j, _)| resolved_iface[j]);
+            let norm_src = super::user_cache::normalize_source(&layout.files[k]);
+            let real_src = super::user_cache::canonical_path(&norm_src);
+            let local_payload = std::cell::OnceCell::new();
             let try_lookup = |key: &crate::artifact::Hash| -> Option<super::user_cache::Entry> {
-                c.cache.lookup_in(key, &layout.files[k], &workspace, c.leap_only)
+                c.cache.lookup_in_precomputed(key, &norm_src, &real_src, &canon_ws, c.leap_only)
+                    .or_else(|| {
+                        if c.leap_only || unrecorded[k] {
+                            return None;
+                        }
+                        let olean = layout.oleans[k].as_deref()?;
+                        let payload = local_payload.get_or_init(|| c.cache.local_stock_payload(olean, &canon_ws)).as_ref()?;
+                        c.cache.lookup_stand_in_by_content(module, key, None, payload, &norm_src, &real_src, &canon_ws, c.leap_only)
+                    })
                     .filter(|entry| {
                         !(c.native_keys.get(&layout.names[k]).is_some_and(|nk| nk.starts_with("u:"))
                             && layout.oleans[k].is_none()
