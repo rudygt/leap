@@ -1924,7 +1924,6 @@ private theorem nodup_length_le_of_lt : ∀ (n : Nat) (l : List Nat),
 
 theorem zero_rank_kahn_order_sound {ngroups : Nat} {edges : List (Nat × Nat)}
     {order : List Nat}
-    (_hnoSelf : ∀ e ∈ edges, e.1 ≠ e.2)
     (hperm : order.Nodup ∧ order.length = ngroups ∧ ∀ x ∈ order, x < ngroups)
     (htopo : ∀ e ∈ edges, ∀ (i j : Nat), order[i]? = some e.1 → order[j]? = some e.2 → i < j) :
     ∃ pos : Fin ngroups → Nat,
