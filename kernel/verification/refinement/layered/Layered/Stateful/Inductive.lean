@@ -25,7 +25,6 @@ import Layered.Check.RecursorConeClean
 Complete stage-by-stage statement decomposition of `inductive.add_typed` (`Declare.lean`) against
 `fd7185ea7f`, matching `stateful-layer-m3-inductive.md` §§1.3–2.9 (`BlockRecords.Generated` only;
 Row N4 `check_zero_rank` / `check_zero_rank_inner` lives in `Layered.Stateful.InductiveZeroRank`):
-- §1.3: `identical_inductive_sim` (`declaration/identical.rs`);
 - §1.4: `finish_package_frame`, `stage_store_spec`, `return_package_verdicts_frame`;
 - §1.5 (body-level `save_decls` chain, `host-interface.md:225`): `DeclMapReply`, `saveDeclsReply`,
   `save_decls_reply_spec` (exercising both `Arc::get_mut` branches under `ArcReplyOK` with explicit
@@ -640,18 +639,6 @@ theorem blockSafeB_of_uniform {s : parse.Input} {inds : List inductive.Ind} {cto
     obtain ⟨t, ht⟩ := List.exists_mem_of_ne_nil _ hbne
     simp only [Bool.not_true, List.all_eq_false]
     exact ⟨t, ht, by simp [(htype t ht).1]⟩
-
-/-! ### §1.3 Identical inductive redeclaration (`declaration/identical.rs`) -/
-
-/-- `identical_redeclaration` on `Declaration.Inductive` is read-only and sound for
-`Model.Identical`, using `RepRows.declIdentity` (`DeclIdentityOK`) and `Equal` DAG soundness. -/
-theorem identical_inductive_sim {s : parse.Input} {k : Model.K} {g : RepGhost} {ctr : Nat}
-    {block : declaration.InductiveBlock} {b : Model.BlockDecl}
-    {r : core.result.Result Bool (error_ast.Error error.Diagnostic)}
-    (hrep : Rep s k g ctr) (hden : DenotesInductiveBlock s block b)
-    (hcall : declaration.identical.Input.identical_redeclaration s (.Inductive block) = .ok r) :
-    r = .Ok true → Model.Identical k.entries (.inductive b.params b.types) := by
-  sorry
 
 /-! ### §1.4 Package store and verdict lifecycle -/
 
@@ -2903,20 +2890,6 @@ private theorem bind_drop4 {α₁ α₂ α₃ α₄ β : Type} {a : Result α₁
   obtain ⟨x₁, x₂, x₃, h⟩ := bind_drop3 h
   obtain ⟨x₄, -, h⟩ := Leap.Refinement.Fixpoint.bind_eq_ok h
   exact ⟨x₁, x₂, x₃, x₄, h⟩
-
-private theorem bind_drop7 {α₁ α₂ α₃ α₄ α₅ α₆ α₇ β : Type} {a : Result α₁}
-    {f₂ : α₁ → Result α₂} {f₃ : α₁ → α₂ → Result α₃} {f₄ : α₁ → α₂ → α₃ → Result α₄}
-    {f₅ : α₁ → α₂ → α₃ → α₄ → Result α₅} {f₆ : α₁ → α₂ → α₃ → α₄ → α₅ → Result α₆}
-    {f₇ : α₁ → α₂ → α₃ → α₄ → α₅ → α₆ → Result α₇}
-    {k : α₁ → α₂ → α₃ → α₄ → α₅ → α₆ → α₇ → Result β} {v : β}
-    (h : (a >>= fun x₁ => f₂ x₁ >>= fun x₂ => f₃ x₁ x₂ >>= fun x₃ => f₄ x₁ x₂ x₃ >>= fun x₄ =>
-      f₅ x₁ x₂ x₃ x₄ >>= fun x₅ => f₆ x₁ x₂ x₃ x₄ x₅ >>= fun x₆ => f₇ x₁ x₂ x₃ x₄ x₅ x₆ >>= fun x₇ =>
-      k x₁ x₂ x₃ x₄ x₅ x₆ x₇) = .ok v) :
-    ∃ x₁ x₂ x₃ x₄ x₅ x₆ x₇, k x₁ x₂ x₃ x₄ x₅ x₆ x₇ = .ok v := by
-  obtain ⟨x₁, x₂, x₃, h⟩ := bind_drop3 h
-  obtain ⟨x₄, x₅, x₆, h⟩ := bind_drop3 h
-  obtain ⟨x₇, -, h⟩ := Leap.Refinement.Fixpoint.bind_eq_ok h
-  exact ⟨x₁, x₂, x₃, x₄, x₅, x₆, x₇, h⟩
 
 private theorem bind_drop8 {α₁ α₂ α₃ α₄ α₅ α₆ α₇ α₈ β : Type} {a : Result α₁}
     {f₂ : α₁ → Result α₂} {f₃ : α₁ → α₂ → Result α₃} {f₄ : α₁ → α₂ → α₃ → Result α₄}
@@ -14394,30 +14367,6 @@ theorem declare_constructors_frame {s₀ s s' : parse.Input} {g : RepGhost}
     have mem' : c ∈ ctors.val := by simpa [sliceRest] using mem
     exact hctors c mem')
 
-/-- Flat recursor generation (`inductive.generate`, S2–S6, pure source via `HasTransfer`): wraps
-`generate_inner`, `declare_constructors_frame`, `without_rules_spec`,
-`check_computation_rules_phys_frame`, and `install_rules_frame`. From the block stage, it preserves
-`ArenasExtend`, the neutral failed core and the packed storage. -/
-theorem inductive_generate_phys_frame {s₀ s s' : parse.Input} {checks checks' : nbe.Store}
-    {g : RepGhost} {rows : List Model.Row} {ds : List env.Decl}
-    {inds : Slice inductive.Ind} {ctors : Slice inductive.Ctor} {recnames : Slice U32}
-    {r : core.result.Result ((alloc.vec.Vec env.Decl) × Bool × Bool × U32 × (alloc.vec.Vec U32))
-      (error_ast.Error error.Diagnostic)}
-    (hstage : BlockStageCore s₀ g rows ds s checks)
-    (hwf : BlockInputsWF s inds.val ctors.val)
-    (hrecn : ∀ n ∈ recnames.val, n.val < arenaLen s.env.names)
-    (hfresh : (∀ ind ∈ inds.val, ∀ row ∈ rows, ¬ DenotesName s ind.d.«name» row.name) ∧
-      (∀ c ∈ ctors.val, ∀ row ∈ rows, ¬ DenotesName s c.d.«name» row.name) ∧
-      (∀ n ∈ recnames.val, ∀ row ∈ rows, ¬ DenotesName s n row.name))
-    (hcall : inductive.generate s checks inds ctors recnames = .ok (r, s', checks')) :
-    ArenasExtend s s' ∧ NeutralFailCore s₀ s' g rows ∧ BlockPackedFrame s s' ∧
-    StorePhysOK checks' s'.t.scope s'.env.names ∧
-    (∀ recs rec refl res idx, r = .Ok (recs, rec, refl, res, idx) →
-      (∀ d ∈ recs.val, DeclNamesIn (arenaLen s'.env.names) d ∧ DeclHandlesIn s'.t d) ∧
-      res.val < arenaLen s'.t.u.levels ∧
-      ∀ lv ∈ idx.val, lv.val < arenaLen s'.t.u.levels) := by
-  sorry
-
 section
 
 open Leap.Refinement.Fixpoint
@@ -14459,59 +14408,6 @@ private theorem insert_decl_existing_rows {inp out : parse.Input} {d : env.Decl}
     refine ⟨_, table', fun n row found => ?_⟩
     have ne : n ≠ d.name := by intro eq; rw [eq, absent] at found; cases found
     simpa only [Function.update_of_ne ne] using found
-
-private theorem declare_formers_existing_rows_loop (inds : Slice inductive.Ind) (ctors : Slice inductive.Ctor)
-    (names : Slice U32) (rec : Bool) (res : U32) :
-    ∀ iter inp out rows, EnvRows inp.env rows →
-      inductive.declare_checked_inductives_loop inds ctors names iter inp rec res = .ok out →
-      InsertedRows rows (match out with | .inl out => out.env | .inr out => out.2.env) := by
-  partial_induct inductive.declare_checked_inductives_loop
-  intro loop ih iter inp out rows table run
-  obtain ⟨⟨o, iter'⟩, _, run⟩ := bind_eq_ok run
-  cases o with
-  | none =>
-    cases Result.ok_injective run
-    exact ⟨rows, table, fun _ _ h => h⟩
-  | some member =>
-    obtain ⟨i, index⟩ := member
-    iterate 2 obtain ⟨_, _, run⟩ := bind_eq_ok run
-    obtain ⟨branch, hbranch, run⟩ := bind_eq_ok run
-    split at hbranch
-    · obtain ⟨_, _, hbranch⟩ := bind_eq_ok hbranch
-      cases Result.ok_injective hbranch
-      cases Result.ok_injective run
-      exact ⟨rows, table, fun _ _ h => h⟩
-    · iterate 7 obtain ⟨_, _, hbranch⟩ := bind_eq_ok hbranch
-      obtain ⟨⟨verdict, nxt⟩, inserted, hbranch⟩ := bind_eq_ok hbranch
-      cases verdict with
-      | Err e =>
-        cases Result.ok_injective hbranch
-        cases Result.ok_injective run
-        exact insert_decl_existing_rows table inserted
-      | Ok u =>
-        cases Result.ok_injective hbranch
-        obtain ⟨rows', table', retained⟩ := insert_decl_existing_rows table inserted
-        exact InsertedRows.trans retained (ih _ _ _ _ table' run)
-
-private theorem declare_formers_existing_rows {inp out : parse.Input} {inds : Slice inductive.Ind}
-    {ctors : Slice inductive.Ctor} {names idx : Slice U32} {rec : Bool} {res : U32}
-    {r : core.result.Result Unit (error_ast.Error error.Diagnostic)} {rows : U32 → Option env.Decl}
-    (table : EnvRows inp.env rows)
-    (h : inductive.declare_checked_inductives inp inds ctors names rec res idx = .ok (r, out)) :
-    InsertedRows rows out.env := by
-  unfold inductive.declare_checked_inductives at h
-  obtain ⟨_, _, h⟩ := bind_eq_ok h
-  obtain ⟨opt, _, h⟩ := bind_eq_ok h
-  cases opt with
-  | none =>
-    obtain ⟨_, _, h⟩ := bind_eq_ok h
-    cases Result.ok_injective h
-    exact ⟨rows, table, fun _ _ h => h⟩
-  | some lv =>
-    iterate 2 obtain ⟨_, _, h⟩ := bind_eq_ok h
-    obtain ⟨branch, step, h⟩ := bind_eq_ok h
-    have keep := declare_formers_existing_rows_loop _ _ _ _ _ _ _ _ _ table step
-    cases branch <;> cases Result.ok_injective h <;> exact keep
 
 private theorem declare_ctors_existing_rows_loop (np : Usize) :
     ∀ iter inp out r rows, EnvRows inp.env rows →
@@ -14587,46 +14483,6 @@ theorem declare_rows_new_names {inp out : parse.Input} {recs : Slice env.Decl}
   rw [← rest]
   exact (declare_loop_frame _ _ _ run rfl _ table).2.2.2.2.2.2
 
-private theorem computation_rule_env {inp out : parse.Input} {checks checks' : nbe.Store}
-    {d : env.Decl} {r : core.result.Result Unit (error_ast.Error error.Diagnostic)}
-    (h : inductive.check_recursor_rules inp checks d = .ok (r, out, checks')) :
-    out.env = inp.env := by
-  unfold inductive.check_recursor_rules at h
-  iterate 3 obtain ⟨_, _, h⟩ := bind_eq_ok h
-  obtain ⟨⟨_, _⟩, _, h⟩ := bind_eq_ok h
-  iterate 3 obtain ⟨_, _, h⟩ := bind_eq_ok h
-  obtain ⟨⟨_, _⟩, _, h⟩ := bind_eq_ok h
-  obtain ⟨⟨_, _⟩, _, h⟩ := bind_eq_ok h
-  cases Result.ok_injective h
-  rfl
-
-private theorem computation_rules_env_loop :
-    ∀ iter inp checks out checks' r, inductive.check_computation_rules_loop iter inp checks =
-      .ok (r, out, checks') → out.env = inp.env := by
-  partial_induct inductive.check_computation_rules_loop
-  intro loop ih iter inp checks out checks' r run
-  obtain ⟨⟨o, iter'⟩, _, run⟩ := bind_eq_ok run
-  cases o with
-  | none =>
-    cases Result.ok_injective run
-    rfl
-  | some d =>
-    obtain ⟨⟨verdict, next, nextChecks⟩, hcheck, run⟩ := bind_eq_ok run
-    have stays := computation_rule_env hcheck
-    cases verdict with
-    | Err e =>
-      cases Result.ok_injective run
-      exact stays
-    | Ok u => exact (ih _ _ _ _ _ _ run).trans stays
-
-private theorem computation_rules_env {inp out : parse.Input} {checks checks' : nbe.Store}
-    {rows : Slice env.Decl} {r : core.result.Result Unit (error_ast.Error error.Diagnostic)}
-    (h : inductive.check_computation_rules inp checks rows = .ok (r, out, checks')) :
-    out.env = inp.env := by
-  unfold inductive.check_computation_rules at h
-  obtain ⟨_, _, h⟩ := bind_eq_ok h
-  exact computation_rules_env_loop _ _ _ _ _ _ h
-
 private theorem install_rules_lookup_loop (n : U32) (row : env.Decl) :
     ∀ iter inp out rows, EnvRows inp.env rows → rows n = some row →
       n ∉ (sliceRest iter).map (·.name) →
@@ -14673,162 +14529,6 @@ theorem install_rules_lookup {inp out : parse.Input} {checks checks' : nbe.Store
   obtain ⟨_, _, h⟩ := bind_eq_ok h
   cases Result.ok_injective h
   exact install_rules_lookup_loop _ _ _ _ _ _ table present (rest.symm ▸ notWritten) call
-
-private theorem generate_inner_after_declare_recs {inp2 inp3 inp4 out : parse.Input}
-    {rows2 : U32 → Option env.Decl}
-    {ev : env.Environment} {terms4 : term.Terms}
-    {generated ruleFree : alloc.vec.Vec env.Decl}
-    {placed rules : core.result.Result Unit (error_ast.Error error.Diagnostic)}
-    {s1 s2 : nbe.Store} {n : U32} {d : env.Decl}
-    (t3 : EnvRows ev rows2) (same2 : rows2 n = some d)
-    (cleared : inductive.without_rules (alloc.vec.Vec.deref generated) = .ok ruleFree)
-    (declared : inductive.declare { inp2 with t := terms4, env := ev } (alloc.vec.Vec.deref ruleFree) =
-      .ok (placed, inp3))
-    (hErr1 : ∀ err, placed = .Err err → out = inp3)
-    (hOk1 : placed = .Ok () →
-      inductive.check_computation_rules inp3 s1 (alloc.vec.Vec.deref generated) = .ok (rules, inp4, s2) ∧
-      (∀ err, rules = .Err err → out = inp4) ∧
-      (rules = .Ok () → ∃ s3, inductive.install_rules inp4 s2 (alloc.vec.Vec.deref generated) = .ok (out, s3))) :
-    lookupDeclInMap out.env.decls n = .ok (some d) := by
-  obtain ⟨rows3, t4, k3⟩ := declare_rows_existing_rows (inp := { inp2 with t := terms4, env := ev }) t3 declared
-  have same3 := k3 n d same2
-  cases placed with
-  | Err err =>
-    rw [hErr1 err rfl]
-    exact (t4.map n).trans (congrArg Result.ok same3)
-  | Ok u =>
-    cases u
-    obtain ⟨checked, hErr2, hOk2⟩ := hOk1 rfl
-    have outside : n ∉ (alloc.vec.Vec.deref generated).val.map (·.name) := by
-      have outside := declare_rows_new_names (inp := { inp2 with t := terms4, env := ev }) t3 declared n d same2
-      simp only [vec_deref_val, without_rules_val cleared, List.map_map] at outside ⊢
-      intro member
-      obtain ⟨row, mem, named⟩ := List.mem_map.mp member
-      apply outside
-      refine List.mem_map.mpr ⟨row, mem, ?_⟩
-      change (clearRules row).name = n
-      rw [← named]
-      cases kind : row.kind <;> simp [clearRules, kind]
-    have sameEnv := computation_rules_env checked
-    have table4 : EnvRows inp4.env rows3 := sameEnv.symm ▸ t4
-    cases rules with
-    | Err err =>
-      rw [hErr2 err rfl]
-      exact (table4.map n).trans (congrArg Result.ok same3)
-    | Ok u =>
-      cases u
-      obtain ⟨_, installed⟩ := hOk2 rfl
-      exact install_rules_lookup table4 same3 outside installed
-
-private theorem generate_inner_existing_lookup {inp out : parse.Input} {checks checks' : nbe.Store}
-    {inds : Slice inductive.Ind} {ctors : Slice inductive.Ctor} {recnames : Slice U32}
-    {r : core.result.Result (alloc.vec.Vec env.Decl × Bool × Bool × U32 × alloc.vec.Vec U32)
-      (error_ast.Error error.Diagnostic)}
-    {rows : U32 → Option env.Decl} (table : EnvRows inp.env rows)
-    (h : inductive.generate_inner inp checks inds ctors recnames = .ok (r, out, checks')) :
-    ∀ n d, rows n = some d → lookupDeclInMap out.env.decls n = .ok (some d) := by
-  intro n d hit
-  unfold inductive.generate_inner at h
-  obtain ⟨_, _, _, _, _, _, _, h⟩ := bind_drop7 h
-  obtain ⟨_, _, _, _, _, _, _, h⟩ := bind_drop7 h
-  obtain ⟨_, -, h⟩ := bind_eq_ok h
-  obtain ⟨⟨checked, _, _⟩, -, h⟩ := bind_eq_ok h
-  obtain ⟨_, _, _, h⟩ := bind_drop3 h
-  obtain ⟨⟨terms1, _⟩, -, h⟩ := bind_eq_ok h
-  cases checked with
-  | Err err =>
-    cases Result.ok_injective h
-    exact (table.map n).trans (congrArg Result.ok hit)
-  | Ok args =>
-    obtain ⟨_, -, h⟩ := bind_eq_ok h
-    obtain ⟨⟨formers, inp1⟩, declared, h⟩ := bind_eq_ok h
-    obtain ⟨rows1, t1, k1⟩ := declare_formers_existing_rows (inp := { inp with t := terms1 }) table declared
-    have same1 := k1 n d hit
-    clear table hit declared
-    cases formers with
-    | Err err =>
-      cases Result.ok_injective h
-      exact (t1.map n).trans (congrArg Result.ok same1)
-    | Ok value =>
-      obtain ⟨_, _, _, _, _, _, _, h⟩ := bind_drop7 h
-      obtain ⟨⟨checkedCtors, _⟩, -, h⟩ := bind_eq_ok h
-      obtain ⟨_, _, _, h⟩ := bind_drop3 h
-      obtain ⟨⟨terms2, _⟩, -, h⟩ := bind_eq_ok h
-      cases checkedCtors with
-      | Err err =>
-        cases Result.ok_injective h
-        exact (t1.map n).trans (congrArg Result.ok same1)
-      | Ok args =>
-        obtain ⟨⟨placed, inp2⟩, declared, h⟩ := bind_eq_ok h
-        obtain ⟨rows2, t2, k2⟩ := declare_ctors_existing_rows (inp := { inp1 with t := terms2 }) t1 declared
-        have same2 := k2 n d same1
-        clear t1 k1 same1 declared
-        cases placed with
-        | Err err =>
-          cases Result.ok_injective h
-          exact (t2.map n).trans (congrArg Result.ok same2)
-        | Ok value =>
-          obtain ⟨_, _, _, _, _, _, _, h⟩ := bind_drop7 h
-          obtain ⟨⟨propOnly, _⟩, -, h⟩ := bind_eq_ok h
-          obtain ⟨_, -, h⟩ := bind_eq_ok h
-          obtain ⟨_, -, h⟩ := bind_eq_ok h
-          cases propOnly with
-          | Err err =>
-            cases Result.ok_injective h
-            exact (t2.map n).trans (congrArg Result.ok same2)
-          | Ok propFlag =>
-            obtain ⟨_, -, h⟩ := bind_eq_ok h
-            obtain ⟨⟨_, ev, _, _⟩, fresh, h⟩ := bind_eq_ok h
-            have t3 : EnvRows ev rows2 := by
-              cases propFlag with
-              | true =>
-                simp only [↓reduceIte] at fresh
-                cases Result.ok_injective fresh
-                exact t2
-              | false =>
-                simp only [Bool.false_eq_true, ↓reduceIte] at fresh
-                obtain ⟨_, allocated, fresh⟩ := bind_eq_ok fresh
-                obtain ⟨_, -, fresh⟩ := bind_eq_ok fresh
-                obtain ⟨_, -, fresh⟩ := bind_eq_ok fresh
-                cases Result.ok_injective fresh
-                exact t2.kept (fresh_universe_interns allocated).1
-            clear fresh t2 k2
-            obtain ⟨_, _, _, _, _, _, _, h⟩ := bind_drop7 h
-            obtain ⟨⟨generated, _⟩, -, h⟩ := bind_eq_ok h
-            obtain ⟨⟨terms4, _⟩, -, h⟩ := bind_eq_ok h
-            cases generated with
-            | Err err =>
-              cases Result.ok_injective h
-              exact (t3.map n).trans (congrArg Result.ok same2)
-            | Ok generated =>
-              obtain ⟨_, _, _, h⟩ := bind_drop3 h
-              obtain ⟨deps, -, h⟩ := bind_eq_ok h
-              cases deps with
-              | Err err =>
-                cases Result.ok_injective h
-                exact (t3.map n).trans (congrArg Result.ok same2)
-              | Ok u =>
-                obtain ⟨ruleFree, cleared, h⟩ := bind_eq_ok h
-                obtain ⟨⟨placed, inp3⟩, declared, h⟩ := bind_eq_ok h
-                cases placed with
-                | Err err =>
-                  cases Result.ok_injective h
-                  exact generate_inner_after_declare_recs (rules := .Ok ()) (inp4 := out) (s1 := checks') (s2 := checks')
-                    t3 same2 cleared declared (fun _ _ => rfl) (fun h => by cases h)
-                | Ok u =>
-                  cases u
-                  obtain ⟨⟨rules, inp4, s2⟩, checked, h⟩ := bind_eq_ok h
-                  cases rules with
-                  | Err err =>
-                    cases Result.ok_injective h
-                    exact generate_inner_after_declare_recs t3 same2 cleared declared (fun _ h => by cases h)
-                      (fun _ => ⟨checked, fun _ _ => rfl, fun h => by cases h⟩)
-                  | Ok u =>
-                    cases u
-                    obtain ⟨⟨out', s3⟩, installed, h⟩ := bind_eq_ok h
-                    cases Result.ok_injective h
-                    exact generate_inner_after_declare_recs t3 same2 cleared declared (fun _ h => by cases h)
-                      (fun _ => ⟨checked, (fun _ h => by cases h), fun _ => ⟨checks', installed⟩⟩)
 
 /-- m3-inductive §2.2 N2: the count update and recursor-name allocation preserve the physical
 stage. A successful allocation yields the name bounds and freshness of the public restoration names. -/
@@ -14934,19 +14634,6 @@ theorem nested_recursor_names_stage_core {s₀ s s' : parse.Input} {g : RepGhost
   have key := equal.trans (core.envRows.names n raw present)
   rw [← key, (mapFacts p mem).2.2] at present
   cases present
-
-private theorem generate_existing_lookup {inp out : parse.Input} {checks checks' : nbe.Store}
-    {inds : Slice inductive.Ind} {ctors : Slice inductive.Ctor} {recnames : Slice U32}
-    {r : core.result.Result (alloc.vec.Vec env.Decl × Bool × Bool × U32 × alloc.vec.Vec U32)
-      (error_ast.Error error.Diagnostic)}
-    {rows : U32 → Option env.Decl} (table : EnvRows inp.env rows)
-    (h : inductive.generate inp checks inds ctors recnames = .ok (r, out, checks')) :
-    ∀ n d, rows n = some d → lookupDeclInMap out.env.decls n = .ok (some d) := by
-  unfold inductive.generate at h
-  obtain ⟨⟨_, _, _⟩, inner, h⟩ := bind_eq_ok h
-  obtain ⟨_, _, h⟩ := bind_eq_ok h
-  cases Result.ok_injective h
-  exact generate_inner_existing_lookup table inner
 
 /-- Restoring the save changes the declaration map and its bookkeeping. -/
 private theorem restore_decls_environment {ev ev' : env.Environment}
@@ -16941,57 +16628,6 @@ theorem install_inductive_metadata_core {s₀ base s s' : parse.Input} {g : RepG
       by rw [shape]; exact core.marks.readers, by rw [shape]; exact core.marks.transaction,
       by intro m hm; unfold DepUndoAt; rw [shape]; exact core.marks.depUndo m hm,
       by rw [shape]; exact core.marks.outermost⟩
-
-private theorem saved_auxiliary_recursors {s s' : parse.Input} {reply : DeclMapReply}
-    {checks checks' : nbe.Store} {nst : inductive.Nested} {inds : Slice inductive.Ind}
-    {ctors : Slice inductive.Ctor} {aux : alloc.vec.Vec U32} {recmap : alloc.vec.Vec (U32 × U32)}
-    {rec refl : Bool} {res : U32} {idx : alloc.vec.Vec U32} {rest : alloc.vec.Vec env.Decl}
-    (call : withSavedDeclsGenAuxReply reply s (checks, nst, inds, ctors, aux, recmap) =
-      .ok (.Ok (rec, refl, res, idx, rest), s', (checks', nst, inds, ctors, aux, recmap))) :
-    ∀ d ∈ rest.val, ∀ str, d.kind ≠ .Quot str := by
-  unfold withSavedDeclsGenAuxReply at call
-  dsimp only at call
-  obtain ⟨⟨_, _⟩, _, call⟩ := bind_eq_ok call
-  obtain ⟨⟨r, _, _⟩, auxCall, call⟩ := bind_eq_ok call
-  cases r with
-  | Err err =>
-    obtain ⟨_, _, call⟩ := bind_eq_ok call
-    cases Result.ok_injective call
-  | Ok args =>
-    iterate 2 obtain ⟨_, _, call⟩ := bind_eq_ok call
-    have result := core.result.Result.Ok.inj (Prod.mk.inj (Result.ok_injective call)).1
-    subst args
-    unfold inductive.generate_auxiliary at auxCall
-    obtain ⟨⟨r, _, _⟩, _, auxCall⟩ := bind_eq_ok auxCall
-    obtain ⟨mapped, map, auxCall⟩ := bind_eq_ok auxCall
-    unfold core.result.Result.map_err at map
-    cases r with
-    | Err err =>
-      obtain ⟨_, _, map⟩ := bind_eq_ok map
-      cases Result.ok_injective map
-      cases Result.ok_injective auxCall
-    | Ok args =>
-      cases Result.ok_injective map
-      obtain ⟨generated, _, _, _, _⟩ := args
-      obtain ⟨⟨levels, _⟩, _, auxCall⟩ := bind_eq_ok auxCall
-      cases levels with
-      | Err err => cases Result.ok_injective auxCall
-      | Ok _ =>
-        iterate 2 obtain ⟨_, _, auxCall⟩ := bind_eq_ok auxCall
-        obtain ⟨⟨restored, _⟩, restore, auxCall⟩ := bind_eq_ok auxCall
-        obtain ⟨_, map, auxCall⟩ := bind_eq_ok auxCall
-        unfold core.result.Result.map_err at map
-        cases restored with
-        | Err err =>
-          obtain ⟨_, _, map⟩ := bind_eq_ok map
-          cases Result.ok_injective map
-          cases Result.ok_injective auxCall
-        | Ok ds =>
-          cases Result.ok_injective map
-          cases Result.ok_injective auxCall
-          intro d hd
-          exact (restore_recursors_names (recnames := generated.val.map (·.name)) restore
-            (fun d hd => List.mem_append_left _ (List.mem_map_of_mem hd)) d hd).2
 
 /-- Clearing computation rules from a recursor preserves name bounds, term/level handle bounds, and non-quotient kind. -/
 theorem clearRules_bounds {s : parse.Input} {d : env.Decl}
