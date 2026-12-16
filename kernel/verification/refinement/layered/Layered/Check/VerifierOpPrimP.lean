@@ -257,26 +257,6 @@ def vframeLemmaP (fn : Name) : Option Name :=
     some (fn.replacePrefix `Leap.Host.Twin.Body.Kernel.native.Verifier `Layered.Check.VFP)
   else none
 
-/-- Congruence for `Body.eval b b.entry` when `b` simplifies to `b'`. -/
-theorem body_eval_congr {α : Type} {b₁ b₂ : Body pureSignature α}
-    (heq : b₁ = b₂) {q rest : Cursor pureSignature} {r : α} :
-    b₁.eval b₁.entry q = Result.ok (r, rest) →
-    b₂.eval b₂.entry q = Result.ok (r, rest) := by
-  subst heq; exact id
-
-/-- Associativity of `Body.bind` on a returning `Body.eval`. -/
-theorem body_eval_bind_assoc {α β γ : Type}
-    {a : Body pureSignature α} {b : α → Body pureSignature β} {c : β → Body pureSignature γ}
-    {q rest : Cursor pureSignature} {r : γ}
-    (h : ((a.bind b).bind c).eval ((a.bind b).bind c).entry q = Result.ok (r, rest)) :
-    (a.bind fun x => (b x).bind c).eval (a.bind fun x => (b x).bind c).entry q = Result.ok (r, rest) := by
-  obtain ⟨y, q1, hab, hc⟩ := body_bind_ok h
-  obtain ⟨x, q0, ha, hb⟩ := body_bind_ok hab
-  rw [Body.bind_eval_ok_iff]
-  show bindCore (a.eval a.entry) (fun x => ((b x).bind c).eval ((b x).bind c).entry) q = _
-  unfold bindCore; rw [ha, bind_ok]; change ((b x).bind c).eval ((b x).bind c).entry q0 = _
-  rw [Body.bind_eval_ok_iff]; unfold bindCore; rw [hb, bind_ok]; exact hc
-
 /-- Congruence for `MBody.evalWith cc m m.entry` when `m` simplifies to `m'`. -/
 theorem mbody_evalWith_congr {I : Type} {In Out : I → Type} {α : Type}
     {cc : ∀ i, In i → Core pureSignature (Out i)} {m₁ m₂ : MBody pureSignature I In Out α}
@@ -285,34 +265,11 @@ theorem mbody_evalWith_congr {I : Type} {In Out : I → Type} {α : Type}
     MBody.evalWith cc m₂ m₂.entry q = Result.ok (r, rest) := by
   subst heq; exact id
 
-/-- Extract the active `Body` from `b.eval b.entry q = .ok (r, rest)`. -/
-def getEvalBody? (ty : Expr) : Option Expr := do
-  let (_, lhs, _) ← ty.eq?
-  guard (lhs.isAppOfArity ``Leap.Host.Occurrence.Body.eval 5)
-  pure lhs.getAppArgs[2]!
-
 /-- Extract the active `MBody` from `MBody.evalWith calls m m.entry q = .ok (r, rest)`. -/
 def getEvalMBody? (ty : Expr) : Option Expr := do
   let (_, lhs, _) ← ty.eq?
   guard (lhs.isAppOfArity ``Leap.Host.Occurrence.MBody.evalWith 9)
   pure lhs.getAppArgs[6]!
-
-/-- Find the discriminant of a `*.casesOn`, `*.rec`, or matcher application. -/
-def getCaseDiscr? (e : Expr) : MetaM (Option Expr) := do
-  let some fn := e.getAppFn.constName? | return none
-  let args := e.getAppArgs
-  if let some info ← getMatcherInfo? fn then
-    if info.getFirstDiscrPos < args.size then
-      return some args[info.getFirstDiscrPos]!
-  if isCasesOnRecursor (← getEnv) fn then
-    let indName := fn.getPrefix
-    if let some (.inductInfo ind) := (← getEnv).find? indName then
-      let idx := ind.numParams + 1 + ind.numIndices
-      if idx < args.size then return some args[idx]!
-  if let some (.recInfo rec) := (← getEnv).find? fn then
-    let idx := rec.getMajorIdx
-    if idx < args.size then return some args[idx]!
-  return none
 
 /-- Reduce only the `Body` / `MBody` expression inside `h` via `body_eval_congr` / `mbody_evalWith_congr`,
 avoiding dependent-motive `dsimp` failures on `b.eval b.entry`. -/

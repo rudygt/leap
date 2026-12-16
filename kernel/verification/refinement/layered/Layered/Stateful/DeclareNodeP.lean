@@ -1169,35 +1169,43 @@ theorem term.Terms.apps_preserve {Inv : term.Terms → Prop} {Rel : term.Terms �
   obtain ⟨iter, _, call⟩ := bind_eq_ok hsrc
   exact term.Terms.apps_loop_preserve hRefl hTrans hStep iter t f out pre call
 
-/-- Replay `term.scope_adapter.close` under direct term-store and level-arena invariants. -/
+/-- Replay `term.scope_adapter.close` under direct term-store and level-arena invariants,
+preserving `TermStoreWF` and leaving `u` unchanged. -/
 theorem term.scope_adapter.close_src {t : term.Terms} {e var depth : U32}
     {out : U32 × term.Terms} {o : Option InputId} {q rest : Cursor pureSignature}
     (hstore : TermStoreWF t.scope) (hlevels : ArenaWF t.u.levels)
     (legal : AllReplies (LegalReply pureSessionProgram.closures o) q)
     (run : (Twin.Body.Kernel.term.scope_adapter.close t e var depth).eval
       (Twin.Body.Kernel.term.scope_adapter.close t e var depth).entry q = Result.ok (out, rest)) :
-    term.scope_adapter.close t e var depth = Result.ok out := by
+    term.scope_adapter.close t e var depth = Result.ok out ∧
+      TermStoreWF out.2.scope ∧ out.2.u = t.u := by
   rw [Twin.Body.Kernel.term.scope_adapter.close.eq_body] at run
   rw [term.scope_adapter.close.eq_def]
   obtain ⟨⟨_, _⟩, _, node, run⟩ := body_bind_ok run
   have source := term.Terms.node_src hstore hlevels legal node
-  obtain ⟨_, post⟩ := Layered.Terms.terms_node_spec hstore source
+  obtain ⟨hu, post⟩ := Layered.Terms.terms_node_spec hstore source
   simp only [source, bind_ok, Aeneas.Std.uncurry_apply_pair]
   obtain ⟨_, before⟩ := body_prefix _ _ node
   replace legal := allReplies_suffix (before ▸ legal)
   obtain ⟨⟨_, _⟩, _, abstract, run⟩ := body_bind_ok run
-  have closeSrc := (close_unpacked_src post.1 legal abstract).1
+  obtain ⟨closeSrc, closeWF⟩ := close_unpacked_src post.1 legal abstract
   simp only [closeSrc, bind_ok, Aeneas.Std.uncurry_apply_pair]
-  exact (body_lift_ok run).1
+  have fin := (body_lift_ok run).1
+  refine ⟨fin, ?_⟩
+  obtain ⟨_, _, fin⟩ := bind_eq_ok fin
+  cases Result.ok_injective fin
+  exact ⟨closeWF, hu⟩
 
-/-- Replay `term.Terms.abstract_free` under direct term-store and level-arena invariants. -/
+/-- Replay `term.Terms.abstract_free` under direct term-store and level-arena invariants,
+preserving `TermStoreWF` and leaving `u` unchanged. -/
 theorem term.Terms.abstract_free_src {t : term.Terms} {e var depth : U32}
     {out : U32 × term.Terms} {o : Option InputId} {q rest : Cursor pureSignature}
     (hstore : TermStoreWF t.scope) (hlevels : ArenaWF t.u.levels)
     (legal : AllReplies (LegalReply pureSessionProgram.closures o) q)
     (run : (Twin.Body.Kernel.term.Terms.abstract_free t e var depth).eval
       (Twin.Body.Kernel.term.Terms.abstract_free t e var depth).entry q = Result.ok (out, rest)) :
-    t.abstract_free e var depth = Result.ok out := by
+    t.abstract_free e var depth = Result.ok out ∧
+      TermStoreWF out.2.scope ∧ out.2.u = t.u := by
   rw [Twin.Body.Kernel.term.Terms.abstract_free.eq_body] at run
   rw [term.Terms.abstract_free.eq_def]
   obtain ⟨store, derefRun, run⟩ := body_bind_lift_ok run
@@ -1211,7 +1219,7 @@ theorem term.Terms.abstract_free_src {t : term.Terms} {e var depth : U32}
   · rw [ite_eq_left absent]
     have finish := (body_lift_ok ((body_dite_pos absent).symm.trans run)).1
     cases Result.ok_injective finish
-    rfl
+    exact ⟨rfl, hstore, rfl⟩
   rw [ite_eq_right absent]
   replace run := (body_dite_neg absent).symm.trans run
   obtain ⟨_, before⟩ := body_prefix _ _ probe

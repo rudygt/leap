@@ -666,7 +666,7 @@ theorem TermReplayOK.abstract_free_src {t : term.Terms} {e var depth : U32}
     (run : (Twin.Body.Kernel.term.Terms.abstract_free t e var depth).eval
       (Twin.Body.Kernel.term.Terms.abstract_free t e var depth).entry q = Result.ok (out, rest)) :
     t.abstract_free e var depth = Result.ok out ∧ TermReplayOK out.2 := by
-  have source := term.Terms.abstract_free_src pre.phys.store.terms.store pre.phys.levels.mem legal run
+  have source := (term.Terms.abstract_free_src pre.phys.store.terms.store pre.phys.levels.mem legal run).1
   obtain ⟨store, arenas, levels, _⟩ := Layered.Terms.abstract_free_ok pre.phys.store source
   have scope := Layered.Check.abstract_free_scope source
   have phys : TermsPhysOK out.2 :=

@@ -22,142 +22,61 @@ under `TermStoreWF self.en.t.scope` and `ArenaWF self.en.t.u.levels`. -/
 
 set_option autoImplicit false
 
+namespace Layered.Check
+
+open Aeneas Aeneas.Std Result Leap.Host Leap.Host.Occurrence Leap.Host.PureRun Leap.Statement
+open Lean Meta Elab Tactic
+
+/-- Congruence for `Body.eval b b.entry` when `b` simplifies to `b'`. -/
+theorem body_eval_congr {α : Type} {b₁ b₂ : Body pureSignature α}
+    (heq : b₁ = b₂) {q rest : Cursor pureSignature} {r : α} :
+    b₁.eval b₁.entry q = Result.ok (r, rest) →
+    b₂.eval b₂.entry q = Result.ok (r, rest) := by
+  subst heq; exact id
+
+/-- Associativity of `Body.bind` on a returning `Body.eval`. -/
+theorem body_eval_bind_assoc {α β γ : Type}
+    {a : Body pureSignature α} {b : α → Body pureSignature β} {c : β → Body pureSignature γ}
+    {q rest : Cursor pureSignature} {r : γ}
+    (h : ((a.bind b).bind c).eval ((a.bind b).bind c).entry q = Result.ok (r, rest)) :
+    (a.bind fun x => (b x).bind c).eval (a.bind fun x => (b x).bind c).entry q = Result.ok (r, rest) := by
+  obtain ⟨y, q1, hab, hc⟩ := body_bind_ok h
+  obtain ⟨x, q0, ha, hb⟩ := body_bind_ok hab
+  rw [Body.bind_eval_ok_iff]
+  show bindCore (a.eval a.entry) (fun x => ((b x).bind c).eval ((b x).bind c).entry) q = _
+  unfold bindCore; rw [ha, bind_ok]; change ((b x).bind c).eval ((b x).bind c).entry q0 = _
+  rw [Body.bind_eval_ok_iff]; unfold bindCore; rw [hb, bind_ok]; exact hc
+
+/-- Extract the active `Body` from `b.eval b.entry q = .ok (r, rest)`. -/
+def getEvalBody? (ty : Expr) : Option Expr := do
+  let (_, lhs, _) ← ty.eq?
+  guard (lhs.isAppOfArity ``Leap.Host.Occurrence.Body.eval 5)
+  pure lhs.getAppArgs[2]!
+
+/-- Find the discriminant of a `*.casesOn`, `*.rec`, or matcher application. -/
+def getCaseDiscr? (e : Expr) : MetaM (Option Expr) := do
+  let some fn := e.getAppFn.constName? | return none
+  let args := e.getAppArgs
+  if let some info ← getMatcherInfo? fn then
+    if info.getFirstDiscrPos < args.size then
+      return some args[info.getFirstDiscrPos]!
+  if isCasesOnRecursor (← getEnv) fn then
+    let indName := fn.getPrefix
+    if let some (.inductInfo ind) := (← getEnv).find? indName then
+      let idx := ind.numParams + 1 + ind.numIndices
+      if idx < args.size then return some args[idx]!
+  if let some (.recInfo rec) := (← getEnv).find? fn then
+    let idx := rec.getMajorIdx
+    if idx < args.size then return some args[idx]!
+  return none
+
+end Layered.Check
+
 namespace Leap.Host.Transfer
 
 open Aeneas Aeneas.Std Result Kernel Leap.Refinement.Fixpoint
 open Leap.Host Leap.Host.Occurrence Leap.Host.PureRun Leap.Statement Leap.EndStatement
 open Leap.Refinement.Terms
-
-private theorem save_abstract_storeWF {s s' : scope_backend.Storage} {e target depth x : U32}
-    (wf : TermStoreWF s)
-    (call : scope_backend.Storage.Insts.Leap_kernelScope_storeStore.save_abstract s e target depth x =
-      Result.ok s') : TermStoreWF s' := by
-  unfold scope_backend.Storage.Insts.Leap_kernelScope_storeStore.save_abstract at call
-  obtain ⟨_, _, fin⟩ := bind_eq_ok call
-  cases Result.ok_injective fin
-  exact { wf with }
-
-private theorem close_atom_storeWF (target : U32) :
-    ∀ (s : scope_backend.Storage) (e depth : U32)
-      (out : Option U32 × scope_backend.Storage),
-      TermStoreWF s →
-      verified_scope_engine.close_atom scope_backend.Storage.Insts.Leap_kernelScope_storeStore
-        s e target depth = Result.ok out →
-      TermStoreWF out.2 := by
-  partial_induct verified_scope_engine.close_atom
-  intro _ ih s e depth out wf call
-  obtain ⟨b, _, call⟩ := bind_eq_ok call
-  by_cases hb : b = true
-  · rw [ite_eq_left hb] at call
-    obtain ⟨cached, _, call⟩ := bind_eq_ok call
-    cases cached with
-    | some _ =>
-      cases Result.ok_injective call
-      exact wf
-    | none =>
-      obtain ⟨node, _, call⟩ := bind_eq_ok call
-      obtain ⟨sel, hsel, call⟩ := bind_eq_ok call
-      have hselWF :
-          match sel with
-          | .inl p => TermStoreWF p.1
-          | .inr p => TermStoreWF p.2 := by
-        cases node with
-        | Bound _ =>
-          cases Result.ok_injective hsel
-          exact wf
-        | Rigid tok =>
-          by_cases hne : (tok != target) = true
-          · simp only [hne, ↓reduceIte] at hsel
-            cases Result.ok_injective hsel
-            exact wf
-          · simp only [hne, Bool.false_eq_true, ↓reduceIte] at hsel
-            cases Result.ok_injective hsel
-            exact wf
-        | App a b1 =>
-          obtain ⟨⟨o1, s1⟩, h1, hsel⟩ := bind_eq_ok hsel
-          have wf1 := ih s a depth (o1, s1) wf h1
-          cases o1 with
-          | none => cases Result.ok_injective hsel; exact wf1
-          | some _ =>
-            obtain ⟨⟨o2, s2⟩, h2, hsel⟩ := bind_eq_ok hsel
-            have wf2 := ih s1 b1 depth (o2, s2) wf1 h2
-            cases o2 <;> (cases Result.ok_injective hsel; exact wf2)
-        | Bind k a b1 =>
-          obtain ⟨o1, _, hsel⟩ := bind_eq_ok hsel
-          cases o1 with
-          | none => cases Result.ok_injective hsel; exact wf
-          | some d1 =>
-            obtain ⟨⟨o2, s1⟩, h1, hsel⟩ := bind_eq_ok hsel
-            have wf1 := ih s a depth (o2, s1) wf h1
-            cases o2 with
-            | none => cases Result.ok_injective hsel; exact wf1
-            | some _ =>
-              obtain ⟨⟨o3, s2⟩, h2, hsel⟩ := bind_eq_ok hsel
-              have wf2 := ih s1 b1 d1 (o3, s2) wf1 h2
-              cases o3 <;> (cases Result.ok_injective hsel; exact wf2)
-        | Let a v b1 =>
-          obtain ⟨o1, _, hsel⟩ := bind_eq_ok hsel
-          cases o1 with
-          | none => cases Result.ok_injective hsel; exact wf
-          | some d1 =>
-            obtain ⟨⟨o2, s1⟩, h1, hsel⟩ := bind_eq_ok hsel
-            have wf1 := ih s a depth (o2, s1) wf h1
-            cases o2 with
-            | none => cases Result.ok_injective hsel; exact wf1
-            | some _ =>
-              obtain ⟨⟨o3, s2⟩, h2, hsel⟩ := bind_eq_ok hsel
-              have wf2 := ih s1 v depth (o3, s2) wf1 h2
-              cases o3 with
-              | none => cases Result.ok_injective hsel; exact wf2
-              | some _ =>
-                obtain ⟨⟨o4, s3⟩, h3, hsel⟩ := bind_eq_ok hsel
-                have wf3 := ih s2 b1 d1 (o4, s3) wf2 h3
-                cases o4 <;> (cases Result.ok_injective hsel; exact wf3)
-        | Proj _ _ a =>
-          obtain ⟨⟨o1, s1⟩, h1, hsel⟩ := bind_eq_ok hsel
-          have wf1 := ih s a depth (o1, s1) wf h1
-          cases o1 <;> (cases Result.ok_injective hsel; exact wf1)
-      cases sel with
-      | inr p =>
-        cases Result.ok_injective call
-        exact hselWF
-      | inl p =>
-        obtain ⟨sNext, shape⟩ := p
-        obtain ⟨⟨oRes, sInt⟩, hint, call⟩ := bind_eq_ok call
-        have wfInt := (scope_intern_storeWF hselWF hint).1
-        cases oRes with
-        | none => cases Result.ok_injective call; exact wfInt
-        | some idx =>
-          obtain ⟨sSav, hsav, call⟩ := bind_eq_ok call
-          cases Result.ok_injective call
-          exact save_abstract_storeWF wfInt hsav
-  · rw [ite_eq_right hb] at call
-    cases Result.ok_injective call
-    exact wf
-
-private theorem abstract_free_storeWF {t : term.Terms} {e var depth : U32}
-    {out : U32 × term.Terms} (wf : TermStoreWF t.scope)
-    (call : t.abstract_free e var depth = Result.ok out) :
-    TermStoreWF out.2.scope ∧ out.2.u = t.u := by
-  unfold term.Terms.abstract_free at call
-  obtain ⟨s, hs, call⟩ := bind_eq_ok call
-  change Result.ok t.scope = Result.ok s at hs
-  cases Result.ok_injective hs
-  obtain ⟨bound, _, call⟩ := bind_eq_ok call
-  by_cases hle : bound ≤ var
-  · rw [ite_eq_left hle] at call
-    cases Result.ok_injective call
-    exact ⟨wf, rfl⟩
-  · rw [ite_eq_right hle] at call
-    unfold term.scope_adapter.close at call
-    obtain ⟨⟨tgt, t1⟩, hnode, call⟩ := bind_eq_ok call
-    obtain ⟨hu1, hspec1⟩ := Layered.Terms.terms_node_spec wf hnode
-    obtain ⟨⟨o, s2⟩, hclose, call⟩ := bind_eq_ok call
-    unfold scope_backend.Storage.close at hclose
-    have wf2 := close_atom_storeWF tgt t1.scope e depth (o, s2) hspec1.1 hclose
-    obtain ⟨_, _, call⟩ := bind_eq_ok call
-    cases Result.ok_injective call
-    exact ⟨wf2, hu1⟩
 
 /-! ### 1. Primitive verifier builders and `holds_loop` -/
 
@@ -352,9 +271,8 @@ theorem native.Verifier.pi_src {v : native.Verifier} {p dom body : U32}
   rw [Twin.Body.Kernel.native.Verifier.pi.eq_body] at call
   unfold native.Verifier.pi
   obtain ⟨⟨b1, t1⟩, _, absRun, call⟩ := body_bind_ok call
-  have absEq := term.Terms.abstract_free_src hstore hlevels legal absRun
+  obtain ⟨absEq, hstore1, hu1⟩ := term.Terms.abstract_free_src hstore hlevels legal absRun
   obtain ⟨_, cut⟩ := body_prefix _ _ absRun
-  obtain ⟨hstore1, hu1⟩ := abstract_free_storeWF hstore absEq
   obtain ⟨⟨i, t2⟩, _, nodeRun, call⟩ := body_bind_ok call
   have nodeEq := term.Terms.node_src hstore1 (hu1.symm ▸ hlevels)
     (allReplies_suffix (cut ▸ legal)) nodeRun
@@ -379,9 +297,8 @@ theorem native.Verifier.lam_src {v : native.Verifier} {p dom body : U32}
   rw [Twin.Body.Kernel.native.Verifier.lam.eq_body] at call
   unfold native.Verifier.lam
   obtain ⟨⟨b1, t1⟩, _, absRun, call⟩ := body_bind_ok call
-  have absEq := term.Terms.abstract_free_src hstore hlevels legal absRun
+  obtain ⟨absEq, hstore1, hu1⟩ := term.Terms.abstract_free_src hstore hlevels legal absRun
   obtain ⟨_, cut⟩ := body_prefix _ _ absRun
-  obtain ⟨hstore1, hu1⟩ := abstract_free_storeWF hstore absEq
   obtain ⟨⟨i, t2⟩, _, nodeRun, call⟩ := body_bind_ok call
   have nodeEq := term.Terms.node_src hstore1 (hu1.symm ▸ hlevels)
     (allReplies_suffix (cut ▸ legal)) nodeRun
@@ -504,24 +421,6 @@ theorem native.Verifier.holds_loop_src {ctx : Slice (U32 × U32)} {v : native.Ve
 
 /-! ### 2. Lockstep `vsrcP` tactic for composite verifier builders -/
 
-private theorem src_body_eval_congr {σ : Signature} {α : Type} {b₁ b₂ : Body σ α}
-    {q rest : Cursor σ} {r : α} (heq : b₁ = b₂)
-    (h : b₁.eval b₁.entry q = Result.ok (r, rest)) :
-    b₂.eval b₂.entry q = Result.ok (r, rest) := by
-  subst heq; exact h
-
-private theorem src_body_eval_bind_assoc {α β γ : Type}
-    {b1 : Body pureSignature α} {f : α → Body pureSignature β} {g : β → Body pureSignature γ}
-    {q rest : Cursor pureSignature} {r : γ}
-    (h : ((b1.bind f).bind g).eval ((b1.bind f).bind g).entry q = Result.ok (r, rest)) :
-    (b1.bind fun x => (f x).bind g).eval (b1.bind fun x => (f x).bind g).entry q = Result.ok (r, rest) := by
-  obtain ⟨y, q1, hab, hc⟩ := body_bind_ok h
-  obtain ⟨x, q0, ha, hb⟩ := body_bind_ok hab
-  rw [Body.bind_eval_ok_iff]
-  show bindCore (b1.eval b1.entry) (fun x => ((f x).bind g).eval ((f x).bind g).entry) q = _
-  unfold bindCore; rw [ha, bind_ok]; change ((f x).bind g).eval ((f x).bind g).entry q0 = _
-  rw [Body.bind_eval_ok_iff]; unfold bindCore; rw [hb, bind_ok]; exact hc
-
 private theorem src_bind_step {α β : Type} {m : Result α} {k : α → Result β}
     {a : α} {r : β} {P : Prop}
     (hm : m = Result.ok a) (hk : k a = Result.ok r ∧ P) :
@@ -531,27 +430,6 @@ private theorem src_bind_step {α β : Type} {m : Result α} {k : α → Result 
 section VSrcTactic
 
 open Lean Meta Elab Tactic
-
-private def srcGetEvalBody? (ty : Expr) : Option Expr := do
-  let (_, lhs, _) ← ty.eq?
-  guard (lhs.isAppOfArity ``Leap.Host.Occurrence.Body.eval 5)
-  pure lhs.getAppArgs[2]!
-
-private def srcGetCaseDiscr? (e : Expr) : MetaM (Option Expr) := do
-  let some fn := e.getAppFn.constName? | return none
-  let args := e.getAppArgs
-  if let some info ← getMatcherInfo? fn then
-    if info.getFirstDiscrPos < args.size then
-      return some args[info.getFirstDiscrPos]!
-  if isCasesOnRecursor (← getEnv) fn then
-    let indName := fn.getPrefix
-    if let some (.inductInfo ind) := (← getEnv).find? indName then
-      let idx := ind.numParams + 1 + ind.numIndices
-      if idx < args.size then return some args[idx]!
-  if let some (.recInfo rec) := (← getEnv).find? fn then
-    let idx := rec.getMajorIdx
-    if idx < args.size then return some args[idx]!
-  return none
 
 private def srcLemmaFor? (fn : Name) : Option Name := do
   let s := fn.toString
@@ -571,7 +449,7 @@ private def vsrcReduceH : TacticM Unit := do
     withMainContext do
       let some hd := (← getLCtx).findFromUserName? `h | pure ()
       let ty ← instantiateMVars hd.type
-      if let some b := srcGetEvalBody? ty then
+      if let some b := Layered.Check.getEvalBody? ty then
         let ctx ← Simp.mkContext (config := { zeta := false, zetaDelta := false, beta := true, iota := true, proj := true })
           (simpTheorems := #[← ({} : SimpTheorems).addConst ``Aeneas.Std.uncurry_apply_pair])
         let (r, _) ← Simp.main b ctx
@@ -579,7 +457,7 @@ private def vsrcReduceH : TacticM Unit := do
           let pf ← match r.proof? with
             | some p => pure p
             | none => mkExpectedTypeHint (← mkEqRefl r.expr) (← mkEq b r.expr)
-          let hNew ← mkAppM ``src_body_eval_congr #[pf, hd.toExpr]
+          let hNew ← mkAppM ``Layered.Check.body_eval_congr #[pf, hd.toExpr]
           let hNewTy ← inferType hNew
           let gl' ← (← getMainGoal).assert `h hNewTy hNew
           let (_, gl') ← gl'.intro1P
@@ -603,7 +481,7 @@ private def vsrcSplitDiscr (e : Expr) : TacticM Bool := withMainContext do
     vsrcReduceH
     evalTactic (← `(tactic| try simp only [Aeneas.Std.uncurry_apply_pair]))
     return true
-  let some discr ← srcGetCaseDiscr? e | return false
+  let some discr ← Layered.Check.getCaseDiscr? e | return false
   let discr ← instantiateMVars discr
   if let .fvar fv := discr then
     let gs ← (← getMainGoal).cases fv
@@ -662,7 +540,7 @@ private def vsrcBindStep (lhs : Expr) : TacticM Unit := do
     return
   if lhs.isAppOfArity ``Leap.Host.Occurrence.Body.bind 5 then
     evalTactic (← `(tactic| (
-      replace h := src_body_eval_bind_assoc h
+      replace h := Layered.Check.body_eval_bind_assoc h
       try simp only [Aeneas.Std.bind_assoc])))
     return
   if lhs.isAppOf ``dite then
@@ -670,8 +548,8 @@ private def vsrcBindStep (lhs : Expr) : TacticM Unit := do
     evalTactic (← `(tactic| (
       by_cases _hc : $condStx <;>
         (first
-        | replace h := src_body_eval_congr (congrFun (congrArg Leap.Host.Occurrence.Body.bind (dite_eq_left _hc)) _) h
-        | replace h := src_body_eval_congr (congrFun (congrArg Leap.Host.Occurrence.Body.bind (dite_eq_right _hc)) _) h) <;>
+        | replace h := Layered.Check.body_eval_congr (congrFun (congrArg Leap.Host.Occurrence.Body.bind (dite_eq_left _hc)) _) h
+        | replace h := Layered.Check.body_eval_congr (congrFun (congrArg Leap.Host.Occurrence.Body.bind (dite_eq_right _hc)) _) h) <;>
         simp only [_hc, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte])))
     return
   if lhs.isAppOf ``ite then
@@ -679,8 +557,8 @@ private def vsrcBindStep (lhs : Expr) : TacticM Unit := do
     evalTactic (← `(tactic| (
       by_cases _hc : $condStx <;>
         (first
-        | replace h := src_body_eval_congr (congrFun (congrArg Leap.Host.Occurrence.Body.bind (ite_eq_left _hc)) _) h
-        | replace h := src_body_eval_congr (congrFun (congrArg Leap.Host.Occurrence.Body.bind (ite_eq_right _hc)) _) h) <;>
+        | replace h := Layered.Check.body_eval_congr (congrFun (congrArg Leap.Host.Occurrence.Body.bind (ite_eq_left _hc)) _) h
+        | replace h := Layered.Check.body_eval_congr (congrFun (congrArg Leap.Host.Occurrence.Body.bind (ite_eq_right _hc)) _) h) <;>
         simp only [_hc, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte])))
     return
   if ← vsrcSplitDiscr lhs then return
@@ -706,7 +584,7 @@ set_option hygiene false in
 private def vsrcOneStep : TacticM Bool := withMainContext do
   let some hd := (← getLCtx).findFromUserName? `h | throwError "vsrcP: no h"
   let ty ← instantiateMVars hd.type
-  let some b := srcGetEvalBody? ty | throwError "vsrcP: h is not Body.eval: {ty}"
+  let some b := Layered.Check.getEvalBody? ty | throwError "vsrcP: h is not Body.eval: {ty}"
   let b ← instantiateMVars b
   if b.isAppOf ``Leap.Host.Occurrence.Body.lift then
     evalTactic (← `(tactic| (
@@ -724,8 +602,8 @@ private def vsrcOneStep : TacticM Bool := withMainContext do
     evalTactic (← `(tactic| (
       by_cases _hc : $condStx <;>
         (first
-        | replace h := src_body_eval_congr (dite_eq_left _hc) h
-        | replace h := src_body_eval_congr (dite_eq_right _hc) h) <;>
+        | replace h := Layered.Check.body_eval_congr (dite_eq_left _hc) h
+        | replace h := Layered.Check.body_eval_congr (dite_eq_right _hc) h) <;>
         simp only [_hc, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte])))
     return false
   if b.isAppOf ``ite then
@@ -733,8 +611,8 @@ private def vsrcOneStep : TacticM Bool := withMainContext do
     evalTactic (← `(tactic| (
       by_cases _hc : $condStx <;>
         (first
-        | replace h := src_body_eval_congr (ite_eq_left _hc) h
-        | replace h := src_body_eval_congr (ite_eq_right _hc) h) <;>
+        | replace h := Layered.Check.body_eval_congr (ite_eq_left _hc) h
+        | replace h := Layered.Check.body_eval_congr (ite_eq_right _hc) h) <;>
         simp only [_hc, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte])))
     return false
   if ← vsrcSplitDiscr b then return false
