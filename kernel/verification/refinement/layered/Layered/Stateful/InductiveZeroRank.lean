@@ -24,7 +24,7 @@ the `fd7185ea7f` extraction (`inductive.rs:2376-2663, 3350-3567`):
   `nested_replace_ctors_terms_frame`, `zero_rank_ordinary_family_spec`,
   `zero_rank_nested_family_spec`;
 - Top-level `check_zero_rank_inner_terms_frame`, `zero_rank_rewind_restores_phys` (using
-  `term.Terms.checkpoint` / `term.Terms.rewind`), and `check_zero_rank_frame`.
+  `term.Terms.checkpoint` / `term.Terms.rewind`), and `check_zero_rank_core_frame`.
 -/
 
 set_option autoImplicit false
@@ -2918,6 +2918,125 @@ theorem TermsMetaKept.trans {a b c : term.Terms}
    h2.levelsLeases.trans h1.levelsLeases, h2.mapLeases.trans h1.mapLeases,
    fun h => h2.hintBasesUnpacked (h1.hintBasesUnpacked h)⟩
 
+private theorem termsMeta_of_backings {t t' : term.Terms}
+    (kept : Layered.Stateful.TermsBackingKept t t') (bases : Layered.Session.TermsFlatBasesKept t t') :
+    TermsMetaKept t t' := by
+  obtain ⟨packed, extra, args, masks, nats, strs, bounds, levels, levelMap⟩ := bases
+  obtain ⟨pL, eL, aL, wL, nL, sL, fL, _, _, _, _, _, _, _, heads, prev, hints, base, vL, _, mL, _, hintKeep⟩ :=
+    kept
+  exact ⟨packed, extra, args, masks, nats, strs, bounds, levels, levelMap, hints, base,
+    pL, eL, aL, wL, nL, sL, fL, heads, prev, vL, mL, hintKeep⟩
+
+private theorem hashMapDefaultEntries {V : Type} {memo : std.collections.hash.map.HashMap U32 V
+    rustc_hash.FxBuildHasher alloc.alloc.Global}
+    (h : std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default U32 V
+      rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault = .ok memo) : memo.contents.entries = [] := by
+  unfold std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default at h
+  obtain ⟨_, _, h⟩ := bind_eq_ok h
+  cases Result.ok_injective h
+  rfl
+
+private theorem unannotated_terms_phys_frame {ck ck' : check.Checker} {ty ty' : U32}
+    (hp : EngineTermsPhysOK ck.en) (hty : ty.val < termLen ck.en.t.scope)
+    (hcall : inductive.unannotated ck ty = .ok (ty', ck')) :
+    EngineTermsPhysOK ck'.en ∧ TermsPrefix ck.en.t ck'.en.t ∧ ck'.en.env = ck.en.env ∧
+    ty'.val < termLen ck'.en.t.scope := by
+  obtain ⟨g, hck, -, -, hloop⟩ := Layered.Check.unannotated_ok hp.terms.store.terms.store hcall
+  subst hck
+  refine ⟨hp, Layered.Check.TermsPrefix.refl _, rfl, ?_⟩
+  obtain ⟨raw, hraw⟩ := hp.terms.store.terms.decodes ty hty
+  obtain ⟨raw', hraw', -⟩ := hloop raw hraw
+  obtain ⟨n, hn⟩ := rawTermDenotes_cell hraw'
+  exact termCell_some_lt hp.terms.store.terms.store.packed hn
+
+private theorem checked_local_terms_phys_frame {ck ck' : check.Checker} {ty : U32}
+    {binder : Option U32} {r : core.result.Result U32 (error_ast.Error error.Diagnostic)}
+    (hp : EngineTermsPhysOK ck.en) (hty : ty.val < termLen ck.en.t.scope)
+    (h : check.Checker.checked_local ck ty binder = .ok (r, ck')) :
+    EngineTermsPhysOK ck'.en ∧ TermsPrefix ck.en.t ck'.en.t ∧ ck'.en.env = ck.en.env ∧
+    (∀ i, r = .Ok i → i.val < termLen ck'.en.t.scope) := by
+  unfold check.Checker.checked_local at h
+  obtain ⟨⟨r0, e⟩, h0, h⟩ := bind_eq_ok h
+  obtain ⟨hp1, pre1⟩ := engine_infer_term_terms_phys_frame hp h0
+  have env1 : e.env = ck.en.env := congrArg NamesKey.env (engine_infer_term_keeps_key h0)
+  cases r0 with
+  | Err _ =>
+    cases Result.ok_injective h
+    exact ⟨hp1, pre1, env1, fun _ eq => by cases eq⟩
+  | Ok _ =>
+    obtain ⟨⟨i, ck1⟩, h1, h⟩ := bind_eq_ok h
+    cases Result.ok_injective h
+    have hle := termLen_le_of_prefix hp.terms.store.terms.store hp1.terms.store.terms.store pre1
+    obtain ⟨hp2, pre2, env2, bound2⟩ :=
+      checker_local_terms_phys_frame (ck := { ck with en := e }) hp1 (Nat.lt_of_lt_of_le hty hle)
+        (val := none) (binder := binder) (fun v hv => by cases hv) h1
+    exact ⟨hp2, pre1.trans pre2, env2.trans env1, fun i' hi' => by cases hi'; exact bound2⟩
+
+private theorem param_locals_loop_terms_phys :
+    ∀ (iter : core.ops.range.Range Usize) (ck : check.Checker) (ty : U32)
+      (params : alloc.vec.Vec U32)
+      (out : core.result.Result (alloc.vec.Vec U32) (error_ast.Error error.Diagnostic) × check.Checker),
+      inductive.param_locals_loop iter ck ty params = .ok out →
+      EngineTermsPhysOK ck.en → ty.val < termLen ck.en.t.scope →
+      (∀ p ∈ params.val, p.val < termLen ck.en.t.scope) →
+      EngineTermsPhysOK out.2.en ∧ TermsPrefix ck.en.t out.2.en.t ∧
+      out.2.en.env = ck.en.env ∧
+      ∀ ps, out.1 = .Ok ps → ∀ p ∈ ps.val, p.val < termLen out.2.en.t.scope := by
+  partial_induct inductive.param_locals_loop
+  intro loop ih iter ck ty params out run phys tyBound paramBounds
+  obtain ⟨⟨next, iter'⟩, _, run⟩ := bind_eq_ok run
+  cases next with
+  | none =>
+    cases Result.ok_injective run
+    exact ⟨phys, Layered.Check.TermsPrefix.refl _, rfl, fun _ eq => by cases eq; exact paramBounds⟩
+  | some _ =>
+    simp only [term.Terms.Insts.CoreOpsDerefDerefStorage.deref, bind_ok] at run
+    obtain ⟨view, read, run⟩ := bind_eq_ok run
+    have spec := view_node_spec read
+    cases view with
+    | Pi a b =>
+      obtain ⟨domainBound, bodyBound⟩ := pi_children_lt phys.terms tyBound spec
+      obtain ⟨⟨a', ck1⟩, stripped, run⟩ := bind_eq_ok run
+      obtain ⟨phys1, pre1, env1, bound1⟩ := unannotated_terms_phys_frame phys domainBound stripped
+      obtain ⟨⟨localResult, ck2⟩, localRun, run⟩ := bind_eq_ok run
+      obtain ⟨phys2, pre2, env2, resultBound⟩ :=
+        checked_local_terms_phys_frame phys1 bound1 localRun
+      have pre12 : TermsPrefix ck.en.t ck2.en.t := pre1.trans pre2
+      have env12 : ck2.en.env = ck.en.env := env2.trans env1
+      cases localResult with
+      | Err e =>
+        cases Result.ok_injective run
+        exact ⟨phys2, pre12, env12, fun _ impossible => by cases impossible⟩
+      | Ok param =>
+        have localBound := resultBound param rfl
+        obtain ⟨params', pushed, run⟩ := bind_eq_ok run
+        obtain ⟨⟨ty', terms⟩, sub, run⟩ := bind_eq_ok run
+        have bodyBound' : b.val < termLen ck2.en.t.scope :=
+          Nat.lt_of_lt_of_le bodyBound
+            (termLen_le_of_prefix phys.terms.store.terms.store phys2.terms.store.terms.store pre12)
+        obtain ⟨hTermsPhys, preSub, -, -, -, -, valueBound⟩ :=
+          terms_subst_storage_frame phys2.terms bodyBound' localBound sub
+        have hpTerms : EngineTermsPhysOK { ck2.en with t := terms } :=
+          phys2.withTerms hTermsPhys preSub
+        have throughPre : TermsPrefix ck.en.t terms := pre12.trans preSub
+        have throughEnv : ({ ck2 with en := { ck2.en with t := terms } }.en.env) = ck.en.env := env12
+        have bounds : ∀ p ∈ params'.val, p.val < termLen terms.scope := by
+          intro p mem
+          rw [vec_push_val_phys pushed, List.mem_append, List.mem_singleton] at mem
+          rcases mem with mem | rfl
+          · exact Nat.lt_of_lt_of_le (paramBounds p mem)
+              (termLen_le_of_prefix phys.terms.store.terms.store hTermsPhys.store.terms.store throughPre)
+          · exact Nat.lt_of_lt_of_le localBound
+              (termLen_le_of_prefix phys2.terms.store.terms.store hTermsPhys.store.terms.store preSub)
+        obtain ⟨finalPhys, finalPre, finalEnv, bound⟩ :=
+          ih iter' { ck2 with en := { ck2.en with t := terms } } ty' params' out run hpTerms
+            valueBound bounds
+        exact ⟨finalPhys, throughPre.trans finalPre, finalEnv.trans throughEnv, bound⟩
+    | _ =>
+      obtain ⟨_, _, run⟩ := bind_eq_ok run
+      cases Result.ok_injective run
+      exact ⟨phys, Layered.Check.TermsPrefix.refl _, rfl, fun _ impossible => by cases impossible⟩
+
 /-- Name-blind `param_locals` frame inside `Nested::new_template` (`check_zero_rank_inner`).
 Runs `Checker::pi`, `Checker::checked_local`, and `Terms::subst` under `EngineTermsPhysOK` with
 zero global `TermNamesIn` premise, preserving `EngineTermsPhysOK`, `TermsPrefix`, and `TermsMetaKept`. -/
@@ -2929,7 +3048,84 @@ theorem zero_rank_param_locals_terms_frame {ck ck' : check.Checker}
     EngineTermsPhysOK ck'.en ∧ TermsPrefix ck.en.t ck'.en.t ∧
     TermsMetaKept ck.en.t ck'.en.t ∧ ck'.en.env = ck.en.env ∧
     (∀ ps, r = .Ok ps → ∀ p ∈ ps.val, p.val < termLen ck'.en.t.scope) := by
-  sorry
+  have original : inductive.param_locals ck ty np = .ok (r, ck') := hcall
+  unfold inductive.param_locals at hcall
+  obtain ⟨hp', pre, env', bound⟩ :=
+    param_locals_loop_terms_phys { start := 0#usize, «end» := np } ck ty
+      (alloc.vec.Vec.new U32) (r, ck') hcall hp hty (by simp [alloc.vec.Vec.new])
+  have backing : TermsBackingKept ck.en.t ck'.en.t := paramLocalsBacking original
+  have bases : Layered.Session.TermsFlatBasesKept ck.en.t ck'.en.t :=
+    (paramLocalsPackedBacking original).1
+  exact ⟨hp', pre, termsMeta_of_backings backing bases, env', bound⟩
+
+/-! ### Helpers for `Nested.new_template` -/
+
+private theorem param_levels_loop_terms_phys :
+    ∀ (iter : core.slice.iter.Iter U32) (u : term.Universes) (acc : alloc.vec.Vec U32)
+      (out : alloc.vec.Vec U32 × term.Universes) (t : term.Terms),
+      term.Universes.param_levels_loop iter u acc = .ok out → t.u = u →
+      TermsPhysOK t →
+      (∀ l ∈ acc.val, l.val < arenaLen t.u.levels) →
+      let t' := { t with u := out.2 }
+      TermsPhysOK t' ∧ TermsPrefix t t' ∧ ∀ l ∈ out.1.val, l.val < arenaLen t'.u.levels := by
+  partial_induct term.Universes.param_levels_loop
+  intro loop ih iter u acc out t call same ht hacc
+  obtain ⟨⟨o, iter'⟩, _, call⟩ := bind_eq_ok call
+  cases o with
+  | none =>
+    cases Result.ok_injective call
+    subst same
+    exact ⟨ht, Layered.Check.TermsPrefix.refl _, hacc⟩
+  | some p =>
+    obtain ⟨⟨l, u'⟩, intern, call⟩ := bind_eq_ok call
+    obtain ⟨acc', hpush, call⟩ := bind_eq_ok call
+    have level : term.Terms.level t (.Param p) = .ok (l, { t with u := u' }) := by
+      unfold term.Terms.level
+      rw [same, intern]
+      simp only [bind_ok]
+      rfl
+    obtain ⟨ht1, pre1, hl, -⟩ := terms_level_terms_frame ht level
+    have hle := (terms_prefix_lens ht ht1 pre1).2
+    obtain ⟨ht2, pre2, hls⟩ := ih iter' u' acc' out { t with u := u' } call rfl ht1
+      (fun l' hl' => by
+        rw [vec_push_val_phys hpush, List.mem_append, List.mem_singleton] at hl'
+        rcases hl' with hl' | rfl
+        · have := hacc l' hl'; exact Nat.lt_of_lt_of_le this hle
+        · exact hl)
+    exact ⟨ht2, pre1.trans pre2, hls⟩
+
+private theorem terms_param_levels_terms_frame {t t' : term.Terms} {ps : Slice U32}
+    {levels : alloc.vec.Vec U32}
+    (ht : TermsPhysOK t)
+    (call : term.Terms.param_levels t ps = .ok (levels, t')) :
+    TermsPhysOK t' ∧ TermsPrefix t t' ∧ ∀ l ∈ levels.val, l.val < arenaLen t'.u.levels := by
+  unfold term.Terms.param_levels at call
+  obtain ⟨⟨out, u⟩, run, call⟩ := bind_eq_ok call
+  cases Result.ok_injective call
+  unfold term.Universes.param_levels at run
+  obtain ⟨iter, hiter, run⟩ := bind_eq_ok run
+  unfold SharedSlice.Insts.CoreIterTraitsCollectIntoIteratorSharedIter.into_iter at hiter
+  cases Result.ok_injective hiter
+  exact param_levels_loop_terms_phys _ _ _ _ t run rfl ht (fun _ hl => by cases hl)
+
+private theorem storeTermsIn_for_context {st st' : nbe.Store} {ctx : synthetic.Context}
+    {sc : scope_backend.Storage} {names : verified_arena.Arena (alloc.sync.Arc Str)}
+    (h : StoreTermsIn st sc)
+    (call : nbe.Store.for_context st ctx = .ok st') :
+    StoreTermsIn st' sc := by
+  obtain ⟨k, base, vs, known, same, reset, kept, cleared, rfl⟩ :=
+    Layered.Nbe.store_for_context_spec call
+  have hbase : StoreTermsIn base sc := by
+    rcases hg : st.generation with _ | g
+    · rw [same (.inl hg)]
+      exact h
+    · by_cases hgc : g = ctx.generation
+      · rw [same (.inr (by rw [hg, hgc]))]
+        exact h
+      · obtain ⟨fresh, hf, rfl⟩ := reset g hg hgc
+        exact (storePhysOK_default (sc := sc) (names := names) hf).termsIn
+  simpa only [StoreTermsIn] using hbase
+
 
 /-- `Nested.new_template`: opens container parameter locals under name-blind `TermsPhysOK` +
 `StoreTermsIn` with `local_names = some U32.MAX`, mutating only `s.t` and `checks`. -/
@@ -2948,16 +3144,119 @@ theorem nested_new_template_terms_frame {s s' : parse.Input} {checks checks' : n
       NestedTermsWF tmpl s'.t ∧
       tmpl.local_names = some core.num.U32.MAX ∧
       tmpl.skip_containers = skip := by
-  sorry
-
-private theorem termsMeta_of_backings {t t' : term.Terms}
-    (kept : Layered.Stateful.TermsBackingKept t t') (bases : Layered.Session.TermsFlatBasesKept t t') :
-    TermsMetaKept t t' := by
-  obtain ⟨packed, extra, args, masks, nats, strs, bounds, levels, levelMap⟩ := bases
-  obtain ⟨pL, eL, aL, wL, nL, sL, fL, _, _, _, _, _, _, _, heads, prev, hints, base, vL, _, mL, _, hintKeep⟩ :=
-    kept
-  exact ⟨packed, extra, args, masks, nats, strs, bounds, levels, levelMap, hints, base,
-    pL, eL, aL, wL, nL, sL, fL, heads, prev, vL, mL, hintKeep⟩
+  unfold inductive.Nested.new_template inductive.Nested.new_inner at hcall
+  obtain ⟨i, hi, hcall⟩ := bind_eq_ok hcall
+  obtain ⟨i1, hi1, hcall⟩ := bind_eq_ok hcall
+  have same := Result.ok_injective (hi1.symm.trans hi)
+  subst i1
+  obtain ⟨ps, hps, hcall⟩ := bind_eq_ok hcall
+  rw [vec_clone_ok (fun _ => rfl)] at hps
+  cases Result.ok_injective hps
+  obtain ⟨⟨levels, t⟩, hlevels, hcall⟩ := bind_eq_ok hcall
+  obtain ⟨i2, hi2, hcall⟩ := bind_eq_ok hcall
+  have same := Result.ok_injective (hi2.symm.trans hi)
+  subst i2
+  obtain ⟨context, hctx, hcall⟩ := bind_eq_ok hcall
+  have contextEq := input_context_eq hctx
+  subst context
+  simp only [lift, alloc.sync.Arc.deref, bind_ok] at hcall
+  obtain ⟨⟨stagedStore, rest⟩, hstage, hcall⟩ := bind_eq_ok hcall
+  obtain ⟨⟨t1, ignoredTake⟩, htake, hcall⟩ := bind_eq_ok hcall
+  cases Layered.Session.mem_take_terms htake
+  obtain ⟨v, hclone, hcall⟩ := bind_eq_ok hcall
+  rw [vec_clone_ok (fun _ => rfl)] at hclone
+  cases Result.ok_injective hclone
+  obtain ⟨ck, hstarted, hcall⟩ := bind_eq_ok hcall
+  obtain ⟨i3, hi3, hcall⟩ := bind_eq_ok hcall
+  have same := Result.ok_injective (hi3.symm.trans hi)
+  subst i3
+  obtain ⟨⟨p, last⟩, hlast, hcall⟩ := bind_eq_ok hcall
+  obtain ⟨savedLocals, hlocals, hcall⟩ := bind_eq_ok hcall
+  unfold nbe.Engine.impl.locals at hlocals
+  cases Result.ok_injective hlocals
+  obtain ⟨locals, hlocal, hcall⟩ := bind_eq_ok hcall
+  obtain ⟨binders, hbind, hcall⟩ := bind_eq_ok hcall
+  rw [vec_clone_ok (fun _ => rfl)] at hbind
+  cases Result.ok_injective hbind
+  simp only [check.Checker.into_parts, nbe.Engine.into_parts, bind_ok] at hcall
+  obtain ⟨levelPhys, preLevels, levelsBound⟩ := terms_param_levels_terms_frame ht hlevels
+  have iMem : i ∈ inds.val := List.mem_of_getElem? (slice_index_usize_val hi)
+  have tyBase : i.d.ty.val < termLen s.t.scope := (hinds i iMem).1
+  have tyT : i.d.ty.val < termLen t.scope :=
+    tyBase.trans_le (termLen_le_of_prefix ht.store.terms.store levelPhys.store.terms.store preLevels)
+  have hstrT : StoreTermsIn checks t.scope :=
+    hstr.mono (termLen_le_of_prefix ht.store.terms.store levelPhys.store.terms.store preLevels)
+  obtain ⟨selected, -, pick, storeShape⟩ := Layered.Check.stage_store_fields hstage
+  have selectedTerms : StoreTermsIn selected t.scope :=
+    storeTermsIn_for_context (names := s.env.names) hstrT pick
+  have stagedTerms : StoreTermsIn stagedStore t.scope := by
+    rw [storeShape]
+    simpa only [StoreTermsIn] using selectedTerms
+  obtain ⟨hpCk, ckT, ckEnv⟩ :=
+    checker_with_safety_terms_phys_ok levelPhys stagedTerms hstarted
+  have hty : i.d.ty.val < termLen ck.en.t.scope := by
+    rw [ckT]; exact tyT
+  obtain ⟨hpLast, preParam, metaParam, envLast, paramBound⟩ :=
+    zero_rank_param_locals_terms_frame hpCk hty hlast
+  have preTLast : TermsPrefix t last.en.t := by
+    simpa only [ckT] using preParam
+  have levelLe := (terms_prefix_lens levelPhys hpLast.terms preTLast).2
+  have preFinal : TermsPrefix s.t last.en.t := preLevels.trans preTLast
+  have metaLevels : TermsMetaKept s.t t :=
+    termsMeta_of_backings (termsParamLevelsBacking hlevels) (termsParamLevelsPackedBacking hlevels)
+  have metaCk : TermsMetaKept t ck.en.t := by
+    rw [ckT]
+    exact TermsMetaKept.refl t
+  have metaFinal : TermsMetaKept s.t last.en.t :=
+    metaLevels.trans (metaCk.trans metaParam)
+  have localsEq : locals.val = last.en.locals.val := by
+    have eq := sliceCloneFromEq (fun _ _ h => by cases Result.ok_injective h; rfl) hlocal
+    simpa only [vec_deref_val] using eq
+  have localsIn : LocalsIn locals last.en.t.scope := by
+    simpa only [LocalsIn, localsEq] using hpLast.locals
+  cases p with
+  | Err e =>
+    cases Result.ok_injective hcall
+    exact ⟨rfl, hpLast.terms, preFinal, metaFinal, hpLast.storeTerms,
+      fun tmpl h => by cases h⟩
+  | Ok args =>
+    obtain ⟨v1, hToVecInds, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨iter, iterRead, hcall⟩ := bind_eq_ok hcall
+    unfold core.slice.Slice.iter at iterRead
+    cases Result.ok_injective iterRead
+    obtain ⟨mapped, mapRun, hcall⟩ := bind_eq_ok hcall
+    simp only [core.iter.traits.iterator.Iterator.map.default] at mapRun
+    cases Result.ok_injective mapRun
+    obtain ⟨formerNames, collected, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨v3, hToVecCtors, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨memo, memoRun, hcall⟩ := bind_eq_ok hcall
+    cases Result.ok_injective hcall
+    have indsEq : v1.val = inds.val :=
+      sliceCloneFromEq (fun _ _ h => cloneIndEq h) hToVecInds
+    have ctorEq : v3.val = ctors.val :=
+      sliceCloneFromEq (fun _ _ h => cloneCtorEq h) hToVecCtors
+    have memoEq : memo.contents.entries = [] := hashMapDefaultEntries memoRun
+    have indsWF : ∀ ind ∈ v1.val, IndHandlesIn last.en.t ind := by
+      intro ind hmem
+      rw [indsEq] at hmem
+      exact declHandlesIn_of_prefix (hinds ind hmem) ht hpLast.terms preFinal
+    have ctorsWF : ∀ c ∈ v3.val, CtorHandlesIn last.en.t c := by
+      intro c hmem
+      rw [ctorEq] at hmem
+      exact declHandlesIn_of_prefix (hctors c hmem) ht hpLast.terms preFinal
+    refine ⟨rfl, hpLast.terms, preFinal, metaFinal, hpLast.storeTerms, ?_⟩
+    intro tmpl same
+    cases same
+    refine ⟨⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩, rfl, rfl⟩
+    · exact localsIn
+    · exact paramBound args rfl
+    · intro l hl
+      exact (levelsBound l hl).trans_le levelLe
+    · exact indsWF
+    · exact ctorsWF
+    · simp [alloc.vec.Vec.new]
+    · simp [alloc.vec.Vec.new]
+    · simp [memoEq]
 
 /-- `Nested.bind` physical frame (name-blind half, `checker_bind_terms_phys_frame`): requires
 `NestedTermsWF nst s.t`, mutates only `s.t`, and preserves `TermsPhysOK`, `TermsPrefix`, and
@@ -3448,15 +3747,6 @@ private theorem copyLevelsGoLoopTerms (e : U32) (cache : CopyGoMemo)
     obtain ⟨acc1, push, run⟩ := bind_eq_ok run
     obtain ⟨phys2, pre2, meta2⟩ := ih it1 t1 copy1 acc1 out run phys1
     exact ⟨phys2, pre1.trans pre2, meta1.trans meta2⟩
-
-private theorem hashMapDefaultEntries {V : Type} {memo : std.collections.hash.map.HashMap U32 V
-    rustc_hash.FxBuildHasher alloc.alloc.Global}
-    (h : std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default U32 V
-      rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault = .ok memo) : memo.contents.entries = [] := by
-  unfold std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default at h
-  obtain ⟨_, _, h⟩ := bind_eq_ok h
-  cases Result.ok_injective h
-  rfl
 
 private theorem copyLevelsFinishTerms {t' : term.Terms} {e : U32} {n : expr_ast.Node}
     {lc : inductive.LevelCopy} {memo : CopyGoMemo} {out : CopyGoOut}
@@ -5193,11 +5483,1313 @@ structure ZeroRankTemplateWitness (nst : inductive.Nested) (s : parse.Input)
     entry.2.1.val = (tmpl.ctors.val.filter (fun c => c.induct == t_aux)).map (fun c => c.d.ty) ∧
     entry.2.2.val = nst.ctors.val.filter (fun c => c.induct == b_aux)
 
+section ZeroRankNestedFamily
+
+private theorem sliceIter_next_cases {α : Type} {it it' : core.slice.iter.Iter α} {o : Option α}
+    (h : core.slice.iter.IteratorSliceIter.next it = .ok (o, it')) :
+    (o = none ∧ sliceRest it = []) ∨
+    (∃ x, o = some x ∧ sliceRest it = x :: sliceRest it') := by
+  obtain ⟨hhead, htail⟩ := slice_next_rest h
+  cases ho : o with
+  | none =>
+    left; refine ⟨rfl, ?_⟩
+    cases hs : sliceRest it with
+    | nil => rfl
+    | cons a tl => rw [hs, ho] at hhead; cases hhead
+  | some x =>
+    right; refine ⟨x, rfl, ?_⟩
+    cases hs : sliceRest it with
+    | nil => rw [hs, ho] at hhead; cases hhead
+    | cons a tl =>
+      rw [hs, ho] at hhead
+      cases Option.some.inj hhead
+      rw [hs] at htail
+      simpa using congrArg (List.cons x) htail.symm
+
+private def TemplateMapOK (envNames : verified_arena.Arena (alloc.sync.Arc Str))
+    (skip : alloc.vec.Vec U32) (nst : inductive.Nested) : Prop :=
+  nst.skip_containers = skip ∧
+  ∃ next, nst.local_names = some next ∧
+    (∀ p ∈ nst.mapping.val,
+      (arenaLen envNames ≤ Usize.max → arenaLen envNames ≤ p.1.val) ∧ next.val < p.1.val) ∧
+    (nst.mapping.val.map Prod.fst).Nodup
+
+private theorem templateMapOK_of_fresh_err {envNames : verified_arena.Arena (alloc.sync.Arc Str)}
+    {skip : alloc.vec.Vec U32} {nst nst' : inductive.Nested} {i : Usize}
+    {e : error_ast.Error error.Diagnostic}
+    (hok : TemplateMapOK envNames skip nst)
+    (hcall : inductive.Nested.fresh_local_name nst i = .ok (.Err e, nst')) :
+    TemplateMapOK envNames skip nst' := by
+  obtain ⟨hskip, next, hloc, hmem, hnd⟩ := hok
+  unfold inductive.Nested.fresh_local_name core.option.Option.as_mut at hcall
+  simp only [hloc, bind_ok] at hcall
+  change (if next = 0#u32 then _ else _) = Result.ok (core.result.Result.Err e, nst') at hcall
+  split at hcall
+  · obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨_, h2⟩ := Prod.mk.inj (Result.ok_injective hcall)
+    rw [← h2]; exact ⟨hskip, next, rfl, hmem, hnd⟩
+  · obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+    split at hcall
+    · obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+      obtain ⟨_, h2⟩ := Prod.mk.inj (Result.ok_injective hcall)
+      rw [← h2]; exact ⟨hskip, next, rfl, hmem, hnd⟩
+    · obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+      cases (Prod.mk.inj (Result.ok_injective hcall)).1
+
+private theorem templateMapOK_add_auxiliary_ctor
+    {nst nst' : inductive.Nested} {s s' : parse.Input}
+    {j aux cn : U32} {idx : Usize} {us params : Slice U32}
+    {r : core.result.Result U32 (error_ast.Error error.Diagnostic)}
+    {skip : alloc.vec.Vec U32}
+    (hok : TemplateMapOK s.env.names skip nst)
+    (hcall : inductive.Nested.add_auxiliary_ctor nst s j aux idx cn us params = .ok (r, nst', s')) :
+    s'.env = s.env ∧ TemplateMapOK s.env.names skip nst' := by
+  obtain ⟨hskip, next, hloc, hmem, hnd⟩ := hok
+  unfold inductive.Nested.add_auxiliary_ctor at hcall
+  obtain ⟨row, _, hcall⟩ := bind_eq_ok hcall
+  cases row with
+  | Err _ =>
+    obtain ⟨_, h2⟩ := Prod.mk.inj (Result.ok_injective hcall)
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj h2
+    exact ⟨rfl, hskip, next, hloc, hmem, hnd⟩
+  | Ok _ =>
+    obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨len, _, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨⟨r1, self1⟩, hfresh, hcall⟩ := bind_eq_ok hcall
+    cases r1 with
+    | Err e =>
+      obtain ⟨_, h2⟩ := Prod.mk.inj (Result.ok_injective hcall)
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj h2
+      exact ⟨rfl, templateMapOK_of_fresh_err ⟨hskip, next, hloc, hmem, hnd⟩ hfresh⟩
+    | Ok val1 =>
+      obtain ⟨hself1, _, hsome⟩ := nested_fresh_local_name_spec hfresh
+      obtain ⟨rfl, hnz, _, next', hloc1, hnext'⟩ := hsome next hloc
+      obtain ⟨sSum, hsSum, hcall⟩ := bind_eq_ok hcall
+      cases Result.ok_injective hsSum
+      have hok1 : TemplateMapOK s.env.names skip self1 := by
+        refine ⟨by rw [hself1]; exact hskip, next', hloc1, ?_, by rw [hself1]; exact hnd⟩
+        intro p hp
+        rw [hself1] at hp
+        obtain ⟨h1, h2⟩ := hmem p hp
+        exact ⟨h1, by omega⟩
+      obtain ⟨⟨r2, t1⟩, _, hcall⟩ := bind_eq_ok hcall
+      cases r2 with
+      | Err _ =>
+        obtain ⟨_, h2⟩ := Prod.mk.inj (Result.ok_injective hcall)
+        obtain ⟨rfl, rfl⟩ := Prod.mk.inj h2
+        exact ⟨rfl, hok1⟩
+      | Ok _ =>
+        obtain ⟨⟨r3, input1⟩, hinst, hcall⟩ := bind_eq_ok hcall
+        have hinstEnv : input1.env = s.env := by
+          simpa using by rw [nestedInstantiateFields hinst]
+        cases r3 with
+        | Err _ =>
+          obtain ⟨_, h2⟩ := Prod.mk.inj (Result.ok_injective hcall)
+          obtain ⟨rfl, rfl⟩ := Prod.mk.inj h2
+          exact ⟨hinstEnv, hok1⟩
+        | Ok _ =>
+          obtain ⟨⟨_, input2⟩, hbind, hcall⟩ := bind_eq_ok hcall
+          have hbindEnv : input2.env = input1.env := by rw [nestedBindFields hbind]
+          obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+          split at hcall
+          · obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+            obtain ⟨_, h2⟩ := Prod.mk.inj (Result.ok_injective hcall)
+            obtain ⟨rfl, rfl⟩ := Prod.mk.inj h2
+            exact ⟨hbindEnv.trans hinstEnv, hok1⟩
+          · iterate 4 obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+            obtain ⟨_, h2⟩ := Prod.mk.inj (Result.ok_injective hcall)
+            obtain ⟨rfl, rfl⟩ := Prod.mk.inj h2
+            exact ⟨hbindEnv.trans hinstEnv, hok1⟩
+
+private abbrev addAuxLoopOutEnv
+    (out : _root_.Sum (inductive.Nested × parse.Input × alloc.vec.Vec U32)
+      (core.result.Result U32 (error_ast.Error error.Diagnostic) × inductive.Nested × parse.Input)) :
+    inductive.Nested × parse.Input :=
+  match out with | .inl (n, inp, _) => (n, inp) | .inr (_, n, inp) => (n, inp)
+
+private theorem templateMapOK_add_auxiliary_loop (us params : Slice U32) (j aux : U32)
+    (skip : alloc.vec.Vec U32) :
+    ∀ it nst s acc out,
+      inductive.Nested.add_auxiliary_loop us params it nst s j aux acc = .ok out →
+      TemplateMapOK s.env.names skip nst →
+      (addAuxLoopOutEnv out).2.env = s.env ∧ TemplateMapOK s.env.names skip (addAuxLoopOutEnv out).1 := by
+  partial_induct inductive.Nested.add_auxiliary_loop
+  intro loop ih it nst s acc out hcall hok
+  obtain ⟨⟨step, it1⟩, _, hcall⟩ := bind_eq_ok hcall
+  cases step with
+  | none =>
+    cases Result.ok_injective hcall
+    exact ⟨rfl, hok⟩
+  | some p =>
+    obtain ⟨idx, cn⟩ := p
+    obtain ⟨⟨r1, nst1, s1⟩, hctor, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨hs1Env, hok1⟩ := templateMapOK_add_auxiliary_ctor hok hctor
+    cases r1 with
+    | Err _ =>
+      cases Result.ok_injective hcall
+      exact ⟨hs1Env, hok1⟩
+    | Ok _ =>
+      obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+      obtain ⟨he, hm⟩ := ih _ _ _ _ _ hcall (by rwa [hs1Env])
+      exact ⟨he.trans hs1Env, by rwa [hs1Env] at hm⟩
+
+private theorem templateMapOK_add_auxiliary
+    {nst nst' : inductive.Nested} {s s' : parse.Input}
+    {j : U32} {us params : Slice U32}
+    {r : core.result.Result U32 (error_ast.Error error.Diagnostic)}
+    {skip : alloc.vec.Vec U32}
+    (hok : TemplateMapOK s.env.names skip nst)
+    (hcall : inductive.Nested.add_auxiliary nst s j us params = .ok (r, nst', s')) :
+    s'.env = s.env ∧ TemplateMapOK s.env.names skip nst' := by
+  obtain ⟨hskip, next, hloc, hmem, hnd⟩ := hok
+  unfold inductive.Nested.add_auxiliary at hcall
+  obtain ⟨row, _, hcall⟩ := bind_eq_ok hcall
+  cases row with
+  | Err _ =>
+    obtain ⟨_, h2⟩ := Prod.mk.inj (Result.ok_injective hcall)
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj h2
+    exact ⟨rfl, hskip, next, hloc, hmem, hnd⟩
+  | Ok _ =>
+    obtain ⟨jd, _, hcall⟩ := bind_eq_ok hcall
+    cases hkind : jd.kind <;> rw [hkind] at hcall
+    all_goals try (
+      obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+      obtain ⟨_, h2⟩ := Prod.mk.inj (Result.ok_injective hcall)
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj h2
+      exact ⟨rfl, hskip, next, hloc, hmem, hnd⟩)
+    case Inductive _ _ cs _ _ _ _ _ _ =>
+      obtain ⟨⟨r1, self1, input1⟩, haux, hcall⟩ := bind_eq_ok hcall
+      unfold inductive.Nested.auxiliary_name at haux
+      obtain ⟨namesA, hnamesA, haux⟩ := bind_eq_ok haux
+      simp only [env.Environment.impl.names] at hnamesA
+      cases Result.ok_injective hnamesA
+      obtain ⟨lenU, hlenU, haux⟩ := bind_eq_ok haux
+      obtain ⟨⟨rf, selfF⟩, hfresh, haux⟩ := bind_eq_ok haux
+      cases rf with
+      | Err e =>
+        obtain ⟨hr1Eq, h2⟩ := Prod.mk.inj (Result.ok_injective haux)
+        obtain ⟨rfl, rfl⟩ := Prod.mk.inj h2
+        cases hr1Eq
+        obtain ⟨_, h2'⟩ := Prod.mk.inj (Result.ok_injective hcall)
+        obtain ⟨rfl, rfl⟩ := Prod.mk.inj h2'
+        exact ⟨rfl, templateMapOK_of_fresh_err ⟨hskip, next, hloc, hmem, hnd⟩ hfresh⟩
+      | Ok oval =>
+        obtain ⟨hselfF, _, hsome⟩ := nested_fresh_local_name_spec hfresh
+        obtain ⟨rfl, hnz, hlenLe, next', hloc1, hnext'⟩ := hsome next hloc
+        obtain ⟨hr1Eq, h2⟩ := Prod.mk.inj (Result.ok_injective haux)
+        obtain ⟨rfl, rfl⟩ := Prod.mk.inj h2
+        cases hr1Eq
+        iterate 2 obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+        obtain ⟨vMap, hpushMap, hcall⟩ := bind_eq_ok hcall
+        have hvMapVal := Layered.Check.vec_push_val hpushMap
+        have hokMap : TemplateMapOK s.env.names skip { selfF with mapping := vMap } := by
+          refine ⟨by rw [hselfF]; exact hskip, next', hloc1, ?_, ?_⟩
+          · intro p hp
+            rw [hvMapVal, List.mem_append, List.mem_singleton] at hp
+            rcases hp with old | rfl
+            · rw [hselfF] at old
+              obtain ⟨h1, h2⟩ := hmem p old
+              exact ⟨h1, by omega⟩
+            · dsimp only
+              refine ⟨fun hbd => ?_, ?_⟩
+              · have hlv := arena_len_of_bounded hbd hlenU
+                omega
+              · have hpos : 0 < next.val := by
+                  have : next.val ≠ 0 := fun h0 => hnz (UScalar.eq_of_val_eq h0)
+                  omega
+                omega
+          · rw [hvMapVal, List.map_append, List.map_singleton, List.nodup_append]
+            refine ⟨by rw [hselfF]; exact hnd, List.nodup_singleton _, ?_⟩
+            intro a ha b hb heq
+            rw [List.mem_singleton] at hb; subst b; subst a
+            obtain ⟨p, hp, hpeq⟩ := List.mem_map.mp ha
+            rw [hselfF] at hp
+            have hlt := (hmem p hp).2
+            dsimp only at hpeq
+            rw [← hpeq] at hlt
+            omega
+        obtain ⟨⟨r2, t2⟩, _, hcall⟩ := bind_eq_ok hcall
+        cases r2 with
+        | Err _ =>
+          obtain ⟨_, h2⟩ := Prod.mk.inj (Result.ok_injective hcall)
+          obtain ⟨rfl, rfl⟩ := Prod.mk.inj h2
+          exact ⟨rfl, hokMap⟩
+        | Ok _ =>
+          obtain ⟨⟨r3, input2⟩, hinst, hcall⟩ := bind_eq_ok hcall
+          have hinstEnv : input2.env = s.env := by
+            simpa using by rw [nestedInstantiateFields hinst]
+          cases r3 with
+          | Err _ =>
+            obtain ⟨_, h2⟩ := Prod.mk.inj (Result.ok_injective hcall)
+            obtain ⟨rfl, rfl⟩ := Prod.mk.inj h2
+            exact ⟨hinstEnv, hokMap⟩
+          | Ok _ =>
+            obtain ⟨⟨_, input3⟩, hbind, hcall⟩ := bind_eq_ok hcall
+            have hbindEnv : input3.env = input2.env := by rw [nestedBindFields hbind]
+            have hin3Env : input3.env = s.env := hbindEnv.trans hinstEnv
+            iterate 2 obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+            obtain ⟨s2, hs2, hcall⟩ := bind_eq_ok hcall
+            obtain ⟨hs2Env, hok2⟩ := templateMapOK_add_auxiliary_loop us params j next skip _ _ _ _ _ hs2
+              (by rwa [hin3Env])
+            cases s2 with
+            | inr p =>
+              obtain ⟨_, h2⟩ := Prod.mk.inj (Result.ok_injective hcall)
+              obtain ⟨rfl, rfl⟩ := Prod.mk.inj h2
+              exact ⟨hs2Env.trans hin3Env, by rwa [hin3Env] at hok2⟩
+            | inl t3 =>
+              obtain ⟨self2, input4, auxctors⟩ := t3
+              iterate 3 obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+              obtain ⟨_, h2⟩ := Prod.mk.inj (Result.ok_injective hcall)
+              obtain ⟨rfl, rfl⟩ := Prod.mk.inj h2
+              exact ⟨hs2Env.trans hin3Env, by rwa [hin3Env] at hok2⟩
+
+private abbrev RepMapOKProp
+    (f : inductive.Nested → parse.Input → U32 →
+      Result (core.result.Result U32 (error_ast.Error error.Diagnostic) × inductive.Nested × parse.Input)) : Prop :=
+  ∀ nst s e out skip, f nst s e = .ok out →
+    TemplateMapOK s.env.names skip nst →
+    out.2.2.env = s.env ∧ TemplateMapOK s.env.names skip out.2.1
+
+private theorem templateMapOK_replace_uncached_loop (skip : alloc.vec.Vec U32)
+    (e f n : U32) (empty : Bool) (np : Usize) (f1 n1 : U32) (empty1 : Bool) (np1 : Usize)
+    (args : small_args.Arguments) (d : alloc.sync.Arc env.Decl) (all : alloc.vec.Vec U32)
+    (i : U32) (v : alloc.vec.Vec U32) (i1 : U32) (i2 i3 : Usize) (v1 : alloc.vec.Vec U32)
+    (b b1 : Bool) (i4 : Usize) (i5 i6 : U32) (b2 b3 : Bool) (o : Option (alloc.sync.Arc env.Identity))
+    (us : smallvec.SmallVec (Std.Array U32 4#usize) U32) (nested : U32) :
+    ∀ (nst : inductive.Nested) (s : parse.Input) (res : Option U32) (atIdx : Usize) out,
+      inductive.Nested.replace_uncached_loop nst s e f n empty np f1 n1 empty1 np1 args d all
+        i v i1 i2 i3 v1 b b1 i4 i5 i6 b2 b3 o us nested res atIdx = .ok out →
+      TemplateMapOK s.env.names skip nst →
+      out.2.2.env = s.env ∧ TemplateMapOK s.env.names skip out.2.1 := by
+  partial_induct inductive.Nested.replace_uncached_loop
+  intro loop ih nst s res atIdx out hcall hok
+  obtain ⟨sSum, hsSum, hcall⟩ := bind_eq_ok hcall
+  dsimp only at hsSum
+  split at hsSum
+  · iterate 4 obtain ⟨_, _, hsSum⟩ := bind_eq_ok hsSum
+    obtain ⟨⟨r, self1, input1⟩, hadd, hsSum⟩ := bind_eq_ok hsSum
+    obtain ⟨he1, hok1⟩ := templateMapOK_add_auxiliary hok hadd
+    cases r with
+    | Err _ =>
+      cases Result.ok_injective hsSum
+      cases Result.ok_injective hcall
+      exact ⟨he1, hok1⟩
+    | Ok _ =>
+      obtain ⟨tMid, hres, hsSum⟩ := bind_eq_ok hsSum
+      rcases tMid with ⟨self2, input2, res1⟩
+      have hmid : self2 = self1 ∧ input2.env = input1.env := by
+        split at hres
+        · iterate 5 obtain ⟨_, _, hres⟩ := bind_eq_ok hres
+          obtain ⟨rfl, h2⟩ := Prod.mk.inj (Result.ok_injective hres)
+          obtain ⟨rfl, _⟩ := Prod.mk.inj h2
+          exact ⟨rfl, rfl⟩
+        · obtain ⟨rfl, h2⟩ := Prod.mk.inj (Result.ok_injective hres)
+          obtain ⟨rfl, _⟩ := Prod.mk.inj h2
+          exact ⟨rfl, rfl⟩
+      obtain ⟨hselfEq, he2⟩ := hmid
+      obtain ⟨at1, _, hsSum⟩ := bind_eq_ok hsSum
+      cases Result.ok_injective hsSum
+      have he12 : input2.env = s.env := he2.trans he1
+      obtain ⟨he3, hok3⟩ := ih self2 input2 res1 at1 out hcall (by rw [hselfEq, he12]; exact hok1)
+      exact ⟨he3.trans he12, by rwa [he12] at hok3⟩
+  · obtain ⟨r, _, hsSum⟩ := bind_eq_ok hsSum
+    cases Result.ok_injective hsSum
+    cases Result.ok_injective hcall
+    exact ⟨rfl, hok⟩
+
+private theorem templateMapOK_replace_binary
+    {replace : inductive.Nested → parse.Input → U32 →
+      Result (core.result.Result U32 (error_ast.Error error.Diagnostic) × inductive.Nested × parse.Input)}
+    (ih : RepMapOKProp replace) (mk : U32 → U32 → expr_ast.Node)
+    {nst : inductive.Nested} {s : parse.Input} {a b : U32} {out} {skip : alloc.vec.Vec U32}
+    (hok : TemplateMapOK s.env.names skip nst)
+    (run : (do
+      let (r, self1, input1) ← replace nst s a
+      match r with
+      | core.result.Result.Ok val =>
+        let (r1, self2, input2) ← replace self1 input1 b
+        match r1 with
+        | core.result.Result.Ok val1 =>
+          let (i, t) ← term.Terms.node input2.t (mk val val1)
+          Result.ok (core.result.Result.Ok i, self2, { input2 with t })
+        | core.result.Result.Err _ => Result.ok (r1, self2, input2)
+      | core.result.Result.Err _ => Result.ok (r, self1, input1)) = .ok out) :
+    out.2.2.env = s.env ∧ TemplateMapOK s.env.names skip out.2.1 := by
+  obtain ⟨⟨r1, n1, s1⟩, h1, run⟩ := bind_eq_ok run
+  obtain ⟨he1, hm1⟩ := ih nst s a (r1, n1, s1) skip h1 hok
+  cases r1 with
+  | Err _ => cases Result.ok_injective run; exact ⟨he1, hm1⟩
+  | Ok _ =>
+    obtain ⟨⟨r2, n2, s2⟩, h2, run⟩ := bind_eq_ok run
+    obtain ⟨he2, hm2⟩ := ih n1 s1 b (r2, n2, s2) skip h2 (by rwa [he1])
+    cases r2 with
+    | Err _ => cases Result.ok_injective run; exact ⟨he2.trans he1, by rwa [he1] at hm2⟩
+    | Ok _ =>
+      obtain ⟨⟨_, _⟩, _, run⟩ := bind_eq_ok run
+      cases Result.ok_injective run
+      exact ⟨he2.trans he1, by rwa [he1] at hm2⟩
+
+private theorem templateMapOK_replace_uncached :
+    RepMapOKProp inductive.Nested.replace_uncached := by
+  refine inductive.Nested.replace_uncached.fixpoint_induct RepMapOKProp RepMapOKProp
+    (by unfold RepMapOKProp; admissible_call_eq_ok)
+    (by unfold RepMapOKProp; admissible_call_eq_ok) ?_ ?_
+  · intro uncached ih nst s e out skip hcall hok
+    obtain ⟨o, _, hcall⟩ := bind_eq_ok hcall
+    cases o with
+    | some _ =>
+      cases Result.ok_injective hcall
+      exact ⟨rfl, hok⟩
+    | none =>
+      obtain ⟨⟨r1, nst1, s1⟩, hu, hcall⟩ := bind_eq_ok hcall
+      obtain ⟨hs1Env, hok1⟩ := ih nst s e (r1, nst1, s1) skip hu hok
+      cases r1 with
+      | Err _ =>
+        cases Result.ok_injective hcall
+        exact ⟨hs1Env, hok1⟩
+      | Ok _ =>
+        obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+        cases Result.ok_injective hcall
+        exact ⟨hs1Env, hok1⟩
+  · intro replace ih nst s e out skip hcall hok
+    obtain ⟨hit, _, hcall⟩ := bind_eq_ok hcall
+    cases hit with
+    | none =>
+      obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+      obtain ⟨nv, _, hcall⟩ := bind_eq_ok hcall
+      cases nv with
+      | App a b => exact templateMapOK_replace_binary ih expr_ast.Node.App hok hcall
+      | Lam a b => exact templateMapOK_replace_binary ih expr_ast.Node.Lam hok hcall
+      | Pi a b => exact templateMapOK_replace_binary ih expr_ast.Node.Pi hok hcall
+      | Let a b c =>
+        obtain ⟨⟨r1, n1, s1⟩, h1, hcall⟩ := bind_eq_ok hcall
+        obtain ⟨he1, hm1⟩ := ih nst s a (r1, n1, s1) skip h1 hok
+        cases r1 with
+        | Err _ => cases Result.ok_injective hcall; exact ⟨he1, hm1⟩
+        | Ok _ =>
+          obtain ⟨⟨r2, n2, s2⟩, h2, hcall⟩ := bind_eq_ok hcall
+          obtain ⟨he2, hm2⟩ := ih n1 s1 b (r2, n2, s2) skip h2 (by rwa [he1])
+          cases r2 with
+          | Err _ => cases Result.ok_injective hcall; exact ⟨he2.trans he1, by rwa [he1] at hm2⟩
+          | Ok _ =>
+            obtain ⟨⟨r3, n3, s3⟩, h3, hcall⟩ := bind_eq_ok hcall
+            obtain ⟨he3, hm3⟩ := ih n2 s2 c (r3, n3, s3) skip h3 (by rwa [he2])
+            cases r3 with
+            | Err _ =>
+              cases Result.ok_injective hcall
+              exact ⟨he3.trans (he2.trans he1), by rwa [he2, he1] at hm3⟩
+            | Ok _ =>
+              obtain ⟨⟨_, _⟩, _, hcall⟩ := bind_eq_ok hcall
+              cases Result.ok_injective hcall
+              exact ⟨he3.trans (he2.trans he1), by rwa [he2, he1] at hm3⟩
+      | Proj n1 i a =>
+        obtain ⟨⟨r1, n1', s1⟩, h1, hcall⟩ := bind_eq_ok hcall
+        obtain ⟨he1, hm1⟩ := ih nst s a (r1, n1', s1) skip h1 hok
+        cases r1 with
+        | Err _ => cases Result.ok_injective hcall; exact ⟨he1, hm1⟩
+        | Ok _ =>
+          obtain ⟨⟨_, _⟩, _, hcall⟩ := bind_eq_ok hcall
+          cases Result.ok_injective hcall
+          exact ⟨he1, hm1⟩
+      | _ =>
+        iterate 3 obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+        cases Result.ok_injective hcall
+        exact ⟨rfl, hok⟩
+    | some hit =>
+      obtain ⟨fHit, nHit, emptyHit, dHit, npHit, argsHit⟩ := hit
+      simp only [lift, alloc.sync.Arc.clone, alloc.sync.Arc.deref, bind_ok, Aeneas.Std.uncurry_apply_pair] at hcall
+      cases hdk : dHit.kind <;> simp only [hdk] at hcall
+      all_goals try exact (vis_not_ok hcall).elim
+      case Inductive =>
+        iterate 3 obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+        obtain ⟨⟨b2, _⟩, _, hcall⟩ := bind_eq_ok hcall
+        by_cases short : b2 = true
+        · simp only [short] at hcall
+          iterate 7 obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+          cases Result.ok_injective hcall
+          exact ⟨rfl, hok⟩
+        · simp only [short] at hcall
+          iterate 5 obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+          obtain ⟨⟨cached, _⟩, _, hcall⟩ := bind_eq_ok hcall
+          cases cached with
+          | none =>
+            obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+            have hloop := templateMapOK_replace_uncached_loop skip _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hcall hok
+            exact hloop
+          | some _ =>
+            iterate 5 obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+            cases Result.ok_injective hcall
+            exact ⟨rfl, hok⟩
+
+private theorem templateMapOK_replace_ctors {nst nst' : inductive.Nested} {s s' : parse.Input}
+    {r : core.result.Result Unit (error_ast.Error error.Diagnostic)} {skip : alloc.vec.Vec U32}
+    (hok : TemplateMapOK s.env.names skip nst)
+    (hcall : inductive.Nested.replace_ctors nst s = .ok (r, nst', s')) :
+    TemplateMapOK s.env.names skip nst' := by
+  have hrep : RepMapOKProp inductive.Nested.replace := by
+    intro n i e out sk hc ho
+    rw [inductive.Nested.replace.eq_def] at hc
+    obtain ⟨o, _, hc⟩ := bind_eq_ok hc
+    cases o with
+    | some _ => cases Result.ok_injective hc; exact ⟨rfl, ho⟩
+    | none =>
+      obtain ⟨⟨r1, n1, s1⟩, hu, hc⟩ := bind_eq_ok hc
+      obtain ⟨he, hm⟩ := templateMapOK_replace_uncached n i e (r1, n1, s1) sk hu ho
+      cases r1 with
+      | Err _ => cases Result.ok_injective hc; exact ⟨he, hm⟩
+      | Ok _ => obtain ⟨_, _, hc⟩ := bind_eq_ok hc; cases Result.ok_injective hc; exact ⟨he, hm⟩
+  have hloop : ∀ (n : inductive.Nested) (inp : parse.Input) (idx : Usize) out,
+      inductive.Nested.replace_ctors_loop n inp idx = .ok out →
+      TemplateMapOK inp.env.names skip n →
+      out.2.2.env = inp.env ∧ TemplateMapOK inp.env.names skip out.2.1 := by
+    partial_induct inductive.Nested.replace_ctors_loop
+    intro loop ih n inp idx out hc ho
+    dsimp only at hc
+    split at hc
+    · iterate 3 obtain ⟨_, _, hc⟩ := bind_eq_ok hc
+      split at hc
+      · obtain ⟨_, _, hc⟩ := bind_eq_ok hc; cases Result.ok_injective hc; exact ⟨rfl, ho⟩
+      · obtain ⟨⟨r1, inp1⟩, hinst, hc⟩ := bind_eq_ok hc
+        have hinstEnv : inp1.env = inp.env := by rw [nestedInstantiateFields hinst]
+        cases r1 with
+        | Err _ => cases Result.ok_injective hc; exact ⟨hinstEnv, ho⟩
+        | Ok _ =>
+          obtain ⟨⟨r2, n1, inp2⟩, hr2, hc⟩ := bind_eq_ok hc
+          obtain ⟨he2, hm2⟩ := hrep n inp1 _ (r2, n1, inp2) skip hr2 (by rwa [hinstEnv])
+          cases r2 with
+          | Err _ => cases Result.ok_injective hc; exact ⟨he2.trans hinstEnv, by rwa [hinstEnv] at hm2⟩
+          | Ok _ =>
+            obtain ⟨⟨_, inp3⟩, hbind, hc⟩ := bind_eq_ok hc
+            have hbindEnv : inp3.env = inp2.env := by rw [nestedBindFields hbind]
+            iterate 2 obtain ⟨_, _, hc⟩ := bind_eq_ok hc
+            have he3 : inp3.env = inp.env := hbindEnv.trans (he2.trans hinstEnv)
+            have hm3 : TemplateMapOK inp3.env.names skip n1 := by
+              rw [he3, ← hinstEnv]; exact hm2
+            obtain ⟨heR, hmR⟩ := ih _ _ _ _ hc hm3
+            exact ⟨heR.trans he3, by rwa [he3] at hmR⟩
+    · cases Result.ok_injective hc; exact ⟨rfl, ho⟩
+  unfold inductive.Nested.replace_ctors at hcall
+  exact (hloop nst s 0#usize (r, nst', s') hcall hok).2
+
+private theorem nested_new_template_mapping_empty {s s' : parse.Input} {checks checks' : nbe.Store}
+    {inds : Slice inductive.Ind} {ctors : Slice inductive.Ctor} {skip : alloc.vec.Vec U32}
+    {tmpl : inductive.Nested}
+    (hcall : inductive.Nested.new_template s checks inds ctors skip = .ok (.Ok tmpl, s', checks')) :
+    tmpl.mapping.val = [] := by
+  unfold inductive.Nested.new_template inductive.Nested.new_inner at hcall
+  unwind hcall
+  all_goals (have h1 := (Prod.mk.inj (Result.ok_injective hcall)).1; cases h1)
+  rfl
+
+private theorem zr_primary_family_loop
+    (k_all g_auxs : Slice U32) (self tmpl : inductive.Nested) (t : term.Terms)
+    (hself : NestedTermsWF self t) (htmpl : NestedTermsWF tmpl t) :
+    ∀ (it : core.ops.range.Range Usize) (acc out : alloc.vec.Vec FamilyEntry),
+      inductive.Nested.zero_rank_nested_family_loop0_loop0_loop0 k_all g_auxs it self tmpl acc = .ok out →
+      acc.val.length = it.start.val → it.start.val ≤ it.«end».val →
+      ZeroRankFamilyHandlesIn t acc.val →
+      (∀ (pos : Nat) j b_aux entry, k_all.val[pos]? = some j → g_auxs.val[pos]? = some b_aux →
+        acc.val[pos]? = some entry →
+        entry.1 = tmpl.np ∧
+        entry.2.1.val = (tmpl.ctors.val.filter (fun c => c.induct == j)).map (·.d.ty) ∧
+        entry.2.2.val = self.ctors.val.filter (fun c => c.induct == b_aux)) →
+      out.val.length = it.«end».val ∧
+      ZeroRankFamilyHandlesIn t out.val ∧
+      (∀ (pos : Nat) j b_aux entry, k_all.val[pos]? = some j → g_auxs.val[pos]? = some b_aux →
+        out.val[pos]? = some entry →
+        entry.1 = tmpl.np ∧
+        entry.2.1.val = (tmpl.ctors.val.filter (fun c => c.induct == j)).map (·.d.ty) ∧
+        entry.2.2.val = self.ctors.val.filter (fun c => c.induct == b_aux)) := by
+  partial_induct inductive.Nested.zero_rank_nested_family_loop0_loop0_loop0
+  intro loop ih it acc out hcall hlen hle hwf hinv
+  obtain ⟨⟨o, it1⟩, hnext, hcall⟩ := bind_eq_ok hcall
+  rcases Layered.Check.range_next_cases hnext with ⟨hend, rfl, rfl⟩ | ⟨hlt, rfl, hstart, hendEq⟩
+  · cases Result.ok_injective hcall
+    exact ⟨by omega, hwf, hinv⟩
+  · obtain ⟨j, hj, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨ttys, httys, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨b_aux, hbaux, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨bctors, hbctors, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨acc1, hpush, hcall⟩ := bind_eq_ok hcall
+    have httysEq : ttys.val = (tmpl.ctors.val.filter (fun c => c.induct == j)).map (·.d.ty) := by
+      simpa only [vec_deref_val] using collect_tmpl_ctor_tys_spec httys
+    have hbctorsEq : bctors.val = self.ctors.val.filter (fun c => c.induct == b_aux) := by
+      simpa only [vec_deref_val] using collect_block_ctors_spec hbctors
+    have hacc1Eq := Layered.Check.vec_push_val hpush
+    have hlen1 : acc1.val.length = it1.start.val := by
+      rw [hacc1Eq, List.length_append, List.length_singleton, hlen, hstart]
+    have hwf1 : ZeroRankFamilyHandlesIn t acc1.val := by
+      intro e he
+      rw [hacc1Eq, List.mem_append, List.mem_singleton] at he
+      rcases he with old | rfl
+      · exact hwf e old
+      · refine ⟨fun ty hty => ?_, fun c hc => hself.ctors c (List.mem_filter.mp (hbctorsEq ▸ hc)).1⟩
+        rw [httysEq] at hty
+        obtain ⟨c, hc, rfl⟩ := List.mem_map.mp hty
+        exact (htmpl.ctors c (List.mem_filter.mp hc).1).1
+    have hinv1 : ∀ (pos : Nat) j' b' entry, k_all.val[pos]? = some j' → g_auxs.val[pos]? = some b' →
+        acc1.val[pos]? = some entry →
+        entry.1 = tmpl.np ∧
+        entry.2.1.val = (tmpl.ctors.val.filter (fun c => c.induct == j')).map (·.d.ty) ∧
+        entry.2.2.val = self.ctors.val.filter (fun c => c.induct == b') := by
+      intro pos j' b' entry hj' hb' he'
+      rw [hacc1Eq] at he'
+      by_cases hold : pos < acc.val.length
+      · rw [List.getElem?_append_left hold] at he'
+        exact hinv pos j' b' entry hj' hb' he'
+      · have hltA := (List.getElem?_eq_some_iff.mp he').1
+        rw [List.length_append, List.length_singleton] at hltA
+        have hpeq : pos = it.start.val := by omega
+        subst hpeq
+        have hjEq := Option.some.inj ((Layered.Nbe.slice_index_usize_eq hj).symm.trans hj')
+        have hbEq := Option.some.inj ((Layered.Nbe.slice_index_usize_eq hbaux).symm.trans hb')
+        subst j'; subst b'
+        rw [List.getElem?_append_right (by omega), hlen, Nat.sub_self] at he'
+        cases Option.some.inj he'
+        exact ⟨rfl, httysEq, hbctorsEq⟩
+    have hrec := ih it1 acc1 out hcall hlen1 (by rw [hstart, hendEq]; omega) hwf1 hinv1
+    simpa only [hendEq] using hrec
+
+private theorem zr_aux_family_loop (self tmpl : inductive.Nested) (t : term.Terms)
+    (hself : NestedTermsWF self t) (htmpl : NestedTermsWF tmpl t) :
+    ∀ (it : core.slice.iter.Iter (U32 × U32)) (acc out : alloc.vec.Vec FamilyEntry),
+      inductive.Nested.zero_rank_nested_family_loop0_loop0_loop1 it self tmpl acc = .ok out →
+      ZeroRankFamilyHandlesIn t acc.val →
+      ∃ added : List FamilyEntry,
+        out.val = acc.val ++ added ∧
+        added.length = (sliceRest it).length ∧
+        ZeroRankFamilyHandlesIn t out.val ∧
+        ∀ (i : Nat) t_aux b_aux entry,
+          (sliceRest it)[i]? = some (t_aux, b_aux) →
+          added[i]? = some entry →
+          entry.1 = tmpl.np ∧
+          entry.2.1.val = (tmpl.ctors.val.filter (fun c => c.induct == t_aux)).map (·.d.ty) ∧
+          entry.2.2.val = self.ctors.val.filter (fun c => c.induct == b_aux) := by
+  partial_induct inductive.Nested.zero_rank_nested_family_loop0_loop0_loop1
+  intro loop ih it acc out hcall hwf
+  obtain ⟨⟨o, it1⟩, hnext, hcall⟩ := bind_eq_ok hcall
+  rcases sliceIter_next_cases hnext with ⟨rfl, hempty⟩ | ⟨⟨t_aux, b_aux⟩, rfl, hcons⟩
+  · cases Result.ok_injective hcall
+    exact ⟨[], by simp, by simp [hempty], hwf, fun i _ _ _ hi => by simp [hempty] at hi⟩
+  · obtain ⟨ttys, httys, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨bctors, hbctors, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨acc1, hpush, hcall⟩ := bind_eq_ok hcall
+    have httysEq : ttys.val = (tmpl.ctors.val.filter (fun c => c.induct == t_aux)).map (·.d.ty) := by
+      simpa only [vec_deref_val] using collect_tmpl_ctor_tys_spec httys
+    have hbctorsEq : bctors.val = self.ctors.val.filter (fun c => c.induct == b_aux) := by
+      simpa only [vec_deref_val] using collect_block_ctors_spec hbctors
+    have hacc1Eq := Layered.Check.vec_push_val hpush
+    have hwf1 : ZeroRankFamilyHandlesIn t acc1.val := by
+      intro e he
+      rw [hacc1Eq, List.mem_append, List.mem_singleton] at he
+      rcases he with old | rfl
+      · exact hwf e old
+      · refine ⟨fun ty hty => ?_, fun c hc => hself.ctors c (List.mem_filter.mp (hbctorsEq ▸ hc)).1⟩
+        rw [httysEq] at hty
+        obtain ⟨c, hc, rfl⟩ := List.mem_map.mp hty
+        exact (htmpl.ctors c (List.mem_filter.mp hc).1).1
+    obtain ⟨rest, hout, hlenR, hwfOut, hinvR⟩ := ih it1 acc1 out hcall hwf1
+    refine ⟨(tmpl.np, ttys, bctors) :: rest, ?_, ?_, hwfOut, ?_⟩
+    · rw [hout, hacc1Eq, List.append_assoc]; rfl
+    · rw [hcons, List.length_cons, List.length_cons, hlenR]
+    · intro i ta ba entry hi he
+      rw [hcons] at hi
+      cases i with
+      | zero =>
+        simp only [List.getElem?_cons_zero, Option.some.injEq] at hi he
+        obtain ⟨rfl, rfl⟩ := Prod.mk.inj hi
+        cases he
+        exact ⟨rfl, httysEq, hbctorsEq⟩
+      | succ i =>
+        exact hinvR i ta ba entry (by simpa using hi) (by simpa using he)
+
+private def R2StepWitness (nst : inductive.Nested) (s : parse.Input)
+    (k_np : Usize) (us p_args : Slice U32) (tmpl : inductive.Nested)
+    (t' : term.Terms) (t_occ b_aux : U32) : Prop :=
+  ∃ inst closed inst_occ t0 t1 s1 s2, ∃ (pPrefix : Slice U32),
+    pPrefix.val = p_args.val.take k_np.val ∧
+    TermsPhysOK t0 ∧ TermsPrefix s.t t0 ∧ TermsPrefix t0 t' ∧ TermsPrefix s2.t t' ∧
+    inductive.copy_levels t0 t_occ (alloc.vec.Vec.deref tmpl.ps) us = .ok (.Ok inst, t1) ∧
+    inductive.Nested.bind tmpl { s with t := t1 } inst false = .ok (closed, s1) ∧
+    inductive.Nested.instantiate_params nst s1 closed pPrefix = .ok (.Ok inst_occ, s2) ∧
+    inductive.find_nested_key (alloc.vec.Vec.deref nst.mapping) s2.t inst_occ = .ok (some b_aux)
+
+private theorem r2StepWitness_mono {nst : inductive.Nested} {s : parse.Input}
+    {k_np : Usize} {us p_args : Slice U32} {tmpl : inductive.Nested}
+    {t₁ t₂ : term.Terms} {t_occ b_aux : U32}
+    (h : R2StepWitness nst s k_np us p_args tmpl t₁ t_occ b_aux)
+    (hpre : TermsPrefix t₁ t₂) :
+    R2StepWitness nst s k_np us p_args tmpl t₂ t_occ b_aux := by
+  obtain ⟨inst, closed, inst_occ, t0, t1, s1, s2, pPrefix, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := h
+  exact ⟨inst, closed, inst_occ, t0, t1, s1, s2, pPrefix, h1, h2, h3, h4.trans hpre, h5.trans hpre, h6, h7, h8, h9⟩
+
+private abbrev r2LoopInput
+    (out : _root_.Sum (alloc.vec.Vec FamilyEntry × parse.Input ×
+      std.collections.hash.map.HashMap U32 U32 rustc_hash.FxBuildHasher alloc.alloc.Global)
+      (core.result.Result (alloc.vec.Vec FamilyEntry) (error_ast.Error error.Diagnostic) × parse.Input ×
+        std.collections.hash.map.HashMap U32 U32 rustc_hash.FxBuildHasher alloc.alloc.Global)) : parse.Input :=
+  match out with | .inl (_, inp, _) | .inr (_, inp, _) => inp
+
+private theorem foldl_update_at_nodup {mapL foundL : List (U32 × U32)} {tmap0 : U32 → Option U32}
+    (hndMap : (mapL.map Prod.fst).Nodup)
+    (hfpMatch : ∀ (i : Nat) (hi : i < foundL.length), ∃ tocc, mapL[i]? = some ((foundL[i]'hi).1, tocc))
+    {i : Nat} {ta tocc ba : U32}
+    (hmapI : mapL[i]? = some (ta, tocc)) (hfpI : foundL[i]? = some (ta, ba)) :
+    foundL.foldl (fun m (p : U32 × U32) => Function.update m p.1 (some p.2)) tmap0 ta = some ba := by
+  have hiLt : i < foundL.length := (List.getElem?_eq_some_iff.mp hfpI).1
+  have hsplit : foundL = foundL.take i ++ [(ta, ba)] ++ foundL.drop (i + 1) := by
+    have h1 := List.take_append_drop i foundL
+    have h2 : foundL.drop i = (ta, ba) :: foundL.drop (i + 1) := by
+      rw [List.drop_eq_getElem_cons hiLt]
+      congr 1
+      exact (List.getElem?_eq_some_iff.mp hfpI).2
+    calc foundL = foundL.take i ++ foundL.drop i := h1.symm
+      _ = foundL.take i ++ ((ta, ba) :: foundL.drop (i + 1)) := by rw [h2]
+      _ = foundL.take i ++ [(ta, ba)] ++ foundL.drop (i + 1) := by simp
+  have hnotAfter : ∀ p ∈ foundL.drop (i + 1), p.1 ≠ ta := by
+    intro p hp heq
+    obtain ⟨k, hk, hpEq⟩ := List.getElem_of_mem hp
+    have hkLt : i + 1 + k < foundL.length := by
+      rw [List.length_drop] at hk; omega
+    have hpGet : foundL[i + 1 + k]'hkLt = p := by
+      simpa [List.getElem_drop] using hpEq
+    obtain ⟨occ2, hmap2⟩ := hfpMatch (i + 1 + k) hkLt
+    rw [hpGet, heq] at hmap2
+    have h1 : (mapL.map Prod.fst)[i]'(by rw [List.length_map]; exact (List.getElem?_eq_some_iff.mp hmapI).1) = ta := by
+      simp only [List.getElem_map]
+      exact congrArg Prod.fst (List.getElem?_eq_some_iff.mp hmapI).2
+    have h2 : (mapL.map Prod.fst)[i + 1 + k]'(by rw [List.length_map]; exact (List.getElem?_eq_some_iff.mp hmap2).1) = ta := by
+      simp only [List.getElem_map]
+      exact congrArg Prod.fst (List.getElem?_eq_some_iff.mp hmap2).2
+    have hsame := (List.Nodup.getElem_inj_iff hndMap).mp (h1.trans h2.symm)
+    omega
+  rw [hsplit, List.foldl_append, List.foldl_append]
+  have hfix : ∀ (l : List (U32 × U32)) (f : U32 → Option U32), (∀ p ∈ l, p.1 ≠ ta) →
+      l.foldl (fun m (p : U32 × U32) => Function.update m p.1 (some p.2)) f ta = f ta := by
+    intro l
+    induction l with
+    | nil => intro f _; rfl
+    | cons q qs ihL =>
+      intro f hq
+      simp only [List.foldl_cons]
+      rw [ihL _ (fun p hp => hq p (List.mem_cons_of_mem _ hp))]
+      simp [Function.update, Ne.symm (hq q List.mem_cons_self)]
+  rw [hfix _ _ hnotAfter]
+  simp [Function.update]
+
+private theorem zr_r2_loop (k_all g_auxs us p_args : Slice U32) (nst tmpl : inductive.Nested)
+    (s0 : parse.Input) (k_np : Usize) (k_inds : alloc.vec.Vec inductive.Ind)
+    (k_ctors : alloc.vec.Vec inductive.Ctor) (tmpl_checks : nbe.Store)
+    (tmap0 : U32 → Option U32)
+    (ht0 : TermsPhysOK s0.t)
+    (hndMap : (tmpl.mapping.val.map Prod.fst).Nodup)
+    (hpargs : ∀ p ∈ p_args.val, p.val < termLen s0.t.scope) :
+    ∀ (it : core.slice.iter.Iter (U32 × U32)) (inp : parse.Input)
+      (tmap : std.collections.hash.map.HashMap U32 U32 rustc_hash.FxBuildHasher alloc.alloc.Global)
+      (found : alloc.vec.Vec (U32 × U32)) out,
+      inductive.Nested.zero_rank_nested_family_loop0_loop0 k_all g_auxs us p_args it nst inp k_np
+        tmap k_inds k_ctors tmpl_checks tmpl found = .ok out →
+      it.slice.val = tmpl.mapping.val →
+      found.val.length = it.i →
+      it.i ≤ tmpl.mapping.val.length →
+      inp = { s0 with t := inp.t } →
+      TermsPhysOK inp.t → TermsPrefix s0.t inp.t →
+      NestedTermsWF nst inp.t → NestedTermsWF tmpl inp.t →
+      (∀ k, tmap.contents.lookup k =
+        (found.val.foldl (fun m (p : U32 × U32) => Function.update m p.1 (some p.2)) tmap0) k) →
+      (∀ (i : Nat) t_aux t_occ b_aux,
+        tmpl.mapping.val[i]? = some (t_aux, t_occ) →
+        found.val[i]? = some (t_aux, b_aux) →
+        R2StepWitness nst s0 k_np us p_args tmpl inp.t t_occ b_aux) →
+      (∀ (i : Nat) (hi : i < found.val.length),
+        ∃ t_occ, tmpl.mapping.val[i]? = some ((found.val[i]'hi).1, t_occ)) →
+      r2LoopInput out = { s0 with t := (r2LoopInput out).t } ∧
+      TermsPhysOK (r2LoopInput out).t ∧ TermsPrefix inp.t (r2LoopInput out).t ∧
+      TermsMetaKept inp.t (r2LoopInput out).t ∧
+      (∀ family inp' tmap', out = .inl (family, inp', tmap') →
+        ZeroRankFamilyHandlesIn inp'.t family.val ∧
+        ∃ finalPairs : List (U32 × U32),
+          finalPairs.length = tmpl.mapping.val.length ∧
+          (∀ p ∈ finalPairs, ∃ t_occ, (p.1, t_occ) ∈ tmpl.mapping.val) ∧
+          (∀ k, tmap'.contents.lookup k =
+            (finalPairs.foldl (fun m (p : U32 × U32) => Function.update m p.1 (some p.2)) tmap0) k) ∧
+          (∀ (i : Nat) t_aux t_occ b_aux,
+            tmpl.mapping.val[i]? = some (t_aux, t_occ) →
+            finalPairs[i]? = some (t_aux, b_aux) →
+            tmap'.contents.lookup t_aux = some b_aux ∧
+            R2StepWitness nst s0 k_np us p_args tmpl inp'.t t_occ b_aux) ∧
+          family.val.length = k_all.val.length + finalPairs.length ∧
+          (∀ (pos : Nat) j b_aux entry,
+            k_all.val[pos]? = some j → g_auxs.val[pos]? = some b_aux → family.val[pos]? = some entry →
+            entry.1 = tmpl.np ∧
+            entry.2.1.val = (tmpl.ctors.val.filter (fun c => c.induct == j)).map (·.d.ty) ∧
+            entry.2.2.val = nst.ctors.val.filter (fun c => c.induct == b_aux)) ∧
+          (∀ (i : Nat) t_aux b_aux entry,
+            finalPairs[i]? = some (t_aux, b_aux) →
+            family.val[k_all.val.length + i]? = some entry →
+            entry.1 = tmpl.np ∧
+            entry.2.1.val = (tmpl.ctors.val.filter (fun c => c.induct == t_aux)).map (·.d.ty) ∧
+            entry.2.2.val = nst.ctors.val.filter (fun c => c.induct == b_aux))) ∧
+      (∀ fam inp' tmap', out ≠ .inr (.Ok fam, inp', tmap')) := by
+  partial_induct inductive.Nested.zero_rank_nested_family_loop0_loop0
+  intro loop ih it inp tmap found out hcall hsl hlen hle hinpEq ht hpreS hnst htmpl htmap hr2 hfpMatch
+  obtain ⟨⟨o, it1⟩, hnext, hcall⟩ := bind_eq_ok hcall
+  rcases sliceIter_next_cases hnext with ⟨rfl, hempty⟩ | ⟨⟨t_aux, t_occ⟩, rfl, hcons⟩
+  · have hitEnd : it.i = tmpl.mapping.val.length := by
+      have : (it.slice.val.drop it.i).length = 0 := by
+        simpa [sliceRest] using congrArg List.length hempty
+      rw [hsl, List.length_drop] at this
+      omega
+    obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨fam1, hfam1, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨iter2, hiter2, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨fam2, hfam2, hcall⟩ := bind_eq_ok hcall
+    cases Result.ok_injective hcall
+    have hfam1Spec := zr_primary_family_loop k_all g_auxs nst tmpl inp.t hnst htmpl _ _ _ hfam1
+      (by simp [alloc.vec.Vec.with_capacity]) (Nat.zero_le _)
+      (by intro _ h; simp [alloc.vec.Vec.with_capacity] at h)
+      (by intro _ _ _ _ _ _ h; simp [alloc.vec.Vec.with_capacity] at h)
+    have hfam1Len : fam1.val.length = k_all.val.length := by
+      simpa [Slice.len] using hfam1Spec.1
+    unfold SharedAVec.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter at hiter2
+    cases Result.ok_injective hiter2
+    obtain ⟨added, hfam2Eq, haddedLen, hfam2WF, haddedSpec⟩ :=
+      zr_aux_family_loop nst tmpl inp.t hnst htmpl _ _ _ hfam2 hfam1Spec.2.1
+    refine ⟨hinpEq, ht, Layered.Check.TermsPrefix.refl _, TermsMetaKept.refl _, ?_, by simp⟩
+    intro fam' inp' tmap' hEq
+    cases hEq
+    refine ⟨hfam2WF, found.val, by omega, ?_, htmap, ?_, ?_, ?_, ?_⟩
+    · intro p hp
+      obtain ⟨idx, hidx, rfl⟩ := List.getElem_of_mem hp
+      obtain ⟨t_occ', hget⟩ := hfpMatch idx hidx
+      exact ⟨t_occ', List.mem_of_getElem? hget⟩
+    · intro i ta tocc ba hmapI hfpI
+      exact ⟨by rw [htmap ta]; exact foldl_update_at_nodup hndMap hfpMatch hmapI hfpI,
+        hr2 i ta tocc ba hmapI hfpI⟩
+    · rw [hfam2Eq, List.length_append, hfam1Len, haddedLen]
+      simp [sliceRest, List.drop_zero]; rfl
+    · intro pos j ba entry hj hb he
+      rw [hfam2Eq] at he
+      have hltK : pos < k_all.val.length := (List.getElem?_eq_some_iff.mp hj).1
+      rw [List.getElem?_append_left (by omega)] at he
+      exact hfam1Spec.2.2 pos j ba entry hj hb he
+    · intro i ta ba entry hi he
+      rw [hfam2Eq, List.getElem?_append_right (by omega), hfam1Len, Nat.add_sub_cancel_left] at he
+      have hi' : (sliceRest { slice := found.slice, i := 0 })[i]? = some (ta, ba) := by
+        simp only [sliceRest, List.drop_zero]; exact hi
+      exact haddedSpec i ta ba entry hi' he
+  · have hitLt : it.i < tmpl.mapping.val.length := by
+      have : (it.slice.val.drop it.i).length ≠ 0 := by rw [← sliceRest, hcons]; simp
+      rw [hsl, List.length_drop] at this; omega
+    have hmapAt : tmpl.mapping.val[it.i]? = some (t_aux, t_occ) := by
+      have h1 : (it.slice.val.drop it.i)[0]? = some (t_aux, t_occ) := by rw [← sliceRest, hcons]; rfl
+      rw [List.getElem?_drop, Nat.add_zero, hsl] at h1
+      exact h1
+    have hit1Sl : it1.slice.val = tmpl.mapping.val := by
+      have hnextEq := hnext
+      unfold core.slice.iter.IteratorSliceIter.next at hnextEq
+      split at hnextEq
+      · obtain ⟨_, hit1Eq⟩ := Prod.mk.inj (Result.ok_injective hnextEq)
+        rw [← hit1Eq]; exact hsl
+      · cases (Prod.mk.inj (Result.ok_injective hnextEq)).1
+    have hit1I : it1.i = it.i + 1 := by
+      have hnextEq := hnext
+      unfold core.slice.iter.IteratorSliceIter.next at hnextEq
+      split at hnextEq
+      · obtain ⟨_, hit1Eq⟩ := Prod.mk.inj (Result.ok_injective hnextEq)
+        rw [← hit1Eq]
+      · cases (Prod.mk.inj (Result.ok_injective hnextEq)).1
+    have htoccBound : t_occ.val < termLen inp.t.scope :=
+      htmpl.mapping (t_aux, t_occ) (List.mem_of_getElem? hmapAt)
+    obtain ⟨⟨rCopy, t1⟩, hcopy, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨ht1, hpre1, hmeta1, hinstBound⟩ := copy_levels_terms_frame ht htoccBound hcopy
+    obtain ⟨s1Sum, hs1Sum, hcall⟩ := bind_eq_ok hcall
+    cases rCopy with
+    | Err e =>
+      cases Result.ok_injective hs1Sum
+      cases Result.ok_injective hcall
+      exact ⟨by rw [hinpEq], ht1, hpre1, hmeta1, by simp, by simp⟩
+    | Ok inst =>
+      have hinstIn : inst.val < termLen t1.scope := hinstBound inst rfl
+      obtain ⟨⟨closed, inp1⟩, hbind, hs1Sum⟩ := bind_eq_ok hs1Sum
+      have htmpl1 : NestedTermsWF tmpl t1 := nestedTermsWF_grow htmpl ht ht1 hpre1
+      obtain ⟨hinp1Shape, ht2, hpre2, hmeta2, hclosedIn⟩ :=
+        nested_bind_terms_frame (s := { inp with t := t1 }) ht1 htmpl1 hinstIn hbind
+      have hinp1Eq : inp1 = { s0 with t := inp1.t } := by
+        rw [hinp1Shape, hinpEq]
+      obtain ⟨pPrefix, hpPref, hs1Sum⟩ := bind_eq_ok hs1Sum
+      have hpPrefVal : pPrefix.val = p_args.val.take k_np.val := (Layered.Nbe.slice_index_range_to_spec hpPref).2
+      have hpPrefIn : ∀ p ∈ pPrefix.val, p.val < termLen inp1.t.scope := by
+        intro p hp
+        have hpm : p ∈ p_args.val := List.mem_of_mem_take (hpPrefVal ▸ hp)
+        have hlenLe := termLen_le_of_termsPrefix ht ht2 (hpre1.trans hpre2)
+        have hlenLe0 := termLen_le_of_termsPrefix ht0 ht hpreS
+        exact (hpargs p hpm).trans_le (hlenLe0.trans hlenLe)
+      obtain ⟨⟨rInst, inp2⟩, hinstP, hs1Sum⟩ := bind_eq_ok hs1Sum
+      obtain ⟨hinp2Shape, ht3, hpre3, hmeta3, hinstOccIn⟩ :=
+        nested_instantiate_params_frame ht2 hclosedIn hpPrefIn hinstP
+      have hinp2Eq : inp2 = { s0 with t := inp2.t } := by rw [hinp2Shape, hinp1Eq]
+      have hpre13 : TermsPrefix inp.t inp2.t := hpre1.trans (hpre2.trans hpre3)
+      have hmeta13 : TermsMetaKept inp.t inp2.t := hmeta1.trans (hmeta2.trans hmeta3)
+      obtain ⟨s3Sum, hs3Sum, hs1Sum⟩ := bind_eq_ok hs1Sum
+      cases rInst with
+      | Err e =>
+        cases Result.ok_injective hs3Sum
+        cases Result.ok_injective hs1Sum
+        cases Result.ok_injective hcall
+        exact ⟨hinp2Eq, ht3, hpre13, hmeta13, by simp, by simp⟩
+      | Ok inst_occ =>
+        obtain ⟨oFind, hfind, hs3Sum⟩ := bind_eq_ok hs3Sum
+        cases oFind with
+        | none =>
+          obtain ⟨_, _, hs3Sum⟩ := bind_eq_ok hs3Sum
+          cases Result.ok_injective hs3Sum
+          cases Result.ok_injective hs1Sum
+          cases Result.ok_injective hcall
+          exact ⟨hinp2Eq, ht3, hpre13, hmeta13, (fun _ _ _ h => by cases h),
+            (fun _ _ _ h => by cases (Prod.mk.inj (Sum.inr.inj h)).1)⟩
+        | some b_aux =>
+          obtain ⟨⟨_, tmap1⟩, hins, hs3Sum⟩ := bind_eq_ok hs3Sum
+          obtain ⟨found1, hpushF, hs3Sum⟩ := bind_eq_ok hs3Sum
+          cases Result.ok_injective hs3Sum
+          cases Result.ok_injective hs1Sum
+          have hfound1Val := Layered.Check.vec_push_val hpushF
+          obtain ⟨_, hinsSame, hinsOther⟩ := Leap.Refinement.Models.hashMap_insert_spec
+            (build := rustc_hash.FxBuildHasher.Insts.CoreHashBuildHasherFxHasher)
+            (eqK := core.cmp.EqU32) (hashK := U32.Insts.CoreHashHash)
+            Leap.Refinement.Models.eqSpec_u32 tmap tmap1 t_aux b_aux _ hins
+          have htmap1 : ∀ k, tmap1.contents.lookup k =
+              (found1.val.foldl (fun m (p : U32 × U32) => Function.update m p.1 (some p.2)) tmap0) k := by
+            intro k
+            rw [hfound1Val, List.foldl_append, List.foldl_cons, List.foldl_nil]
+            by_cases hk : k = t_aux
+            · subst hk; simp [hinsSame, Function.update]
+            · simp [hinsOther k hk, Function.update, hk, htmap k]
+          have hstepWit : R2StepWitness nst s0 k_np us p_args tmpl inp2.t t_occ b_aux := by
+            refine ⟨inst, closed, inst_occ, inp.t, t1, inp1, inp2, pPrefix, hpPrefVal,
+              ht, hpreS, hpre13, Layered.Check.TermsPrefix.refl _, hcopy, ?_, hinstP, hfind⟩
+            have : ({ inp with t := t1 } : parse.Input) = { s0 with t := t1 } := by rw [hinpEq]
+            rwa [← this]
+          have hr2Next : ∀ (i : Nat) ta tocc ba,
+              tmpl.mapping.val[i]? = some (ta, tocc) →
+              found1.val[i]? = some (ta, ba) →
+              R2StepWitness nst s0 k_np us p_args tmpl inp2.t tocc ba := by
+            intro i ta tocc ba hmapI hfpI
+            rw [hfound1Val] at hfpI
+            by_cases hold : i < found.val.length
+            · rw [List.getElem?_append_left hold] at hfpI
+              exact r2StepWitness_mono (hr2 i ta tocc ba hmapI hfpI) hpre13
+            · have hiLt := (List.getElem?_eq_some_iff.mp hfpI).1
+              rw [List.length_append, List.length_singleton] at hiLt
+              have hieq : i = it.i := by omega
+              subst hieq
+              rw [List.getElem?_append_right (by omega), hlen, Nat.sub_self] at hfpI
+              obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj hfpI)
+              have htoEq := congrArg Prod.snd (Option.some.inj (hmapAt.symm.trans hmapI))
+              subst htoEq
+              exact hstepWit
+          have hfpMatch1 : ∀ (i : Nat) (hi : i < found1.val.length),
+              ∃ tocc, tmpl.mapping.val[i]? = some ((found1.val[i]'hi).1, tocc) := by
+            intro i hi
+            by_cases hold : i < found.val.length
+            · obtain ⟨tocc, htocc⟩ := hfpMatch i hold
+              have hgetEq : found1.val[i]'hi = found.val[i]'hold := by
+                have hq : found1.val[i]? = found.val[i]? := by rw [hfound1Val, List.getElem?_append_left hold]
+                rw [List.getElem?_eq_getElem hi, List.getElem?_eq_getElem hold] at hq
+                exact Option.some.inj hq
+              exact ⟨tocc, by rw [hgetEq]; exact htocc⟩
+            · have hiLen : i = it.i := by
+                rw [hfound1Val, List.length_append, List.length_singleton] at hi; omega
+              subst hiLen
+              have hgetEq : found1.val[it.i]'hi = (t_aux, b_aux) := by
+                have hq : found1.val[it.i]? = some (t_aux, b_aux) := by
+                  rw [hfound1Val, List.getElem?_append_right (by omega), hlen, Nat.sub_self]; rfl
+                rw [List.getElem?_eq_getElem hi] at hq
+                exact Option.some.inj hq
+              exact ⟨t_occ, by rw [hgetEq]; exact hmapAt⟩
+          obtain ⟨shR, htR, hpreR, hmetaR, hokR, herrR⟩ :=
+            ih it1 inp2 tmap1 found1 out hcall hit1Sl
+              (by rw [hfound1Val, List.length_append, List.length_singleton, hlen, hit1I])
+              (by rw [hit1I]; omega) hinp2Eq ht3 (hpreS.trans hpre13)
+              (nestedTermsWF_grow hnst ht ht3 hpre13) (nestedTermsWF_grow htmpl ht ht3 hpre13)
+              htmap1 hr2Next hfpMatch1
+          exact ⟨shR, htR, hpre13.trans hpreR, hmeta13.trans hmetaR, hokR, herrR⟩
+
+private abbrev KCtorsRel (rows : U32 → Option env.Decl) :
+    (inductive.Ind × Nat × U32) → inductive.Ctor → Prop :=
+  fun spec c =>
+    rows spec.2.2 = some c.d ∧
+    c.induct = spec.1.d.«name» ∧
+    c.index.val = spec.2.1 ∧
+    c.params = spec.1.params ∧
+    ∃ indNm p, c.d.kind = .Constructor indNm p c.fields
+
+private theorem zr_loop0_loop1
+    (k_all : Slice U32) (nst : inductive.Nested) (inp : parse.Input) (k_np : Usize)
+    (tmap : std.collections.hash.map.HashMap U32 U32 rustc_hash.FxBuildHasher alloc.alloc.Global)
+    (k_inds : alloc.vec.Vec inductive.Ind) (j : U32) (iter1 : core.slice.iter.Iter U32)
+    (j1 i1 : U32) (v : alloc.vec.Vec U32) (i2 : U32) (params indices : Usize)
+    (ctors : alloc.vec.Vec U32) (b b1 : Bool) (i3 : Usize) (v1 : alloc.vec.Vec U32)
+    (i4 i5 : U32) (b2 b3 : Bool) (o : Option (alloc.sync.Arc env.Identity))
+    (params1 indices1 : Usize) (cs : alloc.vec.Vec U32)
+    (rows : U32 → Option env.Decl)
+    (her : EnvRows inp.env rows) (heh : EnvHandlesIn inp.t rows)
+    (hjEq : j1 = i1) (hparamsEq : params1 = params) (hindicesEq : indices1 = indices) (hcsEq : cs = ctors)
+    (hrowJ : rows j = some (env.Decl.mk i1 v i2
+      (.Inductive params indices ctors b b1 i3 v1 i4 i5) b2 b3 o)) :
+    ∀ (iter : core.ops.range.Range Usize) (k_ctors : alloc.vec.Vec inductive.Ctor) out,
+      inductive.Nested.zero_rank_nested_family_loop0_loop1 k_all iter nst inp k_np tmap k_inds k_ctors
+        j iter1 j1 i1 v i2 params indices ctors b b1 i3 v1 i4 i5 b2 b3 o params1 indices1 cs = .ok out →
+      iter.start.val ≤ iter.«end».val →
+      iter.«end».val = cs.val.length →
+      (∀ c ∈ k_ctors.val, CtorHandlesIn inp.t c) →
+      (∀ inp' k_inds' k_ctors', out = .inl (inp', k_inds', k_ctors') →
+        inp' = inp ∧
+        ∃ indNew : inductive.Ind,
+          k_inds'.val = k_inds.val ++ [indNew] ∧
+          rows j = some indNew.d ∧ indNew.all.val = k_all.val ∧
+          indNew.nested = 0#usize ∧ indNew.recursive = false ∧ indNew.reflexive = false ∧
+          indNew.params = params1 ∧ indNew.indices = indices1 ∧ indNew.ctors = cs ∧
+          (∃ rec refl nstC all res lv,
+            indNew.d.kind = .Inductive indNew.params indNew.indices indNew.ctors rec refl nstC all res lv) ∧
+          IndHandlesIn inp.t indNew ∧
+          (∀ c ∈ k_ctors'.val, CtorHandlesIn inp.t c) ∧
+          ∃ added : List inductive.Ctor,
+            k_ctors'.val = k_ctors.val ++ added ∧
+            List.Forall₂ (KCtorsRel rows)
+              ((cs.val.zipIdx.drop iter.start.val).map fun (cn, cidx) => (indNew, cidx, cn)) added) ∧
+      (∀ fam inp', out ≠ .inr (.Ok fam, inp')) ∧
+      (∀ r' inp', out = .inr (r', inp') → inp' = inp) := by
+  partial_induct inductive.Nested.zero_rank_nested_family_loop0_loop1
+  intro loop ih iter k_ctors out hcall hle hend hctWF
+  obtain ⟨⟨o1, iter2⟩, hnext, hcall⟩ := bind_eq_ok hcall
+  rcases Layered.Check.range_next_cases hnext with ⟨hendle, rfl, rfl⟩ | ⟨hlt, rfl, hstart, hendEq⟩
+  · obtain ⟨v2, hv2, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨k_inds1, hpushI, hcall⟩ := bind_eq_ok hcall
+    cases Result.ok_injective hcall
+    have hv2Val : v2.val = k_all.val := slice_to_vec_u32 hv2
+    have hki1Val := Layered.Check.vec_push_val hpushI
+    have hindWF : IndHandlesIn inp.t
+        { d := env.Decl.mk i1 v i2 (.Inductive params indices ctors b b1 i3 v1 i4 i5) b2 b3 o,
+          params := params1, indices := indices1, ctors := cs,
+          nested := 0#usize, recursive := false, reflexive := false, all := v2 } :=
+      heh j _ hrowJ
+    refine ⟨?_, by simp, by simp⟩
+    intro inp' ki' kc' heq
+    cases heq
+    refine ⟨rfl, _, hki1Val, hrowJ, hv2Val, rfl, rfl, rfl, rfl, rfl, rfl,
+      ⟨b, b1, i3, v1, i4, i5, by rw [hparamsEq, hindicesEq, hcsEq]⟩, hindWF, hctWF, [], by simp, ?_⟩
+    have hdropEmpty : cs.val.zipIdx.drop iter.start.val = [] := by
+      rw [List.drop_eq_nil_iff, List.length_zipIdx]; omega
+    rw [hdropEmpty]; exact .nil
+  · obtain ⟨cn, hcnIdx, hcall⟩ := bind_eq_ok hcall
+    have hcnAt : cs.val[iter.start.val]? = some cn :=
+      Layered.Nbe.vec_index (by rwa [alloc.vec.Vec.index_slice_index] at hcnIdx)
+    obtain ⟨rGet, hget, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨sSum, hsSum, hcall⟩ := bind_eq_ok hcall
+    cases rGet with
+    | Err e =>
+      cases Result.ok_injective hsSum
+      cases Result.ok_injective hcall
+      exact ⟨by simp, by simp, fun _ _ h => (Prod.mk.inj (Sum.inr.inj h)).2.symm⟩
+    | Ok val =>
+      obtain ⟨cnd, hclone, hsSum⟩ := bind_eq_ok hsSum
+      have hcndEq := decl_clone_eq hclone
+      have hrowCn : rows cn = some cnd := by
+        rw [hcndEq]; exact (env_get_rows her cn val).mp hget
+      cases hck : cnd.kind <;> simp only [hck] at hsSum
+      all_goals try (
+        obtain ⟨_, _, hsSum⟩ := bind_eq_ok hsSum
+        cases Result.ok_injective hsSum
+        cases Result.ok_injective hcall
+        exact ⟨(fun _ _ _ h => by cases h), (fun _ _ h => by cases (Prod.mk.inj (Sum.inr.inj h)).1),
+          (fun _ _ h => (Prod.mk.inj (Sum.inr.inj h)).2.symm)⟩)
+      case Constructor indNm p fields =>
+        obtain ⟨k_ctors1, hpushC, hsSum⟩ := bind_eq_ok hsSum
+        cases Result.ok_injective hsSum
+        have hkc1Val := Layered.Check.vec_push_val hpushC
+        have hct1WF : ∀ c ∈ k_ctors1.val, CtorHandlesIn inp.t c := by
+          intro c hc
+          rw [hkc1Val, List.mem_append, List.mem_singleton] at hc
+          rcases hc with old | rfl
+          · exact hctWF c old
+          · exact heh cn cnd hrowCn
+        obtain ⟨hokR, hnoOkR, herrEnvR⟩ :=
+          ih iter2 k_ctors1 out hcall (by rw [hstart, hendEq]; omega) (by rw [hendEq]; exact hend) hct1WF
+        refine ⟨?_, hnoOkR, herrEnvR⟩
+        intro inp' ki' kc' heq
+        obtain ⟨h1, indNew, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, added, haddedEq, hfor⟩ :=
+          hokR inp' ki' kc' heq
+        refine ⟨h1, indNew, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13,
+          { d := cnd, induct := j1, index := iter.start, params := params1, fields := fields } :: added,
+          by rw [haddedEq, hkc1Val, List.append_assoc]; rfl, ?_⟩
+        have hdropCons : cs.val.zipIdx.drop iter.start.val =
+            (cn, iter.start.val) :: cs.val.zipIdx.drop (iter.start.val + 1) := by
+          have hltZ : iter.start.val < cs.val.zipIdx.length := by rw [List.length_zipIdx]; omega
+          rw [List.drop_eq_getElem_cons hltZ]
+          congr 1
+          have hgetZ : cs.val.zipIdx[iter.start.val]'hltZ = (cs.val[iter.start.val]'(by omega), iter.start.val) := by
+            simp [List.getElem_zipIdx]
+          rw [hgetZ]
+          have hcnVal : cs.val[iter.start.val]'(by omega) = cn := (List.getElem?_eq_some_iff.mp hcnAt).2
+          rw [hcnVal]
+        rw [hdropCons, List.map_cons]
+        have hindName : indNew.d.«name» = i1 := by
+          rw [hrowJ, Option.some.injEq] at h3
+          rw [← h3]
+        refine .cons ⟨hrowCn, by rw [hjEq, hindName], rfl, h8.symm, ⟨indNm, p, hck⟩⟩ ?_
+        simpa only [hstart] using hfor
+
+private theorem zr_loop0
+    (k_all g_auxs us p_args : Slice U32) (nst : inductive.Nested)
+    (s0 : parse.Input) (rows : U32 → Option env.Decl) (k_np : Usize)
+    (tmap0 : std.collections.hash.map.HashMap U32 U32 rustc_hash.FxBuildHasher alloc.alloc.Global)
+    (ht0 : TermsPhysOK s0.t) (her : EnvRows s0.env rows) (heh : EnvHandlesIn s0.t rows)
+    (hnst : NestedTermsWF nst s0.t)
+    (hpargs : ∀ p ∈ p_args.val, p.val < termLen s0.t.scope) :
+    ∀ (it : core.slice.iter.Iter U32)
+      (k_inds : alloc.vec.Vec inductive.Ind) (k_ctors : alloc.vec.Vec inductive.Ctor)
+      (r : core.result.Result (alloc.vec.Vec FamilyEntry) (error_ast.Error error.Diagnostic))
+      (s' : parse.Input)
+      (tmap' : std.collections.hash.map.HashMap U32 U32 rustc_hash.FxBuildHasher alloc.alloc.Global),
+      inductive.Nested.zero_rank_nested_family_loop0 k_all g_auxs us p_args it nst s0 k_np tmap0 k_inds k_ctors =
+        .ok (r, s', tmap') →
+      it.slice.val = k_all.val →
+      k_inds.val.length = it.i →
+      it.i ≤ k_all.val.length →
+      (∀ ind ∈ k_inds.val, IndHandlesIn s0.t ind) →
+      (∀ c ∈ k_ctors.val, CtorHandlesIn s0.t c) →
+      (∀ (idx : Nat) j ind, k_all.val[idx]? = some j → k_inds.val[idx]? = some ind →
+        rows j = some ind.d ∧ ind.all.val = k_all.val ∧
+        ind.nested = 0#usize ∧ ind.recursive = false ∧ ind.reflexive = false ∧
+        ∃ rec refl nstC all res lv,
+          ind.d.kind = .Inductive ind.params ind.indices ind.ctors rec refl nstC all res lv) →
+      List.Forall₂ (KCtorsRel rows)
+        (k_inds.val.flatMap fun ind => ind.ctors.val.zipIdx.map fun (cn, cidx) => (ind, cidx, cn))
+        k_ctors.val →
+      s' = { s0 with t := s'.t } ∧
+      TermsPhysOK s'.t ∧ TermsPrefix s0.t s'.t ∧ TermsMetaKept s0.t s'.t ∧
+      ∀ family, r = .Ok family →
+        ZeroRankFamilyHandlesIn s'.t family.val ∧
+        ∃ w : ZeroRankTemplateWitness nst s0 rows k_np k_all g_auxs us p_args s'.t
+          tmap'.contents.lookup family.val,
+          (arenaLen s0.env.names ≤ Usize.max → ∀ p ∈ w.foundPairs, arenaLen s0.env.names ≤ p.1.val) ∧
+          (∀ k, tmap'.contents.lookup k =
+            (w.foundPairs.foldl (fun m (p : U32 × U32) => Function.update m p.1 (some p.2))
+              tmap0.contents.lookup) k) := by
+  partial_induct inductive.Nested.zero_rank_nested_family_loop0
+  intro loop ih it k_inds k_ctors r s' tmap' hcall hsl hlen hle hindWF hctWF hindMatch hctExact
+  obtain ⟨⟨o, it1⟩, hnext, hcall⟩ := bind_eq_ok hcall
+  rcases sliceIter_next_cases hnext with ⟨rfl, hempty⟩ | ⟨j, rfl, hcons⟩
+  · have hitEnd : it.i = k_all.val.length := by
+      have : (it.slice.val.drop it.i).length = 0 := by
+        simpa [sliceRest] using congrArg List.length hempty
+      rw [hsl, List.length_drop] at this; omega
+    obtain ⟨checks0, hdef, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨skipVec, hskip, hcall⟩ := bind_eq_ok hcall
+    have hskipVal : skipVec.val = k_all.val := slice_to_vec_u32 hskip
+    have hstr0 : StoreTermsIn checks0 s0.t.scope := by
+      have hdefS := Layered.Nbe.store_default_spec hdef
+      refine ⟨fun i slot h => ?_, fun _ _ h => by simp [hdefS.1.locals] at h⟩
+      rw [hdefS.1.vals] at h
+      cases i with
+      | zero => cases h; trivial
+      | succ k => cases h
+    obtain ⟨⟨rT, s1, checks1⟩, hnewT, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨hs1Eq, ht1, hpre1, hmeta1, _, htmpl0Ok⟩ :=
+      nested_new_template_terms_frame ht0 hstr0 (by simpa [vec_deref_val] using hindWF)
+        (by simpa [vec_deref_val] using hctWF) hnewT
+    cases rT with
+    | Err e =>
+      cases Result.ok_injective hcall
+      exact ⟨hs1Eq, ht1, hpre1, hmeta1, fun _ h => by cases h⟩
+    | Ok tmpl0 =>
+      obtain ⟨htmpl0WF, hloc0, hskip0⟩ := htmpl0Ok tmpl0 rfl
+      have hmap0Empty : tmpl0.mapping.val = [] := nested_new_template_mapping_empty hnewT
+      have htok0 : TemplateMapOK s1.env.names skipVec tmpl0 := by
+        refine ⟨hskip0, core.num.U32.MAX, hloc0, ?_, ?_⟩
+        · intro p hp; rw [hmap0Empty] at hp; cases hp
+        · rw [hmap0Empty]; exact List.nodup_nil
+      have her1 : EnvRows s1.env rows := by rw [hs1Eq]; exact her
+      have heh1 : EnvHandlesIn s1.t rows :=
+        envHandlesIn_mono_terms ht0.store.terms.store ht1.store.terms.store ht0.levels.mem ht1.levels.mem heh hpre1
+      obtain ⟨⟨rRep, tmpl, s2⟩, hrepC, hcall⟩ := bind_eq_ok hcall
+      obtain ⟨hs2Eq, ht2, hpre2, hmeta2, htmplWF, htmplLoc⟩ :=
+        nested_replace_ctors_terms_frame ht1 her1 heh1 htmpl0WF (by rw [hloc0]; rfl) hrepC
+      have hs2Eq0 : s2 = { s0 with t := s2.t } := by rw [hs2Eq, hs1Eq]
+      have htok2 : TemplateMapOK s0.env.names skipVec tmpl := by
+        have h := templateMapOK_replace_ctors htok0 hrepC
+        have hs1Env : s1.env = s0.env := by rw [hs1Eq]
+        rwa [hs1Env] at h
+      cases rRep with
+      | Err e =>
+        cases Result.ok_injective hcall
+        exact ⟨hs2Eq0, ht2, hpre1.trans hpre2, hmeta1.trans hmeta2, fun _ h => by cases h⟩
+      | Ok u =>
+        cases u
+        obtain ⟨iter2, hiter2, hcall⟩ := bind_eq_ok hcall
+        unfold SharedAVec.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter at hiter2
+        cases Result.ok_injective hiter2
+        obtain ⟨s2Sum, hr2Run, hcall⟩ := bind_eq_ok hcall
+        obtain ⟨hskipTmpl, nextTmpl, _, hmapBounds, hndTmpl⟩ := htok2
+        obtain ⟨shR2, htR2, hpreR2, hmetaR2, hokR2, hnoOkR2⟩ :=
+          zr_r2_loop k_all g_auxs us p_args nst tmpl s0 k_np k_inds k_ctors checks1
+            tmap0.contents.lookup ht0 hndTmpl hpargs _ s2 tmap0 _ _ hr2Run
+            rfl (by simp [alloc.vec.Vec.with_capacity])
+            (Nat.zero_le _) hs2Eq0 ht2 (hpre1.trans hpre2)
+            (nestedTermsWF_grow hnst ht0 ht2 (hpre1.trans hpre2)) htmplWF
+            (by intro k; simp [alloc.vec.Vec.with_capacity])
+            (by intro i _ _ _ _ h; simp [alloc.vec.Vec.with_capacity] at h)
+            (by intro i hi; simp [alloc.vec.Vec.with_capacity] at hi)
+        cases s2Sum with
+        | inr tErr =>
+          obtain ⟨rE, inpE, tmE⟩ := tErr
+          cases Result.ok_injective hcall
+          exact ⟨shR2, htR2, (hpre1.trans hpre2).trans hpreR2, (hmeta1.trans hmeta2).trans hmetaR2,
+            fun fam h => (hnoOkR2 fam s' tmap' (congrArg Sum.inr (by rw [h]))).elim⟩
+        | inl tOk =>
+          obtain ⟨fam, inp3, tm3⟩ := tOk
+          cases Result.ok_injective hcall
+          obtain ⟨hfamWF, finalPairs, hfpLen, hfpMem, htmFold, hr2Final, hfamLen, hprimE, hauxE⟩ :=
+            hokR2 fam s' tmap' rfl
+          refine ⟨shR2, htR2, (hpre1.trans hpre2).trans hpreR2, (hmeta1.trans hmeta2).trans hmetaR2, ?_⟩
+          intro fam' hfamEq
+          cases hfamEq
+          refine ⟨hfamWF, ⟨{
+            kInds := k_inds
+            kCtors := k_ctors
+            kIndsLen := by omega
+            kIndsMatch := hindMatch
+            kCtorsExact := hctExact
+            tmpl0 := tmpl0
+            tmpl := tmpl
+            r1Run := ⟨checks0, checks1, s1, s2, skipVec, hdef, hskipVal, hnewT, hrepC, hpreR2⟩
+            tmplWF := nestedTermsWF_grow htmplWF ht2 htR2 hpreR2
+            tmplLocal := htmplLoc
+            tmplSkip := by rw [hskipTmpl, hskipVal]
+            foundPairs := finalPairs
+            pairsLen := hfpLen
+            r2Match := hr2Final
+            familyLen := hfamLen
+            primaryEntries := hprimE
+            auxEntries := hauxE
+          }, ?_, htmFold⟩⟩
+          intro hbd p hp
+          obtain ⟨t_occ, hmemM⟩ := hfpMem p hp
+          exact (hmapBounds (p.1, t_occ) hmemM).1 hbd
+  · have hjAt : k_all.val[it.i]? = some j := by
+      have h1 : (it.slice.val.drop it.i)[0]? = some j := by rw [← sliceRest, hcons]; rfl
+      rw [List.getElem?_drop, Nat.add_zero, hsl] at h1; exact h1
+    have hitLt : it.i < k_all.val.length := (List.getElem?_eq_some_iff.mp hjAt).1
+    have hit1Sl : it1.slice.val = k_all.val := by
+      have hnextEq := hnext
+      unfold core.slice.iter.IteratorSliceIter.next at hnextEq
+      split at hnextEq
+      · obtain ⟨_, hit1Eq⟩ := Prod.mk.inj (Result.ok_injective hnextEq)
+        rw [← hit1Eq]; exact hsl
+      · cases (Prod.mk.inj (Result.ok_injective hnextEq)).1
+    have hit1I : it1.i = it.i + 1 := by
+      have hnextEq := hnext
+      unfold core.slice.iter.IteratorSliceIter.next at hnextEq
+      split at hnextEq
+      · obtain ⟨_, hit1Eq⟩ := Prod.mk.inj (Result.ok_injective hnextEq)
+        rw [← hit1Eq]
+      · cases (Prod.mk.inj (Result.ok_injective hnextEq)).1
+    obtain ⟨rGet, hget, hcall⟩ := bind_eq_ok hcall
+    cases rGet with
+    | Err e =>
+      cases Result.ok_injective hcall
+      exact ⟨rfl, ht0, Layered.Check.TermsPrefix.refl _, TermsMetaKept.refl _, fun _ h => by cases h⟩
+    | Ok val =>
+      obtain ⟨jd, hclone, hcall⟩ := bind_eq_ok hcall
+      have hrowJ : rows j = some jd := by rw [decl_clone_eq hclone]; exact (env_get_rows her j val).mp hget
+      cases hjdk : jd.kind <;> simp only [hjdk] at hcall
+      all_goals try (
+        obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+        cases Result.ok_injective hcall
+        exact ⟨rfl, ht0, Layered.Check.TermsPrefix.refl _, TermsMetaKept.refl _, fun _ h => by cases h⟩)
+      case Inductive params indices ctors b b1 i3 v1 i4 i5 =>
+        obtain ⟨cs, hcsClone, hcall⟩ := bind_eq_ok hcall
+        have hcsEq : cs = ctors := vec_clone_ok (inst := core.clone.CloneU32) (fun _ => rfl) ctors |> fun h =>
+          Result.ok_injective (hcsClone.symm.trans h)
+        have hjEq : jd.«name» = j := her.names j jd hrowJ
+        obtain ⟨sSum, hloop1, hcall⟩ := bind_eq_ok hcall
+        have hrowJ' : rows j = some (env.Decl.mk jd.«name» jd.params jd.ty
+            (.Inductive params indices ctors b b1 i3 v1 i4 i5)
+            jd.unsafe_ jd.«partial» jd.identity) := by
+          rcases jd with ⟨nD, pD, tyD, kD, uD, partD, idD⟩
+          dsimp only at hjdk ⊢
+          subst hjdk
+          exact hrowJ
+        obtain ⟨hok1, hnoOk1, herrEnv1⟩ := zr_loop0_loop1 k_all nst s0 k_np tmap0 k_inds j it1
+          j jd.«name» jd.params jd.ty params indices ctors b b1 i3 v1 i4 i5 jd.unsafe_ jd.«partial» jd.identity
+          params indices cs rows her heh hjEq.symm rfl rfl hcsEq hrowJ' _ _ _ hloop1
+          (Nat.zero_le _) (alloc.vec.Vec.len_val cs) hctWF
+        cases sSum with
+        | inr pErr =>
+          obtain ⟨r1, i4'⟩ := pErr
+          cases Result.ok_injective hcall
+          have hi4Eq := herrEnv1 r s' rfl
+          rw [hi4Eq]
+          exact ⟨rfl, ht0, Layered.Check.TermsPrefix.refl _, TermsMetaKept.refl _,
+            fun fam h => (hnoOk1 fam s0 (congrArg Sum.inr (by rw [h, hi4Eq]))).elim⟩
+        | inl tOk =>
+          obtain ⟨i4', k_inds1, k_ctors1⟩ := tOk
+          obtain ⟨hi4Eq, indNew, hki1Val, hrowInd, hallInd, hnestInd, hrecInd, hreflInd,
+            hparInd, hixInd, hctInd, hkindInd, hindNewWF, hct1WF, added, hkc1Val, hforAdded⟩ :=
+            hok1 i4' k_inds1 k_ctors1 rfl
+          have hind1WF : ∀ ind ∈ k_inds1.val, IndHandlesIn s0.t ind := by
+            intro ind hi
+            rw [hki1Val, List.mem_append, List.mem_singleton] at hi
+            rcases hi with old | rfl
+            · exact hindWF ind old
+            · exact hindNewWF
+          have hind1Match : ∀ (idx : Nat) j' ind, k_all.val[idx]? = some j' → k_inds1.val[idx]? = some ind →
+              rows j' = some ind.d ∧ ind.all.val = k_all.val ∧
+              ind.nested = 0#usize ∧ ind.recursive = false ∧ ind.reflexive = false ∧
+              ∃ rec refl nstC all res lv,
+                ind.d.kind = .Inductive ind.params ind.indices ind.ctors rec refl nstC all res lv := by
+            intro idx j' ind hj' hi'
+            rw [hki1Val] at hi'
+            by_cases hold : idx < k_inds.val.length
+            · rw [List.getElem?_append_left hold] at hi'
+              exact hindMatch idx j' ind hj' hi'
+            · have hlt' := (List.getElem?_eq_some_iff.mp hi').1
+              rw [List.length_append, List.length_singleton] at hlt'
+              have hidxEq : idx = it.i := by omega
+              subst hidxEq
+              have hjSame := Option.some.inj (hjAt.symm.trans hj')
+              subst j'
+              rw [List.getElem?_append_right (by omega), hlen, Nat.sub_self] at hi'
+              cases Option.some.inj hi'
+              exact ⟨hrowInd, hallInd, hnestInd, hrecInd, hreflInd, hkindInd⟩
+          have hct1Exact : List.Forall₂ (KCtorsRel rows)
+              (k_inds1.val.flatMap fun ind => ind.ctors.val.zipIdx.map fun (cn, cidx) => (ind, cidx, cn))
+              k_ctors1.val := by
+            have hfa : ∀ {α β : Type} {R : α → β → Prop} {a₁ a₂ : List α} {b₁ b₂ : List β},
+                List.Forall₂ R a₁ b₁ → List.Forall₂ R a₂ b₂ → List.Forall₂ R (a₁ ++ a₂) (b₁ ++ b₂) := by
+              intro _ _ _ _ _ _ _ h1 h2
+              induction h1 with
+              | nil => exact h2
+              | cons hr _ ih => exact .cons hr ih
+            rw [hki1Val, hkc1Val, List.flatMap_append, List.flatMap_cons, List.flatMap_nil, List.append_nil]
+            refine hfa hctExact ?_
+            rw [hctInd]
+            have h0 : (0#usize).val = 0 := rfl
+            rw [h0, List.drop_zero] at hforAdded
+            exact hforAdded
+          rw [hi4Eq] at hcall
+          exact ih it1 k_inds1 k_ctors1 r s' tmap' hcall hit1Sl
+            (by rw [hki1Val, List.length_append, List.length_singleton, hlen, hit1I])
+            (by rw [hit1I]; omega) hind1WF hct1WF hind1Match hct1Exact
+
 /-- `Nested.zero_rank_nested_family` (R1 + R2): runs template discovery on `K`'s stored
 constructors under name-blind `TermsPhysOK` (`new_template` + `replace_ctors`), instantiates every
 template auxiliary `(t_aux, t_occ)` at `(us, p_args[..k_np])` via `copy_levels`/`bind`/
-`instantiate_params`/`find_nested_key`, and records `(t_aux, b_aux)` (with `t_aux ≥ env.names.len()`)
-into `target_map'`. Mutates only `s.t` and `target_map`. -/
+`instantiate_params`/`find_nested_key`, and records `(t_aux, b_aux)` into `target_map'`. When
+`arenaLen s.env.names ≤ Usize.max`, every template key satisfies `arenaLen s.env.names ≤ p.1.val`.
+Mutates only `s.t` and `target_map`. -/
 theorem zero_rank_nested_family_spec {nst : inductive.Nested} {s s' : parse.Input}
     {rows : U32 → Option env.Decl} {k_np : Usize} {k_all g_auxs us p_args : Slice U32}
     {target_map target_map' : std.collections.hash.map.HashMap U32 U32
@@ -5207,8 +6799,6 @@ theorem zero_rank_nested_family_spec {nst : inductive.Nested} {s s' : parse.Inpu
       (error_ast.Error error.Diagnostic)}
     (ht : TermsPhysOK s.t) (her : EnvRows s.env rows) (heh : EnvHandlesIn s.t rows)
     (hnst : NestedTermsWF nst s.t)
-    (hnp : k_np.val ≤ p_args.val.length)
-    (hus : ∀ l ∈ us.val, l.val < arenaLen s.t.u.levels)
     (hpargs : ∀ p ∈ p_args.val, p.val < termLen s.t.scope)
     (hcall : inductive.Nested.zero_rank_nested_family nst s k_np k_all g_auxs us p_args
       target_map = .ok (r, s', target_map')) :
@@ -5218,11 +6808,23 @@ theorem zero_rank_nested_family_spec {nst : inductive.Nested} {s s' : parse.Inpu
       ZeroRankFamilyHandlesIn s'.t family.val ∧
       ∃ w : ZeroRankTemplateWitness nst s rows k_np k_all g_auxs us p_args s'.t
         target_map'.contents.lookup family.val,
-        (∀ p ∈ w.foundPairs, arenaLen s.env.names ≤ p.1.val) ∧
+        (arenaLen s.env.names ≤ Usize.max → ∀ p ∈ w.foundPairs, arenaLen s.env.names ≤ p.1.val) ∧
         (∀ k, target_map'.contents.lookup k =
           (w.foundPairs.foldl (fun m (p : U32 × U32) => Function.update m p.1 (some p.2))
             target_map.contents.lookup) k) := by
-  sorry
+  unfold inductive.Nested.zero_rank_nested_family at hcall
+  obtain ⟨iter, hiter, hcall⟩ := bind_eq_ok hcall
+  unfold SharedSlice.Insts.CoreIterTraitsCollectIntoIteratorSharedIter.into_iter at hiter
+  cases Result.ok_injective hiter
+  exact zr_loop0 k_all g_auxs us p_args nst s rows k_np target_map ht her heh hnst hpargs
+    _ _ _ r s' target_map' hcall rfl
+    (by simp [alloc.vec.Vec.with_capacity]) (Nat.zero_le _)
+    (by intro _ h; simp [alloc.vec.Vec.with_capacity] at h)
+    (by intro _ h; simp [alloc.vec.Vec.new] at h)
+    (by intro _ _ _ _ h; simp [alloc.vec.Vec.with_capacity] at h)
+    (by simp [alloc.vec.Vec.with_capacity, alloc.vec.Vec.new])
+
+end ZeroRankNestedFamily
 
 /-! ### Top-level `check_zero_rank_inner`, rewind, and `check_zero_rank` (`inductive.rs:2488-2565`) -/
 
@@ -5231,10 +6833,11 @@ inserts `(k_all[pos], g_auxs[pos])` in order (later position wins on duplicate k
 def zeroRankPrimaryMap (k_all g_auxs : List U32) : U32 → Option U32 :=
   (k_all.zip g_auxs).foldl (fun m p => Function.update m p.1 (some p.2)) (fun _ => none)
 
-/-- R1–R4 per-group witness at rank assignment `pos : Fin nst.groups.val.length → Nat`, surviving
+/-- R1–R4 per-group witness parameterized by a relation `rel g' g` on nested groups, surviving
 the post-check `Terms.rewind` via its existential term store `t_g` extending `s.t`. -/
-def ZeroRankGroupOK (nst : inductive.Nested) (s : parse.Input) (rows : U32 → Option env.Decl)
-    (pos : Fin nst.groups.val.length → Nat) (g : Fin nst.groups.val.length) : Prop :=
+def ZeroRankGroupRel (nst : inductive.Nested) (s : parse.Input) (rows : U32 → Option env.Decl)
+    (rel : Fin nst.groups.val.length → Fin nst.groups.val.length → Prop)
+    (g : Fin nst.groups.val.length) : Prop :=
   ∃ aux₀ occ head p_args container us cd k_np k_ix k_cs k_rec k_refl k_nested k_all k_res k_lv
       g_auxs t_g0 t_g tmap family,
     nst.mapping.val[(nst.groups.val[g.val]'g.isLt).val]? = some (aux₀, occ) ∧
@@ -5272,23 +6875,1069 @@ def ZeroRankGroupOK (nst : inductive.Nested) (s : parse.Input) (rows : U32 → O
             ∀ roots, ZeroRankFieldScanRoots t_g.scope tmap ti bi roots →
               ∀ n (g' : Fin nst.groups.val.length),
                 ZeroRankMentionsConst t_g.scope roots n → ZeroRankGroupOf nst n g' →
-                pos g' < pos g
+                rel g' g
 
-/-- `Nested.check_zero_rank_inner`: runs under name-blind `TermsPhysOK` (no `TermNamesIn`),
-mutates only `s.t` (preserving `TermsMetaKept`), and on `.Ok ()` yields a strict group rank
-`pos : Fin nst.groups.val.length → Nat` witnessing `ZeroRankGroupOK` for every group `g`. -/
+/-- R1–R4 per-group witness at rank assignment `pos : Fin nst.groups.val.length → Nat`, surviving
+the post-check `Terms.rewind` via its existential term store `t_g` extending `s.t`. -/
+def ZeroRankGroupOK (nst : inductive.Nested) (s : parse.Input) (rows : U32 → Option env.Decl)
+    (pos : Fin nst.groups.val.length → Nat) (g : Fin nst.groups.val.length) : Prop :=
+  ZeroRankGroupRel nst s rows (fun g' g => pos g' < pos g) g
+
+section CheckZeroRankInner
+
+attribute [local instance] Classical.propDecidable
+
+private theorem termCell_eq_of_bound_prefix {t₀ t : term.Terms}
+    (h₀ : TermsPhysOK t₀) (ht : TermsPhysOK t) (hpre : TermsPrefix t₀ t)
+    {i : Nat} (hi : i < termLen t₀.scope) {y : expr_ast.Node}
+    (hc : termCell t.scope i = some y) : termCell t₀.scope i = some y := by
+  obtain ⟨x, hx⟩ := Layered.Terms.termCell_some_of_lt h₀.store hi
+  have hx' : termCell t.scope i = some x :=
+    ((termsCellsExtend_of_prefix h₀ ht hpre).1.cells) i x hx
+  rw [hx'] at hc
+  cases Option.some.inj hc
+  exact hx
+
+private theorem spineOf_orig_of_prefix {t₀ t : term.Terms}
+    (h₀ : TermsPhysOK t₀) (ht : TermsPhysOK t) (hpre : TermsPrefix t₀ t) :
+    ∀ {e hd : U32} {argsL : List U32}, SpineOf t.scope e hd argsL →
+      e.val < termLen t₀.scope →
+      SpineOf t₀.scope e hd argsL ∧ hd.val < termLen t₀.scope := by
+  intro e hd argsL hs he
+  revert he
+  induction hs with
+  | head hno =>
+    intro he
+    refine ⟨SpineOf.head ?_, he⟩
+    intro a b hcell
+    apply hno a b
+    have hcells : Leap.Refinement.Terms.TermCellsExtend t₀.scope t.scope :=
+      (termsCellsExtend_of_prefix h₀ ht hpre).1.cells
+    exact hcells _ _ hcell
+  | app hcell hsp ih =>
+    intro he
+    have hcell₀ : termCell t₀.scope _ = some (.App _ _) :=
+      termCell_eq_of_bound_prefix h₀ ht hpre he hcell
+    obtain ⟨aBound, _⟩ := children_lt_of_storeOK h₀.store hcell₀
+    obtain ⟨hsp₀, hdBound⟩ := ih aBound
+    exact ⟨SpineOf.app hcell₀ hsp₀, hdBound⟩
+
+private theorem foldl_update_fixed (l : List (U32 × U32)) (f : U32 → Option U32)
+    (j : U32) (h : ∀ p ∈ l, p.1 ≠ j) :
+    l.foldl (fun m (p : U32 × U32) => Function.update m p.1 (some p.2)) f j = f j := by
+  induction l generalizing f with
+  | nil => rfl
+  | cons p rest ih =>
+    have hp : p.1 ≠ j := h p (List.mem_cons_self ..)
+    have hrest : ∀ q ∈ rest, q.1 ≠ j := fun q hq => h q (List.mem_cons_of_mem _ hq)
+    simp only [List.foldl_cons]
+    rw [ih (Function.update f p.1 (some p.2)) hrest]
+    simp [Function.update, Ne.symm hp]
+
+private def GroupMapFirst (nst : inductive.Nested) (k : Nat)
+    (m : std.collections.hash.map.HashMap U32 Usize rustc_hash.FxBuildHasher alloc.alloc.Global) : Prop :=
+  ∀ aux (gU : Usize),
+    m.contents.lookup aux = some gU ↔
+      ∃ (i : Fin nst.groups.val.length), i.val < k ∧ gU.val = i.val ∧
+        ZeroRankGroupOf nst aux i
+
+private theorem innerLoop0Spec (nst : inductive.Nested) (g : Usize) :
+    ∀ (iter : core.ops.range.Range Usize)
+      (group_of group_of' : std.collections.hash.map.HashMap U32 Usize rustc_hash.FxBuildHasher alloc.alloc.Global),
+      inductive.Nested.check_zero_rank_inner_loop0_loop0 iter nst group_of g = .ok group_of' →
+      iter.«end».val ≤ nst.mapping.val.length →
+      ∀ aux,
+        group_of'.contents.lookup aux =
+          if (∃ k, iter.start.val ≤ k ∧ k < iter.«end».val ∧
+                ∃ occ, nst.mapping.val[k]? = some (aux, occ))
+          then some g else group_of.contents.lookup aux := by
+  partial_induct inductive.Nested.check_zero_rank_inner_loop0_loop0
+  intro loop ih iter group_of group_of' hcall hbound aux
+  dsimp only at hcall
+  obtain ⟨⟨o, iter1⟩, nextCall, hcall⟩ := bind_eq_ok hcall
+  rcases Layered.Check.range_next_cases nextCall with ⟨hend, rfl, rfl⟩ | ⟨hlt, rfl, hstart, hendEq⟩
+  · cases Result.ok_injective hcall
+    have hempty : ¬ ∃ k, iter.start.val ≤ k ∧ k < iter.«end».val ∧
+        ∃ occ, nst.mapping.val[k]? = some (aux, occ) := by
+      rintro ⟨k, hk1, hk2, -⟩
+      omega
+    simp [hempty]
+  · obtain ⟨⟨i, occ⟩, indexCall, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨⟨_, group_of1⟩, insertCall, hcall⟩ := bind_eq_ok hcall
+    have hmap : nst.mapping.val[iter.start.val]? = some (i, occ) := by
+      exact Layered.Nbe.vec_index (by rwa [alloc.vec.Vec.index_slice_index] at indexCall)
+    obtain ⟨_, hsSame, hsOther⟩ := Leap.Refinement.Models.hashMap_insert_spec
+      (build := rustc_hash.FxBuildHasher.Insts.CoreHashBuildHasherFxHasher)
+      (eqK := core.cmp.EqU32) (hashK := U32.Insts.CoreHashHash)
+      Leap.Refinement.Models.eqSpec_u32 group_of group_of1 i g _ insertCall
+    have hlook1 : ∀ q, group_of1.contents.lookup q =
+        if q = i then some g else group_of.contents.lookup q := by
+      intro q
+      by_cases hq : q = i
+      · subst hq; simp [hsSame]
+      · simp [hsOther q hq, hq]
+    have hbound1 : iter1.«end».val ≤ nst.mapping.val.length := by
+      rw [hendEq]
+      exact hbound
+    have htail := ih iter1 group_of1 group_of' hcall hbound1 aux
+    have htail' : group_of'.contents.lookup aux =
+        if (∃ k, iter.start.val + 1 ≤ k ∧ k < iter.«end».val ∧
+              ∃ occ, nst.mapping.val[k]? = some (aux, occ))
+        then some g else group_of1.contents.lookup aux := by
+      simpa [hstart, hendEq] using htail
+    by_cases hwhole : ∃ k, iter.start.val ≤ k ∧ k < iter.«end».val ∧
+        ∃ occ, nst.mapping.val[k]? = some (aux, occ)
+    · rw [ite_eq_left hwhole]
+      by_cases htailMem : ∃ k, iter.start.val + 1 ≤ k ∧ k < iter.«end».val ∧
+          ∃ occ, nst.mapping.val[k]? = some (aux, occ)
+      · rw [ite_eq_left htailMem] at htail'; exact htail'
+      · obtain ⟨k, hk1, hk2, occ', hmapk⟩ := hwhole
+        have hkEq : k = iter.start.val := by
+          by_contra hne
+          exact htailMem ⟨k, by omega, hk2, occ', hmapk⟩
+        subst hkEq
+        have hpair := Option.some.inj (hmap.symm.trans hmapk)
+        have hiaux : i = aux := congrArg Prod.fst hpair
+        rw [ite_eq_right htailMem] at htail'
+        rw [htail', hlook1 aux]
+        simp [hiaux]
+    · rw [ite_eq_right hwhole]
+      by_cases htailMem : ∃ k, iter.start.val + 1 ≤ k ∧ k < iter.«end».val ∧
+          ∃ occ, nst.mapping.val[k]? = some (aux, occ)
+      · exfalso
+        obtain ⟨k, hk1, hk2, occ', hmapk⟩ := htailMem
+        exact hwhole ⟨k, by omega, hk2, occ', hmapk⟩
+      · rw [ite_eq_right htailMem] at htail'
+        rw [htail']
+        have hne : aux ≠ i := by
+          intro heq
+          apply hwhole
+          refine ⟨iter.start.val, le_refl _, hlt, occ, ?_⟩
+          subst heq
+          exact hmap
+        rw [hlook1 aux]
+        simp [hne]
+
+
+private def OrderedStarts (nst : inductive.Nested) : Prop :=
+  ∀ (i : Nat) (hi : i + 1 < nst.groups.val.length),
+    (nst.groups.val[i]'(Nat.lt_of_succ_lt hi)).val ≤ (nst.groups.val[i + 1]'hi).val
+
+private theorem starts_mono {nst : inductive.Nested} (hord : OrderedStarts nst) :
+    ∀ (b a : Nat) (ha : a < nst.groups.val.length) (hb : b < nst.groups.val.length),
+      a ≤ b → (nst.groups.val[a]'ha).val ≤ (nst.groups.val[b]'hb).val := by
+  intro b
+  induction b with
+  | zero =>
+    intro a ha hb hle
+    have ha0 : a = 0 := by omega
+    subst ha0
+    exact le_refl _
+  | succ b ih =>
+    intro a ha hb hle
+    by_cases hab : a = b + 1
+    · subst hab
+      exact le_refl _
+    · have hle' : a ≤ b := by omega
+      have hb' : b < nst.groups.val.length := by omega
+      exact (ih a ha hb' hle').trans (hord b hb)
+
+private theorem zeroRankGroupOf_disjoint {nst : inductive.Nested}
+    (hnd : (nst.mapping.val.map Prod.fst).Nodup) (hord : OrderedStarts nst)
+    {aux : U32} {i j : Fin nst.groups.val.length}
+    (hij : i.val < j.val) (hi : ZeroRankGroupOf nst aux i) (hj : ZeroRankGroupOf nst aux j) :
+    False := by
+  unfold ZeroRankGroupOf at hi hj
+  dsimp only at hi hj
+  obtain ⟨ki, hkiStart, hkiStop, occi, hmapi⟩ := hi
+  obtain ⟨kj, hkjStart, hkjStop, occj, hmapj⟩ := hj
+  have hkilt : ki < nst.mapping.val.length := (List.getElem?_eq_some_iff.mp hmapi).1
+  have hkjlt : kj < nst.mapping.val.length := (List.getElem?_eq_some_iff.mp hmapj).1
+  have hkiEq : ki = kj := by
+    by_contra hne
+    let l := nst.mapping.val.map Prod.fst
+    have hkiL : ki < l.length := by simpa [l] using hkilt
+    have hkjL : kj < l.length := by simpa [l] using hkjlt
+    have hvali : l[ki]'hkiL = aux := by
+      simp only [l, List.getElem_map]
+      exact congrArg Prod.fst (List.getElem?_eq_some_iff.mp hmapi).2
+    have hvalj : l[kj]'hkjL = aux := by
+      simp only [l, List.getElem_map]
+      exact congrArg Prod.fst (List.getElem?_eq_some_iff.mp hmapj).2
+    have hsame : l[ki]'hkiL = l[kj]'hkjL := hvali.trans hvalj.symm
+    have : ki = kj := (List.Nodup.getElem_inj_iff hnd).mp hsame
+    exact hne this
+  subst kj
+  have hiSucc : i.val + 1 < nst.groups.val.length := by omega
+  have hstopI := hkiStop
+  rw [dite_eq_left hiSucc] at hstopI
+  have hstopJ := hkjStart
+  have hmono := starts_mono hord j (i.val + 1) hiSucc j.isLt (by omega)
+  omega
+
+private theorem groupMapFirst_step (nst : inductive.Nested)
+    (g : Usize) (gf : Fin nst.groups.val.length) (hgf : gf.val = g.val)
+    (hboundG : ∀ grp : Fin nst.groups.val.length,
+      (nst.groups.val[grp.val]'grp.isLt).val ≤ nst.mapping.val.length)
+    (hnd : (nst.mapping.val.map Prod.fst).Nodup) (hord : OrderedStarts nst)
+    (group_of group_of1 : std.collections.hash.map.HashMap U32 Usize rustc_hash.FxBuildHasher alloc.alloc.Global)
+    (i1 endV : Usize)
+    (hstartV : i1.val = (nst.groups.val[gf.val]'gf.isLt).val)
+    (hstopV : endV.val = (if h : gf.val + 1 < nst.groups.val.length then
+      (nst.groups.val[gf.val + 1]'h).val else nst.mapping.val.length))
+    (hinner : inductive.Nested.check_zero_rank_inner_loop0_loop0
+      { start := i1, «end» := endV } nst group_of g = .ok group_of1)
+    (hmap : GroupMapFirst nst g.val group_of) :
+    GroupMapFirst nst (g.val + 1) group_of1 := by
+  have hbound : endV.val ≤ nst.mapping.val.length := by
+    rw [hstopV]
+    split_ifs with h
+    · exact hboundG ⟨gf.val + 1, h⟩
+    · exact le_refl _
+  have hspec := innerLoop0Spec nst g { start := i1, «end» := endV } group_of group_of1 hinner hbound
+  have memToZ : ∀ (aux : U32) (k : Nat),
+      i1.val ≤ k → k < endV.val →
+      (∃ occ, nst.mapping.val[k]? = some (aux, occ)) →
+      ZeroRankGroupOf nst aux gf := by
+    intro aux k hk1 hk2 hocc
+    unfold ZeroRankGroupOf
+    dsimp only
+    refine ⟨k, ?_, ?_, hocc⟩
+    · omega
+    · rw [← hstopV]
+      exact hk2
+  intro aux gU
+  constructor
+  · intro hlook
+    have hres := hspec aux
+    by_cases hmem : ∃ k, i1.val ≤ k ∧ k < endV.val ∧
+        ∃ occ, nst.mapping.val[k]? = some (aux, occ)
+    · rw [ite_eq_left hmem] at hres
+      have hgUeq : gU = g := (Option.some.inj (hres.symm.trans hlook)).symm
+      subst hgUeq
+      obtain ⟨k, hk1, hk2, occ, hmapk⟩ := hmem
+      refine ⟨gf, ?_, ?_, memToZ aux k hk1 hk2 ⟨occ, hmapk⟩⟩
+      · omega
+      · exact hgf.symm
+    · rw [ite_eq_right hmem] at hres
+      have hold : group_of.contents.lookup aux = some gU := hres.symm.trans hlook
+      obtain ⟨i, hiLt, hgUVal, hZ⟩ := (hmap aux gU).mp hold
+      refine ⟨i, by omega, hgUVal, hZ⟩
+  · intro hx
+    obtain ⟨i, hiLt, hgUVal, hZ⟩ := hx
+    have hres := hspec aux
+    by_cases hmem : ∃ k, i1.val ≤ k ∧ k < endV.val ∧
+        ∃ occ, nst.mapping.val[k]? = some (aux, occ)
+    · rw [ite_eq_left hmem] at hres
+      have hig : i.val = g.val := by
+        by_cases hilt : i.val < g.val
+        · exfalso
+          have hZg : ZeroRankGroupOf nst aux gf := by
+            obtain ⟨k, hk1, hk2, occ, hmapk⟩ := hmem
+            exact memToZ aux k hk1 hk2 ⟨occ, hmapk⟩
+          have hfi : i.val < gf.val := by omega
+          exact zeroRankGroupOf_disjoint hnd hord hfi hZ hZg
+        · omega
+      have hgU : gU = g := UScalar.eq_of_val_eq (by omega)
+      subst hgU
+      exact hres
+    · rw [ite_eq_right hmem] at hres
+      have hig : i.val < g.val := by
+        by_contra hge
+        have hiEq : i.val = g.val := by omega
+        have him : i = gf := Fin.ext (by omega)
+        subst him
+        apply hmem
+        unfold ZeroRankGroupOf at hZ
+        dsimp only at hZ
+        obtain ⟨k, hk1, hk2, occ, hmapk⟩ := hZ
+        refine ⟨k, ?_, ?_, occ, hmapk⟩
+        · omega
+        · rw [hstopV]
+          exact hk2
+      have hold : group_of.contents.lookup aux = some gU := (hmap aux gU).mpr ⟨i, hig, hgUVal, hZ⟩
+      exact hres.trans hold
+
+private theorem outerLoop0Spec (nst : inductive.Nested) (ngroups : Usize) :
+    ∀ (iter : core.ops.range.Range Usize)
+      (group_of group_of' : std.collections.hash.map.HashMap U32 Usize rustc_hash.FxBuildHasher alloc.alloc.Global),
+      inductive.Nested.check_zero_rank_inner_loop0 iter nst ngroups group_of = .ok group_of' →
+      ngroups.val = nst.groups.val.length →
+      iter.«end».val = nst.groups.val.length →
+      iter.start.val ≤ iter.«end».val →
+      (nst.mapping.val.map Prod.fst).Nodup →
+      OrderedStarts nst →
+      (∀ grp : Fin nst.groups.val.length,
+        (nst.groups.val[grp.val]'grp.isLt).val ≤ nst.mapping.val.length) →
+      GroupMapFirst nst iter.start.val group_of →
+      GroupMapFirst nst iter.«end».val group_of' := by
+  partial_induct inductive.Nested.check_zero_rank_inner_loop0
+  intro loop ih iter group_of group_of' hcall hng hend hle hnd hord hbound hmap
+  dsimp only at hcall
+  obtain ⟨⟨o, iter1⟩, nextCall, hcall⟩ := bind_eq_ok hcall
+  rcases Layered.Check.range_next_cases nextCall with ⟨hendle, rfl, rfl⟩ | ⟨hlt, rfl, hstart, hendEq⟩
+  · cases Result.ok_injective hcall
+    have hstartEqEnd : iter.start.val = iter.«end».val := by omega
+    simpa [hstartEqEnd] using hmap
+  · have hgLt : iter.start.val < nst.groups.val.length := by
+      rw [← hend]
+      exact hlt
+    let gf : Fin nst.groups.val.length := ⟨iter.start.val, hgLt⟩
+    obtain ⟨i, addCall, hcall⟩ := bind_eq_ok hcall
+    have hiDef : i = Usize.wrapping_add iter.start 1#usize := by
+      simp only [lift] at addCall
+      exact (Result.ok_injective addCall).symm
+    have hgroupsLe : nst.groups.val.length ≤ Usize.max := alloc.vec.Vec.len_ineq nst.groups
+    have hival : i.val = iter.start.val + 1 := by
+      rw [hiDef]
+      exact Leap.Refinement.Models.usize_wrapping_add_val _ _
+        (by have h1 : (1#usize).val = 1 := rfl; omega)
+    obtain ⟨endV, endCall, hcall⟩ := bind_eq_ok hcall
+    have hcond : (i < ngroups) ↔ iter.start.val + 1 < nst.groups.val.length := by
+      change i.val < ngroups.val ↔ _
+      rw [hival, hng]
+    have hendVval : endV.val =
+        (if h : gf.val + 1 < nst.groups.val.length then
+          (nst.groups.val[gf.val + 1]'h).val else nst.mapping.val.length) := by
+      by_cases hnext : iter.start.val + 1 < nst.groups.val.length
+      · have hpos : i < ngroups := hcond.mpr hnext
+        rw [ite_eq_left hpos] at endCall
+        simp only [lift, bind_ok] at endCall
+        have hget : nst.groups.val[(iter.start.val + 1)]? = some endV := by
+          have hraw := Layered.Nbe.vec_index (by rwa [alloc.vec.Vec.index_slice_index] at endCall)
+          have hw : (Usize.wrapping_add iter.start 1#usize).val = iter.start.val + 1 :=
+            Leap.Refinement.Models.usize_wrapping_add_val _ _
+              (by have h1 : (1#usize).val = 1 := rfl; omega)
+          rwa [hw] at hraw
+        have helem : nst.groups.val[gf.val + 1]'hnext = endV := by
+          have hltEnd : gf.val + 1 < nst.groups.val.length := hnext
+          have hsome := (List.getElem?_eq_some_iff.mp hget)
+          exact hsome.2
+        rw [dite_eq_left hnext]
+        exact (congrArg UScalar.val helem).symm
+      · have hneg : i < ngroups → False := fun hpos => hnext (hcond.mp hpos)
+        rw [ite_eq_right hneg] at endCall
+        have hendEqVal : endV = alloc.vec.Vec.len nst.mapping :=
+          (Result.ok_injective endCall).symm
+        rw [dite_eq_right hnext]
+        rw [hendEqVal]
+        simp [alloc.vec.Vec.len]
+    obtain ⟨i1, indexCall, hcall⟩ := bind_eq_ok hcall
+    have hgetI1 : nst.groups.val[iter.start.val]? = some i1 :=
+      Layered.Nbe.vec_index (by rwa [alloc.vec.Vec.index_slice_index] at indexCall)
+    have hstartV : i1.val = (nst.groups.val[gf.val]'gf.isLt).val := by
+      have helem : nst.groups.val[gf.val]'gf.isLt = i1 := by
+        exact (List.getElem?_eq_some_iff.mp hgetI1).2
+      exact (congrArg UScalar.val helem).symm
+    obtain ⟨group_of1, innerCall, hcall⟩ := bind_eq_ok hcall
+    have hmap1 := groupMapFirst_step nst iter.start gf rfl hbound hnd hord
+      group_of group_of1 i1 endV hstartV hendVval innerCall hmap
+    have hle1 : iter1.start.val ≤ iter1.«end».val := by
+      rw [hstart, hendEq]
+      omega
+    have hend1 : iter1.«end».val = nst.groups.val.length := by
+      rw [hendEq]
+      exact hend
+    have hmap1' : GroupMapFirst nst iter1.start.val group_of1 := by
+      simpa [hstart] using hmap1
+    have hrec := ih iter1 group_of1 group_of' hcall hng hend1 hle1 hnd hord hbound hmap1'
+    simpa [hendEq] using hrec
+
+
+private theorem loop1_loop0Spec (nst : inductive.Nested) (g gi : Usize)
+    (hgrp : nst.groups.val[g.val]? = some gi) (k_all : alloc.vec.Vec U32) :
+    ∀ (iter : core.ops.range.Range Usize)
+      (g_auxs : alloc.vec.Vec U32)
+      (target_map : std.collections.hash.map.HashMap U32 U32 rustc_hash.FxBuildHasher alloc.alloc.Global)
+      (out : alloc.vec.Vec U32 × std.collections.hash.map.HashMap U32 U32 rustc_hash.FxBuildHasher alloc.alloc.Global),
+      inductive.Nested.check_zero_rank_inner_loop1_loop0 iter nst g k_all g_auxs target_map =
+        .ok out →
+      iter.start.val ≤ iter.«end».val →
+      iter.«end».val ≤ k_all.val.length →
+      gi.val + iter.start.val ≤ Usize.max →
+      ∃ pairs : List (U32 × U32),
+        out.1.val = g_auxs.val ++ pairs.map Prod.snd ∧
+        pairs.length = iter.«end».val - iter.start.val ∧
+        (∀ (j : Nat) kp ap, pairs[j]? = some (kp, ap) →
+          ∃ occ, k_all.val[iter.start.val + j]? = some kp ∧
+            nst.mapping.val[gi.val + (iter.start.val + j)]? = some (ap, occ)) ∧
+        ∀ q, out.2.contents.lookup q =
+          pairs.foldl (fun m (p : U32 × U32) => Function.update m p.1 (some p.2))
+            target_map.contents.lookup q := by
+  partial_induct inductive.Nested.check_zero_rank_inner_loop1_loop0
+  intro loop ih iter g_auxs target_map out hcall hle hbound hno
+  dsimp only at hcall
+  obtain ⟨⟨o, iter1⟩, nextCall, hcall⟩ := bind_eq_ok hcall
+  rcases Layered.Check.range_next_cases nextCall with ⟨hendle, rfl, rfl⟩ | ⟨hlt, rfl, hstart, hendEq⟩
+  · have hout := Result.ok_injective hcall
+    obtain ⟨hg, ht⟩ := Prod.mk.inj hout
+    rw [← hg, ← ht]
+    refine ⟨[], by simp, ?_, ?_, ?_⟩
+    · simpa only [List.length_nil] using (Nat.sub_eq_zero_of_le hendle).symm
+    · intro j kp ap hj
+      simp at hj
+    · intro q
+      simp
+  · obtain ⟨i, groupIndex, hcall⟩ := bind_eq_ok hcall
+    have hgetGrp : nst.groups.val[g.val]? = some i :=
+      Layered.Nbe.vec_index (by rwa [alloc.vec.Vec.index_slice_index] at groupIndex)
+    have hiEq : i = gi := Option.some.inj (hgetGrp.symm.trans hgrp)
+    subst i
+    obtain ⟨i1, addCall, hcall⟩ := bind_eq_ok hcall
+    simp only [lift] at addCall
+    have hi1Def : Usize.wrapping_add gi iter.start = i1 :=
+      Result.ok_injective addCall
+    have hi1Val : i1.val = gi.val + iter.start.val := by
+      rw [← hi1Def]
+      exact Leap.Refinement.Models.usize_wrapping_add_val _ _ hno
+    obtain ⟨⟨aux, occ⟩, mapIndex, hcall⟩ := bind_eq_ok hcall
+    have hmapAt : nst.mapping.val[i1.val]? = some (aux, occ) :=
+      Layered.Nbe.vec_index (by rwa [alloc.vec.Vec.index_slice_index] at mapIndex)
+    have hmapAtVal : nst.mapping.val[gi.val + iter.start.val]? = some (aux, occ) := by
+      rwa [hi1Val] at hmapAt
+    have hmapInBounds : gi.val + iter.start.val < nst.mapping.val.length :=
+      (List.getElem?_eq_some_iff.mp hmapAtVal).1
+    obtain ⟨g_auxs1, pushCall, hcall⟩ := bind_eq_ok hcall
+    have hpushVal : g_auxs1.val = g_auxs.val ++ [aux] :=
+      Leap.Refinement.Models.vec_push_val pushCall
+    obtain ⟨i2, kIndex, hcall⟩ := bind_eq_ok hcall
+    have hkAt : k_all.val[iter.start.val]? = some i2 :=
+      Layered.Nbe.vec_index (by rwa [alloc.vec.Vec.index_slice_index] at kIndex)
+    obtain ⟨⟨prevT, target_map1⟩, insertCall, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨_, hinsSame, hinsOther⟩ := Leap.Refinement.Models.hashMap_insert_spec
+      (build := rustc_hash.FxBuildHasher.Insts.CoreHashBuildHasherFxHasher)
+      (eqK := core.cmp.EqU32) (hashK := U32.Insts.CoreHashHash)
+      Leap.Refinement.Models.eqSpec_u32 target_map target_map1 i2 aux prevT insertCall
+    have hle1 : iter1.start.val ≤ iter1.«end».val := by
+      rw [hstart, hendEq]
+      omega
+    have hbound1 : iter1.«end».val ≤ k_all.val.length := by
+      rw [hendEq]
+      exact hbound
+    have hno1 : gi.val + iter1.start.val ≤ Usize.max := by
+      rw [hstart]
+      have hmb := alloc.vec.Vec.len_ineq nst.mapping
+      omega
+    obtain ⟨rest, hgRest, hlenRest, hperRest, htRest⟩ :=
+      ih iter1 g_auxs1 target_map1 out hcall hle1 hbound1 hno1
+    refine ⟨(i2, aux) :: rest, ?_, ?_, ?_, ?_⟩
+    · rw [hgRest, hpushVal]
+      simp [List.append_assoc]
+    · rw [List.length_cons, hlenRest, hstart, hendEq]
+      omega
+    · intro j kp ap hj
+      cases j with
+      | zero =>
+        simp only [List.getElem?_cons_zero, Option.some.injEq] at hj
+        injection hj with h1 h2
+        subst h1
+        subst h2
+        refine ⟨occ, ?_, ?_⟩
+        · simpa using hkAt
+        · simpa using hmapAtVal
+      | succ j =>
+        have hj' : rest[j]? = some (kp, ap) := by
+          simpa using hj
+        obtain ⟨occ', hk, hmp⟩ := hperRest j kp ap hj'
+        refine ⟨occ', ?_, ?_⟩
+        · rw [show iter.start.val + (j + 1) = iter1.start.val + j by omega]
+          exact hk
+        · rw [show gi.val + (iter.start.val + (j + 1)) = gi.val + (iter1.start.val + j) by omega]
+          exact hmp
+    · intro q
+      have hmap1Lookup : target_map1.contents.lookup =
+          Function.update target_map.contents.lookup i2 (some aux) := by
+        funext x
+        by_cases hx : x = i2
+        · subst hx
+          simp [hinsSame]
+        · simp [Function.update, hx, hinsOther x hx]
+      simpa [List.foldl_cons, hmap1Lookup] using htRest q
+
+private theorem zero_rank_ordinary_family_inner_env_only (a : parse.Input) :
+    ∀ (it : alloc.vec.into_iter.IntoIter U32) (acc : alloc.vec.Vec U32) out,
+      inductive.Nested.zero_rank_ordinary_family_loop0_loop0 it a acc = .ok out →
+      ∀ (b : parse.Input), a.env = b.env →
+        match out with
+        | .inl (a', v) => a' = a ∧ inductive.Nested.zero_rank_ordinary_family_loop0_loop0 it b acc = .ok (.inl (b, v))
+        | .inr r => inductive.Nested.zero_rank_ordinary_family_loop0_loop0 it b acc = .ok (.inr r) := by
+  refine inductive.Nested.zero_rank_ordinary_family_loop0_loop0.fixpoint_induct a
+    (fun loop =>
+      ∀ (it : alloc.vec.into_iter.IntoIter U32) (acc : alloc.vec.Vec U32) out,
+        loop it acc = Result.ok out →
+        ∀ (b : parse.Input), a.env = b.env →
+          match out with
+          | Sum.inl (a', v) => a' = a ∧ inductive.Nested.zero_rank_ordinary_family_loop0_loop0 it b acc = Result.ok (Sum.inl (b, v))
+          | Sum.inr r => inductive.Nested.zero_rank_ordinary_family_loop0_loop0 it b acc = Result.ok (Sum.inr r))
+    (by admissible_call_eq_ok) ?_
+  intro loop ih it acc out hc b hab
+  dsimp only at hc
+  obtain ⟨⟨o, it1⟩, hnext, hc⟩ := bind_eq_ok hc
+  cases o with
+  | none =>
+    cases Result.ok_injective hc
+    refine ⟨rfl, ?_⟩
+    rw [inductive.Nested.zero_rank_ordinary_family_loop0_loop0.eq_def, hnext, bind_ok]
+    rfl
+  | some cn =>
+    obtain ⟨rget, hget, hc⟩ := bind_eq_ok hc
+    cases rget with
+    | Err e =>
+      cases Result.ok_injective hc
+      rw [inductive.Nested.zero_rank_ordinary_family_loop0_loop0.eq_def, hnext, bind_ok]
+      change (do
+        let r ← env.Environment.get b.env cn
+        match r with
+        | core.result.Result.Ok val =>
+          let tmpl_tys1 ← alloc.vec.Vec.push acc val.ty
+          inductive.Nested.zero_rank_ordinary_family_loop0_loop0 it1 b tmpl_tys1
+        | core.result.Result.Err e => Result.ok (Sum.inr (core.result.Result.Err e))) =
+        Result.ok (Sum.inr (core.result.Result.Err e))
+      rw [← hab, hget, bind_ok]
+    | Ok val =>
+      obtain ⟨acc1, hpush, hc⟩ := bind_eq_ok hc
+      have hrec := ih it1 acc1 out hc b hab
+      cases out with
+      | inl p =>
+        obtain ⟨rfl, heq⟩ := hrec
+        refine ⟨rfl, ?_⟩
+        rw [inductive.Nested.zero_rank_ordinary_family_loop0_loop0.eq_def, hnext, bind_ok]
+        change (do
+          let r ← env.Environment.get b.env cn
+          match r with
+          | core.result.Result.Ok val =>
+            let tmpl_tys1 ← alloc.vec.Vec.push acc val.ty
+            inductive.Nested.zero_rank_ordinary_family_loop0_loop0 it1 b tmpl_tys1
+          | core.result.Result.Err e => Result.ok (Sum.inr (core.result.Result.Err e))) =
+          Result.ok (Sum.inl (b, p.2))
+        rw [← hab, hget, bind_ok]
+        dsimp only
+        rw [hpush, bind_ok]
+        exact heq
+      | inr r =>
+        rw [inductive.Nested.zero_rank_ordinary_family_loop0_loop0.eq_def, hnext, bind_ok]
+        change (do
+          let r ← env.Environment.get b.env cn
+          match r with
+          | core.result.Result.Ok val =>
+            let tmpl_tys1 ← alloc.vec.Vec.push acc val.ty
+            inductive.Nested.zero_rank_ordinary_family_loop0_loop0 it1 b tmpl_tys1
+          | core.result.Result.Err e => Result.ok (Sum.inr (core.result.Result.Err e))) =
+          Result.ok (Sum.inr r)
+        rw [← hab, hget, bind_ok]
+        dsimp only
+        rw [hpush, bind_ok]
+        exact hrec
+
+private theorem zero_rank_ordinary_family_loop0_env_only (k_all g_auxs : Slice U32)
+    (nst : inductive.Nested) (k_np : Usize) :
+    ∀ (it : core.ops.range.Range Usize) (a : parse.Input)
+      (acc : alloc.vec.Vec (Usize × alloc.vec.Vec U32 × alloc.vec.Vec inductive.Ctor)) out,
+      inductive.Nested.zero_rank_ordinary_family_loop0 k_all g_auxs it nst a k_np acc = .ok out →
+      ∀ (b : parse.Input), a.env = b.env →
+        inductive.Nested.zero_rank_ordinary_family_loop0 k_all g_auxs it nst b k_np acc = .ok out := by
+  refine inductive.Nested.zero_rank_ordinary_family_loop0.fixpoint_induct k_all g_auxs nst k_np
+    (fun loop =>
+      ∀ (it : core.ops.range.Range Usize) (a : parse.Input)
+        (acc : alloc.vec.Vec (Usize × alloc.vec.Vec U32 × alloc.vec.Vec inductive.Ctor)) out,
+        loop it a acc = Result.ok out →
+        ∀ (b : parse.Input), a.env = b.env →
+          inductive.Nested.zero_rank_ordinary_family_loop0 k_all g_auxs it nst b k_np acc = Result.ok out)
+    (by admissible_call_eq_ok) ?_
+  intro loop ih it a acc out hc b hab
+  dsimp only at hc
+  obtain ⟨⟨o, it1⟩, hnext, hc1⟩ := bind_eq_ok hc
+  rw [inductive.Nested.zero_rank_ordinary_family_loop0.eq_def, hnext, bind_ok]
+  cases o with
+  | none =>
+    cases Result.ok_injective hc1
+    rfl
+  | some pos =>
+    obtain ⟨j, hj, hc2⟩ := bind_eq_ok hc1
+    obtain ⟨baux, hbaux, hc3⟩ := bind_eq_ok hc2
+    obtain ⟨rget, hget, hc4⟩ := bind_eq_ok hc3
+    simp only [Aeneas.Std.uncurry_apply_pair, hj, bind_ok, hbaux, ← hab, hget]
+    cases rget with
+    | Err e =>
+      cases Result.ok_injective hc4
+      rfl
+    | Ok val =>
+      obtain ⟨jd, hcl, hc5⟩ := bind_eq_ok hc4
+      simp only [hcl, bind_ok]
+      cases hjdk : jd.kind
+      case Inductive _ _ cs _ _ _ _ _ _ =>
+        simp only [hjdk] at hc5 ⊢
+        obtain ⟨it2, hit2, hcIt2⟩ := bind_eq_ok hc5
+        obtain ⟨sSum, hsSum, hcSum⟩ := bind_eq_ok hcIt2
+        have hs2 := zero_rank_ordinary_family_inner_env_only a it2 _ sSum hsSum b hab
+        simp only [hit2, bind_ok]
+        cases sSum with
+        | inr r1 =>
+          cases Result.ok_injective hcSum
+          simp only [hs2, bind_ok]
+        | inl p =>
+          obtain ⟨a1, ttys⟩ := p
+          obtain ⟨ha1Eq, hs2Eq⟩ := hs2
+          subst ha1Eq
+          obtain ⟨bctors, hbc, hcBc⟩ := bind_eq_ok hcSum
+          obtain ⟨acc1, hpush, hcPush⟩ := bind_eq_ok hcBc
+          simp only [hs2Eq, bind_ok, Aeneas.Std.uncurry_apply_pair, hbc, hpush]
+          exact ih it1 a1 acc1 out hcPush b hab
+      all_goals
+        simp only [hjdk] at hc5 ⊢
+        obtain ⟨e, he, hcE⟩ := bind_eq_ok hc5
+        cases Result.ok_injective hcE
+        simp only [he, bind_ok]
+
+private theorem zero_rank_ordinary_family_env_only {nst : inductive.Nested} {s₁ s₂ : parse.Input}
+    {k_np : Usize} {k_all g_auxs : Slice U32}
+    {fam : alloc.vec.Vec (Usize × alloc.vec.Vec U32 × alloc.vec.Vec inductive.Ctor)}
+    (henv : s₁.env = s₂.env)
+    (hcall : inductive.Nested.zero_rank_ordinary_family nst s₁ k_np k_all g_auxs = .ok (.Ok fam)) :
+    inductive.Nested.zero_rank_ordinary_family nst s₂ k_np k_all g_auxs = .ok (.Ok fam) := by
+  unfold inductive.Nested.zero_rank_ordinary_family at hcall ⊢
+  exact zero_rank_ordinary_family_loop0_env_only k_all g_auxs nst k_np _ s₁ _ (.Ok fam) hcall s₂ henv
+
+private theorem zeroRankGroupRel_mono {nst : inductive.Nested} {s : parse.Input}
+    {rows : U32 → Option env.Decl}
+    {r₁ r₂ : Fin nst.groups.val.length → Fin nst.groups.val.length → Prop}
+    {g : Fin nst.groups.val.length}
+    (h : ZeroRankGroupRel nst s rows r₁ g) (hmono : ∀ g', r₁ g' g → r₂ g' g) :
+    ZeroRankGroupRel nst s rows r₂ g := by
+  obtain ⟨aux₀, occ, head, p_args, container, us, cd, k_np, k_ix, k_cs, k_rec, k_refl, k_nested,
+    k_all, k_res, k_lv, g_auxs, t_g0, t_g, tmap, family, h1, h2, h3, h4, h5, h6, h7, h8, h9,
+    h10, h11, h12, h13, h14, h15, h16, h17⟩ := h
+  refine ⟨aux₀, occ, head, p_args, container, us, cd, k_np, k_ix, k_cs, k_rec, k_refl, k_nested,
+    k_all, k_res, k_lv, g_auxs, t_g0, t_g, tmap, family, h1, h2, h3, h4, h5, h6, h7, h8, h9,
+    h10, h11, h12, h13, h14, h15, h16, ?_⟩
+  intro entry hentry
+  obtain ⟨hlen, hctors⟩ := h17 entry hentry
+  refine ⟨hlen, fun cidx tmpl_ty b_ctor hct hcb => ?_⟩
+  obtain ⟨tDoms, bDoms, tMid, bMid, hl1, hl2, hp1, hp2, hp3, hp4, hf⟩ := hctors cidx tmpl_ty b_ctor hct hcb
+  exact ⟨tDoms, bDoms, tMid, bMid, hl1, hl2, hp1, hp2, hp3, hp4,
+    fun fidx ti bi hti hbi roots hr n g' hm hg' => hmono g' (hf fidx ti bi hti hbi roots hr n g' hm hg')⟩
+
+private def ZeroRankGroupEdges (nst : inductive.Nested) (s : parse.Input)
+    (rows : U32 → Option env.Decl)
+    (edges : std.collections.hash.set.HashSet (Usize × Usize) rustc_hash.FxBuildHasher alloc.alloc.Global)
+    (g : Fin nst.groups.val.length) : Prop :=
+  ZeroRankGroupRel nst s rows
+    (fun g' g => ∃ g'U gU : Usize, g'U.val = g'.val ∧ gU.val = g.val ∧
+      (edges.map.contents.lookup (g'U, gU)).isSome) g
+
+private theorem zeroRankGroupEdges_mono {nst : inductive.Nested} {s : parse.Input}
+    {rows : U32 → Option env.Decl}
+    {e₁ e₂ : std.collections.hash.set.HashSet (Usize × Usize) rustc_hash.FxBuildHasher alloc.alloc.Global}
+    {g : Fin nst.groups.val.length}
+    (h : ZeroRankGroupEdges nst s rows e₁ g)
+    (hmono : ∀ e, (e₁.map.contents.lookup e).isSome → (e₂.map.contents.lookup e).isSome) :
+    ZeroRankGroupEdges nst s rows e₂ g :=
+  zeroRankGroupRel_mono h fun _ ⟨g'U, gU, hg'V, hgV, hmem⟩ => ⟨g'U, gU, hg'V, hgV, hmono _ hmem⟩
+
+private theorem spineOf_args_lt {t : term.Terms} (ht : TermsPhysOK t) :
+    ∀ {e hd : U32} {args : List U32}, SpineOf t.scope e hd args → e.val < termLen t.scope →
+      ∀ a ∈ args, a.val < termLen t.scope := by
+  intro e hd args hsp he
+  induction hsp with
+  | head _ => intro a ha; cases ha
+  | app hcell hsp' ih =>
+    obtain ⟨hf, ha⟩ := children_lt_of_storeOK ht.store hcell
+    intro x hx
+    rw [List.mem_append, List.mem_singleton] at hx
+    rcases hx with old | rfl
+    · exact ih hf x old
+    · exact ha
+
+private theorem view_node_const_decode {t : term.Terms} (ht : TermsPhysOK t) {hd container : U32}
+    {empty : Bool} (hview : scope_backend.Storage.view_node t.scope hd = .ok (.Const container empty)) :
+    ∃ us : expr_ast.universe_args.UniverseArgs,
+      termCell t.scope hd.val = some (.Const container us) ∧
+      (empty = true → UniverseArgs.toList us = []) ∧
+      (∀ sv, scope_backend.Storage.const_universe_args t.scope hd = .ok sv →
+        sv.data.val = UniverseArgs.toList us) := by
+  unfold scope_backend.Storage.view_node scope_backend.Storage.view_packed scope_backend.PackedNode.decode_view at hview
+  simp only [lift, bind_ok] at hview
+  obtain ⟨p, hp, hview⟩ := bind_eq_ok hview
+  have hpCell : arenaCell t.scope.packed hd.val = some p := by
+    have := arenaCell_of_index (α := scope_backend.PackedNode) hp
+    rwa [cast_usize_val] at this
+  have hhdLt : hd.val < termLen t.scope := ht.store.terms.store.packed.some_lt hpCell
+  obtain ⟨nd, hndCell⟩ := Layered.Terms.termCell_some_of_lt ht.store hhdLt
+  cases hpk : p.kind <;> simp only [hpk] at hview
+  case Const =>
+    have hinj := Result.ok_injective hview
+    cases hinj
+    rw [termCell_eq, hpCell, Option.bind_some] at hndCell
+    simp only [packedTerm, hpk] at hndCell
+    cases hcl : constLevels t.scope p with
+    | none => simp [hcl] at hndCell
+    | some ls =>
+      simp [hcl] at hndCell
+      cases hua : universeArgsOfList ls with
+      | none => simp [hua] at hndCell
+      | some us =>
+        simp [hua] at hndCell
+        subst nd
+        have husLs : UniverseArgs.toList us = ls := universeArgsOfList_toList hua
+        refine ⟨us, by rw [termCell_eq, hpCell, Option.bind_some]; simp [packedTerm, hpk, hcl, hua], ?_, ?_⟩
+        · intro hempty
+          rw [husLs]
+          have hzero : p.b = 0#u32 := of_decide_eq_true hempty
+          unfold constLevels at hcl
+          simp only [hzero, ↓reduceIte] at hcl
+          exact (Option.some.inj hcl).symm
+        · intro sv hsv
+          rw [husLs]
+          unfold scope_backend.Storage.const_universe_args at hsv
+          simp only [lift, bind_ok] at hsv
+          obtain ⟨p', hp', hsv⟩ := bind_eq_ok hsv
+          have hp'Cell : arenaCell t.scope.packed hd.val = some p' := by
+            have := arenaCell_of_index (α := scope_backend.PackedNode) hp'
+            rwa [cast_usize_val] at this
+          rw [hpCell, Option.some.injEq] at hp'Cell
+          subst p'
+          exact const_universe_args_spec ht.store.terms.store.level_args ht.store.terms.store.levelArgsBound hcl hsv
+  case Let =>
+    iterate 3 obtain ⟨_, _, hview⟩ := bind_eq_ok hview
+    cases Result.ok_injective hview
+  case Proj =>
+    iterate 3 obtain ⟨_, _, hview⟩ := bind_eq_ok hview
+    cases Result.ok_injective hview
+  all_goals cases Result.ok_injective hview
+
+private theorem innerLoop1Spec (nst : inductive.Nested) (s0 : parse.Input) (rows : U32 → Option env.Decl)
+    (ngroups : Usize)
+    (group_of : std.collections.hash.map.HashMap U32 Usize rustc_hash.FxBuildHasher alloc.alloc.Global)
+    (ht0 : TermsPhysOK s0.t) (her : EnvRows s0.env rows) (heh : EnvHandlesIn s0.t rows)
+    (hnst0 : NestedTermsWF nst s0.t)
+    (hng : ngroups.val = nst.groups.val.length) :
+    ∀ (iter : core.ops.range.Range Usize) (inp s' : parse.Input)
+      (edges : std.collections.hash.set.HashSet (Usize × Usize) rustc_hash.FxBuildHasher alloc.alloc.Global)
+      (r : core.result.Result Unit (error_ast.Error error.Diagnostic)),
+      inductive.Nested.check_zero_rank_inner_loop1 iter nst inp ngroups group_of edges = .ok (r, s') →
+      iter.«end».val = nst.groups.val.length →
+      iter.start.val ≤ iter.«end».val →
+      inp = { s0 with t := inp.t } →
+      TermsPhysOK inp.t → TermsPrefix s0.t inp.t →
+      s' = { s0 with t := s'.t } ∧
+      TermsPhysOK s'.t ∧ TermsPrefix inp.t s'.t ∧ TermsMetaKept inp.t s'.t ∧
+      (r = .Ok () → arenaLen s0.env.names ≤ Usize.max →
+        GroupMapFirst nst nst.groups.val.length group_of →
+        (∀ g : Fin nst.groups.val.length, g.val < iter.start.val → ZeroRankGroupEdges nst s0 rows edges g) →
+        ∃ pos : Fin nst.groups.val.length → Nat,
+          ∀ g : Fin nst.groups.val.length, ZeroRankGroupOK nst s0 rows pos g) := by
+  partial_induct inductive.Nested.check_zero_rank_inner_loop1
+  intro loop ih iter inp s' edges r hcall hend hle hinpEq ht hpreS
+  obtain ⟨⟨o, iter1⟩, hnext, hcall⟩ := bind_eq_ok hcall
+  rcases Layered.Check.range_next_cases hnext with ⟨hendle, rfl, rfl⟩ | ⟨hlt, rfl, hstart, hendEq⟩
+  · obtain ⟨rAc, hac, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcall)
+    refine ⟨hinpEq, ht, Layered.Check.TermsPrefix.refl _, TermsMetaKept.refl _, ?_⟩
+    intro hrOk _ _ hprev
+    subst hrOk
+    obtain ⟨pos0, hpos0⟩ := zero_rank_check_acyclic_spec hac
+    let pos : Fin nst.groups.val.length → Nat := fun g => pos0 ⟨g.val, by omega⟩
+    refine ⟨pos, fun g => ?_⟩
+    have hgLt : g.val < iter.start.val := by omega
+    exact zeroRankGroupRel_mono (hprev g hgLt) fun g' ⟨g'U, gU, hg'V, hgV, hmem⟩ => by
+      have hltPos := hpos0 g'U gU (by omega) (by omega) hmem
+      simpa [pos, hg'V, hgV] using hltPos
+  · have hgLt : iter.start.val < nst.groups.val.length := by omega
+    let gf : Fin nst.groups.val.length := ⟨iter.start.val, hgLt⟩
+    obtain ⟨gi, hgiIdx, hcall⟩ := bind_eq_ok hcall
+    have hgiAt : nst.groups.val[iter.start.val]? = some gi :=
+      Layered.Nbe.vec_index (by rwa [alloc.vec.Vec.index_slice_index] at hgiIdx)
+    have hgiEq : gi.val = (nst.groups.val[gf.val]'gf.isLt).val :=
+      congrArg UScalar.val (List.getElem?_eq_some_iff.mp hgiAt).2.symm
+    obtain ⟨⟨aux₀, occ⟩, hmapIdx, hcall⟩ := bind_eq_ok hcall
+    have hmapAt : nst.mapping.val[gi.val]? = some (aux₀, occ) :=
+      Layered.Nbe.vec_index (by rwa [alloc.vec.Vec.index_slice_index] at hmapIdx)
+    have hoccLt0 : occ.val < termLen s0.t.scope := hnst0.mapping (aux₀, occ) (List.mem_of_getElem? hmapAt)
+    obtain ⟨⟨head, p_args_buf⟩, hspine, hcall⟩ := bind_eq_ok hcall
+    obtain ⟨hargsOK, hspineInp⟩ := terms_spine_SpineOf hspine
+    obtain ⟨hspine0, hheadLt0⟩ :=
+      spineOf_orig_of_prefix ht0 ht hpreS hspineInp hoccLt0
+    obtain ⟨p_args_sl, hasSlice, hcall⟩ := bind_eq_ok hcall
+    have hpSlVal : p_args_sl.val = argsVal p_args_buf := args_as_slice hargsOK hasSlice
+    obtain ⟨p_args, hpVec, hcall⟩ := bind_eq_ok hcall
+    have hpVecVal : p_args.val = argsVal p_args_buf := (slice_to_vec_u32 hpVec).trans hpSlVal
+    simp only [term.Terms.Insts.CoreOpsDerefDerefStorage.deref, bind_ok] at hcall
+    obtain ⟨nv, hview, hcall⟩ := bind_eq_ok hcall
+    cases nv
+    case Const container empty =>
+      obtain ⟨us, husCall, hcall⟩ := bind_eq_ok hcall
+      obtain ⟨usNode, hheadCellInp, hemptyUs, hconstArgs⟩ := view_node_const_decode ht hview
+      have hheadCell0 : termCell s0.t.scope head.val = some (.Const container usNode) :=
+        termCell_eq_of_bound_prefix ht0 ht hpreS hheadLt0 hheadCellInp
+      have husVal : us.val = UniverseArgs.toList usNode := by
+        cases empty with
+        | true =>
+          simp only [↓reduceIte] at husCall
+          cases Result.ok_injective husCall
+          exact (hemptyUs rfl).symm
+        | false =>
+          simp only [Bool.false_eq_true, ↓reduceIte] at husCall
+          obtain ⟨sv, hsv, husCall⟩ := bind_eq_ok husCall
+          obtain ⟨svSl, hsvSl, husCall⟩ := bind_eq_ok husCall
+          have hsvSlVal : svSl.val = sv.data.val := by
+            unfold smallvec.SmallVec.Insts.CoreOpsDerefDerefSlice.deref at hsvSl
+            cases Result.ok_injective hsvSl; rfl
+          exact ((slice_to_vec_u32 husCall).trans hsvSlVal).trans (hconstArgs sv hsv)
+      obtain ⟨rGet, hget, hcall⟩ := bind_eq_ok hcall
+      cases rGet with
+      | Err _ =>
+        cases Result.ok_injective hcall
+        exact ⟨hinpEq, ht, Layered.Check.TermsPrefix.refl _, TermsMetaKept.refl _, fun h => by cases h⟩
+      | Ok val =>
+        obtain ⟨cd, hclone, hcall⟩ := bind_eq_ok hcall
+        have hrowC : rows container = some cd := by
+          rw [decl_clone_eq hclone]
+          have henv : inp.env = s0.env := by rw [hinpEq]
+          exact (env_get_rows (henv ▸ her) container val).mp hget
+        cases hcdk : cd.kind <;> simp only [hcdk] at hcall
+        all_goals try (
+          obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+          cases Result.ok_injective hcall
+          exact ⟨hinpEq, ht, Layered.Check.TermsPrefix.refl _, TermsMetaKept.refl _, fun h => by cases h⟩)
+        case Inductive k_np k_ix k_cs k_rec k_refl k_nested k_all k_res k_lv =>
+          split at hcall
+          · obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+            cases Result.ok_injective hcall
+            exact ⟨hinpEq, ht, Layered.Check.TermsPrefix.refl _, TermsMetaKept.refl _, fun h => by cases h⟩
+          · rename_i hnotLt
+            have hnpLe : k_np.val ≤ p_args.val.length := by
+              change ¬ (p_args.val.length < k_np.val) at hnotLt; omega
+            obtain ⟨tmap0, htmap0, hcall⟩ := bind_eq_ok hcall
+            have htmap0Empty : ∀ q, tmap0.contents.lookup q = none :=
+              fun q => by rw [FiniteMap.lookup, hashMapDefaultEntries htmap0]; rfl
+            obtain ⟨⟨g_auxs1, tmap1⟩, hloop10, hcall⟩ := bind_eq_ok hcall
+            have hgiBound : gi.val + 0 ≤ Usize.max := by
+              have h1 := hnst0.groups gi (List.mem_of_getElem? hgiAt)
+              have h2 := alloc.vec.Vec.len_ineq nst.mapping
+              omega
+            obtain ⟨pairs, hgAuxEq, hpairsLen, hperPair, htmap1Eq⟩ :=
+              loop1_loop0Spec nst iter.start gi hgiAt k_all _ _ _ _ hloop10
+                (Nat.zero_le _) (Nat.le_of_eq (alloc.vec.Vec.len_val k_all)) hgiBound
+            have hgAuxLen : g_auxs1.val.length = k_all.val.length := by
+              rw [hgAuxEq, List.length_append, List.length_map, hpairsLen]
+              simp [alloc.vec.Vec.with_capacity, alloc.vec.Vec.new, alloc.vec.Vec.len]
+            have hpairsZip : pairs = k_all.val.zip g_auxs1.val := by
+              apply List.ext_getElem
+              · rw [List.length_zip, hgAuxLen, Nat.min_self, hpairsLen]
+                simp [alloc.vec.Vec.len]
+              · intro idx h1 h2
+                obtain ⟨occ', hkAt, hmAt⟩ := hperPair idx (pairs[idx]'h1).1 (pairs[idx]'h1).2
+                  (List.getElem?_eq_getElem h1)
+                have hzero : (0#usize).val = 0 := rfl
+                rw [hzero, Nat.zero_add] at hkAt
+                have hidxK : idx < k_all.val.length := (List.getElem?_eq_some_iff.mp hkAt).1
+                have hkVal : k_all.val[idx]'hidxK = (pairs[idx]'h1).1 :=
+                  (List.getElem?_eq_some_iff.mp hkAt).2
+                have hgVal : g_auxs1.val[idx]'(by rw [hgAuxLen]; exact hidxK) = (pairs[idx]'h1).2 := by
+                  simp [hgAuxEq, alloc.vec.Vec.with_capacity, alloc.vec.Vec.new]
+                simp only [List.getElem_zip, hkVal, hgVal, Prod.mk.eta]
+            have htmap1Prim : ∀ q, tmap1.contents.lookup q = zeroRankPrimaryMap k_all.val g_auxs1.val q := by
+              intro q
+              rw [htmap1Eq q, hpairsZip, zeroRankPrimaryMap]
+              have hf : tmap0.contents.lookup = fun _ => none := funext htmap0Empty
+              rw [hf]
+            have hgAuxMap : ∀ (idx : Nat) j b_aux, k_all.val[idx]? = some j → g_auxs1.val[idx]? = some b_aux →
+                ∃ occ', nst.mapping.val[(nst.groups.val[gf.val]'gf.isLt).val + idx]? = some (b_aux, occ') := by
+              intro idx j b_aux hj hb
+              have hidxK : idx < k_all.val.length := (List.getElem?_eq_some_iff.mp hj).1
+              have hidxG : idx < g_auxs1.val.length := by rw [hgAuxLen]; exact hidxK
+              have hpAt : pairs[idx]? = some (j, b_aux) := by
+                rw [hpairsZip, List.getElem?_eq_getElem (by rw [List.length_zip, hgAuxLen, Nat.min_self]; exact hidxK),
+                  List.getElem_zip]
+                exact congrArg some (Prod.ext ((List.getElem?_eq_some_iff.mp hj).2)
+                  ((List.getElem?_eq_some_iff.mp hb).2))
+              obtain ⟨occ', _, hmAt⟩ := hperPair idx j b_aux hpAt
+              have hzero : (0#usize).val = 0 := rfl
+              rw [hzero, Nat.zero_add, hgiEq] at hmAt
+              exact ⟨occ', hmAt⟩
+            obtain ⟨s2Sum, hs2Sum, hcall⟩ := bind_eq_ok hcall
+            have hbranch :
+                (∀ inp1 tmap2 fam, s2Sum = .inl (inp1, tmap2, fam) →
+                  inp1 = { s0 with t := inp1.t } ∧ TermsPhysOK inp1.t ∧ TermsPrefix inp.t inp1.t ∧
+                  TermsMetaKept inp.t inp1.t ∧ ZeroRankFamilyHandlesIn inp1.t fam.val ∧
+                  (arenaLen s0.env.names ≤ Usize.max → ∀ j, j.val < arenaLen s0.env.names →
+                    tmap2.contents.lookup j = zeroRankPrimaryMap k_all.val g_auxs1.val j) ∧
+                  (k_nested = 0#usize →
+                    inductive.Nested.zero_rank_ordinary_family nst s0 k_np (alloc.vec.Vec.deref k_all)
+                      (alloc.vec.Vec.deref g_auxs1) = .ok (.Ok fam)) ∧
+                  (k_nested ≠ 0#usize →
+                    Nonempty (ZeroRankTemplateWitness nst { s0 with t := inp.t } rows k_np
+                      (alloc.vec.Vec.deref k_all) (alloc.vec.Vec.deref g_auxs1)
+                      (alloc.vec.Vec.deref us) (alloc.vec.Vec.deref p_args) inp1.t tmap2.contents.lookup fam.val))) ∧
+                (∀ rE inpE, s2Sum = .inr (rE, inpE) →
+                  rE ≠ .Ok () ∧ inpE = { s0 with t := inpE.t } ∧ TermsPhysOK inpE.t ∧
+                  TermsPrefix inp.t inpE.t ∧ TermsMetaKept inp.t inpE.t) := by
+              by_cases hkn0 : k_nested = 0#usize
+              · simp only [hkn0, ↓reduceIte] at hs2Sum
+                obtain ⟨rOrd, hordCall, hs2Sum⟩ := bind_eq_ok hs2Sum
+                cases rOrd with
+                | Err e =>
+                  cases Result.ok_injective hs2Sum
+                  exact ⟨by simp, fun rE inpE h => by
+                    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Sum.inr.inj h)
+                    exact ⟨by simp, hinpEq, ht, Layered.Check.TermsPrefix.refl _, TermsMetaKept.refl _⟩⟩
+                | Ok fam =>
+                  cases Result.ok_injective hs2Sum
+                  have henv : inp.env = s0.env := by rw [hinpEq]
+                  have hehInp : EnvHandlesIn inp.t rows :=
+                    envHandlesIn_mono_terms ht0.store.terms.store ht.store.terms.store ht0.levels.mem ht.levels.mem heh hpreS
+                  have hnstInp : NestedTermsWF nst inp.t := nestedTermsWF_grow hnst0 ht0 ht hpreS
+                  obtain ⟨_, hfamWF, _⟩ := zero_rank_ordinary_family_spec (henv ▸ her) hehInp hnstInp hordCall
+                  refine ⟨fun inp1 tmap2 fam' h => ?_, by simp⟩
+                  obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj (Sum.inl.inj h)
+                  exact ⟨hinpEq, ht, Layered.Check.TermsPrefix.refl _, TermsMetaKept.refl _, hfamWF,
+                    fun _ j _ => htmap1Prim j,
+                    fun _ => zero_rank_ordinary_family_env_only henv hordCall,
+                    fun hne => (hne hkn0).elim⟩
+              · simp only [hkn0, ↓reduceIte] at hs2Sum
+                obtain ⟨⟨rNest, inp1, tmap2⟩, hnestCall, hs2Sum⟩ := bind_eq_ok hs2Sum
+                have henv : inp.env = s0.env := by rw [hinpEq]
+                have hehInp : EnvHandlesIn inp.t rows :=
+                  envHandlesIn_mono_terms ht0.store.terms.store ht.store.terms.store ht0.levels.mem ht.levels.mem heh hpreS
+                have hnstInp : NestedTermsWF nst inp.t := nestedTermsWF_grow hnst0 ht0 ht hpreS
+                have hpBound : ∀ p ∈ (alloc.vec.Vec.deref p_args).val, p.val < termLen inp.t.scope := by
+                  intro p hp
+                  rw [vec_deref_val, hpVecVal] at hp
+                  exact spineOf_args_lt ht hspineInp
+                    (hoccLt0.trans_le (termLen_le_of_termsPrefix ht0 ht hpreS)) p hp
+                obtain ⟨hinp1Sh, ht1, hpre1, hmeta1, hokNest⟩ :=
+                  zero_rank_nested_family_spec ht (henv ▸ her) hehInp hnstInp hpBound hnestCall
+                have hinp1Eq : inp1 = { s0 with t := inp1.t } := by rw [hinp1Sh, hinpEq]
+                cases rNest with
+                | Err e =>
+                  cases Result.ok_injective hs2Sum
+                  exact ⟨by simp, fun rE inpE h => by
+                    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Sum.inr.inj h)
+                    exact ⟨by simp, hinp1Eq, ht1, hpre1, hmeta1⟩⟩
+                | Ok fam =>
+                  cases Result.ok_injective hs2Sum
+                  obtain ⟨hfamWF, w, hfpBound, htmap2Eq⟩ := hokNest fam rfl
+                  refine ⟨fun inp1' tmap2' fam' h => ?_, by simp⟩
+                  obtain ⟨rfl, rfl, rfl⟩ := Prod.mk.inj (Sum.inl.inj h)
+                  refine ⟨hinp1Eq, ht1, hpre1, hmeta1, hfamWF, ?_, fun h0 => (hkn0 h0).elim, ?_⟩
+                  · intro hbd j hj
+                    rw [htmap2Eq j]
+                    have hne : ∀ p ∈ w.foundPairs, p.1 ≠ j := by
+                      intro p hp heq
+                      have hge := hfpBound (by rw [henv]; exact hbd) p hp
+                      rw [henv] at hge
+                      have hvalEq := congrArg UScalar.val heq
+                      omega
+                    rw [foldl_update_fixed w.foundPairs tmap1.contents.lookup j hne]
+                    exact htmap1Prim j
+                  · intro _
+                    exact ⟨by rw [← hinpEq]; exact w⟩
+            obtain ⟨hbrOk, hbrErr⟩ := hbranch
+            cases s2Sum with
+            | inr pErr =>
+              obtain ⟨rE, inpE⟩ := pErr
+              cases Result.ok_injective hcall
+              obtain ⟨hrNe, heqE, htE, hpreE, hmetaE⟩ := hbrErr r s' rfl
+              exact ⟨heqE, htE, hpreE, hmetaE, fun h => (hrNe h).elim⟩
+            | inl tOk =>
+              obtain ⟨inp1, tmap2, fam⟩ := tOk
+              obtain ⟨hinp1Eq, ht1, hpre1, hmeta1, hfamWF, htmap2Prim, hordWit, hnestWit⟩ :=
+                hbrOk inp1 tmap2 fam rfl
+              obtain ⟨⟨rScan, edges1⟩, hscan, hcall⟩ := bind_eq_ok hcall
+              cases rScan with
+              | Err e =>
+                cases Result.ok_injective hcall
+                exact ⟨hinp1Eq, ht1, hpre1, hmeta1, fun h => by cases h⟩
+              | Ok u =>
+                cases u
+                obtain ⟨hmonoE, _, hscanFam⟩ :=
+                  zero_rank_scan_family_spec ht1 (by simpa [vec_deref_val] using hfamWF) hscan
+                obtain ⟨shR, htR, hpreR, hmetaR, hokR⟩ :=
+                  ih iter1 inp1 s' edges1 r hcall (by rw [hendEq]; exact hend)
+                    (by rw [hstart, hendEq]; omega) hinp1Eq ht1 (hpreS.trans hpre1)
+                refine ⟨shR, htR, hpre1.trans hpreR, hmeta1.trans hmetaR, ?_⟩
+                intro hrOk hbd hgMap hprev
+                apply hokR hrOk hbd hgMap
+                intro g' hg'Lt
+                rw [hstart] at hg'Lt
+                by_cases hold : g'.val < iter.start.val
+                · exact zeroRankGroupEdges_mono (hprev g' hold) hmonoE
+                · have hgfVal : gf.val = iter.start.val := rfl
+                  have hg'Eq : g' = gf := Fin.ext (by omega)
+                  subst hg'Eq
+                  refine ⟨aux₀, occ, head, p_args.val, container, usNode, cd, k_np, k_ix, k_cs,
+                    k_rec, k_refl, k_nested, k_all, k_res, k_lv, g_auxs1, inp.t, inp1.t,
+                    tmap2.contents.lookup, fam.val,
+                    by rwa [← hgiEq], by rwa [hpVecVal], hheadCell0, hrowC, hcdk, hnpLe, hgAuxLen,
+                    hgAuxMap, htmap2Prim hbd, ht, hpreS, ht1, hpre1, hfamWF,
+                    fun h0 => ⟨fam, rfl, hordWit h0⟩,
+                    fun hne => ⟨alloc.vec.Vec.deref us, alloc.vec.Vec.deref p_args,
+                      by simpa [vec_deref_val] using husVal, by simp [vec_deref_val], hnestWit hne⟩,
+                    ?_⟩
+                  intro entry hentry
+                  obtain ⟨hlenE, hctorsE⟩ := hscanFam entry (by simpa [vec_deref_val] using hentry)
+                  refine ⟨hlenE, fun cidx tmpl_ty b_ctor hct hcb => ?_⟩
+                  obtain ⟨tDoms, bDoms, tMid, bMid, hl1, hl2, hp1, hp2, hp3, hp4, hfieldsE⟩ :=
+                    hctorsE cidx tmpl_ty b_ctor hct hcb
+                  refine ⟨tDoms, bDoms, tMid, bMid, hl1, hl2, hp1, hp2, hp3, hp4,
+                    fun fidx ti bi hti hbi roots hroots n g'' hment hzg'' => ?_⟩
+                  have hmaxLen := alloc.vec.Vec.len_ineq nst.groups
+                  have hg''Bound : g''.val < 2 ^ UScalarTy.Usize.numBits :=
+                    usize_lt_pow_of_le_max (Nat.le_trans (Nat.le_of_lt g''.isLt) hmaxLen)
+                  let g''U : Usize := Usize.ofNatCore g''.val hg''Bound
+                  have hg''Val : g''U.val = g''.val := Usize.ofNatCore_val_eq hg''Bound
+                  have hlookG'' : group_of.contents.lookup n = some g''U :=
+                    (hgMap n g''U).mpr ⟨g'', g''.isLt, hg''Val, hzg''⟩
+                  obtain ⟨_, hmemE⟩ := hfieldsE fidx ti bi hti hbi roots hroots n g''U hment hlookG''
+                  exact ⟨g''U, iter.start, hg''Val, rfl, hmemE⟩
+    all_goals
+      obtain ⟨_, _, hcall⟩ := bind_eq_ok hcall
+      cases Result.ok_injective hcall
+      exact ⟨hinpEq, ht, Layered.Check.TermsPrefix.refl _, TermsMetaKept.refl _, fun h => by cases h⟩
+
+/-- `Nested.check_zero_rank_inner`: runs under name-blind `TermsPhysOK` (no `TermNamesIn`) and
+mutates only `s.t` (preserving `TermsMetaKept`). On `.Ok ()`, given `arenaLen s.env.names ≤ Usize.max`
+and nondecreasing group starts, yields a strict group rank `pos : Fin nst.groups.val.length → Nat`
+witnessing `ZeroRankGroupOK` for every group `g`. -/
 theorem check_zero_rank_inner_terms_frame {nst : inductive.Nested} {s s' : parse.Input}
     {rows : U32 → Option env.Decl}
     {r : core.result.Result Unit (error_ast.Error error.Diagnostic)}
     (ht : TermsPhysOK s.t) (her : EnvRows s.env rows) (heh : EnvHandlesIn s.t rows)
-    (hen : EnvNamesIn rows (arenaLen s.env.names))
     (hnst : NestedTermsWF nst s.t) (hnd : (nst.mapping.val.map Prod.fst).Nodup)
     (hcall : inductive.Nested.check_zero_rank_inner nst s = .ok (r, s')) :
     s' = { s with t := s'.t } ∧
     TermsPhysOK s'.t ∧ TermsPrefix s.t s'.t ∧ TermsMetaKept s.t s'.t ∧
-    (r = .Ok () → ∃ pos : Fin nst.groups.val.length → Nat,
-      ∀ g : Fin nst.groups.val.length, ZeroRankGroupOK nst s rows pos g) := by
-  sorry
+    (r = .Ok () → arenaLen s.env.names ≤ Usize.max →
+      (∀ (i : Nat) (hi : i + 1 < nst.groups.val.length),
+        (nst.groups.val[i]'(Nat.lt_of_succ_lt hi)).val ≤ (nst.groups.val[i + 1]'hi).val) →
+      ∃ pos : Fin nst.groups.val.length → Nat,
+        ∀ g : Fin nst.groups.val.length, ZeroRankGroupOK nst s rows pos g) := by
+  unfold inductive.Nested.check_zero_rank_inner at hcall
+  obtain ⟨group_of0, hg0, hcall⟩ := bind_eq_ok hcall
+  obtain ⟨group_of1, hloop0, hcall⟩ := bind_eq_ok hcall
+  obtain ⟨edges0, _, hcall⟩ := bind_eq_ok hcall
+  have hlenG : (alloc.vec.Vec.len nst.groups).val = nst.groups.val.length :=
+    alloc.vec.Vec.len_val nst.groups
+  obtain ⟨sh, ht', hpre, hmeta, hok⟩ :=
+    innerLoop1Spec nst s rows (alloc.vec.Vec.len nst.groups) group_of1 ht her heh hnst
+      hlenG _ s s' edges0 r hcall hlenG
+      (Nat.zero_le _) rfl ht (Layered.Check.TermsPrefix.refl _)
+  refine ⟨sh, ht', hpre, hmeta, fun hrOk hbd hord => ?_⟩
+  have hgMap0 : GroupMapFirst nst 0 group_of0 := by
+    intro aux gU
+    rw [FiniteMap.lookup, hashMapDefaultEntries hg0]
+    simp
+  have hboundG : ∀ grp : Fin nst.groups.val.length,
+      (nst.groups.val[grp.val]'grp.isLt).val ≤ nst.mapping.val.length :=
+    fun grp => hnst.groups _ (List.getElem_mem grp.isLt)
+  have hgMap1 : GroupMapFirst nst nst.groups.val.length group_of1 := by
+    have h := outerLoop0Spec nst (alloc.vec.Vec.len nst.groups)
+      { start := 0#usize, «end» := alloc.vec.Vec.len nst.groups } group_of0 group_of1 hloop0
+      rfl hlenG (Nat.zero_le _) hnd hord hboundG hgMap0
+    rwa [hlenG] at h
+  exact hok hrOk hbd hgMap1 (fun g hg => (Nat.not_lt_zero g.val hg).elim)
+
+end CheckZeroRankInner
 
 /-- Rewinding the name-blind scratch store to its checkpoint restores the entry term and level
 cells and preserves the exact packed backing. -/
@@ -5381,7 +8030,7 @@ theorem check_zero_rank_core_frame {s s' : parse.Input} {rows : U32 → Option e
       obtain ⟨⟨answer, scratch⟩, inner, hcall⟩ := bind_eq_ok hcall
       obtain ⟨t, rewind, hcall⟩ := bind_eq_ok hcall
       obtain ⟨scratchEq, scratchTerms, pre, kept, _⟩ :=
-        check_zero_rank_inner_terms_frame hp.terms hp.envRows hp.envHandles hp.envNames hnst hnd inner
+        check_zero_rank_inner_terms_frame hp.terms hp.envRows hp.envHandles hnst hnd inner
       obtain ⟨_, _, _, _, _, grow, back, core, frame⟩ :=
         zero_rank_rewind_restores_phys hp (ArenasExtend.refl s) checkpoint scratchTerms pre kept rewind
       cases Result.ok_injective hcall
@@ -5404,24 +8053,5 @@ def ZeroRankTriggered (nst : inductive.Nested) (s : parse.Input) (rows : U32 →
     cd.kind = .Inductive p ix cs rec refl nstC all res lv ∧
     0 < nstC.val
 
-/-- Top-level Row N4 (`inductive.Nested.check_zero_rank`): short-circuits unless
-`ZeroRankTriggered`; otherwise checkpoints `s.t`, runs `check_zero_rank_inner`, and rewinds `t`
-back to `t_cp` on both `Ok` and `Err`. Always preserves `s' = { s with t := s'.t }`,
-`ArenasExtend`, `RepPhysFailed`, and `IndFailCore`, and on `.Ok ()` yields `ZeroRankGroupOK`
-whenever `ZeroRankTriggered` holds. -/
-theorem check_zero_rank_frame {s₀ s s' : parse.Input} {k : Model.K} {g : RepGhost} {ctr : Nat}
-    {rows : U32 → Option env.Decl} {nst : inductive.Nested} {result : U32}
-    {r : core.result.Result Unit (error_ast.Error error.Diagnostic)}
-    (hcore : IndFailCore s₀ k g ctr s) (hp : RepPhysFailed s rows)
-    (hnst : NestedTermsWF nst s.t) (hnd : (nst.mapping.val.map Prod.fst).Nodup)
-    (hres : result.val < arenaLen s.t.u.levels)
-    (hcall : inductive.Nested.check_zero_rank nst s result = .ok (r, s')) :
-    s' = { s with t := s'.t } ∧
-    ArenasExtend s s' ∧ ArenasExtend s' s ∧
-    RepPhysFailed s' rows ∧ IndFailCore s₀ k g ctr s' ∧
-    (r = .Ok () → ZeroRankTriggered nst s rows result →
-      ∃ pos : Fin nst.groups.val.length → Nat,
-        ∀ grp : Fin nst.groups.val.length, ZeroRankGroupOK nst s rows pos grp) := by
-  sorry
 
 end Layered.Stateful
