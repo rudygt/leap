@@ -2,11 +2,16 @@ module
 
 public import LeapRefinement.Transfer.AgreePost
 public import LeapRefinement.Transfer.Twin.ScopeBackend
+public import LeapRefinement.Host.Twin.Bodies.L000_9
+public import LeapRefinement.Host.Twin.Bodies.L000_10
+public import LeapRefinement.Host.Twin.Bodies.L000_11
 public import LeapRefinement.Host.Twin.Bodies.L001_7
 public import LeapRefinement.Host.Twin.Bodies.L003_5
 public import LeapRefinement.Host.Twin.Bodies.L003_7
 public import LeapRefinement.Host.Twin.Bodies.L005_5
 public import LeapRefinement.Host.Twin.Recovers.L000_5
+public import LeapRefinement.Host.Twin.Recovers.L000_9
+public import LeapRefinement.Host.Twin.Recovers.L000_10
 public import LeapRefinement.Host.Twin.Recovers.L000_11
 public import LeapRefinement.Host.Twin.Recovers.L001_4
 public import LeapRefinement.Host.Twin.Recovers.L001_6
@@ -492,6 +497,54 @@ derive_transfer_source Leap.Host.Transfer.storage.producer.Map.sorted_sources_un
 derive_transfer_source Leap.Host.Transfer.private_base_get_uncached_decl_src
   from Leap.Host.Twin.Body.Kernel.storage.producer.Base.get_uncached.i605055842.LeapRefinement.Host.Twin.Bodies.L005_5
   with "0"
+
+derive_transfer_source Leap.Host.Transfer.storage.producer.Base.get_uncached_name_keys_src
+  from Leap.Host.Twin.Body.Kernel.storage.producer.Base.get_uncached.i1588733734.LeapRefinement.Host.Twin.Bodies.L005_5
+  with "0"
+
+derive_transfer_source Leap.Host.Transfer.storage.producer.Base.get_uncached_levels_src
+  from Leap.Host.Twin.Body.Kernel.storage.producer.Base.get_uncached.i2286835038.LeapRefinement.Host.Twin.Bodies.L005_5
+  with "0"
+
+derive_transfer_source Leap.Host.Transfer.storage.producer.Base.get_uncached_names_src
+  from Leap.Host.Twin.Body.Kernel.storage.producer.Base.get_uncached.i3610991352.LeapRefinement.Host.Twin.Bodies.L005_5
+  with "0"
+
+derive_transfer_source Leap.Host.Transfer.storage.producer.Base.get_uncached_packed_src
+  from Leap.Host.Twin.Body.Kernel.storage.producer.Base.get_uncached.i3510394583.LeapRefinement.Host.Twin.Bodies.L000_10
+  with "0"
+
+derive_transfer_source Leap.Host.Transfer.storage.producer.Base.get_uncached_strs_src
+  from Leap.Host.Twin.Body.Kernel.storage.producer.Base.get_uncached.i2163005217.LeapRefinement.Host.Twin.Bodies.L000_10
+  with "0"
+
+derive_transfer_source Leap.Host.Transfer.storage.producer.Base.get_uncached_level_args_src
+  from Leap.Host.Twin.Body.Kernel.storage.producer.Base.get_uncached.i3159922546.LeapRefinement.Host.Twin.Bodies.L000_9
+  with "0"
+
+derive_transfer_source Leap.Host.Transfer.storage.producer.Base.get_uncached_nats_src
+  from Leap.Host.Twin.Body.Kernel.storage.producer.Base.get_uncached.i3632275319.LeapRefinement.Host.Twin.Bodies.L000_9
+  with "0"
+
+derive_transfer_source Leap.Host.Transfer.storage.producer.Base.get_uncached_extra_src
+  from Leap.Host.Twin.Body.Kernel.storage.producer.Base.get_uncached.i170105313.LeapRefinement.Host.Twin.Bodies.L000_10
+  with "0"
+
+derive_transfer_source Leap.Host.Transfer.storage.producer.Base.get_uncached_wide_masks_src
+  from Leap.Host.Twin.Body.Kernel.storage.producer.Base.get_uncached.i711118166.LeapRefinement.Host.Twin.Bodies.L000_11
+  with "0"
+
+derive_transfer_source Leap.Host.Transfer.storage.producer.Arena.get_uncached_extra_src
+  from Leap.Host.Twin.Body.Kernel.storage.producer.Arena.get_uncached.i2851999213.LeapRefinement.Host.Twin.Bodies.L000_10
+  with "0.0"
+
+derive_transfer_source Leap.Host.Transfer.storage.producer.Arena.get_uncached_wide_masks_src
+  from Leap.Host.Twin.Body.Kernel.storage.producer.Arena.get_uncached.i976811770.LeapRefinement.Host.Twin.Bodies.L000_11
+  with "0.0"
+
+derive_transfer_source Leap.Host.Transfer.storage.producer.Map.sorted_sources_uncached_loop0_decls_src
+  from Leap.Host.Twin.Body.Kernel.storage.producer.Map.sorted_sources_uncached_loop0.i2319118722.LeapRefinement.Host.Twin.Bodies.L005_5
+  with "2.0"
 
 theorem storage.producer.Map.get_sorted_value_uncached_decls_src
     {own : Option InputId}
