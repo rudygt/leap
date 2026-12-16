@@ -1889,9 +1889,6 @@ theorem zero_rank_scan_family_spec {t : term.Terms} {block_np g : Usize}
       exact hentry
     exact hloopEntries entry hentryRest
 
-/-- N4.2: Kahn topological sort soundness for R4 (`check_zero_rank_inner` and `group_order`):
-if `edges` over `0..ngroups` has no self-edge and Kahn's queue emits all `ngroups` vertices,
-there exists a strict rank `pos : Fin ngroups → Nat` increasing along every edge `(g', g)`. -/
 private theorem length_le_filter_ne_succ {l : List Nat} {n : Nat} (hnd : l.Nodup) :
     l.length ≤ (l.filter (· != n)).length + 1 := by
   induction l with
@@ -1922,6 +1919,10 @@ private theorem nodup_length_le_of_lt : ∀ (n : Nat) (l : List Nat),
     have h2 := nodup_length_le_of_lt n _ hnd' hlt'
     omega
 
+/-- `zero_rank_kahn_order_sound`: if `order` is a permutation of `0..<ngroups` and every edge
+`(e.1, e.2)` appears in `order` with `e.1` strictly before `e.2` (`htopo` applied at the `idxOf`
+positions of both endpoints), then `v ↦ order.idxOf v.val` is a strict topological rank along every
+edge. -/
 theorem zero_rank_kahn_order_sound {ngroups : Nat} {edges : List (Nat × Nat)}
     {order : List Nat}
     (hperm : order.Nodup ∧ order.length = ngroups ∧ ∀ x ∈ order, x < ngroups)
