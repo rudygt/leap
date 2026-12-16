@@ -5160,3 +5160,128 @@ LEAN
 rlo_rc=$?
 row raw-lean-output-diff $(( rlo_rc == 0 )) "$rlo_detail"
 rm -rf "$rlo_dir" "$rlo_home"
+
+# Differential parity of generated auxiliary declaration names (`auxDeclNGen` semantics): every non-`_eval` constant
+# name emitted by Leap matches stock Lean 4.36 across `where finally` + `abstractProof` (public `assemble₁._proof_3`),
+# private `auxLemmasExt` reuse across `def`s, `structure` projections/`_default`/`_flat_ctor`, `local elab`,
+# imported matcher splitter `_sparseCasesOn` + `else_eq`, and cross-branch `realizeConst` in async theorems.
+adn_dir=$w/aux-decl-ngen
+adn_home=$w/home-aux-decl-ngen
+mkdir -p "$adn_dir/ws/Parity" "$adn_dir/out" "$adn_dir/bin" "$adn_home/.cache/leap/toolchains"
+ln -sfn "$set" "$adn_home/.cache/leap/toolchains/$LEAN_ELAN"
+ln -sf "$BIN" "$adn_dir/bin/leap"
+adn_detail=$(
+  set -euo pipefail
+  ws="$adn_dir/ws"
+  outd="$adn_dir/out"
+  LEAP="$adn_dir/bin/leap"
+  printf '%s\n' "$LEAN_TOOLCHAIN" > "$ws/lean-toolchain"
+  cat > "$ws/lakefile.toml" <<'TOML'
+name = "auxparity"
+defaultTargets = ["Parity"]
+[[lean_lib]]
+name = "Parity"
+TOML
+
+  cat > "$ws/Parity/Base.lean" <<'LEAN'
+module
+public section
+inductive Tag | a | b | c | d | e | f | g | h | i | j
+@[expose] public def tagVal : Tag → Tag → Nat
+  | .a, .a => 1
+  | .b, .b => 2
+  | _, _ => 3
+
+@[inline, expose, implicit_reducible]
+public def assembleLike (a : ByteArray) (i : Nat) (h : i + 1 < a.size) : Nat :=
+  let b0 := a[i]
+  let b1 := a[i + 1]
+  b0.toNat + b1.toNat
+where finally
+  omega
+LEAN
+
+  cat > "$ws/Parity/Checks.lean" <<'LEAN'
+import Parity.Base
+import Lean
+open Lean
+
+-- 1. Private auxLemmasExt reuse across defs (MData-preserving AuxLemma.ty)
+def reuse1 (n : Nat) (h : n < 5) : Nat :=
+  if h2 : n < 10 then n else by exfalso; omega
+
+def reuse2 (n : Nat) (h : n < 5) : Nat :=
+  if h2 : n < 10 then n + 1 else by exfalso; omega
+
+-- 2. Command-level auxDeclNGen parity across structure, local elab, theorem, def, inductive
+def showCmdIdx (tag : String) : Elab.Command.CommandElabM Unit := do
+  let s ← Elab.Command.liftCoreM do return (← get).auxDeclNGen.idx
+  IO.println s!"CMDIDX {tag}={s}"
+
+#eval showCmdIdx "0_start"
+structure Pair where
+  x : Nat := 1
+  y : Nat := 2
+#eval showCmdIdx "1_struct"
+local elab "id_syn" x:term : term => Elab.Term.elabTerm x none
+#eval showCmdIdx "2_local_elab"
+theorem pair_x : id_syn (Pair.mk 1 2).x = 1 := rfl
+#eval showCmdIdx "3_thm"
+def inc (n : Nat) : Nat := n + 1
+#eval showCmdIdx "4_def"
+inductive Two | a | b
+#eval showCmdIdx "5_ind"
+
+-- 3. Imported matcher splitter realization (_sparseCasesOn_3, _5, _7) + cross-branch replay in sibling theorems
+theorem tag_thm1 (x y : Tag) (ha : x ≠ .a) (hb : x ≠ .b) : tagVal x y = 3 := by
+  unfold tagVal
+  split <;> simp_all
+
+theorem tag_thm2 (x y : Tag) (ha : x ≠ .a) (hb : x ≠ .b) : tagVal x y = 3 := by
+  unfold tagVal
+  split <;> simp_all
+
+-- 4. Dump every non-_eval declaration name from both Parity.Base and Parity.Checks
+#eval show MetaM Unit from do
+  let env ← getEnv
+  let mut ns : Array String := #[]
+  if let some idx := env.getModuleIdx? `Parity.Base then
+    for n in env.header.moduleData[idx.toNat]!.constNames do
+      let s := n.toString
+      if !s.startsWith "_eval" then ns := ns.push s!"BASE\t{s}"
+  for (n, _) in env.constants.map₂.toList do
+    let s := n.toString
+    if !s.startsWith "_eval" then ns := ns.push s!"CHECKS\t{s}"
+  for line in ns.qsort (· < ·) do
+    IO.println line
+LEAN
+
+  cat > "$ws/Parity.lean" <<'LEAN'
+import Parity.Checks
+LEAN
+
+  if ! (cd "$ws" && PATH="$TC:$PATH" "$TC/lake" build Parity.Base) >"$outd/lake-base.log" 2>&1; then
+    echo "lake build Parity.Base failed:"
+    cat "$outd/lake-base.log"
+    exit 1
+  fi
+  (cd "$ws" && PATH="$TC:$PATH" "$TC/lake" env "$TC/lean" Parity/Checks.lean) >"$outd/stock.out" 2>"$outd/stock.err"
+  # Remove stock .lake artifacts so Leap elaborates both Parity.Base and Parity.Checks from source.
+  rm -rf "$ws/.lake"
+  (cd "$ws" && HOME="$adn_home" LEAP_CACHE_URL=http://127.0.0.1:9 PATH="$TC:$PATH" "$LEAP" env lean Parity/Checks.lean) >"$outd/leap.out" 2>"$outd/leap.err"
+  if ! cmp -s "$outd/stock.out" "$outd/leap.out"; then
+    echo "aux-decl-ngen-parity stdout mismatch"
+    diff -u "$outd/stock.out" "$outd/leap.out" || true
+    exit 1
+  fi
+  if [ -s "$outd/leap.err" ]; then
+    echo "aux-decl-ngen-parity unexpected stderr: $(cat "$outd/leap.err")"
+    exit 1
+  fi
+  n_base=$(grep -c '^BASE	' "$outd/leap.out")
+  n_checks=$(grep -c '^CHECKS	' "$outd/leap.out")
+  echo "ok (identical Parity.Base [$n_base decls] + Parity.Checks [$n_checks decls] + 6 command-index probes)"
+) 2>&1
+adn_rc=$?
+row aux-decl-ngen-parity $(( adn_rc == 0 )) "$adn_detail"
+rm -rf "$adn_dir" "$adn_home"

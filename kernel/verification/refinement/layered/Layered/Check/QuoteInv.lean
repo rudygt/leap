@@ -904,9 +904,11 @@ theorem quote_fail_str_post {A : Bool} {G : Ghost} {Δ : Ctx} {en en' : nbe.Engi
   cases Option.some.inj he
   trivial
 
-private abbrev QuoteReply := core.result.Result U32 nbe.Fail × nbe.Engine
+/-- Return type of a quotation helper step: a result term handle and updated engine. -/
+abbrev QuoteReply := core.result.Result U32 nbe.Fail × nbe.Engine
 
-private noncomputable def quoteHeadRun (fs : Proof.Quote.Functions) (en : nbe.Engine)
+/-- Read back the head of a neutral value, returning either the head handle and spine index or an early exit. -/
+noncomputable def quoteHeadRun (fs : Proof.Quote.Functions) (en : nbe.Engine)
     (v : nbe.V) (hd : nbe.Head) (sp : U32) :
     Result ((nbe.Engine × nbe.Head × U32 × U32) ⊕ QuoteReply) :=
   match hd with
@@ -1103,7 +1105,8 @@ private theorem quote_head_step (fs : Proof.Quote.Functions) (hc : QuoteContract
   | Proj n i s1 => exact quote_head_proj fs hinv ho hc hsv hhr hspr hbh ha hs
   | Const n l c1 => exact quote_head_const fs hinv ho hhr hs
 
-private noncomputable def quoteNeutralRun (fs : Proof.Quote.Functions) (en : nbe.Engine)
+/-- Read back a neutral value by reading back its head and folding its spine. -/
+noncomputable def quoteNeutralRun (fs : Proof.Quote.Functions) (en : nbe.Engine)
     (v : nbe.V) (hd : nbe.Head) (sp : U32) : Result QuoteReply := do
   let s ← quoteHeadRun fs en v hd sp
   match s with

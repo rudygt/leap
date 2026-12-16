@@ -75,12 +75,14 @@ impl<C: Core> Elab<C> {
     /// Lean 4.36 `realizeValue declName key (realizeEqnTypes key)`: computes equation statements in an isolated
     /// non-exporting environment under `c`'s equation options and discards environment mutations (e.g. `congr_simp`).
     fn realize_eqn_types(&mut self, c: Name) -> R<Vec<Expr>> {
-        let (types, _) = self.without_modifying_env(|me| me.with_equation_options(c, |me| {
-            let view = me.m.enter_view(false);
-            let r = me.without_tactic_hygiene(|me| me.eqn_realization_value(|me| me.eqn_statements_core(c)));
-            me.m.leave_view(view);
-            r
-        }));
+        let (types, _) = self.with_fresh_aux_name_base(Name::ANON, |me| {
+            me.without_modifying_env(|me| me.with_equation_options(c, |me| {
+                let view = me.m.enter_view(false);
+                let r = me.without_tactic_hygiene(|me| me.eqn_realization_value(|me| me.eqn_statements_core(c)));
+                me.m.leave_view(view);
+                r
+            }))
+        });
         types
     }
 
@@ -239,7 +241,13 @@ impl<C: Core> Elab<C> {
         if self.m.find(name).is_some() {
             // `env.contains` sees this branch's constants: the `eq_def` of a non-recursive definition that an earlier
             // declaration's asynchronous proof realized is made again here only when asked to (`nonRec`).
-            if self.contains_on_branch(name) || non_rec || self.is_recursive_definition(c) {
+            if self.contains_on_branch(name) {
+                return Ok(Some(name));
+            }
+            if non_rec || self.is_recursive_definition(c) {
+                self.replay_realization_of(name);
+                self.note_realized(name);
+                self.aux_name_idx += 1;
                 return Ok(Some(name));
             }
             return Ok(None);

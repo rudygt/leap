@@ -727,11 +727,8 @@ impl<C: Core> Elab<C> {
         let (nparams, nindices) = (nparams as usize, nindices as usize);
         let d = super::decl::AuxDecl { name, lparams: c.lparams, ty: c.ty, value, kind: super::decl::AuxKind::Def(crate::env::Hints::Abbrev), exported: self.aux_export(name, super::decl::AuxKind::Def(crate::env::Hints::Abbrev)), unsafe_: c.unsafe_, partial: false, check_limit: None, kernel_replacement: None, all: crate::env::Block::Alone };
         self.add_aux_decl(d, None, Some(crate::info::Red::Reducible))?;
-        // `mkSparseCasesOn` calls `addDecl` without `compileDecls`; in a realization, `addDecl` forks once more.
+        // `mkSparseCasesOn` calls `addDecl` without `compileDecls`.
         self.fork_on_add(super::decl::AuxKind::Def(crate::env::Hints::Abbrev), false);
-        if self.m.opts().elab_async && self.realizing_async {
-            self.aux_name_idx += 1;
-        }
         let si = crate::info::SparseCasesOnInfo {
             ind, major_pos: (nparams + 1 + nindices) as u32,
             arity: (nparams + 1 + nindices + 1 + ctors.len() + 1) as u32, ctors: ctors.to_vec(),
@@ -944,7 +941,11 @@ impl<C: Core> Elab<C> {
     /// Lean's `sparseCasesOnCacheExt` lookup: the module's sparse `casesOn` of `ind` with arms for `ctors` and
     /// matching `SparseCasesOnKey.isPrivate` (`isModule && !isExporting`).
     fn find_sparse_cases_on(&mut self, ind: Name, ctors: &[Name], is_private: bool) -> R<Option<Name>> {
-        for entry in self.module_matchers.to_vec().into_iter().rev() {
+        let (skip_lo, skip_hi) = self.realization_matcher_skip;
+        let entries: Vec<_> = self.module_matchers.iter().enumerate()
+            .filter(|&(idx, _)| idx < skip_lo || idx >= skip_hi)
+            .map(|(_, e)| *e).collect();
+        for entry in entries.into_iter().rev() {
             let n = entry.name;
             if self.m.branch_hides(n) {
                 continue;

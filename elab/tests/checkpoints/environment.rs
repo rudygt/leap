@@ -1220,3 +1220,70 @@ def embeddedPath : String := this_file_path%
         "editing wt2's scripts/rules.json must invalidate Dep.HeaderLike:\nstdout:\n{stdout3}\nstderr:\n{stderr3}",
     );
 }
+
+/// When a ready wave of modules whose `module_key`s are already in the user cache (`!unrecorded`) all miss the cache
+/// because a shared import was rebuilt with a new artifact/interface, `publish_cached` must return `true` after marking
+/// them uncached so `install` settles their imports (including cached siblings) before lane claim.
+#[test]
+fn uncached_importer_after_rebuild_settles_cached_sibling_import() {
+    use std::fs;
+    let fixture = Project::temporary("publish-cached-install");
+    let root = &fixture.0;
+    let (leap, leap_home, elan) = leap_install(root);
+    let toolchain = concat!(env!("LEAN_TOOLCHAIN"), "\n");
+    let lakefile = "import Lake\nopen Lake DSL\n\npackage app\n\n@[default_target]\nlean_lib App\n";
+    let cached_src = "def cachedVal : Nat := 10\n";
+
+    let ws1 = root.join("wt1");
+    let ws2 = root.join("wt2");
+    for (ws, dyn_val) in [(&ws1, "1"), (&ws2, "2")] {
+        fs::create_dir_all(ws.join("App")).unwrap();
+        fs::write(ws.join("lean-toolchain"), toolchain).unwrap();
+        fs::write(ws.join("lakefile.lean"), lakefile).unwrap();
+        fs::write(ws.join("App/Dyn.lean"), format!("def dynVal : Nat := {dyn_val}\n")).unwrap();
+        fs::write(ws.join("App/Cached.lean"), cached_src).unwrap();
+        let mut root_imports = String::new();
+        for i in 0..12 {
+            fs::write(
+                ws.join(format!("App/Top{i}.lean")),
+                format!("import App.Dyn\nimport App.Cached\ndef topVal{i} : Nat := dynVal + cachedVal + {i}\n"),
+            )
+            .unwrap();
+            root_imports.push_str(&format!("import App.Top{i}\n"));
+        }
+        fs::write(ws.join("App.lean"), root_imports).unwrap();
+    }
+
+    let run_build = |ws: &std::path::Path| {
+        let mut command = Command::new(&leap);
+        command
+            .env("HOME", &leap_home)
+            .env("XDG_CACHE_HOME", leap_home.join(".cache"))
+            .env("ELAN_HOME", &elan)
+            .env("LEAP_BUILD_CACHE", run_cache())
+            .env("LAKE_NO_CACHE", "1")
+            .env("LEAP_NATIVE", "off")
+            .env("LEAP_BUILD_LANES", "2")
+            .env_remove("LEAN_PATH")
+            .env_remove("LEAP_LEAN_PATH")
+            .current_dir(ws)
+            .args(["build", "App"]);
+        run_fixture_command(&mut command)
+    };
+
+    let out1 = run_build(&ws1);
+    assert!(
+        out1.status.success(),
+        "wt1 build failed:\n{}\n{}",
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out1.stderr),
+    );
+    let out2 = run_build(&ws2);
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    let log2 = fs::read_to_string(ws2.join(".lake/leap/build.log")).unwrap_or_default();
+    assert!(
+        out2.status.success(),
+        "wt2 build failed:\nstdout:\n{stdout2}\nstderr:\n{stderr2}\nlog:\n{log2}",
+    );
+}

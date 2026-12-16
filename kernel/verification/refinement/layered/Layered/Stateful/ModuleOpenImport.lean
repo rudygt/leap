@@ -1,5 +1,6 @@
 import Layered.Stateful.ModuleCommit
 import Layered.Stateful.ModuleImport
+import Layered.Check.ModuleLocalPlacement
 
 /-! # Module artifact import simulation -/
 

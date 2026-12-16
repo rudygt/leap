@@ -4393,6 +4393,12 @@ lean_rt::prim! {
 
 pub fn register<C: Core>(rt: &mut Rt<H<C>>) {
     rt.over_specialized("Lean.MessageData.formatAux", super::messages::format_message::<C>, lean_rt::interp::Own::Borrow);
+    rt.over_specialized("Lean.logAt", super::messages::observe_log_at::<C>, lean_rt::interp::Own::Borrow);
+    rt.over_specialized("Lean.logAt._redArg", super::messages::observe_log_at::<C>, lean_rt::interp::Own::Borrow);
+    rt.over_specialized("Lean.Elab.logException", super::messages::observe_log_exception::<C>, lean_rt::interp::Own::Borrow);
+    rt.over_specialized("Lean.Elab.logException._redArg", super::messages::observe_log_exception::<C>, lean_rt::interp::Own::Borrow);
+    rt.over_specialized("Lean.MessageData.hasSyntheticSorry", super::messages::observe_has_synthetic_sorry::<C>, lean_rt::interp::Own::Borrow);
+    rt.over_specialized("Lean.MessageData.hasTag", super::messages::observe_has_tag::<C>, lean_rt::interp::Own::Borrow);
     rt.over_sig(term_state_root::<C>());
     rt.over_sig(matcher_info::<C>());
     if super::file_build() { rt.over_sig(projection_info::<C>()); }

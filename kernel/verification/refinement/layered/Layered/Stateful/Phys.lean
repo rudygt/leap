@@ -877,7 +877,7 @@ theorem _root_.Layered.Terms.TermStoreOK.of_same {L L' : verified_arena.Arena le
     have hm := (hcells e p raw hc hraw).mono (s' := s')
       (fun i x hx => by rw [h.wide_masks.cell]; exact hx) (fun f hf => h.freeSlow hwf.free_bounds hf)
     exact ⟨hm.freeInline, hm.freeSat, hm.short, hm.wideBound, hm.mask,
-      fun hp => by rw [hL.cell]; exact hm.poly hp, hm.unaryB⟩
+      fun hp => by rw [hL.cell]; exact hm.poly hp, hm.unaryB, hm.constEmpty⟩
   · rw [hcell] at hn
     rw [hL.len]
     exact hlin e n hn
@@ -2193,7 +2193,7 @@ theorem storeOK_rewind {L₀ L L' : verified_arena.Arena level_ast.Univ} {s₀ s
       have hm₀ := hcells₀ e p raw hc hraw
       refine ⟨hm₀.freeInline, fun hs => ?_, hm₀.short, fun hmx => ?_,
         fun hmx => (hm₀.mask hmx).mono (fun i x hx' => by rw [rW.cell]; exact hx'),
-        fun hp => by rw [hL.cell]; exact hm₀.poly hp, hm₀.unaryB⟩
+        fun hp => by rw [hL.cell]; exact hm₀.poly hp, hm₀.unaryB, hm₀.constEmpty⟩
       · have hm := hok.terms.cells e p raw (hx.packed _ _ hc) (hraw.mono hx.cells)
         obtain ⟨f, hf, hf2, hf3⟩ := hm.freeSat hs
         exact ⟨f, hslow e f (by rw [hcP]; exact ArenaWF.some_lt hw₀.packed hc) hf, hf2, hf3⟩

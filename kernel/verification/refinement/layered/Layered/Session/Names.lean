@@ -99,7 +99,7 @@ theorem InputCore.envStrName {inp : parse.Input} {rows : U32 → Option env.Decl
     InputCore { inp with env := ev' } rows k := by
   obtain ⟨_, _, _, _, _, _, _, hshape, hcache, hbk⟩ := str_name_frame hc.compactNone h
   obtain ⟨hkeys, hcomp'⟩ := Layered.Session.NameKeysOK.strName hc.keys hc.compactNone hpre hutf h
-  obtain ⟨-, hxk, -, -⟩ := str_name_callFrame hc.keys.tables h
+  obtain ⟨-, -, -, hxk⟩ := str_name_tables hc.keys.tables hc.compactNone h
   have hdecl : DeclsKept inp.env ev' := ⟨by rw [hshape], by rw [hshape]; exact hcache⟩
   have hcells : InputCellsLe inp { inp with env := ev' } :=
     ⟨fun _ _ hy => hy, fun _ _ hy => hy, hxk, fun n d hd => ⟨d, by rw [hdecl.1]; exact hd⟩⟩
@@ -130,7 +130,7 @@ theorem InputCore.envNumName {inp : parse.Input} {rows : U32 → Option env.Decl
     InputCore { inp with env := ev' } rows k := by
   obtain ⟨_, _, _, _, _, _, _, hshape, hcache, hbk⟩ := num_name_frame hc.compactNone h
   obtain ⟨hkeys, hcomp'⟩ := Layered.Session.NameKeysOK.numName hc.keys hc.compactNone hpre h
-  obtain ⟨-, hxk, -, -⟩ := num_name_callFrame hc.keys.tables h
+  obtain ⟨-, -, -, hxk⟩ := num_name_tables hc.keys.tables hc.compactNone h
   have hdecl : DeclsKept inp.env ev' := ⟨by rw [hshape], by rw [hshape]; exact hcache⟩
   have hcells : InputCellsLe inp { inp with env := ev' } :=
     ⟨fun _ _ hy => hy, fun _ _ hy => hy, hxk, fun n d hd => ⟨d, by rw [hdecl.1]; exact hd⟩⟩

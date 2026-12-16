@@ -1712,7 +1712,7 @@ private theorem install_params_nodup {s : parse.Input} {row : env.Decl} {sig : M
     ⟨fun _ _ _ a b => DenotesName.inj keys a b, fun _ _ _ a b => DenotesName.functional a b⟩
   exact (List.rel_nodup unique den.2.1).mp nd
 
-private theorem deferred_indices_snoc (es : List Model.Entry) (e : Model.Entry) :
+theorem deferred_indices_snoc (es : List Model.Entry) (e : Model.Entry) :
     deferredIndices (es ++ [e]) =
       deferredIndices es ++ (if e.checked then [] else [es.length]) := by
   have forget (xs : List Model.Entry) :
@@ -1970,59 +1970,59 @@ theorem flagged_validation_name {t t' : term.Terms} {ev : env.Environment}
         rw [cast_usize_val] at cell
         exact ⟨text, cell, quotientRun, shapeRun⟩
 
-private theorem reservedShape_False :
+theorem reservedShape_False :
     builtins.reserved_shape (toStr "False") = .ok (some (0#usize, builtins.Shape.Inductive 0#usize 0#usize builtins.Ctors.None)) := by
   simp (disch := (rw [U32.max_eq]; decide)) [builtins.reserved_shape, Str.Insts.CoreCmpPartialEqStr.eq, toStr_eq_iff]
 
-private theorem reservedShape_True :
+theorem reservedShape_True :
     builtins.reserved_shape (toStr "True") = .ok (some (0#usize, builtins.Shape.Inductive 0#usize 0#usize builtins.Ctors.TrueIntro)) := by
   simp (disch := (rw [U32.max_eq]; decide)) [builtins.reserved_shape, Str.Insts.CoreCmpPartialEqStr.eq, toStr_eq_iff]
 
-private theorem reservedShape_True_intro :
+theorem reservedShape_True_intro :
     builtins.reserved_shape (toStr "True.intro") = .ok (some (0#usize, builtins.Shape.Constructor (toStr "True") 0#usize 0#usize)) := by
   simp (disch := (rw [U32.max_eq]; decide)) [builtins.reserved_shape, Str.Insts.CoreCmpPartialEqStr.eq, toStr_eq_iff]
 
-private theorem reservedShape_Eq :
+theorem reservedShape_Eq :
     builtins.reserved_shape (toStr "Eq") = .ok (some (1#usize, builtins.Shape.Inductive 2#usize 1#usize builtins.Ctors.EqRefl)) := by
   simp (disch := (rw [U32.max_eq]; decide)) [builtins.reserved_shape, Str.Insts.CoreCmpPartialEqStr.eq, toStr_eq_iff]
 
-private theorem reservedShape_Eq_refl :
+theorem reservedShape_Eq_refl :
     builtins.reserved_shape (toStr "Eq.refl") = .ok (some (1#usize, builtins.Shape.Constructor (toStr "Eq") 2#usize 0#usize)) := by
   simp (disch := (rw [U32.max_eq]; decide)) [builtins.reserved_shape, Str.Insts.CoreCmpPartialEqStr.eq, toStr_eq_iff]
 
-private theorem reservedShape_Bool :
+theorem reservedShape_Bool :
     builtins.reserved_shape (toStr "Bool") = .ok (some (0#usize, builtins.Shape.Inductive 0#usize 0#usize builtins.Ctors.Bool)) := by
   simp (disch := (rw [U32.max_eq]; decide)) [builtins.reserved_shape, Str.Insts.CoreCmpPartialEqStr.eq, toStr_eq_iff]
 
-private theorem reservedShape_Nonempty :
+theorem reservedShape_Nonempty :
     builtins.reserved_shape (toStr "Nonempty") = .ok (some (1#usize, builtins.Shape.Inductive 1#usize 0#usize builtins.Ctors.NonemptyIntro)) := by
   simp (disch := (rw [U32.max_eq]; decide)) [builtins.reserved_shape, Str.Insts.CoreCmpPartialEqStr.eq, toStr_eq_iff]
 
-private theorem reservedShape_Nonempty_intro :
+theorem reservedShape_Nonempty_intro :
     builtins.reserved_shape (toStr "Nonempty.intro") = .ok (some (1#usize, builtins.Shape.Constructor (toStr "Nonempty") 1#usize 1#usize)) := by
   simp (disch := (rw [U32.max_eq]; decide)) [builtins.reserved_shape, Str.Insts.CoreCmpPartialEqStr.eq, toStr_eq_iff]
 
-private theorem reservedShape_Iff :
+theorem reservedShape_Iff :
     builtins.reserved_shape (toStr "Iff") = .ok (some (0#usize, builtins.Shape.Inductive 2#usize 0#usize builtins.Ctors.IffIntro)) := by
   simp (disch := (rw [U32.max_eq]; decide)) [builtins.reserved_shape, Str.Insts.CoreCmpPartialEqStr.eq, toStr_eq_iff]
 
-private theorem reservedShape_Iff_intro :
+theorem reservedShape_Iff_intro :
     builtins.reserved_shape (toStr "Iff.intro") = .ok (some (0#usize, builtins.Shape.Constructor (toStr "Iff") 2#usize 2#usize)) := by
   simp (disch := (rw [U32.max_eq]; decide)) [builtins.reserved_shape, Str.Insts.CoreCmpPartialEqStr.eq, toStr_eq_iff]
 
-private theorem reservedShape_propext :
+theorem reservedShape_propext :
     builtins.reserved_shape (toStr "propext") = .ok (some (0#usize, builtins.Shape.Axiom)) := by
   simp (disch := (rw [U32.max_eq]; decide)) [builtins.reserved_shape, Str.Insts.CoreCmpPartialEqStr.eq, toStr_eq_iff]
 
-private theorem reservedShape_Classical_choice :
+theorem reservedShape_Classical_choice :
     builtins.reserved_shape (toStr "Classical.choice") = .ok (some (1#usize, builtins.Shape.Axiom)) := by
   simp (disch := (rw [U32.max_eq]; decide)) [builtins.reserved_shape, Str.Insts.CoreCmpPartialEqStr.eq, toStr_eq_iff]
 
-private theorem reservedShape_Quot_sound :
+theorem reservedShape_Quot_sound :
     builtins.reserved_shape (toStr "Quot.sound") = .ok (some (1#usize, builtins.Shape.Axiom)) := by
   simp (disch := (rw [U32.max_eq]; decide)) [builtins.reserved_shape, Str.Insts.CoreCmpPartialEqStr.eq, toStr_eq_iff]
 
-private theorem reservedShape_Lean_trustCompiler :
+theorem reservedShape_Lean_trustCompiler :
     builtins.reserved_shape (toStr "Lean.trustCompiler") = .ok (some (0#usize, builtins.Shape.Axiom)) := by
   simp (disch := (rw [U32.max_eq]; decide)) [builtins.reserved_shape, Str.Insts.CoreCmpPartialEqStr.eq, toStr_eq_iff]
 
@@ -3344,7 +3344,7 @@ private theorem install_deferred_single {s out : parse.Input} {jobs : alloc.vec.
   exact ⟨grow.trans jobsGrow, failed', ready, finalPhys, nextRows.of_arenasExtend jobsGrow nextRows.envRows,
     finalMarks, nextCaches, nextJobs⟩
 
-private theorem qs_named_const {t₀ : term.Terms} {ck ck' : check.Checker} {text : Str}
+theorem qs_named_const {t₀ : term.Terms} {ck ck' : check.Checker} {text : Str}
     {levels : Slice U32} {out : U32} {rs : List (U32 × RawTerm)} {vs : List (U32 × (U32 × RawTerm))}
     (pre : QS t₀ ck.en.t ck.en.locals rs vs)
     (run : check.Checker.named_const ck text levels = .ok (.Ok out, ck')) :
@@ -3372,12 +3372,12 @@ private theorem qs_named_const {t₀ : term.Terms} {ck ck' : check.Checker} {tex
         cases Result.ok_injective require
       | some kept => cases core.result.Result.Ok.inj (Result.ok_injective require); exact resolve
 
-private theorem grown_resolution {ck ck' : check.Checker} (h : Grown ck ck') (text : Str) :
+theorem grown_resolution {ck ck' : check.Checker} (h : Grown ck ck') (text : Str) :
     synthetic.resolve ck'.en.env ck'.en.context text = synthetic.resolve ck.en.env ck.en.context text := by
   obtain ⟨_, _, _, _, rfl, _⟩ := h
   rfl
 
-private theorem succ_is_level {a b : term.Terms} {u v : U32}
+theorem succ_is_level {a b : term.Terms} {u v : U32}
     (h : term.Terms.succ a u = .ok (v, b)) : term.Terms.level a (.Succ u) = .ok (v, b) := by
   simpa only [term.Terms.succ, term.Universes.succ, term.Terms.level] using h
 
@@ -3400,7 +3400,7 @@ private def quotSoundRaw (quot mk eq u : U32) : RawTerm :=
               (.app (.app (.app (.const mk ([u])) (.bound 4)) (.bound 3)) (.bound 2)))
             (.app (.app (.app (.const mk ([u])) (.bound 4)) (.bound 3)) (.bound 1)))))))
 
-private theorem literal_branch {α : Type} {a b : String} (k : Bool → Result α)
+theorem literal_branch {α : Type} {a b : String} (k : Bool → Result α)
     (ha : a.toByteArray.size ≤ U32.max) (hb : b.toByteArray.size ≤ U32.max) :
     (Aeneas.Std.bind (Str.Insts.CoreCmpPartialEqStr.eq (toStr a) (toStr b)) k) = k (decide (a = b)) := by
   simp only [Str.Insts.CoreCmpPartialEqStr.eq, toStr_eq_iff ha hb, bind_ok]
@@ -3761,36 +3761,36 @@ private theorem expected_quot_sound_raw {ck ck' : check.Checker} {u out : U32}
     (grown_resolution g _).symm ▸ qRes, (grown_resolution g _).symm ▸ mkRes,
     (grown_resolution g _).symm ▸ eqRes, read⟩
 
-private abbrev ReservedReads (s : parse.Input) (raw : RawTerm) (tm : Model.Term) : Prop :=
+abbrev ReservedReads (s : parse.Input) (raw : RawTerm) (tm : Model.Term) : Prop :=
   ∀ e, RawTermDenotes (termCell s.t.scope) e raw → DenotesTerm s e tm
 
-private theorem reserved_bound {s : parse.Input} {i : Nat} :
+theorem reserved_bound {s : parse.Input} {i : Nat} :
     ReservedReads s (.bound i) (.bound i) := by
   intro e h
   cases h with | bound read => exact .bound read
 
-private theorem reserved_sort {s : parse.Input} {u : U32} {v : Model.ULevel} (h : DenotesLevel s u v) :
+theorem reserved_sort {s : parse.Input} {u : U32} {v : Model.ULevel} (h : DenotesLevel s u v) :
     ReservedReads s (.sort u) (.sort v) := by
   intro e r
   cases r with | sort read => exact .sort read h
 
-private theorem reserved_const {s : parse.Input} {u : U32} {nm : Model.Name} {raw : List U32} {lev : List Model.ULevel}
+theorem reserved_const {s : parse.Input} {u : U32} {nm : Model.Name} {raw : List U32} {lev : List Model.ULevel}
     (n : DenotesName s u nm) (levels : List.Forall₂ (DenotesLevel s) raw lev) :
     ReservedReads s (.const u raw) (.const nm lev) := by
   intro e r
   cases r with | const read => exact .const read n levels
 
-private theorem reserved_pi {s : parse.Input} {a b : RawTerm} {x y : Model.Term}
+theorem reserved_pi {s : parse.Input} {a b : RawTerm} {x y : Model.Term}
     (ha : ReservedReads s a x) (hb : ReservedReads s b y) : ReservedReads s (.pi a b) (.pi x y) := by
   intro e r
   cases r with | pi read da db => exact .pi read (ha _ da) (hb _ db)
 
-private theorem reserved_app {s : parse.Input} {a b : RawTerm} {x y : Model.Term}
+theorem reserved_app {s : parse.Input} {a b : RawTerm} {x y : Model.Term}
     (ha : ReservedReads s a x) (hb : ReservedReads s b y) : ReservedReads s (.app a b) (.app x y) := by
   intro e r
   cases r with | app read da db => exact .app read (ha _ da) (hb _ db)
 
-private theorem reserved_terms_extend {s : parse.Input} {t : term.Terms}
+theorem reserved_terms_extend {s : parse.Input} {t : term.Terms}
     (pre : TermsPhysOK s.t) (post : TermsPrivExt s.t t) : ArenasExtend s { s with t := t } := by
   have hw := pre.store.terms.store
   have hw' := post.1.terms.store
@@ -3805,7 +3805,7 @@ private theorem reserved_terms_extend {s : parse.Input} {t : term.Terms}
     arenaVals_prefix_of_extends pre.levels.mem post.2.1.mem hl⟩,
     NamesPrefix.refl _, hx, hl, ArenaExtends.refl _, ArenaExtends.refl _⟩
 
-private theorem reserved_type_eq {s : parse.Input} {t : term.Terms} {ty expected : U32}
+theorem reserved_type_eq {s : parse.Input} {t : term.Terms} {ty expected : U32}
     {raw : RawTerm} {tm canonical : Model.Term}
     (pre : TermsPhysOK s.t) (post : TermsPrivExt s.t t)
     (denotes : DenotesTerm s ty tm) (closed : TermClosed s.t ty)
@@ -4018,7 +4018,7 @@ private theorem cached_context_spelled {s : parse.Input} {k : Model.K} {g : RepG
     rw [DenotesName.functional den isSpelled]
     exact (HostBridge.fixedSpellings_iff_spelledNames sp).mp member
 
-private theorem reserved_start {s : parse.Input} {ck : check.Checker} {d : env.Decl}
+theorem reserved_start {s : parse.Input} {ck : check.Checker} {d : env.Decl}
     {row : Model.Row} {arity : Usize} {u : U32}
     (pre : TermsPhysOK s.t) (den : DenotesRow s d row)
     (len : d.params.val.length = arity.val) (empty : ck.en.locals.val = List.nil)
@@ -4046,7 +4046,7 @@ private theorem reserved_start {s : parse.Input} {ck : check.Checker} {d : env.D
   · simp only [one, ↓reduceIte] at initial
     exact ⟨⟨initial.1.symm ▸ base, noLocal⟩, fun impossible => (one impossible).elim⟩
 
-private theorem reserved_read_name {s : parse.Input} {nameKey : U32} {nm : Model.Name}
+theorem reserved_read_name {s : parse.Input} {nameKey : U32} {nm : Model.Name}
     (namesOK : NameTablesOK s.env) (den : DenotesName s nameKey nm)
     (text : String) (plain : plainNameB nm = true)
     (bytes : joinBytes nm = text.toList.map Char.toNat)

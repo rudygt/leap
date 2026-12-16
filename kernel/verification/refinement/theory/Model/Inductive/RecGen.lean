@@ -514,25 +514,19 @@ theorem OpenTerm.gadgetArg_abstractAt (unary binary : List Name) (x d : Nat) (e 
     | const h us =>
       cases h with
       | name n =>
-        cases us with
+        cases args with
         | nil => rfl
-        | cons u us' =>
-          cases us' with
-          | cons _ _ => rfl
+        | cons a rest =>
+          cases rest with
           | nil =>
-            cases args with
-            | nil => rfl
-            | cons a rest =>
-              cases rest with
-              | nil =>
-                simp only [OpenTermH.abstractAt_const, List.map_cons, List.map_nil]
-                split <;> rfl
-              | cons b rest' =>
-                cases rest' with
-                | nil =>
-                  simp only [OpenTermH.abstractAt_const, List.map_cons, List.map_nil]
-                  split <;> rfl
-                | cons _ _ => rfl
+            simp only [OpenTermH.abstractAt_const, List.map_cons, List.map_nil]
+            split <;> rfl
+          | cons b rest' =>
+            cases rest' with
+            | nil =>
+              simp only [OpenTermH.abstractAt_const, List.map_cons, List.map_nil]
+              split <;> rfl
+            | cons _ _ => rfl
       | priv _ => rfl
     | free j =>
       simp only [OpenTermH.abstractAt, OpenTermH.mapVars]
@@ -2711,29 +2705,23 @@ theorem openTerm_privLevelsOk_unannotates {unary binary : List Name} {ls : List 
       | const h' us =>
         cases h' with
         | name n =>
-          cases us with
+          cases args with
           | nil => cases hga
-          | cons _ us' =>
-            cases us' with
-            | cons _ _ => cases hga
+          | cons a rest =>
+            cases rest with
             | nil =>
-              cases args with
-              | nil => cases hga
-              | cons a rest =>
-                cases rest with
-                | nil =>
-                  by_cases hc : unary.contains n = true
-                  · simp only [hc, ↓reduceIte, Option.some.injEq] at hga
-                    subst hga; exact hargs a List.mem_cons_self
-                  · simp only [hc, ↓reduceIte, reduceCtorEq] at hga
-                | cons b rest' =>
-                  cases rest' with
-                  | nil =>
-                    by_cases hc : binary.contains n = true
-                    · simp only [hc, ↓reduceIte, Option.some.injEq] at hga
-                      subst hga; exact hargs a List.mem_cons_self
-                    · simp only [hc, ↓reduceIte, reduceCtorEq] at hga
-                  | cons _ _ => cases hga
+              by_cases hc : unary.contains n = true
+              · simp only [hc, ↓reduceIte, Option.some.injEq] at hga
+                subst hga; exact hargs a List.mem_cons_self
+              · simp only [hc, ↓reduceIte, reduceCtorEq] at hga
+            | cons b rest' =>
+              cases rest' with
+              | nil =>
+                by_cases hc : binary.contains n = true
+                · simp only [hc, ↓reduceIte, Option.some.injEq] at hga
+                  subst hga; exact hargs a List.mem_cons_self
+                · simp only [hc, ↓reduceIte, reduceCtorEq] at hga
+              | cons _ _ => cases hga
         | priv _ => cases hga
       | _ => cases hga
 

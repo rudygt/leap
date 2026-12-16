@@ -1857,11 +1857,17 @@ impl<C: Core> Elab<C> {
     /// unfolded body.
     pub(in crate::elab) fn derive_cases(&mut self, unfolding: bool, name: Name) -> R<Name> {
         let cases = self.fun_ind_name(name, "fun_cases", unfolding);
-        if self.m.find(cases).is_some() {
+        if self.contains_on_branch(cases) {
             return Ok(cases);
         }
         self.prepend_error("Cannot derive functional cases principle (please report this issue)".into(), |me| {
-            me.derive_cases_core(unfolding, name, cases)
+            me.realize_const(name, cases, |me| {
+                if me.m.find(cases).is_none() {
+                    me.derive_cases_core(unfolding, name, cases)?;
+                }
+                Ok(())
+            })?;
+            Ok(cases)
         })
     }
 

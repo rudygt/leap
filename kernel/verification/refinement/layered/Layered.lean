@@ -118,7 +118,6 @@ import ReleaseAudit.Coverage
 import Layered.Check.LoadedHolder
 import Layered.Check.DeclsFrame
 import Layered.Check.BaseTransport
-import Layered.Check.ThawHolder
 import Layered.Check.WriterInputs
 import Layered.Check.WriterDecodes
 import Layered.Check.WriterFreshSections
@@ -164,7 +163,6 @@ import Layered.Session.Rollback
 import Layered.Session.TermBuilders
 import Layered.Session.Transactions
 import Layered.Check.FingerprintSpec
-import Layered.Check.FlushFields
 import Layered.Check.QueryRetry
 import Layered.Check.PoolRelease
 import Layered.Check.PoolSeed
@@ -192,12 +190,10 @@ import Layered.Check.ModuleLiteralGuard
 import Layered.Check.ModuleManifest
 import Layered.Check.ModuleNameWrites
 import Layered.Check.ModuleNatural
-import Layered.Check.ModuleOpen
 import Layered.Check.ModulePublicationCursor
 import Layered.Check.ModuleQuotients
 import Layered.Check.ModuleReader
 import Layered.Check.ModuleRegistration
-import Layered.Check.ModuleRuleFuel
 import Layered.Check.ModuleRulePayloads
 import Layered.Check.ModuleScope
 import Layered.Check.ModuleTableDecode
@@ -225,32 +221,15 @@ import Layered.Check.JobsReady
 import Layered.Check.ModuleDirectImports
 import Layered.Check.ModuleManifestWrites
 import Layered.Check.ModuleOwnerJournal
-import Layered.Check.ModulePacked
 import Layered.Check.ModulePayloadReads
 import Layered.Check.ModulePayloadWrites
-import Layered.Check.ModuleSectionWrites
-import Layered.Check.ModuleTermPlacement
-import Layered.Check.ModuleStructuralPlacement
 import Layered.Check.ModuleInstallRows
 import Layered.Check.ModuleCommit
 import Layered.Check.ModuleLocalPlacement
-import Layered.Check.ModuleArtifactFrames
 import Layered.Check.ModuleReturns
-import Layered.Check.ModuleReceiverRows
-import Layered.Check.ModuleReceiverPlacement
-import Layered.Check.ModulePayloadPlacement
-import Layered.Check.ModuleRegistryPlacement
 import Layered.Check.ModuleReplayNames
 import Layered.Check.ModulePayloadStore
-import Layered.Check.ModuleCellPlacement
-import Layered.Check.ModuleWireView
-import Layered.Check.ModulePrefix
-import Layered.Check.ModuleBlockCaptures
-import Layered.Check.ModuleImportBridge
 import Layered.Check.ModuleDeclareFacts
-import Layered.Check.ModuleReplayEq
-import Layered.Check.ModuleEvidencePlans
-import Layered.Check.ModuleReturnsAssembly
 import Layered.Stateful.PackedArenas
 import Layered.Stateful.RepStep
 import Layered.Stateful.EqualSound
@@ -293,6 +272,8 @@ import Layered.Stateful.EvalPollSimRun
 import Layered.Stateful.EvalPollSimRel
 import Layered.Stateful.EvalPollSimInductive
 import Layered.Stateful.EvalPollSimArbitrary
+import Layered.Stateful.DagWitnessEval
+import Layered.Stateful.DagNonVacuous
 
 /-!
 # Layered Verification Root Target

@@ -12833,6 +12833,12 @@ fn realize_const_body<C: Core>(rt: &mut Rt<H<C>>, call: RealizeConst<'_>, realiz
         }
         // An enclosing realization's constants include them.
         rt.elab().replayed.extend(made.iter().copied());
+        {
+            let e = rt.elab();
+            e.note_realized(n);
+            for &c in made.iter() { e.note_realized(c); }
+        }
+        advance_decl_ngen(rt, core_state)?;
         return Ok(Obj::<lean_rt::view::IoResult<Any>>::ok(Obj::scalar(0)).erase());
     }
     if !rt.elab().realizes(n) {
@@ -12938,13 +12944,16 @@ fn realize_const_body<C: Core>(rt: &mut Rt<H<C>>, call: RealizeConst<'_>, realiz
         rt.elab().memoize_realization(n, start);
         let e = rt.elab();
         let made = e.realized_by[&n].consts.clone();
-        for &m in made.iter() { e.note_realization_owner(m, for_const); }
+        for &m in made.iter() {
+            e.note_realization_owner(m, for_const);
+            e.note_realized(m);
+        }
     }
     result
 }
 
 /// The generator of the Core state `state` (borrowed) moved past a child (`wrapAsync`'s `mkChild`).
-fn advance_decl_ngen<C: Core>(rt: &mut Rt<H<C>>, state: Ref<'_, lean_rt::view::StRef<lean_rt::views::CoreState>>) -> R<()> {
+pub(super) fn advance_decl_ngen<C: Core>(rt: &mut Rt<H<C>>, state: Ref<'_, lean_rt::view::StRef<lean_rt::views::CoreState>>) -> R<()> {
     let (prefix, idx, parents) = state.with_value(rt, |st| {
         let g = st.aux_decl_n_gen();
         (g.name_prefix().to_owned(), g.idx().small(), g.parent_idxs().to_owned())

@@ -579,8 +579,8 @@ VMS=$R/vms.tsv
 # ago, and no work outside the leases on the VM (vm-busy.sh: no ssh session, job, systemd-run unit or build process
 # running, a 1-minute load of at most 1). How long: 2 minutes on a pool VM, whatever its role (a lease resumes a
 # stopped one in minutes, which costs less than the idle time between leases: the pool's VMs leased 55 to 87% of their
-# hours, and the CI's shards took no longer cold), 15 on the others, whose workers also work on them over ssh; and
-# after a resume 15. It is checked over ssh (at most once per that time and every 10 minutes per VM, $R/idle-check/ID)
+# hours, and the CI's shards took no longer cold), 30 on the others, whose workers also work on them over ssh; and
+# after a resume 30. It is checked over ssh (at most once per that time and every 10 minutes per VM, $R/idle-check/ID)
 # with the VM's slots' locks held so that no lease takes it meanwhile. Before the stop the check leaves a file with two hard links,
 # /home/agent/.link-probe, for vm_resume to tell whether the restored disk kept hard links.
 stop_idle() {
@@ -601,20 +601,20 @@ stop_idle() {
     read -r last event < <(tail -n 50000 "$R/leases.log" | awk -v id="$id" '$3 == id {t = $1; e = $2} END {print t + 0, e}')
     role=$(awk -v id="$id" '$1 == id {print $2; exit}' "$R/pool.tsv")
     case $role in
-      '') quiet=900 ;;
+      '') quiet=1800 ;;
       *) quiet=120 ;;
     esac
-    [ "$event" != resume ] || quiet=900
+    [ "$event" != resume ] || quiet=1800
     # Until $R/idle-short-until (Unix seconds, for a day's spend), every VM it stops stops after 2 minutes idle: the
     # pool's, the kernel team's and the workers' own (a job resumes its VM in minutes, on the same machine).
     [ "$(date +%s)" -ge "$(cat "$R/idle-short-until" 2>/dev/null || echo 0)" ] || quiet=120
     # A VM outside the pool (a worker's own, the kernel team's) stops for no less idle time than four times its last
-    # resume took (vm_resume's R/resume-seconds/ID), up to 15 minutes: the restore of a disk of many files runs (and is
+    # resume took (vm_resume's R/resume-seconds/ID), up to an hour: the restore of a disk of many files runs (and is
     # paid) for longer than the idle time a stop would save, and its owner's next job, often minutes after the last,
     # waits for it. A pool VM's lease waits out its restore.
     if [ -z "$role" ]; then
       resumed=$(cat "$R/resume-seconds/$id" 2> /dev/null || echo 0)
-      floor=$((4 * resumed > 900 ? 900 : 4 * resumed))
+      floor=$((4 * resumed > 3600 ? 3600 : 4 * resumed))
       [ "$quiet" -ge "$floor" ] || quiet=$floor
     fi
     [ $(( $(date +%s) - last )) -ge "$quiet" ] || continue

@@ -258,6 +258,9 @@ pub(super) fn log<C: Core>(rt: &mut Rt<H<C>>, stx: Ref<'_, lean_rt::views::Synta
     csref: Ref<'_, lean_rt::view::StRef<lean_rt::views::CommandState>>, rep: &Report,
 ) -> R<Obj<lean_rt::view::IoResult<Any>>> {
     let r = read(rt, rep);
+    if cctx.suppress_elab_errors() {
+        rt.elab().messages.push_suppressed_kernel_refusal(format!("(kernel) {}", r.msg));
+    }
     let lctx_native = rt.elab().m.lctx();
     let out = (|| {
         let lctx = state::lean_lctx(rt, lctx_native)?;
@@ -344,12 +347,23 @@ pub(super) fn decl_term_text<C: Core>(rt: &mut Rt<H<C>>, kind: usize, name: Name
     Ok(text.strip_prefix("(kernel) ").unwrap_or(text).to_owned())
 }
 
+/// Record a synchronous `addDecl` kernel error's `MessageData` so `Lean.logAt` / `Lean.Elab.logException`
+/// can detect if `Lean.MessageData.hasSyntheticSorry` suppresses the diagnostic.
+fn record_sync_kernel_refusal<C: Core>(rt: &mut Rt<H<C>>, err: Ref<'_>, reason: String) {
+    if matches!(err.object_kind(), ObjKind::Ctor(0)) && err.num_objs() >= 2 {
+        rt.host.sync_kernel_refusals.push((err.field(1).to_owned(), reason));
+    }
+}
+
 /// The error result of Lean's `addDecl` for a declaration `name` whose term `e` the kernel refuses for its
 /// metavariables (`declHasMVars`, `kind` 3) or its free variables (`declHasFVars`, 4), under the options `opts`
 /// (borrowed): `throwKernelException`'s error, `Leap.kernelError`.
 pub(super) fn decl_term_error<C: Core>(rt: &mut Rt<H<C>>, kind: usize, name: Name, e: Expr, opts: Ref<'_, lean_rt::views::Options>) -> R<Obj> {
     let ex = decl_term_exception(rt, kind, name, e)?;
     let err = lean_error(rt, ex, opts)?;
+    let desc = if kind == 3 { "declaration has metavariables" } else { "declaration has free variables" };
+    let reason = format!("(kernel) {}: {desc}", rt.elab().m.st_ref().names.display(name));
+    record_sync_kernel_refusal(rt, err.borrow(), reason);
     Ok(Obj::<lean_rt::view::IoResult<Any>>::error(err).erase())
 }
 
@@ -363,6 +377,17 @@ pub(super) fn kernel_error<C: Core>(rt: &mut Rt<H<C>>, rep: Option<&Report>, tex
 pub(super) fn kernel_result<C: Core, T>(rt: &mut Rt<H<C>>, rep: Option<&Report>, text: &str, opts: Ref<'_, lean_rt::views::Options>) -> R<Obj<lean_rt::view::IoResult<T>>> {
     let ex = exception_object(rt, rep, text)?;
     let err = lean_error(rt, ex, opts)?;
+    let reason = if !text.is_empty() {
+        if text.starts_with("(kernel)") { text.to_owned() } else { format!("(kernel) {text}") }
+    } else if let Some(rep) = rep {
+        match &rep.exception {
+            Exception::Other(m) if !m.is_empty() => format!("(kernel) {m}"),
+            _ => "(kernel) declaration refused".to_owned(),
+        }
+    } else {
+        "(kernel) declaration refused".to_owned()
+    };
+    record_sync_kernel_refusal(rt, err.borrow(), reason);
     Ok(Obj::<lean_rt::view::IoResult<T>>::error(err))
 }
 

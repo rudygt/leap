@@ -1415,7 +1415,7 @@ private theorem ctorStep_recField {ζ : Sigs} {E : Env ζ} (hE : EnvWF E) {pre :
   obtain ⟨ckStep, qStep, ra, dOpen, _, _, _, _, hltCkStep, hra, hdRaw, hArg⟩ := hStep
   obtain ⟨_, _, _, _, _, hPosFn⟩ := hArg.2 (by omega)
   obtain ⟨cA, cB, nm, po, _, _, hGadA, _, _, _, _, _, ⟨addedA, hLocA⟩, hxNB, hxLB, ⟨addedB, hLocB⟩,
-    ⟨hPosOutFn, -⟩, hShCase⟩ := hPosFn rfl
+    -, ⟨hPosOutFn, -⟩, hShCase⟩ := hPosFn rfl
   obtain ⟨raw', qsP, _, hQsIdx, _, hSomeP, hWalkFn⟩ := hPosOutFn hΔu
   obtain ⟨efP, hPosWalk, hefEq⟩ := hWalkFn hGadA
   have hWalkCk3 := hPosWalk.mono hxNB hxLB

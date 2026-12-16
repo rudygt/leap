@@ -1068,7 +1068,7 @@ theorem unannotates_defeq {L : LogicalWorld} {unary binary : List (Option U32)}
         ExprProjTeleOK L.E L.B L.nodes e' A' ∧
         (L.E[Γ] ⊢ A.subst sub ≡ A'.subst sub : .sort u) := by
   induction hun with
-  | refl =>
+  | done _ _ =>
     intro e e' A u hr hr' hden hpt hty
     obtain ⟨hden', hpt'⟩ := exprDenotes_rawTerm_eq hr hr' hden hpt
     exact ⟨A, hden', hpt', hty⟩
@@ -1104,7 +1104,7 @@ theorem unannotates_defeq {L : LogicalWorld} {unary binary : List (Option U32)}
 theorem unannotates_maxBound_le {unary binary : List (Option U32)} {r r' : RawTerm}
     (hun : Unannotates unary binary r r') : r'.maxBound ≤ r.maxBound := by
   induction hun with
-  | refl => exact Nat.le_refl _
+  | done _ _ => exact Nat.le_refl _
   | unary _ _ ih => simp only [RawTerm.maxBound]; omega
   | binary _ _ ih => simp only [RawTerm.maxBound]; omega
 
@@ -6888,7 +6888,7 @@ theorem exposeStep_defeq {ζ : Sigs} {E : Env ζ} (hE : EnvWF E)
 theorem unannotates_handle {un bin : List (Option U32)} {nodes : Nat → Option expr_ast.Node} {r r' : RawTerm}
     (hU : Unannotates un bin r r') : ∀ {h : U32}, RawTermDenotes nodes h r → ∃ h', RawTermDenotes nodes h' r' := by
   induction hU with
-  | refl => exact fun hr => ⟨_, hr⟩
+  | done _ _ => exact fun hr => ⟨_, hr⟩
   | unary _ _ ih =>
     intro h hr
     cases hr with
@@ -7230,7 +7230,7 @@ theorem posWalk_to_recField {ζ : Sigs} {E : Env ζ} (hE : EnvWF E) {pre : punit
         ps hnodup false false) (declInfo d) occ)
     (hGS : ∀ g, GadgetsOK t rows g → GadgetsSound (LogicalWorld.mk ζ E hE pre B (termCell t.scope) (arenaCell t.u.levels) ps hnodup false false) g.unary.val g.binary.val)
     {e ef : U32} {raw raw' : RawTerm} {qs : List (U32 × RawTerm)}
-    (hps : PosWalk t rows Avoid Indep e raw qs ef raw') :
+    {gs : Option inductive.Gadgets} (hps : PosWalk t rows gs Avoid Indep e raw qs ef raw') :
     ∀ {n : Nat} (Γ : Metalean.Ctx ζ ps.length 0 n) (φ : U32 → Option (Var n))
       (e' : Expr ζ ps.length n) (u : Level ps.length),
       raw.maxBound = 0 →
@@ -7291,7 +7291,7 @@ theorem posWalk_to_recField {ζ : Sigs} {E : Env ζ} (hE : EnvWF E) {pre : punit
     exact ⟨doms, hdoms, rAs, hrAs, Δ_rec, φF, ef', uf, hWF, hMap, hOut, hBind, hRf, hDf, hPf, hTyf, hEq12.trans hEq2,
       hLR⟩
   | peel hc hRA hRB hRopen hAv hInd hg walk ih =>
-    exact posWalk_read_peel hE hGS hc hRA hRB hRopen hAv hInd hg ih
+    exact posWalk_read_peel hE hGS hc hRA hRB hRopen hAv hInd (hg.imp fun _ h => h.2) ih
 
 /-- **Constructor-telescope bridge (`Ctors.CtorTele` → `Metalean.TeleWF` + `TypeEq` + Per-Binder
 Correspondence):** unconditionally converts an accepted syntactic `CtorTele` walk on a well-typed

@@ -195,7 +195,7 @@ theorem ctorStep_field_shape {rows : U32 → Option env.Decl} {W : World} {T : L
     ∃ o, s'.2.2.val = s.2.2.val ++ [o] := by
   obtain ⟨_, _, _, _, _, _, _, _, _, _, _, harg⟩ := h
   obtain ⟨-, -, -, -, -, hpos⟩ := harg.2 hnp
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hcase⟩ := hpos rfl
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hcase⟩ := hpos rfl
   rcases hcase with ⟨-, hsh, -⟩ | ⟨_, _, _, _, _, -, hsh, -, -, -, -⟩
   · exact ⟨_, hsh⟩
   · exact ⟨_, hsh⟩

@@ -1381,38 +1381,30 @@ private theorem specOrigin_gadgetArg_fwd
     · rename_i hcont
       cases hga
       have hn : n ∉ N := huN n (List.contains_iff_mem.mp hcont)
-      obtain ⟨ls', args', hsp', hls', hargs'⟩ := specOrigin_head_other hn h hsp
-      cases hls' with
-      | cons _ hls_nil =>
-        cases hls_nil with
+      obtain ⟨ls', args', hsp', _, hargs'⟩ := specOrigin_head_other hn h hsp
+      cases hargs' with
+      | cons ha hargs_nil =>
+        cases hargs_nil with
         | nil =>
-          cases hargs' with
-          | cons ha hargs_nil =>
-            cases hargs_nil with
-            | nil =>
-              refine ⟨_, ?_, ha⟩
-              unfold OpenTerm.gadgetArg
-              rw [hsp']; dsimp only; rw [ite_eq_left hcont]
+          refine ⟨_, ?_, ha⟩
+          unfold OpenTerm.gadgetArg
+          rw [hsp']; dsimp only; rw [ite_eq_left hcont]
     · cases hga
   · rename_i n l a b hsp
     split at hga
     · rename_i hcont
       cases hga
       have hn : n ∉ N := hbN n (List.contains_iff_mem.mp hcont)
-      obtain ⟨ls', args', hsp', hls', hargs'⟩ := specOrigin_head_other hn h hsp
-      cases hls' with
-      | cons _ hls_nil =>
-        cases hls_nil with
-        | nil =>
-          cases hargs' with
-          | cons ha hargs_rest =>
-            cases hargs_rest with
-            | cons _ hargs_nil =>
-              cases hargs_nil with
-              | nil =>
-                refine ⟨_, ?_, ha⟩
-                unfold OpenTerm.gadgetArg
-                rw [hsp']; dsimp only; rw [ite_eq_left hcont]
+      obtain ⟨ls', args', hsp', _, hargs'⟩ := specOrigin_head_other hn h hsp
+      cases hargs' with
+      | cons ha hargs_rest =>
+        cases hargs_rest with
+        | cons _ hargs_nil =>
+          cases hargs_nil with
+          | nil =>
+            refine ⟨_, ?_, ha⟩
+            unfold OpenTerm.gadgetArg
+            rw [hsp']; dsimp only; rw [ite_eq_left hcont]
     · cases hga
   · cases hga
 

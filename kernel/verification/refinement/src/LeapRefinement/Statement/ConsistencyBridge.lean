@@ -537,24 +537,6 @@ theorem mem_logical_safe_of_owner {es esSafe : List Entry} {ds' : List Decl}
   refine List.mem_filter.mpr ⟨List.mem_flatMap.mpr ⟨_, Model.getElem_mem_take r'.isLt hlt, hrow'⟩, ?_⟩
   simp [hsafe.1, hsafe.2]
 
-/-- A cone grows with its seed. -/
-theorem cone_nil_subset {sp : List Name} {before : List Entry} {d : Decl} {rs : List Row} :
-    ∀ row ∈ cone sp before d List.nil, row ∈ cone sp before d rs := by
-  have key := Model.cone_ind (sp := sp) (before := before) (d := d) (rs := List.nil)
-    (P := fun n => ∀ x ∈ logical before, x.name = n → x ∈ cone sp before d rs)
-    (fun n hn x hx hxn => by
-      subst hxn
-      simp only [List.flatMap_nil, List.append_nil] at hn
-      exact Model.mem_cone_of_seed hx (List.mem_append_left _ hn))
-    (fun x hx hPx n hn y hy hyn => by
-      subst hyn
-      exact Model.cone_closed_refs (hPx x hx rfl) hn hy)
-    (fun x hx hPx n hn y hy hyn => by
-      subst hyn
-      exact Model.cone_closed_indBlockSiblings (hPx x hx rfl) hn hy)
-  intro row hrow
-  exact key row hrow row ((Model.cone_sublist _ _ _ _).subset hrow) rfl
-
 /-- One `coneStep` preserves membership in `logical (esSafe.take r)` when all earlier safe entries
 `r₀ < r` already have their `cone` inside `logical (esSafe.take r₀)`.
 Proof idea: if `r₀ ∈ logical (es.take (idx r))` has `r₀.name ∈ cur`, locate its owning entry
@@ -628,7 +610,7 @@ theorem coneStep_closed_in_safe {es esSafe : List Entry} {ds' : List Decl}
       · exact finish (owner_mem_of_mention h hdep hsubm hds₀ hsafe₀ hk'.2 hrowE h2)
       · exact finish (owner_mem_of_spelled h hdep hk'.2 hrowE
           (h.spelled _ _ (List.getElem?_eq_getElem hi₀) h3))
-      · have hcone := hprev R₀ hR₀ row' (by rw [heq R₀]; exact cone_nil_subset row' hrow')
+      · have hcone := hprev R₀ hR₀ row' (by rw [heq R₀]; exact Model.cone_nil_subset row' hrow')
         have hrow'a : row' ∈ allRows es := by
           have := (Model.cone_sublist _ _ _ _).subset hrow'
           obtain ⟨hh, -⟩ := List.mem_filter.mp this

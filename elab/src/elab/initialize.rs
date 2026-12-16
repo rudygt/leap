@@ -218,6 +218,7 @@ impl<C: Core> Elab<C> {
         if opts.elab_async {
             self.command_aux_name_idx += 1;
         }
+        self.clear_sync_kernel_refusals();
     }
 
     /// The hygienic name `base` a quotation of the command's elaborator makes, under the command's scope:

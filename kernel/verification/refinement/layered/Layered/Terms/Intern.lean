@@ -444,11 +444,11 @@ theorem push_node_slow_ok {L : verified_arena.Arena level_ast.Univ} {s s' : scop
   | some mt =>
     simp only at h'
     obtain ⟨hwf', hx', hf', hlen', hi', -⟩ := pack_and_push_spec hwf h'
-    obtain ⟨hk, -⟩ := pack_and_push_meta (L := L) hwf hok.tailBase (meta_of_exact hok hom hraw0)
+    obtain ⟨hk, -⟩ := pack_and_push_meta (L := L) hwf hok.tailBase hraw0 (meta_of_exact hok hom hraw0)
       (meta_of_poly hok hleaf hom hraw0) h'
     exact hok.push_cell (hshape := hk.shape) (hend := hk.tailEnd hok.freeBounds.tailEnd) (hbl := hk.baseLen) hwf' hx' hlen' hi' hf' hcb hin hk.bounds hk.older
       (fun hne => by rw [hlen']; exact hk.base hne)
-      (fun p raw hp hr => (pack_and_push_meta hwf hok.tailBase (meta_of_exact hok hom hr)
+      (fun p raw hp hr => (pack_and_push_meta hwf hok.tailBase hr (meta_of_exact hok hom hr)
         (meta_of_poly hok hleaf hom hr) h').2 p hp)
 
 theorem slow_internOK {L : verified_arena.Arena level_ast.Univ} {s self : scope_backend.Storage}
@@ -673,7 +673,7 @@ theorem bin_inline_ok {L : verified_arena.Arena level_ast.Univ} {s self : scope_
     rcases hf with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;> obtain ⟨ra, rb, rfl, hra, hrb⟩ := hr <;>
       exact push_binary_inline_meta hok hra hrb (by simp [RawTerm.looseBound])
         (fun k => by simp [RawTerm.Occurs]) (by simp [RawTerm.freeBound]) (fun h1 h2 => ⟨h1, h2⟩)
-        (fun h => by rcases h with h | h | h | h | h <;> cases h) h
+        (fun h => by rcases h with h | h | h | h | h <;> cases h) (fun _ h => nomatch h) h
   obtain ⟨raw0, hraw0⟩ := rawOfNode_exists hcb hok.decodes
   obtain ⟨hk, -⟩ := hmeta raw0 hraw0
   exact ⟨hok.push_cell (hshape := hk.shape) (hend := hk.tailEnd hok.freeBounds.tailEnd) (hbl := hk.baseLen) hwf' hx' hlen' hi' hf' hcb hin hk.bounds hk.older

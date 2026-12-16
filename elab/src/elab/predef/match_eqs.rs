@@ -310,19 +310,7 @@ impl<C: Core> Elab<C> {
         let splitter_info = MatcherInfo { alt_infos, ..mi.clone() };
         if !mi.overlaps.is_empty() || self.mentions_any(c.ty, &[np]) {
             if self.m.find(splitter).is_none() {
-                // `realizeConst`: the splitter's auxiliary names are generated under its own name; under
-                // `Elab.async` the realization's generator starts one index in (stock's sparse `casesOn`s of a
-                // splitter are `_2`, `_4`, …).
-                let async_ = self.m.opts().elab_async;
-                self.with_aux_name_base(splitter, |me| {
-                    let saved = std::mem::replace(&mut me.realizing_async, async_);
-                    if async_ {
-                        me.aux_name_idx += 1;
-                    }
-                    let r = me.mk_splitter(m, splitter);
-                    me.realizing_async = saved;
-                    r
-                })?;
+                self.mk_splitter(m, splitter)?;
             }
             let Some(splitter_type) = self.m.find(splitter).map(|k| k.ty) else { return err("the splitter was not made") };
             return Ok(MatchEqns { eqn_names, splitter, splitter_info, splitter_type });
@@ -346,6 +334,11 @@ impl<C: Core> Elab<C> {
         let n_alts = mi.alt_num_params.len();
         let names: Vec<Name> = (1..=n_alts).map(|i| self.m.st().names.str(m, &format!("congr_eq_{i}"))).collect();
         if self.m.find(names[0]).is_some() {
+            if !self.contains_on_branch(names[0]) {
+                self.replay_realization_of(names[0]);
+                self.note_realized(names[0]);
+                self.aux_name_idx += 1;
+            }
             return Ok(names);
         }
         // `genMatchCongrEqns` works with `etaStruct := .none`, as `getEquationsFor` does: a structure discriminant
@@ -448,6 +441,7 @@ impl<C: Core> Elab<C> {
             if self.in_file {
                 let value = self.prove_cond_eq_thm(m, ty, heq_pos, mi.num_discrs as usize)?;
                 self.add_realized_const(m, Const { name: *n, lparams: c.lparams.clone(), ty, kind: Kind::Thm { value: value.into(), all: Block::Alone }, unsafe_: false })?;
+                self.fork_on_add(super::super::decl::AuxKind::Thm, false);
             } else {
                 self.add_realized(Const { name: *n, lparams: c.lparams.clone(), ty, kind: Kind::Axiom, unsafe_: false });
             }

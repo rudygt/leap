@@ -40,6 +40,7 @@ fn get_fun_induct_in<C: Core>(
         (true, false) => "fun_cases",
         (true, true) => "fun_cases_unfolding",
     };
+    super::boundary::decl_ngen_from_core(&mut rt.host, csref)?;
     let (principle, added, replays, success) = super::boundary::for_core_state(rt, csref, |rt| {
         let e = rt.elab();
         let principle = e.m.st().names.str(native_name, suffix);
@@ -60,6 +61,7 @@ fn get_fun_induct_in<C: Core>(
         let replays: Vec<_> = { let at = replayed.min(e.replayed.len()); e.replayed.drain(at..).collect() };
         (principle, added, replays, result.is_ok() && e.m.find(principle).is_some())
     })?;
+    super::boundary::decl_ngen_to_core(rt, csref)?;
     env::added_constants(rt, &added, csref)?;
     env::replayed_constants(rt, &replays, csref)?;
     let result = if success { Obj::some(lean_name_owned(&mut rt.host, principle)) } else { Obj::none() };

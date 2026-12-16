@@ -140,7 +140,7 @@ theorem recursive_argument_loop_ok (rows : U32 → Option env.Decl)
       ∀ (G : Ghost) (Δ : Ctx), Inv (engineWorld c.en) G Δ c.en → OuterOK rows c.en → e.val < termLen c.en.t.scope →
         (∃ G', QuotePost rows G Δ c.en ck'.en G') ∧
         (GadgetsInv c.en.t rows c.gadgets → GadgetsInv ck'.en.t rows ck'.gadgets) ∧
-        RecOutcome c ck' xs o := by
+        GadgetsStep c ck' ∧ RecOutcome c ck' xs o := by
   partial_induct inductive.recursive_argument_loop
   intro loop ih c e xs e1 c1 r ck' h o hro G Δ hinv ho he
   obtain ⟨⟨r0, ck⟩, hwh, h⟩ := bind_eq_ok h
@@ -204,7 +204,7 @@ theorem recursive_argument_loop_ok (rows : U32 → Option env.Decl)
         have hlt3 : e2.val < termLen t3.scope := by
           obtain ⟨_, hc⟩ := rawTermDenotes_cell hsubraw
           exact termCell_some_lt hok3.terms.store.packed hc
-        obtain ⟨⟨GR, hqR⟩, hgR, ps, hpwR, hgeR, hsome⟩ :=
+        obtain ⟨⟨GR, hqR⟩, hgR, cache, ps, hpwR, hgeR, hsome⟩ :=
           ih _ _ _ _ _ _ _ h o hro G2 Δ hinv3.1 hinv3.2.1 hlt3
         have hle : c.en.locals.val.length ≤ ck.en.locals.val.length := by
           obtain ⟨added, hadded⟩ := hq1.locals
@@ -219,6 +219,10 @@ theorem recursive_argument_loop_ok (rows : U32 → Option env.Decl)
           change ck2.en.locals.val.length = _; rw [hloc2]; simp
         have hxf : TermArenasExtend ck2.en.t.scope ck'.en.t.scope := hx3.trans hqR.xN
         refine ⟨⟨GR, hq1.trans (hq2.trans (hinv3.2.2.trans hqR))⟩, fun hg => hgR ?_,
+          GadgetsStep.trans (.inl hgad1)
+            (GadgetsStep.of_call hsomeg hnoneg (cache.keep hgad2) (hx13.trans hqR.xN) (hl13.trans hqR.xL)
+              (hqR.env.trans henv2) (hqR.context.trans hctx2))
+            (hx13.trans hqR.xN) (hl13.trans hqR.xL) (hqR.env.trans henv2) (hqR.context.trans hctx2),
           (x, A1) :: ps, ?_, fun p hp => ?_, fun e' xs' hs' => ?_⟩
         · exact (gadgets_after hq1.outer.env.table
             (hg.of_eq hgad1 hq1.xN hq1.xL) hsomeg hnoneg).of_eq hgad2 hx13 hl13
@@ -257,7 +261,7 @@ theorem recursive_argument_loop_ok (rows : U32 → Option env.Decl)
       cases hro
       have hck3 : ck3 = ck := ind_app_checker hia
       subst hck3
-      refine ⟨⟨G1, hq1⟩, fun hg => hg.of_eq hgad1 hq1.xN hq1.xL, [], List.Pairwise.nil,
+      refine ⟨⟨G1, hq1⟩, fun hg => hg.of_eq hgad1 hq1.xN hq1.xL, .inl hgad1, [], List.Pairwise.nil,
         fun p hp => absurd hp List.not_mem_nil, fun e' xs' hs' => ?_⟩
       cases o2 with
       | none => cases Result.ok_injective hmap; cases hs'
@@ -281,7 +285,7 @@ theorem recursive_argument_ok {rows : U32 → Option env.Decl}
     {G : Ghost} {Δ : Ctx} (hinv : Inv (engineWorld ck.en) G Δ ck.en) (ho : OuterOK rows ck.en) (he : e.val < termLen ck.en.t.scope) :
     (∃ G', QuotePost rows G Δ ck.en ck'.en G') ∧
       (GadgetsInv ck.en.t rows ck.gadgets → GadgetsInv ck'.en.t rows ck'.gadgets) ∧
-      RecOutcome ck ck' (alloc.vec.Vec.new U32) o := by
+      GadgetsStep ck ck' ∧ RecOutcome ck ck' (alloc.vec.Vec.new U32) o := by
   unfold inductive.recursive_argument at h
   exact recursive_argument_loop_ok rows inds params levels _ _ _ _ _ _ _ h o hro G Δ hinv ho he
 /-- A recursive field's residual, when its type has its frees among the opened locals `qs`, has its frees among `qs`

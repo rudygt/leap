@@ -302,7 +302,7 @@ theorem flush_free_tail_spec {L : verified_arena.Arena level_ast.Univ} {s s1 : s
     ⟨hsorted', fun i a ha => ?_, fun h0 => (h0 rfl).elim, fun h0 => (h0 rfl).elim,
       fun h0 => (h0 rfl).elim, hfb.baseLen, fun h0 => (h0 rfl).elim⟩⟩⟩
   · have hm := hok.cells e p raw hc hraw
-    refine ⟨hm.freeInline, fun hs => ?_, hm.short, hm.wideBound, hm.mask, hm.poly, hm.unaryB⟩
+    refine ⟨hm.freeInline, fun hs => ?_, hm.short, hm.wideBound, hm.mask, hm.poly, hm.unaryB, hm.constEmpty⟩
     obtain ⟨f, hf, hf2, hf3⟩ := hm.freeSat hs
     refine ⟨f, ?_, hf2, hf3⟩
     rw [free_slow_eq] at hf ⊢

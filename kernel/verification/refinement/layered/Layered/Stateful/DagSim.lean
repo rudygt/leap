@@ -15668,7 +15668,7 @@ private theorem coneStep_ind_ref_in_safe_m6 {es esSafe : List Model.Entry} {ds' 
   · exact finish (Leap.Statement.owner_mem_of_mention h hdep hsubm hds₀ hsafe₀ hk hrowE h2)
   · exact finish (Leap.Statement.owner_mem_of_spelled h hdep hk hrowE
       (h.spelled _ _ (List.getElem?_eq_getElem hi₀) h3))
-  · have hcone := hprev R₀ hR₀ row' (by rw [heq R₀]; exact Leap.Statement.cone_nil_subset row' hrow')
+  · have hcone := hprev R₀ hR₀ row' (by rw [heq R₀]; exact Model.cone_nil_subset row' hrow')
     have hrow'a : row' ∈ Model.allRows es := by
       have := (Model.cone_sublist _ _ _ _).subset hrow'
       obtain ⟨hh, -⟩ := List.mem_filter.mp this

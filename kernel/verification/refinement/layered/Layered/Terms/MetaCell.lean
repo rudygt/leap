@@ -168,8 +168,9 @@ theorem MaskEnc.mono {s s' : scope_backend.Storage} {u : U32} {raw : RawTerm} (h
 
 /-- The metadata fields of cell `e`, holding `p`, encode exact metadata for `raw`, and a cell not
 marked polymorphic mentions only levels closed in `L`. Also carries the packed-record wire-format
-invariants (`decodePacked`): wide loose bounds are `≥ u16::MAX`, wide masks are `≥ 2^31`, and
-unary kinds (`Bound`, `Free`, `Sort`, `Nat`, `Str`) leave `p.b = 0`. -/
+invariants (`decodePacked`): wide loose bounds are `≥ u16::MAX`, wide masks are `≥ 2^31`,
+unary kinds (`Bound`, `Free`, `Sort`, `Nat`, `Str`) leave `p.b = 0`, and empty-argument constants
+(`raw = .const n []`) leave `p.b = 0`. -/
 structure CellMetaOK (L : verified_arena.Arena level_ast.Univ) (s : scope_backend.Storage) (e : U32)
     (p : scope_backend.PackedNode) (raw : RawTerm) : Prop where
   freeInline : inlineFree p < scope_backend.FREE_SAT → (inlineFree p).val = raw.freeBound
@@ -183,6 +184,7 @@ structure CellMetaOK (L : verified_arena.Arena level_ast.Univ) (s : scope_backen
   poly : (p.flags &&& 1#u8) = 0#u8 → raw.LevelsOK (LevelClosedA (arenaCell L))
   unaryB : (p.kind = .Bound ∨ p.kind = .Free ∨ p.kind = .Sort ∨ p.kind = .Nat ∨ p.kind = .Str) →
     p.b = 0#u32
+  constEmpty : ∀ n, raw = .const n [] → p.b = 0#u32
 
 /-- The saturated free-bound read of `Storage::meta_slow` is `Storage::free_slow`. -/
 theorem free_bound_lookup_expect {s : scope_backend.Storage} {e : U32} {p : scope_backend.PackedNode}
@@ -641,6 +643,7 @@ theorem CellMetaOK.mono {L : verified_arena.Arena level_ast.Univ} {s s' : scope_
   mask hm := (h.mask hm).mono hw
   poly := h.poly
   unaryB := h.unaryB
+  constEmpty := h.constEmpty
 
 private theorem u8_ext {x y : U8} (h : x.bv = y.bv) : x = y := by
   cases x; cases y; cases h; rfl

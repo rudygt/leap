@@ -742,8 +742,6 @@ theorem stage_world_agrees_pub {P : Model.Pred} {ν : Model.Renaming} {W : World
     (hheadInj : Function.Injective headOf)
     (hheadSafe : ∀ s d, W.decl (headOf s) = some d → d.Safe)
     (hheadsOut : ∀ s, keepOfCone C decodeName (headOf s) = false)
-    (hpubName : ∀ s : Fin b.types.length, ∃ nm,
-      decodeName (headOf s) = some nm ∧ ν.f nm = (b.types[s]).sig.name)
     (hreserved : ∀ sp ∈ reservedSpellings, ∀ s, g.resolve sp ≠ some (headOf s))
     (hbare : Stage1World (restrictWorld W (keepOfStage W C decodeName (List.ofFn headOf)))
       (headSet (List.ofFn headOf)))
@@ -782,7 +780,10 @@ theorem stage_world_agrees_pub {P : Model.Pred} {ν : Model.Renaming} {W : World
           ps := ps
           hnodup := hpsnd
           unsafe_ := u
-          partial_ := p } := by
-  sorry
+          partial_ := p } :=
+  stage_world_agrees (fe := fe.pub) (family := Model.primNamesFn b)
+    (hi := Model.primNamesFn_inj hprimNd)
+    (hf := fun s => Model.coord_none_of_not_mem_rows P (hnamesFresh _ (Model.primNamesFn_mem_blockRowNames b syn s)))
+    hc hHosts hClosed hNatVer hheadInj hheadSafe hheadsOut hreserved hbare hheadTypes
 
 end Layered.Stateful.HostBridge

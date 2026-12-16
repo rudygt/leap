@@ -1155,7 +1155,8 @@ private theorem auxNameFresh {nst nst' : inductive.Nested} {inp out : parse.Inpu
   obtain ⟨fields, names, nested⟩ := auxNameLoopFrame j _ _ _ call ht hc
   exact ⟨fields, names, nested, loopNone _ _ _ call noneLocal⟩
 
-private theorem nestedInstantiateFields {ns : inductive.Nested} {inp out : parse.Input}
+/-- `Nested.instantiate_params` mutates only the term store `t`. -/
+theorem nestedInstantiateFields {ns : inductive.Nested} {inp out : parse.Input}
     {e : U32} {params : Slice U32} {r}
     (h : inductive.Nested.instantiate_params ns inp e params = .ok (r, out)) :
     out = { inp with t := out.t } := by
@@ -1171,7 +1172,8 @@ private theorem nestedInstantiateFields {ns : inductive.Nested} {inp out : parse
   unwind h
   exact loopKeeps _ _ _ _ h
 
-private theorem nestedBindFields {ns : inductive.Nested} {inp out : parse.Input}
+/-- `Nested.bind` mutates only the term store `t`. -/
+theorem nestedBindFields {ns : inductive.Nested} {inp out : parse.Input}
     {e r : U32} {lam : Bool}
     (h : inductive.Nested.bind ns inp e lam = .ok (r, out)) :
     out = { inp with t := out.t } := by

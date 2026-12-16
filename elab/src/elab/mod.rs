@@ -561,9 +561,6 @@ pub struct Elab<C: Core> {
     realization_barriers: Vec<std::rc::Rc<Vec<Name>>>,
     /// Whether the synthesis step runs tactic blocks.
     run_tactics: bool,
-    /// Inside a realization under `Elab.async`, where an `addDecl` forks the declaration name generator once more
-    /// than in a declaration's own elaboration.
-    pub(crate) realizing_async: bool,
     pub trace_simp: bool,
     /// The native simproc the dispatcher last found enabled, which a step it returns is recorded as.
     pub(super) simproc_fired: std::cell::RefCell<Option<String>>,
@@ -704,6 +701,13 @@ pub struct Elab<C: Core> {
     equation_views: predef::EquationViews,
     /// The realizations on the current declaration's branch.
     pub(in crate::elab) branch_realized: rustc_hash::FxHashSet<Name>,
+    /// Inside `realize_const` for an imported constant (`importRealizationCtx?.env`): module-local caches start empty
+    /// at the floor and non-imported constants realized earlier in this module are not yet on this realization branch.
+    pub(in crate::elab) in_imported_realization: bool,
+    pub(in crate::elab) realization_local_consts: rustc_hash::FxHashSet<Name>,
+    pub(in crate::elab) realization_matcher_skip: (usize, usize),
+    pub(in crate::elab) realization_aux_lemma_skip: (usize, usize),
+    pub(in crate::elab) realization_snap: rustc_hash::FxHashMap<Name, (usize, usize)>,
     /// The command's constants Lean code declared again after going back from the environment of their earlier
     /// constant (`supersede_hidden`).
     pub(in crate::elab) superseded: rustc_hash::FxHashSet<Name>,
@@ -974,7 +978,6 @@ impl<C: Core> Elab<C> {
             tactic_lctx: None,
             heed_elab_as_elim: true,
             run_tactics: false,
-            realizing_async: false,
             trace_simp: std::env::var_os("LEAP_TRACE_SIMP").is_some(),
             simproc_fired: Default::default(),
             omega_heads: Default::default(),
@@ -1038,6 +1041,11 @@ impl<C: Core> Elab<C> {
             private_realizations: Default::default(),
             unsafe_cliques: Default::default(),
             branch_realized: Default::default(),
+            in_imported_realization: false,
+            realization_local_consts: Default::default(),
+            realization_matcher_skip: (0, 0),
+            realization_aux_lemma_skip: (0, 0),
+            realization_snap: rustc_hash::FxHashMap::default(),
             superseded: Default::default(),
             refused_consts: Vec::new(),
             realized_undo: Vec::new(),
@@ -3290,6 +3298,7 @@ impl<C: Core> Elab<C> {
 #[derive(Clone, Copy)]
 pub struct AuxLemma {
     pub name: Name,
+    pub ty: Expr,
     pub private: bool,
     pub defeq: bool,
 }

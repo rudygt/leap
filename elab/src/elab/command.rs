@@ -822,6 +822,11 @@ impl<C: Core> Elab<C> {
         self.module_macros = Default::default();
         self.command_aux_name_idx = 1;
         self.module_aux_lemmas.clear();
+        self.in_imported_realization = false;
+        self.realization_local_consts.clear();
+        self.realization_matcher_skip = (0, 0);
+        self.realization_aux_lemma_skip = (0, 0);
+        self.realization_snap.clear();
         self.extra_mod_uses_of.clear();
         self.lean_handlers.clear();
         self.macro_candidates_of.clear();
@@ -1416,9 +1421,17 @@ impl<C: Core> Elab<C> {
     /// from them (`elab_coinductive`).
     fn file_inductives(&mut self, cmds: &[Syntax], in_mutual: bool) -> R<()> {
         let command_view = self.exporting();
+        let cmd_prefix = self.mk_private_name(Name::ANON);
+        let from_cmd = self.aux_name_base == cmd_prefix && self.aux_name_parents.is_empty();
+        if from_cmd {
+            self.command_aux_name_idx = self.aux_name_idx;
+        }
         let generator = (self.aux_name_base, self.aux_name_idx, self.aux_name_parents.clone());
         let result = self.file_inductive_block(cmds, command_view, in_mutual);
         (self.aux_name_base, self.aux_name_idx, self.aux_name_parents) = generator;
+        if from_cmd {
+            self.aux_name_idx = self.command_aux_name_idx;
+        }
         self.set_exporting(command_view);
         result
     }
@@ -1481,6 +1494,10 @@ impl<C: Core> Elab<C> {
         self.decl_name = name;
         self.set_exporting(!private);
         // `elabInductiveViews` under `withDeclName` of the first type.
+        let cmd_prefix = self.mk_private_name(Name::ANON);
+        if self.aux_name_base == cmd_prefix && self.aux_name_parents.is_empty() {
+            self.command_aux_name_idx = self.aux_name_idx;
+        }
         self.aux_name_base = name;
         self.aux_name_idx = 1;
         self.aux_name_parents.clear();

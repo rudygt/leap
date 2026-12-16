@@ -377,7 +377,7 @@ theorem ctorStep_shapes_append {rows : U32 → Option env.Decl} {W : World} {T :
   · obtain ⟨-, -, hsh, -⟩ := harg.1 hlt
     exact ⟨[], by rw [hsh]; simp⟩
   · obtain ⟨-, -, -, -, -, hpos⟩ := harg.2 (Nat.le_of_not_lt hlt)
-    obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hcase⟩ := hpos rfl
+    obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hcase⟩ := hpos rfl
     rcases hcase with ⟨-, hsh, -⟩ | ⟨_, _, _, _, _, -, hsh, -, -, -, -⟩
     · exact ⟨_, hsh⟩
     · exact ⟨_, hsh⟩
@@ -583,8 +583,8 @@ theorem ctorFields_walk {rows : U32 → Option env.Decl} {W : World} {g : GenCon
         hParam s s' q f Γ ρ φ x d _ hlt hf (by rw [hf]; exact hpx) hcx hs' hsh hrf hpre1 hpre2 hφfresh hP hΓ hβ hPart hFree
           hCleanT hDom hd hpc
       exact hNext lv A hTy hBind hP1 (fun _ => by rw [hlen']; omega) hrf
-    obtain ⟨hfc, hlenq, ⟨a1, hloc1⟩, ⟨g', hgOK, hUn⟩, _, hpos⟩ := harg.2 hnp
-    obtain ⟨cA, cB, nm, po, hnm, _, _, _, _, _, _, _, _, _, _, _, _, hcase⟩ := hpos rfl
+    obtain ⟨hfc, hlenq, ⟨a1, hloc1⟩, ⟨g', -, hgOK, hUn⟩, _, hpos⟩ := harg.2 hnp
+    obtain ⟨cA, cB, nm, po, hnm, _, _, _, _, _, _, _, _, _, _, _, _, _, hcase⟩ := hpos rfl
     rcases hcase with ⟨_, hshO, hrfEq⟩ | ⟨_, _, _, _, _, _, hshR, hrfEq, _, _, _⟩
     · -- an ordinary field
       let rr := ra0.substBlock (s.1.map fun q => RawTerm.free q.1) 0

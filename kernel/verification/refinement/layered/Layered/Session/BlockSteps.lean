@@ -224,7 +224,9 @@ theorem reserved_recursor_names_loop_core :
     obtain ⟨recnames1, -, h3⟩ := bind_eq_ok h2
     have hc1 : InputCore { inp with env := e } rows k :=
       hc.envStrName (hlive n hmem) ⟨_, rec_utf8⟩ hsn
-    obtain ⟨-, hxK, hxN, -⟩ := str_name_callFrame hc.keys.tables hsn
+    obtain ⟨buf, buf', hin⟩ := str_name_intern hc.compactNone hsn
+    obtain ⟨-, -, -, hxK⟩ := intern_name_tables hc.keys.tables hin
+    have hxN : ArenaExtends inp.env.names e.names := (intern_name_keep hin hc.keys.tables.1).2
     have hlen : arenaLen inp.env.name_keys ≤ arenaLen e.name_keys :=
       arenaLen_le_of_extends hc.keys.tables.2.1 hc1.keys.tables.2.1 hxK
     have hlive1 : ∀ m ∈ sliceRest iter1, m.val < arenaLen e.name_keys := fun m hm => by

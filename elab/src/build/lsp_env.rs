@@ -1412,7 +1412,14 @@ impl LspSession {
                         ));
                     } else {
                         let x = lean_exception(&mut self.cx.e, x);
-                        let _ = self.cx.e.with_ref(&top_ref, |e| e.log_command_exception(x));
+                        let is_error_ex = x.is_error();
+                        let fallback_text = is_error_ex.then(|| x.message().map(|m| self.cx.e.error_text(m).to_owned())).flatten();
+                        let had_own_error = self.cx.e.own_error_count() > 0;
+                        let logged = self.cx.e.with_ref(&top_ref, |e| e.log_command_exception(x));
+                        if !self.cx.e.suppress_elab_errors && is_error_ex && (logged.is_err() || (!had_own_error && self.cx.e.own_error_count() == 0)) {
+                            let reason = fallback_text.unwrap_or_else(|| "command failed".into());
+                            let _ = self.cx.e.with_ref(&top_ref, |e| e.log_at(&top_ref, crate::elab::log::Severity::Error, reason.into()));
+                        }
                     }
                 }
                 let last_handler = todo.is_empty() && self.cx.e.effects.commands.is_empty();

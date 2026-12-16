@@ -1,4 +1,5 @@
 import Layered.Stateful.Module
+import Layered.Check.ModulePayloadWrites
 
 section ModuleEncodeSection
 set_option autoImplicit false

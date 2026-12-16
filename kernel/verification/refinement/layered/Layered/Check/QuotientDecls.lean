@@ -332,22 +332,4 @@ theorem env_name_flat {ev ev' : env.Environment} {s : Str} {n : U32} (hnt : Name
   · exact name_loop_flat s _ ev 0#u32 0#usize 0#usize (n, ev') hnt hc h
   · cases Result.ok_injective h; rfl
 
-/-- `quotient::declare` on a session input keeps the name map's flat table: the prerequisites' names are interned
-into the local table, and the checks and the insertion leave the map. -/
-theorem quotient_nameMapFlat {inp out : parse.Input} {d : env.Decl} {kind : Str}
-    (hroot : inp.root = false) (h : quotient.declare inp d kind = Result.ok (.Ok (), out)) :
-    out.env.name_map.flat = inp.env.name_map.flat := by
-  obtain ⟨_, _, _, _, _, eA, eB, eC, checked, t, _, _, _, pick, foundMk, foundEq, _, _, _, _, _,
-    primitive, _, _, inserted⟩ := quotient_declare_nonroot_calls hroot h
-  have first : eA.name_map.flat = inp.env.name_map.flat := by
-    rcases pick with ⟨_, _, rfl⟩ | ⟨_, found⟩
-    · rfl
-    · exact env_name_flat_unconditional found
-  have envBefore : checked.env = eC := by rw [quotient_primitive_frame primitive]
-  have call : parse.Input.insert_decl {checked with t} d = Result.ok (.Ok (), out) := by
-    simpa only [parse.Input.insert_decl, lift, alloc.sync.Arc.new, bind_ok] using inserted
-  have put := insert_nameMap (insert_decl_env call)
-  change out.env.name_map = checked.env.name_map at put
-  rw [put, envBefore, env_name_flat_unconditional foundEq, env_name_flat_unconditional foundMk, first]
-
 end Layered.Check

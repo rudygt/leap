@@ -16,7 +16,7 @@
 
 This is the module and artifact restriction of the [kernel end statement](kernel-end-statement.md), §§1–4. A module publication returns a byte string to its caller. An import consumes the byte string in its argument. Both are kernel boundaries even when the caller uses no filesystem. Rust references are to `kernel/src` at `3cedaf4a3f`. The [session interface](session-interface.md) supplies cells, syntax readings, public roles, ledger and package judgments. Use the actual graph at the certified build for changed checkpoint and checker sites. The [inductive interface](inductive-interface.md) supplies local admission at a generated block.
 
-The selection in this interface describes an input without a loaded image and can include externally supplied source prefixes. For `kernel_sound_dag` the import edge itself identifies a successful producer of the bytes and hash in the family. The receiver’s argument and returned provenance can differ from the producer’s. [Module and snapshot theorem, §4.1](stateful-layer-m6.md#41-extended-calls-transcript-predicates-and-statement-unconditional-disjunctive-form)
+The selection in this interface describes an input without a loaded image and can include externally supplied source prefixes. The notation `OriginGraphOK` below describes how the selection assigns origins to rows. In the proof of `kernel_sound_dag`, `DagWiring.importMatch` identifies a successful producer of the imported bytes and hash in the family. The receiver’s argument and returned provenance can differ from the producer’s. [Module and snapshot theorem, §4.1](stateful-layer-m6.md#41-extended-calls-transcript-predicates-and-statement-unconditional-disjunctive-form)
 
 ## Alphabet and observations
 

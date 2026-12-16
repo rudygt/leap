@@ -403,7 +403,7 @@ private theorem generate_inner_front_certs
     hX13, hX13k, hxNi1, hxN13, hxL13, hΔ3p, hΔ3u, hΔ3pa, hcerts3, hinv5, hlw5, hX35, hxN35, hxL35, hΔ5p, hΔ5u, hΔ5pa, hb5, ht7sc, ht7ip,
     hxL57, hinv7, hX57, ho7, ht7, hev7, hctx7, hbt7, hbf7, hp7, htys7, hcls7, ⟨crs, hcrs7⟩, hlen7, hkEq, hbt,
     hbf, hokO, hlwO, hinstO, hresO, hxNO, hxLO, hxN5O, hxL5O, hxN8O, hxL8O, hxL78, hnmO, hntO, hknO, hstO, hRowO,
-    hkeepO, hEOLive, hDeclRec, hDeclNames, hfromO, hkeysO, hOutEq, hProgress, -, hsp1, hsp2, hsp3, hsp4⟩ :=
+    hkeepO, hEOLive, hDeclRec, hDeclNames, hfromO, hkeysO, hOutEq, hProgress, -, hsp1, hsp2, hsp3, hsp4, -⟩ :=
     generate_inner_ok (inp := inp2) (inds := alloc.vec.Vec.deref inds)
       (ctx := synthetic.Context.LIVE) (ctors := alloc.vec.Vec.deref ctors) (recnames := alloc.vec.Vec.deref recnames) (G := G2) hok2 hlw2 hinst2
       (hE2.live_of_nameTables T.tables) T.tables hc2Compact
@@ -415,7 +415,7 @@ private theorem generate_inner_front_certs
       (fun _ n _ hn _ text hc ht => absurd ht
         ((hrecR n (dR (List.mem_of_getElem? hn))).2 text (by rw [← he2]; exact hc)))
       p1 p2 p3 p4 hiv hpl hws hfd hrec hdci hc2 hcc hdc hc4 heo hk hbr hws7 hrd hdep hwr hdcl hcr hir T
-      hHolder hBase
+      hHolder hBase (.refl _)
       (by rw [he2, hctx2]; exact hst2')
   -- the recursors' certificates
   obtain ⟨_, selfRec, i0R, Pv, infos, Is, qsM, _, ms, cas, opens, Miv, Rs,

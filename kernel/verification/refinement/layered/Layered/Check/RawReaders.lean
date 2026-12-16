@@ -19,53 +19,6 @@ open Layered.Nbe Layered.Nbe.Physical
 open Leap.Refinement.Terms Layered.Session
 namespace Layered.Check
 
-/-- The empty input starts with keyed verdicts, a resolved context and closed dependencies. -/
-theorem raw_new_readers {threads inp} (call : parse.Input.new threads = Result.ok inp) :
-    inp.context.live = false ∧ inp.recording_deps = false ∧
-    HolderOK inp.t inp.env inp.base_verdicts.1 inp.base_verdicts.2 ∧
-    KnownResolutions inp.env inp.context inp.context.known ∧ DeclsClosed inp.t inp.env ∧
-    Layered.Session.LiteralAdmission inp ∧ DepClosed inp := by
-  unfold parse.Input.new at call
-  obtain ⟨t, ht, call⟩ := bind_eq_ok call
-  obtain ⟨ev, he, call⟩ := bind_eq_ok call
-  iterate 5 obtain ⟨_, _, call⟩ := bind_eq_ok call
-  obtain ⟨hm, defaultMap, call⟩ := bind_eq_ok call
-  obtain ⟨ctx, capture, call⟩ := bind_eq_ok call
-  simp only [lift, alloc.sync.Arc.new, node_memo.NodeMemo.Insts.CoreDefaultDefault.default, bind_ok] at call
-  iterate 4 obtain ⟨_, _, call⟩ := bind_eq_ok call
-  cases Result.ok_injective call
-  have empty := (env_new_invariants (t := t) he).1.table
-  have missing {n d} (row : lookupDeclInMap ev.decls n = Result.ok (some d)) : False := by
-    cases Result.ok_injective ((empty.map n).symm.trans row)
-  have noNodes := (terms_new_invariants ht).2.2.2.1
-  obtain ⟨_, actual, entries, _⟩ := Leap.Refinement.Models.hashMap_default_spec (K := U32) (V := Bool)
-    Kernel.rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault (s0 := ()) rfl
-  have emptyBase := Result.ok_injective (actual.symm.trans defaultMap)
-  refine ⟨(knownOK_of_context_new (ev := ev) capture).1, rfl, ?_, knownResolutions_of_context_new capture, ?_, ?_, ?_⟩
-  · intro _ _ n hit
-    change (n, true) ∈ hm.contents.entries at hit
-    rw [← emptyBase, entries] at hit
-    cases hit
-  · exact ⟨fun _ _ h => (missing h).elim, fun _ _ h => (missing h).elim, fun _ _ h => (missing h).elim,
-      fun _ _ h => (missing h).elim, fun _ _ h => (missing h).elim⟩
-  · constructor
-    · intro h; cases h
-    · rintro _ _ _ ⟨e, _, ⟨⟨k, hit⟩, _⟩ | ⟨⟨x, hit⟩, _⟩⟩ <;> rw [noNodes] at hit <;> cases hit
-  · refine ⟨fun _ _ h => ?_, fun _ h => ?_, fun _ _ => ?_⟩ <;> simp [MarkedB, memoFlag] at *
-
-theorem knownResolutions_of_slots {ev ctx k} (slots : KnownOK ev ctx k)
-    (eager : synthetic.resolve ev ctx nbe.EAGER_REDUCE_NAME = Result.ok k.eager_reduce)
-    (and_ : synthetic.resolve ev ctx (toStr "And") = Result.ok k.and) : KnownResolutions ev ctx k := by
-  intro i text v ht hv
-  unfold nbe.EAGER_REDUCE_NAME at eager
-  have hi : i < 14 := by
-    have := (List.getElem?_eq_some_iff.mp ht).1
-    simpa [knownTexts] using this
-  have cases_ : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 ∨ i = 8 ∨ i = 9 ∨ i = 10 ∨ i = 11 ∨ i = 12 ∨ i = 13 := by omega
-  rcases cases_ with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp only [knownTexts, knownOptions, List.map_cons, List.map_nil,
-    List.getElem?_cons_zero, List.getElem?_cons_succ, Option.some.injEq] at ht hv <;>
-    subst_vars <;> first | exact eager | exact and_ | exact slots _ _ (by simp [knownSlots])
-
 theorem Spelled.intern {ev ev' : env.Environment} {nm}
     (tables : NameTablesOK ev) (tables' : NameTablesOK ev') (rows : ev'.decls = ev.decls)
     (names : ArenaExtends ev.names ev'.names) (keys : ArenaExtends ev.name_keys ev'.name_keys)

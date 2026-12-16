@@ -104,6 +104,12 @@ lean_rt::prim! {
             super::layers::prepare_caller(rt, csref)?;
             super::env::replayed_constants(rt, &made, csref)?;
             publish_congr_kinds(rt, csref, name)?;
+            {
+                let e = rt.elab();
+                e.note_realized(name);
+                for &c in made.iter() { e.note_realized(c); }
+            }
+            super::env::advance_decl_ngen(rt, csref)?;
             return Ok(Obj::<IoResult<_>>::ok(Obj::scalar(0)));
         }
         let native = {

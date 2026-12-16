@@ -299,6 +299,13 @@ pub struct MetaHost<C: Core> {
     fresh_marks: Vec<(u64, Obj<lean_rt::view::StRef<lean_rt::views::CoreState>>, messages::SavedScope, crate::core::RecursionDepth)>,
     message_scope: Option<messages::Caller>,
     formatting_message: bool,
+    /// Synchronous `addDecl` kernel refusals returned to Lean code during the current command:
+    /// each entry keeps the thrown `Exception.error`'s `MessageData` object and its failure text.
+    sync_kernel_refusals: Vec<(Obj, String)>,
+    /// Active synchronous kernel refusal being processed by `Lean.logAt` / `Lean.Elab.logException`.
+    log_at_kernel_refusal: Option<String>,
+    /// Nesting depth of `Lean.MessageData.hasTag` calls (so only the outermost check records suppression).
+    has_tag_depth: usize,
     /// While native code logs a Lean exception's message: the live environment it was thrown in, which the logged
     /// message is formatted in.
     thrown_environment: Option<std::rc::Rc<LiveEnvironment>>,
@@ -2046,6 +2053,9 @@ fn load_rt<C: Core>(images: Images, shared: Option<lean_rt::interp::SharedImport
         fresh_marks: Vec::new(),
         message_scope: None,
         formatting_message: false,
+        sync_kernel_refusals: Vec::new(),
+        log_at_kernel_refusal: None,
+        has_tag_depth: 0,
         thrown_environment: None,
         forward_depth: 0,
         forwarded_parser_entries: Vec::new(),
@@ -5208,6 +5218,14 @@ impl<C: Core> Elab<C> {
     pub(super) fn restore_frame_selection(&mut self) {
         let Some(mut meta) = Meta::enter(self) else { return };
         layers::restore_frame_selection(&mut meta.rt).expect("the frames' record layers are selected again");
+    }
+
+    /// Drop synchronous `addDecl` kernel-refusal tracking at the end of a top-level command.
+    pub(super) fn clear_sync_kernel_refusals(&mut self) {
+        let Some(mut meta) = Meta::enter(self) else { return };
+        meta.rt.host.sync_kernel_refusals.clear();
+        meta.rt.host.log_at_kernel_refusal = None;
+        meta.rt.host.has_tag_depth = 0;
     }
 
     /// A native realization completed for Lean code adds its constants to the caller's environment together.

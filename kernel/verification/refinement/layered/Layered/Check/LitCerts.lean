@@ -230,7 +230,7 @@ theorem CtorTele.fieldRaws {rows : U32 → Option env.Decl} {W : World} {T : Loc
         simp only [ht, hs1, List.getElem_append_left (by simp : s0.1.length < (s0.1 ++ [q]).length)]
         simp
       rw [hkq]
-      obtain ⟨-, -, hloc1, ⟨g', -, hUn⟩, -⟩ := harg.2 hnp
+      obtain ⟨-, -, hloc1, ⟨g', -, -, hUn⟩, -⟩ := harg.2 hnp
       have hU := hUn.lit (g := g)
       have hargs : ∀ y ∈ s0.1.map (fun q => RawTerm.free q.1), ¬ RawHasLit g y := RawHasLit.not_free_map (·.1) s0.1
       refine ⟨fun h' => hl (.inl (RawHasLit.substBlock hargs (hU.1 h'))), fun i hi => ?_, hloc1⟩

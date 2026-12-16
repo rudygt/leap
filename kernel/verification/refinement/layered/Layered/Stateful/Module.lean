@@ -28,6 +28,8 @@ import LeapRefinement.Host.Transfer.MapClone
 import Layered.Check.MapJournal
 import Layered.Check.ModuleInstallRows
 import Layered.Check.ModuleClosure
+import Layered.Check.ModuleCommit
+import Layered.Check.ModulePayloadStore
 import Layered.Check.ModuleCodec
 import Layered.Check.ModuleReader
 import Layered.Check.ModuleNameFrame
@@ -39,7 +41,6 @@ import Layered.Check.WriterBootstrap
 import Layered.Check.QuoteInv
 import Layered.Check.QuotientCalls
 import Layered.Check.ModuleOwnerJournal
-import Layered.Check.ModulePrefix
 import Layered.Check.ModuleScope
 import Layered.Check.EntryPhysNew
 import Layered.Check.ModuleEncoder

@@ -1367,33 +1367,37 @@ impl<C: Core> Elab<C> {
         } else {
             goals.clone()
         };
-        if private_proofs {
-            self.set_exporting(false);
-        }
         let outer_decl = std::mem::replace(&mut self.decl_name, name);
-        let r = self.with_aux_name_base(name, |me| me.run_tactics_reporting(goals_run.clone(), &[&tactic]));
-        self.decl_name = outer_decl;
-        if private_proofs {
-            self.set_exporting(true);
-        }
-        r?;
-        if private_proofs {
-            for (&g, &g_run) in goals.iter().zip(&goals_run) {
-                let d = self.m.mdecl(g_run).clone();
-                let mve = self.m.st().mvar(g_run);
-                let e = self.m.instantiate_mvars(mve);
-                let e = if matches!(self.m.st_ref().get(e), E::FVar(_)) {
-                    e
-                } else {
-                    let saved = self.m.lctx();
-                    self.m.set_lctx(d.lctx);
-                    let r = self.with_aux_name_base(name, |me| me.abstract_proof_plain(e, name, true));
-                    self.m.set_lctx(saved);
-                    r?
-                };
-                self.m.assign(g, e);
+        let r = self.with_aux_name_base(name, |me| {
+            if private_proofs {
+                me.set_exporting(false);
             }
-        }
+            let r = me.run_tactics_reporting(goals_run.clone(), &[&tactic]);
+            if private_proofs {
+                me.set_exporting(true);
+            }
+            r?;
+            if private_proofs {
+                for (&g, &g_run) in goals.iter().zip(&goals_run) {
+                    let d = me.m.mdecl(g_run).clone();
+                    let mve = me.m.st().mvar(g_run);
+                    let e = me.m.instantiate_mvars(mve);
+                    let e = if matches!(me.m.st_ref().get(e), E::FVar(_)) {
+                        e
+                    } else {
+                        let saved = me.m.lctx();
+                        me.m.set_lctx(d.lctx);
+                        let r = me.abstract_proof_plain(e, name, true);
+                        me.m.set_lctx(saved);
+                        r?
+                    };
+                    me.m.assign(g, e);
+                }
+            }
+            Ok(())
+        });
+        self.decl_name = outer_decl;
+        r?;
         Ok(self.m.instantiate_mvars(value))
     }
 
