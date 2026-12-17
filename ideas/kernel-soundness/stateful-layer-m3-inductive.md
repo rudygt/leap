@@ -10,7 +10,7 @@ State and Lean location: [stateful-layer-plan.md](stateful-layer-plan.md) §4.
 
 ### 1.1 Top-level simulation theorem and the §1 ↔ §2 contract
 
-A session inductive declaration is an immediate, poisoning-mutating call (`stateful-layer-plan.md` §3.4). In addition to `Step`, `Rep`, and `RepFailed`, the simulation states `ArenasExtend s s'` so Milestone 5's `Readable` transports every prior handle denotation across the call.
+A session inductive declaration is an immediate, poisoning-mutating call (`stateful-layer-plan.md` §3.4). In addition to `Step`, `Rep`, and `RepFailed`, the simulation states `ArenasExtend s s'` so Milestone 5's `ValidHandleInterp` transports every prior handle denotation across the call.
 
 ```lean
 /-- What a run of the public declare's body from `s` to `s'` with result `r` establishes (`L/Stateful/PureSim.lean`). -/

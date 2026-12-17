@@ -77,7 +77,7 @@ The five reading lemmas:
 `Reads.proj` via `DefeqR.subst` using `hv_ty`). -/
 theorem reads_substOne {ζ : Sigs} {E : Env ζ} (hE : EnvWF E) {pre : punitEnv.as ⟶ E.as}
     {ρ : Roles E pre} {ps : List Name} (hnd : ps.Nodup) {priv : Nat → Name}
-    {n m : Nat} {Ξ : LocalTele ζ ps.length n m} {φ : Nat → Option (Var n)}
+    {n m : Nat} {Ξ : LocalContext ζ ps.length n m} {φ : Nat → Option (Var n)}
     {A' v' : Expr ζ ps.length n} {b' : Expr ζ ps.length (n + 1)}
     {b v : OpenTerm} (hv_cl : v.ClosedAt 0)
     (hΓ : E[Ξ.toCtx] ⊢ ok)
@@ -103,7 +103,7 @@ theorem reads_substLevels {ζ : Sigs} {E : Env ζ} (hE : EnvWF E) {pre : punitEn
 theorem reads_exposeStepCanon {ζ : Sigs} {E : Env ζ} (hE : EnvWF E) {pre : punitEnv.as ⟶ E.as}
     {ρ : Roles E pre} {rows₀ : List Row} (hdefs : DefRowsRead E ρ rows₀)
     {ps : List Name} (hnd : ps.Nodup) {priv : Nat → Name}
-    {n m : Nat} {Ξ : LocalTele ζ ps.length n m} {φ : Nat → Option (Var n)}
+    {n m : Nat} {Ξ : LocalContext ζ ps.length n m} {φ : Nat → Option (Var n)}
     {x₀ y₀ : OpenTerm} {e : Expr ζ ps.length n} {T : Expr ζ ps.length m}
     (hΓ : E[Ξ.toCtx] ⊢ ok) (hcl : x₀.ClosedAt 0)
     (hstep : ExposeStepCanon rows₀ x₀ y₀)
@@ -119,7 +119,7 @@ theorem reads_unannotates {ζ : Sigs} {E : Env ζ} (hE : EnvWF E) {pre : punitEn
     {ρ : Roles E pre} {rows₀ : List Row} (hdefs : DefRowsRead E ρ rows₀)
     {unary binary : List Name} (hg : GadgetsOK rows₀ unary binary)
     {ps : List Name} (hnd : ps.Nodup) {priv : Nat → Name}
-    {n m : Nat} {Ξ : LocalTele ζ ps.length n m} {φ : Nat → Option (Var n)}
+    {n m : Nat} {Ξ : LocalContext ζ ps.length n m} {φ : Nat → Option (Var n)}
     {x₀ y₀ : OpenTerm} {e : Expr ζ ps.length n} {T : Expr ζ ps.length m}
     (hΓ : E[Ξ.toCtx] ⊢ ok) (hcl : x₀.ClosedAt 0)
     (hu : UnannotatesT unary binary x₀ y₀)
@@ -134,7 +134,7 @@ theorem reads_unannotates {ζ : Sigs} {E : Env ζ} (hE : EnvWF E) {pre : punitEn
 (by `Level.ext` on `ULevel.Denotes`, plus `reads_unique_defeq_gen` at `ReadsTheory.lean:262`). -/
 theorem reads_lvlMapEq_defeq {ζ : Sigs} {E : Env ζ} (hE : EnvWF E) {pre : punitEnv.as ⟶ E.as}
     {ρ : Roles E pre} {ps : List Name} (hnd : ps.Nodup) {priv : Nat → Name}
-    {n m : Nat} {Ξ : LocalTele ζ ps.length n m} {φ : Nat → Option (Var n)}
+    {n m : Nat} {Ξ : LocalContext ζ ps.length n m} {φ : Nat → Option (Var n)}
     {x₀ x : OpenTerm} {e₀ e : Expr ζ ps.length n} {T : Expr ζ ps.length m}
     (hΓ : E[Ξ.toCtx] ⊢ ok) (hlvl : OpenTermH.LvlMapEq x₀ x)
     (hr₀ : Reads E .all ρ ps hnd Ξ φ (x₀.close priv) e₀)
@@ -146,7 +146,7 @@ theorem reads_lvlMapEq_defeq {ζ : Sigs} {E : Env ζ} (hE : EnvWF E) {pre : puni
 belong to `ps` (same `Expr` `e` by `Level.ext` on `ULevel.Denotes`). -/
 theorem reads_lvlMapEq_exists {ζ : Sigs} {E : Env ζ} {pre : punitEnv.as ⟶ E.as}
     {ρ : Roles E pre} {ps : List Name} (hnd : ps.Nodup) {priv : Nat → Name}
-    {n m : Nat} {Ξ : LocalTele ζ ps.length n m} {φ : Nat → Option (Var n)}
+    {n m : Nat} {Ξ : LocalContext ζ ps.length n m} {φ : Nat → Option (Var n)}
     {x₁ x₂ : OpenTerm} {e : Expr ζ ps.length n}
     (hlvl : OpenTermH.LvlMapEq x₁ x₂)
     (hlevels : Term.LevelsIn ps (x₂.close priv))
@@ -159,7 +159,7 @@ transports `Reads.proj`'s typing premise via `Defeq.subst_congr_of_typed`
 (`Metalean/Checker/Value/SubstCongr.lean:405`). -/
 theorem reads_ctxEquiv {ζ : Sigs} {E : Env ζ} (hE : EnvWF E) {pre : punitEnv.as ⟶ E.as}
     {ρ : Roles E pre} {ps : List Name} (hnd : ps.Nodup) {n m : Nat}
-    {Ξ₁ Ξ₂ : LocalTele ζ ps.length n m} {φ : Nat → Option (Var n)}
+    {Ξ₁ Ξ₂ : LocalContext ζ ps.length n m} {φ : Nat → Option (Var n)}
     {t : Term} {e : Expr ζ ps.length n} {T : Expr ζ ps.length m}
     (hΓ₁ : E[Ξ₁.toCtx] ⊢ ok) (hΓ₂ : E[Ξ₂.toCtx] ⊢ ok)
     (hctx : CtxEquiv E Ξ₁.toCtx Ξ₂.toCtx)
@@ -544,7 +544,7 @@ theorem specOpen_lvlMapEq_copyLevels_instTerms
 equivalent to reading `openAtDepth 0 xs (dexprToOpen d)` with `localMapT xs n`. -/
 theorem reads_openAtDepth_iff {ζ : Sigs} {E : Env ζ} {pre : punitEnv.as ⟶ E.as}
     {ρ : Roles E pre} {ps : List Name} (hnd : ps.Nodup) (priv : Nat → Name)
-    {n m : Nat} {Ξ : LocalTele ζ ps.length n m} {xs : List Nat}
+    {n m : Nat} {Ξ : LocalContext ζ ps.length n m} {xs : List Nat}
     (hxs : xs.length = n) (hndXs : xs.Nodup)
     {d : DExpr SessionHead} (hd_cl : (dexprToOpen d).ClosedAt n)
     {e : Expr ζ ps.length n} :
@@ -585,13 +585,13 @@ theorem specOpen_reads {rs : List Row} (hlay : BlockLayoutPos P.rows b syn rs)
     (hθ_none : ∀ x ∈ fieldIds_K, θ x = none)
     (hfl : ∀ j : Fin k, fl (fieldIds_K[j.val]'(by omega)) = fieldIds_b[j.val]'(by omega))
     (hrK : Reads P.E .all P.ρ kLevels hndK
-      (LocalTele.ofCtx (hkl ▸ ((P.E.get (bev.entry a).η).block.params ++ Δ_K)))
+      (LocalContext.ofCtx (hkl ▸ ((P.E.get (bev.entry a).η).block.params ++ Δ_K)))
       (localMapT (P_K ++ fieldIds_K) ((bev.entry a).J.nparams + k))
       ((openAtDepth 0 (P_K ++ fieldIds_K) (dexprToOpen d)).close bev.priv) e_K)
     (hty : P.E[hkl ▸ ((P.E.get (bev.entry a).η).block.params ++ Δ_K)] ⊢ e_K : T_K) :
     let e := bev.entry a
     let prePub := famAxPrefix P.ζ syn.universes.length b.types.length
-    let Ξ_pub := LocalTele.ofCtx
+    let Ξ_pub := LocalContext.ofCtx
       (bev.fe.paramsUp b.types.length ++ Ctx.substN e.d k ((Δ_K.map prePub){e.us}))
     let Ξ_def := localTeleMap (pubToDefAux P b syn bev).sigs Ξ_pub
     let t_spec := specOpen kLevels ((syn.registry[a]).key.rawLevels.map ULevel.ofRaw) θ fl

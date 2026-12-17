@@ -128,7 +128,7 @@ inductive ULevel.Denotes (ps : List Name) : ULevel → Level ps.length → Prop
 /-- The tree `t` reads as `e`, under universe parameters `ps`, the local telescope `Ξ`, and the
 query's free-variable map `φ` (empty for a declaration), at the rule set `R`. -/
 inductive Reads (E : Env ζ) (R : HeadRuleSet ζ) (ρ : Roles E pre) (ps : List Name) (hnd : ps.Nodup) :
-    {n m : Nat} → LocalTele ζ ps.length n m → (Nat → Option (Var n)) → Term → Expr ζ ps.length n → Prop
+    {n m : Nat} → LocalContext ζ ps.length n m → (Nat → Option (Var n)) → Term → Expr ζ ps.length n → Prop
   | bound (h : i < n) : Reads E R ρ ps hnd Ξ φ (.bound i) (.var ⟨n - 1 - i, by omega⟩)
   | free : φ i = some v → Reads E R ρ ps hnd Ξ φ (.free i) (.var v)
   | sort : ULevel.Denotes ps l u → Reads E R ρ ps hnd Ξ φ (.sort l) (.sort u)
@@ -154,7 +154,7 @@ inductive Reads (E : Env ζ) (R : HeadRuleSet ζ) (ρ : Roles E pre) (ps : List 
 /-- `TypedRead` (`E/Syntax.lean:223-232`) on `Reads`: `t` reads as `r`, `r` has type `T`, and every
 other reading of `t` is convertible to `r` at `T`. -/
 def TypedReads (E : Env ζ) (R : HeadRuleSet ζ) (ρ : Roles E pre) (ps : List Name) (hnd : ps.Nodup)
-    {n m} (Ξ : LocalTele ζ ps.length n m) (φ : Nat → Option (Var n))
+    {n m} (Ξ : LocalContext ζ ps.length n m) (φ : Nat → Option (Var n))
     (t : Term) (r : Expr ζ ps.length n) (T : Expr ζ ps.length m) : Prop
 ```
 
@@ -250,7 +250,7 @@ inductive Outcome | ok | err | answer (a : QueryAnswer)
 
 /-- Every constant referenced by a row of `rs` is a sibling row name, mentioned by `d`, in `sp`,
 or already named in `cone sp before d []`. Used on `declareNow` and `Inv` for safe inductive blocks
-so `Statement.DepClosed` (which closes over `d.mentions` and `spelledNames`) implies `Model.cone`
+so `Statement.DependencyClosed` (which closes over `d.mentions` and `spelledNames`) implies `Model.cone`
 closure for generated recursors; proved in M3 from engine-level `footprintClosed`
 (`Layered/Nbe/Sound/PreLemmas.lean:260`) plus block generation/restoration. -/
 def RefsInCone (sp : List Name) (before : List Entry) (d : Decl) (rs : List Row) : Prop :=
@@ -589,7 +589,7 @@ The answer is part of what the call returned: `Step.query` has the outcome `.ans
 
 Define the tree-level peeling helpers as direct simplifications of `T/Query.lean:42-159` (with arena cells removed):
 - `peelBinders : Nat → Term → Option (List (Term ⊕ (Term × Term)) × Term)` peels `n` leading `.lam`/`.letE` binders; `peelPis` and `peelLams` peel `n` leading `.pi`/`.lam` binders.
-- `PeelTeleReads P ps hnd bs Ξ` reads each peeled binder in `bs` sequentially into `Ξ : LocalTele P.ζ ps.length n m` via `Reads P.E .all P.ρ ps hnd`; `LocalTeleWF P.E Ξ` requires at each prefix `A[σ] typ` and (for `snocLet`) `v[σ] : A[σ]` with `σ = Ξ.letSubst`.
+- `PeelTeleReads P ps hnd bs Ξ` reads each peeled binder in `bs` sequentially into `Ξ : LocalContext P.ζ ps.length n m` via `Reads P.E .all P.ρ ps hnd`; `LocalContextWF P.E Ξ` requires at each prefix `A[σ] typ` and (for `snocLet`) `v[σ] : A[σ]` with `σ = Ξ.letSubst`.
 - `ReturnedDomainsMatch P ps hnd Ξ doms` requires each returned domain `d ∈ doms` to have a `TypedReads` reading `D` at some `.sort u` convertible to the corresponding binder domain `A` of `Ξ` under `Ξ.letSubst` (`T/Query.lean:140-158`).
 
 ```lean
@@ -603,8 +603,8 @@ def Answers (es : List Entry) (q : Query) (ans : QueryAnswer) : Prop :=
     let ps := q.params; let n := q.n
     ∃ hnd : ps.Nodup,
       ∀ bs₁ body₁, peelBinders n q.arg1 = some (bs₁, body₁) →
-      ∀ m (Ξ : LocalTele P.ζ ps.length n m),
-        PeelTeleReads P ps hnd bs₁ Ξ → LocalTeleWF P.E Ξ →
+      ∀ m (Ξ : LocalContext P.ζ ps.length n m),
+        PeelTeleReads P ps hnd bs₁ Ξ → LocalContextWF P.E Ξ →
         match q, ans with
         | .infer _ _ _, .term res =>
             ∃ piDoms resBody (e T : Expr P.ζ ps.length n) (uT : Level ps.length),

@@ -63,11 +63,11 @@ def BlockCallsWith (S : Cut U32 → RecordView U32 → Prop) (fullInd : Bool) (b
           ((qv q).submittedSafe = true → S old (qv q))
 
 theorem blockCalls_evidence (b : BuildIdentity) (A : Call → Prop)
-    (host : ExtractionAndHostPremises b) (native : NativeChecks) :
+    (host : StdLibAndImagePremises b) (native : NativeChecks) :
     BlockCallsWith (fun h q => Nonempty (BlockEvidence index h q)) true b A
 
 theorem blockCalls_full (b : BuildIdentity) (A : Call → Prop)
-    (host : ExtractionAndHostPremises b) (native : NativeChecks) :
+    (host : StdLibAndImagePremises b) (native : NativeChecks) :
     BlockCalls true b A
 ```
 
@@ -139,7 +139,7 @@ For the private proof use `formerSite inp blk`, the prefix of `add_typed` ending
 
 Record the following log of physical values, solely to name the operands inside the two subcalls of this site. In `check_type_formers_loop` take, for each member j, its input type handle, the result of its whole sort inference, and every iteration of `type_former_telescope` in order. A binder entry is (domain handle of the WHNF Π, local annotation handle, free ID of its reused or created local, index-domain sort handle on an index iteration). Also record the terminal `ensure_sort` level. In `check_ctor_param_domains_loop` record each visited parameter domain and the annotation of the corresponding shared local. The log relation `FormerLog ck inds ctors np mid out resL idxLs ps tr` is the graph of these two generated loops with an append to each of those lists at the indicated bind; at a cache hit record the value actually returned. Erasure of each append is the identity on the kernel state. Its constructor telescope part records the visited comparisons only. The literal length np for a constructor is checked by the later successful constructor call.
 
-Write `FormerReads C W h psU resL idxLs tr fe` for the first row of `ChosenReadings`, with exactly these indices. In the following equations `psU` is the shared list of universe parameter names, `nd` its Nodup proof, `B := W.pub index h C`, and `read Γ ids e X` means `ExprDenotes W.E .all B C.node C.level psU nd (LocalTele.ofCtx Γ) (idMap ids) e X` together with its projection companion. `idMap` sends the i-th free ID to variable i in the context of length ids.length and all other IDs to none. For a member j let `T := fe.params ++ fe.indices j`; enumerate the saved binders by i, putting `Γ := T↾i` and taking ids from precisely those earlier binders. Require the following conjuncts:
+Write `FormerReads C W h psU resL idxLs tr fe` for the first row of `ChosenReadings`, with exactly these indices. In the following equations `psU` is the shared list of universe parameter names, `nd` its Nodup proof, `B := W.pub index h C`, and `read Γ ids e X` means `ExprDenotes W.E .all B C.node C.level psU nd (LocalContext.ofCtx Γ) (idMap ids) e X` together with its projection companion. `idMap` sends the i-th free ID to variable i in the context of length ids.length and all other IDs to none. For a member j let `T := fe.params ++ fe.indices j`; enumerate the saved binders by i, putting `Γ := T↾i` and taking ids from precisely those earlier binders. Require the following conjuncts:
 
 - `read .nil [] tr[j].ty (fe.A j)` and `UnivDenotes C.level psU nd tr[j].wholeSort (fe.uA j)`.
 - For each binder, `read Γ ids localAnnotation (T i)` and `∃ D, read Γ ids writtenDomain D ∧ TypeEq W.E Γ D (T i)`. At a reused parameter the annotation is that of the shared parameter. At an index require its checked sort handle to denote a u with `W.E[Γ] ⊢ D : .sort u`, for this same D.
@@ -149,7 +149,7 @@ Write `FormerReads C W h psU resL idxLs tr fe` for the first row of `ChosenReadi
 open Kernel.«inductive»
 
 theorem former_check_fields {b : BuildIdentity} {A : Call → Prop}
-    (host : ExtractionAndHostPremises b) (native : NativeChecks)
+    (host : StdLibAndImagePremises b) (native : NativeChecks)
     (e : BlockEntry b A) (success : e.res = .Ok ()) (safe : e.q.submittedSafe = true)
     (ck mid out : check.Checker) (inds : Slice Kernel.«inductive».Ind) (ctors : Slice Kernel.«inductive».Ctor)
     (np : Std.Usize) (resL : U32) (idxLs ps : alloc.vec.Vec U32)

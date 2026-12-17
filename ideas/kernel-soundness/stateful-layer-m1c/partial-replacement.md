@@ -157,7 +157,7 @@ Working in `defAuxEnv` ([exposure.md](exposure.md) §3) avoids the opaque-axiom 
 theorem PartialRepl.reads_exists {P : Pred} {b : BlockDecl} {syn : BlockSyn b}
     {bev : BlockEv P b syn} {rs : List Row} (hlay : BlockLayoutPos P.rows b syn rs)
     {s b' : OpenTerm} (hpr : PartialRepl syn.P (syn.universes.map .param) syn.registry s b')
-    {n m : Nat} {Ξ : LocalTele (defAuxSigs P b syn) syn.universes.length n m}
+    {n m : Nat} {Ξ : LocalContext (defAuxSigs P b syn) syn.universes.length n m}
     {φ : Nat → Option (Var n)} {e_s : Expr (defAuxSigs P b syn) syn.universes.length n}
     {T : Expr (defAuxSigs P b syn) syn.universes.length m}
     (hΓ : (defAuxEnv P b syn bev)[Ξ.toCtx] ⊢ ok)

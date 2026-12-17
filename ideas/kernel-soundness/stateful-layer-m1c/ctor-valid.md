@@ -133,7 +133,7 @@ Fix an ordinary positional field `f : Fin nOrd` with written position `g := perm
 
 From `inst : Installed P e.η` (D5 of [provenance.md](provenance.md)) and [partial-replacement.md](partial-replacement.md) §4 (for `K.nnested > 0`), `K`'s public constructor field `kField_g` has a walk `W_K` (length `m`, via `ExposeStepT P₀.rows` and `peel` with `K`'s gadgets) to `(args_K, tail_K)` where `t_ord := bindRaw false args_K tail_K` satisfies:
 - `t_ord.ClosedAt 0` and `ScopedT (P_K ++ ordIds_K f) t_ord`,
-- `Reads P.E .all P.ρ kLevels hndK (LocalTele.ofCtx (ordPrefixTele P.E e.η e.sort c f.val)) (localMapT (P_K ++ ordIds_K f) _) t_ord_term ty_ord` (obtained by `reads_collapse_gen` at `P₀`, `ReadsTheory.lean:2533`, then `Reads.map ext`),
+- `Reads P.E .all P.ρ kLevels hndK (LocalContext.ofCtx (ordPrefixTele P.E e.η e.sort c f.val)) (localMapT (P_K ++ ordIds_K f) _) t_ord_term ty_ord` (obtained by `reads_collapse_gen` at `P₀`, `ReadsTheory.lean:2533`, then `Reads.map ext`),
 - `P.E[ordPrefixTele P.E e.η e.sort c f.val] ⊢ ty_ord ≡ (((P.E.get e.η).block.ctors e.sort c).ordinary f).type typ`.
 
 Let `θ` send `P_K[q] ↦ some (dexprOpenAt syn.P (syn.registry[a].key.abstractedParams[q]))` and `fl` send each container field/binder free ID to the corresponding entry field/binder free ID (fixing `ordIds_K f ↦ ordIds_b f`). Set `spec := specOpen kLevels (syn.registry[a].key.rawLevels.map ULevel.ofRaw) θ fl` ([exposure.md](exposure.md) §4).
@@ -153,7 +153,7 @@ theorem aux_ord_spec_setup :
     ScopedT (syn.P.map Prod.fst ++ ordIds_b f) t_spec ∧
     ∃ ty_spec,
       Reads (defAuxEnv P b syn bev) .all (defAuxRoles P b syn bev)
-        syn.universes bev.universes_nodup (LocalTele.ofCtx (defAuxOrdCtx P b syn bev a c f.val f.isLt.le))
+        syn.universes bev.universes_nodup (LocalContext.ofCtx (defAuxOrdCtx P b syn bev a c f.val f.isLt.le))
         (localMapT (syn.P.map Prod.fst ++ ordIds_b f) _) (t_spec.close bev.priv) ty_spec ∧
       TypeEqNoRec P.E I (st.ctorOrdCtx c f.val f.isLt.le)
         (st.substParams (((P.E.get e.η).block.ctors e.sort c).ordinary f).type)

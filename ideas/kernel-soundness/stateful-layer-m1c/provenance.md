@@ -76,7 +76,7 @@ theorem extendPred_provenance (P : Pred) {before : List Entry} (hP : P.rows = lo
 
 `provenance_ext` composes each recorded `ext` with the step's prefix (`Roles.Extends.trans`, `Model/Inductive/Evidence.lean:118`). For a step that adds a constant or a quotient, `hnew` is vacuous or about a non-inductive head. `provenance_block` uses `provenance_ext` for the old heads and, for `Head.here`, the step itself with `ext` the identity. `Checks` (`Model/Step.lean:60-62`) quantifies the *evidence* over every host of a declaration's cone and is unchanged: provenance is a fact about the one `Pred` being extended.
 
-The model-level `OrientedRuleRhs` in `Model/Reads.lean` is aliased by `Leap.Statement.OrientedRuleRhs`. The provenance corollaries `Provenance.former_extra`, `Provenance.recursor_rules_oriented` and `Provenance.recursor_head_typed` are in `Model/Inductive/RecRules.lean`.
+The model-level `OrientedRuleRhs` in `Model/Reads.lean` is aliased by `Leap.Statement.RecursorRuleRhs`. The provenance corollaries `Provenance.former_extra`, `Provenance.recursor_rules_oriented` and `Provenance.recursor_head_typed` are in `Model/Inductive/RecRules.lean`.
 
 ## 4. What is derived from it
 

@@ -14,7 +14,7 @@ The [standalone proof of `module_arms`](https://github.com/zksecurity/leap/blob/
 
 This is the pure half of the module and artifact milestone. It is Lean over Metalean's rules and over the pure objects of the [session interface](session-interface.md) and the [module interface](module-interface.md); it mentions no Rust state, no bytes and no extracted code. It proves that a coupled diagram of worlds can be extended at a record whose step was justified at another cut: at a larger cut of the same input, at a second build of the same content, and at a receiver that replays a section. The [session theory](session-theory.md) and the [inductive theory](inductive-theory.md) justify a step at the cut where the checker ran; this plan moves it.
 
-The placement and world-morphism results below are relative to a selection. The DAG proof instantiates a different source relation: `DagWiring` supplies earlier producer sites, and `deps_correspond` uses the writer’s and receiver’s certified sections to construct the renaming. See [the DAG induction](stateful-layer-m6.md#42-proof-architecture-dag_trace_sim-lemma-d-and-lemma-d).
+The placement and world-morphism results below are relative to a selection. The DAG proof instantiates a different source relation: `MultiProcess.ArtifactProvenance` supplies earlier producer sites, and `deps_correspond` uses the writer’s and receiver’s certified sections to construct the renaming. See [the DAG induction](stateful-layer-m6.md#42-proof-architecture-dag_trace_sim-lemma-d-and-lemma-d).
 
 ## Scope
 

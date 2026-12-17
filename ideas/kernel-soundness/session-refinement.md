@@ -29,7 +29,7 @@ def SessionReturns (fullInd : Bool) (b : BuildIdentity) (A : Call → Prop) : Pr
     ∀ J : Selection p, ∃ D : WorldFamily p J, FamilyOKCore fullInd D
 ```
 
-Use the seven tier-one calls, the three tier-two calls, the three tier-three calls, and `inspect`, `viewOp`, `releaseMem`, `takeRelease` from `src/LeapRefinement/EndStatement/Calls.lean:690–713`. Quantifying over subalphabets is valid by restricting membership at each call. If future constructors enter tier four, use the explicit four constructor families for this statement. The two inputs to the last composition are the proved physical structure and the proved semantic structure. Use `kernel_physical`, `session_semantic`, and the one diagram's `SemInv.familyOK` for each `J`, as in the final proof of `src/LeapRefinement/Session/Semantic.lean`. The inductive and native results are dependencies at their specified interfaces.
+Use the seven tier-one calls, the three tier-two calls, the three tier-three calls, and `inspect`, `viewOp`, `releaseCheckingMemory`, `takeRelease` from `src/LeapRefinement/Statement/KernelAPI.lean`. Quantifying over subalphabets is valid by restricting membership at each call. If future constructors enter tier four, use the explicit four constructor families for this statement. The two inputs to the last composition are the proved physical structure and the proved semantic structure. Use `kernel_physical`, `session_semantic`, and the one diagram's `SemInv.familyOK` for each `J`, as in the final proof of `src/LeapRefinement/Session/Semantic.lean`. The inductive and native results are dependencies at their specified interfaces.
 
 ## Signed diagram and pure diagram
 
@@ -995,11 +995,11 @@ This interface uses a local block frame and a single semantic arm. It supplies n
 ```lean
 def SessionCall (c : Call) : Prop :=
   tier c ≤ 3 ∨ match c with
-    | .inspect _ _ | .viewOp _ _ | .releaseMem _ | .takeRelease _ => True
+    | .inspect _ _ | .viewOp _ _ | .releaseCheckingMemory _ | .takeRelease _ => True
     | _ => False
 
 theorem session_returns {b : BuildIdentity} {A : Call → Prop} (fullInd : Bool)
-    (calls : ∀ c, A c → SessionCall c) (host : ExtractionAndHostPremises b)
+    (calls : ∀ c, A c → SessionCall c) (host : StdLibAndImagePremises b)
     (workers : ReturnedWorkersAt b) (owners : ReturnedOwners b A)
     (native : NativeChecks) (blocks : BlockCalls fullInd b A) :
     SessionReturns fullInd b A

@@ -17,7 +17,7 @@ All Rust paths are relative to `kernel/src/`, Lean refinement paths to `kernel/v
 
 #### 1.1 M4 call alphabet
 
-M4 adds the `tier = 4` constructors to `Leap.EndStatement.Call` (`ideas/kernel-soundness/kernel-end-statement.md` §§1.1, 6):
+The M4 design extends the session alphabet `Leap.Statement.Call` with `tier = 4` constructors (`ideas/kernel-soundness/kernel-end-statement.md` §§1.1, 6):
 
 | Group | Rust entry points | Role in `Call` / `HostState` |
 | --- | --- | --- |
@@ -33,7 +33,7 @@ M4 adds the `tier = 4` constructors to `Leap.EndStatement.Call` (`ideas/kernel-s
 
 #### 1.2 Current extraction and specification boundary
 
-The current whole-crate Aeneas extraction (`kernel/verification/aeneas/translate.sh` `--mode=whole`, `generated/Kernel/Funs.lean`, `generated/Kernel/FunsExternal.lean`, `generated/Kernel/TypesExternal.lean`) and end-statement syntax (`src/LeapRefinement/EndStatement/Calls.lean`) partition M4 into three concrete layers:
+The current whole-crate Aeneas extraction (`kernel/verification/aeneas/translate.sh` `--mode=whole`, `generated/Kernel/Funs.lean`, `generated/Kernel/FunsExternal.lean`, `generated/Kernel/TypesExternal.lean`) and session syntax (`src/LeapRefinement/Statement/KernelAPI.lean`) partition M4 into three concrete layers:
 
 1. **Already extracted transparently in `generated/Kernel/Funs.lean`:**
    - Root creation and queries: `parse.Input.{new_root, into_root, is_root}`.
@@ -45,7 +45,7 @@ The current whole-crate Aeneas extraction (`kernel/verification/aeneas/translate
    - Opaque and unemitted module: `snapshot::*` is marked `--opaque` in `translate.sh` and currently has **no** emitted signatures in `FunsExternal.lean`.
    - Partly emitted opaque modules: `flat::*` (`flat.Image` in `TypesExternal.lean:49`; `flat.{Image.u32s, Image.records, NODES, NAMES}` in `FunsExternal.lean`), `storage::producer::*` (`storage.producer.Map.iter` in `FunsExternal.lean:1062`), and `storage::packed::*` (`Pages`, `HashSlots`, `MappedArtifactRows` in `TypesExternal.lean`; `Pages.{get, trim, bytes, is_shared, share, renewed}`, `HashSlots.{as_slice, clone}`, `MappedArtifactRows.*` in `FunsExternal.lean`).
    - The host boundary includes `parse.Input.ensure_quiescent` and `limits.{with_limits, DECLARING, NEVER, Limits.declaring}`. At Rust `1d988be105` the extraction also marks `CancelToken` and its `never`, `poll` and `clone` operations opaque. The linked image defines the token and all three operations. Each check attempt starts its own poll stream at the captured flag, and `Budget.beat` stores the successor token on every return.
-3. **End-statement Lean syntax:** `Leap.EndStatement.Call` (`src/LeapRefinement/EndStatement/Calls.lean`) currently defines only M1–M3 constructors (`tier ≤ 3`). Extending `Calls.lean`, `HostState`, `StepPinnedSlice`, and `Statement.lean` with the M4 constructors (including `freeze`/`thaw`/`thaw_root`) and un-opaquing the pure M4 codecs (`ensure_quiescent`, `parse::artifact::io`, `parse::views::bootstrap`, `parse::trusted`, `snapshot::*`, `flat::*`, and packed-page/base storage) is the prerequisite phase of M4.
+3. **End-statement Lean syntax.** `Leap.Statement.Call` in `src/LeapRefinement/Statement/KernelAPI.lean` describes the session. `Leap.Statement.MultiProcess.Call` in `src/LeapRefinement/Statement/MultiProcessAPI.lean` wraps session calls and adds the module, snapshot and pool operations listed in [milestone 6](kernel-soundness/stateful-layer-m6.md#1-call-alphabet-and-release-coverage). The tier-four design also includes operations such as `thaw_root` outside that alphabet.
 
 ---
 
@@ -141,7 +141,7 @@ Therefore the M4 writer/replay theorems cleanly separate two morphisms (Part II 
 - **Distinction from `write_bootstrap`:** unlike `write_bootstrap` (which requires a complete ordered section registry and records only its sections' module identities), `freeze` accepts inputs with **unowned declarations and caller-supplied `base_modules`** and preserves **every** named native module identity (`freeze_views`), matching an in-memory fork of the quiescent input's tables and views while dropping export indices, value stores, and traversal caches.
 - **`freeze(input)` (`snapshot.rs:238-287`):** checks `ensure_quiescent()` (enforcing `!self.root`, idle `jobs`/`pending`, `transaction.is_none()`, `clique.is_none()`, `!transaction_failed`), `!input.in_module()`, and `leased()` / `held()` (`snapshot.rs:252`). On any pre-check refusal it returns `Err((error, input))` before sealing anything, leaving `input` unchanged. Once `leased()` / `held()` pass on a single-owner quiescent input, the `else` branches on `seal_shared()` / `frozen_map()` / `freeze_tables()` (`snapshot.rs:255-262`) are unreachable (and if reached would return `Err((held(), input))` without publishing any `Arc<Frozen>`). On success it consumes `input`, optionally calls `renew_pages()` if `shared_page_bytes() > budget`, and returns an immutable `Arc<Frozen>`.
 - **`thaw(base, threads)` / `thaw_root(base, threads)` (`snapshot.rs:318-345`):** constructs a fresh `Input` sharing read-only `Base` handles to `base`'s sealed arenas, cloned maps, `count`, and thawed `views` (`thaw_root` sets `isRoot = true`). Because `Arc<Frozen>` has no binary byte encoding, `EvidencePlan` (`ideas/kernel-soundness/kernel-end-statement.md` §4.1) matches a `thaw`/`thaw_root` event by **`Arc<Frozen>` identity** directly to its earlier `freeze` event in the prefix (always a writer node, never an external byte leaf), establishing `BaseEq` with identity placement map `φ = id` and zero codec obligation.
-- **Proved storage laws (not host-trusted):** per `ideas/kernel-soundness/kernel-end-statement.md` §5, cell-value preservation across `Base::share`, `renew_pages`, `seal_shared`, `frozen_map`, `freeze_tables`, and `Pages::trim` is an **in-house proof obligation** over the extracted/modeled storage implementation, NOT a host axiom in `ExtractionAndHostPremises`.
+- **Proved storage laws (not host-trusted):** per `ideas/kernel-soundness/kernel-end-statement.md` §5, cell-value preservation across `Base::share`, `renew_pages`, `seal_shared`, `frozen_map`, `freeze_tables`, and `Pages::trim` is an **in-house proof obligation** over the extracted/modeled storage implementation, NOT a host axiom in `StdLibAndImagePremises`.
 
 ---
 
@@ -160,11 +160,11 @@ Therefore the M4 writer/replay theorems cleanly separate two morphisms (Part II 
 #### Explicit premises
 
 1. **`RootPremises (unionLeaves J plans) roots`:** for each external byte leaf `b` not produced by an earlier writer in the prefix: `ExternalBytesEq b (roots b)`, `EnvWF (roots b).E`, `CatalogueAndLedgerAtRoot b (roots b)`, and `SharedDependenciesAgree roots`. Vacuous (`True`) whenever every acquisition has an earlier writer in the prefix (including every `freeze`/`thaw`/`thaw_root` pair).
-2. **Host / FFI laws in `ExtractionAndHostPremises`:**
+2. **Host / FFI laws in `StdLibAndImagePremises`:**
    - immutable mapped `Backing` lifetime (bytes behind a live `flat::Image` do not mutate while any `Input` or `Arc<Frozen>` references them);
    - `Arc` immutability / reference-count semantics and atomic/mutex/cancellation/thread-local `DECLARING` operational laws;
    - atomic rename / file-I/O observation coupling in `hostObs` for `snapshot::{create, write, write_bootstrap, load, load_mapped, load_bootstrap_mapped, load_bootstrap_mapped_root}`.
-   *(Cell-value correctness of `Base::share`, `renew_pages`, `seal_shared`, `frozen_map`, `freeze_tables`, and `Pages::trim` is proved in-house, not placed in `ExtractionAndHostPremises`.)*
+   *(Cell-value correctness of `Base::share`, `renew_pages`, `seal_shared`, `frozen_map`, `freeze_tables`, and `Pages::trim` is proved in-house, not placed in `StdLibAndImagePremises`.)*
 3. **Ownership closure premise:** any caller-supplied `base_owner` assignment or external bootstrap image section registry used to restrict visibility of a base preserves dependency closure of every retained visible row's references and package siblings (automatic for kernel-installed rows and replayed sections).
 
 #### M4 proof order
