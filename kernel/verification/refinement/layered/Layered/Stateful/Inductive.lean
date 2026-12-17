@@ -41151,12 +41151,13 @@ private theorem block_gen_readings_idx {mode : BlockStageMode} {s cur out : pars
       ∀ eVal, l.value = some eVal → CleanTerm (engineWorld ck'.en) S (fun idx => (ρP.loc idx).isSome) eVal)
     (hPreP : ∀ (k0 : Fin pqs.length),
       let Lpred := blockGenPredWorld host ν cur k ck' b inds ctors first names idx recps res recursive sp rs gen hc hRecpsNd
-      let Γk := splitTele0Left (0 + k0.val) (by omega) ((Metalean.Ctx.nil : Metalean.Ctx host.ζ recps.val.length 0 0) ++ Δ_P)
+      let Γk := (splitTele0 (p := 0 + k0.val) (q := pqs.length - k0.val)
+        (((Metalean.Ctx.nil : Metalean.Ctx host.ζ recps.val.length 0 0) ++ Δ_P).castEnd (by omega))).1
       ∃ (ρk : VarMap host.ζ recps.val.length (0 + k0.val)) (φk : U32 → Option (Var (0 + k0.val))),
         (∀ i : U32, φk i =
           match (pqs.take k0.val).findIdx? (fun q => q.1 == i) with
           | some j => if hj : j < k0.val then some ⟨0 + j, by omega⟩ else none
-          | none => none) ∧
+          | none => Option.map (Fin.castAdd k0.val) none) ∧
         RigidDomBelow ρk.rigid 0 ∧
         LocalsPartialOK (engineWorld ck'.en) Lpred Γk ρk (G'.locals Δ.context) ∧
         FreeMapAgrees ρk.loc φk Subst.id ∧
@@ -41277,6 +41278,8 @@ private theorem block_gen_readings_idx {mode : BlockStageMode} {s cur out : pars
   have hN12 : (0 + pqs.length) + kI.val = fe.np + i.val := by dsimp only [kI]; rw [hLenP]
   obtain ⟨hSpEq, hEntEq⟩ := recastMove_splitTele0_entry hRecpsQ.length_eq hLenPI hN12
     (Metalean.InstLevel.inst rLs (fe.params ++ fe.indices j)) (by omega) (by omega)
+  unfold castCtxU splitTele0Left at hCert hDef
+  unfold castExprU at hDef
   rw [hSpEq] at hCert hDef
   rw [hEntEq] at hDef
   rw [teleInstL_append, hIdxPrefix.1, ← teleInstL_teleTake, ← teleInstL_append] at hCert hDef
