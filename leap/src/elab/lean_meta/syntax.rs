@@ -192,47 +192,61 @@ pub(super) fn synthetic_info(pos: u32, end: u32, canonical: bool) -> Obj {
     synthetic_info_typed(pos, end, canonical).erase()
 }
 
-/// Synthetic positions from `LARGE_POSITIONS` on stand for Lean positions that large or larger: the delaborator's
-/// `SubExpr.Pos` annotations grow without bound with a term's depth. Each is the index of the Lean number, held in
-/// `LARGE` (one entry for each scalar value), so that the syntax goes back to Lean as it came.
-pub(crate) const LARGE_POSITIONS: u32 = 0xF000_0000;
+/// Synthetic positions larger than a source offset are Lean naturals
+/// (the delaborator's SubExpr.Pos). Native syntax, including syntax in
+/// term metadata, can pass between threads. Intern the numbers themselves
+/// so a worker can read an index without borrowing another runtime's heap.
+const LARGE_POSITIONS: u32 = 0xF000_0000;
 
 #[derive(Default)]
 struct LargePositions {
-    values: Vec<Obj>,
-    scalars: rustc_hash::FxHashMap<usize, u32>,
+    values: Vec<std::sync::Arc<num_bigint::BigInt>>,
+    indices: rustc_hash::FxHashMap<std::sync::Arc<num_bigint::BigInt>, u32>,
 }
 
-thread_local! {
-    static LARGE: std::cell::RefCell<LargePositions> = Default::default();
-}
+static LARGE: std::sync::LazyLock<std::sync::Mutex<LargePositions>> = std::sync::LazyLock::new(Default::default);
 
-/// The native position of the position `p` (borrowed) of Lean's synthetic source information.
 pub(super) fn synth_pos_of_lean(p: Ref<'_>) -> R<u32> {
     if p.is_scalar() && p.unbox() < LARGE_POSITIONS as usize {
         return Ok(p.unbox() as u32);
     }
-    LARGE.with(|large| {
-        let mut large = large.borrow_mut();
-        if p.is_scalar() && let Some(&i) = large.scalars.get(&p.unbox()) {
-            return Ok(LARGE_POSITIONS + i);
-        }
-        let i = u32::try_from(large.values.len()).ok().filter(|&i| i < u32::MAX - LARGE_POSITIONS)
-            .ok_or_else(|| lean_rt::interp::Trap("syntax position table full".into()))?;
-        large.values.push(p.to_owned());
-        if p.is_scalar() {
-            large.scalars.insert(p.unbox(), i);
-        }
-        Ok(LARGE_POSITIONS + i)
-    })
+    let value = lean_rt::prims::num::big(p);
+    let mut large = LARGE.lock().unwrap();
+    if let Some(&pos) = large.indices.get(&value) {
+        return Ok(pos);
+    }
+    let i = u32::try_from(large.values.len()).ok().filter(|&i| i < u32::MAX - LARGE_POSITIONS)
+        .ok_or_else(|| lean_rt::interp::Trap("syntax position table full".into()))?;
+    let value = std::sync::Arc::new(value);
+    large.values.push(value.clone());
+    large.indices.insert(value, LARGE_POSITIONS + i);
+    Ok(LARGE_POSITIONS + i)
 }
 
-/// Lean's position (owned) of the native position `p` of synthetic source information.
 pub(super) fn synth_pos_to_lean(p: u32) -> Obj {
     if p < LARGE_POSITIONS {
         return Obj::scalar(p as usize);
     }
-    LARGE.with(|large| large.borrow().values[(p - LARGE_POSITIONS) as usize].clone())
+    let value = LARGE.lock().unwrap().values[(p - LARGE_POSITIONS) as usize].clone();
+    Obj::<Nat>::of_big((*value).clone()).erase()
+}
+
+#[test]
+fn proof_worker_reads_large_synthetic_positions_in_both_directions() {
+    fn position(n: u128) -> u32 {
+        synth_pos_of_lean(Obj::<Nat>::of_big(n.into()).erase().borrow()).unwrap()
+    }
+    fn value(p: u32) -> num_bigint::BigInt {
+        lean_rt::prims::num::big(synth_pos_to_lean(p).borrow())
+    }
+    let start = position(1 << 100);
+    let end = std::thread::spawn(move || {
+        let end = position(1 << 101);
+        assert_eq!(value(start), num_bigint::BigInt::from(1u128 << 100));
+        assert_eq!(position(1 << 100), start);
+        end
+    }).join().unwrap();
+    assert_eq!(value(end), num_bigint::BigInt::from(1u128 << 101));
 }
 
 /// The source information of a Lean `SourceInfo`.

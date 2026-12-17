@@ -475,7 +475,7 @@ mod tests {
     #[test]
     fn proof_worker_continues_the_headers_quotation_context() {
         let saved = QUOT.take();
-        QUOT.set(Quot { idx: Some(123), next: 41, used: [123].into_iter().collect(), ..Quot::default() });
+        QUOT.set(Quot { idx: Some(123), next: 41, used: [123u32].into_iter().collect(), ..Quot::default() });
         let first = BranchQuotation::capture();
         advance_next_scope(45);
         let second = BranchQuotation::capture();
