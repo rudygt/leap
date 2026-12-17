@@ -54,6 +54,14 @@ impl RootKernels {
         self.proof = Some(ProofKernel { pid, own_from, pending: Vec::new() });
     }
 
+    pub(super) fn is_proof_worker(&self) -> bool { self.proof.is_some() }
+
+    pub(super) fn record_proof_header(&mut self, index: usize) {
+        if let Some(proof) = &mut self.proof {
+            proof.pending.push(index);
+        }
+    }
+
     /// Import root `root`, new: a kernel an earlier root of its index had (one a rollback forgot) is closed.
     pub fn add_root(&mut self, root: u32, r: Root) {
         self.waiting.remove(&Some(root));
@@ -172,24 +180,10 @@ pub(super) struct Tables {
 pub(super) type TablesKey = (usize, u64, bool, u64, usize);
 
 impl Meta {
-    pub(crate) fn add_proof_header(&mut self, c: crate::env::Const, export: crate::modules::Exported) {
-        let n = c.name;
-        self.add_const(c, export);
-        if let Some(proof) = self.root_kernels.proof.as_mut() {
-            proof.pending.push(self.env.index_of(n).expect("installed proof header"));
-            // The permanent declarations belong to every realization fork,
-            // not the local check queue of the outer elaborator.
-            if self.kernel.is_some() {
-                assert_eq!(self.kernel_pending.pop(), Some(n));
-            }
-        }
-    }
-
     /// An explicit Lean kernel query needs its own read-only import view.
     /// No kernel session, image mapping or replay is needed until that query.
     pub(crate) fn prepare_proof_query(&mut self) -> super::R<()> {
         use crate::kernel::worker::BuildKernel;
-        use crate::env::Kind;
         let Some(proof) = &mut self.root_kernels.proof else { return Ok(()) };
         let modules = self.modules.as_ref().expect("proof module");
         let current = modules.current.expect("proof module");
@@ -212,16 +206,9 @@ impl Meta {
         }
         if !proof.pending.is_empty() {
             let kernel = self.kernel.as_mut().expect("proof query session");
-            let headers = proof.pending.iter().map(|&i| self.env.at(&self.st, i)).collect::<Vec<_>>();
-            for &c in &headers {
-                // Async theorem signatures have no proof term in this view.
-                // The module's kernel checks the completed bodies separately.
-                if matches!(c.kind, Kind::Thm { .. }) {
-                    kernel.hold(&self.env, c.name, crate::env::Const { kind: Kind::Axiom, ..c.clone() });
-                }
+            for index in proof.pending.drain(..) {
+                kernel.park_proof_header(index, self.env.at(&self.st, index));
             }
-            kernel.submit(&self.st, &self.env, &headers).map_err(super::Ex::error)?;
-            proof.pending.clear();
         }
         Ok(())
     }
@@ -490,9 +477,12 @@ impl Meta {
         let empty_env = self.realization_envs.pop().unwrap_or_else(|| Env::new(Vec::new()));
         let memos = self.realization_memos.pop();
         let mut inner = Meta::with_known_memos(empty, empty_env, env.info.clone(), self.k.clone(), memos, false);
-        Self::swap_realization_data(self, &mut inner);
         // An import root's environment checks with the root's kernel, the others with the module's.
-        let (from, to) = (inner.root_kernels.key(self.modules.as_ref()), inner.root_kernels.key(env.modules.as_ref()));
+        let (from, to) = (self.root_kernels.key(self.modules.as_ref()), self.root_kernels.key(env.modules.as_ref()));
+        if from != to && self.root_kernels.is_proof_worker() && self.kernel.is_none() {
+            self.prepare_proof_query().expect("opening the module kernel before entering an import root");
+        }
+        Self::swap_realization_data(self, &mut inner);
         let kernels = (from != to && inner.kernel.is_some()).then(|| {
             let caller = inner.kernel.take().expect("the caller's kernel");
             inner.root_kernels.waiting.insert(from, caller);
