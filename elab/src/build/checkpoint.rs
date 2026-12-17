@@ -2154,12 +2154,12 @@ impl<'a> Zygote<'a> {
                 .unwrap_or(0);
             let closures = self.cx.e.m.modules.as_ref().map_or(0, |m| m.closures_len());
             let renamed: usize = self.cx.renamed.values().map(Vec::len).sum();
-            let export_entries: usize = self.cx.export.modules.values().map(|m| m.entries.len()).sum();
+            let (export_mods, export_entries) = self.cx.export.module_stats();
             eprintln!(
                 "[zygote-mem] installed={} RssAnon={} MiB | {} | env_consts={} mapped_mods={} names={} closures={} renamed={} export_mods={}({}) learned={} parsers={}",
                 self.installed_count, anon_kib / 1024, self.cx.e.m.info.mem_stats(),
                 self.cx.e.m.env.len(), self.cx.e.m.env.mapped_count(), self.cx.e.m.st.names.len(),
-                closures, renamed, self.cx.export.modules.len(), export_entries,
+                closures, renamed, export_mods, export_entries,
                 self.learned.len(), self.parser_reports.len(),
             );
         }

@@ -45,7 +45,8 @@ pub fn main(args: &[String]) {
     }
     m.modules = Some(modules);
     let mut pexport = Export::load(stock.join("export.jsonl").to_str().expect("a path in UTF-8"), &mut m.st.names);
-    pexport.builtin = set.renaming(&mut m.st.names).apply(std::mem::take(&mut pexport.builtin));
+    let builtin = pexport.take_builtin();
+    pexport.set_builtin(set.renaming(&mut m.st.names).apply(builtin));
     for k in layout.deps..layout.names.len() {
         pexport.remove(&layout.names[k]);
     }

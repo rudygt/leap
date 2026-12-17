@@ -350,7 +350,7 @@ fn stock_start(v: &Value) -> Option<u64> {
 /// Compare the rebuilt builtin tables with stock's: the mismatching entries.
 fn check_builtin(ps: &Parsers, names: &mut Names, export: &Export) -> Vec<String> {
     let mut out = Vec::new();
-    let b = &export.builtin;
+    let b = export.builtin();
     for c in b["categories"].as_array().unwrap() {
         let cat = name_in(names, &c["cat"]);
         let Some(ours) = ps.builtin.cats.get(&cat) else {
@@ -396,7 +396,7 @@ fn check_builtin(ps: &Parsers, names: &mut Names, export: &Export) -> Vec<String
         check(names, &mut out, format!("{cname} leadingParsers"), &t["leadingParsers"], &ours.tables.leading_parsers);
         check(names, &mut out, format!("{cname} trailingParsers"), &t["trailingParsers"], &ours.tables.trailing_parsers);
     }
-    for tk in export.builtin["tokens"].as_array().unwrap().iter().filter_map(Value::as_str) {
+    for tk in b["tokens"].as_array().unwrap().iter().filter_map(Value::as_str) {
         if !ps.builtin.tokens.contains(tk) {
             out.push(format!("builtin token {tk:?} missing"));
         }

@@ -236,7 +236,7 @@ impl<'a, 'b> Formatter<'a, 'b> {
 
     /// The formatter of parser `p`.
     fn run(&mut self, p: Pid) -> R<()> {
-        let node = self.g().node(p).clone();
+        let node = self.g().node_owned(p);
         match node {
             P::Hole(n) => err(format!("formatter of {} while it is being defined", self.names().display(n))),
             P::Alias(q) => self.run(q),
@@ -298,7 +298,7 @@ impl<'a, 'b> Formatter<'a, 'b> {
             }
             P::UnicodeSymbolNoAntiquot(pair) => {
                 let (sym, ascii) = &*pair;
-                let w = self.g().symbol_get(p).cloned().unwrap_or(Written { sym: sym.clone(), ascii: Some(ascii.clone()), preserve: false });
+                let w = self.g().symbol_get(p).map(std::borrow::Cow::into_owned).unwrap_or(Written { sym: sym.clone(), ascii: Some(ascii.clone()), preserve: false });
                 self.unicode_symbol(sym, ascii, &w)
             }
             P::TokenWithAntiquot(q) => {

@@ -628,8 +628,8 @@ impl LspBase {
                     &mut m.st.names,
                 );
                 let pairs: Vec<_> = set_renamed.iter().map(|(&a, &b)| (a, b)).collect();
-                export.builtin = super::equiv::RecordRenaming::new(&m.st.names, &pairs)
-                    .apply(std::mem::take(&mut export.builtin));
+                let builtin = export.take_builtin();
+                export.set_builtin(super::equiv::RecordRenaming::new(&m.st.names, &pairs).apply(builtin));
                 for (name, module) in base.parser_modules(&mut m.st.names) {
                     export.add(name, module);
                 }

@@ -3,12 +3,14 @@
 //! applies it to the parser state as the corresponding `ParserFn` does, with the same syntax stack, positions,
 //! precedences, errors and caches.
 use super::eval::V;
+use super::flat_parsers::{FlatParsers, PView};
 use super::lex::{Kind, LexError, Lexer, Tok};
 use super::stx::{Info, Stx};
 use super::tokens::{TokenStr, TokenTable};
 use crate::name::{Name, Names, Part};
 use crate::shared::Shared;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::borrow::Cow;
 use std::rc::Rc;
 
 pub type Pid = u32;
@@ -276,7 +278,7 @@ impl PInfo {
 }
 
 /// Node kinds the engine itself builds.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Kinds {
     pub null: Name,
     pub choice: Name,
@@ -338,16 +340,18 @@ impl Kinds {
 
 /// The parsers: nodes, and their infos once computed.
 #[derive(Default)]
-#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Graph {
+    flat: Option<FlatParsers>,
     pub(super) nodes: Vec<P>,
-    #[serde(with = "info_cache")]
+    overrides: FxHashMap<Pid, P>,
+    lean_handles: FxHashMap<Pid, u32>,
     infos: FxHashMap<Pid, Rc<PInfo>>,
+    invalidated_infos: FxHashSet<Pid>,
     /// The Lean functions parsers take as arguments.
-    #[serde(skip)]
     pub(super) closures: Vec<V>,
     /// The parser of each declaration read.
     pub(super) decls: FxHashMap<Name, Pid>,
+    removed_decls: FxHashSet<Name>,
     /// Registered aliases and their parser if they take no arguments.
     pub(super) aliases: FxHashMap<Name, Option<Pid>>,
     /// The parsers written in Lean, by declaration and arguments.
@@ -357,49 +361,94 @@ pub struct Graph {
     /// The parser declaration each declaration node stands for.
     pub(super) decl_nodes: FxHashMap<Pid, Name>,
     /// The declarations read where Lean does not run (the builtin tables) that failed to run in Lean too.
-    #[serde(skip)]
     pub(super) lean_unreadable: rustc_hash::FxHashSet<Name>,
     /// In a forked lane, avoid writing to inherited zygote graph pages.
-    #[serde(skip)]
     lane_mode: bool,
-    #[serde(skip)]
     lane_nodes: Vec<P>,
-    #[serde(skip)]
     lane_overrides: FxHashMap<Pid, P>,
-    #[serde(skip)]
     lane_infos: FxHashMap<Pid, Option<Rc<PInfo>>>,
-    #[serde(skip)]
     lane_closures: Vec<V>,
-    #[serde(skip)]
     lane_decls: FxHashMap<Name, Option<Pid>>,
-    #[serde(skip)]
     lane_aliases: FxHashMap<Name, Option<Pid>>,
-    #[serde(skip)]
     lane_lean_apps: FxHashMap<(LeanParser, Vec<Pid>), Pid>,
-    #[serde(skip)]
     lane_symbols: FxHashMap<Pid, Written>,
-    #[serde(skip)]
     lane_decl_nodes: FxHashMap<Pid, Name>,
-    #[serde(skip)]
     lane_lean_unreadable: rustc_hash::FxHashSet<Name>,
 }
 
 impl Graph {
+    pub(super) fn from_flat(flat: FlatParsers, lean_apps: FxHashMap<(LeanParser, Vec<Pid>), Pid>) -> Self {
+        Self { flat: Some(flat), lean_apps, ..Self::default() }
+    }
+
+    pub(super) fn swap_flat(&mut self, flat: FlatParsers, live_lean_handles: FxHashMap<Pid, u32>) {
+        self.flat = Some(flat);
+        self.nodes = Vec::new();
+        self.overrides.clear();
+        self.overrides.shrink_to_fit();
+        self.lean_handles = live_lean_handles;
+        self.infos = FxHashMap::default();
+        self.invalidated_infos = FxHashSet::default();
+        self.decls = FxHashMap::default();
+        self.removed_decls = FxHashSet::default();
+        self.aliases = FxHashMap::default();
+        self.symbols = FxHashMap::default();
+        self.decl_nodes = FxHashMap::default();
+    }
+
+    pub(super) fn set_lean_handle(&mut self, id: Pid, h: u32) {
+        let base_len = self.base_node_len();
+        if (id as usize) < base_len {
+            if let Some(P::Lean(old, _, _)) = self.overrides.get_mut(&id) {
+                *old = h;
+            } else {
+                self.lean_handles.insert(id, h);
+            }
+        } else {
+            let P::Lean(old, _, _) = &mut self.nodes[id as usize - base_len] else { panic!("cached Lean parser node") };
+            *old = h;
+        }
+    }
+
+    #[inline]
+    fn base_node_len(&self) -> usize {
+        self.flat.as_ref().map_or(0, FlatParsers::node_len)
+    }
+
+    #[inline]
+    pub(super) fn total_zygote_nodes(&self) -> usize {
+        self.base_node_len() + self.nodes.len()
+    }
+
     pub fn layer_for_lane(&mut self) {
         self.lane_mode = true;
     }
+
     #[inline]
-    pub fn node(&self, id: Pid) -> &P {
+    pub fn node_view(&self, id: Pid) -> PView<'_> {
         let idx = id as usize;
-        if idx < self.nodes.len() {
+        let base_len = self.base_node_len();
+        let zygote_len = base_len + self.nodes.len();
+        if idx < zygote_len {
             if !self.lane_overrides.is_empty() && let Some(p) = self.lane_overrides.get(&id) {
-                return p;
+                return PView::from_p(p);
             }
-            &self.nodes[idx]
+            if idx < base_len {
+                if !self.overrides.is_empty() && let Some(p) = self.overrides.get(&id) {
+                    return PView::from_p(p);
+                }
+                return self.flat.as_ref().unwrap().node_view(id, &self.lean_handles);
+            }
+            PView::from_p(&self.nodes[idx - base_len])
         } else {
-            &self.lane_nodes[idx - self.nodes.len()]
+            PView::from_p(&self.lane_nodes[idx - zygote_len])
         }
     }
+
+    pub fn node_owned(&self, id: Pid) -> P {
+        self.node_view(id).to_owned()
+    }
+
     #[inline]
     pub fn closure(&self, id: u32) -> &V {
         let idx = id as usize;
@@ -409,40 +458,58 @@ impl Graph {
             &self.lane_closures[idx - self.closures.len()]
         }
     }
+
     pub fn decl_get(&self, d: &Name) -> Option<Pid> {
         if !self.lane_decls.is_empty()
             && let Some(&entry) = self.lane_decls.get(d)
         {
             return entry;
         }
-        self.decls.get(d).copied()
+        if let Some(&p) = self.decls.get(d) {
+            return Some(p);
+        }
+        if !self.removed_decls.is_empty() && self.removed_decls.contains(d) {
+            return None;
+        }
+        self.flat.as_ref().and_then(|f| f.g_decl_get(*d))
     }
+
     pub fn decl_insert(&mut self, d: Name, p: Pid) {
         if self.lane_mode {
             self.lane_decls.insert(d, Some(p));
         } else {
+            self.removed_decls.remove(&d);
             self.decls.insert(d, p);
         }
     }
+
     pub fn decl_remove(&mut self, d: &Name) {
         if self.lane_mode {
-            if self.decls.contains_key(d) {
+            if self.decls.contains_key(d) || (!self.removed_decls.contains(d) && self.flat.as_ref().is_some_and(|f| f.g_decl_get(*d).is_some())) {
                 self.lane_decls.insert(*d, None);
             } else {
                 self.lane_decls.remove(d);
             }
         } else {
             self.decls.remove(d);
+            if self.flat.as_ref().is_some_and(|f| f.g_decl_get(*d).is_some()) {
+                self.removed_decls.insert(*d);
+            }
         }
     }
+
     pub fn alias_get(&self, n: &Name) -> Option<Option<Pid>> {
         if !self.lane_aliases.is_empty()
             && let Some(&entry) = self.lane_aliases.get(n)
         {
             return Some(entry);
         }
-        self.aliases.get(n).copied()
+        if let Some(&entry) = self.aliases.get(n) {
+            return Some(entry);
+        }
+        self.flat.as_ref().and_then(|f| f.g_alias_get(*n))
     }
+
     pub fn alias_insert(&mut self, n: Name, p: Option<Pid>) {
         if self.lane_mode {
             self.lane_aliases.insert(n, p);
@@ -450,6 +517,7 @@ impl Graph {
             self.aliases.insert(n, p);
         }
     }
+
     pub fn lean_app_get(&self, key: &(LeanParser, Vec<Pid>)) -> Option<Pid> {
         if !self.lane_lean_apps.is_empty()
             && let Some(&p) = self.lane_lean_apps.get(key)
@@ -458,6 +526,7 @@ impl Graph {
         }
         self.lean_apps.get(key).copied()
     }
+
     pub fn lean_app_insert(&mut self, key: (LeanParser, Vec<Pid>), p: Pid) {
         if self.lane_mode {
             self.lane_lean_apps.insert(key, p);
@@ -465,14 +534,19 @@ impl Graph {
             self.lean_apps.insert(key, p);
         }
     }
-    pub fn symbol_get(&self, id: Pid) -> Option<&Written> {
+
+    pub fn symbol_get(&self, id: Pid) -> Option<Cow<'_, Written>> {
         if !self.lane_symbols.is_empty()
             && let Some(w) = self.lane_symbols.get(&id)
         {
-            return Some(w);
+            return Some(Cow::Borrowed(w));
         }
-        self.symbols.get(&id)
+        if let Some(w) = self.symbols.get(&id) {
+            return Some(Cow::Borrowed(w));
+        }
+        self.flat.as_ref().and_then(|f| f.g_symbol_get(id)).map(Cow::Owned)
     }
+
     pub fn symbol_insert(&mut self, id: Pid, w: Written) {
         if self.lane_mode {
             self.lane_symbols.insert(id, w);
@@ -480,14 +554,19 @@ impl Graph {
             self.symbols.insert(id, w);
         }
     }
+
     pub fn decl_node_get(&self, id: Pid) -> Option<Name> {
         if !self.lane_decl_nodes.is_empty()
             && let Some(&n) = self.lane_decl_nodes.get(&id)
         {
             return Some(n);
         }
-        self.decl_nodes.get(&id).copied()
+        if let Some(&n) = self.decl_nodes.get(&id) {
+            return Some(n);
+        }
+        self.flat.as_ref().and_then(|f| f.g_decl_node_get(id))
     }
+
     pub fn decl_node_insert(&mut self, id: Pid, n: Name) {
         if self.lane_mode {
             self.lane_decl_nodes.insert(id, n);
@@ -495,19 +574,48 @@ impl Graph {
             self.decl_nodes.insert(id, n);
         }
     }
+
     pub fn unsupported_decl_holes(&self, d: Name) -> Vec<Pid> {
-        self.decl_nodes.iter().chain(self.lane_decl_nodes.iter())
-            .filter(|&(&p, &n)| n == d && matches!(self.node(p), P::Unsupported(_)))
-            .map(|(&p, _)| p)
-            .collect()
+        let mut out = Vec::new();
+        if let Some(flat) = &self.flat {
+            for kv in flat.unsupported_holes_for(d) {
+                if matches!(self.node_view(kv.val), PView::Unsupported(_)) {
+                    out.push(kv.val);
+                }
+            }
+        }
+        for (&p, &n) in self.decl_nodes.iter().chain(self.lane_decl_nodes.iter()) {
+            if n == d && matches!(self.node_view(p), PView::Unsupported(_)) && !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        for (&p, node) in self.overrides.iter().chain(self.lane_overrides.iter()) {
+            if matches!(node, P::Unsupported(_)) && self.decl_node_get(p) == Some(d) && !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        out
     }
+
     pub fn has_unsupported_decl_hole(&self, d: Name) -> bool {
-        self.decl_nodes.iter().chain(self.lane_decl_nodes.iter())
-            .any(|(&p, &n)| n == d && matches!(self.node(p), P::Unsupported(_)))
+        if let Some(flat) = &self.flat
+            && flat.unsupported_holes_for(d).iter().any(|kv| matches!(self.node_view(kv.val), PView::Unsupported(_)))
+        {
+            return true;
+        }
+        if self.decl_nodes.iter().chain(self.lane_decl_nodes.iter())
+            .any(|(&p, &n)| n == d && matches!(self.node_view(p), PView::Unsupported(_)))
+        {
+            return true;
+        }
+        self.overrides.iter().chain(self.lane_overrides.iter())
+            .any(|(&p, node)| matches!(node, P::Unsupported(_)) && self.decl_node_get(p) == Some(d))
     }
+
     pub fn is_lean_unreadable(&self, d: &Name) -> bool {
         self.lean_unreadable.contains(d) || (!self.lane_lean_unreadable.is_empty() && self.lane_lean_unreadable.contains(d))
     }
+
     pub fn mark_lean_unreadable(&mut self, d: Name) {
         if self.lane_mode {
             self.lane_lean_unreadable.insert(d);
@@ -515,16 +623,20 @@ impl Graph {
             self.lean_unreadable.insert(d);
         }
     }
+
     pub fn add(&mut self, p: P) -> Pid {
+        let base_len = self.base_node_len();
         if self.lane_mode {
-            let id = (self.nodes.len() + self.lane_nodes.len()) as Pid;
+            let id = (base_len + self.nodes.len() + self.lane_nodes.len()) as Pid;
             self.lane_nodes.push(p);
             id
         } else {
+            let id = (base_len + self.nodes.len()) as Pid;
             self.nodes.push(p);
-            (self.nodes.len() - 1) as Pid
+            id
         }
     }
+
     pub fn add_closure(&mut self, v: V) -> u32 {
         if self.lane_mode {
             let id = (self.closures.len() + self.lane_closures.len()) as u32;
@@ -535,39 +647,171 @@ impl Graph {
             (self.closures.len() - 1) as u32
         }
     }
+
     pub fn set(&mut self, id: Pid, p: P) {
         let idx = id as usize;
+        let base_len = self.base_node_len();
+        let zygote_len = base_len + self.nodes.len();
         if self.lane_mode {
-            if idx < self.nodes.len() {
+            if idx < zygote_len {
                 self.lane_overrides.insert(id, p);
                 self.lane_infos.insert(id, None);
             } else {
-                self.lane_nodes[idx - self.nodes.len()] = p;
+                self.lane_nodes[idx - zygote_len] = p;
                 self.lane_infos.remove(&id);
             }
+        } else if idx < base_len {
+            self.overrides.insert(id, p);
+            self.infos.remove(&id);
+            self.invalidated_infos.insert(id);
         } else {
-            self.nodes[idx] = p;
+            self.nodes[idx - base_len] = p;
             self.infos.remove(&id);
         }
     }
+
     /// A parser named by `parserOfStack` reads its declaration's cached info. Intermediate
     /// combinators can compute theirs again from the graph if a later parser uses them.
     pub(super) fn retain_decl_infos(&mut self) {
-        let keep: FxHashSet<Pid> = self.decls.values().copied().collect();
+        let mut keep: FxHashSet<Pid> = self.decls.values().copied().collect();
+        if let Some(flat) = &self.flat {
+            for kv in flat.g_decls_table() {
+                if kv.key != u32::MAX && !self.removed_decls.contains(&Name(kv.key)) && !self.decls.contains_key(&Name(kv.key)) {
+                    keep.insert(kv.val);
+                }
+            }
+        }
         self.infos.retain(|id, _| keep.contains(id));
         self.shrink_to_fit();
     }
+
     pub(super) fn shrink_to_fit(&mut self) {
         self.nodes.shrink_to_fit();
         self.infos.shrink_to_fit();
     }
+
+    pub(super) fn collect_all_infos(&self) -> Vec<(Pid, Rc<PInfo>)> {
+        let mut out: FxHashMap<Pid, Rc<PInfo>> = FxHashMap::default();
+        if let Some(flat) = &self.flat {
+            for kv in flat.info_table() {
+                if kv.key != u32::MAX && !self.invalidated_infos.contains(&kv.key) {
+                    out.insert(kv.key, Rc::new(flat.decode_pinfo(kv.val)));
+                }
+            }
+        }
+        for (&pid, info) in &self.infos {
+            out.insert(pid, info.clone());
+        }
+        let mut pairs: Vec<(Pid, Rc<PInfo>)> = out.into_iter().collect();
+        pairs.sort_unstable_by_key(|&(pid, _)| pid);
+        pairs
+    }
+
+    pub(super) fn collect_all_decls(&self) -> Vec<(Name, Pid)> {
+        let mut out: FxHashMap<Name, Pid> = FxHashMap::default();
+        if let Some(flat) = &self.flat {
+            for kv in flat.g_decls_table() {
+                if kv.key != u32::MAX && !self.removed_decls.contains(&Name(kv.key)) {
+                    out.insert(Name(kv.key), kv.val);
+                }
+            }
+        }
+        for (&n, &p) in &self.decls {
+            out.insert(n, p);
+        }
+        out.into_iter().collect()
+    }
+
+    pub(super) fn collect_all_aliases(&self) -> Vec<(Name, Option<Pid>)> {
+        let mut out: FxHashMap<Name, Option<Pid>> = FxHashMap::default();
+        if let Some(flat) = &self.flat {
+            for kv in flat.g_aliases_table() {
+                if kv.key != u32::MAX {
+                    out.insert(Name(kv.key), (kv.val != u32::MAX).then_some(kv.val));
+                }
+            }
+        }
+        for (&n, &p) in &self.aliases {
+            out.insert(n, p);
+        }
+        out.into_iter().collect()
+    }
+
+    pub(super) fn collect_all_symbols(&self) -> Vec<(Pid, Written)> {
+        let mut out: FxHashMap<Pid, Written> = FxHashMap::default();
+        if let Some(flat) = &self.flat {
+            for s in flat.g_symbols_table() {
+                if s.pid != u32::MAX {
+                    out.insert(s.pid, flat.g_symbol_get(s.pid).unwrap());
+                }
+            }
+        }
+        for (&p, w) in &self.symbols {
+            out.insert(p, w.clone());
+        }
+        out.into_iter().collect()
+    }
+
+    pub(super) fn collect_all_decl_nodes(&self) -> Vec<(Pid, Name)> {
+        let mut out: FxHashMap<Pid, Name> = FxHashMap::default();
+        if let Some(flat) = &self.flat {
+            for kv in flat.g_decl_nodes_table() {
+                if kv.key != u32::MAX {
+                    out.insert(kv.key, Name(kv.val));
+                }
+            }
+        }
+        for (&p, &n) in &self.decl_nodes {
+            out.insert(p, n);
+        }
+        out.into_iter().collect()
+    }
+
+    pub(super) fn collect_all_lean_apps(&self) -> Vec<((LeanParser, Vec<Pid>), Pid)> {
+        self.lean_apps.iter().map(|(k, &v)| (k.clone(), v)).collect()
+    }
+
+    /// Visit the cached tokens of `id` without allocating a [`PInfo`] when backed by a flat archive.
+    pub fn for_each_info_cached_token(&self, id: Pid, mut cb: impl FnMut(&str)) {
+        if !self.lane_infos.is_empty() && let Some(slot) = self.lane_infos.get(&id) {
+            let info = slot.as_ref().expect("parser info computed");
+            for tk in &info.tokens {
+                cb(tk.as_str());
+            }
+            return;
+        }
+        if let Some(info) = self.infos.get(&id) {
+            for tk in &info.tokens {
+                cb(tk.as_str());
+            }
+            return;
+        }
+        if !self.invalidated_infos.contains(&id)
+            && let Some(flat) = &self.flat
+            && flat.for_each_info_token(id, cb)
+        {
+            return;
+        }
+        panic!("parser info computed");
+    }
+
     /// The info of a parser whose info was computed.
     pub fn info_cached(&self, id: Pid) -> Rc<PInfo> {
         if !self.lane_infos.is_empty() && let Some(slot) = self.lane_infos.get(&id) {
             return slot.clone().expect("parser info computed");
         }
-        self.infos.get(&id).cloned().expect("parser info computed")
+        if let Some(i) = self.infos.get(&id) {
+            return i.clone();
+        }
+        if !self.invalidated_infos.contains(&id)
+            && let Some(flat) = &self.flat
+            && let Some(idx) = flat.lookup_info_idx(id)
+        {
+            return Rc::new(flat.decode_pinfo(idx));
+        }
+        panic!("parser info computed")
     }
+
     /// The parser's info, as Lean's combinators compute it.
     pub fn info(&mut self, id: Pid) -> Rc<PInfo> {
         if self.lane_mode {
@@ -585,6 +829,14 @@ impl Graph {
             if let Some(i) = self.infos.get(&id) {
                 return i.clone();
             }
+            if !self.invalidated_infos.contains(&id)
+                && let Some(flat) = &self.flat
+                && let Some(idx) = flat.lookup_info_idx(id)
+            {
+                let i = Rc::new(flat.decode_pinfo(idx));
+                self.lane_infos.insert(id, Some(i.clone()));
+                return i;
+            }
             let i = self.compute_info(id);
             self.lane_infos.insert(id, Some(i.clone()));
             return i;
@@ -592,92 +844,99 @@ impl Graph {
         if let Some(i) = self.infos.get(&id) {
             return i.clone();
         }
+        if !self.invalidated_infos.contains(&id)
+            && let Some(flat) = &self.flat
+            && let Some(idx) = flat.lookup_info_idx(id)
+        {
+            let i = Rc::new(flat.decode_pinfo(idx));
+            self.infos.insert(id, i.clone());
+            return i;
+        }
         let i = self.compute_info(id);
         self.infos.insert(id, i.clone());
         i
     }
+
     fn compute_info(&mut self, id: Pid) -> Rc<PInfo> {
-        let p = self.node(id).clone();
+        enum Action {
+            Return(Rc<PInfo>),
+            Delegate(Pid),
+            Node(Name, Pid),
+            Seq(Pid, Pid),
+            Merge(Pid, Pid),
+            Opt(Pid),
+            UnknownOf(Pid),
+            SepBy { p: Pid, sep: Pid, one: bool },
+            Ready(PInfo),
+        }
+        let action = match self.node_view(id) {
+            PView::Hole(n) => panic!("parser info of {n:?} while it is being defined"),
+            PView::Lean(_, _, i) | PView::Mk(_, i) => Action::Return(i.to_rc()),
+            PView::Pp(_) => Action::Ready(PInfo::eps()),
+            PView::PpWrap(_, q) | PView::SepByIndent { inner: q, .. } | PView::LeadingNode { inner: q, .. } | PView::TrailingNode { inner: q, .. } => Action::Delegate(q),
+            PView::Node(n, q) | PView::TrailingNodeAux(n, q) => Action::Node(n, q),
+            PView::Alias(q) | PView::Atomic(q) | PView::Lookahead(q) | PView::Many1NoAntiquot(q) | PView::TokenWithAntiquot(q) | PView::WithPosition(q) | PView::WithPositionAfterLinebreak(q) | PView::AddQuotDepth(_, q) | PView::SuppressInsideQuot(q) | PView::WithoutPosition(q) | PView::WithForbidden(_, q) | PView::WithoutForbidden(q) | PView::WithCache(_, q) | PView::WithResetCache(q) | PView::SetExpected(_, q) | PView::Recover(q, _) | PView::WithForbiddens(_, q) | PView::WithoutVerso(q) | PView::WithSetOption(q, _) | PView::WithOpen(q, _) => Action::Delegate(q),
+            PView::AndThen(a, b) | PView::WithAntiquotSuffixSplice(_, a, b) => Action::Seq(a, b),
+            PView::OrElse(a, b) | PView::WithAntiquot(a, b, _) | PView::IfVerso(a, b, _) => Action::Merge(a, b),
+            PView::OptionalNoAntiquot(q) => Action::Opt(q),
+            PView::ManyNoAntiquot(q) | PView::Many1Unbox(q) => Action::UnknownOf(q),
+            PView::SepByNoAntiquot { p, sep, one, .. } => Action::SepBy { p, sep, one },
+            PView::Error(_) | PView::CheckPrec(_) | PView::CheckLhsPrec(_) | PView::SetLhsPrec(_) | PView::CheckWsBefore(_) | PView::CheckNoWsBefore(_) | PView::CheckLinebreakBefore(_) | PView::CheckColGe(_) | PView::Skip => Action::Ready(PInfo::eps()),
+            // `nodeInfo hygieneInfoKind epsilonInfo`.
+            PView::HygieneInfoNoAntiquot(k) => Action::Ready(PInfo::eps().node(k)),
+            PView::SymbolNoAntiquot(s) | PView::DocCommentOpen(s) => {
+                let t = TokenStr::new(s);
+                Action::Ready(PInfo::new(First::Tokens(vec![t]), vec![t]))
+            }
+            PView::NonReservedSymbolNoAntiquot(s, include_ident) => {
+                let s = TokenStr::new(s);
+                Action::Ready(PInfo::new(First::Tokens(if include_ident { vec![s, "ident".into()] } else { vec![s] }), Vec::new()))
+            }
+            PView::UnicodeSymbolNoAntiquot(s, a) => {
+                let (s, a) = (TokenStr::new(s), TokenStr::new(a));
+                Action::Ready(PInfo::new(First::Tokens(vec![s, a]), vec![s, a]))
+            }
+            PView::Lit { key, .. } => Action::Ready(PInfo::atomic(key)),
+            PView::HexnumNoAntiquot => Action::Ready(PInfo::atomic("hexnum")),
+            PView::IdentNoAntiquot | PView::IdentEq(_) => Action::Ready(PInfo::atomic("ident")),
+            PView::FieldIdxFn => Action::Ready(PInfo::atomic("fieldIdx")),
+            PView::WithoutInfo(_) | PView::RawIdentNoAntiquot | PView::ErrorAtSavedPos(..) | PView::NotFollowedBy(..) | PView::CheckColEq(_) | PView::CheckColGt(_) | PView::CheckLineEq(_) | PView::CheckNoImmediateColon | PView::Eoi | PView::Category(..) | PView::PushNone | PView::CommentBody | PView::Unsupported(_) | PView::TakeUntil(_) | PView::TakeWhile(_) | PView::Ch(..) | PView::Raw(..) | PView::FinishCommentBlock(..) | PView::CheckStackTop(..) | PView::InterpolatedStr(_) | PView::ParserOfStack(..) => Action::Ready(PInfo::unknown()),
+        };
         let same = |g: &mut Graph, q: Pid| (*g.info(q)).clone();
-        let info = match p {
-            P::Hole(n) => panic!("parser info of {n:?} while it is being defined"),
-            P::Lean(_, _, i) | P::Mk(_, i) => return i,
-            P::Pp(_) => PInfo::eps(),
-            P::PpWrap(_, q) | P::SepByIndent { inner: q, .. } | P::LeadingNode { inner: q, .. } | P::TrailingNode { inner: q, .. } => return self.info(q),
-            P::Node(n, q) | P::TrailingNodeAux(n, q) => same(self, q).node(n),
-            P::Alias(q) | P::Atomic(q) | P::Lookahead(q) | P::Many1NoAntiquot(q) | P::TokenWithAntiquot(q) | P::WithPosition(q) | P::WithPositionAfterLinebreak(q) | P::AddQuotDepth(_, q) | P::SuppressInsideQuot(q) | P::WithoutPosition(q) | P::WithForbidden(_, q) | P::WithoutForbidden(q) | P::WithCache(_, q) | P::WithResetCache(q) | P::SetExpected(_, q) | P::Recover(q, _) | P::WithForbiddens(_, q) | P::WithoutVerso(q) | P::WithSetOption(q, _) | P::WithOpen(q, _) => return self.info(q),
-            P::AndThen(a, b) | P::WithAntiquotSuffixSplice(_, a, b) => {
+        let info = match action {
+            Action::Return(r) => return r,
+            Action::Delegate(q) => return self.info(q),
+            Action::Node(n, q) => same(self, q).node(n),
+            Action::Seq(a, b) => {
                 let (a, b) = (same(self, a), same(self, b));
                 PInfo { first: a.first.seq(b.first), tokens: cat(a.tokens, b.tokens), kinds: cat(b.kinds, a.kinds) }
             }
-            P::OrElse(a, b) | P::WithAntiquot(a, b, _) | P::IfVerso(a, b, _) => {
+            Action::Merge(a, b) => {
                 let (a, b) = (same(self, a), same(self, b));
                 PInfo { first: a.first.merge(b.first), tokens: cat(a.tokens, b.tokens), kinds: cat(b.kinds, a.kinds) }
             }
-            P::OptionalNoAntiquot(q) => {
+            Action::Opt(q) => {
                 let i = same(self, q);
                 PInfo { first: i.first.to_optional(), ..i }
             }
-            P::ManyNoAntiquot(q) | P::Many1Unbox(q) => PInfo { first: First::Unknown, ..same(self, q) },
-            P::SepByNoAntiquot { p, sep, one, .. } => {
+            Action::UnknownOf(q) => PInfo { first: First::Unknown, ..same(self, q) },
+            Action::SepBy { p, sep, one } => {
                 let (a, b) = (same(self, p), same(self, sep));
                 PInfo { first: if one { a.first } else { First::Unknown }, tokens: cat(a.tokens, b.tokens), kinds: cat(b.kinds, a.kinds) }
             }
-            P::Error(_) | P::CheckPrec(_) | P::CheckLhsPrec(_) | P::SetLhsPrec(_) | P::CheckWsBefore(_) | P::CheckNoWsBefore(_) | P::CheckLinebreakBefore(_) | P::CheckColGe(_) | P::Skip => PInfo::eps(),
-            // `nodeInfo hygieneInfoKind epsilonInfo`.
-            P::HygieneInfoNoAntiquot(k) => PInfo::eps().node(k),
-            P::SymbolNoAntiquot(s) | P::DocCommentOpen(s) => PInfo::new(First::Tokens(vec![TokenStr::new(&s)]), vec![TokenStr::new(&s)]),
-            P::NonReservedSymbolNoAntiquot(s, include_ident) => {
-                let s = TokenStr::new(&s);
-                PInfo::new(First::Tokens(if include_ident { vec![s, "ident".into()] } else { vec![s] }), Vec::new())
-            }
-            P::UnicodeSymbolNoAntiquot(pair) => {
-                let (s, a) = *pair;
-                let (s, a) = (TokenStr::new(&s), TokenStr::new(&a));
-                PInfo::new(First::Tokens(vec![s, a]), vec![s, a])
-            }
-            P::Lit(lit) => PInfo::atomic(&lit.key),
-            P::HexnumNoAntiquot => PInfo::atomic("hexnum"),
-            P::IdentNoAntiquot | P::IdentEq(_) => PInfo::atomic("ident"),
-            P::FieldIdxFn => PInfo::atomic("fieldIdx"),
-            P::WithoutInfo(_) | P::RawIdentNoAntiquot | P::ErrorAtSavedPos(..) | P::NotFollowedBy(..) | P::CheckColEq(_) | P::CheckColGt(_) | P::CheckLineEq(_) | P::CheckNoImmediateColon | P::Eoi | P::Category(..) | P::PushNone | P::CommentBody | P::Unsupported(_) | P::TakeUntil(_) | P::TakeWhile(_) | P::Ch(..) | P::Raw(..) | P::FinishCommentBlock(..) | P::CheckStackTop(..) | P::InterpolatedStr(_) | P::ParserOfStack(..) => PInfo::unknown(),
+            Action::Ready(i) => i,
         };
         Rc::new(info)
     }
 }
 
 /// Preserve immutable parser-info sharing in the dependency cache.
+#[cfg(test)]
 mod info_cache {
     use super::*;
-    use serde::{Deserialize, Serialize};
+    use crate::env::Store;
+    use crate::parse::parsers::Parsers;
 
-    pub fn serialize<S: serde::Serializer>(infos: &FxHashMap<Pid, Rc<PInfo>>, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut ids = FxHashMap::default();
-        let mut values = Vec::new();
-        let mut entries: Vec<(Pid, u32)> = infos.iter().map(|(&pid, info)| {
-            let id = *ids.entry(Rc::as_ptr(info)).or_insert_with(|| {
-                let id = u32::try_from(values.len()).expect("parser info index");
-                values.push(&**info);
-                id
-            });
-            (pid, id)
-        }).collect();
-        entries.sort_unstable_by_key(|&(pid, _)| pid);
-        (values, entries).serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<FxHashMap<Pid, Rc<PInfo>>, D::Error> {
-        let (values, entries): (Vec<Rc<PInfo>>, Vec<(Pid, u32)>) = Deserialize::deserialize(deserializer)?;
-        let mut out = FxHashMap::with_capacity_and_hasher(entries.len(), Default::default());
-        for (pid, id) in entries {
-            let info = values.get(id as usize).cloned()
-                .ok_or_else(|| serde::de::Error::custom("parser info index out of bounds"))?;
-            out.insert(pid, info);
-        }
-        Ok(out)
-    }
-
-    #[cfg(test)]
     mod tests {
         use super::*;
 
@@ -688,16 +947,22 @@ mod info_cache {
 
         #[test]
         fn dependency_cache_retains_named_parser_info_and_recomputes_its_children() {
-            let mut graph = Graph::default();
-            let token = graph.add(P::SymbolNoAntiquot("jsx".into()));
-            let node = graph.add(P::Node(Name(7), token));
-            let parser = graph.add(P::Alias(node));
-            graph.decls.insert(Name(8), parser);
-            let expected = graph.info(parser);
-            graph.retain_decl_infos();
-            let bytes = bincode::serialize(&graph).unwrap();
-            let mut restored: Graph = bincode::deserialize(&bytes).unwrap();
-            assert!(!restored.infos.contains_key(&node));
+            let mut st = Store::empty();
+            let first_name = st.names.len();
+            let mut ps = Parsers::empty(&mut st.names);
+            let k_name = st.names.of("K");
+            let d_name = st.names.of("D");
+            let token = ps.g.add(P::SymbolNoAntiquot("jsx".into()));
+            let node = ps.g.add(P::Node(k_name, token));
+            let parser = ps.g.add(P::Alias(node));
+            ps.g.decls.insert(d_name, parser);
+            let expected = ps.g.info(parser);
+            let path = std::env::temp_dir().join(format!("leap-info-cache-retain-{}", std::process::id()));
+            let _saved = crate::parse::cache::save(&path, &st, first_name, ps);
+            let mut fresh = Store::empty();
+            let mut restored = crate::parse::cache::load(&path, &mut fresh).unwrap().g;
+            let _ = std::fs::remove_file(&path);
+            assert!(restored.flat.as_ref().unwrap().lookup_info_idx(node).is_none());
             for info in [restored.info_cached(parser), restored.info(node)] {
                 assert_eq!(info.first, expected.first);
                 assert_eq!(info.tokens, expected.tokens);
@@ -707,30 +972,48 @@ mod info_cache {
 
         #[test]
         fn wrappers_share_info_after_cache_roundtrip() {
-            let mut graph = Graph::default();
-            let token = graph.add(P::SymbolNoAntiquot("token".into()));
-            let node = graph.add(P::Node(Name(7), token));
+            let mut st = Store::empty();
+            let first_name = st.names.len();
+            let mut ps = Parsers::empty(&mut st.names);
+            let k_name = st.names.of("K");
+            let d_node = st.names.of("D.node");
+            let d_wrap = st.names.of("D.wrap");
+            let d_tok = st.names.of("D.tok");
+            let token = ps.g.add(P::SymbolNoAntiquot("token".into()));
+            let node = ps.g.add(P::Node(k_name, token));
             let mut wrapped = node;
             for _ in 0..64 {
-                wrapped = graph.add(P::WithPosition(wrapped));
-                graph.info(wrapped);
+                wrapped = ps.g.add(P::WithPosition(wrapped));
+                ps.g.info(wrapped);
             }
-            let unread = graph.add(P::Alias(wrapped));
-            let info = graph.info(node);
-            assert!(Rc::ptr_eq(&info, &graph.info(wrapped)));
+            let unread = ps.g.add(P::Alias(wrapped));
+            ps.g.decls.insert(d_node, node);
+            ps.g.decls.insert(d_wrap, wrapped);
+            ps.g.decls.insert(d_tok, token);
+            let info = ps.g.info(node);
+            assert!(Rc::ptr_eq(&info, &ps.g.info(wrapped)));
             assert_eq!(info.tokens.as_slice(), &[TokenStr::new("token")]);
-            assert_eq!(info.kinds, vec![Name(7)]);
-            let inner = graph.info(token);
+            assert_eq!(info.kinds, vec![k_name]);
+            let inner = ps.g.info(token);
             assert!(!Rc::ptr_eq(&inner, &info));
             assert!(inner.kinds.is_empty());
 
-            let bytes = bincode::serialize(&graph).unwrap();
-            let mut restored: Graph = bincode::deserialize(&bytes).unwrap();
+            let path = std::env::temp_dir().join(format!("leap-info-cache-share-{}", std::process::id()));
+            let _saved = crate::parse::cache::save(&path, &st, first_name, ps);
+            let mut fresh = Store::empty();
+            let mut restored = crate::parse::cache::load(&path, &mut fresh).unwrap().g;
+            let _ = std::fs::remove_file(&path);
+            let flat = restored.flat.as_ref().unwrap();
+            assert_eq!(flat.lookup_info_idx(node), flat.lookup_info_idx(wrapped));
             let info = restored.info_cached(node);
-            assert!(Rc::ptr_eq(&info, &restored.info_cached(wrapped)));
-            assert!(Rc::ptr_eq(&info, &restored.info(unread)));
-            assert_eq!(info.kinds, vec![Name(7)]);
-            assert_eq!(bincode::serialize(&restored.info_cached(token)).unwrap(), bincode::serialize(&inner).unwrap());
+            assert_eq!(info.kinds, vec![k_name]);
+            let unread_info = restored.info(unread);
+            assert_eq!(unread_info.kinds, vec![k_name]);
+            assert!(Rc::ptr_eq(&restored.info_cached(wrapped), &unread_info));
+            let r_inner = restored.info_cached(token);
+            assert_eq!(r_inner.first, inner.first);
+            assert_eq!(r_inner.tokens, inner.tokens);
+            assert_eq!(r_inner.kinds, inner.kinds);
         }
 
         #[test]
@@ -799,14 +1082,12 @@ pub struct Category {
 
 /// What parsing a command sees of the environment: the token table and the categories.
 #[derive(Clone)]
-#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Scope {
     pub tokens: TokenTable,
     pub cats: im::HashMap<Name, Shared<Category>>,
     /// The scoped entries of the visible modules by namespace, and the namespaces whose entries are active.
     pub scoped: im::HashMap<Name, im::Vector<Scoped>>,
     /// Uncompiled scoped entries deferred until their namespace is activated in single-module builds.
-    #[serde(skip)]
     pub deferred_scoped: im::HashMap<Name, Rc<Vec<(Rc<str>, crate::parse::state::Entry)>>>,
     pub active: FxHashSet<Name>,
     /// The syntax node kinds (`isValidSyntaxNodeKind`).
@@ -859,23 +1140,33 @@ impl Category {
     /// `addLeadingParser` and `addTrailingParser`: index the parser by its first tokens, or among those
     /// without.
     pub fn add(&mut self, decl: Name, leading: bool, p: Pid, prio: u32, first: &First) {
-        self.decls.insert(decl, p);
-        let t = &mut self.tables;
-        let (table, list) = if leading { (&mut t.leading_table, &mut t.leading_parsers) } else { (&mut t.trailing_table, &mut t.trailing_parsers) };
         match first {
             First::Tokens(tks) | First::Opt(tks) => {
-                let mut seen: Vec<&TokenStr> = Vec::new();
-                for tk in tks {
-                    if !seen.contains(&tk) {
-                        seen.push(tk);
-                        let previous = table.get(tk).map_or(&[][..], Rc::as_ref);
-                        let candidates = std::iter::once((p, prio)).chain(previous.iter().copied()).collect();
-                        table.insert(tk.clone(), candidates);
-                    }
-                }
+                self.add_flat_tokens(decl, leading, p, prio, tks.iter().map(|t| t.as_str()));
             }
-            _ => list.insert(0, (p, prio)),
+            _ => self.add_unindexed(decl, leading, p, prio),
         }
+    }
+
+    pub(super) fn add_flat_tokens<'a>(&mut self, decl: Name, leading: bool, p: Pid, prio: u32, tks: impl Iterator<Item = &'a str>) {
+        self.decls.insert(decl, p);
+        let t = &mut self.tables;
+        let table = if leading { &mut t.leading_table } else { &mut t.trailing_table };
+        let mut seen: smallvec::SmallVec<[&'a str; 4]> = smallvec::SmallVec::new();
+        for tk in tks {
+            if !seen.contains(&tk) {
+                seen.push(tk);
+                let previous = table.get(tk).map_or(&[][..], Rc::as_ref);
+                let candidates = std::iter::once((p, prio)).chain(previous.iter().copied()).collect();
+                table.insert(TokenStr::new(tk), candidates);
+            }
+        }
+    }
+
+    pub(super) fn add_unindexed(&mut self, decl: Name, leading: bool, p: Pid, prio: u32) {
+        self.decls.insert(decl, p);
+        let list = if leading { &mut self.tables.leading_parsers } else { &mut self.tables.trailing_parsers };
+        list.insert(0, (p, prio));
     }
 }
 
@@ -904,8 +1195,8 @@ impl Error {
             expected: cat(self.expected.clone(), e2.expected.clone()),
         }
     }
-    fn expected(m: &Rc<str>) -> Error {
-        Error::new("".into(), vec![m.clone()])
+    fn expected(m: &str) -> Error {
+        Error::new("".into(), vec![m.into()])
     }
 
     /// `mkErrorMessage` (`Lean/Parser/Module.lean`) of the error at `pos`, with `trailing` the trailing whitespace of
@@ -1058,7 +1349,7 @@ impl St {
     fn set_error(&mut self, e: Error) {
         self.err = Some(e);
     }
-    fn mk_error(&mut self, msg: &Rc<str>) {
+    fn mk_error(&mut self, msg: &str) {
         self.set_error(Error::expected(msg));
         self.stack.push(Stx::Missing);
     }
@@ -1160,73 +1451,73 @@ impl<'a> Engine<'a> {
 
     pub fn run(&mut self, id: Pid, c: &Ctx, s: &mut St) {
         let g = self.g;
-        match g.node(id) {
-            P::Hole(n) => panic!("parser {n:?} run while it is being defined"),
-            P::Alias(q) => self.run(*q, c, s),
-            P::AndThen(p, q) => {
-                self.run(*p, c, s);
+        match g.node_view(id) {
+            PView::Hole(n) => panic!("parser {n:?} run while it is being defined"),
+            PView::Alias(q) => self.run(q, c, s),
+            PView::AndThen(p, q) => {
+                self.run(p, c, s);
                 if !s.has_error() {
-                    self.run(*q, c, s);
+                    self.run(q, c, s);
                 }
             }
-            P::OrElse(p, q) => self.orelse(*p, *q, Antiquot::Merge, c, s),
-            P::Node(k, p) => {
+            PView::OrElse(p, q) => self.orelse(p, q, Antiquot::Merge, c, s),
+            PView::Node(k, p) => {
                 let ini = s.size();
-                self.run(*p, c, s);
-                s.mk_node(*k, ini);
+                self.run(p, c, s);
+                s.mk_node(k, ini);
             }
-            P::TrailingNodeAux(k, p) => {
+            PView::TrailingNodeAux(k, p) => {
                 let ini = s.size();
-                self.run(*p, c, s);
-                s.mk_trailing_node(*k, ini);
+                self.run(p, c, s);
+                s.mk_trailing_node(k, ini);
             }
-            P::Error(m) => s.mk_unexpected(m, true),
-            P::ErrorAtSavedPos(m, delta) => {
+            PView::Error(m) => s.mk_unexpected(m, true),
+            PView::ErrorAtSavedPos(m, delta) => {
                 if let Some(p) = c.saved_pos {
-                    let p = if *delta { self.next(p) } else { p };
+                    let p = if delta { self.next(p) } else { p };
                     s.pos = p;
                     s.mk_unexpected(m, true);
                 }
             }
-            P::CheckPrec(p) => {
-                if c.prec > *p {
+            PView::CheckPrec(p) => {
+                if c.prec > p {
                     s.mk_unexpected("unexpected token at this precedence level; consider parenthesizing the term", true);
                 }
             }
-            P::CheckLhsPrec(p) => {
-                if s.lhs_prec < *p {
+            PView::CheckLhsPrec(p) => {
+                if s.lhs_prec < p {
                     s.mk_unexpected("unexpected token at this precedence level; consider parenthesizing the term", true);
                 }
             }
-            P::SetLhsPrec(p) => {
+            PView::SetLhsPrec(p) => {
                 if !s.has_error() {
-                    s.lhs_prec = *p;
+                    s.lhs_prec = p;
                 }
             }
-            P::AddQuotDepth(d, p) => {
-                let c2 = Ctx { quot_depth: (c.quot_depth as i64 + *d as i64).max(0) as u32, ..c.clone() };
-                self.run(*p, &c2, s);
+            PView::AddQuotDepth(d, p) => {
+                let c2 = Ctx { quot_depth: (c.quot_depth as i64 + d as i64).max(0) as u32, ..c.clone() };
+                self.run(p, &c2, s);
             }
-            P::SuppressInsideQuot(p) => {
+            PView::SuppressInsideQuot(p) => {
                 if c.quot_depth == 0 {
                     let c2 = Ctx { suppress_inside_quot: true, ..c.clone() };
-                    self.run(*p, &c2, s);
+                    self.run(p, &c2, s);
                 } else {
-                    self.run(*p, c, s);
+                    self.run(p, c, s);
                 }
             }
-            P::Atomic(p) => {
+            PView::Atomic(p) => {
                 let ini = s.pos;
-                self.run(*p, c, s);
+                self.run(p, c, s);
                 if s.has_error() {
                     s.pos = ini;
                 }
             }
-            P::Recover(p, h) => {
-                self.run(*p, c, s);
+            PView::Recover(p, h) => {
+                self.run(p, c, s);
                 if let Some(msg) = s.err.take() {
                     let (pos, stack, lhs) = (s.pos, s.stack.clone(), s.lhs_prec);
-                    self.run(*h, c, s);
+                    self.run(h, c, s);
                     s.lhs_prec = lhs;
                     if s.has_error() {
                         s.pos = pos;
@@ -1238,38 +1529,38 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
-            P::OptionalNoAntiquot(p) => {
+            PView::OptionalNoAntiquot(p) => {
                 let (ini, pos) = (s.size(), s.pos);
-                self.run(*p, c, s);
+                self.run(p, c, s);
                 if s.has_error() && s.pos == pos {
                     s.restore(ini, pos);
                 }
                 s.mk_node(self.k.null, ini);
             }
-            P::Lookahead(p) => {
+            PView::Lookahead(p) => {
                 let (ini, pos) = (s.size(), s.pos);
-                self.run(*p, c, s);
+                self.run(p, c, s);
                 if !s.has_error() {
                     s.restore(ini, pos);
                 }
             }
-            P::NotFollowedBy(p, m) => {
+            PView::NotFollowedBy(p, m) => {
                 let (ini, pos) = (s.size(), s.pos);
-                self.run(*p, c, s);
+                self.run(p, c, s);
                 let failed = s.has_error();
                 s.restore(ini, pos);
                 if !failed {
                     s.mk_unexpected(&format!("unexpected {m}"), true);
                 }
             }
-            P::ManyNoAntiquot(p) => {
+            PView::ManyNoAntiquot(p) => {
                 let ini = s.size();
-                self.many_aux(*p, c, s);
+                self.many_aux(p, c, s);
                 s.mk_node(self.k.null, ini);
             }
-            P::Many1NoAntiquot(p) => self.many1(*p, c, s),
-            P::Many1Unbox(p) => {
-                self.many1(*p, c, s);
+            PView::Many1NoAntiquot(p) => self.many1(p, c, s),
+            PView::Many1Unbox(p) => {
+                self.many1(p, c, s);
                 if !s.has_error() {
                     let stx = s.back();
                     if stx.args().len() == 1 {
@@ -1278,43 +1569,38 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
-            P::SepByNoAntiquot { p, sep, trailing, one } => {
+            PView::SepByNoAntiquot { p, sep, trailing, one } => {
                 let ini = s.size();
-                self.sep_by(*p, *sep, *trailing, ini, !*one, c, s);
+                self.sep_by(p, sep, trailing, ini, !one, c, s);
             }
-            P::SymbolNoAntiquot(sym) => {
-                let sym = sym.clone();
-                let ex: Rc<str> = format!("'{sym}'").into();
-                self.satisfy_symbol(|v| **v == *sym, vec![ex], c, s);
+            PView::SymbolNoAntiquot(sym) => {
+                self.satisfy_symbol(|v| &**v == sym, || vec![format!("'{sym}'").into()], c, s);
             }
-            P::UnicodeSymbolNoAntiquot(pair) => {
-                let (sym, ascii) = (pair.0.clone(), pair.1.clone());
-                let ex: Rc<str> = format!("'{sym}', '{ascii}'").into();
-                self.satisfy_symbol(|v| **v == *sym || **v == *ascii, vec![ex], c, s);
+            PView::UnicodeSymbolNoAntiquot(sym, ascii) => {
+                self.satisfy_symbol(|v| &**v == sym || &**v == ascii, || vec![format!("'{sym}', '{ascii}'").into()], c, s);
             }
-            P::NonReservedSymbolNoAntiquot(sym, _) => {
-                let ex: Rc<str> = format!("'{sym}'").into();
-                self.token(vec![ex.clone()], c, s);
+            PView::NonReservedSymbolNoAntiquot(sym, _) => {
+                self.token_with(|| vec![format!("'{sym}'").into()], c, s);
                 if s.has_error() {
                     return;
                 }
                 match s.back() {
-                    Stx::Atom(_, v) if *v == **sym => {}
-                    Stx::Ident(info, (a, b), _, _) if self.src[a as usize..b as usize] == **sym => {
+                    Stx::Atom(_, v) if &*v == sym => {}
+                    Stx::Ident(info, (a, b), _, _) if &self.src[a as usize..b as usize] == sym => {
                         s.pop();
-                        s.stack.push(Stx::Atom(info, sym.clone()));
+                        s.stack.push(Stx::Atom(info, sym.into()));
                     }
-                    _ => s.mk_unexpected_token(vec![ex], 0),
+                    _ => s.mk_unexpected_token(vec![format!("'{sym}'").into()], 0),
                 }
             }
-            P::TokenWithAntiquot(p) => {
-                self.run(*p, c, s);
+            PView::TokenWithAntiquot(p) => {
+                self.run(p, c, s);
                 if self.get(s.pos) == '%' {
                     self.token_antiquot(c, s);
                 }
             }
-            P::Lit(lit) => self.expect_token(lit.kind, &lit.desc, c, s),
-            P::HexnumNoAntiquot => {
+            PView::Lit { kind, desc, .. } => self.expect_token(kind, desc, c, s),
+            PView::HexnumNoAntiquot => {
                 let start = s.pos;
                 let lx = Lexer::new(self.src, &c.scope.tokens);
                 match lx.hex_digits(start as usize) {
@@ -1322,9 +1608,9 @@ impl<'a> Engine<'a> {
                     Err(e) => self.lex_error(e, s),
                 }
             }
-            P::IdentNoAntiquot => {
+            PView::IdentNoAntiquot => {
                 let (ini, pos) = (s.size(), s.pos);
-                self.expect_token(self.k.ident, &"identifier".into(), c, s);
+                self.expect_token(self.k.ident, "identifier", c, s);
                 if !c.forbidden.is_empty()
                     && !s.has_error()
                     && let Stx::Ident(_, (a, b), _, _) = s.back()
@@ -1333,7 +1619,7 @@ impl<'a> Engine<'a> {
                     s.mk_error_at("forbidden token", pos, Some(ini));
                 }
             }
-            P::RawIdentNoAntiquot => {
+            PView::RawIdentNoAntiquot => {
                 let i = s.pos;
                 if self.at_end(i) {
                     s.mk_unexpected("unexpected end of input", true);
@@ -1359,22 +1645,22 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
-            P::IdentEq(id) => {
-                self.token(vec!["identifier".into()], c, s);
+            PView::IdentEq(id) => {
+                self.token_with(|| vec!["identifier".into()], c, s);
                 if s.has_error() {
                     return;
                 }
                 match s.back() {
                     Stx::Ident(_, _, v, _) => {
-                        if v != *id {
-                            let m = format!("identifier '{}'", self.rt.names().display(*id));
+                        if v != id {
+                            let m = format!("identifier '{}'", self.rt.names().display(id));
                             s.mk_unexpected_token(vec![m.into()], 0);
                         }
                     }
                     _ => s.mk_unexpected_token(vec!["identifier".into()], 0),
                 }
             }
-            P::HygieneInfoNoAntiquot(_) => {
+            PView::HygieneInfoNoAntiquot(_) => {
                 let (pos, trailing_stop) = if s.size() > 0
                     && let prev = s.back()
                     && let Some(Info::Orig { lead, pos, trail, end }) = prev.tail_info()
@@ -1388,7 +1674,7 @@ impl<'a> Engine<'a> {
                 let id = Stx::Ident(Info::Orig { lead: pos, pos, trail: trailing_stop, end: pos }, (pos, pos), Name::ANON, Vec::new());
                 s.stack.push(Stx::node(self.k.hygiene_info, vec![id]));
             }
-            P::FieldIdxFn => {
+            PView::FieldIdxFn => {
                 let (ini, pos) = (s.size(), s.pos);
                 let cur = self.get(pos);
                 if cur.is_ascii_digit() && cur != '0' {
@@ -1401,11 +1687,9 @@ impl<'a> Engine<'a> {
                     s.mk_error_at("field index", pos, Some(ini));
                 }
             }
-            P::DocCommentOpen(sym) => {
+            PView::DocCommentOpen(sym) => {
                 let start = s.pos as usize;
-                let sym = sym.clone();
-                let ex: Rc<str> = format!("'{sym}'").into();
-                self.satisfy_symbol(|v| **v == *sym, vec![ex], c, s);
+                self.satisfy_symbol(|v| &**v == sym, || vec![format!("'{sym}'").into()], c, s);
                 if !s.has_error()
                     && let Some(Stx::Atom(Info::Orig { lead, pos, end, trail }, _)) = s.stack.last_mut()
                 {
@@ -1429,7 +1713,7 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
-            P::CommentBody => {
+            PView::CommentBody => {
                 // Lean's `commentBodyFn` + `docCommentCloseFn`: text atom (with trailing space/newline
                 // before `-/`) followed by the closing `"-/"` atom (with trailing whitespace).
                 let start = s.pos as usize;
@@ -1471,29 +1755,29 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
-            P::CheckWsBefore(m) => {
+            PView::CheckWsBefore(m) => {
                 if !self.check_tail(&pick_non_none(s, self.k.null), |t, _| t.0 < t.1) {
                     s.mk_error(m);
                 }
             }
-            P::CheckNoWsBefore(m) => {
+            PView::CheckNoWsBefore(m) => {
                 if !self.check_tail(&pick_non_none(s, self.k.null), |t, _| t.0 == t.1) {
                     s.mk_error(m);
                 }
             }
-            P::CheckLinebreakBefore(m) => {
+            PView::CheckLinebreakBefore(m) => {
                 if !self.check_tail(&s.back(), |t, src| src[t.0 as usize..t.1 as usize].contains('\n')) {
                     s.mk_error(m);
                 }
             }
-            P::CheckColEq(m) | P::CheckColGe(m) | P::CheckColGt(m) | P::CheckLineEq(m) => {
+            PView::CheckColEq(m) | PView::CheckColGe(m) | PView::CheckColGt(m) | PView::CheckLineEq(m) => {
                 if let Some(saved) = c.saved_pos {
                     let (sl, sc) = self.position(saved);
                     let (l, col) = self.position(s.pos);
-                    let ok = match g.node(id) {
-                        P::CheckColEq(_) => col == sc,
-                        P::CheckColGe(_) => col >= sc,
-                        P::CheckColGt(_) => col > sc,
+                    let ok = match g.node_view(id) {
+                        PView::CheckColEq(_) => col == sc,
+                        PView::CheckColGe(_) => col >= sc,
+                        PView::CheckColGt(_) => col > sc,
                         _ => l == sl,
                     };
                     if !ok {
@@ -1501,121 +1785,120 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
-            P::CheckNoImmediateColon => {
+            PView::CheckNoImmediateColon => {
                 if self.check_tail(&s.back(), |t, _| t.0 == t.1) && !self.at_end(s.pos) && self.get(s.pos) == ':' {
                     s.mk_unexpected("unexpected ':'", true);
                 }
             }
-            P::WithPosition(p) => {
+            PView::WithPosition(p) => {
                 let c2 = Ctx { saved_pos: Some(s.pos), ..c.clone() };
-                self.run(*p, &c2, s);
+                self.run(p, &c2, s);
             }
-            P::WithPositionAfterLinebreak(p) => {
+            PView::WithPositionAfterLinebreak(p) => {
                 let prev = s.back();
                 if self.check_tail(&prev, |t, src| src[t.0 as usize..t.1 as usize].contains('\n')) {
                     let c2 = Ctx { saved_pos: Some(s.pos), ..c.clone() };
-                    self.run(*p, &c2, s);
+                    self.run(p, &c2, s);
                 } else {
-                    self.run(*p, c, s);
+                    self.run(p, c, s);
                 }
             }
-            P::WithoutPosition(p) => {
+            PView::WithoutPosition(p) => {
                 let c2 = Ctx { saved_pos: None, ..c.clone() };
-                self.run(*p, &c2, s);
+                self.run(p, &c2, s);
             }
-            P::WithForbidden(tk, p) => {
-                if c.forbidden.contains(tk) {
-                    self.run(*p, c, s);
+            PView::WithForbidden(tk, p) => {
+                if c.forbidden.iter().any(|x| &**x == tk) {
+                    self.run(p, c, s);
                 } else {
                     let mut f = (*c.forbidden).clone();
-                    f.push(tk.clone());
+                    f.push(tk.into());
                     let c2 = Ctx { forbidden: Rc::new(f), ..c.clone() };
-                    self.run(*p, &c2, s);
+                    self.run(p, &c2, s);
                 }
             }
-            P::WithoutForbidden(p) => {
+            PView::WithoutForbidden(p) => {
                 let c2 = Ctx { forbidden: Rc::new(Vec::new()), ..c.clone() };
-                self.run(*p, &c2, s);
+                self.run(p, &c2, s);
             }
-            P::Eoi => {
+            PView::Eoi => {
                 if !self.at_end(s.pos) {
-                    s.mk_error(&"expected end of file".into());
+                    s.mk_error("expected end of file");
                 }
             }
-            P::Category(cat, prec) => {
-                let c2 = Ctx { prec: *prec, ..c.clone() };
-                self.with_cache(*cat, &c2, s, |e, c, s| e.category(*cat, c, s));
+            PView::Category(cat, prec) => {
+                let c2 = Ctx { prec, ..c.clone() };
+                self.with_cache(cat, &c2, s, |e, c, s| e.category(cat, c, s));
             }
-            P::WithCache(n, p) => {
-                let p = *p;
-                self.with_cache(*n, c, s, |e, c, s| e.run(p, c, s));
+            PView::WithCache(n, p) => {
+                self.with_cache(n, c, s, |e, c, s| e.run(p, c, s));
             }
-            P::WithResetCache(p) => {
+            PView::WithResetCache(p) => {
                 let drop = std::mem::replace(&mut s.drop, 0);
                 let cache = std::mem::take(&mut s.cache);
-                self.run(*p, c, s);
+                self.run(p, c, s);
                 s.cache = cache;
                 s.drop = drop;
             }
-            P::SetExpected(ex, p) => {
-                self.run(*p, c, s);
+            PView::SetExpected(ex, p) => {
+                self.run(p, c, s);
                 if let Some(e) = &mut s.err {
-                    e.expected = ex.to_vec();
+                    e.expected = ex.to_rc_vec();
                 }
             }
-            P::PushNone => s.stack.push(Stx::node(self.k.null, Vec::new())),
-            P::WithAntiquot(a, p, b) => self.with_antiquot(*a, *p, *b, c, s),
-            P::WithoutInfo(p) => self.run(*p, c, s),
-            P::WithAntiquotSuffixSplice(k, p, suffix) => {
-                self.run(*p, c, s);
+            PView::PushNone => s.stack.push(Stx::node(self.k.null, Vec::new())),
+            PView::WithAntiquot(a, p, b) => self.with_antiquot(a, p, b, c, s),
+            PView::WithoutInfo(p) => self.run(p, c, s),
+            PView::WithAntiquotSuffixSplice(k, p, suffix) => {
+                self.run(p, c, s);
                 if !s.has_error() && self.is_antiquots(&s.back()) {
                     let (ini, pos) = (s.size(), s.pos);
-                    self.run(*suffix, c, s);
+                    self.run(suffix, c, s);
                     if s.has_error() {
                         s.restore(ini, pos);
                     } else {
-                        let kind = self.rt.names_mut().append(*k, self.k.antiquot_suffix_splice);
+                        let kind = self.rt.names_mut().append(k, self.k.antiquot_suffix_splice);
                         let n = s.size() - 2;
                         s.mk_node(kind, n);
                     }
                 }
             }
-            P::Skip | P::Pp(_) => {}
-            P::PpWrap(_, q) | P::SepByIndent { inner: q, .. } | P::LeadingNode { inner: q, .. } | P::TrailingNode { inner: q, .. } => self.run(*q, c, s),
-            P::Mk(f, _) => self.run(*f, c, s),
-            P::WithForbiddens(tks, p) => {
+            PView::Skip | PView::Pp(_) => {}
+            PView::PpWrap(_, q) | PView::SepByIndent { inner: q, .. } | PView::LeadingNode { inner: q, .. } | PView::TrailingNode { inner: q, .. } => self.run(q, c, s),
+            PView::Mk(f, _) => self.run(f, c, s),
+            PView::WithForbiddens(tks, p) => {
                 let f = if c.forbidden.is_empty() {
-                    tks.to_vec()
+                    tks.to_rc_vec()
                 } else {
                     let mut f = (*c.forbidden).clone();
                     let n = f.len();
-                    for t in tks.iter() {
-                        if !f[..n].contains(t) {
-                            f.push(t.clone());
+                    tks.for_each(|t| {
+                        if !f[..n].iter().any(|x| &**x == t) {
+                            f.push(t.into());
                         }
-                    }
+                    });
                     f
                 };
                 let c2 = Ctx { forbidden: Rc::new(f), ..c.clone() };
-                self.run(*p, &c2, s);
+                self.run(p, &c2, s);
             }
-            P::WithoutVerso(p) => {
+            PView::WithoutVerso(p) => {
                 let c2 = Ctx { verso: false, ..c.clone() };
                 let drop = std::mem::replace(&mut s.drop, 0);
                 let cache = std::mem::take(&mut s.cache);
-                self.run(*p, &c2, s);
+                self.run(p, &c2, s);
                 s.cache = cache;
                 s.drop = drop;
             }
-            P::WithSetOption(p, value) => {
-                let (name, val) = if *value {
+            PView::WithSetOption(p, value) => {
+                let (name, val) = if value {
                     let n = s.size();
-                    if n < 3 { return self.run(*p, c, s); }
+                    if n < 3 { return self.run(p, c, s); }
                     (s.stack[s.stack.len() - 3].clone(), s.back())
                 } else {
                     let top = s.back();
                     if top.node_kind().map(|k| self.rt.names().display(k).to_string()).as_deref() != Some("Lean.Parser.Command.set_option") {
-                        return self.run(*p, c, s);
+                        return self.run(p, c, s);
                     }
                     (top.args().get(1).cloned().unwrap_or(Stx::Missing), top.args().get(3).cloned().unwrap_or(Stx::Missing))
                 };
@@ -1625,68 +1908,68 @@ impl<'a> Engine<'a> {
                 let c2 = match (option.as_deref(), v) {
                     (Some("doc.verso"), Some(v)) => Ctx { verso: v, ..c.clone() },
                     (Some("doc.verso.module"), Some(v)) => Ctx { verso_module: Some(v), ..c.clone() },
-                    _ => return self.run(*p, c, s),
+                    _ => return self.run(p, c, s),
                 };
                 // `adaptUncacheableContextFn`: a cache of its own.
                 let drop = std::mem::replace(&mut s.drop, 0);
                 let cache = std::mem::take(&mut s.cache);
-                self.run(*p, &c2, s);
+                self.run(p, &c2, s);
                 s.cache = cache;
                 s.drop = drop;
             }
-            P::IfVerso(a, b, module) => {
-                let v = if *module { c.verso_module.unwrap_or(c.verso) } else { c.verso };
-                self.run(if v { *a } else { *b }, c, s);
+            PView::IfVerso(a, b, module) => {
+                let v = if module { c.verso_module.unwrap_or(c.verso) } else { c.verso };
+                self.run(if v { a } else { b }, c, s);
             }
-            P::TakeUntil(f) | P::TakeWhile(f) => {
-                let until = matches!(g.node(id), P::TakeUntil(_));
+            PView::TakeUntil(f) | PView::TakeWhile(f) => {
+                let until = matches!(g.node_view(id), PView::TakeUntil(_));
                 while !self.at_end(s.pos) {
                     let ch = self.get(s.pos);
-                    if self.pred(*f, Arg::Char(ch)) == until {
+                    if self.pred(f, Arg::Char(ch)) == until {
                         break;
                     }
                     s.pos = self.next(s.pos);
                 }
             }
-            P::Ch(ch, trailing) => {
+            PView::Ch(ch, trailing) => {
                 let start = s.pos;
                 if self.at_end(start) {
                     s.mk_unexpected("unexpected end of input", true);
-                } else if self.get(start) == *ch {
+                } else if self.get(start) == ch {
                     s.pos = self.next(start);
-                    self.raw_aux(start, *trailing, c, s);
+                    self.raw_aux(start, trailing, c, s);
                 } else {
                     s.mk_unexpected(&format!("'{ch}'"), true);
                 }
             }
-            P::Raw(p, trailing) => {
+            PView::Raw(p, trailing) => {
                 let start = s.pos;
-                self.run(*p, c, s);
+                self.run(p, c, s);
                 if !s.has_error() {
-                    self.raw_aux(start, *trailing, c, s);
+                    self.raw_aux(start, trailing, c, s);
                 }
             }
-            P::FinishCommentBlock(push_missing, nesting) => match Lexer::new(self.src, &c.scope.tokens).finish_comment_block(s.pos as usize, *nesting) {
+            PView::FinishCommentBlock(push_missing, nesting) => match Lexer::new(self.src, &c.scope.tokens).finish_comment_block(s.pos as usize, nesting) {
                 Ok(p) => s.pos = p as u32,
                 Err(e) => {
                     s.pos = e.pos as u32;
-                    s.mk_unexpected(e.msg, *push_missing);
+                    s.mk_unexpected(e.msg, push_missing);
                 }
             },
-            P::CheckStackTop(f, m) => {
+            PView::CheckStackTop(f, m) => {
                 let top = s.back();
-                if !self.pred(*f, Arg::Stx(&top)) {
+                if !self.pred(f, Arg::Stx(&top)) {
                     s.mk_unexpected(m, true);
                 }
             }
-            P::InterpolatedStr(p) => self.interpolated_str(*p, c, s),
-            P::ParserOfStack(offset, prec) => {
-                let c = &Ctx { prec: *prec, ..c.clone() };
+            PView::InterpolatedStr(p) => self.interpolated_str(p, c, s),
+            PView::ParserOfStack(offset, prec) => {
+                let c = &Ctx { prec, ..c.clone() };
                 let n = s.size();
-                if n < *offset as usize + 1 {
+                if n < offset as usize + 1 {
                     return s.mk_unexpected("failed to determine parser using syntax stack, stack is too small", true);
                 }
-                let Stx::Ident(_, _, id, pre) = s.stack[s.drop + n - *offset as usize - 1].clone() else {
+                let Stx::Ident(_, _, id, pre) = s.stack[s.drop + n - offset as usize - 1].clone() else {
                     return s.mk_unexpected("failed to determine parser using syntax stack, the specified element on the stack is not an identifier", true);
                 };
                 // `resolveParserNameCore`: a preresolved parser declaration, a category, the parser declarations the
@@ -1726,9 +2009,7 @@ impl<'a> Engine<'a> {
                             // `evalParserConst`: the parser's tokens added, in a context that does not share
                             // the parser cache.
                             let mut scope = (*c.scope).clone();
-                            for tk in self.g.info_cached(p).tokens.iter() {
-                                scope.tokens.insert(tk);
-                            }
+                            self.g.for_each_info_cached_token(p, |tk| scope.tokens.insert(tk));
                             let c2 = Ctx { scope: Rc::new(scope), ..c.clone() };
                             let drop = std::mem::replace(&mut s.drop, 0);
                             let cache = std::mem::take(&mut s.cache);
@@ -1746,19 +2027,19 @@ impl<'a> Engine<'a> {
                     s.mk_unexpected("expected parser to return exactly one syntax object", true);
                 }
             }
-            P::WithOpen(p, whole) => {
+            PView::WithOpen(p, whole) => {
                 let top = s.back();
-                let decl = if !*whole {
+                let decl = if !whole {
                     top
                 } else if top.node_kind() == Some(self.k.open) {
                     top.args().get(1).cloned().unwrap_or(Stx::Missing)
                 } else {
-                    return self.run(*p, c, s);
+                    return self.run(p, c, s);
                 };
                 let (ids, add_simple) = match decl.node_kind() {
                     Some(k) if k == self.k.open_simple => (decl.args().first().map(|a| a.args().to_vec()).unwrap_or_default(), true),
                     Some(k) if k == self.k.open_scoped => (decl.args().get(1).map(|a| a.args().to_vec()).unwrap_or_default(), false),
-                    _ => return self.run(*p, c, s),
+                    _ => return self.run(p, c, s),
                 };
                 // `withNamespaces`, in a context that does not share the parser cache.
                 let mut scope = (*c.scope).clone();
@@ -1779,11 +2060,11 @@ impl<'a> Engine<'a> {
                 let c2 = Ctx { scope: Rc::new(scope), opened: Rc::new(opened), ..c.clone() };
                 let drop = std::mem::replace(&mut s.drop, 0);
                 let cache = std::mem::take(&mut s.cache);
-                self.run(*p, &c2, s);
+                self.run(p, &c2, s);
                 s.cache = cache;
                 s.drop = drop;
             }
-            P::Lean(h, decl, _) => {
+            PView::Lean(h, decl, _) => {
                 let (g, k, src, lines, ae) = (self.g, self.k, self.src, self.lines, self.antiquot_expr);
                 let (mut unsupported, mut needed, mut needed_scoped): (FxHashMap<Name, u32>, Vec<Name>, Vec<Name>) = (FxHashMap::default(), Vec::new(), Vec::new());
                 let mut lean_error = None;
@@ -1804,7 +2085,7 @@ impl<'a> Engine<'a> {
                     needed_scoped.extend(e.needed_scoped);
                     if lean_error.is_none() { lean_error = e.lean_error; }
                 };
-                let r = self.rt.lean_run(*h, src, c, s, &mut native);
+                let r = self.rt.lean_run(h, src, c, s, &mut native);
                 for (n, k) in unsupported {
                     *self.unsupported.entry(n).or_default() += k;
                 }
@@ -1812,19 +2093,19 @@ impl<'a> Engine<'a> {
                 self.needed_scoped.extend(needed_scoped);
                 if self.lean_error.is_none() { self.lean_error = lean_error; }
                 if let Err(m) = r {
-                    *self.unsupported.entry(*decl).or_default() += 1;
-                    s.mk_unexpected(&format!("Lean parser {}: {m}", self.rt.names().display(*decl)), true);
-                    self.lean_error.get_or_insert((*decl, m));
+                    *self.unsupported.entry(decl).or_default() += 1;
+                    s.mk_unexpected(&format!("Lean parser {}: {m}", self.rt.names().display(decl)), true);
+                    self.lean_error.get_or_insert((decl, m));
                 }
             }
-            P::Unsupported(n) => {
+            PView::Unsupported(n) => {
                 // Read where Lean did not run (a builtin table): the driver reads it in Lean, then parses again.
-                if self.rt.runs_lean() && !self.g.is_lean_unreadable(n) {
-                    self.needed.push(*n);
+                if self.rt.runs_lean() && !self.g.is_lean_unreadable(&n) {
+                    self.needed.push(n);
                     return s.mk_unexpected("parser not read yet", true);
                 }
-                *self.unsupported.entry(*n).or_default() += 1;
-                let m = format!("unsupported parser {}", self.rt.names().display(*n));
+                *self.unsupported.entry(n).or_default() += 1;
+                let m = format!("unsupported parser {}", self.rt.names().display(n));
                 s.mk_unexpected(&m, true);
             }
         }
@@ -1853,14 +2134,14 @@ impl<'a> Engine<'a> {
             return;
         }
         if self.get(start) != '"' {
-            s.mk_error(&"interpolated string".into());
+            s.mk_error("interpolated string");
             return;
         }
         s.pos = self.next(start);
         loop {
             let i = s.pos;
             if self.at_end(i) {
-                s.mk_error(&"unterminated string literal".into());
+                s.mk_error("unterminated string literal");
                 s.mk_node(kind, size);
                 return;
             }
@@ -1886,7 +2167,7 @@ impl<'a> Engine<'a> {
                     s.pos = self.next(i);
                     start = i;
                 } else {
-                    s.mk_error(&"'}'".into());
+                    s.mk_error("'}'");
                     s.mk_node(kind, size);
                     return;
                 }
@@ -2046,9 +2327,9 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn satisfy_symbol(&mut self, ok: impl Fn(&Rc<str>) -> bool, ex: Vec<Rc<str>>, c: &Ctx, s: &mut St) {
+    fn satisfy_symbol(&mut self, ok: impl Fn(&Rc<str>) -> bool, ex: impl Fn() -> Vec<Rc<str>>, c: &Ctx, s: &mut St) {
         let ini = s.pos;
-        self.token(ex.clone(), c, s);
+        self.token_with(&ex, c, s);
         if s.has_error() {
             return;
         }
@@ -2057,13 +2338,13 @@ impl<'a> Engine<'a> {
         {
             return;
         }
-        s.mk_unexpected_token(ex, ini);
+        s.mk_unexpected_token(ex(), ini);
     }
 
-    fn expect_token(&mut self, k: Name, desc: &Rc<str>, c: &Ctx, s: &mut St) {
-        self.token(vec![desc.clone()], c, s);
+    fn expect_token(&mut self, k: Name, desc: &str, c: &Ctx, s: &mut St) {
+        self.token_with(|| vec![desc.into()], c, s);
         if !s.has_error() && !self.is_of_kind(&s.back(), k) {
-            s.mk_unexpected_token(vec![desc.clone()], 0);
+            s.mk_unexpected_token(vec![desc.into()], 0);
         }
     }
 
@@ -2086,14 +2367,14 @@ impl<'a> Engine<'a> {
         let steps: [&dyn Fn(&mut Self, &Ctx, &mut St); 5] = [
             &|e, _, s| {
                 if !e.check_tail(&pick_non_none(s, e.k.null), |t, _| t.0 == t.1) {
-                    s.mk_error(&"".into());
+                    s.mk_error("");
                 }
             },
-            &|e, c, s| e.satisfy_symbol(|v| &**v == "%", vec!["'%'".into()], c, s),
-            &|e, c, s| e.satisfy_symbol(|v| &**v == "$", vec!["'$'".into()], c, s),
+            &|e, c, s| e.satisfy_symbol(|v| &**v == "%", || vec!["'%'".into()], c, s),
+            &|e, c, s| e.satisfy_symbol(|v| &**v == "$", || vec!["'$'".into()], c, s),
             &|e, _, s| {
                 if !e.check_tail(&pick_non_none(s, e.k.null), |t, _| t.0 == t.1) {
-                    s.mk_error(&"".into());
+                    s.mk_error("");
                 }
             },
             &|e, c, s| e.run(e.antiquot_expr, c, s),
@@ -2263,14 +2544,14 @@ impl<'a> Engine<'a> {
             s.shrink(start);
             s.stack.push(Stx::Missing);
         } else {
-            s.mk_error(&"longestMatch parsers must generate exactly one Syntax node".into());
+            s.mk_error("longestMatch parsers must generate exactly one Syntax node");
         }
     }
 
     /// `longestMatchFn`.
     fn longest_match(&mut self, left: Option<Stx>, ps: &[(Pid, u32)], c: &Ctx, s: &mut St) {
         match ps {
-            [] => s.mk_error(&"longestMatch: empty list".into()),
+            [] => s.mk_error("longestMatch: empty list"),
             [(p, _)] => self.run_longest(&left, s.lhs_prec, *p, c, s),
             [(p, prio), rest @ ..] => {
                 let (start, start_lhs, start_pos) = (s.size(), s.lhs_prec, s.pos);
@@ -2319,9 +2600,13 @@ impl<'a> Engine<'a> {
 
     /// `tokenFn`.
     pub fn token(&mut self, expected: Vec<Rc<str>>, c: &Ctx, s: &mut St) {
+        self.token_with(|| expected, c, s);
+    }
+
+    fn token_with(&mut self, expected: impl FnOnce() -> Vec<Rc<str>>, c: &Ctx, s: &mut St) {
         let i = s.pos;
         if self.at_end(i) {
-            s.set_error(Error::new("unexpected end of input".into(), expected));
+            s.set_error(Error::new("unexpected end of input".into(), expected()));
             s.stack.push(Stx::Missing);
             return;
         }

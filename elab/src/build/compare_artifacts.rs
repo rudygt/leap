@@ -66,8 +66,8 @@ pub(crate) fn compare(set_dir: &Path, status: &Path, export: &Path, records: &Pa
         let parse = crate::parse::state::Export::load(parser.to_str().expect("parser export path"), &mut meta.st.names);
         let stock_parsers: Vec<Value> = indices.iter().map(|&k| {
             let name = set.modules[k].header.module.as_str();
-            equiv::parser_entries(&meta.st.names,
-                parse.modules.get(name).unwrap_or_else(|| panic!("{name}: missing from stock parser export")))
+            let m = parse.materialize_module(name).unwrap_or_else(|| panic!("{name}: missing from stock parser export"));
+            equiv::parser_entries(&meta.st.names, &m)
         }).collect();
         drop(parse);
         // Base modules supply their recorded pairs. Each workspace module supplies pairs from this comparison.
