@@ -1,15 +1,13 @@
 //! An elaborated declaration transported back to the command thread.
 #![forbid(unsafe_code)]
 use super::Elab;
-use super::decl::{DeclKind, Elaborated, PreDefGroup, PreDefRealization};
-use crate::branch_terms::{BranchSyntax, BranchTerms, TermRoots};
+use super::decl::Elaborated;
+use crate::branch_terms::{BranchTerms, TermRoots};
 use crate::core::Core;
-use crate::env::{Block, Hints, Store};
+use crate::env::{Block, Store};
 use crate::modules::Exported;
 use crate::name::Name;
-use crate::record::{Record, RecordLayer};
-use crate::syntax::Syntax;
-use std::rc::Rc;
+use crate::record::Record;
 
 /// The native realization memo a proof reads at its signature. Names and records are rebuilt in the worker store;
 /// no command-thread name index or `Rc` allocation crosses the thread boundary. Held realizations and owner-indexed
@@ -183,34 +181,26 @@ enum BranchBlock {
     Mutual(Vec<u32>),
 }
 
-enum BranchRealization {
-    SaveOptions(u32),
-    Enable(u32),
-}
-
-struct BranchGroup {
-    members: Vec<(u32, Vec<BranchSyntax>)>,
-    docs: Vec<(u32, BranchSyntax, BranchSyntax)>,
-    realizations: Vec<BranchRealization>,
-    recursive: bool,
-    packed: Option<u32>,
-    from_unary: bool,
-    compile_end: usize,
-}
-
-/// The declaration and its pre-definition groups, with no worker-local handles or `Rc` nodes.
-pub(super) struct BranchElaborated {
+/// The command thread owns the signature, attributes and declaration group.
+/// Only the proof term and its position among the auxiliaries come back.
+pub(super) struct BranchTheorem {
     terms: BranchTerms,
-    all: BranchBlock,
-    lparam_count: usize,
-    kind: DeclKind,
     aux_before: usize,
-    hints: Option<Hints>,
-    exported: Exported,
-    groups: Vec<BranchGroup>,
 }
 
-/// Published constants and extension records that a worker applies in module order.
+impl BranchTheorem {
+    pub(super) fn capture(result: Elaborated, st: &Store) -> Self {
+        let terms = BranchTerms::capture(st, &TermRoots {
+            names: Vec::new(), levels: Vec::new(), exprs: vec![result.value],
+        });
+        Self { terms, aux_before: result.aux_before }
+    }
+
+    pub(super) fn replay(self, st: &mut Store) -> (crate::expr::Expr, usize) {
+        (self.terms.replay(st).exprs[0], self.aux_before)
+    }
+}
+
 struct BranchWfEqn {
     key: u32,
     lparams: Vec<u32>,
@@ -237,431 +227,10 @@ struct BranchStructuralEqn {
     module: u32,
 }
 
-pub(super) struct BranchModuleDelta {
-    constants: Vec<u8>,
-    module_count: usize,
-    exports: Vec<Exported>,
-    records: Vec<(RecordLayer, serde_json::Value)>,
-    native_lists: BranchNativeLists,
-    recursion: serde_json::Value,
-    eqn_terms: BranchTerms,
-    wf_eqns: Vec<BranchWfEqn>,
-    structural_eqns: Vec<BranchStructuralEqn>,
-}
-
-/// Module-local entries that Lean extension records do not reconstruct in the native elaborator.
-pub(super) struct BranchNativeLists {
-    terms: BranchTerms,
-    matcher_kinds: Vec<BranchMatcherKind>,
-    aux_flags: Vec<(bool, bool)>,
-    eqn_owners: usize,
-}
-
 enum BranchMatcherKind {
     Matcher(bool),
     SparseCasesOn(bool),
     Replay,
-}
-
-impl BranchNativeLists {
-    fn capture(st: &Store, matchers: &[super::matcher::ModuleMatcher], aux: &[super::AuxLemma],
-        eqn_thm_owner: &im::HashMap<Name, Name>) -> Self {
-        use super::matcher::ModuleMatcherKind;
-        let roots = TermRoots {
-            names: matchers.iter().map(|entry| entry.name)
-                .chain(aux.iter().map(|entry| entry.name))
-                .chain(eqn_thm_owner.iter().flat_map(|(&theorem, &owner)| [theorem, owner])).collect(),
-            levels: Vec::new(),
-            exprs: matchers.iter().filter_map(|entry| match entry.kind {
-                ModuleMatcherKind::Matcher(key, _) => Some(key),
-                ModuleMatcherKind::SparseCasesOn { .. } | ModuleMatcherKind::Replay => None,
-            }).chain(aux.iter().map(|entry| entry.ty)).collect(),
-        };
-        Self {
-            terms: BranchTerms::capture(st, &roots),
-            matcher_kinds: matchers.iter().map(|entry| match entry.kind {
-                ModuleMatcherKind::Matcher(_, compile) => BranchMatcherKind::Matcher(compile),
-                ModuleMatcherKind::SparseCasesOn { private } => BranchMatcherKind::SparseCasesOn(private),
-                ModuleMatcherKind::Replay => BranchMatcherKind::Replay,
-            }).collect(),
-            aux_flags: aux.iter().map(|entry| (entry.private, entry.defeq)).collect(),
-            eqn_owners: eqn_thm_owner.len(),
-        }
-    }
-
-    fn install(self, e: &mut Elab<crate::meta::Meta>) {
-        use super::matcher::ModuleMatcherKind;
-        assert!(e.module_matchers.is_empty() && e.module_aux_lemmas.is_empty(), "proof worker needs fresh module lists");
-        let roots = self.terms.replay(&mut e.m.st);
-        let mut names = roots.names.into_iter();
-        let mut keys = roots.exprs.into_iter();
-        for kind in self.matcher_kinds {
-            let kind = match kind {
-                BranchMatcherKind::Matcher(compile) => ModuleMatcherKind::Matcher(keys.next().expect("matcher key"), compile),
-                BranchMatcherKind::SparseCasesOn(private) => ModuleMatcherKind::SparseCasesOn { private },
-                BranchMatcherKind::Replay => ModuleMatcherKind::Replay,
-            };
-            e.module_matchers.push(super::matcher::ModuleMatcher {
-                name: names.next().expect("matcher name"),
-                kind,
-            });
-        }
-        for (private, defeq) in self.aux_flags {
-            e.module_aux_lemmas.push(super::AuxLemma {
-                name: names.next().expect("auxiliary lemma name"),
-                ty: keys.next().expect("auxiliary lemma type"),
-                private, defeq,
-            });
-        }
-        assert!(e.eqn_thm_owner.is_empty(), "proof worker needs fresh equation owners");
-        for _ in 0..self.eqn_owners {
-            let theorem = names.next().expect("equation theorem name");
-            let owner = names.next().expect("equation owner name");
-            e.eqn_thm_owner.insert(theorem, owner);
-        }
-        assert!(names.next().is_none() && keys.next().is_none(), "module list packet has no unused roots");
-    }
-}
-
-impl BranchModuleDelta {
-    /// Freeze the module additions visible at the signature of an asynchronous proof.
-    pub(super) fn at_signature(e: &Elab<crate::meta::Meta>) -> Self {
-        let m = &e.m;
-        let modules = m.modules.as_ref().expect("proof branch outside a module");
-        let current = modules.current.expect("proof branch outside a module");
-        let constants = modules.constants(current)
-            .filter(|&i| i >= m.env().imported_len() && i < m.env().len())
-            .filter_map(|i| {
-                let c = m.env().at(m.st_ref(), i);
-                (m.branch_installation(c.name) == Some(i as u32) && m.sees_name_in_view(c.name))
-                    .then(|| (c.clone(), modules.exported_form(current, i).expect("module constant export")))
-            })
-            .collect::<Vec<_>>();
-        let records = e.module_records.iter()
-            .map(|record| (crate::record::MODULE_LAYER, record.clone()))
-            .chain(header_records(e))
-            .collect::<Vec<_>>();
-        let aux = m.aux.entries().map(|(c, export)| (c.clone(), export)).collect::<Vec<_>>();
-        let mut delta = Self::capture_with_aux(&m.st, &constants, &aux, &records,
-            &e.module_matchers, &e.module_aux_lemmas, &e.eqn_thm_owner);
-        delta.recursion = e.recursion_json_indices(modules.constants(current));
-        let mut eqn_roots = TermRoots { names: Vec::new(), levels: Vec::new(), exprs: Vec::new() };
-        let mut add_name = |n: Name| { let i = eqn_roots.names.len() as u32; eqn_roots.names.push(n); i };
-        let mut add_expr = |x: crate::expr::Expr| { let i = eqn_roots.exprs.len() as u32; eqn_roots.exprs.push(x); i };
-        let mut wf_eqns = Vec::new();
-        for (&k, info) in m.env().wf.iter() {
-            if info.module == current {
-                wf_eqns.push(BranchWfEqn {
-                    key: add_name(k),
-                    lparams: info.lparams.iter().copied().map(&mut add_name).collect(),
-                    ty: add_expr(info.ty),
-                    value: add_expr(info.value),
-                    decl_names: info.decl_names.iter().copied().map(&mut add_name).collect(),
-                    non_rec: add_name(info.non_rec),
-                    num_fixed: info.num_fixed,
-                    perms: info.perms.clone(),
-                    rev_deps: info.rev_deps.clone(),
-                    module: info.module,
-                });
-            }
-        }
-        let mut structural_eqns = Vec::new();
-        for (&k, info) in m.env().structural.iter() {
-            if info.module == current {
-                structural_eqns.push(BranchStructuralEqn {
-                    key: add_name(k),
-                    lparams: info.lparams.iter().copied().map(&mut add_name).collect(),
-                    ty: add_expr(info.ty),
-                    value: add_expr(info.value),
-                    decl_names: info.decl_names.iter().copied().map(&mut add_name).collect(),
-                    rec_arg_pos: info.rec_arg_pos,
-                    num_fixed: info.num_fixed,
-                    perms: info.perms.clone(),
-                    rev_deps: info.rev_deps.clone(),
-                    module: info.module,
-                });
-            }
-        }
-        delta.eqn_terms = BranchTerms::capture(&m.st, &eqn_roots);
-        delta.wf_eqns = wf_eqns;
-        delta.structural_eqns = structural_eqns;
-        delta
-    }
-
-    /// Install the selected module additions in a worker opened on the same imported snapshot.
-    pub(super) fn install(mut self, e: &mut Elab<crate::meta::Meta>) -> Result<(), String> {
-        let cur_consts = e.m.modules.as_ref().and_then(|md| md.current.map(|c| md.constants(c).count())).unwrap_or(0);
-        assert_eq!(cur_consts, 0, "proof worker needs a fresh module view");
-        assert!(e.m.aux.is_empty() && e.module_records.is_empty(), "proof worker needs a fresh declaration view");
-        let module_count = self.module_count;
-        let eqn_terms = std::mem::replace(&mut self.eqn_terms, BranchTerms::capture(&e.m.st, &TermRoots { names: Vec::new(), levels: Vec::new(), exprs: Vec::new() }));
-        let wf_eqns = std::mem::take(&mut self.wf_eqns);
-        let structural_eqns = std::mem::take(&mut self.structural_eqns);
-        let (constants, records, native_lists, recursion) = self.replay(&mut e.m.st)?;
-        for (i, (constant, export)) in constants.into_iter().enumerate() {
-            if i < module_count {
-                e.m.add_const(constant, export);
-            } else {
-                e.m.aux.push(constant, export);
-            }
-        }
-        if !wf_eqns.is_empty() || !structural_eqns.is_empty() {
-            let eq = eqn_terms.replay(&mut e.m.st);
-            let nm = |i: u32| eq.names[i as usize];
-            let ex = |i: u32| eq.exprs[i as usize];
-            if !wf_eqns.is_empty() {
-                let wf = &mut *e.m.env.wf;
-                for w in wf_eqns {
-                    wf.insert(nm(w.key), crate::env::WfEqnInfo {
-                        lparams: w.lparams.into_iter().map(nm).collect(),
-                        ty: ex(w.ty),
-                        value: ex(w.value),
-                        decl_names: w.decl_names.into_iter().map(nm).collect(),
-                        non_rec: nm(w.non_rec),
-                        num_fixed: w.num_fixed,
-                        perms: w.perms,
-                        rev_deps: w.rev_deps,
-                        module: w.module,
-                    });
-                }
-            }
-            if !structural_eqns.is_empty() {
-                let st_map = &mut *e.m.env.structural;
-                for s_eq in structural_eqns {
-                    st_map.insert(nm(s_eq.key), crate::env::StructuralEqnInfo {
-                        lparams: s_eq.lparams.into_iter().map(nm).collect(),
-                        ty: ex(s_eq.ty),
-                        value: ex(s_eq.value),
-                        decl_names: s_eq.decl_names.into_iter().map(nm).collect(),
-                        rec_arg_pos: s_eq.rec_arg_pos,
-                        num_fixed: s_eq.num_fixed,
-                        perms: s_eq.perms,
-                        rev_deps: s_eq.rev_deps,
-                        module: s_eq.module,
-                    });
-                }
-            }
-        }
-        // The worker starts at this environment. Its preceding layers cannot be selected by the proof, so their
-        // visible records form its module baseline; the proof's own records take fresh layers after this point.
-        for (_, record) in records {
-            if matches!(record, Record::GrindEmatch { .. } | Record::Simproc { .. }) {
-                e.m.add_held_entry(&record);
-            } else {
-                e.m.add_entry(&record);
-            }
-            e.module_records.push(record);
-        }
-        native_lists.install(e);
-        e.restore_recursion(&recursion);
-        Ok(())
-    }
-
-    pub(super) fn capture(
-        st: &Store,
-        constants: &[(crate::env::Const, Exported)],
-        records: &[(RecordLayer, Record)],
-    ) -> Self {
-        Self::capture_with_aux(st, constants, &[], records, &[], &[], &im::HashMap::new())
-    }
-
-    fn capture_with_aux(
-        st: &Store,
-        constants: &[(crate::env::Const, Exported)],
-        aux: &[(crate::env::Const, Exported)],
-        records: &[(RecordLayer, Record)],
-        matchers: &[super::matcher::ModuleMatcher],
-        aux_lemmas: &[super::AuxLemma],
-        eqn_thm_owner: &im::HashMap<Name, Name>,
-    ) -> Self {
-        let wire = crate::build::write::Writer::transport(
-            st,
-            &constants.iter().chain(aux).map(|(c, _)| c).collect::<Vec<_>>(),
-        );
-        Self {
-            constants: wire,
-            module_count: constants.len(),
-            exports: constants.iter().chain(aux).map(|(_, export)| *export).collect(),
-            records: records
-                .iter()
-                .map(|(layer, record)| (*layer, record.to_json(&st.names)))
-                .collect(),
-            native_lists: BranchNativeLists::capture(st, matchers, aux_lemmas, eqn_thm_owner),
-            recursion: serde_json::Value::Array(Vec::new()),
-            eqn_terms: BranchTerms::capture(st, &TermRoots { names: Vec::new(), levels: Vec::new(), exprs: Vec::new() }),
-            wf_eqns: Vec::new(),
-            structural_eqns: Vec::new(),
-        }
-    }
-
-    pub(super) fn replay(
-        self,
-        st: &mut Store,
-    ) -> Result<
-        (
-            Vec<(crate::env::Const, Exported)>,
-            Vec<(RecordLayer, Record)>,
-            BranchNativeLists,
-            serde_json::Value,
-        ),
-        String,
-    > {
-        let current = std::mem::replace(st, Store::empty());
-        let (next, constants) = crate::ingest::read_module(current, &self.constants);
-        *st = next;
-        assert_eq!(
-            constants.len(),
-            self.exports.len(),
-            "module delta's constant exports"
-        );
-        let constants = constants.into_iter().zip(self.exports).collect();
-        let records = self
-            .records
-            .into_iter()
-            .map(|(layer, value)| {
-                Record::from_value(&mut st.names, &value).map(|record| (layer, record))
-            })
-            .collect::<Result<_, _>>()?;
-        Ok((constants, records, self.native_lists, self.recursion))
-    }
-}
-
-impl BranchElaborated {
-    pub(super) fn capture(result: Elaborated, st: &Store, source: &std::sync::Arc<str>) -> Self {
-        let Elaborated {
-            all,
-            lparams,
-            ty,
-            value,
-            kind,
-            aux_before,
-            hints,
-            exported,
-            groups,
-        } = result;
-        let mut roots = TermRoots {
-            names: lparams,
-            levels: Vec::new(),
-            exprs: vec![ty, value],
-        };
-        let lparam_count = roots.names.len();
-        let mut name = |n: Name| {
-            let index = roots.names.len() as u32;
-            roots.names.push(n);
-            index
-        };
-        let all = match all {
-            Block::Alone => BranchBlock::Alone,
-            Block::Mutual(members) => {
-                BranchBlock::Mutual(members.into_iter().map(&mut name).collect())
-            }
-        };
-        let syntax = |s: &Syntax| BranchSyntax::capture(s, st, source);
-        let groups = groups
-            .into_iter()
-            .map(|group| BranchGroup {
-                members: group
-                    .members
-                    .into_iter()
-                    .map(|(n, syntaxes)| (name(n), syntaxes.iter().map(syntax).collect()))
-                    .collect(),
-                docs: group
-                    .docs
-                    .into_iter()
-                    .map(|(n, doc, binders)| (name(n), syntax(&doc), syntax(&binders)))
-                    .collect(),
-                realizations: group
-                    .realizations
-                    .into_iter()
-                    .map(|entry| match entry {
-                        PreDefRealization::SaveOptions(n) => {
-                            BranchRealization::SaveOptions(name(n))
-                        }
-                        PreDefRealization::Enable(n) => BranchRealization::Enable(name(n)),
-                    })
-                    .collect(),
-                recursive: group.recursive,
-                packed: group.packed.map(&mut name),
-                from_unary: group.from_unary,
-                compile_end: group.compile_end,
-            })
-            .collect();
-        let terms = BranchTerms::capture(st, &roots);
-        Self {
-            terms,
-            all,
-            lparam_count,
-            kind,
-            aux_before,
-            hints,
-            exported,
-            groups,
-        }
-    }
-
-    pub(super) fn replay(self, st: &mut Store) -> Elaborated {
-        let roots = self.terms.replay(st);
-        let names = roots.names;
-        let mut exprs = roots.exprs.into_iter();
-        let ty = exprs.next().expect("proof type");
-        let value = exprs.next().expect("proof value");
-        let all = match self.all {
-            BranchBlock::Alone => Block::Alone,
-            BranchBlock::Mutual(members) => {
-                Block::Mutual(members.into_iter().map(|i| names[i as usize]).collect())
-            }
-        };
-        let groups = self
-            .groups
-            .into_iter()
-            .map(|group| PreDefGroup {
-                members: group
-                    .members
-                    .into_iter()
-                    .map(|(n, syntaxes)| {
-                        (
-                            names[n as usize],
-                            syntaxes.into_iter().map(|s| s.replay(st)).collect(),
-                        )
-                    })
-                    .collect(),
-                docs: group
-                    .docs
-                    .into_iter()
-                    .map(|(n, doc, binders)| {
-                        (names[n as usize], doc.replay(st), binders.replay(st))
-                    })
-                    .collect(),
-                realizations: group
-                    .realizations
-                    .into_iter()
-                    .map(|entry| match entry {
-                        BranchRealization::SaveOptions(n) => {
-                            PreDefRealization::SaveOptions(names[n as usize])
-                        }
-                        BranchRealization::Enable(n) => {
-                            PreDefRealization::Enable(names[n as usize])
-                        }
-                    })
-                    .collect(),
-                recursive: group.recursive,
-                packed: group.packed.map(|i| names[i as usize]),
-                from_unary: group.from_unary,
-                compile_end: group.compile_end,
-            })
-            .collect();
-        Elaborated {
-            all,
-            lparams: names[..self.lparam_count].to_vec(),
-            ty,
-            value,
-            kind: self.kind,
-            aux_before: self.aux_before,
-            hints: self.hints,
-            exported: self.exported,
-            groups,
-        }
-    }
 }
 
 /// Command-thread watermarks for O(delta) permanent module step capture.
@@ -772,7 +341,7 @@ impl BranchConsts {
         let mut roots = TermRoots { names: Vec::new(), levels: Vec::new(), exprs: Vec::new() };
         let mut add_name = |n: Name| { let i = roots.names.len() as u32; roots.names.push(n); i };
         let mut add_expr = |e: crate::expr::Expr| { let i = roots.exprs.len() as u32; roots.exprs.push(e); i };
-        let mut add_block = |b: &crate::env::Block, add_n: &mut dyn FnMut(Name) -> u32| match b {
+        let add_block = |b: &crate::env::Block, add_n: &mut dyn FnMut(Name) -> u32| match b {
             crate::env::Block::Alone => BranchConstBlock::Alone,
             crate::env::Block::Mutual(ns) => BranchConstBlock::Mutual(ns.iter().copied().map(add_n).collect()),
         };
@@ -1356,14 +925,6 @@ impl BranchAuxDecl {
             self.in_branch_decls,
             self.in_branch_realized,
         )
-    }
-}
-
-impl BranchElaborated {
-    /// Replay the theorem's proof value and `aux_before` index into the command thread's store.
-    pub(super) fn replay_thm_value(self, st: &mut Store) -> (crate::expr::Expr, usize) {
-        let roots = self.terms.replay(st);
-        (roots.exprs[1], self.aux_before)
     }
 }
 

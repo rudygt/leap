@@ -52,6 +52,7 @@ impl BranchLeanGraph {
     #[cfg(test)]
     pub(super) fn reuses(&self, o: Ref<'_>) -> bool { self.shared_roots.contains(&o.addr()) }
 
+    #[cfg(test)]
     pub(super) fn capture<C: Core>(rt: &mut Rt<MetaHost<C>>, roots: &[Ref<'_>]) -> Result<Self, String> {
         super::env::with_proof_objects(rt, |rt, objects| Self::capture_indexed(rt, objects, roots, None, None, None))
     }

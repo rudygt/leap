@@ -169,10 +169,6 @@ impl BranchExtensionScope {
         self.ops.is_empty()
     }
 
-    pub(super) fn replay(self, st: &mut Store) -> Vec<ScopeOp> {
-        self.replay_ref(st)
-    }
-
     pub(super) fn replay_ref(&self, st: &mut Store) -> Vec<ScopeOp> {
         if self.ops.is_empty() {
             return Vec::new();
@@ -731,7 +727,7 @@ mod tests {
             ScopeOp::Pop,
         ];
         let packet = BranchExtensionScope::capture(&source_meta.st, &ops);
-        let replayed = packet.replay(&mut worker_meta.st);
+        let replayed = packet.replay_ref(&mut worker_meta.st);
         assert!(
             matches!(replayed.as_slice(), [ScopeOp::Push, ScopeOp::Activate(n), ScopeOp::DelimitsLocal(2), ScopeOp::Pop]
             if worker_meta.st.names.display(*n) == "Std.Data")

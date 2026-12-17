@@ -50,7 +50,7 @@ pub(super) mod traces;
 pub(crate) use traces::finish_profile;
 pub(super) use options::SavedOptions;
 pub(in crate::elab) use options::BranchScopeOptions;
-pub(in crate::elab) use env::{BranchExtensionStates, BranchExtensionStateTracker, BranchExtensionStatesDelta, capture_proof_scope, install_proof_scope, capture_proof_scope_from, install_proof_scope_ref};
+pub(in crate::elab) use env::{BranchExtensionStateTracker, BranchExtensionStatesDelta, capture_proof_scope_from, install_proof_scope_ref};
 
 pub(crate) use messages::StructuredMessage;
 mod registry;
@@ -66,8 +66,7 @@ pub mod parser;
 mod phm;
 mod proof_runtime;
 mod proof_graph;
-pub(crate) use proof_runtime::ProofRuntime;
-pub(in crate::elab) use lend::WorkerRuntimeLifetime;
+pub(in crate::elab) use proof_runtime::ProofRuntime;
 pub(in crate::elab) use info::BranchInfoTrees;
 pub(in crate::elab) use proof_graph::PureNodeCache;
 mod postponed;
@@ -5815,7 +5814,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// Convert proof-worker info trees into a `Send` `BranchInfoTrees` packet.
-    pub(crate) fn lean_meta_capture_proof_info(
+    pub(in crate::elab) fn lean_meta_capture_proof_info(
         &mut self,
         header_fvar_limit: u32,
         cmd_info_epoch: u64,
@@ -5914,7 +5913,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// Convert the main thread's command info trees and capture them as `BranchInfoTrees` for an async linter worker.
-    pub(crate) fn lean_meta_capture_command_info(
+    pub(in crate::elab) fn lean_meta_capture_command_info(
         &mut self,
         verifier: &mut Option<lean_rt::containers::SendVerifier>,
         pure_cache: &mut proof_graph::PureNodeCache,
@@ -5969,7 +5968,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// Replay a worker's `BranchInfoTrees` onto the command thread as `Tree::Lean` nodes.
-    pub(crate) fn lean_meta_replay_branch_info(
+    pub(in crate::elab) fn lean_meta_replay_branch_info(
         &mut self,
         trees: &info::BranchInfoTrees,
     ) -> Result<Vec<crate::elab::info_tree::LeanTree>, String> {

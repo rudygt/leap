@@ -1744,6 +1744,7 @@ fn sync_const_gen<C: Core>(rt: &mut Rt<H<C>>, env: State) -> State {
 
 /// The module's changed extension roots and the two version overlays visible at a proof signature.
 /// Records and scope operations are installed before this packet, so a carried state replaces their replayed value.
+#[cfg(test)]
 pub(in crate::elab) struct BranchExtensionStates {
     local_decls: lean_rt::interp::LocalDecls,
     graph: super::proof_graph::BranchLeanGraph,
@@ -1773,6 +1774,7 @@ pub(super) fn with_proof_objects<C: Core, T>(rt: &mut Rt<H<C>>,
     result
 }
 
+#[cfg(test)]
 impl BranchExtensionStates {
     pub(in crate::elab) fn capture<C: Core>(rt: &mut Rt<H<C>>) -> Result<Self, String> {
         let tr = |Trap(message)| message;
@@ -9075,16 +9077,6 @@ pub fn carry<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, idxs: &[usize]) -> R<()> 
 /// (`in`) make it: each extension's state takes it when it is next read ([`scope_catch_up`]).
 pub fn scope_op<C: Core>(rt: &mut Rt<H<C>>, op: ScopeOp) {
     rt.host.exts.scope_log.push(op);
-}
-
-pub(in crate::elab) fn capture_proof_scope<C: Core>(rt: &mut Rt<H<C>>) -> crate::elab::branch_scope::BranchExtensionScope {
-    let ops = rt.host.exts.scope_log.clone();
-    crate::elab::branch_scope::BranchExtensionScope::capture(rt.elab().m.st_ref(), &ops)
-}
-
-pub(in crate::elab) fn install_proof_scope<C: Core>(rt: &mut Rt<H<C>>, packet: crate::elab::branch_scope::BranchExtensionScope) {
-    let ops = packet.replay(rt.elab().m.st());
-    for op in ops { scope_op(rt, op); }
 }
 
 pub(in crate::elab) fn capture_proof_scope_from<C: Core>(

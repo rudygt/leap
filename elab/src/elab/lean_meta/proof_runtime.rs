@@ -8,7 +8,7 @@ use lean_rt::interp::{InitializedConstants, SharedImports, SharedLocalRegistry, 
 use rustc_hash::FxHashMap;
 
 #[derive(Clone)]
-pub(crate) struct ProofRuntime {
+pub(in crate::elab) struct ProofRuntime {
     path: std::sync::Arc<str>,
     images: Images,
     expected_extensions: std::sync::Arc<FxHashMap<usize, String>>,
@@ -65,7 +65,7 @@ impl ProofRuntime {
     }
 
     /// Install one runtime on the proof thread before constructing its elaborator.
-    pub(crate) fn install(self) -> Result<lend::WorkerRuntimeLifetime, String> {
+    pub(in crate::elab) fn install(self) -> Result<lend::WorkerRuntimeLifetime, String> {
         env::mark_proof_worker_thread();
         IMPORTS.with(|value| value.replace(self.imports.as_deref().map(|s| s.to_vec())));
         DEPENDENCY_IMAGES.with(|images| *images.borrow_mut() = (*self.dependency_images).clone());

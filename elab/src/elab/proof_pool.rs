@@ -1,7 +1,7 @@
 //! Production parallel proof worker pool for intra-module async theorem proofs and stateless frontend linters.
 #![forbid(unsafe_code)]
 use super::Elab;
-use super::branch_result::{BranchAuxDecl, BranchElaborated, BranchTransientHeader};
+use super::branch_result::{BranchAuxDecl, BranchTheorem, BranchTransientHeader};
 use super::branch_scope::BranchNativeScope;
 use super::decl::{AsyncProofCommit, DeclBodyInputs, DeclKind, Elaborated, PreDefGroup, PreDefRealization};
 use super::info_tree::{Context, Info, Tree};
@@ -35,7 +35,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 
 struct ProofCommitPacket {
-    result: Result<BranchElaborated, String>,
+    result: Result<BranchTheorem, String>,
     aux_decls: Vec<BranchAuxDecl>,
     realized_consts: Option<(Vec<u8>, Vec<Exported>)>,
     realization_effects: Option<RealizationEffects>,
@@ -723,7 +723,7 @@ fn run_pool_job(
         let rendered_errors = e.command_logged_errors();
         let messages = e.take_module_messages();
 
-        // Save theorem Const for optional in-place linting before moving `out` into `BranchElaborated`.
+        // Save theorem Const for optional in-place linting before moving `out` into `BranchTheorem`.
         let thm_const_for_lint = out.as_ref().ok().map(|el| {
             let ty = crate::env::strip_unexported_mdata(&mut e.m.st, el.ty);
             let val = crate::env::strip_unexported_mdata(&mut e.m.st, el.value);
@@ -739,7 +739,7 @@ fn run_pool_job(
             )
         });
         let result = match out {
-            Ok(el) => Ok(BranchElaborated::capture(el, &e.m.st, &e.file_text)),
+            Ok(el) => Ok(BranchTheorem::capture(el, &e.m.st)),
             Err(ex) => Err(format!("{ex:?}")),
         };
 
@@ -1086,7 +1086,7 @@ fn commit_one_proof(
 
     match packet.result {
         Ok(branch_el) => {
-            let (raw_value, worker_aux_before) = branch_el.replay_thm_value(&mut e.m.st);
+            let (raw_value, worker_aux_before) = branch_el.replay(&mut e.m.st);
             let real_value = crate::env::strip_unexported_mdata(&mut e.m.st, raw_value);
             let real_value = e.m.st.persist(real_value).expect("the persistent segment is full");
 
