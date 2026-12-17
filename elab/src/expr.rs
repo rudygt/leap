@@ -949,7 +949,8 @@ impl Exprs {
     }
     #[inline(never)]
     fn grow_inst1(&mut self) {
-        let bits = 64 - self.inst1_shift + 2;
+        let bits = 64 - self.inst1_shift;
+        let bits = bits + if bits < CACHE_KEEP_BITS { 2 } else { 1 };
         let old = std::mem::replace(&mut self.inst1, vec![[0; 4]; 1 << bits].into_boxed_slice());
         self.inst1_shift = 64 - bits;
         let generation = self.inst1_gen;
@@ -1947,8 +1948,13 @@ impl Exprs {
         }
         self.clear_front();
         self.clear_app_table();
-        // It grows when one declaration's instantiations outnumber its slots.
+        // Instantiations never cross a rewind. Retain ordinary tables but let a
+        // large declaration return its buckets before the next one starts.
         self.inst1_puts = 0;
+        if self.inst1.len() > 1 << CACHE_KEEP_BITS {
+            self.inst1 = vec![[0; 4]; 1 << CACHE_MIN_BITS].into_boxed_slice();
+            self.inst1_shift = 64 - CACHE_MIN_BITS;
+        }
         self.inst1_gen = self.inst1_gen.wrapping_add(1);
         if self.inst1_gen == 0 {
             self.inst1.fill([0; 4]);
@@ -1992,6 +1998,7 @@ pub(crate) fn encode_index(raw: &[u32], info: &[Info]) -> Vec<u32> {
 const FRONT_BITS: u32 = 13;
 /// The bits of a new store's front and `inst1` caches.
 const CACHE_MIN_BITS: u32 = 10;
+const CACHE_KEEP_BITS: u32 = 16;
 /// The terms an open run of a [`PersistedIndex`] takes before it closes, and its filter, in bits of the hash.
 const OPEN_RUN: usize = 1 << 18;
 const OPEN_BITS: u32 = 22;
@@ -2415,6 +2422,24 @@ mod tests {
         assert_eq!(argument, operand);
         assert_eq!(*st.ex.proj_index_value(index), wide);
         assert_eq!(index, st.ex.proj_index(wide));
+    }
+
+    #[test]
+    fn large_instantiations_survive_growth_and_leave_with_the_declaration() {
+        let mut st = crate::env::Store::empty();
+        let ex = &mut st.ex;
+        for i in 0..=1 << CACHE_KEEP_BITS {
+            ex.inst1_put(Expr(i), Expr(1), Expr(i + 2));
+        }
+        assert!(ex.inst1.len() > 1 << CACHE_KEEP_BITS);
+        for i in 0..=1 << CACHE_KEEP_BITS {
+            assert_eq!(ex.inst1_get(Expr(i), Expr(1)), Some(Expr(i + 2)));
+        }
+        ex.rewind();
+        assert_eq!(ex.inst1.len(), 1 << CACHE_MIN_BITS);
+        assert_eq!(ex.inst1_get(Expr(0), Expr(1)), None);
+        ex.inst1_put(Expr(0), Expr(1), Expr(3));
+        assert_eq!(ex.inst1_get(Expr(0), Expr(1)), Some(Expr(3)));
     }
 
     #[test]

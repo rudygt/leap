@@ -1,4 +1,5 @@
 import Layered.Nbe.Physical.ApplySpine
+import SessionTheory.ListLemmas
 import LeapRefinement.Host.PureRun
 import LeapRefinement.Host.Twin.Bodies.L014_0
 
@@ -226,7 +227,7 @@ private theorem project_stage2 {W : World} {fs : Proof.Core.Functions}
                           have hgetB : bvs[params.val + i.val]? = some v5 := by
                             have hg := slice_index_usize_eq hv5
                             rw [hs3Val, hi6Val] at hg; exact hg
-                          obtain ⟨vr, hgetA, hreadV5⟩ := forall₂_getElem_some hforB hgetB
+                          obtain ⟨vr, hgetA, hreadV5⟩ := List.Forall₂.getElem?_left hforB hgetB
                           refine ⟨G, hpNZ, vr, hreadV5.mono hpNZ.ext,
                             fun _ hbel => CVal.Below.neutral_arg hbel hgetA,
                             hargUs v5 (List.mem_of_getElem? hgetB),
@@ -278,7 +279,7 @@ private theorem project_stage2 {W : World} {fs : Proof.Core.Functions}
                               have hgetB : bvs[params.val + i.val]? = some v5 := by
                                 have hg := slice_index_usize_eq hv5
                                 rw [hs3Val, hi6Val] at hg; exact hg
-                              obtain ⟨vr, hgetA, hreadV5⟩ := forall₂_getElem_some hforB hgetB
+                              obtain ⟨vr, hgetA, hreadV5⟩ := List.Forall₂.getElem?_left hforB hgetB
                               have hv5Orig : G4.handles.val v5 = G.handles.val v5 :=
                                 hp13.ghost.valOrigin hreadV5
                               have hscEv4 := hscEv.mono hp3.ghost.locals hp3.ghost.scopes
@@ -763,7 +764,7 @@ private theorem projectStage2_spec {W : World} {cl : PureClosures} {own : Option
                           have hgetB : bvs[params.val + i.val]? = some v5 := by
                             have hg := slice_index_usize_eq hv5
                             rw [hs3Val, hi6Val] at hg; exact hg
-                          obtain ⟨vr, hgetA, hreadV5⟩ := forall₂_getElem_some hforB hgetB
+                          obtain ⟨vr, hgetA, hreadV5⟩ := List.Forall₂.getElem?_left hforB hgetB
                           refine ⟨G, hpNZ, vr, hreadV5.mono hpNZ.ext,
                             fun _ hbel => CVal.Below.neutral_arg hbel hgetA,
                             hargUs v5 (List.mem_of_getElem? hgetB),
@@ -819,7 +820,7 @@ private theorem projectStage2_spec {W : World} {cl : PureClosures} {own : Option
                               have hgetB : bvs[params.val + i.val]? = some v5 := by
                                 have hg := slice_index_usize_eq hv5
                                 rw [hs3Val, hi6Val] at hg; exact hg
-                              obtain ⟨vr, hgetA, hreadV5⟩ := forall₂_getElem_some hforB hgetB
+                              obtain ⟨vr, hgetA, hreadV5⟩ := List.Forall₂.getElem?_left hforB hgetB
                               have hv5Orig : G4.handles.val v5 = G.handles.val v5 :=
                                 hp13.ghost.valOrigin hreadV5
                               have hscEv4 := hscEv.mono hp3.ghost.locals hp3.ghost.scopes

@@ -3100,14 +3100,18 @@ impl Workspace {
                         }
                     }
                     let staging = diag_plan_path.with_extension(format!("tmp-{}", unique_suffix()));
+                    let mut staging_guard = TempPath::new(staging.clone());
                     let linked = std::fs::hard_link(&cached_plan, &staging).is_ok()
                         || std::fs::copy(&cached_plan, &staging).is_ok();
                     if linked {
-                        if std::fs::rename(&staging, &diag_plan_path).is_err() {
-                            let _ = std::fs::remove_file(&staging);
+                        if std::fs::rename(&staging, &diag_plan_path).is_ok() {
+                            staging_guard.disarm();
                         }
-                    } else if let Ok(json) = serde_json::to_vec(&plan) {
-                        let _ = write_atomic(&diag_plan_path, &json);
+                    } else {
+                        drop(staging_guard);
+                        if let Ok(json) = serde_json::to_vec(&plan) {
+                            let _ = write_atomic(&diag_plan_path, &json);
+                        }
                     }
                 }
             }
@@ -9022,7 +9026,9 @@ mod tests {
         active.lock_shared().unwrap();
         assert_eq!(super::prune_old_releases_in(tmp.path(), &links).unwrap(), (0, 0));
         assert!(r0.join("bin").is_file());
-        drop(active);
+        // A concurrent test can fork while this descriptor is open. Unlock
+        // the shared file description even if a child still has a copy.
+        active.unlock().unwrap();
         let (removed, freed) = super::prune_old_releases_in(tmp.path(), &links).unwrap();
         assert_eq!(removed, 1);
         assert_eq!(freed, on_disk);
@@ -9094,7 +9100,7 @@ mod tests {
         busy.lock_shared().unwrap();
         assert!(super::remove_toolchain_in(home, "4.37.0", &links).unwrap_err().contains("in use"));
         assert_eq!(std::fs::read_link(home.join("current")).unwrap(), std::path::Path::new("toolchains/4.37.0/4.37-0.7"));
-        drop(busy);
+        busy.unlock().unwrap();
         super::remove_toolchain_in(home, "4.37.0", &links).unwrap();
         assert!(!home.join("toolchains/4.37.0").exists());
         assert_eq!(std::fs::read_link(home.join("current")).unwrap(), std::path::Path::new("toolchains/4.36.0/4.36-0.7"));

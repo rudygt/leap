@@ -1,4 +1,5 @@
 import Model.ProofParts
+import SessionTheory.ListLemmas
 import LeapRefinement.Transfer.Twin.ParseArtifact
 import LeapRefinement.Transfer.Twin.ParseArtifactPublish
 import LeapRefinement.Transfer.Twin.InductiveDeclare
@@ -10135,7 +10136,7 @@ private theorem decodeRow_literals
     cases Option.some.inj same
     have ruleLit : ∀ rl ∈ rules, ReplayTermLiterals lits ν deps rl.rhs := by
       intro rl member
-      obtain ⟨_, _, read⟩ := Model.forall₂_mem_right (List.mapM_eq_some_iff_forall₂.mp decoded) member
+      obtain ⟨_, _, read⟩ := List.Forall₂.mem_right (List.mapM_eq_some_iff_forall₂.mp decoded) _ member
       obtain ⟨_, rhs, result⟩ := Option.bind_eq_some_iff.mp read
       cases Option.some.inj result
       exact termsLit _ (lookupSelf_mem rhs)

@@ -1,4 +1,5 @@
 import Layered.Check.StageLit
+import SessionTheory.ListLemmas
 import Layered.Check.StageNat
 import Layered.Check.LitScoping
 import Layered.Check.MetaStore
@@ -299,7 +300,7 @@ theorem block_families_validated {inds : List inductive.Ind} {ils : List U32} {d
     obtain ⟨d, hd, t, t', ctx, hv⟩ := hval n hn
     obtain ⟨ind, hind, rfl⟩ := List.mem_map.mp hn
     rcases foldl_update_mem_or (·.name) (fun x => x) dsMeta base _ d hd with ⟨x, hx, hxn, rfl⟩ | ⟨-, hne⟩
-    · obtain ⟨ik, hik, ident, rfl⟩ := forall₂_mem_right' hMeta hx
+    · obtain ⟨ik, hik, ident, rfl⟩ := List.Forall₂.mem_right hMeta _ hx
       exact ⟨ik, hik, ident, _, hxn, rfl, t, t', ctx, hv⟩
     · exfalso
       obtain ⟨j, hj, rfl⟩ := List.getElem_of_mem hind

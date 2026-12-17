@@ -3,6 +3,7 @@ import Layered.Check.StageObligations
 import Layered.Check.StageKnown
 import Layered.Check.RecursorCounts
 import Model.ProofParts
+import SessionTheory.ListLemmas
 
 /-!
 # `generate_inner` End to End
@@ -252,7 +253,7 @@ theorem ctorTele_shapes {W : World} {T : LocalTable} {Δ : Ctx}
       obtain ⟨hpx, -, hsh, -⟩ := hP hlt
       have hpl : s.1.length < pqs.length := by
         rw [← hps.length_eq]; exact (List.getElem?_eq_some_iff.mp hpx).1
-      obtain ⟨qp, hqp, hvp⟩ := forall₂_getElem?_some hps hpx
+      obtain ⟨qp, hqp, hvp⟩ := List.Forall₂.getElem?_left hps hpx
       obtain rfl := VarOK.functional hvq.1 hvp
       have hs1 : s'.1 = pqs.take s'.1.length := by
         rw [hs', hpre (Nat.le_of_lt hlt), List.length_append, List.length_take, List.length_singleton,

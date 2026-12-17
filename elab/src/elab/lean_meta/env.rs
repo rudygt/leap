@@ -12532,9 +12532,17 @@ pub fn run_initializers<C: Core>(rt: &mut Rt<H<C>>, module: Name) -> R<Result<()
                 continue;
             }
             let m = modules.get(k).ok_or_else(|| Trap("missing effective import".into()))?;
+            let linters_before = if name_text(m.to_import().module().erase()) == "Mathlib.Tactic.Linter.Header" {
+                Some(linters_count(rt)?)
+            } else {
+                None
+            };
             if let Src::Image(i) = src {
                 if let Err(e) = run_image_initializers(rt, *i as usize, env_root.ref_handle(), opts, m)? {
                     return Ok(Err(e));
+                }
+                if let Some(before) = linters_before {
+                    wrap_header_linter(rt, before)?;
                 }
                 continue;
             }
@@ -12543,6 +12551,9 @@ pub fn run_initializers<C: Core>(rt: &mut Rt<H<C>>, module: Name) -> R<Result<()
             // `EST.Out.ok ()` or `EST.Out.error e`.
             if out.borrow().obj_tag() != 0 {
                 return Ok(Err(out.borrow().erase().field(0).to_owned().into_raw()));
+            }
+            if let Some(before) = linters_before {
+                wrap_header_linter(rt, before)?;
             }
             // Only record full completion when `mod.irPhases != .runtime`, so a later `meta` or `inServer`
             // import of the same build module still runs any runtime-phase initializers skipped here.
@@ -12575,6 +12586,52 @@ pub fn run_initializers<C: Core>(rt: &mut Rt<H<C>>, module: Name) -> R<Result<()
     forget_states(rt);
     rt.host.exts.realizations.finish_initializers(module);
     r
+}
+
+/// How many command linters are currently registered in `Lean.Elab.Command.lintersRef`.
+fn linters_count<C: Core>(rt: &mut Rt<H<C>>) -> R<usize> {
+    let f = rt.host.fns.linters_ref;
+    let r = rt.call_objs(f, Vec::new())?;
+    let arr = r.borrow().read_ref_cell(false);
+    Ok(arr.borrow().array_size())
+}
+
+/// Wrap `Mathlib.Linter.Style.Header.headerLinter` entries added to `Lean.Elab.Command.lintersRef` at or after
+/// `before_len` (when initializing `Mathlib.Tactic.Linter.Header`) in `leap.macro.scopedHeaderLinter`.
+pub(super) fn wrap_header_linter<C: Core>(rt: &mut Rt<H<C>>, before_len: usize) -> R<()> {
+    let f = rt.host.fns.linters_ref;
+    let scoped = rt.host.fns.scoped_header_linter;
+    let r = rt.call_objs(f, Vec::new())?;
+    let arr = r.borrow().read_ref_cell(false);
+    let len = arr.borrow().array_size();
+    let start = before_len.min(len);
+    let mut changed = false;
+    let mut entries: Vec<Obj> = Vec::with_capacity(len);
+    for i in 0..len {
+        let entry = arr.borrow().array_get(i);
+        let is_header_linter = i >= start
+            && !entry.is_scalar()
+            && matches!(
+                name_text(entry.field(1)).as_str(),
+                "Mathlib.Linter.Style.Header.headerLinter"
+                    | "_private.Mathlib.Tactic.Linter.Header.0.Mathlib.Linter.Style.Header.headerLinter"
+            );
+        if is_header_linter
+            && let orig = entry.field(0)
+            && orig.closure_info().is_some_and(|(fun, _, _)| fun != scoped)
+        {
+            let wrapped = Obj::closure_of(scoped, 5, vec![orig.to_owned()]);
+            entries.push(Obj::ctor(0, [wrapped, entry.field(1).to_owned()], 0));
+            changed = true;
+        } else {
+            entries.push(entry.to_owned());
+        }
+    }
+    if changed {
+        let next = Obj::<lean_rt::view::Array<Any>>::array_of(entries.into_iter()).erase();
+        drop(lean_rt::prims::sys::swap_ref(rt, r.borrow(), next)?);
+    }
+    Ok(())
 }
 
 /// First non-empty extension name in a stock `.olean`'s private `ModuleData.entries` that is not yet registered in

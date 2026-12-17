@@ -5351,7 +5351,7 @@ private theorem ordinaryFamilyLoop (nst : inductive.Nested) (s : parse.Input) (r
               rw [valsEq] at tyAt
               obtain ⟨hc, hcEq⟩ := List.getElem?_eq_some_iff.mp cnAt
               obtain ⟨ht, htEq⟩ := List.getElem?_eq_some_iff.mp tyAt
-              have link := forall₂_getElem' links cidx hc ht
+              have link := List.Forall₂.getElem links cidx hc ht
               rwa [hcEq, htEq] at link
           have accEq := Layered.Check.vec_push_val push
           have accLen : acc'.val.length = it'.start.val := by

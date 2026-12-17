@@ -1297,8 +1297,12 @@ impl<C: Core> Elab<C> {
         self.simp_const_thms_decl.clear();
         self.omega_heads.clear();
         self.simp_param_deps.clear();
-        let released_objects = self.in_file && lean_rt::obj::release_unused_small_objects() != 0;
-        if large_scratch {
+        // Sweep after the command's projections and info trees have both been dropped.
+        // Sweeping while either still holds them advances the geometric scan interval
+        // past the point where these chunks become free.
+        let released_objects = self.in_file && self.info_readers == 0 && !forwarded
+            && lean_rt::obj::release_unused_small_objects() != 0;
+        if self.in_file && !forwarded {
             self.m.st().ex.release_unused_pages();
         }
         if large_scratch || released_objects {

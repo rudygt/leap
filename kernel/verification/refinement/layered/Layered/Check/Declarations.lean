@@ -1,5 +1,6 @@
 import Layered.Check.MinorPremise
 import Layered.Check.RecursorRule
+import SessionTheory.ListLemmas
 
 /-!
 # Recursor Declarations (`inductive.rs`: `Recursors::rules`, `Recursors::declarations`)
@@ -195,7 +196,7 @@ theorem rules_loop_ok (self : inductive.Recursors) (b : Bool) (induct : U32) (fi
           (hbound.trans self.minors.property)
       obtain ⟨minor, hmin, h⟩ := bind_eq_ok h
       have hminv := Layered.Nbe.slice_index_usize_eq hmin
-      obtain ⟨m, hmi, hrm⟩ := forall₂_getElem?_some hMi hminv
+      obtain ⟨m, hmi, hrm⟩ := List.Forall₂.getElem?_left hMi hminv
       obtain ⟨⟨r, ck1⟩, hrule, h⟩ := bind_eq_ok h
       simp only [Aeneas.Std.uncurry_apply_pair] at h
       obtain ⟨rules1, hr1, h⟩ := bind_eq_ok h
@@ -426,7 +427,7 @@ theorem declarations_loop_ok (self : inductive.Recursors) (inds : Slice inductiv
     set x := iter.iter.slice.val[iter.iter.i]
     dsimp only at h
     obtain ⟨info, hinfo, h⟩ := bind_eq_ok h
-    obtain ⟨iq, hiq, hiI⟩ := forall₂_getElem?_some hI (Layered.Nbe.slice_index_usize_eq hinfo)
+    obtain ⟨iq, hiq, hiI⟩ := List.Forall₂.getElem?_left hI (Layered.Nbe.slice_index_usize_eq hinfo)
     obtain ⟨hidx, hilen, hmaj, hmot⟩ := hiI
     obtain ⟨⟨ret, t⟩, hret, h⟩ := bind_eq_ok h
     simp only [Aeneas.Std.uncurry_apply_pair] at h

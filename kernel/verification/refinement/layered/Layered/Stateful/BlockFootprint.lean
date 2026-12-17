@@ -1,4 +1,5 @@
 import Layered.Stateful.Inductive
+import SessionTheory.ListLemmas
 
 set_option autoImplicit false
 
@@ -76,7 +77,7 @@ theorem row_term_handles {s : parse.Input} {raw : env.Decl} {r : Model.Row} (h :
       | Recursor np' ni' nm' nmin' rules' kf' ind' =>
         rw [hrr] at hk
         obtain ⟨-, -, -, -, hrules, -, -⟩ := hk
-        obtain ⟨rlRaw, hmem, hden⟩ := forall₂_mem_right_mem hrules rl hrl
+        obtain ⟨rlRaw, hmem, hden⟩ := List.Forall₂.mem_right hrules rl hrl
         exact ⟨rlRaw.rhs, List.mem_cons_of_mem _ (List.mem_map.mpr ⟨rlRaw, hmem, rfl⟩), hden.2.2⟩
       | _ => rw [hrr] at hk; simp [DenotesKind] at hk
     | _ => rw [hrk] at he; simp at he
@@ -96,7 +97,7 @@ theorem row_handles_denote {s : parse.Input} {raw : env.Decl} {r : Model.Row} (h
       | recursor np' ni' nm' nmin' rules' kf' ind' =>
         rw [hrk] at hk
         obtain ⟨-, -, -, -, hrules, -, -⟩ := hk
-        obtain ⟨rl, -, hden⟩ := forall₂_mem_right_mem hrules.flip rlRaw hmem
+        obtain ⟨rl, -, hden⟩ := List.Forall₂.mem_right hrules.flip rlRaw hmem
         exact ⟨_, hden.2.2⟩
       | _ => rw [hrk] at hk; simp [DenotesKind] at hk
     | _ => rw [hrr] at he; simp at he

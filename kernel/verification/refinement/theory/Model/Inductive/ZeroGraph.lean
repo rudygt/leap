@@ -696,13 +696,13 @@ theorem installed_template {ι : IndSig} {η : Head P.ζ (.inductive ι)} (i : I
   obtain ⟨-, -, hcs', -⟩ := hrfk'
   subst hcs'
   have hIS := List.forall₂_iff_get.mp hseedsF
-  have hIS' := forall₂_getElem hseedsF s (by omega) hs₂
+  have hIS' := List.Forall₂.getElem hseedsF s (by omega) hs₂
   apply List.ext_getElem (by rw [← hF.length_eq, ← hIS'.length_eq, hcs, List.length_map])
   intro k hk₁ hk₂
   have hkc : k < (i.b.types[s]'(by omega)).ctors.length := by rw [hIS'.length_eq]; exact hk₂
   obtain ⟨rc, hrc, hrcn, _, _, _, nf, _, hseed⟩ :=
-    forall₂_getElem hF k (by rw [hF.length_eq]; exact hk₁) hk₁
-  have hseedI := forall₂_getElem hIS' k hkc hk₂
+    List.Forall₂.getElem hF k (by rw [hF.length_eq]; exact hk₁) hk₁
+  have hseedI := List.Forall₂.getElem hIS' k hkc hk₂
   obtain ⟨⟨t, c⟩, hmem, hcsig, hck⟩ : ∃ ic ∈ i.b.types.flatMap (fun t => t.ctors.map (t, ·)),
       SigEq ic.2.sig rc ∧ ic.2 = (i.b.types[s]'(by omega)).ctors[k]'hkc := by
     have hcmem : ((i.b.types[s]'(by omega)), (i.b.types[s]'(by omega)).ctors[k]'hkc) ∈

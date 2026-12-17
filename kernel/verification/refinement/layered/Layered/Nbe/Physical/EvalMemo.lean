@@ -2,6 +2,7 @@ import LeapRefinement.Host.Twin.Bodies.L014_0
 import LeapRefinement.Host.PureRun
 import Layered.Nbe.Physical.Contracts
 import Layered.Nbe.Physical.KeyEnv
+import SessionTheory.ListLemmas
 
 /-!
 # Physical-Gate Proof 2: `eval_memo`, `eval_memo_keyed`, `eval_under_args*`
@@ -503,14 +504,6 @@ private theorem pushArgs_below {σ : CEnv} {as_ : List CVal} {k : Nat}
     exact ih (CEnv.Below.push hσ (has a (List.mem_cons_self ..)))
       (fun b hb => has b (List.mem_cons_of_mem _ hb))
 
-private theorem forall₂_getElem' {α β : Type} {R : α → β → Prop} :
-    ∀ {xs : List α} {ys : List β}, List.Forall₂ R xs ys →
-      ∀ (i : Nat) (hx : i < xs.length) (hy : i < ys.length), R (xs[i]'hx) (ys[i]'hy)
-  | [], [], .nil, _, hx, _ => by simp at hx
-  | _ :: _, _ :: _, .cons hab _, 0, _, _ => hab
-  | _ :: _, _ :: _, .cons _ htl, i + 1, hx, hy =>
-    forall₂_getElem' htl i (Nat.lt_of_succ_lt_succ hx) (Nat.lt_of_succ_lt_succ hy)
-
 private theorem forall₂_drop {α β : Type} {R : α → β → Prop} :
     ∀ {xs : List α} {ys : List β} (k : Nat),
       List.Forall₂ R xs ys → List.Forall₂ R (xs.drop k) (ys.drop k)
@@ -562,7 +555,7 @@ private theorem eval_under_args_mut_loop_spec {W : World} :
           rw [hdrop]; exact List.mem_cons_of_mem _ hu
         obtain ⟨k, hk, hget⟩ := List.mem_iff_getElem.mp hu
         have hreadU : ReadsVal (EngineRd en) u (asTl[k]'(by rw [← htl.length_eq]; exact hk)) :=
-          hget ▸ forall₂_getElem' htl k hk (by rw [← htl.length_eq]; exact hk)
+          hget ▸ List.Forall₂.getElem htl k hk (by rw [← htl.length_eq]; exact hk)
         rw [hp1.ghost.valOrigin hreadU]
         exact huSlice u hmemU
       obtain ⟨G2, hp2, hrep', hu'⟩ := ih hp1.inv hrep2 htl1 hallow huEnv2 huTl h
@@ -918,7 +911,7 @@ theorem eval_under_args_mut_step {W : World} {fs : Proof.Core.Functions}
       have hgetTake : (pushed.val.take n.val)[i2.val]'(by rw [List.length_take, Nat.min_eq_left hnLe]; exact hi2LtN) = v1 := by
         rw [List.getElem_take]; exact hv1Eq
       have hrV1 : ReadsVal (EngineRd en) v1 (as_[i2.val]'(by omega)) :=
-        hgetTake ▸ forall₂_getElem' hargs i2.val (by rw [List.length_take, Nat.min_eq_left hnLe]; exact hi2LtN) (by omega)
+        hgetTake ▸ List.Forall₂.getElem hargs i2.val (by rw [List.length_take, Nat.min_eq_left hnLe]; exact hi2LtN) (by omega)
       have hcellEq : (pushArgs σ as_).cell bp.a.val = some (as_[i2.val]'(by omega)) := by
         rw [pushArgs_cell']
         have hltA : bp.a.val < as_.length := by omega
@@ -1405,7 +1398,7 @@ theorem eval_under_args_mut_stepP {W : World} {cl : PureClosures} {own : Option 
       have hgetTake : (pushed.val.take n.val)[i2.val]'(by rw [List.length_take, Nat.min_eq_left hnLe]; exact hi2LtN) = v1 := by
         rw [List.getElem_take]; exact hv1Eq
       have hrV1 : ReadsVal (EngineRd en) v1 (as_[i2.val]'(by omega)) :=
-        hgetTake ▸ forall₂_getElem' hargs i2.val (by rw [List.length_take, Nat.min_eq_left hnLe]; exact hi2LtN) (by omega)
+        hgetTake ▸ List.Forall₂.getElem hargs i2.val (by rw [List.length_take, Nat.min_eq_left hnLe]; exact hi2LtN) (by omega)
       have hcellEq : (pushArgs σ as_).cell bp.a.val = some (as_[i2.val]'(by omega)) := by
         rw [pushArgs_cell']
         have hltA : bp.a.val < as_.length := by omega

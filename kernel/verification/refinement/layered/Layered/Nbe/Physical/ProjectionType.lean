@@ -2,6 +2,7 @@ import LeapRefinement.Host.Twin.Bodies.L014_0
 import LeapRefinement.Host.PureRun
 import Layered.Nbe.Physical.Contracts
 import Layered.Nbe.Physical.CoreBodiesD
+import SessionTheory.ListLemmas
 
 /-!
 # Batch D: `projection_type_loop0_loop0`, `projection_type_loop0`, and `projection_type`
@@ -114,16 +115,6 @@ private theorem spine_forall2_pt {R : Rd} {sp : U32} {args : List CVal} {vs : Li
       · rw [List.getElem?_eq_none (by omega), List.getElem?_eq_none (by omega)]
     rw [hvsEq]
     exact List.forall₂_iff_get.mpr ⟨by omega, fun k hk1 hk2 => hreads0 k hk1⟩
-
-private theorem forall₂_getElem_pt {α β : Type} {P : α → β → Prop} {xs : List α} {ys : List β}
-    (h : List.Forall₂ P xs ys) (k : Nat) (hx : k < xs.length) (hy : k < ys.length) :
-    P (xs[k]'hx) (ys[k]'hy) := by
-  induction h generalizing k with
-  | nil => simp at hx
-  | cons hp _ ih =>
-    cases k with
-    | zero => exact hp
-    | succ k' => exact ih k' (by simpa using hx) (by simpa using hy)
 
 private theorem pi_uses_binder_avoids {W G Δ en en' pi P o uses}
     (hinv : Inv W G Δ en) (hpi : PiRep W G (EngineRd en) pi P o)
@@ -507,7 +498,7 @@ theorem projection_type_loop0_step {W : World} {fs : Proof.Core.Functions}
       exact Option.some.inj hget.symm
     have hapR : ReadsVal (EngineRd en) ap (sargs[iter.start.val]'hposArgs) := by
       rw [hapEq]
-      exact forall₂_getElem_pt hforAll iter.start.val hposVs hposArgs
+      exact List.Forall₂.getElem hforAll iter.start.val hposVs hposArgs
     have hapMem : ap ∈ vs := hapEq ▸ List.getElem_mem hposVs
     have hapBel : ScopedBy A.Below (sargs[iter.start.val]'hposArgs) :=
       hsargsBel _ (List.getElem_mem hposArgs)
@@ -557,7 +548,7 @@ theorem projection_type_loop0_step {W : World} {fs : Proof.Core.Functions}
             intro u hu
             obtain ⟨k, hk, rfl⟩ := List.getElem_of_mem hu
             have hkA : k < sargs.length := hforAll.length_eq ▸ hk
-            rw [hp12.ghost.valOrigin (forall₂_getElem_pt hforAll k hk hkA)]
+            rw [hp12.ghost.valOrigin (List.Forall₂.getElem hforAll k hk hkA)]
             exact hargUs _ hu
           have htcNextBelFull : ∀ k, a.Below k → A.Below k → tcNext.Below k := fun k haK hAK =>
             htcNextBel k (hscP k (htcBel k haK hAK)) (hapBel k hAK)
@@ -829,7 +820,7 @@ theorem projection_type_step {W : World} {fs : Proof.Core.Functions}
                               intro u hu
                               obtain ⟨k, hk, rfl⟩ := List.getElem_of_mem hu
                               have hkA : k < sargs.length := hforAll.length_eq ▸ hk
-                              have hru := forall₂_getElem_pt hforAll k hk hkA
+                              have hru := List.Forall₂.getElem hforAll k hk hkA
                               rw [(hp2.ghost.trans hp3.ghost hp2.ext).valOrigin hru]
                               exact ((hp1.inv.neuOrigin stVal (.Const sn ls cls) sp vs hsv hbvs).2 _ hu).trans huBJoin
                             have hsargsBel : ∀ x ∈ sargs, ScopedBy A.Below x := fun x hx k hAK => by
@@ -1480,7 +1471,7 @@ private theorem spineArgs_usable {R : Rd} {G G' : Ghost} {o : LocalOrigin}
   intro u mem
   obtain ⟨index, inside, rfl⟩ := List.getElem_of_mem mem
   have insideArgs : index < args.length := related.length_eq ▸ inside
-  rw [ghost.valOrigin (forall₂_getElem_pt related index inside insideArgs)]
+  rw [ghost.valOrigin (List.Forall₂.getElem related index inside insideArgs)]
   exact usable _ mem
 
 private theorem projection_constant_read {R : Rd} {value : nbe.V} {B : CVal} {n : U32}
@@ -2010,7 +2001,7 @@ theorem projection_type_loop0_stepP {W : World} {cl : PureClosures} {own : Optio
       exact Option.some.inj hget.symm
     have hapR : ReadsVal (EngineRd en) ap (sargs[iter.start.val]'hposArgs) := by
       rw [hapEq]
-      exact forall₂_getElem_pt hforAll iter.start.val hposVs hposArgs
+      exact List.Forall₂.getElem hforAll iter.start.val hposVs hposArgs
     have hapMem : ap ∈ vs := hapEq ▸ List.getElem_mem hposVs
     have hapBel : ScopedBy A.Below (sargs[iter.start.val]'hposArgs) :=
       hsargsBel _ (List.getElem_mem hposArgs)
@@ -2065,7 +2056,7 @@ theorem projection_type_loop0_stepP {W : World} {cl : PureClosures} {own : Optio
             intro u hu
             obtain ⟨k, hk, rfl⟩ := List.getElem_of_mem hu
             have hkA : k < sargs.length := hforAll.length_eq ▸ hk
-            rw [hp12.ghost.valOrigin (forall₂_getElem_pt hforAll k hk hkA)]
+            rw [hp12.ghost.valOrigin (List.Forall₂.getElem hforAll k hk hkA)]
             exact hargUs _ hu
           have htcNextBelFull : ∀ k, a.Below k → A.Below k → tcNext.Below k := fun k haK hAK =>
             htcNextBel k (hscP k (htcBel k haK hAK)) (hapBel k hAK)

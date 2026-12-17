@@ -1,5 +1,6 @@
 import Layered.Check.ValidateAllMarks
 import Layered.Check.CheckBlock
+import SessionTheory.ListLemmas
 
 /-!
 # Closed Declarations across an Inductive Block
@@ -129,15 +130,6 @@ theorem DeclsClosed.of_rows {t0 t : term.Terms} {ev0 ev : env.Environment} {ctx 
     · exact hspell nm hm (hg.str m d (old hr) root mem e s below cell nm hm)
     · exact ((hnew m d hR hr).2.2 root mem).2 nm ⟨e, below, .inr ⟨⟨s, cell⟩, hm⟩⟩
 
-theorem forall₂_mem_in {α β : Type} {P : α → β → Prop} :
-    ∀ {l₁ : List α} {l₂ : List β}, List.Forall₂ P l₁ l₂ → ∀ b ∈ l₂, ∃ a ∈ l₁, P a b
-  | _, _, .nil, _, hb => by cases hb
-  | _, _, .cons h t, b, hb => by
-    rcases List.mem_cons.mp hb with rfl | hb
-    · exact ⟨_, List.mem_cons_self, h⟩
-    · obtain ⟨a, ha, hp⟩ := forall₂_mem_in t b hb
-      exact ⟨a, List.mem_cons_of_mem _ ha, hp⟩
-
 theorem foldl_update_cases {α : Type} (key : α → U32) (val : α → env.Decl) :
     ∀ (ds : List α) {R : U32 → Option env.Decl} {n : U32} {d : env.Decl},
       ds.foldl (fun (r : U32 → Option env.Decl) (x : α) => Function.update r (key x) (some (val x))) R n = some d →
@@ -221,7 +213,7 @@ theorem block_tail_declsClosed {input out4 input5 out : parse.Input}
   refine DeclsClosed.of_rows hdc henv hx hrowsOut (fun n d hd => ?_) hspell (fun n d hR' hrn => ?_)
   · have hne : ∀ x ∈ ds, x.name ≠ n := by
       intro x hx hxn
-      obtain ⟨ik, hik, ident, rfl⟩ := forall₂_mem_in hds x hx
+      obtain ⟨ik, hik, ident, rfl⟩ := List.Forall₂.mem_right hds x hx
       have hi : ik.1 ∈ inds.val := (List.of_mem_zip hik).1
       rw [hfreshB _ (by simpa [← hxn] using indName ik.1 hi)] at hd
       cases hd
@@ -229,7 +221,7 @@ theorem block_tail_declsClosed {input out4 input5 out : parse.Input}
   · rcases foldl_update_cases (·.name) id ds (R := R) hR' with ⟨x, hx, hxn, hxd⟩ | hRn
     · simp only [id] at hxd
       subst hxd
-      obtain ⟨ik, hik, ident, rfl⟩ := forall₂_mem_in hds x hx
+      obtain ⟨ik, hik, ident, rfl⟩ := List.Forall₂.mem_right hds x hx
       have hi : ik.1 ∈ inds.val := (List.of_mem_zip hik).1
       obtain ⟨hp, hctors, hall⟩ := hindMeta ik.1 hi
       refine ⟨fun h => (by rw [hp] at h; cases h), fun m hm => ?_, ?_⟩

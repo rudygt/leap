@@ -1058,11 +1058,11 @@ fn concurrent_worktree_builds_sharing_user_cache_both_pass() {
     }
 }
 
-/// A fresh worktree reuses all dependency modules cached by an earlier worktree — including modules whose elaboration
-/// inspects `getFileName` to read package-relative files (like Mathlib's header linter) or extract a local suffix
-/// (like Aeneas), uses multi-segment `include_str ".." / ...` (like ProofWidgets), or creates temp files and reads
-/// external toolchain files (like `bv_decide` + `cadical`) — while still invalidating on package-file edits and
-/// isolating any module whose output genuinely embeds its checkout path.
+/// A fresh worktree with a different path length reuses dependency modules cached by an earlier worktree for the
+/// proven portable patterns — Mathlib's `Mathlib.Linter.Style.Header.headerLinter` reading package-relative files
+/// (`Mathlib.lean`, `scripts/forbiddenDirs.json`), static relative `include_str ".." / ...`, and self-created temp
+/// files plus external toolchain binaries — while invalidating on package-file edits and failing closed for any other
+/// `fileName` observation (including derived non-path values like `utf8ByteSize` and spoofed linter names).
 #[test]
 fn cross_worktree_dependency_set_reuses_header_linter_and_temp_reads() {
     use std::fs;
@@ -1074,25 +1074,32 @@ fn cross_worktree_dependency_set_reuses_header_linter_and_temp_reads() {
     fs::create_dir_all(ext_tool.parent().unwrap()).unwrap();
     fs::write(&ext_tool, "cadical-v1\n").unwrap();
 
-    let dep_lakefile = "import Lake\nopen Lake DSL\n\npackage dep\n\n@[default_target]\nlean_lib Dep\n";
+    let dep_lakefile = "import Lake\nopen Lake DSL\n\npackage dep\n\n@[default_target]\nlean_lib Mathlib\n\n@[default_target]\nlean_lib Dep\n";
     let app_lakefile = "import Lake\nopen Lake DSL\n\npackage app\n\nrequire dep from \"packages/dep\"\n\n@[default_target]\nlean_lib App\n";
 
-    let dep_header_like = r#"import Lean
+    let header_linter_mod = r#"import Lean
 open Lean Elab Command
 
--- Exact Mathlib.Linter.Style.Header + Aeneas.Extract.getLocalFileName pattern:
--- inspect `getFileName` to locate package-relative files and extract a package-relative suffix without embedding
--- the checkout prefix.
-#eval show CommandElabM Unit from do
-  let fn ← getFileName
-  let fp : System.FilePath := fn
-  let some depDir := fp.parent.bind (·.parent) | throwError "no dep dir"
-  let rootTxt ← IO.FS.readFile (depDir / "Dep.lean")
-  let rulesTxt ← IO.FS.readFile (depDir / "scripts" / "rules.json")
-  let comps := fn.splitOn "/"
-  let last := comps.getLast?.getD ""
-  if rootTxt.isEmpty || rulesTxt.isEmpty || last != "HeaderLike.lean" then
-    throwError "unexpected package layout"
+namespace Mathlib.Linter.Style.Header
+
+def headerLinter : Linter where
+  name := `Mathlib.Linter.Style.Header.headerLinter
+  run := fun _stx => do
+    let fn ← getFileName
+    let fp : System.FilePath := fn
+    let some depDir := fp.parent.bind (·.parent) | return
+    unless ← (depDir / "Mathlib.lean").pathExists do return
+    let rootTxt ← IO.FS.readFile (depDir / "Mathlib.lean")
+    let rulesTxt ← IO.FS.readFile (depDir / "scripts" / "forbiddenDirs.json")
+    if rootTxt.isEmpty || rulesTxt.isEmpty then
+      throwError "unexpected package layout"
+
+initialize addLinter headerLinter
+
+end Mathlib.Linter.Style.Header
+"#;
+
+    let dep_header_user = r#"import Mathlib.Tactic.Linter.Header
 
 def headerVal : Nat := 11
 "#;
@@ -1120,8 +1127,9 @@ def tempVal : Nat := 22
         ext_tool.display()
     );
 
-    let dep_root = "import Dep.HeaderLike\nimport Dep.IncludeStr\nimport Dep.TempAndTool\n";
-    let app_use = "import Dep.HeaderLike\nimport Dep.IncludeStr\nimport Dep.TempAndTool\ndef appSum : Nat := headerVal + tempVal + assetMsg.length\n";
+    let mathlib_root = "import Mathlib.Tactic.Linter.Header\n";
+    let dep_root = "import Dep.HeaderUser\nimport Dep.IncludeStr\nimport Dep.TempAndTool\n";
+    let app_use = "import Dep.HeaderUser\nimport Dep.IncludeStr\nimport Dep.TempAndTool\ndef appSum : Nat := headerVal + tempVal + assetMsg.length\n";
     let app_embed = r#"import Lean
 open Lean Elab Term
 
@@ -1130,21 +1138,46 @@ elab "this_file_path%" : term => do
 
 def embeddedPath : String := this_file_path%
 "#;
+    let app_embed_len = r#"import Lean
+open Lean Elab Term
+
+elab "this_file_len%" : term => do
+  return mkNatLit (← getFileName).utf8ByteSize
+
+def embeddedLen : Nat := this_file_len%
+"#;
+    let app_spoof_linter = r#"import Lean
+open Lean Elab Command
+
+def spoofHeaderLinter : Linter where
+  name := `Mathlib.Linter.Style.Header.headerLinter
+  run := fun _stx => do
+    let n := (← getFileName).utf8ByteSize
+    logInfo m!"spoof.len={n}"
+
+initialize addLinter spoofHeaderLinter
+"#;
+    let app_use_spoof = r#"import App.SpoofLinter
+def spoofedVal : Nat := 7
+"#;
 
     let ws1 = root.join("wt1");
-    let ws2 = root.join("wt2");
-    for (ws, tag) in [(&ws1, "wt1"), (&ws2, "wt2")] {
+    let ws2 = root.join("wt2-longer");
+    for (ws, tag) in [(&ws1, "wt1"), (&ws2, "wt2-longer")] {
         let dep = ws.join("packages/dep");
+        fs::create_dir_all(dep.join("Mathlib/Tactic/Linter")).unwrap();
         fs::create_dir_all(dep.join("Dep")).unwrap();
         fs::create_dir_all(dep.join("scripts")).unwrap();
         fs::create_dir_all(dep.join("assets")).unwrap();
         fs::create_dir_all(ws.join("App")).unwrap();
         fs::write(dep.join("lean-toolchain"), toolchain).unwrap();
         fs::write(dep.join("lakefile.lean"), dep_lakefile).unwrap();
+        fs::write(dep.join("Mathlib.lean"), mathlib_root).unwrap();
+        fs::write(dep.join("Mathlib/Tactic/Linter/Header.lean"), header_linter_mod).unwrap();
         fs::write(dep.join("Dep.lean"), dep_root).unwrap();
-        fs::write(dep.join("scripts/rules.json"), "{\"ok\": true}\n").unwrap();
+        fs::write(dep.join("scripts/forbiddenDirs.json"), "{\"ok\": true}\n").unwrap();
         fs::write(dep.join("assets/msg.txt"), "hello-widget").unwrap();
-        fs::write(dep.join("Dep/HeaderLike.lean"), dep_header_like).unwrap();
+        fs::write(dep.join("Dep/HeaderUser.lean"), dep_header_user).unwrap();
         fs::write(dep.join("Dep/IncludeStr.lean"), dep_include_str).unwrap();
         fs::write(dep.join("Dep/TempAndTool.lean"), &dep_temp_and_tool).unwrap();
 
@@ -1152,11 +1185,14 @@ def embeddedPath : String := this_file_path%
         fs::write(ws.join("lakefile.lean"), app_lakefile).unwrap();
         fs::write(ws.join("App/Use.lean"), app_use).unwrap();
         fs::write(ws.join("App/EmbedPath.lean"), app_embed).unwrap();
-        // Verify that `embeddedPath` actually matches THIS checkout's tag (`wt1` vs `wt2`).
+        fs::write(ws.join("App/EmbedLen.lean"), app_embed_len).unwrap();
+        fs::write(ws.join("App/SpoofLinter.lean"), app_spoof_linter).unwrap();
+        fs::write(ws.join("App/UseSpoof.lean"), app_use_spoof).unwrap();
+        let expected_len = ws.join("App/EmbedLen.lean").to_string_lossy().len();
         fs::write(
             ws.join("App/CheckEmbed.lean"),
             format!(
-                "import App.EmbedPath\nimport Lean\nopen Lean Elab Command\n#eval show CommandElabM Unit from do\n  unless (embeddedPath.splitOn \"/\").contains \"{tag}\" do\n    throwError s!\"stale path: {{embeddedPath}}\"\n"
+                "import App.EmbedPath\nimport App.EmbedLen\nimport Lean\nopen Lean Elab Command\n#eval show CommandElabM Unit from do\n  unless (embeddedPath.splitOn \"/\").contains \"{tag}\" do\n    throwError s!\"stale path: {{embeddedPath}}\"\n  unless embeddedLen == {expected_len} do\n    throwError s!\"stale len: {{embeddedLen}} != {expected_len}\"\n"
             ),
         )
         .unwrap();
@@ -1180,44 +1216,51 @@ def embeddedPath : String := this_file_path%
         run_fixture_command(&mut command)
     };
 
-    // 1. Build in wt1 populates the shared user cache with Dep and wt1's App.EmbedPath.
-    let out1 = run_build(&ws1, &["App.Use", "App.CheckEmbed"]);
+    // 1. Build in wt1 populates the shared user cache with Dep, Mathlib.Tactic.Linter.Header, and wt1's App modules.
+    let out1 = run_build(&ws1, &["App.Use", "App.CheckEmbed", "App.UseSpoof"]);
     let stdout1 = String::from_utf8_lossy(&out1.stdout);
     let stderr1 = String::from_utf8_lossy(&out1.stderr);
     assert!(out1.status.success(), "wt1 build failed:\nstdout:\n{stdout1}\nstderr:\n{stderr1}");
 
-    // 2. Fresh worktree wt2 reuses the ENTIRE Dep dependency set with ZERO local rebuild.
+    // 2. Fresh worktree wt2-longer reuses the ENTIRE Dep dependency set with ZERO local rebuild.
     let out2 = run_build(&ws2, &["App.Use"]);
     let stdout2 = String::from_utf8_lossy(&out2.stdout);
     let stderr2 = String::from_utf8_lossy(&out2.stderr);
-    assert!(out2.status.success(), "wt2 build failed:\nstdout:\n{stdout2}\nstderr:\n{stderr2}");
+    assert!(out2.status.success(), "wt2-longer build failed:\nstdout:\n{stdout2}\nstderr:\n{stderr2}");
     assert!(
         !stdout2.contains("Building dependency set") && !stderr2.contains("Building dependency set"),
-        "wt2 must reuse Dep from shared cache without rebuilding dependency set:\nstdout:\n{stdout2}\nstderr:\n{stderr2}",
+        "wt2-longer must reuse Dep from shared cache without rebuilding dependency set:\nstdout:\n{stdout2}\nstderr:\n{stderr2}",
     );
     assert!(
         !stdout2.contains("Built Dep.") && !stderr2.contains("Built Dep."),
-        "wt2 must not rebuild any Dep module:\nstdout:\n{stdout2}\nstderr:\n{stderr2}",
+        "wt2-longer must not rebuild any Dep module:\nstdout:\n{stdout2}\nstderr:\n{stderr2}",
     );
 
-    // 3. Soundness: App.EmbedPath embeds its own absolute path, so wt2 MUST rebuild it with wt2's path (not wt1's).
-    let out_embed = run_build(&ws2, &["App.CheckEmbed"]);
+    // 3. Soundness: both App.EmbedPath and App.EmbedLen (non-path derived length) must fail closed and rebuild with
+    // wt2-longer's own values, and App.UseSpoof (spoofed headerLinter name from another module) must emit wt2-longer's length.
+    let out_embed = run_build(&ws2, &["App.CheckEmbed", "App.UseSpoof"]);
     let stdout_e = String::from_utf8_lossy(&out_embed.stdout);
     let stderr_e = String::from_utf8_lossy(&out_embed.stderr);
     assert!(
         out_embed.status.success(),
-        "wt2 App.CheckEmbed must see wt2's own path (not wt1's):\nstdout:\n{stdout_e}\nstderr:\n{stderr_e}",
+        "wt2-longer App.CheckEmbed/UseSpoof must see wt2-longer's own path and length:\nstdout:\n{stdout_e}\nstderr:\n{stderr_e}",
+    );
+    let spoof_len2 = ws2.join("App/UseSpoof.lean").to_string_lossy().len();
+    let spoof_msg2 = fs::read_to_string(ws2.join(".lake/leap/build/App.UseSpoof.messages")).unwrap_or_default();
+    assert!(
+        spoof_msg2.contains(&format!("spoof.len={spoof_len2}")),
+        "spoofed headerLinter from non-Mathlib module must fail closed (expected spoof.len={spoof_len2}):\n{spoof_msg2}",
     );
 
-    // 4. Soundness: editing wt2's package-relative `scripts/rules.json` invalidates Dep.HeaderLike in wt2.
-    fs::write(ws2.join("packages/dep/scripts/rules.json"), "{\"ok\": false}\n").unwrap();
+    // 4. Soundness: editing wt2-longer's package-relative `scripts/forbiddenDirs.json` invalidates Dep.HeaderUser.
+    fs::write(ws2.join("packages/dep/scripts/forbiddenDirs.json"), "{\"ok\": false}\n").unwrap();
     let out3 = run_build(&ws2, &["App.Use"]);
     let stdout3 = String::from_utf8_lossy(&out3.stdout);
     let stderr3 = String::from_utf8_lossy(&out3.stderr);
-    assert!(out3.status.success(), "wt2 rebuild after rules.json edit failed:\nstdout:\n{stdout3}\nstderr:\n{stderr3}");
+    assert!(out3.status.success(), "wt2-longer rebuild after forbiddenDirs.json edit failed:\nstdout:\n{stdout3}\nstderr:\n{stderr3}");
     assert!(
-        stdout3.contains("Building dependency set") || stderr3.contains("Building dependency set") || stdout3.contains("Built Dep.HeaderLike"),
-        "editing wt2's scripts/rules.json must invalidate Dep.HeaderLike:\nstdout:\n{stdout3}\nstderr:\n{stderr3}",
+        stdout3.contains("Building dependency set") || stderr3.contains("Building dependency set") || stdout3.contains("Built Dep.HeaderUser"),
+        "editing wt2-longer's scripts/forbiddenDirs.json must invalidate Dep.HeaderUser:\nstdout:\n{stdout3}\nstderr:\n{stderr3}",
     );
 }
 

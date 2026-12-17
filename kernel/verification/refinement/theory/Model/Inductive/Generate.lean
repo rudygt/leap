@@ -332,6 +332,119 @@ def Term.LevelsIn (ps : List Name) : Term → Prop
   | .letE t v b => t.LevelsIn ps ∧ v.LevelsIn ps ∧ b.LevelsIn ps
   | .proj _ _ s => s.LevelsIn ps
 
+/-- Every universe parameter occurring anywhere in an open term belongs to `ps`, independent of heads. -/
+def OpenTermH.LevelsIn {Hd : Type} (ps : List Name) : OpenTermH Hd → Prop
+  | .bound _ | .free _ | .natLit _ | .strLit _ => True
+  | .sort l => l.ParamsIn ps
+  | .const _ ls => ∀ l ∈ ls, l.ParamsIn ps
+  | .app f a => f.LevelsIn ps ∧ a.LevelsIn ps
+  | .lam t b | .pi t b => t.LevelsIn ps ∧ b.LevelsIn ps
+  | .letE t v b => t.LevelsIn ps ∧ v.LevelsIn ps ∧ b.LevelsIn ps
+  | .proj _ _ s => s.LevelsIn ps
+
+/-- Mapping heads preserves universe parameter membership in `ps`. -/
+theorem OpenTermH.levelsIn_mapHead {Hd₁ Hd₂ : Type} (f : Hd₁ → Hd₂) {ps : List Name} :
+    ∀ {t : OpenTermH Hd₁}, (t.mapHead f).LevelsIn ps ↔ t.LevelsIn ps
+  | .bound _ | .free _ | .natLit _ | .strLit _ | .sort _ | .const _ _ => Iff.rfl
+  | .app a b | .lam a b | .pi a b =>
+    and_congr (OpenTermH.levelsIn_mapHead f (t := a)) (OpenTermH.levelsIn_mapHead f (t := b))
+  | .letE t v b =>
+    and_congr (OpenTermH.levelsIn_mapHead f (t := t))
+      (and_congr (OpenTermH.levelsIn_mapHead f (t := v)) (OpenTermH.levelsIn_mapHead f (t := b)))
+  | .proj _ _ s => OpenTermH.levelsIn_mapHead f (t := s)
+
+/-- Variable substitution preserves `LevelsIn ps` when all replacements lie in `ps`. -/
+theorem OpenTermH.levelsIn_mapVars {Hd : Type} {ps : List Name}
+    {fb ff : Nat → Nat → OpenTermH Hd}
+    (hfb : ∀ d i, (fb d i).LevelsIn ps) (hff : ∀ d x, (ff d x).LevelsIn ps) :
+    ∀ {t : OpenTermH Hd} (d : Nat), t.LevelsIn ps → (t.mapVars fb ff d).LevelsIn ps
+  | .bound i, d, _ => hfb d i
+  | .free x, d, _ => hff d x
+  | .sort _, _, h | .const _ _, _, h => h
+  | .app f a, d, ⟨h1, h2⟩ =>
+    ⟨OpenTermH.levelsIn_mapVars hfb hff (t := f) d h1,
+     OpenTermH.levelsIn_mapVars hfb hff (t := a) d h2⟩
+  | .lam t b, d, ⟨h1, h2⟩ =>
+    ⟨OpenTermH.levelsIn_mapVars hfb hff (t := t) d h1,
+     OpenTermH.levelsIn_mapVars hfb hff (t := b) (d + 1) h2⟩
+  | .pi t b, d, ⟨h1, h2⟩ =>
+    ⟨OpenTermH.levelsIn_mapVars hfb hff (t := t) d h1,
+     OpenTermH.levelsIn_mapVars hfb hff (t := b) (d + 1) h2⟩
+  | .letE t v b, d, ⟨h1, h2, h3⟩ =>
+    ⟨OpenTermH.levelsIn_mapVars hfb hff (t := t) d h1,
+     OpenTermH.levelsIn_mapVars hfb hff (t := v) d h2,
+     OpenTermH.levelsIn_mapVars hfb hff (t := b) (d + 1) h3⟩
+  | .proj _ _ s, d, h => OpenTermH.levelsIn_mapVars hfb hff (t := s) d h
+  | .natLit _, _, _ | .strLit _, _, _ => trivial
+
+/-- Shifting bound indices preserves `LevelsIn ps`. -/
+theorem OpenTermH.levelsIn_shift {Hd : Type} {ps : List Name}
+    {t : OpenTermH Hd} (k : Nat) (ht : t.LevelsIn ps) : (t.shift k).LevelsIn ps :=
+  OpenTermH.levelsIn_mapVars (fun _ _ => by dsimp [OpenTermH.LevelsIn])
+    (fun _ _ => by dsimp [OpenTermH.LevelsIn]) 0 ht
+
+/-- Substituting a term in `LevelsIn ps` for a bound variable preserves `LevelsIn ps`. -/
+theorem OpenTermH.levelsIn_substOne {Hd : Type} {ps : List Name} {v : OpenTermH Hd}
+    (hv : v.LevelsIn ps) {t : OpenTermH Hd} (d : Nat) (ht : t.LevelsIn ps) :
+    (t.substOne v d).LevelsIn ps :=
+  OpenTermH.levelsIn_mapVars
+    (fun d' i => by
+      by_cases h1 : i < d'
+      · simp [h1, OpenTermH.LevelsIn]
+      · by_cases h2 : i = d'
+        · simp [h2]; exact OpenTermH.levelsIn_shift d' hv
+        · simp [h1, h2, OpenTermH.LevelsIn])
+    (fun _ _ => by dsimp [OpenTermH.LevelsIn]) d ht
+
+private theorem OpenTermH.levelsIn_abstractOne {Hd : Type} {ps : List Name}
+    (x : Nat) {t : OpenTermH Hd} (ht : t.LevelsIn ps) : (t.abstractOne x).LevelsIn ps :=
+  OpenTermH.levelsIn_mapVars (fun _ _ => by dsimp [OpenTermH.LevelsIn])
+    (fun _ _ => by split <;> dsimp [OpenTermH.LevelsIn]) 0 ht
+
+/-- Opening bound variables to free variables preserves `LevelsIn ps`. -/
+theorem OpenTermH.levelsIn_openAt {Hd : Type} {ps : List Name}
+    (xs : List Nat) {t : OpenTermH Hd} (ht : t.LevelsIn ps) : (t.openAt xs).LevelsIn ps :=
+  OpenTermH.levelsIn_mapVars (fun _ _ => by split <;> dsimp [OpenTermH.LevelsIn])
+    (fun _ _ => by dsimp [OpenTermH.LevelsIn]) 0 ht
+
+/-- An iterated application lies in `LevelsIn ps` iff its head and every argument do. -/
+theorem OpenTermH.levelsIn_apps_iff {Hd : Type} {ps : List Name} :
+    ∀ {f : OpenTermH Hd} {xs : List (OpenTermH Hd)},
+      (f.apps xs).LevelsIn ps ↔ f.LevelsIn ps ∧ ∀ x ∈ xs, x.LevelsIn ps
+  | _, [] => by simp [OpenTermH.apps]
+  | f, x :: xs => by
+    constructor
+    · intro h
+      have ⟨hfx, hxs⟩ := (OpenTermH.levelsIn_apps_iff (f := .app f x) (xs := xs)).mp h
+      exact ⟨hfx.1, fun z hz => (List.mem_cons.mp hz).elim (fun hEq => hEq ▸ hfx.2) (hxs z)⟩
+    · intro ⟨hf, hxs⟩
+      exact (OpenTermH.levelsIn_apps_iff (f := .app f x) (xs := xs)).mpr
+        ⟨⟨hf, hxs x (List.mem_cons_self ..)⟩, fun z hz => hxs z (List.mem_cons_of_mem _ hz)⟩
+
+/-- Splitting a term in `LevelsIn ps` into its spine preserves `LevelsIn ps` on head and arguments. -/
+theorem OpenTermH.levelsIn_spine {Hd : Type} {ps : List Name} :
+    ∀ {e : OpenTermH Hd}, e.LevelsIn ps →
+      e.spine.1.LevelsIn ps ∧ ∀ x ∈ e.spine.2, x.LevelsIn ps
+  | .app f a, ⟨hf, ha⟩ => by
+    have ⟨h1, h2⟩ := OpenTermH.levelsIn_spine (e := f) hf
+    simp only [OpenTermH.spine]
+    exact ⟨h1, fun x hx => (List.mem_append.mp hx).elim (h2 x) (fun h => by simp at h; exact h ▸ ha)⟩
+  | .bound _, h | .free _, h | .sort _, h | .const _ _, h | .lam _ _, h
+  | .pi _ _, h | .letE _ _ _, h | .proj _ _ _, h | .natLit _, h | .strLit _, h =>
+    ⟨h, fun _ hx => nomatch hx⟩
+
+/-- Binding raw open binders over a body in `LevelsIn ps` preserves `LevelsIn ps`. -/
+theorem OpenTermH.levelsIn_bindRaw {Hd : Type} {ps : List Name} {isLam : Bool} :
+    ∀ {bs : List (OpenBinderH Hd)} {body : OpenTermH Hd},
+      (∀ b ∈ bs, b.2.LevelsIn ps) → body.LevelsIn ps →
+      (OpenTermH.bindRaw isLam bs body).LevelsIn ps
+  | [], _, _, hbody => hbody
+  | b :: bs, body, hbs, hbody => by
+    have hrest := OpenTermH.levelsIn_bindRaw (isLam := isLam)
+      (fun x hx => hbs x (List.mem_cons_of_mem _ hx)) hbody
+    have habs := OpenTermH.levelsIn_abstractOne b.1 hrest
+    cases isLam <;> exact ⟨hbs b (List.mem_cons_self ..), habs⟩
+
 /-- `t` contains a `.const n ls` node at some position. -/
 def Term.HasConst (n : Name) (ls : List ULevel) : Term → Prop
   | .const n' ls' => n' = n ∧ ls' = ls

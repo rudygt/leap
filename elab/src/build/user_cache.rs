@@ -712,7 +712,7 @@ impl UserCache {
         build: &Path,
         path_dependent: bool,
     ) -> bool {
-        self.record_with_interface(module, key, None, None, artifact, messages, reads, source, workspace, None, build, path_dependent, false)
+        self.record_with_interface(module, key, None, None, artifact, messages, reads, source, workspace, None, build, path_dependent)
     }
 
     /// Like [`UserCache::record`], additionally publishing under `iface_key` and storing `self_digests` so
@@ -732,7 +732,6 @@ impl UserCache {
         module_name: Option<&str>,
         build: &Path,
         path_dependent: bool,
-        source_derived_reads: bool,
     ) -> bool {
         let norm_src = normalize_source(source);
         let dir = norm_src.parent().expect("a source's directory");
@@ -740,7 +739,6 @@ impl UserCache {
         let norm_ws = normalize_source(workspace);
         let mod_root = module_name.and_then(|n| module_source_root(&norm_src, n));
         let canon_mod_root = mod_root.as_ref().map(|r| canonical_path(r));
-        let mut source_bytes: Option<Option<Vec<u8>>> = None;
         let mut effective_path_dependent = path_dependent;
         let mut recorded_reads: Vec<serde_json::Value> = Vec::with_capacity(reads.len());
         for read in reads {
@@ -760,11 +758,7 @@ impl UserCache {
                 let in_mod_tree = in_ws
                     || mod_root.as_ref().is_some_and(|r| clean_abs.starts_with(r))
                     || canon_mod_root.as_ref().is_some_and(|r| clean_abs.starts_with(r));
-                let derived_in_tree = source_derived_reads
-                    && clean_raw == clean_abs
-                    && in_mod_tree
-                    && !source_mentions_path(source, &clean_abs, &mut source_bytes);
-                if read.source_relative || derived_in_tree {
+                if read.source_relative {
                     if clean_raw != clean_abs {
                         return false;
                     }
@@ -1052,19 +1046,6 @@ pub(super) fn module_source_root(source: &Path, module_name: &str) -> Option<Pat
         cur = cur.parent()?;
     }
     Some(cur.to_path_buf())
-}
-
-/// Whether `source`'s text literally mentions `target` (fail-closed if `source` cannot be read): prevents a hardcoded
-/// literal absolute path inside a module from being recorded as source-relative even if the module also observed
-/// `fileName`.
-fn source_mentions_path(source: &Path, target: &Path, cache: &mut Option<Option<Vec<u8>>>) -> bool {
-    let bytes = cache.get_or_insert_with(|| std::fs::read(source).ok());
-    let Some(src) = bytes.as_deref() else {
-        return true;
-    };
-    let needle = target.to_string_lossy();
-    let needle = needle.as_bytes();
-    !needle.is_empty() && src.windows(needle.len()).any(|w| w == needle)
 }
 
 pub(crate) fn normalize_source(source: &Path) -> PathBuf {
@@ -1927,7 +1908,7 @@ mod tests {
 
         assert!(cache.record_with_interface(
             &mod_key, &exact_old, Some(&iface_key), Some(digests),
-            &art_old, "warn\n", std::slice::from_ref(&read), &src, &ws, None, &build, false, false,
+            &art_old, "warn\n", std::slice::from_ref(&read), &src, &ws, None, &build, false,
         ));
         let hit = cache.lookup_in(&iface_key, &src, &ws, false).expect("interface key hits");
         assert_eq!(hit.artifact, art_old);
@@ -1993,7 +1974,8 @@ mod tests {
         };
         let art = mk_art(b"mathlib-foo");
 
-        // 1. Package-relative reads from a path-dep outside `ws` (`wt1/deps/mathlib` while `ws = wt1/app`) hit in `wt2`.
+        // 1. Package-relative reads marked `source_relative` (as recorded inside `include_str` and Mathlib's
+        // `headerLinter`, including path-deps outside `ws`) hit portably in `wt2` via `parent_rel`.
         let key_hdr = [80; 32];
         let src1 = wt1.join("deps/mathlib/Mathlib/Data/Foo.lean");
         let src2 = wt2.join("deps/mathlib/Mathlib/Data/Foo.lean");
@@ -2005,15 +1987,14 @@ mod tests {
             &art,
             "",
             &[
-                abs_read(wt1.join("deps/mathlib/Mathlib.lean")),
-                abs_read(wt1.join("deps/mathlib/scripts/forbiddenDirs.json")),
+                src_read(wt1.join("deps/mathlib/Mathlib.lean")),
+                src_read(wt1.join("deps/mathlib/scripts/forbiddenDirs.json")),
             ],
             &src1,
             &wt1.join("app"),
             Some("Mathlib.Data.Foo"),
             &build,
             false,
-            true,
         ));
         let hit2 = cache.lookup_in(&key_hdr, &src2, &wt2.join("app"), false).expect("portable hit in wt2");
         assert!(!hit2.path_dependent);
@@ -2022,7 +2003,7 @@ mod tests {
         std::fs::write(wt2.join("deps/mathlib/scripts/forbiddenDirs.json"), "{\"a\": []}\n").unwrap();
         assert!(cache.lookup_in(&key_hdr, &src2, &wt2.join("app"), false).is_none());
 
-        // 2. Hardcoded literal path inside source text stays path-dependent even when `source_derived_reads = true`.
+        // 2. Any in-tree absolute read NOT marked `source_relative` fails closed as path-dependent.
         let lit_file = wt1.join("deps/mathlib/scripts/forbiddenDirs.json");
         let src_lit1 = wt1.join("deps/mathlib/Mathlib/Data/Lit.lean");
         let src_lit2 = wt2.join("deps/mathlib/Mathlib/Data/Lit.lean");
@@ -2043,7 +2024,6 @@ mod tests {
             Some("Mathlib.Data.Lit"),
             &build,
             false,
-            true,
         ));
         assert!(cache.lookup_in(&key_lit, &src_lit1, &wt1.join("app"), false).unwrap().path_dependent);
         assert!(cache.lookup_in(&key_lit, &src_lit2, &wt2.join("app"), false).is_none());
@@ -2063,7 +2043,6 @@ mod tests {
             &wt1.join("app"),
             Some("Mathlib.Data.Foo"),
             &build,
-            false,
             false,
         ));
         let ext_hit = cache.lookup_in(&key_ext, &src2, &wt2.join("app"), false).expect("cross-worktree hit for toolchain binary");

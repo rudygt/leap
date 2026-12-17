@@ -1,4 +1,5 @@
 import Layered.Stateful.DeclareInstallP
+import SessionTheory.ListLemmas
 import Layered.Stateful.EvalPollSimInductive
 import Layered.Stateful.EvalPollSimNestedReplay
 import Layered.Stateful.InductiveFrontP
@@ -370,7 +371,7 @@ theorem add_typed_lowering_runP {s s' : parse.Input} {k : Model.K} {g : RepGhost
   have i0mem : i0 ∈ indsA := by
     rw [← indsVal]
     exact List.mem_of_getElem? (by simpa [vec_deref_val] using first)
-  obtain ⟨tyb, -, lowered, -⟩ := HostBridge.forall₂_mem_right indRows i0mem
+  obtain ⟨tyb, -, lowered, -⟩ := List.Forall₂.mem_right indRows _ i0mem
   obtain ⟨-, -, -, -, -, -, -, hparams, -, -⟩ := into_decl_ok lowered
   have namesBound : ∀ p ∈ (alloc.vec.Vec.deref header.ps).val, p.val < arenaLen s.env.names := by
     intro p hp
@@ -423,18 +424,18 @@ private theorem LoweredBlock.inputsWF {s₀ s : parse.Input} {block : declaratio
       ind.ctors.val = tyb.constructors.val.map (·.signature.name) ∧
       ind.all.val = block.types.val.map (·.signature.name) := by
     intro ind mem
-    obtain ⟨tyb, tybMem, rel⟩ := HostBridge.forall₂_mem_right lowered.types mem
+    obtain ⟨tyb, tybMem, rel⟩ := List.Forall₂.mem_right lowered.types _ mem
     obtain ⟨h, n, nm, -, -⟩ := lowered_axiom_bounds keys terms rel.1
     exact ⟨tyb, tybMem, h, n, nm, rel.2.2.2.1, rel.2.2.2.2.2.2.2⟩
   have typeName : ∀ tyb ∈ block.types.val, tyb.signature.name.val < arenaLen s₀.env.names := by
     intro tyb mem
-    obtain ⟨ind, -, rel⟩ := HostBridge.forall₂_mem_right lowered.types.flip mem
+    obtain ⟨ind, -, rel⟩ := List.Forall₂.mem_right lowered.types.flip _ mem
     obtain ⟨-, n, nm, -, -⟩ := lowered_axiom_bounds keys terms rel.1
     exact nm ▸ n.1
   have submittedOf : ∀ c ∈ ctors0.val, ∃ tyb ∈ block.types.val,
       DeclHandlesIn s₀.t c.d ∧ DeclNamesIn (arenaLen s₀.env.names) c.d ∧ c.induct = tyb.signature.name := by
     intro c mem
-    obtain ⟨p, pMem, rel⟩ := HostBridge.forall₂_mem_right lowered.submitted mem
+    obtain ⟨p, pMem, rel⟩ := List.Forall₂.mem_right lowered.submitted _ mem
     obtain ⟨tyb, tybMem, inner⟩ := List.mem_flatMap.mp pMem
     obtain ⟨⟨cb, j⟩, -, rfl⟩ := List.mem_map.mp inner
     obtain ⟨h, n, -, -, -⟩ := lowered_axiom_bounds keys terms rel.1
@@ -447,7 +448,7 @@ private theorem LoweredBlock.inputsWF {s₀ s : parse.Input} {block : declaratio
       List.mem_zipIdx_iff_getElem?.mpr (by simp [hj, hget])
     have pMem : (tyb, j, cb) ∈ block.types.val.flatMap fun t => t.constructors.val.zipIdx.map fun (cb, j) => (t, j, cb) :=
       List.mem_flatMap.mpr ⟨tyb, tybMem, List.mem_map.mpr ⟨(cb, j), zmem, rfl⟩⟩
-    obtain ⟨c, -, rel⟩ := HostBridge.forall₂_mem_right lowered.submitted.flip pMem
+    obtain ⟨c, -, rel⟩ := List.Forall₂.mem_right lowered.submitted.flip _ pMem
     obtain ⟨-, n, nm, -, -⟩ := lowered_axiom_bounds keys terms rel.1
     exact nm ▸ n.1
   -- The header's parameter levels.
@@ -485,7 +486,7 @@ private theorem LoweredBlock.ctors_identity {s₀ s : parse.Input} {block : decl
     (lowered : LoweredBlock s₀ block inds ctors0 ctors header s) : ∀ c ∈ ctors.val, c.d.identity = none := by
   intro c hc
   have hc0 : c ∈ ctors0.val := ordered_ctors_mem lowered.ordered c hc
-  obtain ⟨p, -, hsub⟩ := forall₂_mem_right_mem lowered.submitted c hc0
+  obtain ⟨p, -, hsub⟩ := List.Forall₂.mem_right lowered.submitted c hc0
   exact (signature_into_decl_ok hsub.1).2.2.2.2.2.2.1
 
 /-- m3-inductive §1.8: every lowered constructor's field count fits in `U32` (so `≤ 2 ^ 32`), from
@@ -495,7 +496,7 @@ private theorem LoweredBlock.ctors_fields {s₀ s : parse.Input} {block : declar
     (lowered : LoweredBlock s₀ block inds ctors0 ctors header s) : ∀ c ∈ ctors.val, c.fields.val ≤ 2 ^ 32 := by
   intro c hc
   have hc0 : c ∈ ctors0.val := ordered_ctors_mem lowered.ordered c hc
-  obtain ⟨p, -, hsub⟩ := forall₂_mem_right_mem lowered.submitted c hc0
+  obtain ⟨p, -, hsub⟩ := List.Forall₂.mem_right lowered.submitted c hc0
   rw [hsub.2.2.2.2]
   exact Nat.le_of_lt p.2.2.fields.hBounds
 
@@ -724,8 +725,8 @@ private theorem lowered_parent {s : parse.Input} {np : U32} {names : List U32}
     (lowered : List.Forall₂ (LoweredFormer s np names) source groups) :
     ∀ g ∈ groups, ∀ c ∈ g.2, c.induct = g.1.d.name := by
   intro g hg c hc
-  obtain ⟨raw, _, lower⟩ := forall₂_mem_right' lowered hg
-  obtain ⟨_, _, step⟩ := forall₂_mem_right' lower.2.2.2.2.2 hc
+  obtain ⟨raw, _, lower⟩ := List.Forall₂.mem_right lowered _ hg
+  obtain ⟨_, _, step⟩ := List.Forall₂.mem_right lower.2.2.2.2.2 _ hc
   exact step.2.1.trans (into_decl_ok lower.1).1.symm
 
 private theorem filter_lowered_group
@@ -887,7 +888,7 @@ private theorem LoweredBlock.denotes {s₀ s : parse.Input} {k : Model.K} {g : R
   obtain ⟨gs, rel, hi, hc, filtering⟩ := lowered.group_order hdistinct
   obtain ⟨names, i₀, first, np, ps, levels, -⟩ := block_header_ok lowered.header
   rw [vec_deref_val] at names first
-  obtain ⟨raw, -, step⟩ := HostBridge.forall₂_mem_right lowered.types (List.mem_of_getElem? first)
+  obtain ⟨raw, -, step⟩ := List.Forall₂.mem_right lowered.types _ (List.mem_of_getElem? first)
   obtain ⟨-, bounds, -, nodup, -⟩ := lowered_axiom_bounds hin₀.store.keys hin₀.store.terms step.1
   have psBound : ∀ p ∈ (alloc.vec.Vec.deref header.ps).val, p.val < arenaLen s₀.env.names := by
     rw [vec_deref_val, ps]

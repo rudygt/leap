@@ -1,4 +1,5 @@
 import Layered.Check.CheckBlockBasics
+import SessionTheory.ListLemmas
 import Layered.Check.LitScoping
 import Layered.Check.BaseLen
 import Layered.Stateful.Phys
@@ -2342,7 +2343,7 @@ private theorem openedNodup {nodes : scope_backend.Storage} {locals : alloc.vec.
   | @cons v q vs qs first paired ih =>
     rw [List.pairwise_cons] at order
     refine List.nodup_cons.mpr ⟨fun hv => ?_, ih order.2⟩
-    obtain ⟨r, mem, next⟩ := forall₂_mem_right_mem paired.flip v hv
+    obtain ⟨r, mem, next⟩ := List.Forall₂.mem_right paired.flip v hv
     obtain ⟨_, _, cell1, _, _⟩ := first
     obtain ⟨_, _, cell2, _, _⟩ := next
     have eq := expr_ast.Node.Free.inj (Option.some.inj (cell1.symm.trans cell2))
@@ -3917,7 +3918,7 @@ private theorem nestedHitScopedLit {gL : LitGate} {Allow : U32 → Prop} {T : Ty
         refine ⟨⟨_, readHead, fun j occ => free j (freeIn_spine_head occ), fun hl => hnl (rawBad_spine_head hl)⟩,
           read, ho, argsOK, ?_⟩
         intro p mem
-        obtain ⟨r, mr, hr⟩ := forall₂_mem_right_mem readArgs.flip p mem
+        obtain ⟨r, mr, hr⟩ := List.Forall₂.mem_right readArgs.flip p mem
         exact ⟨r, hr, fun j occ => free j (freeIn_spine_arg mr occ), fun hl => hnl (rawBad_spine_arg mr hl)⟩
   | _ => cases Result.ok_injective h
 
@@ -3925,7 +3926,7 @@ private theorem NestedRestoreAtLit.paramsScoped {gL : LitGate} {Allow : U32 → 
     {self : inductive.Nested} {pqs : List (U32 × RawTerm)} (restore : NestedRestoreAtLit nodes gL self pqs) :
     ∀ p ∈ self.params.val, RawScopedBad nodes gL Allow p (paramsF pqs) := by
   intro p mem
-  obtain ⟨q, hq, _, _, cell, _, _⟩ := forall₂_mem_right_mem restore.2.1.1.flip p mem
+  obtain ⟨q, hq, _, _, cell, _, _⟩ := List.Forall₂.mem_right restore.2.1.1.flip p mem
   exact ⟨.free q.1, .free cell, fun j occ => .inr ⟨q, hq, congrArg UScalar.val occ⟩, fun hl => hl⟩
 
 private theorem nestedHitScoped {T : Type} {check : core.ops.function.FnOnce T (Slice U32) Bool}
@@ -6829,7 +6830,7 @@ private theorem zeroRankArguments {n : inductive.Nested} {inp : parse.Input} {pq
   have defs := sliceCloneFromEq (inst := core.clone.CloneU32) (fun _ _ h => (Result.ok_injective h).symm) copy
   rw [vec_deref_val, defs, args_deref okArgs read]
   intro p member
-  obtain ⟨arg, argMem, decode⟩ := forall₂_mem_right_mem decodedArgs.flip p member
+  obtain ⟨arg, argMem, decode⟩ := List.Forall₂.mem_right decodedArgs.flip p member
   exact ⟨arg, decode, fun i h => inScope i (freeIn_spine_arg argMem h)⟩
 
 private theorem zeroRankLevels {inp : parse.Input} {head nm : U32} {empty : Bool} {vec : alloc.vec.Vec U32}

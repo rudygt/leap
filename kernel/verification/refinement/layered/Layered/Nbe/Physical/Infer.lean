@@ -6,6 +6,7 @@ import Layered.Nbe.Rescope
 import Layered.Nbe.Physical.PureHelpers
 import LeapRefinement.Host.PureRun
 import LeapRefinement.Host.Twin.Bodies.L014_0
+import SessionTheory.ListLemmas
 
 /-!
 # Batch D: `check_argument`, `infer_compound*`, and `infer*`
@@ -4628,14 +4629,6 @@ private theorem pushArgs_substOpt_sp (σ : CEnv) (as_ : List CVal) :
     rw [List.foldl_cons]
     exact ih (σ.push a)
 
-private theorem forall₂_getElem_sp {α β : Type} {R : α → β → Prop} :
-    ∀ {xs : List α} {ys : List β}, List.Forall₂ R xs ys →
-      ∀ (i : Nat) (hx : i < xs.length) (hy : i < ys.length), R (xs[i]'hx) (ys[i]'hy)
-  | [], [], .nil, _, hx, _ => by simp at hx
-  | _ :: _, _ :: _, .cons hab _, 0, _, _ => hab
-  | _ :: _, _ :: _, .cons _ htl, i + 1, hx, hy =>
-    forall₂_getElem_sp htl i (Nat.lt_of_succ_lt_succ hx) (Nat.lt_of_succ_lt_succ hy)
-
 private theorem forall₂_take_zero_sp {α β : Type} {R : α → β → Prop} {xs : List α} {ys : List β}
     {k : Nat} (hk : k = 0) (h : List.Forall₂ R (xs.take k) ys) : ys = [] := by
   subst hk
@@ -4705,7 +4698,7 @@ private theorem eval_under_args_mut_loop_spec_sp {W : World} :
           rw [hdrop]; exact List.mem_cons_of_mem _ hu
         obtain ⟨k, hk, hget⟩ := List.mem_iff_getElem.mp hu
         have hreadU : ReadsVal (EngineRd en) u (asTl[k]'(by rw [← htl.length_eq]; exact hk)) :=
-          hget ▸ forall₂_getElem_sp htl k hk (by rw [← htl.length_eq]; exact hk)
+          hget ▸ List.Forall₂.getElem htl k hk (by rw [← htl.length_eq]; exact hk)
         rw [hp1.ghost.valOrigin hreadU]
         exact huSlice u hmemU
       obtain ⟨G2, hp2, hrep', hu'⟩ := ih hp1.inv hrep2 htl1 hallow huEnv2 huTl h

@@ -2,6 +2,7 @@ import LeapRefinement.Host.Twin.Bodies.L014_0
 import LeapRefinement.Host.PureRun
 import Layered.Nbe.Physical.Contracts
 import Layered.Nbe.Physical.CoreBodiesD
+import SessionTheory.ListLemmas
 
 /-!
 # Batch D: `spine_type_loop` and `spine_type` Step Theorems
@@ -56,16 +57,6 @@ private theorem spine_forall2 {R : Rd} {sp : U32} {args : List CVal} {vs : List 
       · rw [List.getElem?_eq_none (by omega), List.getElem?_eq_none (by omega)]
     rw [hvsEq]
     exact List.forall₂_iff_get.mpr ⟨by omega, fun k hk1 hk2 => hreads0 k hk1⟩
-
-private theorem forall₂_getElem {α β : Type} {P : α → β → Prop} {xs : List α} {ys : List β}
-    (h : List.Forall₂ P xs ys) (k : Nat) (hx : k < xs.length) (hy : k < ys.length) :
-    P (xs[k]'hx) (ys[k]'hy) := by
-  induction h generalizing k with
-  | nil => simp at hx
-  | cons hp _ ih =>
-    cases k with
-    | zero => exact hp
-    | succ k' => exact ih k' (by simpa using hx) (by simpa using hy)
 
 private theorem forall₂_take {α β : Type} {P : α → β → Prop} :
     ∀ (n : Nat) {xs : List α} {ys : List β}, List.Forall₂ P xs ys →
@@ -254,7 +245,7 @@ private theorem spine_head_arg_us_post {W : World} {G G' : Ghost} {Δ : Ctx} {en
     obtain ⟨k, hk, rfl⟩ := List.getElem_of_mem hu
     have hkA : k < args.length := hforAll.length_eq ▸ hk
     have hru : ReadsVal (EngineRd en) (vs[k]'hk) (args[k]'hkA) :=
-      forall₂_getElem hforAll k hk hkA
+      List.Forall₂.getElem hforAll k hk hkA
     rw [hp.ghost.valOrigin hru]
     exact hargUs _ hu
 
@@ -459,7 +450,7 @@ private theorem spine_arg_read {R : Rd} {sp : U32} {start1 pos i : Usize} {a : n
     exact Option.some.inj hget.symm
   have haR : ReadsVal R a (args[pos.val]'hposArgs) := by
     rw [haEq]
-    exact forall₂_getElem hforAll pos.val hposVs hposArgs
+    exact List.Forall₂.getElem hforAll pos.val hposVs hposArgs
   refine ⟨hposVs, hposArgs, hiVal, haEq, haR, haEq ▸ List.getElem_mem hposVs, fun d hd => ?_⟩
   cases hd with
   | neutral _ hargsD => exact hargsD _ (List.getElem_mem hposArgs)

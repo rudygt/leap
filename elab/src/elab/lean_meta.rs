@@ -135,6 +135,8 @@ pub struct HostFns {
     realization_state: [u32; 4],
     never_extract_attr: u32,
     has_tag: u32,
+    linters_ref: u32,
+    scoped_header_linter: u32,
     /// `Simp.preDefault`, whose closures carry the simprocs `Simp.mkMethods` runs.
     simp_pre_default: Option<lean_rt::typed::IrFn<lean_rt::overrides::SimpPreDefaultBoxed>>,
 }
@@ -2143,6 +2145,7 @@ fn load_rt<C: Core>(images: Images, shared: Option<lean_rt::interp::SharedImport
         rt.over_typed("leap.macro.hasDecl", m_has_decl::<C>());
         rt.over_typed("leap.macro.resolveNamespace", m_resolve_namespace::<C>());
         rt.over_typed("leap.macro.resolveGlobalName", m_resolve_global_name::<C>());
+        rt.over_typed("leap.macro.scopedHeaderLinter", m_scoped_header_linter::<C>());
         boundary::register(rt);
         discr_tree::register(rt);
         library_search::register(rt);
@@ -2445,6 +2448,8 @@ impl<C: Core> Meta<C> {
             never_extract_attr: fun(&mut rt, "Lean.neverExtractAttr"),
            
             has_tag: fun(&mut rt, "Lean.TagAttribute.hasTag"),
+            linters_ref: fun(&mut rt, "Lean.Elab.Command.lintersRef"),
+            scoped_header_linter: rt.fun_id_of(Obj::<lean_rt::views::Name>::of_str("leap.macro.scopedHeaderLinter").borrow()),
             simp_pre_default: Some(rt.ir_fn().unwrap_or_else(|e| panic!("meta layer: {}", e.0))),
         };
         // The functions the host calls through `lean_rt::calls`, each as its stub passes it.
@@ -2496,6 +2501,9 @@ impl<C: Core> Meta<C> {
             let t = std::time::Instant::now();
             let n = rt.init_order.len();
             let failed = rt.run_inits();
+            if runs.iter().enumerate().any(|(i, &ran)| ran && name_string(rt.host.im.module_name(i)) == "Mathlib.Tactic.Linter.Header") {
+                let _ = env::wrap_header_linter(&mut rt, 0);
+            }
             rt.release_prepared_cache();
             if std::env::var_os("LEAP_TRACE_META").is_some() || crate::cli::is_verbose() {
                 eprintln!("meta layer: ran {n} initializers in {:?}, {} failed", t.elapsed(), failed.len());
@@ -5978,9 +5986,6 @@ impl<C: Core> Elab<C> {
         if let Some(mut m) = Meta::<C>::enter_alone() {
             m.rt.host.frozen_mctxs.forget_tactics();
         }
-        if self.in_file && lean_rt::obj::release_unused_small_objects() != 0 {
-            crate::elab::return_freed_memory();
-        }
         r
     }
 
@@ -8342,6 +8347,21 @@ fn macro_state(st: MacroSt) -> lean_rt::interp::R<Obj<lean_rt::views::MacroState
     st.borrow().downcast::<lean_rt::views::MacroState>().map(|s| s.to_owned()).map_err(Trap)
 }
 
+lean_rt::prim! {
+    /// Scoped wrapper around `Mathlib.Linter.Style.Header.headerLinter.run`: marks its package-relative reads
+    /// (`Mathlib.lean`, `scripts/forbiddenDirs.json`, `Mathlib/Init.lean`) as `source_relative` and preserves
+    /// `file_name_observed` on normal completion while failing closed on exceptions or traps.
+    fn m_scoped_header_linter[C: Core](rt: MetaHost<C>, orig: Obj, stx: Obj, ctx: Obj, state: Obj, world: Obj) -> Obj {
+        let prev_obs = rt.file_name_observed();
+        let prev_src_rel = rt.io.set_source_relative_read(true);
+        let out = rt.apply_objs(orig, [stx, ctx, state, world]);
+        rt.io.set_source_relative_read(prev_src_rel);
+        if let Ok(ref res) = out && !res.borrow().is_scalar() && res.borrow().obj_tag() == 0 {
+            rt.set_file_name_observed(prev_obs);
+        }
+        out
+    }
+}
 lean_rt::prim! {
     fn m_expand_macro[C: Core](rt: MetaHost<C>, stx: Obj, _ctx: MacroCtx, st: MacroSt) -> MacroOut<lean_rt::view::Opt<lean_rt::views::Syntax>> {
         let stx = stx.borrow().downcast::<lean_rt::views::Syntax>().map_err(Trap)?.to_owned();

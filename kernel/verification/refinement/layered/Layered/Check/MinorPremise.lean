@@ -1,5 +1,6 @@
 import Layered.Check.Recursors
 import Layered.Check.IndApp
+import SessionTheory.ListLemmas
 
 /-!
 # Minor Premises (`inductive.rs`: `minor_premise`)
@@ -157,13 +158,6 @@ theorem length_lt_of_pairwise_pos {qs : List (U32 × RawTerm)} (hp : qs.Pairwise
       omega)
   simp only [List.length_map] at hl
   omega
-
-theorem forall₂_getElem?_some {α β : Type} {R : α → β → Prop} :
-    ∀ {l1 : List α} {l2 : List β}, List.Forall₂ R l1 l2 → ∀ {i : Nat} {x : α}, l1[i]? = some x →
-      ∃ y, l2[i]? = some y ∧ R x y
-  | _, _, .nil, _, _, hx => by simp at hx
-  | _, _, .cons hr _, 0, _, hx => by simp at hx; subst hx; exact ⟨_, rfl, hr⟩
-  | _, _, .cons _ hrest, _ + 1, _, hx => by simpa using forall₂_getElem?_some hrest (by simpa using hx)
 
 /-- `Terms::app` on the engine's terms as a checker step. -/
 theorem app_post {G : Ghost} {Δ : Ctx} {en : nbe.Engine} {f a i : U32} {t' : term.Terms} {rf ra : RawTerm}
@@ -404,7 +398,7 @@ theorem minor_premise_loop_ok (inds : Slice inductive.Ind) (params levels motive
       simp only [Aeneas.Std.uncurry_apply_pair] at h
       -- the motive application, the field application and the hypothesis type
       have hmq1 := hmq.imp fun _ _ hv => hv.grow hq1.xN hq1.locals
-      obtain ⟨mq, hmqi, hvm⟩ := forall₂_getElem?_some hmq1 hi5v
+      obtain ⟨mq, hmqi, hvm⟩ := List.Forall₂.getElem?_left hmq1 hi5v
       have hlocT : ckT.en.locals.val ≠ [] := by
         obtain ⟨ad, had⟩ := hq1.locals; rw [had]; simp [hne]
       obtain ⟨-, -, hcm, -, -⟩ := hvm
@@ -660,7 +654,7 @@ theorem minor_premise_ok {G : Ghost} {Δ : Ctx} {ck ck' : check.Checker} {c : in
   obtain ⟨hqF, hrF⟩ := apps_post hqP.inv hqP.outer (fun _ => hloc1)
     hrP (by rw [hdf]; exact (varOK_args hrun.1).imp fun _ _ h => h.mono hxCP.xN.cells) hcv1
   have hi2v := Layered.Nbe.slice_index_usize_eq hi2
-  obtain ⟨mq, hmqi, hvm⟩ := forall₂_getElem?_some (hmq.imp fun _ _ hv => hv.grow hq1.xN hq1.locals) hi2v
+  obtain ⟨mq, hmqi, hvm⟩ := List.Forall₂.getElem?_left (hmq.imp fun _ _ hv => hv.grow hq1.xN hq1.locals) hi2v
   obtain ⟨-, -, hcm, -, -⟩ := hvm
   have hxCF := hxCP.trans hqF
   obtain ⟨hqM, hrM⟩ := apps_post hqF.inv hqF.outer (fun _ => hloc1)

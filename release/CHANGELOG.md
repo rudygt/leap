@@ -9,6 +9,7 @@
 - Commands no longer count more heartbeats than stock Lean (none of the measured commands exceeds stock's count).
 - Large kernel-verification modules elaborate faster: term instantiation and abstraction use constant-time lookups and native fast paths, info trees are frozen once per command instead of repeatedly, and command scopes, open declarations and section variables are cached across frames.
 - Single-module builds elaborate theorem bodies and frontend linters in parallel across a bounded worker pool while committing declarations and diagnostics in source order, and cut single-module memory and disk I/O via lazy scoped parser compilation, sparse runtime native tables, empty-base map detachment, and skipping throwaway zygote pack arenas when no lanes are forked.
+- Cache path-dependence classification fails closed on any unexempted `getFileName` observation (including derived non-path values such as `utf8ByteSize`), limiting portable cross-worktree exceptions to static relative `include_str` expressions and Mathlib's `Mathlib.Linter.Style.Header.headerLinter`.
 
 ## 4.36-0.8
 
