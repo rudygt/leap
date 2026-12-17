@@ -150,7 +150,7 @@ struct RedExtra {
 /// Imported reducibility entries share one source index. A view retains its visible sources and local overrides.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Reducibility {
-    entries: SharedMap<Name, Option<Red>>,
+    entries: im::OrdMap<Name, Option<Red>>,
     imported: RedIndex,
     sources: crate::shared::Shared<Vec<u64>>,
     extra: im::Vector<RedExtra>,
@@ -173,13 +173,65 @@ fn red_version() -> u64 {
 
 #[derive(Clone)]
 pub(crate) struct ProofReducibilityBase {
-    entries: SharedMap<Name, Option<Red>>,
+    entries: im::OrdMap<Name, Option<Red>>,
     imported: RedIndex,
     sources: crate::shared::Shared<Vec<u64>>,
     extra: im::Vector<RedExtra>,
     scope: RedScope,
     overrides: SharedMap<Name, Red>,
     version: u64,
+}
+
+/// Changes between consecutive equation realization contexts. Immutable
+/// import tables are already present in the worker's initial module view.
+pub(crate) struct EquationRedDelta {
+    entries: Vec<(u32, Option<Option<Red>>)>,
+    extra: Vec<(Option<u32>, u32, Red)>,
+    scope: Option<Vec<(usize, u32, Option<Red>)>>,
+}
+
+impl Reducibility {
+    pub(crate) fn equation_delta(&self, next: &Self, mut name: impl FnMut(Name) -> u32) -> EquationRedDelta {
+        use im::ordmap::DiffItem;
+        let entries = self.entries.diff(&next.entries).map(|d| match d {
+            DiffItem::Add(k, v) | DiffItem::Update { new: (k, v), .. } => (name(*k), Some(*v)),
+            DiffItem::Remove(k, _) => (name(*k), None),
+        }).collect();
+        let extra = (self.extra.len()..next.extra.len()).map(|i| {
+            let item = next.extra[i];
+            (item.scope.map(&mut name), name(item.name), item.status)
+        }).collect();
+        let scope = (!std::sync::Arc::ptr_eq(&self.scope, &next.scope)).then(|| {
+            next.scope.iter().map(|event| match event.change {
+                RedScopeChange::Open(n) => (event.after, name(n), None),
+                RedScopeChange::Local(n, status) => (event.after, name(n), Some(status)),
+            }).collect()
+        });
+        EquationRedDelta { entries, extra, scope }
+    }
+
+    pub(crate) fn next_equation_view(&self, delta: &EquationRedDelta, name: impl Fn(u32) -> Name) -> Self {
+        let mut next = self.clone();
+        for &(key, value) in &delta.entries {
+            if let Some(value) = value { next.entries.insert(name(key), value); }
+            else { next.entries.remove(&name(key)); }
+        }
+        for &(scope, n, status) in &delta.extra {
+            next.extra.push_back(RedExtra { scope: scope.map(&name), name: name(n), status });
+        }
+        if let Some(scope) = &delta.scope {
+            next.scope = std::sync::Arc::new(scope.iter().map(|&(after, n, status)| {
+                let change = match status {
+                    None => RedScopeChange::Open(name(n)),
+                    Some(red) => RedScopeChange::Local(name(n), red),
+                };
+                RedScopeEvent { after, change }
+            }).collect());
+        }
+        if delta.scope.is_some() || !delta.extra.is_empty() { next.rebuild_overrides(); }
+        next.changed();
+        next
+    }
 }
 
 impl Reducibility {
@@ -217,7 +269,7 @@ fn red_memo() -> std::cell::OnceCell<Box<[std::cell::Cell<Option<(Name, Red)>>; 
 
 impl Default for Reducibility {
     fn default() -> Self {
-        Self { entries: SharedMap::default(), imported: RedIndex::default(), sources: Default::default(),
+        Self { entries: im::OrdMap::default(), imported: RedIndex::default(), sources: Default::default(),
             extra: Default::default(), scope: Default::default(), overrides: SharedMap::default(),
             memo: red_memo(), version: red_version() }
     }
@@ -385,7 +437,7 @@ impl Reducibility {
         extra: im::Vector<RedExtra>,
     ) -> Self {
         Self {
-            entries,
+            entries: entries.into_iter().collect(),
             imported,
             sources: sources.into(),
             extra,

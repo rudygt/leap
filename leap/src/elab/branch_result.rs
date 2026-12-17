@@ -239,6 +239,8 @@ pub(super) struct BranchModuleWatermark {
     next_env_idx: usize,
     module_records: usize,
     simp_len: usize,
+    equation_views: usize,
+    equation_names: usize,
     module_matchers: usize,
     module_aux_lemmas: usize,
     adoption_version: Option<crate::modules::AdoptionVersion>,
@@ -258,6 +260,8 @@ pub(super) struct BranchModuleWatermarkUpdate {
     next_env_idx: usize,
     module_records: usize,
     simp_len: usize,
+    equation_views: usize,
+    equation_names: usize,
     module_matchers: usize,
     module_aux_lemmas: usize,
     adoption_version: crate::modules::AdoptionVersion,
@@ -277,6 +281,8 @@ impl BranchModuleWatermark {
         self.next_env_idx = u.next_env_idx;
         self.module_records = u.module_records;
         self.simp_len = u.simp_len;
+        self.equation_views = u.equation_views;
+        self.equation_names = u.equation_names;
         self.module_matchers = u.module_matchers;
         self.module_aux_lemmas = u.module_aux_lemmas;
         self.adoption_version = Some(u.adoption_version);
@@ -512,6 +518,8 @@ pub(super) struct BranchModuleStep {
     structural_eqns: Vec<BranchStructuralEqn>,
     partial_eqns: Vec<BranchPartialFixpoint>,
     simp: Vec<BranchSimp>,
+    equation_views: Vec<crate::info::EquationRedDelta>,
+    equation_names: Vec<(u32, usize)>,
 }
 
 impl BranchModuleStep {
@@ -706,6 +714,19 @@ impl BranchModuleStep {
                 });
             }
         }
+        // The import view is installed by new_file. Each definition uses the
+        // reducibility at enableRealizationsForConst, even after scope changes.
+        let views = &e.equation_views.views;
+        let enabled = &e.equation_views.enabled;
+        if views.len() < wm.equation_views || enabled.len() < wm.equation_names {
+            return Err("equation contexts shrank since previous checkpoint".into());
+        }
+        let equation_views = (wm.equation_views.max(1)..views.len())
+            .map(|i| views[i-1].equation_delta(&views[i], &mut add_name)).collect();
+        let equation_names = (wm.equation_names..enabled.len()).map(|i| {
+            let (n, v) = enabled[i];
+            (add_name(n), v)
+        }).collect();
         let eqn_terms = BranchTerms::capture(&m.st, &eqn_roots);
         let update = BranchModuleWatermarkUpdate {
             adoption_version: modules.adoption_version(),
@@ -713,6 +734,8 @@ impl BranchModuleStep {
             next_env_idx: env_len,
             module_records: e.module_records.len(),
             simp_len,
+            equation_views: views.len(),
+            equation_names: enabled.len(),
             module_matchers: e.module_matchers.len(),
             module_aux_lemmas: e.module_aux_lemmas.len(),
             new_eqn_owners,
@@ -739,6 +762,8 @@ impl BranchModuleStep {
             structural_eqns,
             partial_eqns,
             simp,
+            equation_views,
+            equation_names,
         }, update))
     }
 
@@ -759,10 +784,19 @@ impl BranchModuleStep {
                 e.m.add_const(c, export);
             }
         }
-        if !self.wf_eqns.is_empty() || !self.structural_eqns.is_empty() || !self.partial_eqns.is_empty() || !self.simp.is_empty() {
+        if !self.wf_eqns.is_empty() || !self.structural_eqns.is_empty() || !self.partial_eqns.is_empty() || !self.simp.is_empty()
+            || !self.equation_names.is_empty() || !self.equation_views.is_empty() {
             let eq = permanent_roots(&self.eqn_terms, &mut e.m.st);
             let nm = |i: u32| eq.names[i as usize];
             let ex = |i: u32| eq.exprs[i as usize];
+            for delta in &self.equation_views {
+                let views = &mut e.equation_views.views;
+                let next = views.last().expect("module import view").next_equation_view(delta, nm);
+                views.push(next);
+            }
+            for &(n, index) in &self.equation_names {
+                e.equation_views.bind(nm(n), index);
+            }
             if !self.wf_eqns.is_empty() {
                 let wf = &mut *e.m.env.wf;
                 for w in &self.wf_eqns {
