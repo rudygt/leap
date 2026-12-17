@@ -1,23 +1,21 @@
-//! Proof-body signature transport, monotonic worker advance, and differential oracle verification.
+//! Proof-body signature transport and source-ordered worker environment updates.
 #![forbid(unsafe_code)]
 use super::branch_result::{
-    BranchElaborated, BranchModuleStep, BranchModuleWatermark, BranchRealizationMemo,
+    BranchModuleStep, BranchModuleWatermark, BranchRealizationMemo,
     BranchTransientHeader,
 };
 use super::branch_scope::{BranchExtensionScope, BranchNativeScope};
-use super::decl::{AsyncProofCommit, BranchBodyInputs, DeclBodyInputs, Elaborated};
+use super::decl::{AsyncProofCommit, BranchBodyInputs, DeclBodyInputs};
 use super::lean_meta::{
     self, BranchExtensionStateTracker, BranchExtensionStatesDelta, BranchScopeOptions,
-    ProofRuntime, SavedOptions,
+    SavedOptions,
 };
-use super::proof_worker::{ProofWorker, WorkerCursor};
+use super::proof_worker::WorkerCursor;
 use super::Elab;
 use crate::branch_terms::{BranchSyntax, BranchTerms, TermRoots};
-use crate::meta::{Ex, Meta as NativeMeta, ProofModuleBase, R};
+use crate::meta::Meta as NativeMeta;
 use crate::name::Name;
-use rustc_hash::FxHashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 /// Commit metadata transported alongside a theorem body so the worker validates against the signature.
 struct BranchCommitInputs {
@@ -296,93 +294,7 @@ impl BranchProofSignature {
         e.in_example = self.in_example;
         Ok((body, commit, inherited))
     }
-
-    pub(super) fn run_oracle_job(
-        self,
-        e: &mut Elab<NativeMeta>,
-        cursor: &mut WorkerCursor,
-    ) -> Result<BranchProofOutput, String> {
-        let t0 = Instant::now();
-        Self::advance_worker(&self.step_log, self.target_step, e, cursor)?;
-        assert!(
-            e.realized_by.is_empty() && e.realized_consts.is_empty() && e.realizations_enabled.is_empty()
-                && e.held_realizations.is_empty() && e.realized_for.is_empty() && e.realizations_of.is_empty()
-                && e.realizations_off.is_empty() && e.realization_barriers.is_empty(),
-            "proof worker needs a fresh realization memo"
-        );
-        let perm_records_len = e.module_records.len();
-        let saved_eqn_owner = e.eqn_thm_owner.clone();
-        let res = e.with_discarded_environment(|e| {
-            let (body, commit, inherited) = self.install_transient(e).map_err(Ex::error)?;
-            let worker_install_us = t0.elapsed().as_micros() as u64;
-            let t1 = Instant::now();
-            // Fable #1: clear transient caches so worker and inline start from the exact same baseline.
-            e.m.clear_proof_caches();
-            let hb0 = 0u64;
-            let out = inherited.with(|| {
-                e.in_task_log(|me| {
-                    me.elaborate_decl_body(body).and_then(|proof| {
-                        me.commit_async_decl_body(proof, commit)
-                    }).or_else(|ex| {
-                        me.log_exception(ex)?;
-                        Err(Ex::abort())
-                    })
-                })
-            });
-            let hb_used = 0u64;
-            let worker_elab_us = t1.elapsed().as_micros() as u64;
-            let aux_names: Vec<String> = e.aux_decls.iter().map(|a| e.m.st.names.display(a.name).to_string()).collect();
-            let rendered_errors = e.command_logged_errors();
-            let messages: Vec<String> = e.take_module_messages();
-            let (result, uses_sorry) = match out {
-                Ok(el) => {
-                    let sorry = e.has_sorry(el.value);
-                    (Ok(BranchElaborated::capture(el, &e.m.st, &e.file_text)), sorry)
-                }
-                Err(ex) => (Err(format!("{ex:?}")), false),
-            };
-            Ok(BranchProofOutput {
-                result,
-                aux_names,
-                messages,
-                rendered_errors,
-                heartbeats_used: hb_used,
-                uses_sorry,
-                worker_install_us,
-                worker_elab_us,
-            })
-        });
-        e.module_records.truncate(perm_records_len);
-        e.eqn_thm_owner = saved_eqn_owner;
-        e.realized_by.clear();
-        e.realized_consts.clear();
-        e.realizations_enabled.clear();
-        e.held_realizations.clear();
-        e.realized_for.clear();
-        e.realizations_of.clear();
-        e.realizations_off.clear();
-        e.realization_barriers.clear();
-        e.dropped_realized.clear();
-        e.branch_only_realized.clear();
-        e.private_realizations.clear();
-        e.unsafe_cliques.clear();
-        e.superseded.clear();
-        e.proof_branches.clear();
-        res.map_err(|ex| format!("{ex:?}"))
-    }
 }
-
-pub(super) struct BranchProofOutput {
-    pub result: Result<BranchElaborated, String>,
-    pub aux_names: Vec<String>,
-    pub messages: Vec<String>,
-    pub rendered_errors: Vec<String>,
-    pub heartbeats_used: u64,
-    pub uses_sorry: bool,
-    pub worker_install_us: u64,
-    pub worker_elab_us: u64,
-}
-
 
 #[cfg(test)]
 mod tests {
