@@ -629,13 +629,6 @@ theorem parse.Input.check_uninterpreted_expr_src {s out : parse.Input}
   obtain ⟨nodeMeta, mid, inspect, run⟩ := body_bind_ok run
   rw [scope_backend.Storage.meta_at_src terms.packed terms.free_bounds terms.wide_masks legal inspect,
     bind_ok]
-  obtain ⟨bound, boundRun, run⟩ := body_bind_lift_ok run
-  rw [boundRun, bind_ok]
-  by_cases loose : (bound != 0#u16) = true
-  · rw [ite_eq_left loose]
-    exact (body_lift_ok ((body_dite_pos loose).symm.trans run)).1
-  rw [ite_eq_right loose]
-  replace run := (body_dite_neg loose).symm.trans run
   by_cases free : (nodeMeta.free != 0#u32) = true
   · rw [ite_eq_left free]
     exact (body_lift_ok ((body_dite_pos free).symm.trans run)).1

@@ -58,7 +58,7 @@ theorem engineWorld_matches_with_authorization {en : nbe.Engine} {rows : U32 →
     intro n d hd
     obtain ⟨row, hr, rfl⟩ := engineWorld_decl_some hE.table hd
     exact ⟨closed (hE.tyClosed n row hr),
-      fun v hints hk => closed (hE.valueClosed n row v hints hr hk),
+      fun v hints hk => closed (hE.valueClosed n row v hints hr hk).toTermClosed,
       fun np ni nm nmin rules k ind r hk hm => closed (hE.rhsClosed n row np ni nm nmin rules k ind r hr hk hm)⟩
   knownReserved := engineWorld_knownReserved hE hK
   knownDecl := engineWorld_knownDecl hE.table hK

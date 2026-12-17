@@ -434,7 +434,7 @@ structure env.Decl where
   identity : Option (alloc.sync.Arc env.Identity)
 
 /-- [leap_kernel::parse::Job]
-    Source: 'src/parse.rs', lines 3354:0-3362:1 -/
+    Source: 'src/parse.rs', lines 3353:0-3361:1 -/
 structure parse.Job where
   decl : alloc.sync.Arc env.Decl
   value : Option Std.U32
@@ -591,7 +591,7 @@ structure parse.views.ModuleViews where
   read_copy_component : Bool
 
 /-- [leap_kernel::parse::Share]
-    Source: 'src/parse.rs', lines 3562:0-3567:1 -/
+    Source: 'src/parse.rs', lines 3561:0-3566:1 -/
 @[discriminant isize]
 inductive parse.Share where
 | Whole : parse.Share
@@ -871,7 +871,7 @@ structure env.Environment where
   written : Option (alloc.vec.Vec Std.U32)
 
 /-- [leap_kernel::parse::Work]
-    Source: 'src/parse.rs', lines 3551:0-3559:1 -/
+    Source: 'src/parse.rs', lines 3550:0-3558:1 -/
 structure parse.Work where
   terms : term.Terms
   env : alloc.sync.Arc env.Environment
@@ -1163,7 +1163,7 @@ def declaration.Input.declare.closure_1 :=
   Bool × alloc.vec.Vec Std.U32 × parse.Input × declaration.Declaration
 
 /-- [leap_kernel::parse::{leap_kernel::parse::Input}::settle_batch::{closure#1}]
-    Source: 'src/parse.rs', lines 2598:24-2601:9 -/
+    Source: 'src/parse.rs', lines 2597:24-2600:9 -/
 @[reducible]
 def parse.Input.settle_batch.closure_1 := term.Terms
 
@@ -2518,12 +2518,12 @@ structure term.TermsCheckpoint where
   levels : Std.Usize
 
 /-- [leap_kernel::parse::{leap_kernel::parse::Input}::string_literal_support::{closure}]
-    Source: 'src/parse.rs', lines 2514:48-2514:74 -/
+    Source: 'src/parse.rs', lines 2513:48-2513:74 -/
 @[reducible]
 def parse.Input.string_literal_support.closure := parse.Input
 
 /-- [leap_kernel::parse::{leap_kernel::parse::Input}::literal_dependencies::{closure}]
-    Source: 'src/parse.rs', lines 2499:67-2499:112 -/
+    Source: 'src/parse.rs', lines 2498:67-2498:112 -/
 @[reducible]
 def parse.Input.literal_dependencies.closure := Str
 
@@ -2533,7 +2533,7 @@ def parse.Input.literal_dependencies.closure := Str
 def parse.StreamMemo.deps_ok.closure := Std.Usize
 
 /-- [leap_kernel::parse::{leap_kernel::parse::Input}::check_uninterpreted_expr::{closure}]
-    Source: 'src/parse.rs', lines 2214:56-2214:75 -/
+    Source: 'src/parse.rs', lines 2213:56-2213:75 -/
 @[reducible]
 def parse.Input.check_uninterpreted_expr.closure := Std.U32
 
@@ -3698,7 +3698,7 @@ structure env.SnapshotLease where
   name_map : Std.U64
 
 /-- [leap_kernel::parse::Batch]
-    Source: 'src/parse.rs', lines 2931:0-2941:1 -/
+    Source: 'src/parse.rs', lines 2930:0-2940:1 -/
 structure parse.Batch where
   snapshot : env.SnapshotLease
   jobs : alloc.sync.Arc (alloc.vec.Vec parse.Job)
@@ -3745,7 +3745,7 @@ def parse.checkers.Handle (T : Type _) :=
   std.sync.poison.mutex.Mutex (std.sync.mpsc.Receiver T)
 
 /-- [leap_kernel::parse::Dispatched]
-    Source: 'src/parse.rs', lines 2926:0-2929:1 -/
+    Source: 'src/parse.rs', lines 2925:0-2928:1 -/
 structure parse.Dispatched where
   handle : parse.checkers.Handle ((core.result.Result Unit (Std.Usize ×
     (error_ast.Error error.Diagnostic))) × nbe.Store × Bool × Bool ×
@@ -3753,12 +3753,12 @@ structure parse.Dispatched where
   lease : term.TermsLease
 
 /-- [leap_kernel::parse::ns_lex_order::{closure#1}]
-    Source: 'src/parse.rs', lines 3113:26-3113:39 -/
+    Source: 'src/parse.rs', lines 3112:26-3112:39 -/
 @[reducible]
 def parse.ns_lex_order.closure_1 := Unit
 
 /-- [leap_kernel::parse::ns_lex_order::{closure}]
-    Source: 'src/parse.rs', lines 3110:13-3110:99 -/
+    Source: 'src/parse.rs', lines 3109:13-3109:99 -/
 @[reducible]
 def parse.ns_lex_order.closure := verified_arena.Arena (alloc.sync.Arc Str)
 
@@ -3778,7 +3778,7 @@ def parse.checkers.Checkers.start.closure :=
   std.sync.mpsc.Receiver parse.checkers.Task × parse.checkers.Thread
 
 /-- [leap_kernel::parse::WorkerState]
-    Source: 'src/parse.rs', lines 3513:0-3521:1 -/
+    Source: 'src/parse.rs', lines 3512:0-3520:1 -/
 structure parse.WorkerState (R : Type _) where
   terms : term.Terms
   store : nbe.Store
@@ -3789,7 +3789,7 @@ structure parse.WorkerState (R : Type _) where
   base : term.TermsCheckpoint
 
 /-- [leap_kernel::parse::CheckingBudget]
-    Source: 'src/parse.rs', lines 3303:0-3309:1 -/
+    Source: 'src/parse.rs', lines 3302:0-3308:1 -/
 structure parse.CheckingBudget where
   base : Std.Usize
   max : Std.Usize
@@ -3798,7 +3798,7 @@ structure parse.CheckingBudget where
   large_release : Bool
 
 /-- [leap_kernel::parse::Progress]
-    Source: 'src/parse.rs', lines 3507:0-3510:1 -/
+    Source: 'src/parse.rs', lines 3506:0-3509:1 -/
 structure parse.Progress where
   «at» : Std.Usize
   budget : parse.CheckingBudget
@@ -3808,7 +3808,7 @@ structure parse.Progress where
 def check.check_typed.closure := nbe.Engine × env.Decl
 
 /-- [leap_kernel::parse::StoreAction]
-    Source: 'src/parse.rs', lines 3297:0-3301:1 -/
+    Source: 'src/parse.rs', lines 3296:0-3300:1 -/
 @[discriminant isize]
 inductive parse.StoreAction where
 | Keep : parse.StoreAction
@@ -3821,24 +3821,24 @@ inductive parse.StoreAction where
 def storage.Map.capacity.closure (_ : Type _) (_ : Type _) := Unit
 
 /-- Trait declaration: [leap_kernel::parse::Ranges]
-    Source: 'src/parse.rs', lines 3383:0-3385:1 -/
+    Source: 'src/parse.rs', lines 3382:0-3384:1 -/
 structure parse.Ranges (Self : Type _) where
   next_range : Self → Result ((Option (Std.Usize × Std.Usize)) × Self)
 
 /-- [leap_kernel::parse::Shared]
-    Source: 'src/parse.rs', lines 3405:0-3408:1 -/
+    Source: 'src/parse.rs', lines 3404:0-3407:1 -/
 structure parse.Shared where
   queues : Slice (std.sync.poison.mutex.Mutex (Std.Usize × Std.Usize))
   worker_id : Std.Usize
 
 /-- [leap_kernel::parse::Cursor]
-    Source: 'src/parse.rs', lines 3388:0-3391:1 -/
+    Source: 'src/parse.rs', lines 3387:0-3390:1 -/
 structure parse.Cursor where
   next : Std.Usize
   «end» : Std.Usize
 
 /-- [leap_kernel::parse::{leap_kernel::parse::Input}::dispatch_batch::{closure#3}]
-    Source: 'src/parse.rs', lines 2811:35-2814:13 -/
+    Source: 'src/parse.rs', lines 2810:35-2813:13 -/
 def parse.Input.dispatch_batch.closure_3 :=
   alloc.sync.Arc env.Environment × alloc.sync.Arc (alloc.vec.Vec parse.Job) ×
   alloc.sync.Arc (alloc.vec.Vec Std.Usize) × alloc.sync.Arc (alloc.vec.Vec
@@ -3846,33 +3846,33 @@ def parse.Input.dispatch_batch.closure_3 :=
   Std.Usize
 
 /-- [leap_kernel::parse::{leap_kernel::parse::Input}::dispatch_batch::{closure#2}]
-    Source: 'src/parse.rs', lines 2804:25-2808:21 -/
+    Source: 'src/parse.rs', lines 2803:25-2807:21 -/
 def parse.Input.dispatch_batch.closure_2 := Std.Usize × Std.Usize
 
 /-- [leap_kernel::parse::{leap_kernel::parse::Input}::dispatch_batch::{closure#1}]
-    Source: 'src/parse.rs', lines 2793:29-2796:13 -/
+    Source: 'src/parse.rs', lines 2792:29-2795:13 -/
 def parse.Input.dispatch_batch.closure_1 :=
   alloc.sync.Arc env.Environment × alloc.sync.Arc (alloc.vec.Vec parse.Job) ×
   alloc.sync.Arc (alloc.vec.Vec Std.Usize) × Std.Usize × Std.Usize
 
 /-- [leap_kernel::parse::{leap_kernel::parse::Input}::dispatch_batch::{closure}]
-    Source: 'src/parse.rs', lines 2771:34-2771:65 -/
+    Source: 'src/parse.rs', lines 2770:34-2770:65 -/
 @[reducible]
 def parse.Input.dispatch_batch.closure :=
   alloc.sync.Arc (alloc.vec.Vec parse.Job)
 
 /-- [leap_kernel::parse::{leap_kernel::parse::Input}::check_queued_with_order::{closure}]
-    Source: 'src/parse.rs', lines 2750:21-2753:9 -/
+    Source: 'src/parse.rs', lines 2749:21-2752:9 -/
 def parse.Input.check_queued_with_order.closure :=
   (Std.Usize × Std.Usize) × Bool
 
 /-- [leap_kernel::parse::keep_earliest::{closure}]
-    Source: 'src/parse.rs', lines 3377:32-3377:61 -/
+    Source: 'src/parse.rs', lines 3376:32-3376:61 -/
 @[reducible]
 def parse.keep_earliest.closure := Std.Usize
 
 /-- [leap_kernel::parse::RecheckState]
-    Source: 'src/parse.rs', lines 3692:0-3699:1 -/
+    Source: 'src/parse.rs', lines 3691:0-3698:1 -/
 structure parse.RecheckState where
   terms : term.Terms
   store : nbe.Store
@@ -3882,17 +3882,17 @@ structure parse.RecheckState where
   base : term.TermsCheckpoint
 
 /-- [leap_kernel::parse::{leap_kernel::parse::Input}::recheck::{closure}]
-    Source: 'src/parse.rs', lines 2617:26-2617:40 -/
+    Source: 'src/parse.rs', lines 2616:26-2616:40 -/
 @[reducible]
 def parse.Input.recheck.closure := Unit
 
 /-- [leap_kernel::parse::{leap_kernel::parse::Input}::settle_batch::{closure}]
-    Source: 'src/parse.rs', lines 2582:80-2582:86 -/
+    Source: 'src/parse.rs', lines 2581:80-2581:86 -/
 @[reducible]
 def parse.Input.settle_batch.closure := Unit
 
 /-- [leap_kernel::parse::{leap_kernel::parse::Input}::flush_with_order::{closure}]
-    Source: 'src/parse.rs', lines 2727:104-2727:131 -/
+    Source: 'src/parse.rs', lines 2726:104-2726:131 -/
 @[reducible]
 def parse.Input.flush_with_order.closure := parse.Input
 

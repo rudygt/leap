@@ -698,7 +698,7 @@ theorem check_closed_sound {s : parse.Input} {rows : U32 → Option env.Decl}
     (hp : RepPhysFailed s rows)
     (hcall : parse.Input.check_closed s nm root = .ok (.Ok ())) :
     TermClosed s.t root ∧ root.val < termLen s.t.scope := by
-  have hclosed := check_closed_ok hp.terms.store hcall
+  have hclosed := (check_closed_ok hp.terms.store hcall).toTermClosed
   exact ⟨hclosed, TermClosed.lt hclosed (TermArenasExtend.refl s.t.scope) hp.terms.store.terms.store⟩
 
 theorem denotes_mentions_reach {s : parse.Input} {root : U32} {tm : Model.Term}
@@ -2267,7 +2267,7 @@ theorem immediate_install_model {s : parse.Input} {raw : env.Decl} {value : Opti
 theorem plain_row_admissible_of_arenas {s : parse.Input} {d : env.Decl} {row : Model.Row}
     (keys : NameKeysOK s.env) (terms : TermsPhysOK s.t) (den : DenotesRow s d row) (ordinary : plainKind d.kind)
     (typeClosed : TermClosed s.t d.ty)
-    (valueClosed : ∀ v hints, d.kind = .Definition v hints → TermClosed s.t v)
+    (valueClosed : ∀ v hints, d.kind = .Definition v hints → ValueClosed s.t v)
     (safe : ∀ text, arenaCell s.env.names d.name.val = some text → text ∈ reservedTexts →
       d.unsafe_ = false ∧ d.«partial» = false) :
     DeclNamesIn (arenaLen s.env.names) d ∧ DeclHandlesIn s.t d ∧ RowOK s.t s.env d := by
@@ -2290,14 +2290,14 @@ theorem plain_row_admissible_of_arenas {s : parse.Input} {d : env.Decl} {row : M
     typeClosed, valueClosed, ?_, ?_, ?_, safe, nameBound den.name, ?_⟩
   · cases kind : d.kind <;> simp [kind, plainKind] at ordinary ⊢
   · cases kind : d.kind <;> simp [kind, plainKind] at ordinary ⊢
-    exact bound (valueClosed _ _ kind)
+    exact bound (valueClosed _ _ kind).toTermClosed
   all_goals
     cases kind : d.kind <;> simp [kind, plainKind] at ordinary ⊢
 
 private theorem plain_row_admissible {s : parse.Input} {rows : U32 → Option env.Decl} {d : env.Decl} {row : Model.Row}
     (phys : RepPhysFailed s rows) (den : DenotesRow s d row) (ordinary : plainKind d.kind)
     (typeClosed : TermClosed s.t d.ty)
-    (valueClosed : ∀ v hints, d.kind = .Definition v hints → TermClosed s.t v)
+    (valueClosed : ∀ v hints, d.kind = .Definition v hints → ValueClosed s.t v)
     (safe : ∀ text, arenaCell s.env.names d.name.val = some text → text ∈ reservedTexts →
       d.unsafe_ = false ∧ d.«partial» = false) :
     DeclNamesIn (arenaLen s.env.names) d ∧ DeclHandlesIn s.t d ∧ RowOK s.t s.env d :=
@@ -4543,18 +4543,18 @@ theorem install_deferred_sim_of_pass {s s' : parse.Input} {k : Model.K} {g : Rep
   have denPrep : DenotesRow prepared rowRaw row := (rowDen o).mono growPrep
   have phys := repT.2.2.1.core
   have typeClosed : TermClosed prepared.t rowRaw.ty :=
-    termClosed_mono (check_closed_ok hrep.2.2.1.core.terms.store typeCall) growPrep.2.2.1
+    termClosed_mono (check_closed_ok hrep.2.2.1.core.terms.store typeCall).toTermClosed growPrep.2.2.1
   have valueClosed (v : U32) (hints : env.Hints)
-      (eq : rowRaw.kind = .Definition v hints) : TermClosed prepared.t v :=
-    termClosed_mono (check_closed_ok hrep.2.2.1.core.terms.store (valueCall v (defValue v hints eq)))
-      growPrep.2.2.1
+      (eq : rowRaw.kind = .Definition v hints) : ValueClosed prepared.t v :=
+    (check_closed_ok hrep.2.2.1.core.terms.store (valueCall v (defValue v hints eq))).mono
+      growPrep.2.2.1.cells
   obtain ⟨names, handles, admitted⟩ := plain_row_admissible phys denPrep ordinary typeClosed valueClosed (fun _ _ _ => flags)
   have ins : parse.Input.insert_decl prepared rowRaw = .ok (.Ok (), out) := by
     unfold parse.Input.insert_decl
     simpa only [lift, bind_ok] using insArc
   have fresh := install_fresh_name phys repT.2.2.2.1.complete hinv denPrep.name (insert_decl_env ins)
   have closedAtValidation : TermClosed a.t rowRaw.ty :=
-    termClosed_mono (check_closed_ok hrep.2.2.1.core.terms.store typeCall) growA.2.2.1
+    termClosed_mono (check_closed_ok hrep.2.2.1.core.terms.store typeCall).toTermClosed growA.2.2.1
   have reserved := deferred_model_reserved (entries := k.entries) repA.2.2.1.core.keys repA.2.2.1.core.terms
     (fun text slot n resolved =>
       (cached_context_rows repA.2.2.2.1 repA.2.2.1.core.keys repA.2.2.2.2.2.1.cached
@@ -4709,7 +4709,7 @@ theorem install_deferred_sim_of_pass {s s' : parse.Input} {k : Model.K} {g : Rep
   have closed : TermClosed prepared.t rowRaw.ty ∧ ∀ e ∈ job.value.toList, TermClosed prepared.t e := by
     refine ⟨typeClosed, fun e mem => ?_⟩
     exact termClosed_mono (check_closed_ok hrep.2.2.1.core.terms.store
-      (valueCall e (Option.mem_toList.mp mem))) growPrep.2.2.1
+      (valueCall e (Option.mem_toList.mp mem))).toTermClosed growPrep.2.2.1
   have ctx : EnvOK prepared.t prepared.env job.context g.rows := by
     apply envOK_change_ctx (show EnvOK prepared.t prepared.env synthetic.Context.LIVE g.rows from repT.2.2.1.live)
     intro text n reserved resolved
@@ -4729,7 +4729,7 @@ theorem install_deferred_sim_of_pass {s s' : parse.Input} {k : Model.K} {g : Rep
       have hokS := hrep.2.2.1.core.terms.store
       have hgrow : TermArenasExtend s.t.scope prepared.t.scope := growPrep.2.2.1
       have hltTy : rowRaw.ty.val < termLen s.t.scope :=
-        (check_closed_ok hokS typeCall).lt (TermArenasExtend.refl _) hokS.terms.store
+        (check_closed_ok hokS typeCall).toTermClosed.lt (TermArenasExtend.refl _) hokS.terms.store
       cases kd : rowRaw.kind with
       | Axiom =>
         simp only [kd, declRoots, List.mem_cons, List.not_mem_nil, or_false] at mem
@@ -4742,7 +4742,7 @@ theorem install_deferred_sim_of_pass {s s' : parse.Input} {k : Model.K} {g : Rep
         · rw [h2]
           have hv := defValue v hints kd
           have hltV : v.val < termLen s.t.scope :=
-            (check_closed_ok hokS (valueCall v hv)).lt (TermArenasExtend.refl _) hokS.terms.store
+            (check_closed_ok hokS (valueCall v hv)).toTermClosed.lt (TermArenasExtend.refl _) hokS.terms.store
           exact rootOK_mono_terms hokS hgrow hltV aE aV (valRoot v hv)
       | Opaque =>
         simp only [kd, declRoots, List.mem_cons, List.not_mem_nil, or_false] at mem
@@ -4828,11 +4828,11 @@ theorem install_immediate_sim_of_pass {s s' : parse.Input} {k : Model.K} {g : Re
   have denPrep : DenotesRow prepared rowRaw row := den.mono growPrep
   have phys := repT.2.2.1.core
   have typeClosed : TermClosed prepared.t rowRaw.ty :=
-    termClosed_mono (check_closed_ok hrep.2.2.1.core.terms.store typeCall) growPrep.2.2.1
+    termClosed_mono (check_closed_ok hrep.2.2.1.core.terms.store typeCall).toTermClosed growPrep.2.2.1
   have valueClosed (v : U32) (hints : env.Hints)
-      (eq : rowRaw.kind = .Definition v hints) : TermClosed prepared.t v :=
-    termClosed_mono (check_closed_ok hrep.2.2.1.core.terms.store (valueCall v (defValue v hints eq)))
-      growPrep.2.2.1
+      (eq : rowRaw.kind = .Definition v hints) : ValueClosed prepared.t v :=
+    (check_closed_ok hrep.2.2.1.core.terms.store (valueCall v (defValue v hints eq))).mono
+      growPrep.2.2.1.cells
   have safe (text : Str) (named : arenaCell prepared.env.names rowRaw.name.val = some text)
       (reserved : text ∈ reservedTexts) : rowRaw.unsafe_ = false ∧ rowRaw.«partial» = false := by
     obtain ⟨read, atName, _, noneShape⟩ := flagged_validation_name flag validated
@@ -4853,7 +4853,7 @@ theorem install_immediate_sim_of_pass {s s' : parse.Input} {k : Model.K} {g : Re
       have hokS := hrep.2.2.1.core.terms.store
       have hgrow : TermArenasExtend s.t.scope prepared.t.scope := growPrep.2.2.1
       have hltTy : rowRaw.ty.val < termLen s.t.scope :=
-        (check_closed_ok hokS typeCall).lt (TermArenasExtend.refl _) hokS.terms.store
+        (check_closed_ok hokS typeCall).toTermClosed.lt (TermArenasExtend.refl _) hokS.terms.store
       cases kd : rowRaw.kind with
       | Axiom =>
         simp only [kd, declRoots, List.mem_cons, List.not_mem_nil, or_false] at mem
@@ -4866,7 +4866,7 @@ theorem install_immediate_sim_of_pass {s s' : parse.Input} {k : Model.K} {g : Re
         · rw [h2]
           have hv := defValue v hints kd
           have hltV : v.val < termLen s.t.scope :=
-            (check_closed_ok hokS (valueCall v hv)).lt (TermArenasExtend.refl _) hokS.terms.store
+            (check_closed_ok hokS (valueCall v hv)).toTermClosed.lt (TermArenasExtend.refl _) hokS.terms.store
           exact rootOK_mono_terms hokS hgrow hltV aE aV (valRoot v hv)
       | Opaque =>
         simp only [kd, declRoots, List.mem_cons, List.not_mem_nil, or_false] at mem
@@ -5061,7 +5061,7 @@ theorem mutual_build_decls {s s' : parse.Input}
       exact finish (.inr rfl) rfl rfl intoIter nonempty run (by cases outcome <;> exact call)
 
 def MutualMemberChecked (base : parse.Input) (p : env.Decl × U32) : Prop :=
-  TermClosed base.t p.1.ty ∧ TermClosed base.t p.2 ∧
+  TermClosed base.t p.1.ty ∧ ValueClosed base.t p.2 ∧
   ∃ ctx, builtins.validate base.t base.env ctx p.1 = .ok (.Ok (), base.t)
 
 private theorem checkedMutualMember {base self : parse.Input} {q : env.Decl × U32}
@@ -5081,7 +5081,7 @@ private theorem checkedMutualMember {base self : parse.Input} {q : env.Decl × U
   subst t1
   have parsed := state.fields.t.symm ▸ terms.store
   refine ⟨⟨?_, ?_, ctx, ?_⟩, afterB⟩
-  · exact state.fields.t ▸ check_closed_ok parsed typeClosed
+  · exact state.fields.t ▸ (check_closed_ok parsed typeClosed).toTermClosed
   · exact state.fields.t ▸ check_closed_ok parsed valueClosed
   · rw [afterB.fields.t, afterB.fields.env] at validate
     exact validate
@@ -5403,10 +5403,10 @@ private theorem install_mutual_member {base self out : parse.Input} {k : Model.K
   have currentDen : DenotesRow self r.1 (mutualModelRow u p value) := den.mono grow
   have ordinary : plainKind r.1.kind := by rw [kind]; trivial
   have closedType := termClosed_mono typeClosed grow.2.2.1
-  have closedVal (v : U32) (hints : env.Hints) (eq : r.1.kind = .Definition v hints) : TermClosed self.t v := by
+  have closedVal (v : U32) (hints : env.Hints) (eq : r.1.kind = .Definition v hints) : ValueClosed self.t v := by
     rw [kind] at eq
     cases eq
-    exact termClosed_mono valueClosed grow.2.2.1
+    exact valueClosed.mono grow.2.2.1.cells
   have safe (text : Str) (named : arenaCell self.env.names r.1.name.val = some text) (mem : text ∈ reservedTexts) :
       r.1.unsafe_ = false ∧ r.1.«partial» = false := by
     obtain ⟨spelling, textCell, _, notReserved⟩ := flagged_validation_name flagged validated

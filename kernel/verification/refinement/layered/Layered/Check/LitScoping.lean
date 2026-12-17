@@ -148,7 +148,7 @@ theorem litWorld_of_rows {en : nbe.Engine} {ctx : synthetic.Context} {rows : U32
   refine ⟨hclosed n d d.ty hd (List.mem_cons_self ..) (hE.tyClosed n d hd), fun v hints hk => ?_,
     fun np ni nm nmin rules k ind hk r hr => ?_⟩
   · change d.kind = _ at hk
-    exact hclosed n d v hd (by simp [declRoots, hk]) (hE.valueClosed n d v hints hd hk)
+    exact hclosed n d v hd (by simp [declRoots, hk]) (hE.valueClosed n d v hints hd hk).toTermClosed
   · change d.kind = _ at hk
     exact hclosed n d r.rhs hd (by simp [declRoots, hk]; exact .inr ⟨r, hr, rfl⟩)
       (hE.rhsClosed n d np ni nm nmin rules k ind r hd hk hr)

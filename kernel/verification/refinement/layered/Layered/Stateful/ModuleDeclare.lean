@@ -889,7 +889,7 @@ private theorem quotient_type_checked_nonroot {s out : parse.Input}
     rw [validation] at insert
     unfold parse.Input.insert_decl
     simpa only [lift, bind_ok, alloc.sync.Arc.new] using insert
-  have tyClosed := check_closed_ok rep.packed.terms.phys.store closed
+  have tyClosed := (check_closed_ok rep.packed.terms.phys.store closed).toTermClosed
   exact ⟨checked, checkedRep, grown, viewEq, declsEq, denoted.mono grown, canonicalName,
     termClosed_mono tyClosed grown.2.2.1, arity, canonicalEq, modelVisibility, schema, final⟩
 
@@ -1801,7 +1801,7 @@ private theorem mutual_declaration_inner_success {blake3 : List UInt8 → Model.
     intro q v related
     obtain ⟨⟨_, _, den, kind, unsafeEq, partialEq, _, _⟩, ty, value, ctx, validated⟩ := related
     have ordinary : plainKind q.1.kind := by rw [kind]; trivial
-    have valueClosed (val : U32) (hints : env.Hints) (eq : q.1.kind = .Definition val hints) : TermClosed s.t val := by
+    have valueClosed (val : U32) (hints : env.Hints) (eq : q.1.kind = .Definition val hints) : ValueClosed s.t val := by
       rw [kind] at eq
       cases eq
       exact value
@@ -2664,7 +2664,7 @@ private theorem quotient_member_checked_nonroot {s out : parse.Input}
     rw [validation] at insert
     unfold parse.Input.insert_decl
     simpa only [lift, bind_ok, alloc.sync.Arc.new] using insert
-  have tyClosed := check_closed_ok rep.packed.terms.phys.store closed
+  have tyClosed := (check_closed_ok rep.packed.terms.phys.store closed).toTermClosed
   exact ⟨checked, checkedRep, grown, viewEq, declsEq, denoted.mono grown, canonicalName,
     termClosed_mono tyClosed grown.2.2.1, arity, canonicalEq, eqVis, schema,
     ⟨modelFamily, inFamily, familyName, familyKind⟩, familyVis, familyOwner, mkFacts,
@@ -3568,7 +3568,7 @@ private theorem quotient_member_checked_root {s out : parse.Input}
       installed_quotient_row (q := .ctor) eqRep atRow ctorAtEq isCtor safe total
     have indCheck : quotient.check_primitive atEq d (toStr "ind") family mk (.some eq) = .ok (.Ok (), checked) := by
       simpa only [ind, quotientTag] using primitive
-    have atType := termClosed_mono (check_closed_ok rep.packed.terms.phys.store closed) namesGrow.2.2.1
+    have atType := termClosed_mono (check_closed_ok rep.packed.terms.phys.store closed).toTermClosed namesGrow.2.2.1
     have agrees := quotient_root_constructor_matches eqRep inv indCheck atType familyAtEq familyAt rawFamilyKind
       inFamily familyNamed familyRow modelFamilyKind atRow mem ctorRow ctorKind
     have visible := visible_of_dependency_check (visibleMk tag)
@@ -3583,7 +3583,7 @@ private theorem quotient_member_checked_root {s out : parse.Input}
     rw [validation] at insert
     unfold parse.Input.insert_decl
     simpa only [lift, bind_ok, alloc.sync.Arc.new] using insert
-  have tyClosed := check_closed_ok rep.packed.terms.phys.store closed
+  have tyClosed := (check_closed_ok rep.packed.terms.phys.store closed).toTermClosed
   have famRouteAt : parse.views.Input.visible_constant checked famDisp = .ok family := by
     have checkedViews : checked.views = selected.views := by rw [shape, shapeEq, shapeMk]
     simpa only [parse.views.Input.visible_constant, checkedViews] using famRoute
@@ -4119,7 +4119,7 @@ private theorem quotient_type_checked_root {s out : parse.Input}
     rw [validation] at insert
     unfold parse.Input.insert_decl
     simpa only [lift, bind_ok, alloc.sync.Arc.new] using insert
-  have tyClosed := check_closed_ok rep.packed.terms.phys.store closed
+  have tyClosed := (check_closed_ok rep.packed.terms.phys.store closed).toTermClosed
   have shapeEqTy : sig.type = Model.canonicalQuotTypeAt .type sig.name `Quot.mk eqName sig.params :=
     schema.trans (by cases sig.params with | nil => rfl | cons u tail => cases tail <;> rfl)
   exact ⟨checked, eqName, eq, eqDisp, checkedRep, grown, viewEq, declsEq, denoted.mono grown,
@@ -10696,9 +10696,9 @@ private theorem deferred_single_install_repM {blake3 : List UInt8 → Model.Dige
   have modelFresh := install_fresh_name_repM hrepP.views hrepP.packed.keys.keys hrepP.packed.envRows hinv
     denPrep.name envInsert
   have typeClosedPrep : TermClosed prep.t rowRaw.ty :=
-    termClosed_mono (check_closed_ok hrepS.packed.terms.phys.store htypeClosed) hgrowFwd.2.2.1
-  have valClosedPrep : ∀ v hints, rowRaw.kind = .Definition v hints → TermClosed prep.t v := fun v hints hk =>
-    termClosed_mono (check_closed_ok hrepS.packed.terms.phys.store (hvalClosed v (defValue v hints hk))) hgrowFwd.2.2.1
+    termClosed_mono (check_closed_ok hrepS.packed.terms.phys.store htypeClosed).toTermClosed hgrowFwd.2.2.1
+  have valClosedPrep : ∀ v hints, rowRaw.kind = .Definition v hints → ValueClosed prep.t v := fun v hints hk =>
+    (check_closed_ok hrepS.packed.terms.phys.store (hvalClosed v (defValue v hints hk))).mono hgrowFwd.2.2.1.cells
   obtain ⟨namesOK, handlesOK, rowOK⟩ :=
     plain_row_admissible_of_arenas hrepP.packed.keys.keys hrepP.packed.terms.phys denPrep ordinary
       typeClosedPrep valClosedPrep (fun _ _ _ => flags)
@@ -10708,7 +10708,7 @@ private theorem deferred_single_install_repM {blake3 : List UInt8 → Model.Dige
         obtain ⟨nm, hdn, hcell, hall, _⟩ := repM_cached_resolve_row hrepB hinv fixed hr
         exact ⟨nm, hdn, hcell, hall⟩)
       ((rowDen o).mono hgrowB) ordinary
-      (termClosed_mono (check_closed_ok hrepS.packed.terms.phys.store htypeClosed) hgrowB.2.2.1)
+      (termClosed_mono (check_closed_ok hrepS.packed.terms.phys.store htypeClosed).toTermClosed hgrowB.2.2.1)
       flags hvalSig
   have hrowsOf : Model.RowsOf k.toK.entries d ([row]) := layout k.toK.entries modelFresh hreserved
   obtain ⟨sp, hspProps, hspIff⟩ := repM_cached_spelled hrepP hinv
@@ -10823,7 +10823,7 @@ private theorem deferred_single_install_repM {blake3 : List UInt8 → Model.Dige
       intro root hmem
       have hokS := hrepS.packed.terms.phys.store
       have hltTy : rowRaw.ty.val < termLen s.t.scope :=
-        (check_closed_ok hokS htypeClosed).lt (TermArenasExtend.refl _) hokS.terms.store
+        (check_closed_ok hokS htypeClosed).toTermClosed.lt (TermArenasExtend.refl _) hokS.terms.store
       cases kd : rawRow.kind with
       | Axiom =>
         simp only [rowRaw, kd, declRoots, List.mem_cons, List.not_mem_nil, or_false] at hmem
@@ -10835,7 +10835,7 @@ private theorem deferred_single_install_repM {blake3 : List UInt8 → Model.Dige
         · rw [hEq]
           have hv := defValue vDef hints kd
           have hltV : vDef.val < termLen s.t.scope :=
-            (check_closed_ok hokS (hvalClosed vDef hv)).lt (TermArenasExtend.refl _) hokS.terms.store
+            (check_closed_ok hokS (hvalClosed vDef hv)).toTermClosed.lt (TermArenasExtend.refl _) hokS.terms.store
           exact rootOK_mono_terms hokS hgrowFwd.2.2.1 hltV hprepEnv hprepViews (hvalRoot vDef hv)
       | Opaque =>
         simp only [rowRaw, kd, declRoots, List.mem_cons, List.not_mem_nil, or_false] at hmem
@@ -10881,7 +10881,7 @@ private theorem deferred_single_install_repM {blake3 : List UInt8 → Model.Dige
       htermsIns.symm ▸ hctxEnv.insert envInsert rowOK,
       ⟨htermsIns.symm ▸ typeClosedPrep, fun e he => htermsIns.symm ▸
         termClosed_mono (check_closed_ok hrepS.packed.terms.phys.store
-          (hvalClosed e (Option.mem_toList.mp he))) hgrowFwd.2.2.1⟩⟩
+          (hvalClosed e (Option.mem_toList.mp he))).toTermClosed hgrowFwd.2.2.1⟩⟩
     intro i text key hs hm
     rw [resolve_nonlive_env hdead text (ev := prep.env)]
     exact hrepP.caches.cached.1 i text key hs hm

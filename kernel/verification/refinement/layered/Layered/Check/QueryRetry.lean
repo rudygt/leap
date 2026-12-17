@@ -193,7 +193,7 @@ theorem EnvOK.root_closed {t : term.Terms} {ev : env.Environment} {ctx : synthet
   rcases List.mem_cons.mp hroot with rfl | hroot
   · exact hE.tyClosed m d hrow
   · cases hk : d.kind <;> simp only [hk, List.mem_cons, List.not_mem_nil, or_false, List.mem_map] at hroot
-    case Definition v hints => rw [hroot]; exact hE.valueClosed m d v hints hrow hk
+    case Definition v hints => rw [hroot]; exact (hE.valueClosed m d v hints hrow hk).toTermClosed
     case Recursor np ni nm nmin rules k ind =>
       obtain ⟨r, hr, rfl⟩ := hroot
       exact hE.rhsClosed m d np ni nm nmin rules k ind r hrow hk hr

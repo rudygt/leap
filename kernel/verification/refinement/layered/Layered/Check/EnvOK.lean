@@ -569,7 +569,7 @@ theorem engineWorld_declNoFree (h : EnvOK en.t en.env ctx rows) :
   intro n d hd
   obtain ⟨d', hr, rfl⟩ := engineWorld_decl_some h.table hd
   exact ⟨not_hasFree_of_closed (h.tyClosed n d' hr),
-    fun val hints hk => not_hasFree_of_closed (h.valueClosed n d' val hints hr hk),
+    fun val hints hk => not_hasFree_of_closed (h.valueClosed n d' val hints hr hk).toTermClosed,
     fun np ni nm nmin rules k ind r hk hm =>
       not_hasFree_of_closed (h.rhsClosed n d' np ni nm nmin rules k ind r hr hk hm)⟩
 

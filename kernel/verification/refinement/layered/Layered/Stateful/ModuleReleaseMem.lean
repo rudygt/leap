@@ -711,7 +711,7 @@ private theorem envOK_trim {src out : parse.Input} {ctx : synthetic.Context} {ro
     table := rowsOut
     tyClosed := fun n d hrow => by unfold TermClosed; rw [nodes]; exact h.tyClosed n d hrow
     valueClosed := fun n d v hs hd hk => by
-      unfold TermClosed; rw [nodes]; exact h.valueClosed n d v hs hd hk
+      unfold ValueClosed; rw [nodes]; exact h.valueClosed n d v hs hd hk
     rhsClosed := fun n d np ni nm nmin rules k ind r hd hk hr => by
       unfold TermClosed; rw [nodes]; exact h.rhsClosed n d np ni nm nmin rules k ind r hd hk hr
     resLevel := fun n d np ni ctors rec refl nst all res idx hd hk => by

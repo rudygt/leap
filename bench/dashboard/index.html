@@ -442,7 +442,7 @@ function series() {
   // user: as a fresh project's dependency, the way users build it). The headline is the user path's runs, the
   // milestone's own and the workers' (no probes).
   const ratioOf = (a, b) => a != null && b ? a / b : null;
-  const msAll = (DATA.milestone || []).filter(r => r.leap.exit === 0 && r.stock).map(r => ({ ...at(r), r, method: r.method, shape: r.shape,
+  const msAll = (DATA.milestone || []).filter(r => r.leap.exit === 0 && r.stock).map(r => ({ ...at(r), r, method: r.method, shape: r.shape, cpu: r.cpu,
     anon: ratioOf(r.leap.peakCgroup, r.stock.peakCgroup), pss: ratioOf(r.leap.peakPss, r.stock.peakPss),
     wall: ratioOf(r.leap.wallSeconds, r.stock.wallSeconds) }));
   const ms = msAll.filter(p => p.shape === 'user' && p.method !== 'probe');
@@ -466,7 +466,7 @@ function render() {
   const ratioKpi = (label, points, href) => kpi(kpis, { label, points, value: p => times(p.v), change: v => fmt(v, 2) + '×', href });
   ratioKpi('Mathlib as a project\'s dependency, peak RAM (cgroup anon), leap ÷ stock', S.msAnon, '#milestone');
   ratioKpi('Mathlib as a project\'s dependency, total Pss at the peak, leap ÷ stock', S.msPss, '#milestone');
-  ratioKpi('Mathlib as a project\'s dependency, wall time, leap ÷ stock', S.msWall, '#milestone');
+  ratioKpi('Mathlib as a project\'s dependency, wall time, leap ÷ stock' + (S.msWall.length ? `, on ${S.msWall[S.msWall.length - 1].cpu || 'an unrecorded CPU'}` : ''), S.msWall, '#milestone');
   ratioKpi('Projects, speed vs stock (8-core span)', S.span, '#speed');
   // The qualified headline (four balanced rounds on one exclusive VM, raw walls): each session's median over its
   // rounds, the suite's only from sessions with all five projects in every round; validation's single builds are
@@ -522,7 +522,8 @@ function render() {
   lineChart(c, S.msAll.map(p => ({ ...p,
     values: Object.fromEntries(MS_KEYS[p.shape].map((k, i) => [k, [p.anon, p.pss, p.wall][i]])),
     title: `${fmtTime(p.t)} · main ${(p.r.main || p.r.revision).slice(0, 9)}`,
-    detail: [p.r.note || METHODS[p.method][1], p.r.revision !== p.r.main ? `built from ${p.r.revision.slice(0, 9)}` : ''].filter(Boolean).join('; '),
+    detail: [p.r.note || METHODS[p.method][1], p.r.revision !== p.r.main ? `built from ${p.r.revision.slice(0, 9)}` : '',
+      `on ${p.r.cpu || 'an unrecorded CPU'}${p.r.steal != null ? `, steal ${fmt(p.r.steal, 1)}%` : ''}`].filter(Boolean).join('; '),
     note: Object.fromEntries(MS_KEYS[p.shape].map((k, i) => [k, [
       `${gibOf(p.r.leap.peakCgroup)} vs ${gibOf(p.r.stock.peakCgroup)}`, p.pss != null ? `${gibOf(p.r.leap.peakPss)} vs ${gibOf(p.r.stock.peakPss)}` : '',
       p.wall != null ? `${fmt(p.r.leap.wallSeconds)} s vs ${fmt(p.r.stock.wallSeconds)} s` : ''][i]])) })),
@@ -549,7 +550,22 @@ function render() {
     marks: Object.fromEntries(Object.entries(METHODS).map(([k, v]) => [k, v[0]]))
   });
 
-  // Heartbeats: the nightly's per-command report against stock (G2 of ideas/heartbeats.md), and its determinism check (G3).
+  // The build's user-mode instructions: the regression signal Boat's CPU placement does not move (wall time swings by
+  // tens of percent between CPU models, so its ratios compare only on one model). The nightly fails a rise over 1%
+  // against the reference measured beside it.
+  const insRuns = history.filter(r => r.instructions && (r.shape === 'user' || r.shape === 'root'));
+  c = card(msg, 'Mathlib build instructions (instructions:u), in trillions', 'Leap\'s user-mode instructions for the cold build of all of Mathlib: the same on every CPU model, so a rise is a regression whatever machine the run got. Solid: as a dependency; dashed: as the workspace.', true);
+  if (insRuns.length) {
+    lineChart(c, insRuns.map(r => ({ ...at(r), method: r.method,
+      detail: [r.note || METHODS[r.method][1], `on ${r.cpu || 'an unrecorded CPU'}`, 'Mathlib ' + r.mathlib.slice(0, 9)].join(' · '),
+      values: { [r.shape === 'user' ? 'uins' : 'ins']: r.instructions / 1e12 } })),
+      [{ key: 'uins', name: 'instructions:u, as a dependency', color: '--s1' }, { key: 'ins', name: 'instructions:u, as the workspace', color: '--s1', dash: '5 4' }],
+      { height: 220, value: v => fmt(v, 3) + ' T', label: 'instructions:u in trillions', marks: Object.fromEntries(Object.entries(METHODS).map(([k, v]) => [k, v[0]])) });
+  } else {
+    el('div', { class: 'empty' }, c, 'No run with recorded instructions yet.');
+  }
+
+  // Heartbeats: the nightly's per-command report against stock (G2 of lab/ideas/heartbeats.md), and its determinism check (G3).
   const hbg = document.getElementById('heartbeats-grid'); hbg.replaceChildren();
   c = card(hbg, 'Heartbeats, leap ÷ stock', 'The nightly\'s heartbeat report: leap\'s heartbeats over stock\'s, summed over every command both sides completed, and the commands where leap counts more than stock (the debt list). Both sides elaborate with Elab.async false, so a command includes its proofs and linters; tasks user code spawns count on their own and are in neither side. A report, not a gate, until the metric work is done.', true);
   if (S.hb.length) {

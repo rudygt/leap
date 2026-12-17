@@ -230,7 +230,16 @@ MEASUREMENTS = {'memory-milestone', 'memory-milestone-user', 'heartbeat-lanes'}
 # never pass.
 MILESTONE = ('memory-milestone', 'memory-milestone-user')
 MILESTONE_MEMORY = ('peakCgroup', 'peakPss')
-MILESTONE_LIMITS = {'peakCgroup': ('anon', 5), 'peakPss': ('pss', 5), 'wallSeconds': ('wall', 10)}
+# The build's user-mode instructions (window.json's instructions:u, run.sh's result `window`) by 1%: the regression
+# signal that Boat's CPU placement does not move, where wall time swings by tens of percent between CPU models.
+MILESTONE_LIMITS = {'peakCgroup': ('anon', 5), 'peakPss': ('pss', 5), 'wallSeconds': ('wall', 10), 'instructions:u': ('instructions', 1)}
+
+
+def milestone_value(result, key):
+    """RESULT's measure KEY: a result.json field, or instructions:u from its build window."""
+    if key == 'instructions:u':
+        return ((result.get('window') or {}).get('counters') or {}).get('instructions:u', {}).get('count')
+    return result.get(key)
 MIN_STOCK_SAMPLES = 1
 
 
@@ -261,10 +270,13 @@ def milestone_regressions(before, after, measures):
     found = {}
     for key in measures:
         label, percent = MILESTONE_LIMITS[key]
-        a, b = before.get(key), after.get(key)
+        a, b = milestone_value(before, key), milestone_value(after, key)
         if not (a and b):
             continue
-        if key == 'wallSeconds':
+        if key == 'instructions:u':
+            if 100 * (b - a) > percent * a:
+                found[label] = f'{label} {a / 1e12:.3f} T -> {b / 1e12:.3f} T (+{100 * (b - a) / a:.2f}%, over its {percent}%)'
+        elif key == 'wallSeconds':
             if not wall_comparable(before, after):
                 continue
             ca, cb = (sum(r['calibrationSeconds']) / 2 for r in (before, after))
@@ -277,10 +289,14 @@ def milestone_regressions(before, after, measures):
 
 
 def lean_version(revision):
-    """The Lean version leap's REVISION targets (elab/lean-meta/lean-toolchain)."""
-    toolchain = subprocess.run(['git', '-C', str(Path(__file__).resolve().parents[2]), 'show', f'{revision}:elab/lean-meta/lean-toolchain'],
-                               capture_output=True, text=True).stdout.strip()
-    return toolchain.removeprefix('leanprover/lean4:v')
+    """The Lean version leap's REVISION targets (leap/lean-meta/lean-toolchain)."""
+    repo = str(Path(__file__).resolve().parents[2])
+    r = subprocess.run(['git', '-C', repo, 'show', f'{revision}:leap/lean-meta/lean-toolchain'],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        r = subprocess.run(['git', '-C', repo, 'show', f'{revision}:elab/lean-meta/lean-toolchain'],
+                           capture_output=True, text=True)
+    return r.stdout.strip().removeprefix('leanprover/lean4:v')
 
 
 def earlier_milestone(out, name, mathlib, lean, matches, lean_of=lean_version):
@@ -432,7 +448,9 @@ def milestone(out, name, failures, stock_root=None, lean_of=lean_version):
                                  f'{median / 2**30:.2f} GiB (median of {sm["runs"]} runs on the same pin, Lean version and {machine})'))
         report['metrics'][label] = {'bytes': val, 'stock': stock_info, 'pairs': pair_values(pairs, key), 'regression': label in regs}
     report['metrics']['wall'] = {'seconds': result.get('wallSeconds'), 'pairs': pair_values(pairs, 'wallSeconds'),
-                                 'regression': 'wall' in regs}
+                                 'regression': 'wall' in regs, 'stealPercent': result.get('stealPercent')}
+    report['metrics']['instructions'] = {'count': milestone_value(result, 'instructions:u'),
+                                         'pairs': pair_values(pairs, 'instructions:u'), 'regression': 'instructions' in regs}
     # Each measure is judged against the reference measured beside it on the same VM, in both orders: over the limit in
     # both, it fails; without both pairs none is judged, and the milestone is incomplete, never passed.
     for label, (first, second) in regs.items():
@@ -445,8 +463,10 @@ def milestone(out, name, failures, stock_root=None, lean_of=lean_version):
 
 
 def pair_values(pairs, key):
-    """[[head's, reference's]] of KEY in each of PAIRS' orders (milestone_pairs), or None without pairs."""
-    return [[a.get(key), b.get(key)] for a, b in pairs] if pairs else None
+    """[[head's, reference's]] of KEY in each of PAIRS' orders (milestone_pairs), or None without pairs or a value of
+    KEY (a run measured before its window recorded instructions)."""
+    values = [[milestone_value(a, key), milestone_value(b, key)] for a, b in pairs or []]
+    return values if values and all(None not in v for v in values) else None
 
 
 def format_milestone_summary(reports):
@@ -474,7 +494,10 @@ def format_milestone_summary(reports):
             lines.append(f'  {label:4s} {cur} | {st_str} | {pair_text(m, 2**30, "GiB")}')
         w = rep['metrics']['wall']
         seconds = f'{w["seconds"]:.0f} s' if w.get('seconds') else 'missing'
-        lines.append(f'  wall {seconds} | {pair_text(w, 1, "s")}')
+        lines.append(f'  wall {seconds} (steal {w.get("stealPercent")}%) | {pair_text(w, 1, "s")}')
+        i = rep['metrics']['instructions']
+        count = f'{i["count"] / 1e12:.3f} T' if i.get('count') else 'missing'
+        lines.append(f'  instructions:u {count} | {pair_text(i, 1e12, "T")}')
     return lines
 
 

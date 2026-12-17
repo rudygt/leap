@@ -3,11 +3,14 @@ set -euo pipefail
 cd "$(dirname "$0")"
 # Profile-guided build for this machine's processor: an instrumented checker
 # checks the Lean prelude, and the profile it records steers the optimized
-# build. Needs rustup's llvm-tools.
+# build. Needs rustup's llvm-tools or a matching llvm-profdata on PATH.
 host=$(rustc -vV | sed -n 's/^host: //p')
 profdata="$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-profdata"
 if [ ! -x "$profdata" ]; then
-  echo "llvm-profdata not found; install it with: rustup component add llvm-tools" >&2
+  profdata=$(command -v llvm-profdata || true)
+fi
+if [ -z "$profdata" ] || [ ! -x "$profdata" ]; then
+  echo "llvm-profdata not found; install it with: rustup component add llvm-tools, or put llvm-profdata on PATH" >&2
   exit 1
 fi
 work=$(mktemp -d)

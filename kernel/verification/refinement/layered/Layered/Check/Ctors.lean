@@ -310,7 +310,7 @@ theorem ShapeScope.of_pos {c ck' : check.Checker} {rows : U32 → Option env.Dec
   have hrows : ∀ n d value hints V, rows n = some d → d.kind = .Definition value hints →
       RawTermDenotes (termCell ck'.en.t.scope) value V → ∀ i, ¬ FreeIn i V := by
     intro n d value hints V hd hk hV i hi
-    obtain ⟨raw0, hr, h0⟩ := hE.valueClosed n d value hints hd hk
+    obtain ⟨raw0, hr, h0, -⟩ := hE.valueClosed n d value hints hd hk
     rw [RawTermDenotes.functional hV hr] at hi
     exact freeBound_eq_zero_iff.mp h0 i hi
   obtain ⟨hT, hR⟩ := hsteps.scoped hrows hra

@@ -1453,7 +1453,7 @@ theorem queryRowsNoFree {en : nbe.Engine} {rows : U32 → Option env.Decl}
         r' ∈ rules.val → Layered.Nbe.NoFree (engineWorld en).node r'.rhs) := by
   obtain ⟨raw, hraw, rfl⟩ := engineWorld_decl_some hEnv.table hit
   exact ⟨Layered.Check.TermClosed.noFree (hEnv.tyClosed h raw hraw),
-    fun v hs hk => Layered.Check.TermClosed.noFree (hEnv.valueClosed h raw v hs hraw hk),
+    fun v hs hk => Layered.Check.TermClosed.noFree (hEnv.valueClosed h raw v hs hraw hk).toTermClosed,
     fun np ni nm nmin rules k ind r hk hr =>
       Layered.Check.TermClosed.noFree (hEnv.rhsClosed h raw np ni nm nmin rules k ind r hraw hk hr)⟩
 

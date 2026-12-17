@@ -1023,8 +1023,7 @@ theorem RowOK.mono {t t' : term.Terms} {ev ev' : env.Environment} {d : env.Decl}
     fun np ni ctors rec refl nst all res idx hk =>
       Nat.lt_of_lt_of_le (h4 np ni ctors rec refl nst all res idx hk) (arenaLen_le_of_extends hlw hlw' hl),
     h5, by rw [hnm]; exact h6, by rw [hnm]; exact h7, h8⟩
-  · obtain ⟨r, hr, h0⟩ := h2 val hints hk
-    exact ⟨r, hr.mono hn.cells, h0⟩
+  · exact (h2 val hints hk).mono hn.cells
   · obtain ⟨r', hr, h0⟩ := h3 np ni nm nmin rules k ind r hk hm
     exact ⟨r', hr.mono hn.cells, h0⟩
 

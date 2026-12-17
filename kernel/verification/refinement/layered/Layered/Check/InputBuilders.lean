@@ -59,8 +59,8 @@ theorem envOK_of_cells_eq {t t' : term.Terms} {ev ev' : env.Environment}
         obtain ⟨raw, hr, hb⟩ := hE.tyClosed n d hd
         exact ⟨raw, by rw [hfnN]; exact hr, hb⟩
       valueClosed := fun n d val hints hd hk => by
-        obtain ⟨raw, hr, hb⟩ := hE.valueClosed n d val hints hd hk
-        exact ⟨raw, by rw [hfnN]; exact hr, hb⟩
+        obtain ⟨raw, hr, hb, hm⟩ := hE.valueClosed n d val hints hd hk
+        exact ⟨raw, by rw [hfnN]; exact hr, hb, hm⟩
       rhsClosed := fun n d np ni nm nmin rules k ind r hd hk hr' => by
         obtain ⟨raw, hr, hb⟩ := hE.rhsClosed n d np ni nm nmin rules k ind r hd hk hr'
         exact ⟨raw, by rw [hfnN]; exact hr, hb⟩
@@ -694,7 +694,7 @@ theorem input_level_sound {inp inp' : parse.Input} {lv : level_ast.Univ} {idx : 
   exact
     { table := hE.table
       tyClosed := fun n d hd => by unfold TermClosed; rw [hscEq]; exact hE.tyClosed n d hd
-      valueClosed := fun n d v hints hd hk => by unfold TermClosed; rw [hscEq]; exact hE.valueClosed n d v hints hd hk
+      valueClosed := fun n d v hints hd hk => by unfold ValueClosed; rw [hscEq]; exact hE.valueClosed n d v hints hd hk
       rhsClosed := fun n d np ni nm nmin rules k ind r hd hk hr' => by
         unfold TermClosed; rw [hscEq]; exact hE.rhsClosed n d np ni nm nmin rules k ind r hd hk hr'
       resLevel := fun n d np ni ctors rec refl nst all res i hd hk =>
@@ -804,8 +804,7 @@ theorem input_node_sound {inp inp' : parse.Input} {nd : expr_ast.Node} {idx : U3
         let ⟨r, hr, hb⟩ := hE.tyClosed n d hd
         ⟨r, hr.mono hx.cells, hb⟩
       valueClosed := fun n d v hints hd hk =>
-        let ⟨r, hr, hb⟩ := hE.valueClosed n d v hints hd hk
-        ⟨r, hr.mono hx.cells, hb⟩
+        (hE.valueClosed n d v hints hd hk).mono hx.cells
       rhsClosed := fun n d np ni nm nmin rules k ind r hd hk hr' =>
         let ⟨raw', hraw', hb⟩ := hE.rhsClosed n d np ni nm nmin rules k ind r hd hk hr'
         ⟨raw', hraw'.mono hx.cells, hb⟩

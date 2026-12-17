@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""pr-watch.py: start the pull-request checks (bench/remote/pr-check) of each open PR to main whose head branch is
-zksecurity/leap's own (not a fork's) and whose head commit was authored or pushed by mitschabaude-bot or a member of the
-zksecurity organization, once per head commit: a commit with either check's status, or that this host submitted
-(R/pr-watch/SHA), is not checked again. A newer head of a PR cancels the PR's running check of an older one, whose
-statuses then name the newer head. A fork's PR, or a commit no member authored or pushed, waits for a maintainer to
-review it and run pr-check. The compile check runs on PR_VM, and each check's end is an event in infra's thread.
-Run each minute by watch-main.sh (duty_minute), while ~/code/leap's checkout is on origin/main's history, as pr-check
-needs."""
+"""pr-watch.py: start the pull-request checks (bench/remote/pr-check) of each open PR to main, not a draft, whose head
+branch is zksecurity/leap's own (not a fork's) and whose head commit was authored or pushed by mitschabaude-bot or a
+member of the zksecurity organization, once per head commit: a commit with either check's status, or that this host
+submitted (R/pr-watch/SHA), is not checked again. A newer head of a PR cancels the PR's running check of an older one,
+whose statuses then name the newer head. A draft runs no checks: marking it ready for review starts them at its head. A
+fork's PR, or a commit no member authored or pushed, waits for a maintainer to review it and run pr-check. The compile
+check runs on PR_VM, and each check's end is an event in infra's thread. Run each minute by watch-main.sh (duty_minute),
+while ~/code/leap's checkout is on origin/main's history, as pr-check needs."""
 import json
 import os
 from pathlib import Path
@@ -76,7 +76,7 @@ def main():
     SUBMITTED.mkdir(exist_ok=True)
     infra = (R / "kernel-audit/infra").read_text().strip()
     for pr in gh(f"repos/{REPO}/pulls?state=open&base=main&per_page=100"):
-        if (pr["head"].get("repo") or {}).get("full_name") != REPO:
+        if pr.get("draft") or (pr["head"].get("repo") or {}).get("full_name") != REPO:
             continue
         number, sha = pr["number"], pr["head"]["sha"]
         if (SUBMITTED / sha).exists():

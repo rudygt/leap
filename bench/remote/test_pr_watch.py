@@ -53,10 +53,10 @@ class PrWatch(unittest.TestCase):
         self.api = {"members": ["member"], "get": {}}
         self.pull(NEW)
 
-    def pull(self, sha, repo="zksecurity/leap", author="member", pushers=(), statuses=()):
+    def pull(self, sha, repo="zksecurity/leap", author="member", pushers=(), statuses=(), draft=False):
         get = self.api["get"]
         get["repos/zksecurity/leap/pulls?state=open&base=main&per_page=100"] = [
-            {"number": 7, "head": {"sha": sha, "ref": "feature", "repo": {"full_name": repo}}}]
+            {"number": 7, "draft": draft, "head": {"sha": sha, "ref": "feature", "repo": {"full_name": repo}}}]
         get[f"repos/zksecurity/leap/commits/{sha}"] = {"author": {"login": author}}
         get[f"repos/zksecurity/leap/commits/{sha}/statuses?per_page=100"] = [{"context": c} for c in statuses]
         get["repos/zksecurity/leap/activity?ref=refs/heads/feature&activity_type=push&per_page=30"] = [
@@ -78,6 +78,12 @@ class PrWatch(unittest.TestCase):
 
     def test_member_head_runs_once(self):
         self.assertEqual(self.run_watch()[0], [f"submit 7 {NEW} REMOTE_VM=bx_sz236e6j T3CODE_THREAD_ID=infra-thread"])
+        self.assertEqual(len(self.run_watch()[0]), 1)
+
+    def test_a_draft_runs_no_checks_until_it_is_ready(self):
+        self.pull(NEW, draft=True)
+        self.assertEqual(self.run_watch(), ([], []))
+        self.pull(NEW)
         self.assertEqual(len(self.run_watch()[0]), 1)
 
     def test_fork_waits_for_review(self):
