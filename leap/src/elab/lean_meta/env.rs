@@ -2990,7 +2990,12 @@ fn indexed_info<C: Core>(h: &mut H<C>, i: usize, axiom: bool) -> State {
     };
     let o = State::from(o);
     h.elab_held().m.import_work_end(mark);
-    h.exts.imported_consts.insert((i, axiom), o.clone());
+    // A pending header keeps its index when the proof is installed.
+    // Only the exported axiom is already immutable at that index.
+    let e = h.elab_ref();
+    if axiom || e.pending_proof_names.is_empty() || !e.pending_proof_names.contains(&e.m.env().name_at(i)) {
+        h.exts.imported_consts.insert((i, axiom), o.clone());
+    }
     o
 }
 

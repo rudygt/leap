@@ -7213,6 +7213,13 @@ impl<C: Core> Elab<C> {
     /// Lean's handler of the attribute `name`, whichever module registers it, applied to `decl` (`inst`, an
     /// `attrInstance`) through `LeapMeta.runAttribute`.
     pub(super) fn lean_meta_handler(&mut self, decl: crate::name::Name, inst: &Stx, name: &str) -> Option<R<()>> {
+        // A Lean attribute can inspect or transform its declaration's
+        // proof. Join its producer before entering the handler's environment.
+        if self.pending_proof_names.contains(&decl)
+            && let Err(error) = self.drain_pending_proofs_barrier()
+        {
+            return Some(err(error));
+        }
         let n = self.m.n(name);
         let mut meta = Meta::enter(self)?;
         let ran = meta.run_attribute(decl, n, inst);
