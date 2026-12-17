@@ -646,3 +646,60 @@ elab "#drop_bad" : command => do
         assert_eq!(use_r["status"], "built", "{label}: expected built status for Use, got {use_r}");
     }
 }
+
+/// A single build lane can still dispatch proofs to multiple runtimes.
+fn proof_pool_module(imports: &str) -> String {
+    let mut source = format!("module\n{imports}\npublic section\n");
+    for i in 0..64 {
+        source.push_str(&format!(
+            "theorem poolAdd{i} (n : Nat) : n + {i} = {i} + n := by exact Nat.add_comm _ _\n"
+        ));
+    }
+    source
+}
+
+#[test]
+fn proof_pool_exports_public_theorems_and_transfers_header_matchers() {
+    let mut source = proof_pool_module("public import Init");
+    source.push_str(r#"
+inductive Choice where
+  | yes | no | unknown | missing
+
+theorem poolMatch (c : Choice) :
+    match c with
+    | .yes => c = .yes
+    | .no => c = .no
+    | _ => c ≠ .yes ∧ c ≠ .no := by
+  split <;> simp_all
+"#);
+    check_project(&[
+        ("CompPoly.Bivariate.Bytes", &source),
+        ("CompPoly", "module\npublic import CompPoly.Bivariate.Bytes\npublic section\ntheorem usePool (n : Nat) : n + 63 = 63 + n := poolAdd63 n\nexample := poolMatch Choice.no\n"),
+    ]);
+}
+
+#[test]
+fn proof_pool_runs_a_linter_registered_by_an_import_initializer() {
+    let linter = r#"module
+public meta import Lean.Elab.Command
+public meta section
+open Lean Elab Command Linter
+initialize poolTask : IO.Ref (Task Nat) ← IO.mkRef (Task.pure 1)
+def poolLinter : Linter where
+  run := fun stx => do
+    if stx.isMissing then throwError "expected command syntax"
+    unless (← poolTask.get).get == 1 do throwError "wrong task result"
+    poolTask.set (Task.spawn fun _ => 1)
+def poolModuleLinter : ModuleLinter where
+  run := fun cmds => do
+    let decls := cmds.filter (·.isOfKind ``Lean.Parser.Command.declaration)
+    unless decls.size == 64 do throwError "expected 64 declarations, got {decls.size}"
+    let positions : Array Nat := decls.map fun stx => (stx.getPos?.getD 0).byteIdx
+    for i in [1:positions.size] do
+      unless positions[i-1]! < positions[i]! do throwError "commands out of order"
+initialize addLinter poolLinter
+initialize addModuleLinter poolModuleLinter
+"#;
+    let source = proof_pool_module("public meta import CompPoly.Bivariate.Bytes");
+    check_project(&[("CompPoly.Bivariate.Bytes", linter), ("CompPoly", &source)]);
+}
