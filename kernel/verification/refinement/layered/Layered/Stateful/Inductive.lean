@@ -40559,7 +40559,7 @@ private theorem block_gen_ctor_at {out : parse.Input} {ps unary binary recUniver
       (constIn_of_substBlock_frees (constIn_of_spine_arg (List.mem_of_mem_drop hrt) hcn))))⟩
   · intro h hh
     obtain ⟨ih0, hih0, rfl⟩ := List.mem_map.mp hh
-    obtain ⟨p, hpMem, hF2p⟩ := Layered.Check.forall₂_mem_left_mem hIhsF2 hih0
+    obtain ⟨p, hpMem, hF2p⟩ := List.Forall₂.mem_left hIhsF2 hih0
     obtain ⟨-, hArgsEq, hIdxEq, -, -, hC1, hC2⟩ := hF2p
     obtain ⟨_, _, _, _, -, _, _, _, _, -, -, -, -, -, -, -, -, -, hP2Eq⟩ := minorWalk_mem_recIH hWalkM p hpMem
     have hInZq : ∀ cn, ConstIn cn p.2.2 → ConstIn cn zq.2 := by
