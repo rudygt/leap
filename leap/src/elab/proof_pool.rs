@@ -55,13 +55,6 @@ struct ProofCommitPacket {
     messages: Vec<String>,
 }
 
-enum InlineLintAttach {
-    /// Run stateless frontend linters right on the proof worker that already holds the proof's `InfoTree`s.
-    Run(Box<LintJobPacket>),
-    /// Return the proof trees to the command thread or a subsequent linter job.
-    ReturnInfo(Sender<Result<Option<BranchInfoTrees>, String>>),
-}
-
 struct PendingProof {
     decl_name: Name,
     ty: Expr,
@@ -91,12 +84,6 @@ struct LintResultPacket {
 struct PendingLint {
     cmd_id: usize,
     receiver: Receiver<Result<LintResultPacket, String>>,
-}
-
-struct InlineLintHandle {
-    cmd_id: usize,
-    attach_tx: Sender<InlineLintAttach>,
-    lint_rx: Receiver<Result<LintResultPacket, String>>,
 }
 
 /// Ordered per-command message and error buckets so async proofs and async linters emit diagnostics
@@ -140,13 +127,10 @@ pub(crate) struct ProofPoolSession {
     step_log_pruned: usize,
     pending_proofs: VecDeque<PendingProof>,
     pending_lints: VecDeque<PendingLint>,
-    // Drop the sender before the pool joins its threads, including on early errors.
-    inline_lint: Option<InlineLintHandle>,
     pool: Option<ProofPool>,
     buckets: Vec<CommandBucket>,
     deferred_driver_patches: Vec<(Name, Const, Vec<Name>, Vec<Const>, Vec<Const>)>,
     current_cmd_id: usize,
-    current_cmd_proofs: usize,
     /// Proof results received from workers during this module.
     pub(crate) worker_proofs: usize,
     next_worker_epoch: usize,
@@ -194,11 +178,9 @@ impl ProofPoolSession {
             pool: None,
             pending_proofs: VecDeque::new(),
             pending_lints: VecDeque::new(),
-            inline_lint: None,
             buckets: Vec::new(),
             deferred_driver_patches: Vec::new(),
             current_cmd_id: 0,
-            current_cmd_proofs: 0,
             worker_proofs: 0,
             next_worker_epoch: 1 << 26,
             inline_theorems: 0,
@@ -215,10 +197,7 @@ impl ProofPoolSession {
     }
 
     pub(crate) fn begin_command(&mut self, cmd_index: usize, cmd_line: usize, cmd_kind: Option<String>) {
-        // Drop any unattached inline lint handle from a previous command so its worker never blocks.
-        self.inline_lint = None;
         self.current_cmd_id = self.buckets.len();
-        self.current_cmd_proofs = 0;
         self.buckets.push(CommandBucket {
             cmd_index,
             cmd_line,
@@ -333,27 +312,7 @@ pub(super) fn try_dispatch_eligible_body(
 
     let cmd_id = session.current_cmd_id;
     let (proof_tx, proof_rx) = channel::<Result<ProofCommitPacket, String>>();
-    let (attach_tx, attach_rx) = channel::<InlineLintAttach>();
-    let (lint_tx, lint_rx) = channel::<Result<LintResultPacket, String>>();
-
-    // If a command has >1 async theorems, drop inline attach on the first and request ReturnInfo on fallback.
-    let mut fallback_info_rx = None;
-    if session.current_cmd_proofs == 0 {
-        session.inline_lint = Some(InlineLintHandle { cmd_id, attach_tx, lint_rx });
-    } else {
-        // Multi-theorem command: convert first theorem's handle to ReturnInfo and this theorem too.
-        if let Some(prev) = session.inline_lint.take() {
-            let (itx, irx) = channel();
-            let _ = prev.attach_tx.send(InlineLintAttach::ReturnInfo(itx));
-            if let Some(p) = session.pending_proofs.iter_mut().rev().find(|p| p.cmd_id == prev.cmd_id) {
-                p.fallback_info_rx = Some(irx);
-            }
-        }
-        let (itx, irx) = channel();
-        let _ = attach_tx.send(InlineLintAttach::ReturnInfo(itx));
-        fallback_info_rx = Some(irx);
-    }
-
+    let (info_tx, info_rx) = channel();
     let submit_res = session.ensure_worker_capacity(e, 1).and_then(|pool| {
         pool.submit_stateful(move |worker, cursor| {
             run_pool_job(
@@ -365,13 +324,11 @@ pub(super) fn try_dispatch_eligible_body(
                 cmd_info_epoch,
                 worker_epoch,
                 proof_tx,
-                attach_rx,
-                lint_tx,
+                info_tx,
             );
         })
     });
     if submit_res.is_err() {
-        session.inline_lint = None;
         e.proof_pool = Some(session);
         return Ok(None);
     }
@@ -379,7 +336,6 @@ pub(super) fn try_dispatch_eligible_body(
     let decl_name = commit.decl_name;
     let check_res = e.ensure_eqn_reserved_names_available(decl_name);
     if let Err(ex) = check_res {
-        session.inline_lint = None;
         e.proof_pool = Some(session);
         return Err(ex);
     }
@@ -420,14 +376,13 @@ pub(super) fn try_dispatch_eligible_body(
         groups: vec![group],
     };
 
-    session.current_cmd_proofs += 1;
     session.pending_proofs.push_back(PendingProof {
         decl_name,
         ty: commit.ty,
         private_proof,
         cmd_id,
         receiver: proof_rx,
-        fallback_info_rx,
+        fallback_info_rx: Some(info_rx),
     });
     e.proof_pool = Some(session);
     Ok(Some(stub))
@@ -445,34 +400,19 @@ fn trace_elab_info_enabled(e: &Elab<NativeMeta>) -> bool {
     check("trace.Elab.info") || check("trace.Elab") || check("trace.all")
 }
 
-/// Request proof `BranchInfoTrees` back for synchronous fallback linting on the command thread.
-pub(crate) fn request_sync_fallback_info(e: &mut Elab<NativeMeta>) {
-    let Some(session) = e.proof_pool.as_mut() else { return };
-    if let Some(handle) = session.inline_lint.take() {
-        let (itx, irx) = channel();
-        let _ = handle.attach_tx.send(InlineLintAttach::ReturnInfo(itx));
-        if let Some(p) = session.pending_proofs.iter_mut().rev().find(|p| p.cmd_id == handle.cmd_id) {
-            p.fallback_info_rx = Some(irx);
-        }
-    }
-}
-
-/// A single theorem's worker can lint its command without moving the proof's info trees.
+/// Enqueue the linter after all of its command's proof producers.
 pub(crate) fn try_offload_command_linters(
     e: &mut Elab<NativeMeta>,
     top_ref: &Syntax,
 ) -> Result<bool, String> {
     if !e.proof_pool.as_ref().is_some_and(|p| p.activated && p.pool.is_some()) || trace_elab_info_enabled(e) {
-        request_sync_fallback_info(e);
         return Ok(false);
     }
     let guard_kind = e.m.st.names.of("Lean.guardMsgsCmd");
     if syntax_contains_kind(top_ref, guard_kind) {
-        request_sync_fallback_info(e);
         return Ok(false);
     }
     if !e.lean_meta_can_async_lint() {
-        request_sync_fallback_info(e);
         return Ok(false);
     }
     let Some(mut session) = e.proof_pool.take() else {
@@ -486,7 +426,6 @@ pub(crate) fn try_offload_command_linters(
         Ok(h) => h,
         Err(_) => {
             e.proof_pool = Some(session);
-            request_sync_fallback_info(e);
             return Ok(false);
         }
     };
@@ -500,7 +439,6 @@ pub(crate) fn try_offload_command_linters(
         Ok(v) => v,
         Err(_) => {
             e.proof_pool = Some(session);
-            request_sync_fallback_info(e);
             return Ok(false);
         }
     };
@@ -524,15 +462,9 @@ pub(crate) fn try_offload_command_linters(
         header_info,
         proof_infos,
     };
-    let receiver = if let Some(handle) = session.inline_lint.take() {
-        debug_assert_eq!(handle.cmd_id, cmd_id);
-        let _ = handle.attach_tx.send(InlineLintAttach::Run(Box::new(packet)));
-        handle.lint_rx
-    } else {
-        session.ensure_worker_capacity(e, 1)?.submit_stateful(move |worker, cursor| {
-            run_lint_job(packet, worker, cursor, Vec::new())
-        })?
-    };
+    let receiver = session.ensure_worker_capacity(e, 1)?.submit_stateful(move |worker, cursor| {
+        run_lint_job(packet, worker, cursor)
+    })?;
     session.pending_lints.push_back(PendingLint { cmd_id, receiver });
     e.proof_pool = Some(session);
     Ok(true)
@@ -548,24 +480,20 @@ fn run_pool_job(
     cmd_info_epoch: u64,
     worker_epoch: usize,
     proof_tx: Sender<Result<ProofCommitPacket, String>>,
-    attach_rx: Receiver<InlineLintAttach>,
-    lint_tx: Sender<Result<LintResultPacket, String>>,
+    info_tx: Sender<Result<Option<BranchInfoTrees>, String>>,
 ) {
     lean_meta::sync_worker_local_registry(e);
     if let Err(err) = BranchProofSignature::advance_worker(&sig.step_log, sig.target_step, e, cursor) {
         let _ = proof_tx.send(Err(err.clone()));
-        let _ = lint_tx.send(Err(err));
         return;
     }
     let perm_records_len = e.module_records.len();
     let saved_eqn_owner = e.eqn_thm_owner.clone();
-    let mut local_lint = None;
     let _ = e.with_discarded_environment(|e| {
         let (body, commit, inherited) = match sig.install_transient(e) {
             Ok(v) => v,
             Err(err) => {
                 let _ = proof_tx.send(Err(err.clone()));
-                let _ = lint_tx.send(Err(err));
                 return Ok(());
             }
         };
@@ -721,10 +649,9 @@ fn run_pool_job(
         };
 
         // A task reachable from a shared reference must finish before this
-        // worker parks waiting for the command thread's lint decision.
+        // worker returns its result to the command thread.
         if let Err(error) = lean_meta::finish_worker_tasks(e) {
             let _ = proof_tx.send(Err(error.clone()));
-            let _ = lint_tx.send(Err(error));
             return Ok(());
         }
         let _ = proof_tx.send(Ok(ProofCommitPacket {
@@ -747,31 +674,20 @@ fn run_pool_job(
             e.info.trees.push(Tree::Context(context, Box::new(body_tree)));
         }
 
-        match attach_rx.recv() {
-            Ok(InlineLintAttach::Run(packet)) => {
-                let trees = if info_enabled {
-                    e.lean_meta_convert_proof_info_local(header_fvar_limit, cmd_info_epoch, worker_epoch)
-                } else {
-                    Ok(Vec::new())
-                };
-                local_lint = Some((packet, trees));
-            }
-            Ok(InlineLintAttach::ReturnInfo(info_tx)) => {
-                let res = if info_enabled {
-                    e.lean_meta_capture_proof_info(
-                        header_fvar_limit,
-                        cmd_info_epoch,
-                        worker_epoch,
-                        &mut cursor.info_verifier,
-                        &mut cursor.info_pure_cache,
-                    )
-                } else {
-                    Ok(None)
-                };
-                let _ = info_tx.send(res);
-            }
-            Err(_) => {}
-        }
+        // A worker's local handles belong to this proof's discarded arena.
+        // Freeze the trees before reset, even if the same worker will lint.
+        let info = if info_enabled {
+            e.lean_meta_capture_proof_info(
+                header_fvar_limit,
+                cmd_info_epoch,
+                worker_epoch,
+                &mut cursor.info_verifier,
+                &mut cursor.info_pure_cache,
+            )
+        } else {
+            Ok(None)
+        };
+        let _ = info_tx.send(info);
 
         e.info.enabled = false;
         e.info.trees.clear();
@@ -781,18 +697,12 @@ fn run_pool_job(
     e.module_records.truncate(perm_records_len);
     e.eqn_thm_owner = saved_eqn_owner;
     clear_branch_state(e);
-    if let Some((packet, trees)) = local_lint {
-        e.reset();
-        let result = trees.and_then(|trees| run_lint_job(*packet, e, cursor, trees));
-        let _ = lint_tx.send(result);
-    }
 }
 
 fn run_lint_job(
     packet: LintJobPacket,
     e: &mut Elab<NativeMeta>,
     cursor: &mut super::proof_worker::WorkerCursor,
-    local_trees: Vec<super::info_tree::LeanTree>,
 ) -> Result<LintResultPacket, String> {
     lean_meta::sync_worker_local_registry(e);
     BranchProofSignature::advance_worker(&packet.step_log, packet.target_step, e, cursor)?;
@@ -809,7 +719,6 @@ fn run_lint_job(
         if let Some(hdr) = &packet.header_info {
             trees.extend(e.lean_meta_replay_branch_info(hdr).map_err(Ex::error)?);
         }
-        trees.extend(local_trees);
         for info in packet.proof_infos {
             if let Some(pf) = info.recv().map_err(|_| Ex::error("proof worker info exited".to_string()))?.map_err(Ex::error)? {
                 trees.extend(e.lean_meta_replay_branch_info(&pf).map_err(Ex::error)?);
@@ -875,15 +784,6 @@ pub(crate) fn drain_pending_proofs(
     let Some(mut session) = e.proof_pool.take() else {
         return Ok(Vec::new());
     };
-    if keep_at_most == 0
-        && let Some(handle) = session.inline_lint.take()
-    {
-        let (itx, irx) = channel();
-        let _ = handle.attach_tx.send(InlineLintAttach::ReturnInfo(itx));
-        if let Some(p) = session.pending_proofs.iter_mut().rev().find(|p| p.cmd_id == handle.cmd_id) {
-            p.fallback_info_rx = Some(irx);
-        }
-    }
     let mut errors = Vec::new();
     let res = (|| -> Result<(), String> {
         if let Some(cs) = driver_consts.as_deref_mut() {
@@ -949,9 +849,6 @@ pub(crate) fn drain_all_and_flush_messages(
     e: &mut Elab<NativeMeta>,
     driver_consts: &mut Vec<Const>,
 ) -> Result<Option<DeferredCommandError>, String> {
-    if let Some(session) = e.proof_pool.as_mut() {
-        session.inline_lint = None;
-    }
     let _ = drain_pending_proofs(e, Some(driver_consts), 0)?;
     let Some(mut session) = e.proof_pool.take() else {
         return Ok(None);

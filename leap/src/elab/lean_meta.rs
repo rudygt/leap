@@ -5857,32 +5857,6 @@ impl<C: Core> Elab<C> {
     }
 
 
-    /// Convert proof-worker info trees directly to local `LeanTree`s for in-place worker linting (no cross-thread graph copy).
-    pub(crate) fn lean_meta_convert_proof_info_local(
-        &mut self,
-        header_fvar_limit: u32,
-        cmd_info_epoch: u64,
-        worker_epoch: usize,
-    ) -> Result<Vec<crate::elab::info_tree::LeanTree>, String> {
-        if self.info.trees.is_empty() {
-            return Ok(Vec::new());
-        }
-        let (trees, holes) = (std::mem::take(&mut self.info.trees), std::mem::take(&mut self.info.assignment));
-        let Some(mut meta) = Meta::enter(self) else {
-            return Ok(Vec::new());
-        };
-        let converted = info::convert_for_proof_worker(
-            &mut meta.rt,
-            &trees,
-            &holes,
-            header_fvar_limit,
-            cmd_info_epoch,
-            worker_epoch,
-        ).map_err(|Trap(t)| format!("proof info convert: {t}"));
-        drop(meta);
-        converted
-    }
-
     /// Convert proof-worker info trees into a `Send` `BranchInfoTrees` packet.
     pub(in crate::elab) fn lean_meta_capture_proof_info(
         &mut self,
