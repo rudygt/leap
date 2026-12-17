@@ -33,6 +33,18 @@ impl EquationViews {
         self.bind(name, self.views.len() - 1);
     }
 
+    pub(in crate::elab) fn mark(&self) -> (usize, usize) {
+        (self.views.len(), self.enabled.len())
+    }
+
+    pub(in crate::elab) fn restore(&mut self, (views, enabled): (usize, usize)) {
+        while self.enabled.len() > enabled {
+            let (n, _) = self.enabled.pop_back().expect("a discarded definition");
+            self.definitions.remove(&n);
+        }
+        self.views.truncate(views);
+    }
+
     pub(in crate::elab) fn bind(&mut self, name: Name, index: usize) {
         self.definitions.insert(name, index);
         self.enabled.push_back((name, index));

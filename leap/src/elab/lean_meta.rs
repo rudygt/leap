@@ -3632,9 +3632,9 @@ pub(super) fn supersede_hidden<C: Core>(rt: &mut Rt<MetaHost<C>>, names: &[Name]
 
 /// `forget_unseen`'s constants, with their auxiliary declarations.
 pub(super) fn forget_unseen_constants<C: Core>(rt: &mut Rt<MetaHost<C>>, epoch0: usize, env: Ref<'_>) -> Result<bool, String> {
-    if !rt.elab().pending_proof_names.is_empty() && rt.host.exts.newest_epoch() != epoch0 {
-        let _ = rt.elab().drain_pending_proofs_barrier();
-    }
+    // This callback can run in a speculative environment. Retire only
+    // bindings made by that callback. Earlier proof jobs belong to the
+    // command driver and must not publish into a branch about to roll back.
     let mut dropped = env::dropped_constants(rt, epoch0, env::Env::of(env).map_err(|lean_rt::interp::Trap(t)| t)?).map_err(|Trap(t)| t)?;
     let rolled_back = !dropped.gone.is_empty() || !dropped.held.is_empty() || !dropped.superseded.is_empty();
     // A realization lives in the context of the constant it was realized for (`realizeConst`'s `forConst`): those of
