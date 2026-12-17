@@ -1212,15 +1212,20 @@ fn extra_mod_use_triples<C: Core>(rt: &mut Rt<MetaHost<C>>, out: Ref<'_, lean_rt
 
 /// The records (`Leap.newRecords`'s array, owned) of what Lean code changed from `env0_root` to `env1` (borrowed)
 /// in the extensions `taken`, besides those of the records logged since the command began.
-pub(super) fn new_records<C: Core>(rt: &mut Rt<MetaHost<C>>, env0_root: &env::State, env1: Ref<'_>, taken: &[(String, env::State, usize)]) -> lean_rt::interp::R<Obj<NewRecords>> {
+pub(super) fn new_records<C: Core>(rt: &mut Rt<MetaHost<C>>, _env0_root: &env::State, env1: Ref<'_>, taken: &[(String, env::State, usize)]) -> lean_rt::interp::R<Obj<NewRecords>> {
+    layers::restore_frame_selection(rt).map_err(Trap)?;
     let names = taken.iter().map(|(_, o, _)| o.clone().into_obj().downcast::<lean_rt::views::Name>().map_err(Trap)).collect::<lean_rt::interp::R<Vec<_>>>()?;
     let names: Obj<lean_rt::view::Array<lean_rt::views::Name>> = Obj::array_of(names.into_iter());
     let since = rt.elab().command_records;
+    let module = rt.elab().module;
+    let env_root = env::environment(rt, module)?;
     let (recent, held) = env::recent_entries(rt, since, env::Env::of(env1)?)?;
     let recent = recent.into_obj().downcast().map_err(Trap)?;
     let held = held.into_obj().downcast().map_err(Trap)?;
-    let out = lean_rt::calls::new_records(rt, env0_root.clone().into_obj(), env1.to_owned(), names.borrow(), recent, held, lean_rt::typed::Erased)?;
-    io_value(rt, out, "the records of Lean code's changes")
+    let live_reads = std::mem::replace(&mut rt.host.exts.live_reads, true);
+    let out = lean_rt::calls::new_records(rt, env_root.into_obj(), env1.to_owned(), names.borrow(), recent, held, lean_rt::typed::Erased);
+    rt.host.exts.live_reads = live_reads;
+    io_value(rt, out?, "the records of Lean code's changes")
 }
 
 /// What `Leap.newRecords` gives: each record's name with the entries it holds.

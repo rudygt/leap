@@ -7131,9 +7131,11 @@ fn catch_up<C: Core>(rt: &mut Rt<H<C>>, i: usize, s: State) -> R<State> {
     let Some(last) = recs.last().map(|r| r.id as usize) else { return Ok(s) };
     let module = rt.elab().module;
     let env_root = environment(rt, module)?;
-    // The state before the first record of a layer Lean code can still drop.
+    // The state before the first record of a layer Lean code can still drop or resume.
     let settled = rt.host.exts.settled_record_layer;
-    if !rt.host.exts.layered_bases.contains_key(&i) && recs.iter().any(|r| r.layer > settled && (super::records::record_bucket_mask(&r.record) & bucket_bit) != 0) {
+    let has_unsettled = recs.iter().any(|r| r.layer > settled && (super::records::record_bucket_mask(&r.record) & bucket_bit) != 0)
+        || rt.host.exts.retired.iter().any(|r| r.bound_to_layer && r.record.layer > settled && (r.record.id as usize) > taken && (super::records::record_bucket_mask(&r.record.record) & bucket_bit) != 0);
+    if !rt.host.exts.layered_bases.contains_key(&i) && has_unsettled {
         let seen = rt.host.exts.scope_seen.get(&i).copied().unwrap_or(0);
         rt.host.exts.layered_bases.insert(i, (s.clone(), taken, seen));
     }
