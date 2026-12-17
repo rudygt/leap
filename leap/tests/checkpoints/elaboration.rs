@@ -732,3 +732,13 @@ fn lifted_term_uses_its_own_heartbeat_origin() {
 fn class_test_respects_reducibility_and_draws_the_telescope_names() {
     check_project(&[("Aeneas", include_str!("../fixtures/class_telescope.lean"))]);
 }
+
+#[test]
+fn variable_binders_use_scoped_instances() {
+    check_project(&[("Aeneas", include_str!("../fixtures/variable_scoped_instance.lean"))]);
+}
+
+#[test]
+fn syntax_match_splices_keep_generated_references() {
+    check_project(&[("Aeneas", include_str!("../fixtures/quotation_splice_references.lean"))]);
+}

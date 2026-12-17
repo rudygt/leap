@@ -641,6 +641,13 @@ impl Drop for Version {
     }
 }
 
+/// The two Lean visibility forms of a retired constant. A staged declaration has no index
+/// position yet, so restoring its branch also needs the pending declaration and its queue slot.
+struct RetiredConstant {
+    forms: [Option<State>; 2],
+    staged: Option<Box<(usize, crate::elab::decl::AuxDecl)>>,
+}
+
 /// Rollback removes the live binding. Environments that contained it retain both
 /// visibility forms until the last snapshot of the binding is released.
 #[derive(Clone)]
@@ -651,7 +658,7 @@ struct Binding {
     previous: Option<std::rc::Rc<Binding>>,
     /// Whether discarding the installation's last binding retracts the declaration.
     owns_installation: bool,
-    retired: std::rc::Rc<std::cell::OnceCell<[Option<State>; 2]>>,
+    retired: std::rc::Rc<std::cell::OnceCell<RetiredConstant>>,
     /// The installation's position in the native constant index, when it has one: a branch that adds a constant of a
     /// name another branch's binding has makes an installation of its own, chained to that binding (`previous`).
     installation: Option<u32>,
@@ -2405,7 +2412,7 @@ fn diagnostic_auxiliary_environment<C: Core>(
             }
         };
         let binding = Binding::new(module, epoch, None);
-        assert!(binding.retired.set([Some(private), public]).is_ok());
+        assert!(binding.retired.set(RetiredConstant { forms: [Some(private), public], staged: None }).is_ok());
         bindings.insert(c.name.0, binding);
     }
     let consts = constants_object_with_extra(&rt.host.exts, constants.epoch_scope, &bindings, constants.extra.clone());
@@ -3327,7 +3334,7 @@ impl Exts {
                 Some(b) if b.epoch == epoch || self.sees_epoch(parent, b.epoch) => continue,
                 // A forwarded command can publish a declaration already installed by a nested frame. Both branches
                 // refer to that installation until it is retracted.
-                Some(b) if b.installation == installation => b.on_branch(epoch),
+                Some(b) if b.installation == installation && b.retired.get().is_none_or(|r| r.staged.is_none()) => b.on_branch(epoch),
                 // A constant of a name another branch bound: its own installation, that branch's staying for it.
                 Some(b) => b.superseded(epoch, owns_installation, installation),
                 None => Binding { owns_installation, ..Binding::new(module, epoch, installation) },
@@ -3375,6 +3382,11 @@ impl Exts {
             .or_else(|| binding.before(epoch0)).cloned();
         if let Some(kept) = kept {
             self.added_at.insert(n, kept.clone(), self.newest_epoch());
+            if !std::rc::Rc::ptr_eq(&kept.retired, &binding.retired)
+                && let Some(pending) = kept.retired.get().and_then(|r| r.staged.clone())
+            {
+                return Some(Retracted::Staged(binding, pending));
+            }
             // The environment has an earlier installation of the name: the module's constant is that one again.
             return (kept.installation != binding.installation).then_some(Retracted::Superseded(binding, kept.installation));
         }
@@ -3392,6 +3404,7 @@ fn installed<C: Core>(rt: &mut Rt<H<C>>, names: impl IntoIterator<Item = Name>) 
 /// environment keeps (its native index position, when it has one) is the module's constant of the name again.
 enum Retracted {
     Gone(Binding),
+    Staged(Binding, Box<(usize, crate::elab::decl::AuxDecl)>),
     Superseded(Binding, Option<u32>),
 }
 
@@ -3727,7 +3740,7 @@ pub fn retract_bindings<C: Core>(rt: &mut Rt<H<C>>, names: &[Name]) -> R<()> {
     for &n in names {
         let Some(binding) = rt.host.exts.added_at.remove(n.0) else { continue };
         rt.host.exts.envs.clear();
-        retire_binding(rt, n, &binding)?;
+        retire_binding(rt, n, &binding, None)?;
     }
     Ok(())
 }
@@ -3739,13 +3752,27 @@ pub fn supersede_bindings<C: Core>(rt: &mut Rt<H<C>>, names: &[Name]) -> R<()> {
     for &n in names {
         let Some(binding) = rt.host.exts.added_at.get(&n.0).cloned() else { continue };
         rt.host.exts.envs.clear();
-        retire_binding(rt, n, &binding)?;
+        retire_binding(rt, n, &binding, None)?;
     }
     Ok(())
 }
 
+/// A branch retrying a staged addDecl replaces the earlier branch's pending publication.
+/// Snapshots still see the earlier constant, and switching back restores its queue position.
+fn supersede_staged<C: Core>(rt: &mut Rt<H<C>>, n: Name) -> R<()> {
+    if !rt.elab().m.branch_hides(n) { return Ok(()); }
+    let Some(binding) = rt.host.exts.added_at.get(&n.0).cloned() else { return Ok(()) };
+    let pending = &mut rt.elab().aux_decls;
+    let Some(index) = pending.iter().rposition(|d| d.name == n) else { return Ok(()) };
+    let d = pending.extract_from(index, |d| d.name == n).next().unwrap();
+    rt.host.exts.envs.clear();
+    retire_binding(rt, n, &binding, Some(Box::new((index, d))))
+}
+
 /// The installation of `n`, whose binding `binding` left: the environments that hold the binding keep its constant.
-fn retire_binding<C: Core>(rt: &mut Rt<H<C>>, n: Name, binding: &Binding) -> R<()> {
+fn retire_binding<C: Core>(
+    rt: &mut Rt<H<C>>, n: Name, binding: &Binding, staged: Option<Box<(usize, crate::elab::decl::AuxDecl)>>,
+) -> R<()> {
     if std::rc::Rc::strong_count(&binding.retired) > 1 && binding.retired.get().is_none() {
         let [private, public] = match binding.installation {
             Some(i) => retain_installed_constant(rt, i as usize),
@@ -3753,7 +3780,7 @@ fn retire_binding<C: Core>(rt: &mut Rt<H<C>>, n: Name, binding: &Binding) -> R<(
         };
         if let Some(ci) = &private { super::handles::make_lasting(&mut rt.host, ci.ref_handle(), Ref::scalar(0))?; }
         if let Some(ci) = &public { super::handles::make_lasting(&mut rt.host, ci.ref_handle(), private.as_ref().map_or(Ref::scalar(0), State::ref_handle))?; }
-        let _ = binding.retired.set([private, public]);
+        let _ = binding.retired.set(RetiredConstant { forms: [private, public], staged });
     }
     rt.host.exts.public_axioms.remove(&n.0);
     rt.host.exts.consts.remove(&n.0);
@@ -3804,10 +3831,18 @@ pub fn dropped_constants<C: Core>(rt: &mut Rt<H<C>>, epoch0: usize, env: Env<'_>
         match retracted {
             Retracted::Gone(binding) => {
                 dropped.push(n);
-                retire_binding(rt, Name(n), &binding)?;
+                retire_binding(rt, Name(n), &binding, None)?;
+            }
+            Retracted::Staged(binding, pending) => {
+                retire_binding(rt, Name(n), &binding, None)?;
+                let (index, d) = *pending;
+                let elab = rt.elab();
+                elab.aux_decls.extract_from(0, |a| a.name == d.name).for_each(drop);
+                elab.install_queued_aux(&d);
+                elab.aux_decls.splice_at(index, [d]);
             }
             Retracted::Superseded(binding, kept) => {
-                retire_binding(rt, Name(n), &binding)?;
+                retire_binding(rt, Name(n), &binding, None)?;
                 superseded.push((Name(n), kept));
             }
         }
@@ -4258,7 +4293,7 @@ fn has_retired_constant<C: Core>(rt: &Rt<H<C>>, consts: Ref<'_>, n: Name, public
     let seen = realize::epoch(map.epoch_scope);
     if !map.bindings.ptr_eq(&rt.host.exts.added_at)
         && let Some(binding) = map.bindings.get(&n.0).and_then(|b| b.seen_by(&rt.host.exts.epochs, seen))
-        && let Some(forms) = binding.retired.get()
+        && let Some(RetiredConstant { forms, .. }) = binding.retired.get()
     {
         let m = &rt.host.elab_ref().m;
         if m.is_hidden(n) && m.find_kernel(n).is_none() { return Some(false); }
@@ -4280,7 +4315,7 @@ fn retired_constant<C: Core>(rt: &mut Rt<H<C>>, consts: Ref<'_>, n: Name, public
     let seen = realize::epoch(map.epoch_scope);
     if !map.bindings.ptr_eq(&rt.host.exts.added_at)
         && let Some(binding) = map.bindings.get(&n.0).and_then(|b| b.seen_by(&rt.host.exts.epochs, seen))
-        && let Some(forms) = binding.retired.get()
+        && let Some(RetiredConstant { forms, .. }) = binding.retired.get()
     {
         let m = &rt.elab().m;
         if m.is_hidden(n) && m.find_kernel(n).is_none() { return Some(None); }
@@ -13120,7 +13155,8 @@ fn check_staged_add_decl<C: Core>(
     let elab = rt.elab();
     let names: Vec<_> = aux.iter().map(|x| x.name).collect();
     if let [name] = names.as_slice()
-        && (elab.m.sees_name_in_view(*name) || elab.aux_decls.iter().any(|d| d.name == *name))
+        && (elab.m.sees_name_in_view(*name)
+            || !elab.m.branch_hides(*name) && elab.aux_decls.iter().any(|d| d.name == *name))
     {
         let report = crate::kernel::report::Report::already_declared(&elab.m.st_ref().names, *name);
         let error = super::kernel_exception::kernel_error(rt, Some(&report), "", opts)?;
@@ -13177,6 +13213,7 @@ fn check_staged_add_decl<C: Core>(
                 partial: false, check_limit: Some(limit), kernel_replacement: None, all: crate::env::Block::Alone,
             }
         };
+        supersede_staged(rt, name)?;
         rt.elab().queue_aux_decl(queued);
         retained = Some(name);
     } else if let [d] = &aux[..] {
@@ -13388,6 +13425,7 @@ fn add_decl_active<C: Core>(rt: &mut Rt<H<C>>, call: AddDecl<'_>, opts: Ref<'_, 
             }
         } else {
             let kind = x.kind;
+            supersede_staged(rt, name)?;
             rt.elab().queue_aux_decl(x);
             if !staged_sync {
                 rt.elab().fork_on_add(kind, true);

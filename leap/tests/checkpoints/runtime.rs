@@ -717,3 +717,8 @@ initialize addModuleLinter poolModuleLinter
     let row: serde_json::Value = serde_json::from_str(status.lines().last().unwrap()).unwrap();
     assert!(row["workerProofs"].as_u64().unwrap_or_default() > 0, "{row}");
 }
+
+#[test]
+fn native_evaluation_can_retry_after_state_restore() {
+    check_project(&[("Aeneas", include_str!("../fixtures/retry_native_evaluation.lean"))]);
+}

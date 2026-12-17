@@ -11,3 +11,5 @@ def twice (p : Point) : Point := p + p
 theorem ack_zero (n : Nat) : ack 0 n = n + 1 := by simp [ack]
 
 #eval fib 10
+
+example : (2 : Point).x = 2 := by simp only [Point.ofNat_x]

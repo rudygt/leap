@@ -3012,6 +3012,7 @@ open Lake DSL
 package depcfg
 @[default_target]
 lean_lib DepCfg
+run_cmd Lean.logWarning "configuration diagnostic"
 LEAN
   printf 'def depCfgVal : Nat := 7\n' > "$lcfg_dir/ws-dep/dep/DepCfg.lean"
   printf '%s\n' "$LEAN_TOOLCHAIN" > "$lcfg_dir/ws-dep/lean-toolchain"
@@ -3029,7 +3030,8 @@ TOML
   (cd "$lcfg_dir/ws-dep" && "$TC/lake" build) >/dev/null 2>&1
   snap1=$(snap_dir "$lcfg_dir/ws-dep/.lake/config")
   printf '%s\n' "$snap1" | grep -q "1/lakefile.olean"
-  run_lcfg "$lcfg_dir/ws-dep" "$LEAP" lean RootCfg.lean >/dev/null
+  cold1=$(run_lcfg "$lcfg_dir/ws-dep" "$LEAP" lean RootCfg.lean 2>&1)
+  [ "$(grep -c 'warning: .*dep/lakefile.lean:6:0: configuration diagnostic' <<< "$cold1")" = 1 ] || { echo "$cold1"; exit 1; }
   [ "$(snap_dir "$lcfg_dir/ws-dep/.lake/config")" = "$snap1" ] || { echo "cold leap lean clobbered .lake/config/1"; exit 1; }
   check_leap_traces "$lcfg_dir/ws-dep/.lake/leap/config"
   warm1=$(run_lcfg "$lcfg_dir/ws-dep" "$LEAP" lean RootCfg.lean 2>&1)
