@@ -19,6 +19,10 @@ cwd=$(cat "$J/cwd")
 kind=$(cat "$J/kind")
 source "$J/remote/lib.sh"
 status=0
+# A stop (remote-job cancel: systemctl stop sends every process of the unit SIGTERM) waits here for the command's own
+# cleanup (the VMs a PR check's jobs delete, the leases remote-run releases): the unit's other processes are killed when
+# this, its main process, exits. A trap that runs a command, unlike an ignored signal, leaves the children's default.
+trap : TERM
 if [ "$kind" = land ] || [ "$kind" = pr-check ]; then
   # Host jobs run the trusted main checkout. Their remote-run calls are independent of this job.
   echo running > "$J/state"

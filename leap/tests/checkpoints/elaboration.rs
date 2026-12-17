@@ -742,3 +742,12 @@ fn variable_binders_use_scoped_instances() {
 fn syntax_match_splices_keep_generated_references() {
     check_project(&[("Aeneas", include_str!("../fixtures/quotation_splice_references.lean"))]);
 }
+
+/// Lean linters read the terms of a declaration's info trees uninstantiated, as Lean records them: the index variable
+/// linter flags no variable that unification put in place after the term was recorded, as stock flags none.
+#[test]
+fn info_tree_terms_keep_their_metavariables() {
+    let project = check_project(&[("CompPoly", include_str!("../fixtures/info_terms_uninstantiated.lean"))]);
+    let messages = std::fs::read_to_string(project.0.join("out").join("CompPoly.messages")).unwrap_or_default();
+    assert!(!messages.contains("Forbidden variable"), "{messages}");
+}

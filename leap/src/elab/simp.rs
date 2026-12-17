@@ -2030,9 +2030,8 @@ impl<C: Core> Elab<C> {
         }
         spine.reverse();
         let mut r = self.simp(ctx, f)?;
-        let fty_arrow = |el: &mut Self, f: Expr| -> R<bool> {
-            let t = el.m.infer(f)?;
-            let t = el.m.with_transparency(T::Default, |m| m.whnf(t))?;
+        let fty_arrow = |el: &mut Self, ctx: &SimpCtx, f: Expr| -> R<bool> {
+            let t = el.congr_fn_type(ctx, f)?;
             Ok(matches!(el.m.st_ref().get(t), E::Pi(_, _, _, b) if el.m.st_ref().ex.lbr(b) == 0))
         };
         for (i, &a) in args.iter().enumerate() {
@@ -2040,32 +2039,52 @@ impl<C: Core> Elab<C> {
             let e = spine[i + 1];
             let simp_arg = if i < infos.len() {
                 let (inst, fwd) = (infos[i].inst, infos[i].fwd);
-                if inst && !ctx.cfg.instances {
+                if inst && (!ctx.cfg.instances || ctx.cfg.ground) {
                     None
                 } else {
-                    Some(!fwd || fty_arrow(self, fe)?)
+                    Some(!fwd || fty_arrow(self, ctx, fe)?)
                 }
             } else {
-                Some(fty_arrow(self, fe)?)
+                Some(fty_arrow(self, ctx, fe)?)
             };
             r = match simp_arg {
-                None => self.congr_fun_at(e, r, a)?,
+                None => self.congr_fun_at(ctx, e, r, a)?,
                 Some(true) => {
                     let ra = self.simp(ctx, a)?;
                     self.congr_at(e, r, ra)?
                 }
                 Some(false) => {
                     let a2 = self.dsimp(ctx, a)?;
-                    self.congr_fun_at(e, r, a2)?
+                    self.congr_fun_at(ctx, e, r, a2)?
                 }
             };
         }
         Ok(r)
     }
 
+    /// `whnfD (inferType f)` of `simpAppUsingCongr` and its `mkCongrFun'`, which Lean runs outside
+    /// `withSimpMetaConfig`: in the caller's `zetaDelta` (`caller_zeta`), where a function's type headed by a let
+    /// variable unfolds. A run whose configuration unfolds no let variable its caller's does not reduces a function type
+    /// to the caller's when it reduces it to a `∀`; any other result is reduced again in the caller's configuration.
+    fn congr_fn_type(&mut self, ctx: &SimpCtx, f: Expr) -> R<Expr> {
+        let t = self.m.infer(f)?;
+        let ty = self.m.with_transparency(T::Default, |m| m.whnf(t))?;
+        if !ctx.cfg.zeta_delta && matches!(self.m.st_ref().get(ty), E::Pi(..)) {
+            return Ok(ty);
+        }
+        let (on, set) = self.caller_zeta(ctx);
+        let zeta = self.m.enter_zeta_delta(on, set);
+        if zeta.is_none() {
+            return Ok(ty);
+        }
+        let ty = self.m.with_transparency(T::Default, |m| m.whnf(t));
+        self.m.exit_zeta_delta(zeta);
+        ty
+    }
+
     /// `mkCongrFun'` of `simpAppUsingCongr`: `e`'s function rewritten by `r`, applied to `a`, by `congrFun` at `e`'s
     /// function.
-    fn congr_fun_at(&mut self, e: Expr, r: SRes, a: Expr) -> R<SRes> {
+    fn congr_fun_at(&mut self, ctx: &SimpCtx, e: Expr, r: SRes, a: Expr) -> R<SRes> {
         let E::App(f, orig_a) = self.m.st_ref().get(e) else { unreachable!("an application") };
         let e2 = if r.expr == f && a == orig_a { e } else { self.m.st().app(r.expr, a) };
         let Some(hf) = r.proof else { return Ok(SRes::same(e2)) };
@@ -2073,9 +2092,10 @@ impl<C: Core> Elab<C> {
         let u = self.m.get_level(alpha)?;
         let et = self.m.infer(e)?;
         let v = self.m.get_level(et)?;
-        let ft = self.m.infer(f)?;
-        let ft = self.m.with_transparency(T::Default, |m| m.whnf(ft))?;
-        let E::Pi(x, _, _, bx) = self.m.st_ref().get(ft) else { return err("failed to build congruence proof, function expected") };
+        let ft = self.congr_fn_type(ctx, f)?;
+        let E::Pi(x, _, _, bx) = self.m.st_ref().get(ft) else {
+            return self.throw_msg(crate::md!["failed to build congruence proof, function expected", crate::meta::msg_data::MsgData::Indent(f)]);
+        };
         let beta = self.m.st().lam(x, BI::Default, alpha, bx);
         let proof = self.mk_const_app("congrFun", &[u, v], &[alpha, beta, f, r.expr, hf, a]);
         Ok(SRes::new(e2, Some(proof)))

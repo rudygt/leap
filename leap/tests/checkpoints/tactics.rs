@@ -634,6 +634,25 @@ fn tactics_propagate_runtime_limits_and_backtrack_ordinary_errors() {
     check_project(&[("CompPoly", include_str!("../fixtures/tactic_runtime_propagation.lean"))]);
 }
 
+/// `exact?` scans only the modules whose data the build imports: a module imported for its IR alone (privately, below
+/// a `meta import`) contributes no candidates, as its constants are not in the environment.
+#[test]
+fn library_search_skips_ir_only_modules() {
+    check_project(&[
+        ("CompPoly.Fields.Goldilocks.Fast", include_str!("../fixtures/library_search_ir_only_box.lean")),
+        ("CompPoly.Fields.Goldilocks", include_str!("../fixtures/library_search_ir_only_user.lean")),
+        ("CompPoly.Fields.Goldilocks.Bytes", include_str!("../fixtures/library_search_ir_only_meta.lean")),
+        ("CompPoly", include_str!("../fixtures/library_search_ir_only_root.lean")),
+    ]);
+}
+
+/// `simp`'s congruence step for an argument beyond a function's parameters reduces the function's type in the caller's
+/// `zetaDelta`, which unfolds a let variable heading it, as Lean's does.
+#[test]
+fn simp_congruence_unfolds_let_variable_types() {
+    check_project(&[("CompPoly", include_str!("../fixtures/simp_congr_let_family.lean"))]);
+}
+
 /// Tactic subgoal tag suffixes (`split` `isTrue`/`isFalse`, `refine` `refine_i`, `match` `match_i`, `calc`
 /// `calc.step`, and `conv` `congr` parameter tags) append before macro scopes (`hygiene::append_tag`), so `case`
 /// selects them after hygienic parents such as `by_cases`.
