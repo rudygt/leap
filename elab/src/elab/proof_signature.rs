@@ -118,22 +118,6 @@ pub(super) struct BranchProofSignature {
     in_example: bool,
 }
 
-pub(super) struct CaptureTiming {
-    pub mod_delta_us: u64,
-    pub ext_states_us: u64,
-    pub other_us: u64,
-    pub trans_us: u64,
-    pub scope_us: u64,
-    pub realize_us: u64,
-    pub body_us: u64,
-    pub max_fvars: usize,
-    pub max_mvars: usize,
-    pub max_realized: usize,
-    pub ext_base_upd: usize,
-    pub ext_cur_chg: usize,
-    pub ext_decls_chg: usize,
-}
-
 impl BranchProofSignature {
 
     /// Capture only the monotonic module+extension step delta + transient/scope/options for an async linter job.
@@ -176,14 +160,10 @@ impl BranchProofSignature {
         commit: &AsyncProofCommit,
         cap: &mut ProofStepCapture,
         step_log: &ProofStepLog,
-    ) -> Result<(Self, CaptureTiming), String> {
-        let t0 = Instant::now();
+    ) -> Result<Self, String> {
         let (module_step, wm_update) = BranchModuleStep::capture_incremental(e, &cap.module_wm)?;
-        let t0b = Instant::now();
         let transient = BranchTransientHeader::capture(e);
-        let t1 = Instant::now();
         let native_scope = BranchNativeScope::capture(&e.scope, &e.m, &e.file_text)?;
-        let t1b = Instant::now();
         let rm_fp = BranchRealizationMemo::fingerprint(e);
         let realization_memo = if let Some((prev_fp, prev_memo)) = &cap.cached_realization_memo && *prev_fp == rm_fp {
             Arc::clone(prev_memo)
@@ -192,7 +172,6 @@ impl BranchProofSignature {
             cap.cached_realization_memo = Some((rm_fp, Arc::clone(&memo)));
             memo
         };
-        let t2 = Instant::now();
         let prev_scope_len = cap.scope_len;
         let (options, ext_scope, new_scope_len, ext_states) = lean_meta::with_proof_runtime(e, |rt| {
             let options = BranchScopeOptions::capture(rt).map_err(|lean_rt::interp::Trap(message)| message)?;
@@ -203,8 +182,6 @@ impl BranchProofSignature {
             let ext_states = BranchExtensionStatesDelta::capture_incremental(rt, &mut cap.ext_tracker)?;
             Ok::<_, String>((options, ext_scope, new_scope_len, ext_states))
         }).ok_or("proof signature has no Lean runtime")??;
-        let t3 = Instant::now();
-        let (ext_base_upd, ext_cur_chg, ext_decls_chg) = ext_states.debug_counts();
 
         // Commit watermarks and append step only after all captures succeeded.
         cap.module_wm.apply(wm_update);
@@ -220,7 +197,6 @@ impl BranchProofSignature {
             log.len()
         };
 
-        let t3b = Instant::now();
         let extra_ctxs = [commit.fun_lctx];
         let extra_fvars: Vec<u32> = e.aux_rec_decls.iter().map(|&(fv, _)| fv).collect();
         let mut extra_exprs: Vec<crate::expr::Expr> = Vec::with_capacity(e.section_fvars.len() + e.expr_stx.len() + 1);
@@ -229,7 +205,6 @@ impl BranchProofSignature {
         extra_exprs.extend(e.expr_stx.iter().copied());
         let body_pkt = BranchBodyInputs::capture_pruned(body, &e.m, &e.file_text, &extra_ctxs, &extra_fvars, &extra_exprs);
         let commit_pkt = BranchCommitInputs::capture(commit, &e.m, &e.file_text);
-        let t4 = Instant::now();
         let mut names = vec![e.decl_name, e.decl_short];
         let scope_level_count = e.scope_level_names.len();
         names.extend(e.scope_level_names.iter().copied());
@@ -250,22 +225,7 @@ impl BranchProofSignature {
         }
         exprs.extend(e.expr_stx.iter().copied());
         let decl_terms = BranchTerms::capture(&e.m.st, &TermRoots { names, levels: Vec::new(), exprs });
-        let timing = CaptureTiming {
-            mod_delta_us: t0b.duration_since(t0).as_micros() as u64,
-            ext_states_us: t3.duration_since(t2).as_micros() as u64,
-            other_us: (t2.duration_since(t1) + t3.elapsed()).as_micros() as u64,
-            trans_us: t1.duration_since(t0b).as_micros() as u64,
-            scope_us: t1b.duration_since(t1).as_micros() as u64,
-            realize_us: t2.duration_since(t1b).as_micros() as u64,
-            body_us: t4.duration_since(t3b).as_micros() as u64,
-            max_fvars: e.m.fvars.len(),
-            max_mvars: e.m.mvars.len(),
-            max_realized: e.realized_by.len() + e.proof_branches.len(),
-            ext_base_upd,
-            ext_cur_chg,
-            ext_decls_chg,
-        };
-        Ok((Self {
+        Ok(Self {
             target_step,
             step_log: Arc::clone(step_log),
             transient,
@@ -283,7 +243,7 @@ impl BranchProofSignature {
             next_param_idx: e.next_param_idx,
             exporting: e.exporting(),
             in_example: e.in_example,
-        }, timing))
+        })
     }
 
     pub(super) fn advance_worker(
@@ -295,16 +255,7 @@ impl BranchProofSignature {
         if cursor.step > target_step {
             return Err(format!("proof worker cursor {} exceeds target step {target_step}", cursor.step));
         }
-        Self::advance_worker_at_least(step_log, target_step, e, cursor)
-    }
-
-    pub(super) fn advance_worker_at_least(
-        step_log: &ProofStepLog,
-        target_step: usize,
-        e: &mut Elab<NativeMeta>,
-        cursor: &mut WorkerCursor,
-    ) -> Result<(), String> {
-        if cursor.step >= target_step {
+        if cursor.step == target_step {
             return Ok(());
         }
         let pending: Vec<Arc<Mutex<ProofStepDelta>>> = {

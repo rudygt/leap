@@ -2117,10 +2117,6 @@ impl BranchExtensionStatesDelta {
         })
     }
 
-    pub(in crate::elab) fn debug_counts(&self) -> (usize, usize, usize) {
-        (self.base_updates.len(), usize::from(self.current_changed), usize::from(self.local_decls.is_some()))
-    }
-
     /// Apply this incremental delta to a worker runtime advancing monotonically.
     pub(in crate::elab) fn install_incremental<C: Core>(
         &self,

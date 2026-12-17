@@ -33,7 +33,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 struct ProofCommitPacket {
     result: Result<BranchElaborated, String>,
@@ -42,7 +41,6 @@ struct ProofCommitPacket {
     realization_effects: Option<RealizationEffects>,
     rendered_errors: Vec<String>,
     messages: Vec<String>,
-    worker_elab_us: u64,
 }
 
 enum InlineLintAttach {
@@ -54,7 +52,7 @@ enum InlineLintAttach {
         options: BranchScopeOptions,
     },
     /// Synchronous fallback on the command thread needs the proof's converted `BranchInfoTrees` back.
-    ReturnInfo(Sender<Result<(Option<BranchInfoTrees>, u64, u64), String>>),
+    ReturnInfo(Sender<Result<Option<BranchInfoTrees>, String>>),
 }
 
 struct PendingProof {
@@ -63,7 +61,7 @@ struct PendingProof {
     private_proof: bool,
     cmd_id: usize,
     receiver: Receiver<Result<ProofCommitPacket, String>>,
-    fallback_info_rx: Option<Receiver<Result<(Option<BranchInfoTrees>, u64, u64), String>>>,
+    fallback_info_rx: Option<Receiver<Result<Option<BranchInfoTrees>, String>>>,
 }
 
 struct LintJobPacket {
@@ -74,28 +72,17 @@ struct LintJobPacket {
     options: BranchScopeOptions,
     stx: BranchSyntax,
     header_info: Option<BranchInfoTrees>,
-    proof_infos: Vec<BranchInfoTrees>,
+    proof_infos: Vec<Receiver<Result<Option<BranchInfoTrees>, String>>>,
 }
 
 struct LintResultPacket {
     entries: Vec<lean_rt::obj::PublishedObj>,
     errors: Vec<String>,
     messages: Vec<String>,
-    worker_iconv_us: u64,
-    worker_lint_us: u64,
-}
-
-struct WaitingLint {
-    cmd_id: usize,
-    remaining_proofs: usize,
-    packet: LintJobPacket,
 }
 
 struct PendingLint {
     cmd_id: usize,
-    cmd_index: usize,
-    cmd_line: usize,
-    cmd_kind: Option<String>,
     receiver: Receiver<Result<LintResultPacket, String>>,
 }
 
@@ -117,31 +104,6 @@ struct CommandBucket {
     cmd_index: usize,
     cmd_line: usize,
     cmd_kind: Option<String>,
-}
-
-#[derive(Default)]
-struct PoolStats {
-    dispatched: usize,
-    refused: usize,
-    committed: usize,
-    lints_dispatched: usize,
-    lints_inline: usize,
-    lints_completed: usize,
-    capture_us: u64,
-    cap_mod_us: u64,
-    cap_trans_us: u64,
-    cap_scope_us: u64,
-    cap_realize_us: u64,
-    cap_ext_us: u64,
-    cap_body_us: u64,
-    cap_other_us: u64,
-    lint_capture_us: u64,
-    drain_wait_us: u64,
-    lint_wait_us: u64,
-    worker_elab_us: u64,
-    worker_iconv_us: u64,
-    worker_icap_us: u64,
-    worker_lint_us: u64,
 }
 
 /// Error returned when a deferred async proof or async linter produced diagnostics.
@@ -170,7 +132,6 @@ pub(crate) struct ProofPoolSession {
     captured_runtime: Option<ProofRuntime>,
     step_log_pruned: usize,
     pending_proofs: VecDeque<PendingProof>,
-    waiting_lints: VecDeque<WaitingLint>,
     pending_lints: VecDeque<PendingLint>,
     // Drop the sender before the pool joins its threads, including on early errors.
     inline_lint: Option<InlineLintHandle>,
@@ -183,7 +144,6 @@ pub(crate) struct ProofPoolSession {
     inline_theorems: usize,
     inline_body_us: u64,
     activated: bool,
-    stats: PoolStats,
 }
 
 impl ProofPoolSession {
@@ -225,7 +185,6 @@ impl ProofPoolSession {
             step_log_pruned: 0,
             pool: None,
             pending_proofs: VecDeque::new(),
-            waiting_lints: VecDeque::new(),
             pending_lints: VecDeque::new(),
             inline_lint: None,
             buckets: Vec::new(),
@@ -236,7 +195,6 @@ impl ProofPoolSession {
             inline_theorems: 0,
             inline_body_us: 0,
             activated: false,
-            stats: PoolStats::default(),
         })
     }
 
@@ -268,7 +226,7 @@ impl ProofPoolSession {
     }
 
     pub(crate) fn has_pending(&self) -> bool {
-        !self.pending_proofs.is_empty() || !self.waiting_lints.is_empty() || !self.pending_lints.is_empty()
+        !self.pending_proofs.is_empty() || !self.pending_lints.is_empty()
     }
 
     pub(crate) fn oldest_pending_name(&self) -> Option<Name> {
@@ -348,7 +306,6 @@ pub(super) fn try_dispatch_eligible_body(
         e.proof_pool = Some(session);
         return Ok(None);
     }
-    let t0 = Instant::now();
     let captured = BranchProofSignature::capture_incremental(
         e,
         inputs,
@@ -356,22 +313,13 @@ pub(super) fn try_dispatch_eligible_body(
         &mut session.capture,
         &session.step_log,
     );
-    let (sig, timing) = match captured {
+    let sig = match captured {
         Ok(ok) => ok,
         Err(_) => {
-            session.stats.refused += 1;
             e.proof_pool = Some(session);
             return Ok(None);
         }
     };
-    session.stats.capture_us += t0.elapsed().as_micros() as u64;
-    session.stats.cap_mod_us += timing.mod_delta_us;
-    session.stats.cap_trans_us += timing.trans_us;
-    session.stats.cap_scope_us += timing.scope_us;
-    session.stats.cap_realize_us += timing.realize_us;
-    session.stats.cap_ext_us += timing.ext_states_us;
-    session.stats.cap_body_us += timing.body_us;
-    session.stats.cap_other_us += timing.other_us;
 
     let cmd_info_epoch = if commit.info_enabled {
         e.lean_meta_next_info_epoch()
@@ -424,7 +372,6 @@ pub(super) fn try_dispatch_eligible_body(
     });
     if submit_res.is_err() {
         session.inline_lint = None;
-        session.stats.refused += 1;
         e.proof_pool = Some(session);
         return Ok(None);
     }
@@ -482,7 +429,6 @@ pub(super) fn try_dispatch_eligible_body(
         receiver: proof_rx,
         fallback_info_rx,
     });
-    session.stats.dispatched += 1;
     e.proof_pool = Some(session);
     Ok(Some(stub))
 }
@@ -511,18 +457,12 @@ pub(crate) fn request_sync_fallback_info(e: &mut Elab<NativeMeta>) {
     }
 }
 
-/// Try to offload stateless frontend linters for the just-finished command onto `ProofPool`.
-/// For single-theorem commands (420/420 in DagSim), attaches the tiny header info directly to the
-/// proof worker so it lints in-place with zero `BranchInfoTrees` transport of the proof tree and
-/// zero `capture_lint_env` overhead!
+/// A single theorem's worker can lint its command without moving the proof's info trees.
 pub(crate) fn try_offload_command_linters(
     e: &mut Elab<NativeMeta>,
     top_ref: &Syntax,
-    cmd_index: usize,
-    cmd_line: usize,
-    cmd_kind: Option<String>,
 ) -> Result<bool, String> {
-    if !e.proof_pool.as_ref().is_some_and(|p| p.activated && p.stats.dispatched > 0) || trace_elab_info_enabled(e) {
+    if !e.proof_pool.as_ref().is_some_and(|p| p.activated && p.pool.is_some()) || trace_elab_info_enabled(e) {
         request_sync_fallback_info(e);
         return Ok(false);
     }
@@ -539,7 +479,6 @@ pub(crate) fn try_offload_command_linters(
         return Ok(false);
     };
 
-    let t0 = Instant::now();
     let header_info = match e.lean_meta_capture_command_info(
         &mut session.main_info_verifier,
         &mut session.main_info_pure_cache,
@@ -553,7 +492,6 @@ pub(crate) fn try_offload_command_linters(
     };
     let cmd_id = session.current_cmd_id;
 
-    // Fast path: single-theorem command — attach directly to the proof worker already running this theorem!
     if session.current_cmd_proofs == 1
         && session.inline_lint.as_ref().is_some_and(|h| h.cmd_id == cmd_id)
     {
@@ -576,7 +514,6 @@ pub(crate) fn try_offload_command_linters(
             }
         };
         let stx = BranchSyntax::capture(top_ref, &e.m.st, &e.file_text);
-        session.stats.lint_capture_us += t0.elapsed().as_micros() as u64;
         session.buckets[cmd_id].lint_index = e.lean_meta_record_frontend_lint_cmd(top_ref)?;
 
         let handle = session.inline_lint.take().expect("checked inline_lint");
@@ -588,13 +525,8 @@ pub(crate) fn try_offload_command_linters(
         });
         session.pending_lints.push_back(PendingLint {
             cmd_id,
-            cmd_index,
-            cmd_line,
-            cmd_kind,
             receiver: handle.lint_rx,
         });
-        session.stats.lints_dispatched += 1;
-        session.stats.lints_inline += 1;
         e.proof_pool = Some(session);
         return Ok(true);
     }
@@ -610,10 +542,15 @@ pub(crate) fn try_offload_command_linters(
         }
     };
     let stx = BranchSyntax::capture(top_ref, &e.m.st, &e.file_text);
-    session.stats.lint_capture_us += t0.elapsed().as_micros() as u64;
     session.buckets[cmd_id].lint_index = e.lean_meta_record_frontend_lint_cmd(top_ref)?;
 
-    let remaining_proofs = session.pending_proofs.iter().filter(|p| p.cmd_id == cmd_id).count();
+    // Queue the linter before any later command can advance a worker past
+    // this environment. Its info producers precede it in the FIFO, so even
+    // with one worker they can all finish before it waits for their results.
+    let proof_infos = session.pending_proofs.iter_mut()
+        .filter(|p| p.cmd_id == cmd_id)
+        .filter_map(|p| p.fallback_info_rx.take())
+        .collect();
     let packet = LintJobPacket {
         target_step,
         step_log: Arc::clone(&session.step_log),
@@ -622,27 +559,12 @@ pub(crate) fn try_offload_command_linters(
         options,
         stx,
         header_info,
-        proof_infos: Vec::new(),
+        proof_infos,
     };
-    if remaining_proofs == 0 {
-        let rx = session.ensure_worker_capacity(e, 1)?.submit_stateful(move |worker, cursor| {
-            run_lint_job(packet, worker, cursor)
-        })?;
-        session.pending_lints.push_back(PendingLint {
-            cmd_id,
-            cmd_index,
-            cmd_line,
-            cmd_kind,
-            receiver: rx,
-        });
-        session.stats.lints_dispatched += 1;
-    } else {
-        session.waiting_lints.push_back(WaitingLint {
-            cmd_id,
-            remaining_proofs,
-            packet,
-        });
-    }
+    let receiver = session.ensure_worker_capacity(e, 1)?.submit_stateful(move |worker, cursor| {
+        run_lint_job(packet, worker, cursor)
+    })?;
+    session.pending_lints.push_back(PendingLint { cmd_id, receiver });
     e.proof_pool = Some(session);
     Ok(true)
 }
@@ -696,7 +618,6 @@ fn run_pool_job(
         let new_entries_before = e.new_entries.len();
         let aux_restore_before = e.aux_restore.len();
 
-        let te0 = Instant::now();
         let out = inherited.with(|| {
             e.in_task_log(|me| {
                 me.elaborate_decl_body(body).and_then(|proof| {
@@ -707,7 +628,6 @@ fn run_pool_job(
                 })
             })
         });
-        let worker_elab_us = te0.elapsed().as_micros() as u64;
 
         // Realizations can append an environment entry, adopt an import or create an auxiliary.
         let realized_consts = {
@@ -849,7 +769,6 @@ fn run_pool_job(
             realization_effects,
             rendered_errors,
             messages,
-            worker_elab_us,
         }));
 
         // Wrap proof InfoTrees in `AsyncBody` while still on this worker.
@@ -866,10 +785,10 @@ fn run_pool_job(
         match attach_rx.recv() {
             Ok(InlineLintAttach::Run { stx, header_info, native_scope, options }) => {
                 let res = (|| -> Result<LintResultPacket, String> {
-                    let (proof_trees, worker_iconv_us) = if info_enabled {
+                    let proof_trees = if info_enabled {
                         e.lean_meta_convert_proof_info_local(header_fvar_limit, cmd_info_epoch, worker_epoch)?
                     } else {
-                        (Vec::new(), 0)
+                        Vec::new()
                     };
                     e.info.enabled = false;
                     e.info.trees.clear();
@@ -892,7 +811,6 @@ fn run_pool_job(
                     }
                     trees.extend(proof_trees);
 
-                    let tl0 = Instant::now();
                     let mut errors = Vec::new();
                     let linted = lint_inherited.with(|| e.lean_meta_run_preconverted_linters(&stx, trees));
                     lean_meta::finish_worker_tasks(e)?;
@@ -901,13 +819,10 @@ fn run_pool_job(
                         Err(ex) => errors.push(format!("{ex:?}")),
                     }
                     let messages = e.take_module_messages();
-                    let worker_lint_us = tl0.elapsed().as_micros() as u64;
                     Ok(LintResultPacket {
                         entries: e.take_lint_entries()?,
                         errors,
                         messages,
-                        worker_iconv_us,
-                        worker_lint_us,
                     })
                 })();
                 let _ = lint_tx.send(res);
@@ -922,7 +837,7 @@ fn run_pool_job(
                         &mut cursor.info_pure_cache,
                     )
                 } else {
-                    Ok((None, 0, 0))
+                    Ok(None)
                 };
                 let _ = info_tx.send(res);
             }
@@ -966,10 +881,9 @@ fn run_lint_job(
     cursor: &mut super::proof_worker::WorkerCursor,
 ) -> Result<LintResultPacket, String> {
     lean_meta::sync_worker_local_registry(e);
-    BranchProofSignature::advance_worker_at_least(&packet.step_log, packet.target_step, e, cursor)?;
+    BranchProofSignature::advance_worker(&packet.step_log, packet.target_step, e, cursor)?;
     let perm_records_len = e.module_records.len();
     let saved_eqn_owner = e.eqn_thm_owner.clone();
-    let t0 = Instant::now();
     let res = e.with_discarded_environment(|e| {
         packet.transient.install_transient(e).map_err(Ex::error)?;
         let (options, inherited) = packet.options.install();
@@ -981,8 +895,10 @@ fn run_lint_job(
         if let Some(hdr) = &packet.header_info {
             trees.extend(e.lean_meta_replay_branch_info(hdr).map_err(Ex::error)?);
         }
-        for pf in &packet.proof_infos {
-            trees.extend(e.lean_meta_replay_branch_info(pf).map_err(Ex::error)?);
+        for info in packet.proof_infos {
+            if let Some(pf) = info.recv().map_err(|_| Ex::error("proof worker info exited".to_string()))?.map_err(Ex::error)? {
+                trees.extend(e.lean_meta_replay_branch_info(&pf).map_err(Ex::error)?);
+            }
         }
         let mut errors = Vec::new();
         let linted = inherited.with(|| e.lean_meta_run_preconverted_linters(&stx, trees));
@@ -996,13 +912,10 @@ fn run_lint_job(
             }
         }
         let messages = e.take_module_messages();
-        let worker_lint_us = t0.elapsed().as_micros() as u64;
         Ok(LintResultPacket {
             entries: e.take_lint_entries().map_err(Ex::error)?,
             errors,
             messages,
-            worker_iconv_us: 0,
-            worker_lint_us,
         })
     });
     e.module_records.truncate(perm_records_len);
@@ -1059,76 +972,36 @@ pub(crate) fn drain_pending_proofs(
         }
         while session.pending_proofs.len() > keep_at_most {
             let Some(front) = session.pending_proofs.front() else { break };
-            let t0 = Instant::now();
             let r = front.receiver.recv().map_err(|_| "proof worker exited unexpectedly".to_string())?;
-            session.stats.drain_wait_us += t0.elapsed().as_micros() as u64;
             let packet = r?;
             let mut pending = session.pending_proofs.pop_front().expect("checked front");
             e.pending_proof_names.remove(&pending.decl_name);
-            session.stats.worker_elab_us += packet.worker_elab_us;
 
-            let fallback_info = if let Some(irx) = pending.fallback_info_rx.take() {
-                let (info, iconv, icap) = irx.recv().map_err(|_| "proof worker info exited".to_string())??;
-                session.stats.worker_iconv_us += iconv;
-                session.stats.worker_icap_us += icap;
-                info
-            } else {
-                None
-            };
-
-            let cmd_id = pending.cmd_id;
-            let waiting_pos = session.waiting_lints.iter().position(|w| w.cmd_id == cmd_id);
-            let proof_info = commit_one_proof(
+            let fallback_info = pending.fallback_info_rx.take()
+                .map(|rx| rx.recv().map_err(|_| "proof worker info exited".to_string())?)
+                .transpose()?.flatten();
+            commit_one_proof(
                 e,
                 pending,
                 packet,
                 fallback_info,
                 driver_consts.as_deref_mut(),
                 &mut session.deferred_driver_patches,
-                waiting_pos.is_some(),
                 &mut session.buckets,
                 &mut errors,
             )?;
-            session.stats.committed += 1;
-
-            if let Some(wpos) = waiting_pos {
-                let ready = {
-                    let w = &mut session.waiting_lints[wpos];
-                    if let Some(info) = proof_info {
-                        w.packet.proof_infos.push(info);
-                    }
-                    w.remaining_proofs -= 1;
-                    w.remaining_proofs == 0
-                };
-                if ready {
-                    let w = session.waiting_lints.remove(wpos).expect("waiting lint");
-                    let (cmd_index, cmd_line, cmd_kind) = session.buckets.get(w.cmd_id)
-                        .map(|b| (b.cmd_index, b.cmd_line, b.cmd_kind.clone()))
-                        .unwrap_or((0, 0, None));
-                    let packet = w.packet;
-                    let rx = session.ensure_worker_capacity(e, 1)?.submit_stateful(move |worker, cursor| {
-                        run_lint_job(packet, worker, cursor)
-                    })?;
-                    session.pending_lints.push_back(PendingLint {
-                        cmd_id: w.cmd_id,
-                        cmd_index,
-                        cmd_line,
-                        cmd_kind,
-                        receiver: rx,
-                    });
-                    session.stats.lints_dispatched += 1;
-                }
-            }
         }
-        // Opportunistically harvest any already-finished lint jobs without blocking.
+        // Bound outstanding lints even across long stretches without theorems.
         while let Some(front) = session.pending_lints.front() {
-            match front.receiver.try_recv() {
+            let result = if session.pending_lints.len() > COMMIT_WINDOW {
+                front.receiver.recv().map_err(|_| TryRecvError::Disconnected)
+            } else {
+                front.receiver.try_recv()
+            };
+            match result {
                 Ok(res) => {
                     let lint = session.pending_lints.pop_front().expect("checked front");
                     let pkt = res?;
-                    session.stats.worker_iconv_us += pkt.worker_iconv_us;
-                    session.stats.worker_lint_us += pkt.worker_lint_us;
-                    session.stats.lints_completed += 1;
                     if let Some(b) = session.buckets.get_mut(lint.cmd_id) {
                         e.commit_lint_entries(b.lint_index, pkt.entries)?;
                         b.lint_messages.extend(pkt.messages);
@@ -1163,12 +1036,7 @@ pub(crate) fn drain_all_and_flush_messages(
     };
     let res = (|| -> Result<Option<DeferredCommandError>, String> {
         while let Some(lint) = session.pending_lints.pop_front() {
-            let t0 = Instant::now();
             let pkt = lint.receiver.recv().map_err(|_| "linter worker exited unexpectedly".to_string())??;
-            session.stats.lint_wait_us += t0.elapsed().as_micros() as u64;
-            session.stats.worker_iconv_us += pkt.worker_iconv_us;
-            session.stats.worker_lint_us += pkt.worker_lint_us;
-            session.stats.lints_completed += 1;
             if let Some(b) = session.buckets.get_mut(lint.cmd_id) {
                 e.commit_lint_entries(b.lint_index, pkt.entries)?;
                 b.lint_messages.extend(pkt.messages);
@@ -1206,10 +1074,9 @@ fn commit_one_proof(
     fallback_info: Option<BranchInfoTrees>,
     mut driver_consts: Option<&mut Vec<Const>>,
     deferred_driver_patches: &mut Vec<(Name, Const, Vec<Name>, Vec<Const>, Vec<Const>)>,
-    defer_info_to_lint: bool,
     buckets: &mut [CommandBucket],
     errors: &mut Vec<String>,
-) -> Result<Option<BranchInfoTrees>, String> {
+) -> Result<(), String> {
     let decl_name = pending.decl_name;
     let cmd_id = pending.cmd_id;
     if let Some(b) = buckets.get_mut(cmd_id) {
@@ -1222,17 +1089,12 @@ fn commit_one_proof(
     }
     errors.extend(packet.rendered_errors);
 
-    let returned_info = if defer_info_to_lint {
-        fallback_info
-    } else {
-        if let Some(branch_info) = fallback_info && e.info.enabled {
-            let lean_trees = e.lean_meta_replay_branch_info(&branch_info)?;
-            for t in lean_trees {
-                e.info.trees.push(Tree::Lean(t));
-            }
+    if let Some(branch_info) = fallback_info && e.info.enabled {
+        let lean_trees = e.lean_meta_replay_branch_info(&branch_info)?;
+        for t in lean_trees {
+            e.info.trees.push(Tree::Lean(t));
         }
-        None
-    };
+    }
 
     match packet.result {
         Ok(branch_el) => {
@@ -1540,7 +1402,7 @@ fn commit_one_proof(
             }
         }
     }
-    Ok(returned_info)
+    Ok(())
 }
 
 fn collect_const_deps(st: &Store, env: &crate::env::Env, c: &Const, out: &mut Vec<Name>) {

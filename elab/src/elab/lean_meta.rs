@@ -5786,15 +5786,14 @@ impl<C: Core> Elab<C> {
         header_fvar_limit: u32,
         cmd_info_epoch: u64,
         worker_epoch: usize,
-    ) -> Result<(Vec<crate::elab::info_tree::LeanTree>, u64), String> {
+    ) -> Result<Vec<crate::elab::info_tree::LeanTree>, String> {
         if self.info.trees.is_empty() {
-            return Ok((Vec::new(), 0));
+            return Ok(Vec::new());
         }
         let (trees, holes) = (std::mem::take(&mut self.info.trees), std::mem::take(&mut self.info.assignment));
         let Some(mut meta) = Meta::enter(self) else {
-            return Ok((Vec::new(), 0));
+            return Ok(Vec::new());
         };
-        let t0 = std::time::Instant::now();
         let converted = info::convert_for_proof_worker(
             &mut meta.rt,
             &trees,
@@ -5803,9 +5802,8 @@ impl<C: Core> Elab<C> {
             cmd_info_epoch,
             worker_epoch,
         ).map_err(|Trap(t)| format!("proof info convert: {t}"));
-        let conv_us = t0.elapsed().as_micros() as u64;
         drop(meta);
-        converted.map(|ts| (ts, conv_us))
+        converted
     }
 
     /// Convert proof-worker info trees into a `Send` `BranchInfoTrees` packet.
@@ -5816,16 +5814,15 @@ impl<C: Core> Elab<C> {
         worker_epoch: usize,
         verifier: &mut Option<lean_rt::containers::SendVerifier>,
         pure_cache: &mut proof_graph::PureNodeCache,
-    ) -> Result<(Option<info::BranchInfoTrees>, u64, u64), String> {
+    ) -> Result<Option<info::BranchInfoTrees>, String> {
         if self.info.trees.is_empty() {
-            return Ok((None, 0, 0));
+            return Ok(None);
         }
         let (trees, holes) = (std::mem::take(&mut self.info.trees), std::mem::take(&mut self.info.assignment));
         let Some(mut meta) = Meta::enter(self) else {
-            return Ok((None, 0, 0));
+            return Ok(None);
         };
         let r = (|| {
-            let t0 = std::time::Instant::now();
             let converted = info::convert_for_proof_worker(
                 &mut meta.rt,
                 &trees,
@@ -5834,11 +5831,8 @@ impl<C: Core> Elab<C> {
                 cmd_info_epoch,
                 worker_epoch,
             ).map_err(|Trap(t)| format!("proof info convert: {t}"))?;
-            let conv_us = t0.elapsed().as_micros() as u64;
-            let t1 = std::time::Instant::now();
             let cap = info::BranchInfoTrees::capture(&mut meta.rt, &converted, verifier, pure_cache)?;
-            let cap_us = t1.elapsed().as_micros() as u64;
-            Ok((Some(cap), conv_us, cap_us))
+            Ok(Some(cap))
         })();
         drop(meta);
         r

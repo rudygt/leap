@@ -2537,7 +2537,7 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
                     if let Some(pool) = &mut e.proof_pool {
                         pool.record_sync_command_messages(main_msgs);
                     }
-                    match crate::elab::proof_pool::try_offload_command_linters(e, &top_ref, k, cmd_line, kind.clone()) {
+                    match crate::elab::proof_pool::try_offload_command_linters(e, &top_ref) {
                         Ok(yes) => yes,
                         Err(reason) => return first_error.unwrap_or(Status::Failed { stage: "elaborate", command: Some(k), line: Some(cmd_line), kind, reason }),
                     }
