@@ -1173,7 +1173,7 @@ private theorem queryParamHandlesNodup {s : parse.Input} {handles : List U32} {n
     obtain ⟨avoid, unique⟩ := List.nodup_cons.mp distinct
     refine List.nodup_cons.mpr ⟨?_, ih unique⟩
     intro duplicate
-    obtain ⟨other, mem, named⟩ := Layered.Check.forall₂_mem_left_mem rest duplicate
+    obtain ⟨other, mem, named⟩ := List.Forall₂.mem_left rest duplicate
     exact avoid (DenotesName.functional named den ▸ mem)
 
 private theorem queryOperandBound {s : parse.Input} {t : term.Terms} {e : U32} {tm : Model.Term}

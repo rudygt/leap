@@ -9225,7 +9225,7 @@ private theorem nestedRestoreTermStorage (entry : parse.Input) (saved : env.Save
     obtain ⟨argsOK, _, argReads⟩ := terms_spine_spec decoded spine
     have argsIn : ∀ a ∈ argsVal args, a.val < termLen s.t.scope := by
       intro a mem
-      obtain ⟨_, _, argRead⟩ := forall₂_mem_left' argReads mem
+      obtain ⟨_, _, argRead⟩ := List.Forall₂.mem_left argReads mem
       exact rawTermDenotes_lt phys.terms.store.terms.store argRead
     obtain ⟨sc, deref, call⟩ := bind_eq_ok call
     cases Result.ok_injective deref
@@ -18090,8 +18090,8 @@ private theorem reserved_nat_bool_block {rows₀ : List Model.Row} {b : Model.Bl
         rw [hb0] at hctors
         have hpair0 : (b0, c0) ∈ ([b0].flatMap fun i => i.ctors.map (i, ·)) := by simp [hcs]
         have hpair1 : (b0, c1) ∈ ([b0].flatMap fun i => i.ctors.map (i, ·)) := by simp [hcs]
-        obtain ⟨rc0, hrc0Take, hrc0Sig, hrc0Kind⟩ := Layered.Check.forall₂_mem_left_mem hctors hpair0
-        obtain ⟨rc1, hrc1Take, hrc1Sig, hrc1Kind⟩ := Layered.Check.forall₂_mem_left_mem hctors hpair1
+        obtain ⟨rc0, hrc0Take, hrc0Sig, hrc0Kind⟩ := Layered.Check.List.Forall₂.mem_left hctors hpair0
+        obtain ⟨rc1, hrc1Take, hrc1Sig, hrc1Kind⟩ := Layered.Check.List.Forall₂.mem_left hctors hpair1
         have hrc0Mem : rc0 ∈ rs := List.mem_of_mem_drop (List.mem_of_mem_take hrc0Take)
         have hrc1Mem : rc1 ∈ rs := List.mem_of_mem_drop (List.mem_of_mem_take hrc1Take)
         have hrc0Core := hcoreAll rc0 hrc0Mem
@@ -18188,7 +18188,7 @@ private theorem block_reserved_former_shape {rows₀ : List Model.Row} {b : Mode
     obtain ⟨c, hcMem, hseedEq⟩ := List.Forall₂.mem_right hss seed hseedMem
     have hcPair : (b0, c) ∈ ([b0].flatMap fun i => i.ctors.map (i, ·)) := by
       simpa [List.mem_map] using hcMem
-    obtain ⟨rc, hrcMemTake, hrcSig, _⟩ := Layered.Check.forall₂_mem_left_mem hctors0 hcPair
+    obtain ⟨rc, hrcMemTake, hrcSig, _⟩ := Layered.Check.List.Forall₂.mem_left hctors0 hcPair
     have hrcMem : rc ∈ rs := List.mem_of_mem_drop (List.mem_of_mem_take hrcMemTake)
     have hcNameMem : rc.name = `True.intro ∨ rc.name = `Eq.refl ∨ rc.name = `Nat.zero ∨
         rc.name = `Nat.succ ∨ rc.name = `Bool.false ∨ rc.name = `Bool.true ∨
@@ -21499,7 +21499,7 @@ private theorem block_gadget_members {cur : parse.Input} {N : U32 → SessionHea
   have mem : i ∈ gs.filterMap id ↔ some i ∈ gs := by simp
   constructor
   · intro hi
-    obtain ⟨n, hn, den⟩ := Layered.Check.forall₂_mem_left_mem rel (mem.mpr hi)
+    obtain ⟨n, hn, den⟩ := Layered.Check.List.Forall₂.mem_left rel (mem.mpr hi)
     exact ⟨n, hn, publicG i n hn den⟩
   · rintro ⟨n, hn, hit⟩
     obtain ⟨j, hj, den⟩ := List.Forall₂.mem_right rel _ hn
@@ -31030,7 +31030,7 @@ private theorem block_elim_pick {N : U32 → SessionHead} {U : U32 → ULevel}
   have var := opened.1.get hv hq
   rcases tests vs[x.val] (List.getElem_mem ..) with ⟨args, -, den, mem⟩ | prop
   · obtain ⟨_, _, cell, _⟩ := var
-    obtain ⟨a, ha, raw⟩ := Layered.Check.forall₂_mem_left_mem den mem
+    obtain ⟨a, ha, raw⟩ := Layered.Check.List.Forall₂.mem_left den mem
     cases RawTermDenotes.functional raw (.free cell)
     refine .inl (block_elim_fixed spine nd closed eq len opened.2 hq ?_ ha)
     intro hit
@@ -32622,7 +32622,7 @@ private theorem block_gen_rows {G : Layered.Nbe.Physical.Ghost} {Δ : Layered.Nb
     (by rw [minors.length_eq, size]) scopeOk generated
   refine ⟨⟨G', post⟩, fun d hd => ⟨declOut_rowOK generated clean (names.symm ▸ bounds)
     (fun _ _ i _ hi _ _ _ => (inputs.2.2.1 i (List.mem_of_getElem? hi)).1) d hd, ?_⟩⟩
-  obtain ⟨x, hx, data⟩ := forall₂_mem_left_mem generated hd
+  obtain ⟨x, hx, data⟩ := List.Forall₂.mem_left generated hd
   obtain ⟨_, _, _, _, unsafeEq, partialEq, -⟩ := data
   obtain ⟨_, hit⟩ := mem_zipIdx_get hx
   exact ⟨unsafeEq.trans (inputs.2.2.1 _ (List.mem_of_getElem? hit)).1, partialEq⟩
@@ -38067,7 +38067,7 @@ private theorem former_container_ctor_ok {logicalRows entryRows : List Model.Row
   let c := t.ctors[m.val]'hmLt
   have hmemFlat : (t, c) ∈ types.flatMap (fun t => t.ctors.map (t, ·)) :=
     List.mem_flatMap.mpr ⟨t, htMem, List.mem_map.mpr ⟨c, List.getElem_mem hmLt, rfl⟩⟩
-  obtain ⟨rc, hrcSub, hsigC, hkindC⟩ := Model.forall₂_mem_left hCtors hmemFlat
+  obtain ⟨rc, hrcSub, hsigC, hkindC⟩ := List.Forall₂.mem_left hCtors hmemFlat
   have hrcMem : rc ∈ entryRows := List.mem_of_mem_drop (List.mem_of_mem_take hrcSub)
   obtain ⟨huC, hpC⟩ := hSafeAll rc hrcMem
   have hparamsC : rc.params = univs :=
@@ -38094,8 +38094,8 @@ private theorem former_container_of_inv {k : Model.K} (hinv : Model.Inv k)
   have hCtorClosed : ∀ (j : Fin types.length) (m : Fin (types[j.val]'j.isLt).ctors.length),
       ∃ tree, OpenTerm.toClosedDExpr ((types[j.val]'j.isLt).ctors[m.val]'m.isLt).sig.type.toOpen = some tree := by
     intro j m
-    obtain ⟨ss, _, hss⟩ := Model.forall₂_mem_left hSeeds (List.getElem_mem j.isLt)
-    obtain ⟨seed, _, hbind⟩ := Model.forall₂_mem_left hss (List.getElem_mem m.isLt)
+    obtain ⟨ss, _, hss⟩ := List.Forall₂.mem_left hSeeds (List.getElem_mem j.isLt)
+    obtain ⟨seed, _, hbind⟩ := List.Forall₂.mem_left hss (List.getElem_mem m.isLt)
     obtain ⟨tree, htree, _⟩ := Option.bind_eq_some_iff.mp hbind
     exact ⟨tree, htree⟩
   let ctorsAt : Fin types.length → List (DExpr SessionHead) := fun j =>
@@ -39284,7 +39284,7 @@ private theorem block_discovery_flags {cur : parse.Input} {inds : List inductive
   simp only [blockSafeB, List.all_eq_true, Bool.and_eq_true, Bool.not_eq_true'] at safe
   constructor
   · intro i hi
-    obtain ⟨t, ht, rel⟩ := Layered.Check.forall₂_mem_left_mem sigs hi
+    obtain ⟨t, ht, rel⟩ := Layered.Check.List.Forall₂.mem_left sigs hi
     exact ⟨rel.2.2.2.2.2.2.2.1.trans (safe t ht).1, rel.2.2.1⟩
   · intro c hc
     obtain ⟨t, ht, cd, hcd, _, part, flag⟩ := front_ctor_sig den hc
@@ -39462,7 +39462,7 @@ private theorem block_discovery_scoped {s cur mid out : parse.Input} {g : RepGho
     rw [fixed.1]
     rcases List.mem_append.mp hi with orig | aux
     · exact ⟨(indFlags i orig).2, paramI i orig⟩
-    obtain ⟨_, _, _, _, _, params, part, _⟩ := Layered.Check.forall₂_mem_left_mem pairs aux
+    obtain ⟨_, _, _, _, _, params, part, _⟩ := List.Forall₂.mem_left pairs aux
     exact ⟨part, params⟩
   · intro c hc
     rw [fixed.1]
@@ -39473,7 +39473,7 @@ private theorem block_discovery_scoped {s cur mid out : parse.Input} {g : RepGho
     rw [vec_deref_val, expanded] at hi
     rcases List.mem_append.mp hi with orig | aux
     · exact fresh.2 _ (List.mem_append_left _ (List.mem_append_left _ (List.mem_map_of_mem orig)))
-    obtain ⟨_, _, _, absent, _⟩ := Layered.Check.forall₂_mem_left_mem pairs aux
+    obtain ⟨_, _, _, absent, _⟩ := List.Forall₂.mem_left pairs aux
     exact absent
   · rw [expanded, ← len, List.take_left]
   · rw [expanded, List.length_append, len, pairs.length_eq]
@@ -41868,7 +41868,7 @@ private theorem ruleRaw_to_ruleShaped {out : parse.Input} {rs : List Model.Row}
     obtain ⟨rawIh0, hrawIh0, rfl⟩ := hrawIhMem
     rw [List.mem_map] at hrawIh0
     obtain ⟨dec, hdecMem, rfl⟩ := hrawIh0
-    obtain ⟨xp, hxpMem, hlink⟩ := forall₂_mem_left_mem hryRec hdecMem
+    obtain ⟨xp, hxpMem, hlink⟩ := List.Forall₂.mem_left hryRec hdecMem
     obtain ⟨hXnd, hDisj⟩ := hXok xp hxpMem
     rw [hnf]
     exact ihRaw_to_ihShaped hlink hQnd hXnd hDisj hTargets hra hda
@@ -42700,7 +42700,7 @@ private theorem block_flat_generate_recursor_struct {s₁ cur out : parse.Input}
   obtain ⟨-, hGenB⟩ := hGenBounds generated rfl
   have hExtEnd4Out := flat_after_recursor_declarations_ext hp5 hEnd4 hpre56 hEnv4' hGenB
     (fun row hrow' _ h => by
-      obtain ⟨⟨ind, _⟩, _, hdec⟩ := forall₂_mem_left_mem hDeclsEnd4 hrow'
+      obtain ⟨⟨ind, _⟩, _, hdec⟩ := List.Forall₂.mem_left hDeclsEnd4 hrow'
       obtain ⟨-, -, -, -, -, -, -, rules, hk, -⟩ := hdec
       rw [hk] at h; cases h)
     hWithout hDeclare4 hRules hInstall
@@ -43020,9 +43020,9 @@ private theorem block_flat_unsafe_layout {s₁ cur out : parse.Input} {k : Model
       rw [htKind] at hkind
       cases hkind
       obtain ⟨rawRule, hrawMem, hDenRule⟩ := List.Forall₂.mem_right hRulesDen ru hru
-      obtain ⟨⟨ry, mIdx⟩, hryZip, hRuleOut⟩ := forall₂_mem_left_mem hRuleOuts hrawMem
+      obtain ⟨⟨ry, mIdx⟩, hryZip, hRuleOut⟩ := List.Forall₂.mem_left hRuleOuts hrawMem
       have hryMem : ry ∈ Rs := (List.mem_filter.mp (List.mem_of_getElem? (mem_zipIdx_get hryZip).2)).1
-      obtain ⟨entry, hentMem, hry1, hry2, hryRec⟩ := forall₂_mem_left_mem hRlink hryMem
+      obtain ⟨entry, hentMem, hry1, hry2, hryRec⟩ := List.Forall₂.mem_left hRlink hryMem
       obtain ⟨hQnd, hXok⟩ := pairwise_lt_entry_distinct hqsM hpwAll hentMem
       refine ⟨ruleRaw_to_ruleShaped hry1 hry2 hryRec hQnd hXok hTargets hRuleOut hDenRule, fun hk => ?_⟩
       have hEnt0 : entry.1.length = 0 := hKZero hk entry hentMem
@@ -43118,7 +43118,7 @@ private theorem blockLayoutPos_k_nfields_zero {rows₀ : List Model.Row} {b0 : B
       simp only [Option.map_eq_some_iff] at hgrStep
       obtain ⟨rhs, -, rfl⟩ := hgrStep
       exact ⟨gr0, hgr0, rfl⟩
-  obtain ⟨gi, hgiMem, -, hgiNfields, -, -, -⟩ := forall₂_mem_left_mem hRulesF2 hru
+  obtain ⟨gi, hgiMem, -, hgiNfields, -, -, -⟩ := List.Forall₂.mem_left hRulesF2 hru
   have hGM : syn.restored[idx - (b0.types.length + totalCtorsT b0)] ∈ syn.restored := List.getElem_mem hRecIdx
   obtain ⟨m, hmPkg, hToMStep⟩ := Leap.Image.mapM_mem hToM _ hGM
   have hmInfo : m.k = syn.restored[idx - (b0.types.length + totalCtorsT b0)].k ∧
@@ -43241,14 +43241,14 @@ private theorem model_ruleShaped_to_physRuleShape {s : parse.Input} {W : Layered
   refine ⟨ebody, emvar, efvars, eihs, mj, ?_, hEargsEq ▸ hApps, hMjCell, by omega, ?_, ?_⟩
   · rw [hNf, ← hDomsLen]; exact hLams
   · intro fv hfv
-    obtain ⟨ft, hftMem, hDenFv⟩ := forall₂_mem_left_mem hDenFvars hfv
+    obtain ⟨ft, hftMem, hDenFv⟩ := List.Forall₂.mem_left hDenFvars hfv
     obtain ⟨fi, hfiMem, hftEq⟩ := List.mem_map.mp hftMem
     have hFiLt := hFieldsLt fi hfiMem
     subst hftEq
     cases hDenFv with
     | bound hc => exact ⟨_, hnode _ _ hc, by omega⟩
   · intro eih heih
-    obtain ⟨ih, hihMem, hDenIh⟩ := forall₂_mem_left_mem hDenIhs heih
+    obtain ⟨ih, hihMem, hDenIh⟩ := List.Forall₂.mem_left hDenIhs heih
     obtain ⟨xdoms, target, us, indices, field, hTgtMem, ⟨rules', k', ind', hTgtKind⟩, hFieldLt, hIhEq⟩ :=
       hIhs ih hihMem
     rw [hIhEq] at hDenIh
@@ -43287,7 +43287,7 @@ private theorem model_ruleShaped_to_physRuleShape {s : parse.Input} {W : Layered
       have hOuterBound : ∀ a ∈ eOuter, ∃ j : U32, W.node a = some (.Bound j) ∧
           xdoms.length ≤ j.val ∧ j.val - xdoms.length < np + nm + nmin + mrl.nfields := by
         intro a ha
-        obtain ⟨at', hatMem, hDenA⟩ := forall₂_mem_left_mem hDenOuter ha
+        obtain ⟨at', hatMem, hDenA⟩ := List.Forall₂.mem_left hDenOuter ha
         simp only [Model.outerVars, List.mem_map, List.mem_range] at hatMem
         obtain ⟨kIdx, hkLt, rfl⟩ := hatMem
         generalize ht : Model.Term.bound (np + nm + nmin + mrl.nfields - 1 - kIdx + xdoms.length) = t at hDenA
@@ -43296,7 +43296,7 @@ private theorem model_ruleShaped_to_physRuleShape {s : parse.Input} {W : Layered
         | _ => cases ht
       have hXargsBound : ∀ xa ∈ exargs, ∃ xj : U32, W.node xa = some (.Bound xj) ∧ xj.val < xdoms.length := by
         intro xa hxa
-        obtain ⟨xt, hxtMem, hDenXa⟩ := forall₂_mem_left_mem hDenXargs hxa
+        obtain ⟨xt, hxtMem, hDenXa⟩ := List.Forall₂.mem_left hDenXargs hxa
         simp only [List.mem_map, List.mem_reverse, List.mem_range] at hxtMem
         obtain ⟨xk, hxkLt, rfl⟩ := hxtMem
         cases hDenXa with
@@ -43657,7 +43657,7 @@ private theorem block_flat_old_ind_ctor_row {k : Model.K} (hinv : Model.Inv k)
       obtain ⟨ct0, hct0Mem, hct0Nm⟩ := List.mem_map.mp hCtorMemT
       have hPairMem : (types0[iIdx]'hiLt, ct0) ∈ types0.flatMap (fun i => i.ctors.map (i, ·)) :=
         List.mem_flatMap.mpr ⟨types0[iIdx]'hiLt, List.getElem_mem hiLt, List.mem_map.mpr ⟨ct0, hct0Mem, rfl⟩⟩
-      obtain ⟨rc, hrcMemTake, hrcSig, -⟩ := forall₂_mem_left_mem hCtors hPairMem
+      obtain ⟨rc, hrcMemTake, hrcSig, -⟩ := List.Forall₂.mem_left hCtors hPairMem
       have hrcMem : rc ∈ e.rows := List.mem_of_mem_drop (List.mem_of_mem_take hrcMemTake)
       have hrcS := hAllS rc hrcMem
       exact ⟨rc, hrcMem, hrcSig.1.symm.trans hct0Nm, by simp [Model.Row.safe, hrcS.1, hrcS.2], np0, types0, rfl⟩
@@ -43795,10 +43795,10 @@ private theorem block_flat_rows3_facts {s₁ cur out : parse.Input}
       refine List.mem_map.mpr ⟨(inds.val[j], idx.val[j]'(hIdxLen.symm ▸ hj)), ?_, rfl⟩
       have := List.getElem_mem hjZ
       simpa only [List.getElem_zip] using this
-    obtain ⟨r, hrF, hdenR⟩ := forall₂_mem_left_mem hdenF hmemF
+    obtain ⟨r, hrF, hdenR⟩ := List.Forall₂.mem_left hdenF hmemF
     have hmemR : r ∈ rs := by rw [hrsSplit]; exact List.mem_append_left _ (List.mem_append_left _ hrF)
     have hfam := hfront.denotes.2.2.2.2.2.2.2.2
-    obtain ⟨it, hitMem, hfamI⟩ := forall₂_mem_left_mem hfam (List.getElem_mem hj)
+    obtain ⟨it, hitMem, hfamI⟩ := List.Forall₂.mem_left hfam (List.getElem_mem hj)
     have hTyEq : r.type = it.sig.type := DenotesTerm.functional hdenR.type (hfamI.1.2.2.mono hExtCO)
     refine ⟨r, hmemR, hdenR.name, hdenR.type, fun nm hnm => ?_⟩
     rw [hTyEq] at hnm
@@ -43809,12 +43809,12 @@ private theorem block_flat_rows3_facts {s₁ cur out : parse.Input}
     have hmemC : { c.d with kind := .Constructor c.induct first.params c.fields } ∈
         blockCtorRows first (alloc.vec.Vec.deref ctors) :=
       List.mem_map.mpr ⟨c, by simpa only [vec_deref_val] using hc, rfl⟩
-    obtain ⟨r, hrC, hdenR⟩ := forall₂_mem_left_mem hdenC hmemC
+    obtain ⟨r, hrC, hdenR⟩ := List.Forall₂.mem_left hdenC hmemC
     have hmemR : r ∈ rs := by rw [hrsSplit]; exact List.mem_append_left _ (List.mem_append_right _ hrC)
     have hIndMem : c.induct ∈ inds.val.map (·.d.name) := by
       rw [← hfront.denotes.2.2.1]; exact hfront.denotes.2.2.2.2.2.2.1 c hc
     obtain ⟨ind, hind, hIndNm⟩ := List.mem_map.mp hIndMem
-    obtain ⟨it, hitMem, hfamI⟩ := forall₂_mem_left_mem hfront.denotes.2.2.2.2.2.2.2.2 hind
+    obtain ⟨it, hitMem, hfamI⟩ := List.Forall₂.mem_left hfront.denotes.2.2.2.2.2.2.2.2 hind
     have hcFilt : c ∈ ctors.val.filter (fun x => x.induct == ind.d.name) :=
       List.mem_filter.mpr ⟨hc, by simp [hIndNm]⟩
     obtain ⟨ci, hci, hcAt⟩ := List.getElem_of_mem hcFilt
@@ -43823,7 +43823,7 @@ private theorem block_flat_rows3_facts {s₁ cur out : parse.Input}
           (ctors.val.filter (fun x => x.induct == ind.d.name)).length := List.length_zipIdx
       have hmemZ := List.getElem_mem (l := (ctors.val.filter (fun x => x.induct == ind.d.name)).zipIdx) (hci.trans_eq hlenZ.symm)
       simpa only [List.getElem_zipIdx, Nat.zero_add, hcAt] using hmemZ
-    obtain ⟨cd, hcdMem, hDenC⟩ := forall₂_mem_left_mem hfamI.2.2.2.2.2.2.2.2 hPairIn
+    obtain ⟨cd, hcdMem, hDenC⟩ := List.Forall₂.mem_left hfamI.2.2.2.2.2.2.2.2 hPairIn
     have hTyEq : r.type = cd.sig.type := DenotesTerm.functional hdenR.type (hDenC.1.2.2.mono hExtCO)
     refine ⟨r, hmemR, hdenR.name, hdenR.type, fun nm hnm => ?_⟩
     rw [hTyEq] at hnm
@@ -44045,7 +44045,7 @@ private theorem block_old_recursor_cone_fields
     obtain ⟨b0, hULay⟩ := block_flat_old_recursor_unsafe hinv heMem hr0E hm hr0Unsafe
     have hAllUns := hULay.choose_spec.choose_spec.choose_spec.choose_spec.choose_spec.choose_spec.2.2.2.2.2.1
     have hURules := hULay.choose_spec.choose_spec.choose_spec.choose_spec.choose_spec.choose_spec.2.2.2.2.2.2.2.2.2.2.2
-    obtain ⟨mrl, hmrlMem, hDenRl⟩ := forall₂_mem_left_mem hRulesDen hrl
+    obtain ⟨mrl, hmrlMem, hDenRl⟩ := List.Forall₂.mem_left hRulesDen hrl
     have hRuleSh := (hURules r0 hr0E _ _ _ _ _ _ _ hm mrl hmrlMem).1
     have hTarget : ∀ target ∈ e.rows,
         (∃ np' ni' nm' nmin' rules' k' ind', target.kind = .recursor np' ni' nm' nmin' rules' k' ind') →
@@ -44073,7 +44073,7 @@ private theorem block_old_recursor_cone_fields
     cases hm : r0.kind <;> simp only [hm, DenotesKind] at hdk
     obtain ⟨-, -, -, -, hRulesDen, hkfE, -⟩ := hdk
     subst hkfE
-    obtain ⟨mrl, hmrlMem, hDenRl⟩ := forall₂_mem_left_mem hRulesDen hrl
+    obtain ⟨mrl, hmrlMem, hDenRl⟩ := List.Forall₂.mem_left hRulesDen hrl
     have hr0All : r0 ∈ Model.allRows k.entries := (hin.recursorsEq r0 ⟨_, _, _, _, _, _, _, hm⟩).mp hr0Rows
     obtain ⟨e, heMem, hr0E⟩ := List.mem_flatMap.mp hr0All
     rw [hDenRl.2.1]
@@ -44191,7 +44191,7 @@ private theorem block_flat_coneWorld {s₁ cur before3 out : parse.Input}
           rw [hk] at hdk
           cases hm : r0.kind <;> simp only [hm, DenotesKind] at hdk
           obtain ⟨-, -, -, -, hRulesDen, -, -⟩ := hdk
-          obtain ⟨mrl, hmrlMem, hDenR⟩ := forall₂_mem_left_mem hRulesDen hrl
+          obtain ⟨mrl, hmrlMem, hDenR⟩ := List.Forall₂.mem_left hRulesDen hrl
           refine ⟨mrl, ⟨hDenR.1.mono hExt1O, hDenR.2.1, hDenR.2.2.mono hExt1O⟩, fun x hx => ?_⟩
           exact List.mem_append_right _ (by
             simp only [Model.Kind.refs, hm, List.mem_cons, List.mem_flatMap]
@@ -44583,7 +44583,7 @@ private theorem block_flat_refs_cone {s₁ cur before3 out : parse.Input}
     intro n hn _
     rw [← hGenNames0] at hn
     obtain ⟨d, hdMem, rfl⟩ := List.mem_map.mp hn
-    obtain ⟨rg, hrgMem, hdenG'⟩ := forall₂_mem_left_mem hdenG hdMem
+    obtain ⟨rg, hrgMem, hdenG'⟩ := List.Forall₂.mem_left hdenG hdMem
     exact ⟨rg.name, hdenG'.name, Or.inl (List.mem_map.mpr ⟨rg, by rw [hrsSplit]; exact List.mem_append_right _ hrgMem, rfl⟩)⟩
   have hShapesConst := block_flat_shapes_const hfront hsafe hSafe hstN hdsInd ho3 ho7 hxCur2
     (hck7t.symm ▸ hx24) hΔ3u hCtorCerts hCrs hShB2 hSafeDefOld hCtorConst
@@ -44651,7 +44651,7 @@ private theorem block_flat_refs_cone {s₁ cur before3 out : parse.Input}
       have hRecU : d.unsafe_ = first.d.unsafe_ := by
         obtain ⟨-, _, _, _, _, _, _, _, _, -, -, -, -, -, -, -, -, -, -, -, hDeclsOut⟩ :=
           block_flat_generate_recursor_struct hfront hgen
-        obtain ⟨w, hwMem, hDeclD⟩ := forall₂_mem_left_mem hDeclsOut hdMem
+        obtain ⟨w, hwMem, hDeclD⟩ := List.Forall₂.mem_left hDeclsOut hdMem
         have hwInd : w.1 ∈ inds.val := List.fst_mem_of_mem_zipIdx hwMem
         obtain ⟨-, -, -, -, hDeclU, -⟩ := hDeclD
         exact hDeclU.trans (hfront.inputs.2.2.1 w.1 (by simpa only [vec_deref_val] using hwInd)).1
@@ -44667,7 +44667,7 @@ private theorem block_flat_refs_cone {s₁ cur before3 out : parse.Input}
       intro e tm raw hDenE hRawE hConeE hSafeE nm' hnm'
       obtain ⟨c, hConstC, hNamesC, hDenC⟩ := denotesTerm_rawTermDenotes_constIn hxN8O hDenE hRawE nm' hnm'
       have hGenK : ∀ dg ∈ generated.val, K dg.name := fun dg hdgMem => by
-        obtain ⟨rg, hrgMem, hdenRg⟩ := forall₂_mem_left_mem hdenG hdgMem
+        obtain ⟨rg, hrgMem, hdenRg⟩ := List.Forall₂.mem_left hdenG hdgMem
         exact ⟨rg.name, hdenRg.name, Or.inl (List.mem_map.mpr ⟨rg, by rw [hrsSplit]; exact List.mem_append_right _ hrgMem, rfl⟩)⟩
       obtain ⟨nm2, hDen2, hInC2⟩ := safeAllowed_to_K_of_clearRules ho7.env.table hNamesC hSafeE hGenK (hConeE c hConstC)
       exact (DenotesName.functional hDenC hDen2) ▸ hInC2
@@ -44776,7 +44776,7 @@ private theorem block_flat_written_safe_tail {s₁ cur out : parse.Input}
       cTermNames_back (fun e x hc => hxNO.cells e x hc) (fun _ => rfl) hmOutC hraw
     have hmEnd2C : Layered.Nbe.CTermNames (engineWorld end2.en).node c.d.ty m :=
       cTermNames_sub (fun e x hc => hxN13.cells e x (hxNi1.cells e x hc)) hmCurC
-    obtain ⟨sh, -, _, hCtorC⟩ := forall₂_mem_left_mem hCtorCerts hc
+    obtain ⟨sh, -, _, hCtorC⟩ := List.Forall₂.mem_left hCtorCerts hc
     obtain ⟨-, -, -, -, -, -, -, ⟨τ, -, hRep, -⟩, -⟩ := hCtorC
     obtain ⟨entry, present, props⟩ := full_infer_head_rows hRep.derives_current hmEnd2C
     obtain ⟨d', hd', rfl⟩ := engineWorld_decl_some ho3.env.table present
@@ -47862,7 +47862,7 @@ private theorem block_public_row_lookup {s cur : parse.Input} {k : Model.K} {g :
   · left
     obtain ⟨⟨ind, l⟩, pair, hrowEq⟩ := List.mem_map.mp mem
     have hindEq : d.name = ind.d.name := by rw [← hrowEq]; rfl
-    obtain ⟨t, ht, hread⟩ := Model.forall₂_mem_left hden (List.of_mem_zip pair).1
+    obtain ⟨t, ht, hread⟩ := List.Forall₂.mem_left hden (List.of_mem_zip pair).1
     refine List.mem_map.mpr ⟨t, ht, ?_⟩
     exact DenotesName.functional hread ((key.symm.trans hindEq).symm ▸ named)
 
@@ -49062,7 +49062,7 @@ private theorem block_public_entry_host {s cur oState : parse.Input} {k : Model.
     exact (h.symm ▸ hps.map (Option.some_injective _) : (nst.ps.val.map (queryDecodeName oState)).Nodup).of_map _
   have habsInds : BlockFormerAbsent g inds := by
     intro i hi
-    obtain ⟨t, ht, hsig, -⟩ := Model.forall₂_mem_left hden.2.2.2.2.2.2.2.2 hi
+    obtain ⟨t, ht, hsig, -⟩ := List.Forall₂.mem_left hden.2.2.2.2.2.2.2.2 hi
     obtain ⟨j, hj, rfl⟩ := List.getElem_of_mem ht
     obtain ⟨i', hi', -, -, hd, hm, hnm⟩ := hreg.2.2.2.1 (Fin.castAdd reg.length ⟨j, hj⟩)
     simp only [Fin.val_castAdd] at hm
@@ -49374,7 +49374,7 @@ private theorem block_public_uncond_checks {s cur fState cState oState : parse.I
     have hfst : ((ctors.val.filter (·.induct == inds.val[j.val].d.name)).zipIdx[c.val]'hcZ).1 = ctor := by
       simp [ctor]
     rw [hfst] at hcd
-    obtain ⟨sh, _, ck0, _, _, cert⟩ := Model.forall₂_mem_left hcertsC hctorMem
+    obtain ⟨sh, _, ck0, _, _, cert⟩ := List.Forall₂.mem_left hcertsC hctorMem
     exact ⟨ctor, sh, ck0, hcd.1.2.2, cert⟩
   have hseedRefs : ∀ seeds', BlockSeeds b seeds' → BlockSeedRefs (logical k.entries) b seeds' := by
     intro seeds' hseeds nm hmem hnotPrim
@@ -49529,7 +49529,7 @@ private theorem block_public_build_ctors {s cur fState cState : parse.Input}
     rwa [(List.getElem?_eq_some_iff.mp hinputs.2.1).2] at h0
   have habsIndsC : BlockFormerAbsent g inds := by
     intro i hi
-    obtain ⟨t, ht, hsig, -⟩ := Model.forall₂_mem_left hdenCRows hi
+    obtain ⟨t, ht, hsig, -⟩ := List.Forall₂.mem_left hdenCRows hi
     obtain ⟨j, hj, rfl⟩ := List.getElem_of_mem ht
     obtain ⟨i', hi', -, -, hd, hm, hnm⟩ := hreg.2.2.2.1 (Fin.castAdd reg.length ⟨j, hj⟩)
     simp only [Fin.val_castAdd] at hm
@@ -49606,7 +49606,7 @@ private theorem block_public_build_ctors {s cur fState cState : parse.Input}
     rw [hfst] at hcd
     have hty : DenotesTerm cState ctor.d.ty (List.get (List.get b.types j).ctors c).sig.type := hcd.1.2.2
     have hfieldsEq : ctor.fields.val = (List.get (List.get b.types j).ctors c).fields := hcd.2.2.2.2.2.2.1
-    obtain ⟨sh, _, ck0, ec0, cc0, cert⟩ := Model.forall₂_mem_left hcertsC hctorMem
+    obtain ⟨sh, _, ck0, ec0, cc0, cert⟩ := List.Forall₂.mem_left hcertsC hctorMem
     obtain ⟨i0, xs, qs, rfF, ef, rf, hi0, ⟨τ, u, hinf, hwh⟩, hrun, -, hwalk, hendRaw,
       idxPos, indices, indR, rr, hrr, hindR, hindName, hhead, hlen, hpars, hidxRead, -, -, hle, hfieldsC, -⟩ := cert
     cases Option.some.inj (hi0.symm.trans hinputs.2.1)
@@ -49868,7 +49868,7 @@ private theorem block_stage_public {s cur fState cState oState out : parse.Input
     exact h0.mono growF
   have habsInds : BlockFormerAbsent g inds := by
     intro i hi
-    obtain ⟨t, ht, hsig, -⟩ := Model.forall₂_mem_left hdenRows hi
+    obtain ⟨t, ht, hsig, -⟩ := List.Forall₂.mem_left hdenRows hi
     obtain ⟨j, hj, rfl⟩ := List.getElem_of_mem ht
     obtain ⟨i', hi', -, -, hd, hm, hnm⟩ := hreg.2.2.2.1 (Fin.castAdd reg.length ⟨j, hj⟩)
     simp only [Fin.val_castAdd] at hm
@@ -49911,7 +49911,7 @@ private theorem block_stage_public {s cur fState cState oState out : parse.Input
       by rw [oEq, cEq, fNames]; exact hd.2⟩
   have hfactsO : ∀ c ∈ ctors.val, DeclFacts oState.t oState.env c.d ∧ c.fields.val ≤ 2 ^ 32 := by
     intro c hc
-    obtain ⟨_, _, _, _, _, cert⟩ := Model.forall₂_mem_left hcertsC hc
+    obtain ⟨_, _, _, _, _, cert⟩ := List.Forall₂.mem_left hcertsC hc
     obtain ⟨hu, hp, -⟩ := hinputs.2.2.2 c hc
     exact ⟨⟨termClosed_mono (hclosedCtors c hc) growFCO.2.2.1, fun _ _ _ => ⟨hu, hp⟩,
       (hwfO c hc).2.1.1⟩, (ctor_metadata cert).1⟩
@@ -49931,7 +49931,7 @@ private theorem block_stage_public {s cur fState cState oState out : parse.Input
     rw [← block_former_names hidx]; exact fNodup
   have hlists : ∀ i ∈ inds.val, i.ctors.val = (ctors.val.filter (·.induct == i.d.name)).map (·.d.name) := by
     intro i hi
-    obtain ⟨_, _, _, _, _, _, hl, -⟩ := Model.forall₂_mem_left hdenRows hi
+    obtain ⟨_, _, _, _, _, _, hl, -⟩ := List.Forall₂.mem_left hdenRows hi
     exact hl
   obtain ⟨hseedRefs, hauxFree, hregChecked⟩ :=
     block_public_uncond_checks hin cStage oStage growFC growFCO cEq oEq hreg hrootScope habsent
@@ -52660,7 +52660,7 @@ private theorem nodup_names_of_forall₂_denotes {s : parse.Input} {ds : List en
     refine ⟨?_, ih hnd.2⟩
     intro hmem
     obtain ⟨d', hd'Mem, hd'Eq⟩ := List.mem_map.mp hmem
-    obtain ⟨r', hr'Mem, hr'Den⟩ := Layered.Check.forall₂_mem_left_mem htl hd'Mem
+    obtain ⟨r', hr'Mem, hr'Den⟩ := Layered.Check.List.Forall₂.mem_left htl hd'Mem
     have hsame := DenotesName.functional hd.name (hd'Eq.symm ▸ hr'Den.name)
     exact hnd.1 (hsame ▸ List.mem_map_of_mem hr'Mem)
 
@@ -53108,7 +53108,7 @@ private theorem block_stage_s7_extract {s₁ cur cur' out s' : parse.Input} {k :
       refine ⟨c, hdenNm, declared_of_rows hin.store.envRows ?_ hdecl ⟨d, hg⟩⟩
       rw [hcur'Views, hcore.frame.1]
     · left
-      obtain ⟨r, hrMem, hrDen⟩ := Layered.Check.forall₂_mem_left_mem hdenS' hdMem
+      obtain ⟨r, hrMem, hrDen⟩ := List.Forall₂.mem_left hdenS' hdMem
       rw [DenotesName.functional hdenNm hrDen.name]
       exact List.mem_map_of_mem hrMem
 
@@ -54300,7 +54300,7 @@ private theorem block_finish_mentions
       · obtain ⟨c, hc, rfl⟩ := List.mem_map.mp hdC
         exact (hfront.inputs.2.2.2 c hc).1
     rw [hSafeEq, ← hfirstEq, hdu]; rfl
-  obtain ⟨rRow, _, hrRowDen⟩ := Layered.Check.forall₂_mem_left_mem hdenCur hd
+  obtain ⟨rRow, _, hrRowDen⟩ := Layered.Check.List.Forall₂.mem_left hdenCur hd
   have hmentCur : MentionsName cur.t d.ty m :=
     (MentionsName.iff_of_denotes_mono harenasCurS' hrRowDen.type).mp hmentS'
   obtain ⟨d0, hd0, hu0, hp0⟩ := hsafeMentions hsafe d hdFC m hmentCur
@@ -54373,7 +54373,7 @@ private theorem block_finish_safe_refs
         exact ⟨r', List.mem_append_left _ hr'Log,
           DenotesName.functional (hin.store.envRows.names m d' hg ▸ hr'DenS'.name) hmnm,
           hr'Safe.1, hr'Safe.2⟩
-      · obtain ⟨r', hr'Rs, hr'Den⟩ := Layered.Check.forall₂_mem_left_mem hdenS' hd'Mem
+      · obtain ⟨r', hr'Rs, hr'Den⟩ := Layered.Check.List.Forall₂.mem_left hdenS' hd'Mem
         have hr'Safe : r'.unsafeFlag = false ∧ r'.partialFlag = false :=
           ⟨by rw [← hr'Den.unsafeEq]; exact hu', by rw [← hr'Den.partialEq]; exact hp'⟩
         exact ⟨r', List.mem_append_right _ (List.mem_filter.mpr ⟨hr'Rs, by simp [Model.Row.safe, hr'Safe.1, hr'Safe.2]⟩),
@@ -54401,7 +54401,7 @@ private theorem block_finish_partial_shape
     Result.ok_injective ((hrowsS'.map n).symm.trans hd)
   rcases (htableIff n d).mp hrow with hg | ⟨hdMem, -⟩
   · exact hpartIn n d ((hrowsS₁.map n).trans (congrArg Result.ok hg)) hpart
-  · obtain ⟨r, hrMem, hrDen⟩ := Layered.Check.forall₂_mem_left_mem hdenS' hdMem
+  · obtain ⟨r, hrMem, hrDen⟩ := List.Forall₂.mem_left hdenS' hdMem
     have hpf := hpartFalse r hrMem
     rw [← hrDen.partialEq, hpart] at hpf
     cases hpf
@@ -54678,7 +54678,7 @@ private theorem block_finish_decls_closed
     rcases (htableIff n d).mp hR' with hg | ⟨-, heq⟩
     · rw [hnone] at hg; cases hg
     · exact heq
-  obtain ⟨rRow, hrRowMem, hrRowDen⟩ := Layered.Check.forall₂_mem_left_mem hdenS' hdMem
+  obtain ⟨rRow, hrRowMem, hrRowDen⟩ := List.Forall₂.mem_left hdenS' hdMem
   have hdPartFalse : d.«partial» = false := hrRowDen.partialEq.trans (hpartFalse rRow hrRowMem)
   obtain ⟨hrmTy, hrmRules⟩ := hrootMarked n (hnameEq ▸ hallUsed d hdMem) d hR'
   refine ⟨fun hp => by (rw [hdPartFalse] at hp; cases hp), ?_, ?_⟩
@@ -54687,7 +54687,7 @@ private theorem block_finish_decls_closed
     rcases hdMem with (hdF | hdC) | hdG
     · obtain ⟨⟨i, lv⟩, hpair, rfl⟩ := List.mem_map.mp hdF
       have hi : i ∈ inds.val := (List.of_mem_zip hpair).1
-      obtain ⟨t, _, hrel⟩ := Layered.Check.forall₂_mem_left_mem hfront.denotes.2.2.2.2.2.2.2.2 hi
+      obtain ⟨t, _, hrel⟩ := Layered.Check.List.Forall₂.mem_left hfront.denotes.2.2.2.2.2.2.2.2 hi
       simp only [declMeta, blockFinalFormerRow] at hm
       rcases List.mem_append.mp hm with hmc | hma
       · rw [hrel.2.2.2.2.1] at hmc
@@ -55266,7 +55266,7 @@ private theorem block_stage_finish {s₁ taken cur cur' out s' : parse.Input} {k
         rw [hS7.s'Eq]; dsimp only; rw [hS7.outEnv, hS7.cur'Env.1]
       have hallUnsafe : ∀ d ∈ allFinal, d.unsafe_ = true := by
         intro d hd
-        obtain ⟨r, hrMem, hrDen⟩ := Layered.Check.forall₂_mem_left_mem hS7.denotesS' hd
+        obtain ⟨r, hrMem, hrDen⟩ := Layered.Check.List.Forall₂.mem_left hS7.denotesS' hd
         exact hrDen.unsafeEq.trans (hunsafeAll hs r hrMem)
       refine (hunsafeR hs).2 ?_ ?_
       · intro i hi text hcell hres
@@ -55994,7 +55994,7 @@ private theorem block_generate_inner_leaf
     -, -, -, -, -, -, -, hDeclOut, -⟩ :=
     recursor_declarations_ok hRun4 hinv7 ho7 hIndTys7 hcrs7' hShLen' hRecLen hIndScoped7 hGad4
   intro d hd
-  obtain ⟨⟨ind, j⟩, -, hDO⟩ := forall₂_mem_left_mem hDeclOut hd
+  obtain ⟨⟨ind, j⟩, -, hDO⟩ := List.Forall₂.mem_left hDeclOut hd
   obtain ⟨iq, -, -, -, -, -, hTyRaw4, rules4, hKind4, hRulesOut4⟩ := hDO
   obtain ⟨hTyLeaf, hRuleLeaf⟩ := hLeaf d hd
   refine ⟨fun tyRaw htyOut => ?_, fun np ni nm nmin rules k' ind' hkind rl hrl rhsRaw hrhsOut => ?_⟩
@@ -56004,7 +56004,7 @@ private theorem block_generate_inner_leaf
             fun hns hstr => hns (hTyLeaf _ hTyRaw4 .str (leafIn_iff.2.1.mpr hstr))⟩
   · rw [hKind4] at hkind
     cases hkind
-    obtain ⟨yk, -, -, -, m, -, hRhsRaw4⟩ := forall₂_mem_left_mem hRulesOut4 hrl
+    obtain ⟨yk, -, -, -, m, -, hRhsRaw4⟩ := List.Forall₂.mem_left hRulesOut4 hrl
     have hEqRhs := RawTermDenotes.functional hrhsOut (hRhsRaw4.mono hxN8O.cells)
     subst hEqRhs
     refine ⟨fun hna hnat => hna (hRuleLeaf _ _ _ _ _ _ _ hKind4 rl hrl _ hRhsRaw4 .nat (leafIn_iff.1.mpr hnat)),
@@ -56216,17 +56216,17 @@ private theorem old_ind_siblings_safe {s₁ : parse.Input} {k : Model.K} {g : Re
     obtain ⟨hu', hp'⟩ := hEntrySafe row hrow
     exact ⟨d1, hg1, hden1.unsafeEq.trans hu', hden1.partialEq.trans hp', hden1⟩
   refine ⟨fun j hj => ?_, fun c hc => ?_⟩
-  · obtain ⟨nm, hnmMem, hdnJ⟩ := forall₂_mem_left_mem hAllDen hj
+  · obtain ⟨nm, hnmMem, hdnJ⟩ := List.Forall₂.mem_left hAllDen hj
     obtain ⟨tM, htMMem, rfl⟩ := List.mem_map.mp hnmMem
     obtain ⟨jFin, hjLt, rfl⟩ := List.getElem_of_mem htMMem
     obtain ⟨rowJ, hrowJGet, hSigJ, -⟩ := hFormersM ⟨jFin, hjLt⟩
     obtain ⟨d', hg', hu', hp', -⟩ := hFind rowJ (List.mem_of_getElem? hrowJGet) j (hSigJ.1.symm ▸ hdnJ)
     exact ⟨d', hg', hu', hp'⟩
-  · obtain ⟨nm, hnmMem, hdnC⟩ := forall₂_mem_left_mem hCtDen hc
+  · obtain ⟨nm, hnmMem, hdnC⟩ := List.Forall₂.mem_left hCtDen hc
     obtain ⟨cM, hcMMem, rfl⟩ := List.mem_map.mp hnmMem
     have hpairMem : (typesM[sFin], cM) ∈ typesM.flatMap (fun t => t.ctors.map (t, ·)) :=
       List.mem_flatMap.mpr ⟨typesM[sFin], List.getElem_mem sFin.isLt, List.mem_map.mpr ⟨cM, hcMMem, rfl⟩⟩
-    obtain ⟨rowC, hrowCMem, hSigC, hKindC⟩ := forall₂_mem_left_mem hCtorsM hpairMem
+    obtain ⟨rowC, hrowCMem, hSigC, hKindC⟩ := List.Forall₂.mem_left hCtorsM hpairMem
     have hrowCEntry : rowC ∈ (k.entries[iIdx]'hiLt).rows := List.mem_of_mem_drop (List.mem_of_mem_take hrowCMem)
     obtain ⟨dc, hgc, huc, hpc, hdenC⟩ := hFind rowC hrowCEntry c (hSigC.1.symm ▸ hdnC)
     exact ⟨dc, rowC, hgc, huc, hpc, hRowInLog rowC hrowCEntry, hdenC, _, _, _, hKindC⟩
@@ -56435,7 +56435,7 @@ private theorem block_no_str_coneWorld
       obtain ⟨r0, -, hden0, hno0⟩ := hOldRowNoStr n d hOld hSafe.1 hSafe.2
       have hdk0 := hden0.kind
       cases hk0 : r0.kind <;> simp only [hk0, hkind, DenotesKind] at hdk0
-      obtain ⟨rlM, hrlM, hrlDen⟩ := forall₂_mem_left_mem hdk0.2.2.2.2.1 hrl
+      obtain ⟨rlM, hrlM, hrlDen⟩ := List.Forall₂.mem_left hdk0.2.2.2.2.1 hrl
       obtain ⟨raw, hr0, -⟩ := hin.live.rhsClosed n d np ni nm nmin rules k' ind rl hOld hkind hrl
       exact hno0 (.inr (by
         simp only [hk0]
@@ -57050,7 +57050,7 @@ private theorem block_nat_row_props
           have hCIndNat : DenotesName cur c.induct `Nat := by
             have hmemC : ctorRow first.params c ∈ blockCtorRows first (alloc.vec.Vec.deref ctors) :=
               List.mem_map.mpr ⟨c, by simpa only [vec_deref_val] using hc, rfl⟩
-            obtain ⟨rc, hrcMem, hrcDen⟩ := forall₂_mem_left_mem hdenC hmemC
+            obtain ⟨rc, hrcMem, hrcDen⟩ := List.Forall₂.mem_left hdenC hmemC
             rw [hRsCEq, List.mem_cons, List.mem_singleton] at hrcMem
             have hdk := hrcDen.kind
             rcases hrcMem with rfl | rfl
@@ -57608,7 +57608,7 @@ private theorem block_nat_flat_no_nat {reply : env.Environment → DeclMapReply}
     have hmemF : blockFinalFormerRow ind recursive reflexive nested result (idx.val[j]'hjLt) ∈
         blockFinalFormerRows inds.val recursive reflexive nested result idx.val :=
       List.mem_map.mpr ⟨_, mem_zip_of_getElem? hj (List.getElem?_eq_getElem hjLt), rfl⟩
-    obtain ⟨rf, hrfMem, hrfDen⟩ := forall₂_mem_left_mem hdenF hmemF
+    obtain ⟨rf, hrfMem, hrfDen⟩ := List.Forall₂.mem_left hdenF hmemF
     rw [hRsFSpec, List.mem_singleton] at hrfMem
     subst hrfMem
     exact ⟨hrNatNm ▸ hrfDen.name, hrNatTy ▸ hrfDen.type⟩
@@ -57618,7 +57618,7 @@ private theorem block_nat_flat_no_nat {reply : env.Environment → DeclMapReply}
     intro ct hct
     have hmemC : ctorRow first.params ct ∈ blockCtorRows first (alloc.vec.Vec.deref ctors) :=
       List.mem_map.mpr ⟨ct, by simpa only [vec_deref_val] using hct, rfl⟩
-    obtain ⟨rc, hrcMem, hrcDen⟩ := forall₂_mem_left_mem hdenC hmemC
+    obtain ⟨rc, hrcMem, hrcDen⟩ := List.Forall₂.mem_left hdenC hmemC
     rw [hRsCEq, List.mem_cons, List.mem_singleton] at hrcMem
     rcases hrcMem with rfl | rfl
     · have hdk := hrcDen.kind; rw [hrZKind] at hdk; simp only [ctorRow, DenotesKind] at hdk
@@ -57706,7 +57706,7 @@ private theorem block_route_row_kind_refs_of {b : BlockDecl} {rs : List Model.Ro
     · obtain ⟨cM, hcMMem, rfl⟩ := List.mem_map.mp hCt
       have hpairMem : (b.types[p]'hF, cM) ∈ b.types.flatMap (fun i => i.ctors.map (i, ·)) :=
         List.mem_flatMap.mpr ⟨b.types[p]'hF, List.getElem_mem hF, List.mem_map.mpr ⟨cM, hcMMem, rfl⟩⟩
-      obtain ⟨rc, hrcMem, hSigC, -⟩ := forall₂_mem_left_mem hCtors hpairMem
+      obtain ⟨rc, hrcMem, hSigC, -⟩ := List.Forall₂.mem_left hCtors hpairMem
       exact List.mem_map.mpr ⟨rc, List.mem_of_mem_drop (List.mem_of_mem_take hrcMem), hSigC.1.symm⟩
     · obtain ⟨tM, htMMem, rfl⟩ := List.mem_map.mp hAll
       obtain ⟨j, hjLt, rfl⟩ := List.getElem_of_mem htMMem
@@ -57856,7 +57856,7 @@ private theorem block_resolution_witness_accepted {reply : env.Environment → D
       · exact ⟨_, List.mem_append_left _ (List.mem_append_right _ (List.mem_map.mpr ⟨ct, by simpa only [vec_deref_val] using hct, rfl⟩)), rfl⟩
       · exact ⟨d, List.mem_append_right _ hd, rfl⟩
     obtain ⟨d, hdMem, hdNm⟩ := hdMem
-    obtain ⟨r, hrMem, hdenR⟩ := forall₂_mem_left_mem hS7.denotesCur' hdMem
+    obtain ⟨r, hrMem, hdenR⟩ := List.Forall₂.mem_left hS7.denotesCur' hdMem
     have hEq : r.name = nm := DenotesName.functional (hdNm ▸ hdenR.name) hdn
     exact List.mem_map.mpr ⟨r, hrMem, hEq⟩
   obtain ⟨hLayoutF, hLayoutC, hRowKindRefs⟩ := block_route_row_kind_refs hroute
@@ -57894,7 +57894,7 @@ private theorem block_resolution_witness_accepted {reply : env.Environment → D
       · obtain ⟨cM, hcMMem, hcTyMent⟩ := List.mem_flatMap.mp hCtorMent
         have hpairMem : (tM, cM) ∈ b.types.flatMap (fun i => i.ctors.map (i, ·)) :=
           List.mem_flatMap.mpr ⟨tM, htMMem, List.mem_map.mpr ⟨cM, hcMMem, rfl⟩⟩
-        obtain ⟨rc, hrcMem, hSigC⟩ := forall₂_mem_left_mem hLayoutC hpairMem
+        obtain ⟨rc, hrcMem, hSigC⟩ := List.Forall₂.mem_left hLayoutC hpairMem
         exact hMentFromRow (List.mem_of_mem_drop (List.mem_of_mem_take hrcMem)) (hSigC.2.2 ▸ hcTyMent)
     · obtain ⟨r, hrMem, hrRef⟩ := List.mem_flatMap.mp hRowsRefs
       rcases List.mem_append.mp hrRef with hTyMent | hKindRef
@@ -57983,7 +57983,7 @@ private theorem block_resolution_witness_accepted {reply : env.Environment → D
       obtain ⟨-, -, -, hu0, hp0, -⟩ := old_reserved_row_of_inv hin hinv hOld hdnS1 hnmNB
       exact ⟨h, d0, hdnS', hOld, hu0, hp0, hS7.viewsS' ▸ hvisS'⟩
     · exfalso
-      obtain ⟨rNat, hrNatMem, hdenNat⟩ := forall₂_mem_left_mem hS7.denotesS' hd0Mem
+      obtain ⟨rNat, hrNatMem, hdenNat⟩ := List.Forall₂.mem_left hS7.denotesS' hd0Mem
       have hrNatNm : rNat.name = nm := DenotesName.functional (hd0Nm ▸ hdenNat.name) hdnS'
       obtain ⟨-, syn, -, -, hNestedLen, hPos, -, -, -, -⟩ := hSafeR hsafe
       exact block_nat_flat_no_nat hin hinv hfront hrecGood hfieldsC hsafe hNestedLen hPos hresM
