@@ -1972,10 +1972,11 @@ impl<'a> Zygote<'a> {
             let prep_ref = &prepared;
             let names_ref = &self.layout.names;
             std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(workers);
                 for _ in 0..workers {
                     let next = &next;
                     let out_mutex = &out_mutex;
-                    s.spawn(move || loop {
+                    handles.push(s.spawn(move || loop {
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if i >= wave_ref.len() {
                             return;
@@ -1988,7 +1989,10 @@ impl<'a> Zygote<'a> {
                             &p.sock_name, &p.extra_imports, p.native.clone(), packet, p.provenance,
                         );
                         out_mutex.lock().unwrap()[i] = Some(res);
-                    });
+                    }));
+                }
+                for h in handles {
+                    h.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
                 }
             });
             out.into_iter().map(|r| r.expect("repack dispatch slot")).collect()
@@ -2414,10 +2418,11 @@ impl<'a> Zygote<'a> {
             let names_ref = &self.layout.names;
 
             std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(workers);
                 for _ in 0..workers {
                     let shared = &shared;
                     let cv = &cv;
-                    s.spawn(move || {
+                    handles.push(s.spawn(move || {
                         let mut buf = vec![0u8; crate::artifact::VERIFY_BUF];
                         loop {
                             let idx = {
@@ -2450,7 +2455,7 @@ impl<'a> Zygote<'a> {
                             g.slots[idx % window] = Some(prefetched);
                             cv.notify_all();
                         }
-                    });
+                    }));
                 }
 
                 for (idx, item) in batch.iter().enumerate() {
@@ -2591,6 +2596,9 @@ impl<'a> Zygote<'a> {
                         }
                         break;
                     }
+                }
+                for h in handles {
+                    h.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
                 }
             });
         }

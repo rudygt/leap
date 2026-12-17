@@ -866,7 +866,7 @@ pub fn configure_release_env() {
     }
 }
 
-fn exe_root() -> Option<PathBuf> {
+pub(crate) fn exe_root() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let bin = exe.parent()?;
     bin.parent().map(Path::to_path_buf)
@@ -1370,7 +1370,9 @@ fn dependencies_label(modules: &[&crate::build::plan::Module]) -> String {
     }
 }
 
-const DEFAULT_RELEASE_URL: &str = "https://leap.mitscha-baude.at";
+/// The repository's files that find releases (`install.sh`, `release/tags.txt`,
+/// `release/versions.txt`), on its main branch; the releases themselves are its GitHub Releases.
+const DEFAULT_RELEASE_URL: &str = "https://raw.githubusercontent.com/zksecurity/leap/main";
 const UPDATE_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 
 fn leap_home() -> PathBuf {
@@ -1537,7 +1539,7 @@ fn parse_lean_version(arg: &str) -> Result<String, String> {
     }
 }
 
-/// A line of the release site's `versions.txt`: a Lean version leap has releases for, its newest release, and its
+/// A line of `release/versions.txt`: a Lean version leap has releases for, its newest release, and its
 /// status (`active` for the latest release's Lean version, `maintenance` for the others).
 #[derive(Debug, PartialEq, Eq)]
 struct SiteLine {
@@ -1553,20 +1555,39 @@ fn parse_versions(text: &str) -> Result<Vec<SiteLine>, String> {
             [lean, tag, status] if parse_lean_version(lean).as_deref() == Ok(lean) && is_valid_release_tag(tag) => {
                 out.push(SiteLine { lean: lean.to_owned(), tag: tag.to_owned(), status: status.to_owned() });
             }
-            _ => return Err(format!("unexpected line in the release site's versions.txt: `{line}`")),
+            _ => return Err(format!("unexpected line in release/versions.txt: `{line}`")),
         }
     }
     Ok(out)
 }
 
-/// The release site's file `name`.
+/// `curl ARGS URL`, its output captured, with `LEAP_GITHUB_TOKEN`'s authorization when it is set (a token that can read
+/// zksecurity/leap, which a private repository needs): the header goes through curl's stdin, not its command line.
+fn curl(args: &[&str], url: &str) -> Result<std::process::Output, String> {
+    use std::io::Write;
+    let mut child = Command::new("curl")
+        .args(args)
+        .args(["-H", "@-", url])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to run `curl`: {e}"))?;
+    let mut stdin = child.stdin.take().expect("curl's stdin is piped");
+    if let Ok(token) = std::env::var("LEAP_GITHUB_TOKEN")
+        && !token.is_empty()
+    {
+        // A curl that ended before reading it reports its own failure.
+        let _ = stdin.write_all(format!("Authorization: Bearer {token}\n").as_bytes());
+    }
+    drop(stdin);
+    child.wait_with_output().map_err(|e| format!("failed to run `curl`: {e}"))
+}
+
+/// The repository's file `name`.
 fn fetch_site_file(url: &str, name: &str) -> Result<String, String> {
     let file_url = format!("{url}/{name}");
-    let out = Command::new("curl")
-        .args(["-fsSL", "--max-time", "15", &file_url])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("failed to run `curl`: {e}"))?;
+    let out = curl(&["-fsSL", "--max-time", "15"], &file_url)?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         return Err(if err.is_empty() {
@@ -1578,9 +1599,9 @@ fn fetch_site_file(url: &str, name: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// The Lean versions leap has releases for, from the release site; the active one's tag is the latest release.
+/// The Lean versions leap has releases for, from `release/versions.txt`; the active one's tag is the latest release.
 fn fetch_versions(url: &str) -> Result<Vec<SiteLine>, String> {
-    let lines = parse_versions(&fetch_site_file(url, "versions.txt")?)?;
+    let lines = parse_versions(&fetch_site_file(url, "release/versions.txt")?)?;
     if let Some(active) = lines.iter().find(|l| l.status == "active") {
         write_latest_check(&active.tag);
     }
@@ -1616,28 +1637,16 @@ fn installed_toolchains(home: &Path) -> Vec<(String, Vec<String>)> {
     out
 }
 
-/// Install the release `tag` with `install.sh` (hosted on GitHub for the default release server, or beside a custom
-/// `LEAP_RELEASE_URL` in tests), which keeps download, SHA256 check, layout, `current`, the toolchain link, the front
-/// and the elan link in one place.
-const DEFAULT_INSTALL_URL: &str = "https://raw.githubusercontent.com/zksecurity/leap/main/install.sh";
-
+/// Install the release `tag` with the repository's `install.sh`, which keeps download, SHA256 check, layout,
+/// `current`, the toolchain link, the front and the elan link in one place.
 fn run_installer(url: &str, home: &Path, tag: &str) -> Result<(), String> {
     let tmp = TempDir::new("leap-update");
     let script = tmp.path().join("install.sh");
-    let install_url = if url == DEFAULT_RELEASE_URL {
-        DEFAULT_INSTALL_URL.to_string()
-    } else {
-        format!("{url}/install.sh")
-    };
-    let dl = Command::new("curl")
-        .args(["-fsSL", "--max-time", "30", "-o"])
-        .arg(&script)
-        .arg(&install_url)
-        .stdin(Stdio::null())
-        .status()
-        .map_err(|e| format!("failed to run `curl`: {e}"))?;
-    if !dl.success() {
-        return Err(format!("failed to download {install_url} ({dl})"));
+    let install_url = format!("{url}/install.sh");
+    let script_path = script.to_string_lossy();
+    let dl = curl(&["-fsSL", "--max-time", "30", "-o", &script_path], &install_url)?;
+    if !dl.status.success() {
+        return Err(format!("failed to download {install_url}: {}", String::from_utf8_lossy(&dl.stderr).trim()));
     }
     let status = Command::new("sh")
         .arg(&script)
@@ -1896,7 +1905,7 @@ fn run_self_update(args: &[String], leading: &CliOptions) -> i32 {
     for (lean, tags) in &installed {
         if !site.iter().any(|l| l.lean == *lean) {
             let tag = tags.last().expect("installed_toolchains lists Lean versions with releases");
-            println!("Lean {lean}: leap {tag} (the release site has no releases for Lean {lean}).");
+            println!("Lean {lean}: leap {tag} (no releases are published for Lean {lean}).");
         }
     }
     let targets = site.iter().filter(|l| l.status == "active" || newest_installed(&l.lean).is_some());
@@ -1975,13 +1984,13 @@ fn maybe_hint_update(as_lake: bool, quiet: bool, offline: bool) {
     if needs_refresh {
         let Some(parent) = path.parent() else { return };
         let _ = std::fs::create_dir_all(parent);
-        let url = format!("{}/latest", release_url());
+        let url = format!("{}/release/versions.txt", release_url());
         let tmp = path.with_extension(format!("json.bg.{}", std::process::id()));
         // Detached best-effort refresh: never blocks the current command.
         let _ = Command::new("sh")
             .args([
                 "-c",
-                "tag=$(curl -fsSL --max-time 3 \"$1\" 2>/dev/null | tr -d '\\r\\n') && case \"$tag\" in v[0-9]*|[0-9]*.*-[0-9]*.*) printf '{\"checked_at\":%s,\"latest\":\"%s\"}\\n' \"$(date +%s)\" \"$tag\" > \"$2\" && mv -f \"$2\" \"$3\" ;; esac",
+                "tag=$({ [ -z \"$LEAP_GITHUB_TOKEN\" ] || printf 'Authorization: Bearer %s\\n' \"$LEAP_GITHUB_TOKEN\"; } | curl -fsSL --max-time 3 -H @- \"$1\" 2>/dev/null | awk '$3 == \"active\" {print $2}') && case \"$tag\" in v[0-9]*|[0-9]*.*-[0-9]*.*) printf '{\"checked_at\":%s,\"latest\":\"%s\"}\\n' \"$(date +%s)\" \"$tag\" > \"$2\" && mv -f \"$2\" \"$3\" ;; esac",
                 "sh",
             ])
             .arg(&url)
@@ -7131,7 +7140,107 @@ pub fn bundle_programs_command(args: &[String]) -> i32 {
                 .unwrap_or_else(|e| fail(&format!("{}: {e}", fe_path.display())));
         }
     }
+    bundle_toolchain_startup_snapshots(&base, &out);
     0
+}
+
+/// Recursively copy directory `src` into `dst`, skipping lock/temporary files and `module-visibility.bin`
+/// (which hashes `dev`/`ino` and is rebuilt cheaply per install).
+fn copy_bundled_dir(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap_or_else(|e| fail(&format!("{}: {e}", dst.display())));
+    for entry in std::fs::read_dir(src).unwrap_or_else(|e| fail(&format!("{}: {e}", src.display()))) {
+        let entry = entry.unwrap_or_else(|e| fail(&format!("{}: {e}", src.display())));
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue };
+        if name_str.starts_with('.') || name_str.ends_with(".lease") || name_str.ends_with(".build")
+            || name_str.ends_with(".tmp") || name_str == "module-visibility.bin"
+        {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+        if from.is_dir() {
+            copy_bundled_dir(&from, &to);
+        } else if from.is_file() {
+            std::fs::copy(&from, &to).unwrap_or_else(|e| fail(&format!("{}: {e}", to.display())));
+        }
+    }
+}
+
+/// Pre-build the toolchain's startup snapshot (`deps_snapshot`, `kernel.image`, and `startup/` indices)
+/// into `out/snapshots` and `out/startup` at release-build time so first-run builds and `LakeOptions`
+/// fallback runs on a fresh `HOME` map them directly without replaying Lean core.
+fn bundle_toolchain_startup_snapshots(base: &Path, out: &Path) {
+    let temp = TempDir::new("leap-bundle-snap");
+    let work = temp.path();
+    let fake_home = work.join("home");
+    std::fs::create_dir_all(&fake_home).expect("create temp home");
+    let seed_file = work.join("StartupSeed.lean");
+    std::fs::write(&seed_file, "import Init
+").expect("write startup seed");
+    let imp = |m: &str, meta: bool| serde_json::json!({"module": m, "importAll": false, "isExported": true, "isMeta": meta});
+    let plan = serde_json::json!({
+        "targets": [],
+        "env": [],
+        "natives": [],
+        "modules": [{
+            "name": "Leap.StartupSeed",
+            "file": seed_file,
+            "package": null,
+            "module": false,
+            "imports": [imp("Init", false), imp("Init", true)],
+            "settings": [],
+            "precompile": false
+        }]
+    });
+    let plan_path = work.join("plan.json");
+    std::fs::write(&plan_path, plan.to_string()).expect("write startup seed plan");
+    let build_out = work.join("build");
+    let mut build = Command::new(std::env::current_exe().expect("this executable"));
+    own_build(&mut build);
+    build
+        .arg("build")
+        .arg("--plan")
+        .arg(&plan_path)
+        .arg(base)
+        .arg(&build_out)
+        .arg("--startup-only")
+        .arg("Leap.StartupSeed")
+        .env("HOME", &fake_home)
+        .env("LEAP_TOOLCHAIN", base)
+        .env_remove("LEAP_BUILD_CACHE")
+        .env_remove("LEAP_LEAN_PATH");
+    let log_path = work.join("startup.log");
+    let log_file = std::fs::File::create(&log_path).unwrap_or_else(|e| fail(&format!("{}: {e}", log_path.display())));
+    let status = build
+        .stdin(Stdio::null())
+        .stdout(log_file.try_clone().expect("startup log"))
+        .stderr(log_file)
+        .env("LEAP_BUILD_LANES", "1")
+        .status()
+        .expect("run startup-only snapshot build");
+    if !status.success() {
+        fail_with_log(&format!("bundle-programs: startup snapshot build ended with {status}"), &log_path);
+    }
+    let snap_src = fake_home.join(".cache/leap/snapshots");
+    if snap_src.is_dir() {
+        let snap_dst = out.join("snapshots");
+        for entry in std::fs::read_dir(&snap_src).unwrap_or_else(|e| fail(&format!("{}: {e}", snap_src.display()))) {
+            let entry = entry.unwrap_or_else(|e| fail(&format!("{}: {e}", snap_src.display())));
+            let from = entry.path();
+            let name = entry.file_name();
+            if let Some(key) = name.to_str()
+                && from.is_dir()
+                && crate::build::cache::snapshot_complete(&from, key)
+            {
+                copy_bundled_dir(&from, &snap_dst.join(key));
+            }
+        }
+    }
+    let startup_src = fake_home.join(".cache/leap/startup");
+    if startup_src.is_dir() {
+        copy_bundled_dir(&startup_src, &out.join("startup"));
+    }
 }
 
 /// The source of stock's elaboration-data exporter (bench/term-elab/TermElab.lean), whose `meta` mode writes what each

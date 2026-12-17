@@ -1629,7 +1629,8 @@ pub(crate) fn deps_snapshot_with_progress(
 ) -> super::cache::Lease {
     let mut phase = crate::instr::raw();
     let key = super::cache::dependency_set(&set.key());
-    let mut lease = super::cache::Lease::acquire(source, &key);
+    let mut lease = super::cache::Lease::try_acquire_bundled(&key)
+        .unwrap_or_else(|| super::cache::Lease::acquire(source, &key));
     startup_phase("cache retention", &mut phase);
     lease.prepare_snapshot(|temp| {
         use crate::artifact::Section;
@@ -1870,14 +1871,14 @@ fn find_base_kernel_image(
                     consider(&mut best, dir.join("kernel.image"), secs, Some(lease));
                 }
             }
-            if layer_len == layers.toolchain
-                && let Some(tc) = std::env::var_os("LEAP_TOOLCHAIN")
-            {
-                let tc_dir = std::path::PathBuf::from(tc).join("snapshots").join(&layer_key);
-                if super::cache::snapshot_complete(&tc_dir, &layer_key)
-                    && let Some(secs) = read_kernel_sections(&tc_dir, placed, layer_len)
-                {
-                    consider(&mut best, tc_dir.join("kernel.image"), secs, None);
+            if layer_len == layers.toolchain {
+                for bundled_root in super::cache::bundled_snapshot_roots() {
+                    let tc_dir = bundled_root.join(&layer_key);
+                    if super::cache::snapshot_complete(&tc_dir, &layer_key)
+                        && let Some(secs) = read_kernel_sections(&tc_dir, placed, layer_len)
+                    {
+                        consider(&mut best, tc_dir.join("kernel.image"), secs, None);
+                    }
                 }
             }
         }
@@ -1952,8 +1953,13 @@ pub(super) fn try_read_dep_kernel_sections(
         .trim_start_matches(".kernelbase-")
         .to_string();
     let key = format!("{}-image-{abi}", crate::artifact::hex(&set.key()));
-    let root = super::cache::cache_root(source);
-    let (dir, _lease) = super::cache::try_lease_existing(&root, &key)?;
+    let (dir, _lease) = if let Some(lease) = super::cache::Lease::try_acquire_bundled(&key) {
+        (lease.path.clone(), None)
+    } else {
+        let root = super::cache::cache_root(source);
+        let (dir, lease) = super::cache::try_lease_existing(&root, &key)?;
+        (dir, Some(lease))
+    };
     let bytes = std::fs::read(dir.join(KERNEL_SECTIONS_FILE)).ok()?;
     let secs = decode_kernel_sections(&bytes)?;
     (secs.len() == set.modules.len()).then_some(secs)
@@ -2008,7 +2014,9 @@ fn start_prepare_dependencies(
         placed.push(crate::kernel::worker::SectionAt { path: module.path.clone(), offset: offset as u64, len: len as u64, hash });
     }
     let key = format!("{}-image-{abi}", crate::artifact::hex(&set.key()));
-    if let Some(lease) = super::cache::Lease::try_acquire_existing(source, &key) {
+    if let Some(lease) = super::cache::Lease::try_acquire_bundled(&key)
+        .or_else(|| super::cache::Lease::try_acquire_existing(source, &key))
+    {
         return KernelImagePrep::Cached(lease, placed);
     }
     let sections = artifacts.bootstrap_sections(&placed, modules);

@@ -1,5 +1,5 @@
 leap
-Copyright 2025-2026 zkSecurity
+Copyright 2026 zkSecurity
 
 leap's parser, elaborator, metaprogramming runtime, build system and language server port algorithms and behavior from Lean 4 and Lake (copyright Microsoft Corporation and the Lean contributors) and from Batteries and Mathlib (copyright their contributors), all licensed under the Apache License 2.0.
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # bench/ci/job.sh needs JOB | run JOB OUT: a pull request's CI job (bench/ci/pr.json's), in this checkout of the PR's merge
-# with main on a VM of its own (bench/remote/ci-vm.sh, which runs it as an unprivileged user with no credentials).
+# with main on a VM of its own, which runs it as an unprivileged user with no credentials.
 #   needs JOB     the job's Lean toolchain and the shared data it reads, as JSON: {"toolchain", "native": whether it
 #                 links the native library (then the host's native objects come along), "inputs": paths relative to
 #                 ~/code/leap-scratch (bench/gate/inputs.txt's), "exclude": tar patterns}. Asked again after each round
@@ -9,7 +9,7 @@
 #                 OUT/status.json: {"state": "success|failure|error", "description"}. BASE is the merge's first parent
 #                 (main).
 # The jobs:
-#   checks        the landing guards (bench/remote/landing-guards.sh BASE HEAD), then the compile check: cargo check of
+#   checks        the landing guards (bench/gate/landing-guards.sh BASE HEAD), then the compile check: cargo check of
 #                 every target, the tests included, and lean-meta's lake build
 #   core-tests    Lean core, the Lean tests and the unit tests (bench/gate/shard-core-tests.sh), judged by verdict.py
 #   projects      CompPoly's, CompStark's and Aeneas's guard modules (bench/gate/shard-projects.sh), judged by verdict.py
@@ -19,7 +19,7 @@ set -uo pipefail
 command=$1 job=$2
 scratch=$HOME/code/leap-scratch
 toolchain=$(cat leap/lean-meta/lean-toolchain)
-lmkey() { python3 -B bench/remote/leapmeta-key.py dir HEAD; }
+lmkey() { python3 -B bench/leapmeta-key.py dir HEAD; }
 
 needs() {
   local paths=() native=true exclude=()
@@ -77,7 +77,7 @@ run() {
   local status=0
   case $job in
     checks)
-      bash bench/remote/landing-guards.sh "$BASE" HEAD ||
+      bash bench/gate/landing-guards.sh "$BASE" HEAD ||
         result failure "Landing guards failed (reversions, generated calls, heartbeat accounting or unsafe budget)"
       (cd leap && cargo check -q --all-targets && cd lean-meta && lake build -q) ||
         result failure "Compilation failed (cargo check --all-targets or LeapMeta build)"

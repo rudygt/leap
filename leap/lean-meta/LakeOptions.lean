@@ -89,9 +89,16 @@ def maybeWriteFrontendOptions (frontend : OptionDecls) : IO Unit := do
       let outPath := System.FilePath.mk out
       if let some parent := outPath.parent then
         IO.FS.createDirAll parent
-      let tmp := System.FilePath.mk (out ++ ".tmp")
-      IO.FS.writeFile tmp (frontendOptionsJson frontend)
-      IO.FS.rename tmp outPath
+      let pid ← IO.Process.getPID
+      let nanos ← IO.monoNanosNow
+      let tmp := System.FilePath.mk s!"{out}.tmp.{pid}.{nanos}"
+      try
+        IO.FS.writeFile tmp (frontendOptionsJson frontend)
+        IO.FS.rename tmp outPath
+      catch e =>
+        try IO.FS.removeFile tmp catch _ => pure ()
+        if !(← outPath.pathExists) then
+          throw e
 
 /-- Print all Lean frontend option names as a sorted JSON array (`bundle-programs`). -/
 def frontendOptions : IO Unit := do

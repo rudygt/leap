@@ -583,7 +583,7 @@ impl<C: Core> Host for MetaHost<C> {
         if rt.host.console_to_process || !rt.host.has_elab() {
             return lean_rt::prims::io::write_process(rt, fd, b);
         }
-        rt.elab().print_console(&String::from_utf8_lossy(b));
+        rt.elab().print_console(fd, &String::from_utf8_lossy(b));
         Ok(())
     }
     fn retain_cell_value(rt: &mut Rt<Self>, value: Ref<'_>, previous: usize) -> lean_rt::interp::R<Obj> { env::retain_cell_value(rt, value, previous) }
@@ -1570,9 +1570,9 @@ impl RegionHeaderCache {
         if let Ok(raw) = std::fs::read(Self::cache_path()) {
             Self::decode_into(&raw, &mut entries);
         }
-        if let Some(tc) = std::env::var_os("LEAP_TOOLCHAIN") {
-            let tc_path = std::path::PathBuf::from(tc).join("startup").join("region-headers.bin");
-            if let Ok(raw) = std::fs::read(tc_path) {
+        for root in crate::build::cache::bundled_startup_roots() {
+            let bundled = root.join("region-headers.bin");
+            if let Ok(raw) = std::fs::read(bundled) {
                 Self::decode_into(&raw, &mut entries);
             }
         }
