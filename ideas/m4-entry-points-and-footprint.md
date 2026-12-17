@@ -157,10 +157,12 @@ Therefore the M4 writer/replay theorems cleanly separate two morphisms (Part II 
 
 ### 7. Premises and proof order for M4
 
-#### Explicit premises
+#### Explicit premises of the M4 design
+
+These premises describe the proposed extension of `KernelSound`. The two soundness exports take `StdLibAndImagePremises` for the library laws and kernel image. Their run predicates carry the caller and host conditions. The multi-process theorem requires matching producers in the family for successful imports and mapped loads.
 
 1. **`RootPremises (unionLeaves J plans) roots`:** for each external byte leaf `b` not produced by an earlier writer in the prefix: `ExternalBytesEq b (roots b)`, `EnvWF (roots b).E`, `CatalogueAndLedgerAtRoot b (roots b)`, and `SharedDependenciesAgree roots`. Vacuous (`True`) whenever every acquisition has an earlier writer in the prefix (including every `freeze`/`thaw`/`thaw_root` pair).
-2. **Host / FFI laws in `StdLibAndImagePremises`:**
+2. **Host and foreign interface conditions for the proposed extension**
    - immutable mapped `Backing` lifetime (bytes behind a live `flat::Image` do not mutate while any `Input` or `Arc<Frozen>` references them);
    - `Arc` immutability / reference-count semantics and atomic/mutex/cancellation/thread-local `DECLARING` operational laws;
    - atomic rename / file-I/O observation coupling in `hostObs` for `snapshot::{create, write, write_bootstrap, load, load_mapped, load_bootstrap_mapped, load_bootstrap_mapped_root}`.
@@ -169,7 +171,7 @@ Therefore the M4 writer/replay theorems cleanly separate two morphisms (Part II 
 
 #### M4 proof order
 
-1. **Extraction & `Call` extension:** extend `EndStatement/Calls.lean` and `Statement.lean` with M4 constructors (including `freeze`/`thaw`/`thaw_root`); un-opaque `ensure_quiescent`, `parse::artifact::io`, `parse::views::bootstrap`, `parse::trusted`, `snapshot::*`, `flat::*`, and packed-page/base operations.
+1. **Extraction and call coverage.** Match each operation to `Call` in `Statement/KernelAPI.lean` or `MultiProcess.Call` in `Statement/MultiProcessAPI.lean`. The latter covers `freeze` and `thaw`. Extending the claim to `thaw_root` requires a corresponding call and return type. Check the extracted bodies of `ensure_quiescent`, `parse::artifact::io`, `parse::views::bootstrap`, `parse::trusted`, `snapshot::*`, `flat::*`, and packed-page/base operations.
 2. **View-parameterized coupling (`M4InputCoupled`) & pure framing:** define `M4InputCoupled` (physical `BindingTableAt` + safe projection, `fingerprints` cache validity, `inp.root`, LIVE/scoped builtin agreement), re-prove `declare`/`flush`/root-quotient over it, and prove framing for inspections, `release_checking_memory` (`stores` only), `take_large_checking_release`, `Input::new_root`, publication refusal, and `declaration_name` / `name_native_module` / `base_modules` / `base_owner`.
 3. **Views & partial-axiom masks:** `BindingTableAt` transport under `enter_module` / `enter_root_view` (including poisoned-input handling for `enter_module`), partial-axiom masking and restoration on commit/rollback, copy/`subsumes` routing, and `WorldAgreesC` under view visibility.
 4. **`freeze` / `thaw` / `thaw_root`:** in-house proofs of `seal_shared`, `frozen_map`, `freeze_tables`, `Base::share`, and `renew_pages` cell-value preservation, and identity-linked `BaseEq` with `φ = id`.
