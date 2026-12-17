@@ -3,14 +3,10 @@
 # project (comppoly, compstark and aeneas when none is named) into OUT/PROJECT, and prints board.py's table against
 # stock's per-module baseline. Reads, from the scratch directory: the pinned projects, their environment exports
 # (verif-elab/P-env, env.sh's), stock's parser export (parse/stock/P, parse.sh's) and the baseline (baseline-run/out,
-# baseline.sh's).
+# baseline.sh's). Run it where those are, in the checkout whose elaborator it builds.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 leap=$(cd "$here/../../leap" && pwd)
-if [[ -z ${REMOTE_SHARED_GENERATION:-} ]]; then
-  cd "$here/../.."
-  exec "$HOME/code/leap-internal/bench-internal/remote/remote-run" "$here/board.sh" "$@"
-fi
 s=${SCRATCH:-$HOME/code/leap-scratch}
 mkdir -p "$1"
 out=$(cd "$1" && pwd)
@@ -22,6 +18,7 @@ projects=${*:-comppoly compstark aeneas}
 declare -A checkout=([comppoly]=$s/projects/CompPoly [compstark]=$s/projects/CompStark [aeneas]=$s/aeneas-lib/backends/lean)
 for p in $projects; do
   export LEAP_LEAN_PATH="$(cat "$s/verif-elab/$p-env/lean-path.txt"):$leap/lean-meta/.lake/build/lib/lean"
+  export LEAP_EQUIV_STOCK_VARIANTS="$here/stock_variants"
   LEAP_TOOLCHAIN=$("$here/../leap-toolchain.sh" "$leap/..")
   export LEAP_TOOLCHAIN
   "$leap/target/release/leap-elab" build "${checkout[$p]}" "$s/deps/$p" \

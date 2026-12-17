@@ -405,7 +405,7 @@ pub(in crate::elab) struct LeanMessageLog(Obj<lean::MessageLog>);
 /// The snapshot tasks Lean code logged (`Core.State.snapshotTasks`, `logSnapshotTask`), reported after the messages of
 /// the log they were logged in, in the order logged (`report_task_logs`), as stock's frontend reports them.
 #[derive(Clone)]
-pub(in crate::elab) struct LeanSnapshotTasks(Obj<Tasks>);
+pub(in crate::elab) struct LeanSnapshotTasks(pub(super) Obj<Tasks>);
 
 /// The suspended Lean caller owns the state reference for the duration of the native call.
 #[derive(Clone)]
@@ -548,6 +548,7 @@ pub(super) fn run_frame<C: Core, T>(
     run: impl FnOnce(&mut Rt<MetaHost<C>>, Obj<lean::FrameSpec>) -> RuntimeResult<Obj<lean_rt::view::IoResult<lean::FrameOut<T>>>>,
 ) -> crate::meta::R<Obj<T>> {
     let caller = rt.host.sync.suspend();
+    let floor = rt.elab().m.level_floor();
     let depth = rt.elab().m.mctx_depth();
     let result = (|| {
         let ref_stx = syntax::to_lean_owned(&mut rt.host, reference);
@@ -559,6 +560,7 @@ pub(super) fn run_frame<C: Core, T>(
         Ok(ran.check().map(|()| ran.value().to_owned()))
     })();
     rt.elab().m.set_mctx_depth(depth);
+    rt.elab().m.set_level_floor(floor);
     rt.host.sync.resume(caller);
     result.unwrap_or_else(|t| Err(crate::meta::Ex::trap(t)))
 }

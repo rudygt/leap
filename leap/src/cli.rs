@@ -160,8 +160,7 @@ fn print_lake_update_help() {
 Usage: lake update [OPTIONS] [PACKAGE...]
 
 Update the root package's dependencies (all, or the PACKAGEs and what they require) as Lake does: resolve them, fetch
-them, write lake-manifest.json and run the packages' post-update hooks. When Mathlib is among them, get leap's cache of
-the dependencies instead of the stock .olean files Mathlib's hook gets."
+them, write lake-manifest.json and run the packages' post-update hooks."
     );
 }
 
@@ -1054,16 +1053,7 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
                 fail(&format!("unexpected arguments: {}", rest.join(" ")));
             }
             let ws = workspace_at(&opts.workspace_dir().0);
-            let code = ws.update(&packages, BuildCfg::new(LogStream::Build, &opts));
-            if code != 0 { return code; }
-            // Mathlib's post-update hook gets stock's .olean files (`lake exe cache get`), which leap does not read: the
-            // update runs without it (`MATHLIB_NO_CACHE_ON_UPDATE`), and leap gets its own cache of the dependencies, as
-            // `lake exe cache get` does here. Dependencies the leap cache has no build of are built from source by the
-            // first `leap build`, which `cache_get` says: the update has succeeded either way.
-            if ws.has_package("mathlib") && std::env::var("MATHLIB_NO_CACHE_ON_UPDATE").as_deref() != Ok("1") {
-                ws.cache_get(BuildCfg::new(LogStream::Build, &opts));
-            }
-            0
+            ws.update(&packages, BuildCfg::new(LogStream::Build, &opts))
         }
         "update" | "self-update" => run_self_update(&args[i..], &opts),
         "toolchain" => run_toolchain(&args[i..], &opts),
@@ -1083,19 +1073,6 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
             };
             let rest = &args[i + 1..];
             let (workspace, _) = opts.workspace_dir();
-            if name == "cache" {
-                // Mathlib's `cache` executable fetches stock's `.olean` files, which leap does not read: its `get` is leap's.
-                let cfg = BuildCfg::new(LogStream::Build, &opts);
-                return match rest.first().map(String::as_str) {
-                    Some("get" | "get!") => {
-                        if cfg.show_info() {
-                            println!("`lake exe cache get` fetches stock Lean's .olean files; getting leap's cache of the dependencies instead");
-                        }
-                        workspace_at(&workspace).cache_get(cfg)
-                    }
-                    _ => fail("`lake exe cache` manages stock Lean's .olean files, which leap does not read: `leap cache get` gets leap's"),
-                };
-            }
             run_exe(&workspace_at(&workspace), name, rest, BuildCfg::new(LogStream::Other, &opts))
         }
         "test" | "lint" | "check-test" | "check-lint" => {
@@ -5346,8 +5323,7 @@ impl Workspace {
     }
 
     /// `lake update PACKAGE…` (all of the root's dependencies when `packages` is empty), run by Lake in the resolver
-    /// (LakeOptions' `update`) without Mathlib's post-update hook (`MATHLIB_NO_CACHE_ON_UPDATE`): the exit status, Lake's
-    /// output printed as it runs.
+    /// (LakeOptions' `update`): the exit status, Lake's output printed as it runs.
     fn update(&self, packages: &[String], cfg: BuildCfg) -> i32 {
         log_progress(cfg, "Updating the workspace's dependencies...");
         let leap = std::env::current_exe().expect("this executable");
@@ -5357,14 +5333,7 @@ impl Workspace {
         let githash = resolver_githash(&resolver);
         clear_any_transient();
         run_resolver_live(&resolver, &args, &leap, &self.dir,
-            &[("LAKE_NO_CACHE", "1".into()), ("PATH", search), ("MATHLIB_NO_CACHE_ON_UPDATE", "1".into()), ("LEAN_GITHASH", githash)])
-    }
-
-    /// Whether the workspace's manifest has a package named `name`.
-    fn has_package(&self, name: &str) -> bool {
-        let manifest = std::fs::read_to_string(self.dir.join("lake-manifest.json")).ok()
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
-        manifest.is_some_and(|m| m["packages"].as_array().is_some_and(|ps| ps.iter().any(|p| p["name"] == name)))
+            &[("LAKE_NO_CACHE", "1".into()), ("PATH", search), ("LEAN_GITHASH", githash)])
     }
 
     /// `leap cache get`: the workspace's dependency packages from the release server's cache, unless the user's cache
@@ -7109,8 +7078,15 @@ pub fn bundle_programs_command(args: &[String]) -> i32 {
         ("resolver", "LakeOptions", LAKE_OPTIONS),
         ("lsp-server", "LeapServer", LEAP_SERVER),
     ];
+    // Let the helper builds read the same snapshots a fresh installation will map.
+    bundle_toolchain_startup_snapshots(&base, &out);
+    let work = TempDir::new("leap-bundle-ranges");
+    let mut captures = Vec::new();
     for (kind, module, source) in programs {
-        let set_dir = program_set(&base, kind, module, source, std::slice::from_ref(&on));
+        let capture = work.path().join(kind);
+        let env = [on.clone(), (crate::build::startup_files::CAPTURE, capture.display().to_string())];
+        let set_dir = program_set(&base, kind, module, source, &env);
+        captures.push(capture);
         let built_set = crate::build::deps::DependencySet::load(&set_dir);
         let key = program_set_key(&base_set, module, source);
         let dest = out.join(kind).join(key);
@@ -7156,7 +7132,7 @@ pub fn bundle_programs_command(args: &[String]) -> i32 {
             bundle_prebuilt_pkg_configs(&set_dir, &base_set, &out, &on);
         }
     }
-    bundle_toolchain_startup_snapshots(&base, &out);
+    crate::build::startup_files::bundle(&base, &out, base_set.key(), &captures);
     0
 }
 
@@ -8449,9 +8425,18 @@ fn ws_imports_up_to_date(
     native_keys: &std::collections::HashMap<String, String>,
     require_natives: bool,
 ) -> bool {
+    let log_reason = |reason: &str| {
+        if std::env::var_os("LEAP_LOG_STARTUP").is_some() {
+            eprintln!("lsp setup: ws_imports_up_to_date=false ({reason})");
+        }
+    };
     if require_natives
-        && !plan.natives.iter().all(|n| verified_natives.contains(&(n.package.clone(), n.library.clone())))
+        && !plan.natives.iter().all(|n| {
+            !n.modules.iter().any(|m| visited.contains(m))
+                || verified_natives.contains(&(n.package.clone(), n.library.clone()))
+        })
     {
+        log_reason("unverified_natives");
         return false;
     }
     let ws_set_dir = ws.set();
@@ -8459,22 +8444,27 @@ fn ws_imports_up_to_date(
     let (format, manifest) = {
         let _update_guard = crate::build::deps::lock_update(&ws_set_dir, false);
         let Ok(format) = std::fs::read_to_string(ws_set_dir.join("format")) else {
+            log_reason("missing_format");
             return false;
         };
         let Ok(manifest) = std::fs::read_to_string(ws_set_dir.join("modules.txt")) else {
+            log_reason("missing_modules_txt");
             return false;
         };
         (format, manifest)
     };
     if format.trim() != crate::artifact::hex(&crate::artifact::toolchain()) {
+        log_reason("format_mismatch");
         return false;
     }
     let mut ws_entries: Vec<(&str, crate::artifact::Hash)> = Vec::new();
     for line in manifest.lines() {
         let Some((module, hex)) = line.split_once(' ') else {
+            log_reason("malformed_modules_txt");
             return false;
         };
         let Ok(hash) = crate::artifact::of_hex(hex) else {
+            log_reason("bad_hash_modules_txt");
             return false;
         };
         ws_entries.push((module, hash));
@@ -8484,7 +8474,10 @@ fn ws_imports_up_to_date(
     } else {
         match ws.dependency_set(plan, native_keys, false, false) {
             Some(packed) => packed.dir,
-            None => return false,
+            None => {
+                log_reason("no_dependency_set");
+                return false;
+            }
         }
     };
     let base_set = load_set(&base_dir);
@@ -8495,6 +8488,7 @@ fn ws_imports_up_to_date(
             .zip(&base_set.modules)
             .any(|((name, hash), b)| *name != b.header.module || *hash != b.hash)
     {
+        log_reason("base_set_mismatch");
         return false;
     }
     let ws_hashes: rustc_hash::FxHashMap<&str, crate::artifact::Hash> =
@@ -8502,9 +8496,11 @@ fn ws_imports_up_to_date(
     let store = ws_set_dir.join("artifacts");
     for m in visited {
         let Some(hash) = ws_hashes.get(m.as_str()) else {
+            log_reason("missing_visited_module");
             return false;
         };
         if !crate::artifact::path(&store, hash).is_file() {
+            log_reason("missing_artifact_file");
             return false;
         }
     }
@@ -8527,9 +8523,11 @@ fn ws_imports_up_to_date(
         let cache = crate::build::user_cache::UserCache::open();
         let settings = plan.settings();
         let Some(hits) = cached_artifacts(&cache, &base_set, &needed_own, &settings, native_keys, &ws.dir, false, false) else {
+            log_reason("user_cache_miss");
             return false;
         };
         if !hits.iter().all(|(name, entry)| ws_hashes.get(name.as_str()) == Some(&entry.artifact)) {
+            log_reason("ws_hash_mismatch");
             return false;
         }
         for (name, entry) in &hits {
@@ -8623,6 +8621,64 @@ fn ws_has_any_cached_import(
     }
     let cache = crate::build::user_cache::UserCache::open();
     has_any_cached_artifact(&cache, &base_set, &needed_own, &plan.settings(), native_keys, &ws.dir)
+}
+
+/// Check existing cached plans in `plans_dir` for `file_in_ws` without spawning the Lake resolver.
+/// Returns `(matched_plan, cached_default_plan)` so an external/unowned file can reuse an already-validated
+/// whole-workspace plan as fallback.
+#[allow(clippy::too_many_arguments)]
+fn try_cached_lsp_plan_in(
+    plans_dir: &Path,
+    resolver: &Path,
+    leap: &Path,
+    ws_dir: &Path,
+    ws_prefix: &Path,
+    file_in_ws: &Path,
+    file_spec: &str,
+    given: &[(&str, String)],
+) -> (Option<Plan>, Option<Plan>) {
+    let file_key = plan_cache::key(resolver, leap, ws_dir, ws_prefix, std::slice::from_ref(&file_spec.to_owned()));
+    if let Some(plan) = plan_cache::lookup(&plans_dir.join(&file_key), given)
+        && plan.modules.iter().any(|m| m.file == file_in_ws)
+    {
+        crate::build::lsp_env::lsp_phase("plan: cache hit (file)");
+        return (Some(plan), None);
+    }
+    let default_key = plan_cache::key(resolver, leap, ws_dir, ws_prefix, &[]);
+    let mut cached_default = None;
+    if let Some(plan) = plan_cache::lookup(&plans_dir.join(&default_key), given) {
+        if plan.modules.iter().any(|m| m.file == file_in_ws && m.by_src_owner) {
+            crate::build::lsp_env::lsp_phase("plan: cache hit (default)");
+            return (Some(plan), None);
+        }
+        cached_default = Some(plan);
+    }
+    let ctx = plan_cache::context_key(resolver, leap, ws_dir, ws_prefix);
+    if let Some(plan) = plan_cache::lookup_for_file(
+        plans_dir,
+        &ctx,
+        file_in_ws,
+        given,
+        &[file_key.as_str(), default_key.as_str()],
+    ) {
+        crate::build::lsp_env::lsp_phase("plan: cache hit (cross-target)");
+        return (Some(plan), None);
+    }
+    (None, cached_default)
+}
+
+fn try_cached_lsp_plan(ws: &Workspace, file_in_ws: &Path, file_spec: &str) -> (Option<Plan>, Option<Plan>) {
+    if !program_set_cached(&ws.base, "resolver", "LakeOptions", LAKE_OPTIONS) {
+        return (None, None);
+    }
+    let Ok(leap) = std::env::current_exe() else {
+        return (None, None);
+    };
+    let on = ("LEAP_TOOLCHAIN", ws.base.display().to_string());
+    let resolver = resolver(&ws.base, std::slice::from_ref(&on));
+    let given = resolver_given(&resolver);
+    let plans_dir = ws.state.join("plans");
+    try_cached_lsp_plan_in(&plans_dir, &resolver, &leap, &ws.dir, &ws.prefix, file_in_ws, file_spec, &given)
 }
 
 /// Resolve dependency set, module name, Lake module settings, and natives for an open LSP document,
@@ -8728,24 +8784,23 @@ pub(crate) fn resolve_lsp_document_with_progress(
         .map(|r| ws.dir.join(r))
         .unwrap_or_else(|| file_lex.clone());
     crate::build::lsp_env::lsp_phase("setup: toolchain and workspace");
-    // The open file's own closure first: the build of its imports resolved that plan, and resolving it is cheaper than
-    // the whole workspace's, which the watchdog resolves meanwhile for the reference index (`lsp_workspace_modules`).
+    // Reuse any valid cached plan containing `file_in_ws` first (exact `[file_spec]`, whole-workspace `&[]`, or
+    // cross-target `leap build TARGET`) before spawning the Lake resolver. On a cold miss, pass `file_spec` directly
+    // rather than `rel_mod` (which includes `srcDir` prefixes and fails as an unknown target).
     let file_canon = file_path.canonicalize().unwrap_or_else(|_| file_path.clone());
     let file_spec = file_in_ws.display().to_string();
-    let targeted = rel_mod
-        .as_ref()
-        .and_then(|m| try_workspace_plan_with_progress(&ws, std::slice::from_ref(m), on_progress).ok())
-        .filter(|p| p.modules.iter().any(|m| m.file == file_in_ws))
-        .or_else(|| {
-            (file_in_ws.starts_with(&ws.dir) && file_in_ws.is_file())
-                .then(|| {
-                    try_workspace_plan_with_progress(&ws, std::slice::from_ref(&file_spec), on_progress)
-                        .ok()
-                        .filter(|p| p.modules.iter().any(|m| m.file == file_in_ws))
-                })
-                .flatten()
-        });
-    let plan = match targeted.map(Ok).unwrap_or_else(|| try_workspace_plan_with_progress(&ws, &[], on_progress)) {
+    let (cached_match, cached_default) = try_cached_lsp_plan(&ws, &file_in_ws, &file_spec);
+    let plan = if let Some(p) = cached_match {
+        Ok(p)
+    } else if file_in_ws.starts_with(&ws.dir) && file_in_ws.is_file() {
+        match try_workspace_plan_with_progress(&ws, std::slice::from_ref(&file_spec), on_progress) {
+            Ok(p) if p.modules.iter().any(|m| m.file == file_in_ws) => Ok(p),
+            _ => cached_default.map(Ok).unwrap_or_else(|| try_workspace_plan_with_progress(&ws, &[], on_progress)),
+        }
+    } else {
+        cached_default.map(Ok).unwrap_or_else(|| try_workspace_plan_with_progress(&ws, &[], on_progress))
+    };
+    let plan = match plan {
         Ok(p) => p,
         Err(err) => {
             return LspWorkspaceSetup {
@@ -8833,11 +8888,13 @@ pub(crate) fn resolve_lsp_document_with_progress(
     let never = matches!(build_mode, crate::lsp::protocol::DependencyBuildMode::Never);
     let (mut native_rows, mut verified_natives) = ws.available_natives(&plan);
     let mut native_keys = plan.native_fingerprints(&native_rows, &verified_natives);
+    crate::build::lsp_env::lsp_phase("setup: available_natives");
     let mut ran_dep_build = false;
     let set_dir = if needed_ws_imports.is_empty() {
         base_toolchain
     } else {
         let up_to_date = ws_imports_up_to_date(&ws, &plan, &visited, &verified_natives, &native_keys, !never);
+        crate::build::lsp_env::lsp_phase("setup: ws_imports_up_to_date");
         if !up_to_date {
             let run_olean_only = never
                 && (ws.has_lake_build() || ws_has_any_cached_import(&ws, &plan, &visited, &native_keys));
@@ -10671,6 +10728,103 @@ package dep
         assert_eq!(plan.natives.len(), 1, "unrelated native library must be dropped");
         assert_eq!(plan.natives[0].library, "UsedNatLib");
         assert_eq!(plan.natives[0].modules, vec!["UsedNat"]);
+    }
+
+    #[test]
+    fn try_cached_lsp_plan_reuses_srcdir_cross_target_and_default_plans() {
+        let root = std::env::temp_dir().join(format!("leap-lsp-plan-cache-{}", super::unique_suffix()));
+        let _ = std::fs::remove_dir_all(&root);
+        let plans_dir = root.join("plans");
+        let ws_dir = root.join("ws");
+        let layered_file = ws_dir.join("layered/Layered/Foo.lean");
+        let unowned_file = ws_dir.join("Scratch.lean");
+        std::fs::create_dir_all(layered_file.parent().unwrap()).unwrap();
+        std::fs::write(&layered_file, "import Init
+").unwrap();
+        std::fs::write(&unowned_file, "import Init
+").unwrap();
+
+        let resolver = root.join("resolver");
+        let leap = root.join("leap-elab");
+        let prefix = root.join("toolchain");
+        let ctx = crate::build::plan_cache::context_key(&resolver, &leap, &ws_dir, &prefix);
+
+        let mk_plan = |by_src_owner: bool| super::Plan {
+            root: Some("app".into()),
+            targets: vec![crate::build::plan::Target {
+                target: "Layered.Foo".into(),
+                modules: vec!["Layered.Foo".into()],
+                exe: None,
+            }],
+            modules: vec![crate::build::plan::Module {
+                name: "Layered.Foo".into(),
+                file: layered_file.clone(),
+                package: Some("app".into()),
+                module: false,
+                imports: Vec::new(),
+                settings: serde_json::value::RawValue::from_string("[]".into()).unwrap(),
+                precompile: false,
+                warnings: Vec::new(),
+                olean: None,
+                lean_args: Vec::new(),
+                weak_lean_args: Vec::new(),
+                server_options: None,
+                skip_stock_olean: false,
+                cli_defines: Vec::new(),
+                raw_lean: false,
+                by_src_owner,
+            }],
+            env: Vec::new(),
+            natives: Vec::new(),
+            leap_only: false,
+            olean_only: false,
+            custom_targets: Vec::new(),
+            native_files: None,
+            root_lean_options: None,
+            root_lean_args: Vec::new(),
+            more_global_server_args: Vec::new(),
+            root_server_options: None,
+        };
+
+        let mut obs = lean_rt::prims::io::Observed::default();
+        obs.read.insert(layered_file.clone());
+        let target_key = crate::build::plan_cache::key(
+            &resolver, &leap, &ws_dir, &prefix, &[String::from("Layered.Foo")],
+        );
+        let plan_non_owner = serde_json::to_vec(&mk_plan(false)).unwrap();
+        assert!(crate::build::plan_cache::store_bytes_in_context(
+            &plans_dir.join(&target_key), Some(&ctx), &plan_non_owner, &[layered_file.clone()], &obs, &[],
+        ));
+        let spec = layered_file.display().to_string();
+        // Non-owner plan must not match cross-target lookup.
+        let (matched, def) = super::try_cached_lsp_plan_in(
+            &plans_dir, &resolver, &leap, &ws_dir, &prefix, &layered_file, &spec, &[],
+        );
+        assert!(matched.is_none() && def.is_none());
+
+        // Cross-target `leap build Layered.Foo` plan with `by_src_owner = true` hits for `layered/Layered/Foo.lean`.
+        let plan_owner = serde_json::to_vec(&mk_plan(true)).unwrap();
+        assert!(crate::build::plan_cache::store_bytes_in_context(
+            &plans_dir.join(&target_key), Some(&ctx), &plan_owner, &[layered_file.clone()], &obs, &[],
+        ));
+        let (matched, _) = super::try_cached_lsp_plan_in(
+            &plans_dir, &resolver, &leap, &ws_dir, &prefix, &layered_file, &spec, &[],
+        );
+        assert_eq!(matched.expect("cross-target srcDir cache hit").modules[0].name, "Layered.Foo");
+
+        // Unowned file returns cached default plan as fallback without matching as owned.
+        let default_key = crate::build::plan_cache::key(&resolver, &leap, &ws_dir, &prefix, &[]);
+        assert!(crate::build::plan_cache::store_bytes_in_context(
+            &plans_dir.join(&default_key), Some(&ctx), &plan_owner, &[layered_file.clone()], &obs, &[],
+        ));
+        let unowned_spec = unowned_file.display().to_string();
+        let (matched, def) = super::try_cached_lsp_plan_in(
+            &plans_dir, &resolver, &leap, &ws_dir, &prefix, &unowned_file, &unowned_spec, &[],
+        );
+        assert!(matched.is_none());
+        assert!(def.is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

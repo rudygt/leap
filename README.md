@@ -10,7 +10,7 @@ Install Leap:
 curl -fsSL https://raw.githubusercontent.com/zksecurity/leap/main/install.sh | sh
 ```
 
-Then run `leap` with the same commands as `lake` in any Lean project (for example `leap build`) and expect it to just work.
+Then run `leap` with the same commands as `lake` in any Lean project (for example `leap build`) and expect it to just work. For Mathlib projects, run `leap cache get` to fetch Leap's prebuilt dependency cache (`lake exe cache get` fetches stock `.olean` files).
 
 For the full CLI reference, flags, toolchains, caches, editor setup, platform details, and troubleshooting, see [`.agents/skills/leap/SKILL.md`](.agents/skills/leap/SKILL.md).
 
@@ -33,6 +33,8 @@ Full Mathlib from-source build (Lean 4.36.0, Mathlib v4.36.0, 8 cores on an AMD 
 | Mathlib from source (root workspace) | Peak memory (anon / PSS) | 3.55 / 5.20 GiB | 3.31 / 4.51 GiB | 0.93× / 0.87× |
 | Mathlib from source (project dependency) | Wall time | 46m 55s | 20m 20s | 2.31× faster |
 | Mathlib from source (project dependency) | Peak memory (anon / PSS) | 3.26 / 7.35 GiB | 3.28 / 4.57 GiB | 1.01× / 0.62× |
+
+See the [project build comparison](bench/projects/README.md) for pinned revisions, diagnostic compatibility, build times and peak memory across Lean projects.
 
 ## Layout
 

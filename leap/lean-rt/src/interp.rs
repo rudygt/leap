@@ -613,41 +613,17 @@ enum ImportedStorage<H: Host> {
         src: crate::load::MappedRows,
         registered: FxHashMap<u32, (Kind<H>, bool)>,
         chunks: Box<[std::sync::OnceLock<Box<[Fun<H>]>>]>,
-        /// Sparse per-chunk native pointers for unmaterialized imported functions so
-        /// `load_native` neither materializes toolchain `Fun<H>` chunks nor allocates a dense
-        /// table across uncompiled dependency functions.
-        native: Box<[Option<Box<[Option<crate::native::NativeFn>; FN_CHUNK]>>]>,
-        /// Bitset of imported functions whose native code takes parameters (`params == true`).
-        native_params: Vec<u64>,
     },
-}
-
-#[inline(always)]
-fn mapped_native_get(
-    native: &[Option<Box<[Option<crate::native::NativeFn>; FN_CHUNK]>>],
-    id: usize,
-) -> Option<crate::native::NativeFn> {
-    native.get(id / FN_CHUNK)?.as_deref()?[id % FN_CHUNK]
 }
 
 fn decode_mapped_chunk<H: Host>(
     src: &crate::load::MappedRows,
     registered: &FxHashMap<u32, (Kind<H>, bool)>,
-    native: &[Option<Box<[Option<crate::native::NativeFn>; FN_CHUNK]>>],
     chunk_idx: usize,
 ) -> Box<[Fun<H>]> {
     let start = chunk_idx * FN_CHUNK;
     let end = (start + FN_CHUNK).min(src.len());
-    let native_chunk = native.get(chunk_idx).and_then(|c| c.as_deref());
-    (start..end)
-        .map(|id| {
-            let mut fun = src.decode_fun(id, registered);
-            if let Some(n) = native_chunk.and_then(|c| c[id - start]) {
-                fun.native = Some(n);
-            }
-            fun
-        })
-        .collect()
+    (start..end).map(|id| src.decode_fun(id, registered)).collect()
 }
 
 struct ImportedFunctions<H: Host> {
@@ -678,9 +654,9 @@ impl<H: Host> ImportedFunctions<H> {
     fn get(&self, id: usize) -> &Fun<H> {
         match &self.storage {
             ImportedStorage::Eager(fns) => &fns[id],
-            ImportedStorage::Mapped { src, registered, chunks, native, .. } => {
+            ImportedStorage::Mapped { src, registered, chunks } => {
                 let chunk_idx = id / FN_CHUNK;
-                let chunk = chunks[chunk_idx].get_or_init(|| decode_mapped_chunk(src, registered, native, chunk_idx));
+                let chunk = chunks[chunk_idx].get_or_init(|| decode_mapped_chunk(src, registered, chunk_idx));
                 &chunk[id % FN_CHUNK]
             }
         }
@@ -690,10 +666,10 @@ impl<H: Host> ImportedFunctions<H> {
     fn get_mut(&mut self, id: usize) -> &mut Fun<H> {
         match &mut self.storage {
             ImportedStorage::Eager(fns) => &mut fns[id],
-            ImportedStorage::Mapped { src, registered, chunks, native, .. } => {
+            ImportedStorage::Mapped { src, registered, chunks } => {
                 let chunk_idx = id / FN_CHUNK;
                 if chunks[chunk_idx].get().is_none() {
-                    let _ = chunks[chunk_idx].set(decode_mapped_chunk(src, registered, native, chunk_idx));
+                    let _ = chunks[chunk_idx].set(decode_mapped_chunk(src, registered, chunk_idx));
                 }
                 &mut chunks[chunk_idx].get_mut().expect("decoded imported chunk")[id % FN_CHUNK]
             }
@@ -728,51 +704,10 @@ impl<H: Host> ImportedFunctions<H> {
     fn quick_native(&self, id: usize) -> Option<crate::native::NativeFn> {
         match &self.storage {
             ImportedStorage::Eager(fns) => fns[id].native,
-            ImportedStorage::Mapped { chunks, native, .. } => {
-                if let Some(chunk) = chunks[id / FN_CHUNK].get() {
-                    chunk[id % FN_CHUNK].native
-                } else {
-                    mapped_native_get(native, id)
-                }
+            ImportedStorage::Mapped { chunks, .. } => {
+                chunks[id / FN_CHUNK].get().and_then(|c| c[id % FN_CHUNK].native)
             }
         }
-    }
-
-    #[inline(always)]
-    fn quick_native_with_params(&self, id: usize) -> Option<crate::native::NativeFn> {
-        match &self.storage {
-            ImportedStorage::Eager(_) => None,
-            ImportedStorage::Mapped { chunks, native, native_params, .. } => {
-                if (native_params.get(id >> 6).copied().unwrap_or(0) & (1u64 << (id & 63))) == 0 {
-                    return None;
-                }
-                if let Some(chunk) = chunks[id / FN_CHUNK].get() {
-                    chunk[id % FN_CHUNK].native
-                } else {
-                    mapped_native_get(native, id)
-                }
-            }
-        }
-    }
-
-    fn set_native_lazy(&mut self, id: usize, n: crate::native::NativeFn, params: bool) -> bool {
-        let ImportedStorage::Mapped { chunks, native, native_params, .. } = &mut self.storage else {
-            return false;
-        };
-        if let Some(chunk) = chunks[id / FN_CHUNK].get_mut() {
-            chunk[id % FN_CHUNK].native = Some(n);
-        } else {
-            let slot = native[id / FN_CHUNK].get_or_insert_with(|| Box::new([None; FN_CHUNK]));
-            slot[id % FN_CHUNK] = Some(n);
-        }
-        if params {
-            let word = id >> 6;
-            if native_params.len() <= word {
-                native_params.resize(word + 1, 0);
-            }
-            native_params[word] |= 1u64 << (id & 63);
-        }
-        true
     }
 }
 
@@ -856,8 +791,6 @@ impl<H: Host> Functions<H> {
                 src,
                 registered,
                 chunks,
-                native: vec![None; nchunks].into_boxed_slice(),
-                native_params: Vec::new(),
             },
             shared_heads: Vec::new(),
         });
@@ -916,15 +849,6 @@ impl<H: Host> Functions<H> {
         }
     }
 
-    #[inline(always)]
-    pub(crate) fn quick_native_with_params(&self, id: usize) -> Option<crate::native::NativeFn> {
-        if id < self.imported.len() && !self.is_changed(id) {
-            self.imported.quick_native_with_params(id)
-        } else {
-            None
-        }
-    }
-
     /// Candidate primitive IDs when the imported table is `Mapped`, avoiding scanning untouched chunks.
     fn mapped_primitive_candidates(&self) -> Option<Vec<u32>> {
         let ImportedStorage::Mapped { registered, .. } = &self.imported.storage else { return None };
@@ -946,19 +870,6 @@ impl<H: Host> Functions<H> {
     #[inline(always)]
     fn is_changed(&self, id: usize) -> bool {
         !self.changed.is_empty() && (self.changed_bits[id >> 6] & (1u64 << (id & 63))) != 0
-    }
-
-    /// Give function `id` native code `n`. An imported function of a directory no other runtime shares yet takes it in
-    /// the directory itself: loading a library's code then changes no function, and its processes' forks share one
-    /// dense array instead of a copy of each function. A shared directory's function takes it as a change of this
-    /// runtime's.
-    fn set_native_lazy(&mut self, id: usize, n: crate::native::NativeFn, params: bool) -> bool {
-        if id < self.imported_len() && !self.is_changed(id)
-            && let Some(imported) = std::sync::Arc::get_mut(&mut self.imported)
-        {
-            return imported.set_native_lazy(id, n, params);
-        }
-        false
     }
 
     fn set_native(&mut self, id: usize, n: crate::native::NativeFn) {
@@ -1392,10 +1303,36 @@ pub struct Rt<H: Host> {
     pub(crate) file_name_ptr: usize,
     /// Whether Lean code inspected the content, length, hash, or equality of the current module's `fileName`.
     pub(crate) file_name_observed: bool,
+    /// Whether `ST.Ref` undo tracking is active for a perturbed-prefix non-interference probe.
+    pub(crate) ref_undo_active: bool,
+    /// Optional `[min, max)` cell-context range identifying `ST.Ref`s allocated inside the active
+    /// probe scope (including natively allocated cells via `Form::RefMk`), which are local state
+    /// and excluded from pre-existing `ST.Ref` undo tracking.
+    pub(crate) ref_undo_local_context: Option<(usize, usize)>,
+    /// Pre-existing `ST.Ref` snapshots and newly-created ref/promise addresses for the active probe scope.
+    pub(crate) ref_undo: Option<RefUndoLog>,
+}
+
+/// Undo log of pre-existing `ST.Ref` mutations during a single non-interference probe scope.
+#[derive(Default)]
+pub struct RefUndoLog {
+    /// Addresses of `ST.Ref` / `IO.Promise` cells allocated inside the scope (excluded as local state).
+    pub created: rustc_hash::FxHashSet<usize>,
+    /// Pre-mutation `(ref_obj, original_value)` for each pre-existing `ST.Ref` modified in the scope.
+    pub originals: rustc_hash::FxHashMap<usize, (Obj, Obj)>,
+    /// True if a non-undoable side effect occurred (e.g. resolving a pre-existing `IO.Promise`).
+    pub non_undoable: bool,
 }
 
 thread_local! {
     static FILE_NAME_CAPI: std::cell::Cell<(usize, bool)> = const { std::cell::Cell::new((0, false)) };
+    static REF_UNDO_WATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether `ST.Ref` undo tracking is currently armed on this thread (disables the `Bi::RefTake` fast path).
+#[inline(always)]
+pub(crate) fn ref_undo_watching() -> bool {
+    REF_UNDO_WATCH.with(|c| c.get())
 }
 
 /// Record C-ABI string operations touching the active module's `fileName` object.
@@ -1411,7 +1348,7 @@ pub(crate) fn observe_str_capi(addr: usize) {
 
 impl<H: Host> Rt<H> {
     pub fn new(host: H) -> Self {
-        Rt { registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: Entries::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, fallback_native: FxHashMap::default(), prepared: None, taken: Default::default(), learning: None, directory_key: None, file_name_ptr: 0, file_name_observed: false }
+        Rt { registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: Entries::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, fallback_native: FxHashMap::default(), prepared: None, taken: Default::default(), learning: None, directory_key: None, file_name_ptr: 0, file_name_observed: false, ref_undo_active: false, ref_undo_local_context: None, ref_undo: None }
     }
 
     /// Track observations of the current module's `fileName` string object at `addr`.
@@ -1463,6 +1400,84 @@ impl<H: Host> Rt<H> {
         }
     }
 
+    /// Begin recording pre-existing `ST.Ref` mutations and `IO.Promise` resolutions for rollback and
+    /// non-interference comparison. When `local_context` is `Some((min, max))`, non-persistent,
+    /// non-shared `ST.Ref`s whose `cell_context()` lies in `[min, max)` were allocated inside this
+    /// scope (including inline native `Form::RefMk` allocations) and are excluded as local state.
+    pub fn begin_ref_undo(&mut self, local_context: Option<(usize, usize)>) {
+        self.ref_undo_active = true;
+        self.ref_undo_local_context = local_context;
+        self.ref_undo = None;
+        REF_UNDO_WATCH.with(|c| c.set(true));
+    }
+
+    /// End `ST.Ref` mutation recording and return the collected undo log.
+    pub fn end_ref_undo(&mut self) -> RefUndoLog {
+        self.ref_undo_active = false;
+        self.ref_undo_local_context = None;
+        REF_UNDO_WATCH.with(|c| c.set(false));
+        self.ref_undo.take().unwrap_or_default()
+    }
+
+    /// Record a freshly allocated `ST.Ref` or `IO.Promise` inside the active undo scope.
+    #[inline(always)]
+    pub(crate) fn note_ref_created(&mut self, addr: usize) {
+        if self.ref_undo_active {
+            self.ref_undo.get_or_insert_with(RefUndoLog::default).created.insert(addr);
+        }
+    }
+
+    /// Record the pre-mutation value of `reference` if it is a pre-existing `ST.Ref` in the active undo scope.
+    #[inline(always)]
+    pub(crate) fn note_ref_before_write(&mut self, reference: Ref<'_>) {
+        if !self.ref_undo_active {
+            return;
+        }
+        if let Some((min_ctx, max_ctx)) = self.ref_undo_local_context {
+            let ctx = reference.cell_context();
+            if !reference.is_persistent() && !reference.is_shared_cell() && ctx >= min_ctx && ctx < max_ctx {
+                return;
+            }
+        }
+        let log = self.ref_undo.get_or_insert_with(RefUndoLog::default);
+        let addr = reference.addr();
+        if log.created.contains(&addr) || log.originals.contains_key(&addr) {
+            return;
+        }
+        if reference.cell_value_addr() == 0 {
+            log.non_undoable = true;
+        } else {
+            log.originals.insert(addr, (reference.to_owned(), reference.read_ref_cell(false)));
+        }
+    }
+
+    /// Record that a pre-existing `IO.Promise` was resolved inside the active undo scope.
+    #[inline(always)]
+    pub(crate) fn note_promise_resolve(&mut self, promise: Ref<'_>) {
+        if !self.ref_undo_active {
+            return;
+        }
+        if let Some((min_ctx, max_ctx)) = self.ref_undo_local_context {
+            let ctx = promise.cell_context();
+            if !promise.is_persistent() && !promise.is_shared_cell() && ctx >= min_ctx && ctx < max_ctx {
+                return;
+            }
+        }
+        let log = self.ref_undo.get_or_insert_with(RefUndoLog::default);
+        if !log.created.contains(&promise.addr()) {
+            log.non_undoable = true;
+        }
+    }
+
+    /// Restore every pre-existing `ST.Ref` recorded in `log` to its pre-scope value.
+    pub fn rollback_ref_undo(&mut self, log: &RefUndoLog) -> R<()> {
+        debug_assert!(!self.ref_undo_active, "rollback_ref_undo expects ref_undo inactive");
+        for (ref_obj, orig_val) in log.originals.values() {
+            let _ = crate::prims::sys::swap_ref(self, ref_obj.borrow(), orig_val.clone())?;
+        }
+        Ok(())
+    }
+
     /// Replace the temporary cold-load name hash map with a compact imported `FunctionIndex` and trim slack.
     pub(crate) fn compact_imported_index(&mut self) {
         self.imported_names = crate::load::FunctionIndex::new_prefix(&self.fns, self.fns.imported_len());
@@ -1472,6 +1487,9 @@ impl<H: Host> Rt<H> {
 
     /// Share the immutable import directory with a runtime loaded from the same images.
     pub fn shared_functions(&self) -> SharedFunctions<H> { self.fns.share_imported() }
+
+    /// Seal the functions added so far as the immutable imported directory.
+    pub fn finish_imports(&mut self) { self.fns.finish_imports(); }
 
     /// The imported functions have the same IDs in every runtime using this directory.
     pub fn imported_function_count(&self) -> usize { self.fns.imported_len() }
@@ -1850,25 +1868,25 @@ impl<H: Host> Rt<H> {
             crate::views::IrDeclView::Extern(x) => x.f(),
         };
         let id = self.fun_id_of(name);
+        let had_native = self.fns.quick_native(id as usize).is_some()
+            || self.entry_native(id).is_some()
+            || self.has_image_native(id);
         let f = &mut self.fns[id as usize];
         f.head = None;
         f.code = None;
-        let native = f.native.take().is_some();
+        f.native = None;
         self.fallback_native.remove(&id);
         self.entry.set_slow(id as usize);
         self.inline_bodies.remove(&id);
         self.primitive_builtins.borrow_mut().remove(&id);
         self.add_ir_decl(d);
         self.refuse_signature_errors();
-        if native { self.link_native(); }
+        if had_native { self.link_native(); }
     }
 
     /// Run `f` from native code `n` (compiled from its declaration), which takes parameters or not.
     pub(crate) fn set_native(&mut self, f: u32, n: crate::native::NativeFn, params: bool) {
         let id = f as usize;
-        if self.fns.quick_is_pure_ir(id) == Some(true) && self.fns.set_native_lazy(id, n, params) {
-            return;
-        }
         let fun = &self.fns[id];
         // A function the host replaces is reached through its replacement, never its compiled body.
         assert!(matches!(fun.kind, Kind::Ir) && !fun.host, "native code for {}, which the host replaces", fun.name().to_string());
@@ -1876,6 +1894,19 @@ impl<H: Host> Rt<H> {
         if params {
             self.entry[id] = Entry::Native(n);
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn entry_native(&self, f: u32) -> Option<crate::native::NativeFn> {
+        match self.entry.get(f as usize) {
+            Some(&Entry::Native(n)) => Some(n),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn cache_entry_native(&mut self, f: u32, n: crate::native::NativeFn) {
+        self.entry[f as usize] = Entry::Native(n);
     }
 
     /// Record compiled native code `n` for `f`'s original Lean IR when `f` is replaced by a host override
@@ -1921,13 +1952,18 @@ impl<H: Host> Rt<H> {
 
     /// The native function of `f` if its entry dispatches directly to native code.
     #[inline(always)]
-    pub(crate) fn native_entry(&self, f: u32) -> Option<crate::native::NativeFn> {
-        #[cfg(not(feature = "rc-check"))]
-        {
-            if let Some(&Entry::Native(n)) = self.entry.get(f as usize) {
-                return Some(n);
-            }
-            if let Some(n) = self.fns.quick_native_with_params(f as usize) {
+    #[cfg(not(feature = "rc-check"))]
+    pub(crate) fn native_entry(&mut self, f: u32) -> Option<crate::native::NativeFn> {
+        if let Some(&Entry::Native(n)) = self.entry.get(f as usize) {
+            return Some(n);
+        }
+        if matches!(self.entry.get(f as usize), Some(Entry::Slow)) {
+            let is_ir = self.fns.quick_is_pure_ir(f as usize).unwrap_or_else(|| {
+                let fun = &self.fns[f as usize];
+                matches!(fun.kind, Kind::Ir) && !fun.host
+            });
+            if is_ir && let Some((n, true)) = self.resolve_image_native(f) {
+                self.entry[f as usize] = Entry::Native(n);
                 return Some(n);
             }
         }
@@ -2192,7 +2228,7 @@ impl<H: Host> Rt<H> {
         let c: &'static Prog = Box::leak(Box::new(self.code(f)));
         self.fns.set_code(f as usize, c);
         let fun = &self.fns[f as usize];
-        if matches!(fun.kind, Kind::Ir) && c.np > 0 && fun.native.is_none() {
+        if matches!(fun.kind, Kind::Ir) && c.np > 0 && fun.native.is_none() && !self.has_image_native(f) {
             self.entry[f as usize] = Entry::Ir(c);
         }
         self.learn_code(f);
@@ -2356,7 +2392,7 @@ impl<H: Host> Rt<H> {
     fn inline_body_of(&mut self, g: u32) -> Option<Code> {
         let fun = &self.fns[g as usize];
         // A callee with native code runs faster called than interpreted inline.
-        if !matches!(fun.kind, Kind::Ir) || core_builtin(fun.name()).is_some() || fun.native.is_some() {
+        if !matches!(fun.kind, Kind::Ir) || core_builtin(fun.name()).is_some() || fun.native.is_some() || self.has_image_native(g) {
             return None;
         }
         let h = fun.head.as_ref()?;
@@ -2688,14 +2724,20 @@ impl<H: Host> Rt<H> {
                 if args.is_empty() && fun.head.as_ref().is_some_and(|h| h.params_is_empty()) {
                     return self.constant(f);
                 }
-                if let Some(n) = fun.native && !self.trace {
+                let native = if !self.trace {
+                    let cached = fun.native;
+                    cached.or_else(|| self.resolve_image_native(f).map(|(n, _)| n))
+                } else {
+                    None
+                };
+                if let Some(n) = native {
                     if !args.is_empty() {
                         self.entry[f as usize] = Entry::Native(n);
                     }
                     return self.call_native(n, args);
                 }
                 if self.trace {
-                    eprintln!("[ir] {} {:x?}", fun.name().to_string(), args);
+                    eprintln!("[ir] {} {:x?}", self.fns[f as usize].name().to_string(), args);
                 }
                 let code = self.cached_code(f);
                 self.enter(f, code, args)
@@ -2714,11 +2756,15 @@ impl<H: Host> Rt<H> {
         let metered = self.meter_switch(1);
         let outer = self.frames.is_empty();
         if outer && let Some(p) = &mut self.profile { p.reset(); }
-        let r = if let Some(&n) = self.fallback_native.get(&f)
-            && !self.trace
+        let fallback = if !self.trace
             && !self.check_ownership
             && self.fns[f as usize].head.as_ref().is_some_and(|h| h.params_len() == args.len())
         {
+            self.resolve_fallback_native(f)
+        } else {
+            None
+        };
+        let r = if let Some(n) = fallback {
             self.call_native(n, args)
         } else {
             let code = self.cached_code(f);
@@ -2753,6 +2799,7 @@ impl<H: Host> Rt<H> {
             if matches!(fun.kind, Kind::Ir)
                 && fun.code.is_none()
                 && fun.native.is_none()
+                && !self.has_image_native(f)
                 && !fun.head.as_ref().is_some_and(|h| args.is_empty() && h.params_is_empty())
             {
                 let metered = self.meter_switch(1);
@@ -2836,7 +2883,7 @@ impl<H: Host> Rt<H> {
     pub(crate) fn computable(&self, f: u32) -> bool {
         let fun = &self.fns[f as usize];
         matches!(fun.kind, Kind::Ir) && !fun.host && !self.is_constant(f) && !self.inits.contains_key(&f) && !self.uninitialized.contains_key(&f)
-            && fun.head.as_ref().is_some_and(|h| h.params_is_empty() && (fun.native.is_some() || !h.is_extern()))
+            && fun.head.as_ref().is_some_and(|h| h.params_is_empty() && (fun.native.is_some() || self.has_image_native(f) || !h.is_extern()))
     }
 
     /// Release the use of constant `f`'s value `v` that [`Rt::constant`] gave.
@@ -2889,7 +2936,9 @@ impl<H: Host> Rt<H> {
             // initialization unboxes it.
             let ret = &self.fns[f as usize].head.as_ref().unwrap().ret;
             if ret.is_obj() { a.into_raw() as u64 } else { unbox_scalar_ref(ret, a.borrow()) }
-        } else if let Some(n) = self.fns[f as usize].native && !self.trace {
+        } else if !self.trace
+            && let Some(n) = self.fns[f as usize].native.or_else(|| self.resolve_image_native(f).map(|(n, _)| n))
+        {
             self.call_native(n, &[])?
         } else if let Some(code) = self.fns[f as usize].code {
             self.enter(f, code, &[])?
@@ -3442,6 +3491,9 @@ impl<H: Host> Rt<H> {
                     #[cfg(not(feature = "rc-check"))]
                     if inline {
                         let r = ref_at!(reference);
+                        if take {
+                            self.note_ref_before_write(r);
+                        }
                         let value = r.read_ref_cell(take).into_raw();
                         if take && (r.is_shared_cell() || r.cell_context() == crate::obj::ESCAPED_CONTEXT) {
                             self.taken.insert(r.addr(), value as usize);
