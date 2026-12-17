@@ -36921,7 +36921,7 @@ private theorem block_gen_coneWorld_cw {s cur out : parse.Input}
         d = blockFormerRow first ind names recursive res lv ∧ n = ind.d.name) ∨
       g.rows n = some d)
     (hOldKept : ∀ h d, g.rows h = some d → (engineWorld ck.en).decl h = some (declInfo d))
-    (hOldInCone : ∀ n d r0, g.rows n = some d → r0 ∈ rows → DenotesRow s r0 d →
+    (hOldInCone : ∀ n d r0, g.rows n = some d → r0 ∈ rows → DenotesRow s d r0 →
       d.unsafe_ = false → d.«partial» = false → BlockGenConeK out k b reg roots sp priv resolve n →
       r0 ∈ Model.cone sp k.entries (.inductive b.params b.types) List.nil)
     (hOldMentionSafe : ∀ r0, r0 ∈ Model.cone sp k.entries (.inductive b.params b.types) List.nil →
@@ -36933,8 +36933,15 @@ private theorem block_gen_coneWorld_cw {s cur out : parse.Input}
       ∀ {e c}, DenotesTerm out e (t.close priv) →
         Layered.Nbe.CTermNames (engineWorld ck.en).node e c →
         SafeAllowed (engineWorld ck.en) (BlockGenConeK out k b reg roots sp priv resolve) c)
-    (hKnownAll : KnownAllowed (engineWorld ck.en).known (SafeAllowed (engineWorld ck.en) (BlockGenConeK out k b reg roots sp priv resolve)) ∧
-      SafeAllowed (engineWorld ck.en) (BlockGenConeK out k b reg roots sp priv resolve) (engineWorld ck.en).known.string) :
+    (hKnownAll :
+      let kn := (engineWorld ck.en).known
+      let P := SafeAllowed (engineWorld ck.en) (BlockGenConeK out k b reg roots sp priv resolve)
+      ((∀ n, kn.nat = some n → P n) ∧ (∀ n, kn.nat_zero = some n → P n) ∧
+       (∀ n, kn.nat_succ = some n → P n) ∧ (∀ n, kn.bool_true = some n → P n) ∧
+       (∀ n, kn.bool_false = some n → P n)) ∧
+      ((∀ n, kn.string = some n → P n) ∧ (∀ n, kn.string_of_list = some n → P n) ∧
+       (∀ n, kn.char_ = some n → P n) ∧ (∀ n, kn.char_of_nat = some n → P n) ∧
+       (∀ n, kn.list_nil = some n → P n) ∧ (∀ n, kn.list_cons = some n → P n))) :
     ConeWorld (engineWorld ck.en) (BlockGenConeK out k b reg roots sp priv resolve) True True := by
   refine
     { declTy := ?declTy
@@ -37044,7 +37051,7 @@ private theorem block_gen_coneWorld_defValClosed {s cur out : parse.Input}
     (hExtSOut : ArenasExtend s out) (hExtCurOut : ArenasExtend cur out)
     (hIndK0 : ∀ ind ∈ inds.val, ∃ nm, DenotesName out ind.d.name nm ∧
       (BlockGeneratorName k b sp nm ∨ ∃ a : Fin reg.length, nm = priv a.val))
-    (hOldInCone : ∀ n d r0, g.rows n = some d → r0 ∈ rows → DenotesRow s r0 d →
+    (hOldInCone : ∀ n d r0, g.rows n = some d → r0 ∈ rows → DenotesRow s d r0 →
       d.unsafe_ = false → d.«partial» = false → BlockGenConeK out k b reg roots sp priv resolve n →
       r0 ∈ Model.cone sp k.entries (.inductive b.params b.types) List.nil) :
     ∀ n d, rowsAfter g.rows (blockFormerRows first inds names recursive res idx) n = some d →
@@ -39017,121 +39024,78 @@ private theorem block_gen_minor_walk_skip {out : parse.Input} {ps recUniverses :
       rw [List.getElem?_ofFn, dite_eq_left (hFqsLen ▸ hkLt), hExitOrd]
     rw [hExAt]; exact hFields
 
-private theorem block_gen_minor_walk_recur_pack {out : parse.Input} {ps recUniverses : List Model.Name}
-    {priv : Nat → Model.Name} {resolve : GenHead → Model.Name}
-    {b : BlockDecl} {reg : Registry} {roots : BlockExpandedRoots b reg}
+private theorem block_gen_minor_walk_recur_ihProp {out : parse.Input} {ps : List Model.Name}
+    {priv : Nat → Model.Name} {b : BlockDecl} {reg : Registry} {roots : BlockExpandedRoots b reg}
     {P : List OpenBinderT} {trees : BlockOpenedCtors roots} {L : U32 → ULevel}
-    {self : inductive.Recursors} {pqs mqs fqsAll : List (U32 × RawTerm)}
+    {pqs fqsAll : List (U32 × RawTerm)}
     {j : Fin (memberCountT b reg)} {c : Fin (ctorsOfT roots.outss j.val)}
-    {preRaw : List RawTerm} {preGen : List (OpenBinderH GenHead)}
-    {rsh : RawTerm} {n k : Nat} {shs : List (Option (RawTerm × Nat))}
-    {w : List (RecRaw × (U32 × RawTerm))} {r : RecRaw} {ihq mq : U32 × RawTerm}
     {tgt : Fin b.types.length ⊕ Fin reg.length} {indices : List OpenTerm} {hd : SessionHead}
-    {ihs : List (GenIHT (memberCountT b reg) fqsAll.length)}
-    (hFqsLen : fqsAll.length = (trees.fields j c).length) (hkLt : k < fqsAll.length)
-    (htLt : (match tgt with | .inl s => s.val | .inr a => b.types.length + a.val) < memberCountT b reg)
-    (hExRec : trees.exits j c ⟨k, hFqsLen ▸ hkLt⟩ = .recursive tgt indices)
-    (hMqAt : mqs[match tgt with | .inl s => s.val | .inr a => b.types.length + a.val]? = some mq)
-    (hHdAt : memberHeadT b reg (match tgt with | .inl s => s.val | .inr a => b.types.length + a.val) = some hd)
-    (hArgsLen : (r.2.2.2.map fun q => (q.1.val, OpenTerm.toGen (block_decode (block_head out priv reg.length) L q.2))).length =
-      (trees.args j c ⟨k, hFqsLen ▸ hkLt⟩).length)
-    (hIdxLen : (r.2.2.1.map fun rt => OpenTerm.toGen (block_decode (block_head out priv reg.length) L rt)).length =
-      roots.arity (match tgt with | .inl s => s.val | .inr a => b.types.length + a.val))
+    {ih0 : GenIHT (memberCountT b reg) fqsAll.length}
+    (hFqsLen : fqsAll.length = (trees.fields j c).length)
+    (hTgtEq : ih0.target.val = match tgt with | .inl s => s.val | .inr a => b.types.length + a.val)
+    (hExRec : trees.exits j c ⟨ih0.field.val, hFqsLen ▸ ih0.field.isLt⟩ = .recursive tgt indices)
+    (hHdAt : memberHeadT b reg ih0.target.val = some hd)
+    (hArgsLen : ih0.args.length = (trees.args j c ⟨ih0.field.val, hFqsLen ▸ ih0.field.isLt⟩).length)
+    (hIdxLen : ih0.indices.length = roots.arity ih0.target.val)
     (hArgsSc : BinderScopeG
       ((pqs.map fun q => (q.1.val, OpenTerm.toGen (block_decode (block_head out priv reg.length) L q.2))).map Prod.fst ++
-        ((fqsAll.map fun q => (q.1.val, OpenTerm.toGen (block_decode (block_head out priv reg.length) L q.2))).take k).map Prod.fst)
-      (r.2.2.2.map fun q => (q.1.val, OpenTerm.toGen (block_decode (block_head out priv reg.length) L q.2))))
-    (hIdxSc : ∀ e ∈ r.2.2.1.map fun rt => OpenTerm.toGen (block_decode (block_head out priv reg.length) L rt),
+        ((fqsAll.map fun q => (q.1.val, OpenTerm.toGen (block_decode (block_head out priv reg.length) L q.2))).take ih0.field.val).map Prod.fst)
+      ih0.args)
+    (hIdxSc : ∀ e ∈ ih0.indices,
       ScopedG
         ((pqs.map fun q => (q.1.val, OpenTerm.toGen (block_decode (block_head out priv reg.length) L q.2))).map Prod.fst ++
-          ((fqsAll.map fun q => (q.1.val, OpenTerm.toGen (block_decode (block_head out priv reg.length) L q.2))).take k).map Prod.fst ++
-          (r.2.2.2.map fun q => (q.1.val, OpenTerm.toGen (block_decode (block_head out priv reg.length) L q.2))).map Prod.fst)
+          ((fqsAll.map fun q => (q.1.val, OpenTerm.toGen (block_decode (block_head out priv reg.length) L q.2))).take ih0.field.val).map Prod.fst ++
+          ih0.args.map Prod.fst)
         0 e)
     (hOpenPis : OpenTermH.openPis
-      (recShapeT (P.map OpenBinderT.toGen) (((trees.fields j c).take k).map OpenBinderT.toGen)
-        ((trees.args j c ⟨k, hFqsLen ▸ hkLt⟩).map OpenBinderT.toGen)
+      (recShapeT (P.map OpenBinderT.toGen) (((trees.fields j c).take ih0.field.val).map OpenBinderT.toGen)
+        ((trees.args j c ⟨ih0.field.val, hFqsLen ▸ ih0.field.isLt⟩).map OpenBinderT.toGen)
         (.const (Model.SessionHead.toGen hd) (ps.map ULevel.param)) (indices.map OpenTerm.toGen))
       (OpenTermH.vars (pqs.map fun q => (q.1.val, OpenTerm.toGen (block_decode (block_head out priv reg.length) L q.2))) ++
-        OpenTermH.vars ((fqsAll.map fun q => (q.1.val, OpenTerm.toGen (block_decode (block_head out priv reg.length) L q.2))).take k)) =
-      some (OpenTermH.bindRaw false
-        (r.2.2.2.map fun q => (q.1.val, OpenTerm.toGen (block_decode (block_head out priv reg.length) L q.2)))
+        OpenTermH.vars ((fqsAll.map fun q => (q.1.val, OpenTerm.toGen (block_decode (block_head out priv reg.length) L q.2))).take ih0.field.val)) =
+      some (OpenTermH.bindRaw false ih0.args
         ((OpenTermH.const (Model.SessionHead.toGen hd) (ps.map ULevel.param)).apps
           (OpenTermH.vars (pqs.map fun q => (q.1.val, OpenTerm.toGen (block_decode (block_head out priv reg.length) L q.2))) ++
-            r.2.2.1.map fun rt => OpenTerm.toGen (block_decode (block_head out priv reg.length) L rt)))))
+            ih0.indices)))) :
+    MinorWalkIHProp (out := out) (ps := ps) (priv := priv) (P := P) (L := L)
+      (pqs := pqs) (fqsAll := fqsAll) (j := j) (c := c) hFqsLen ih0 := by
+  refine ⟨tgt, indices, OpenTermH.const (Model.SessionHead.toGen hd) (ps.map ULevel.param), ?_,
+    hTgtEq, ?_, hArgsLen, hIdxLen, hArgsSc, hIdxSc, hOpenPis⟩
+  · rw [List.getElem?_ofFn, dite_eq_left (hFqsLen ▸ ih0.field.isLt), hExRec]
+  · dsimp only; rw [hHdAt]; rfl
+
+private theorem block_gen_minor_walk_recur_rel {out : parse.Input} {recUniverses : List Model.Name}
+    {priv : Nat → Model.Name} {resolve : GenHead → Model.Name}
+    {b : BlockDecl} {reg : Registry} {L : U32 → ULevel}
+    {self : inductive.Recursors} {pqs mqs fqsAll : List (U32 × RawTerm)}
+    {preRaw : List RawTerm} {preGen : List (OpenBinderH GenHead)}
+    {rsh : RawTerm} {n k : Nat} {shs : List (Option (RawTerm × Nat))}
+    {r : RecRaw} {ihq mq : U32 × RawTerm}
+    {ih0 : GenIHT (memberCountT b reg) fqsAll.length}
+    (hId : ih0.ihId = ihq.1.val)
+    (hArgs : ih0.args = r.2.2.2.map fun q => (q.1.val, OpenTerm.toGen (block_decode (block_head out priv reg.length) L q.2)))
+    (hIdx : ih0.indices = r.2.2.1.map fun rt => OpenTerm.toGen (block_decode (block_head out priv reg.length) L rt))
+    (hMqAt : mqs[ih0.target.val]? = some mq)
     (hIhqEq : (OpenTerm.toGen (block_decode (block_head out priv reg.length) L ihq.2)).mapHead (GenHead.name ∘ GenHead.close priv) =
-      (OpenTermH.bindRaw false
-        (r.2.2.2.map fun q => (q.1.val, OpenTerm.toGen (block_decode (block_head out priv reg.length) L q.2)))
+      (OpenTermH.bindRaw false ih0.args
         (OpenTermH.apps (.free mq.1.val)
-          ((r.2.2.1.map fun rt => OpenTerm.toGen (block_decode (block_head out priv reg.length) L rt)) ++
-            [OpenTermH.apps (.free ((fqsAll.map fun q => (q.1.val, OpenTerm.toGen (block_decode (block_head out priv reg.length) L q.2)))[k]'(by simp [hkLt])).1)
-              (OpenTermH.vars (r.2.2.2.map fun q => (q.1.val, OpenTerm.toGen (block_decode (block_head out priv reg.length) L q.2))))]))).mapHead
-        (GenHead.name ∘ resolve))
+          (ih0.indices ++ [OpenTermH.apps (.free ((fqsAll.map fun q => (q.1.val, OpenTerm.toGen (block_decode (block_head out priv reg.length) L q.2)))[ih0.field.val]'(by rw [List.length_map]; exact ih0.field.isLt)).1)
+            (OpenTermH.vars ih0.args)]))).mapHead (GenHead.name ∘ resolve))
     (hIhRawEq : (OpenTerm.toGen (block_decode (block_head out priv reg.length) L (ihRaw self.levels.val preRaw (recDec self.names.val r)))).mapHead
         (GenHead.name ∘ GenHead.close priv) =
-      (OpenTermH.bindRaw true
-        (r.2.2.2.map fun q => (q.1.val, OpenTerm.toGen (block_decode (block_head out priv reg.length) L q.2)))
-        (OpenTermH.apps (.const (genRecHeadOf b reg ⟨match tgt with | .inl s => s.val | .inr a => b.types.length + a.val, htLt⟩)
-            (recUniverses.map ULevel.param))
-          (OpenTermH.vars preGen ++
-            (r.2.2.1.map fun rt => OpenTerm.toGen (block_decode (block_head out priv reg.length) L rt)) ++
-            [OpenTermH.apps (.free ((fqsAll.map fun q => (q.1.val, OpenTerm.toGen (block_decode (block_head out priv reg.length) L q.2)))[k]'(by simp [hkLt])).1)
-              (OpenTermH.vars (r.2.2.2.map fun q => (q.1.val, OpenTerm.toGen (block_decode (block_head out priv reg.length) L q.2))))]))).mapHead
-        (GenHead.name ∘ resolve))
+      (OpenTermH.bindRaw true ih0.args
+        (OpenTermH.apps (.const (genRecHeadOf b reg ih0.target) (recUniverses.map ULevel.param))
+          (OpenTermH.vars preGen ++ ih0.indices ++
+            [OpenTermH.apps (.free ((fqsAll.map fun q => (q.1.val, OpenTerm.toGen (block_decode (block_head out priv reg.length) L q.2)))[ih0.field.val]'(by rw [List.length_map]; exact ih0.field.isLt)).1)
+              (OpenTermH.vars ih0.args)]))).mapHead (GenHead.name ∘ resolve))
     (hC1 : ∀ q ∈ r.2.2.2, ∀ cn, ConstIn cn q.2 → ∃ rb, PeelRaw rsh (pqs.length + k) rb ∧ ConstIn cn rb)
-    (hC2 : ∀ rt ∈ r.2.2.1, ∀ cn, ConstIn cn rt → ∃ rb, PeelRaw rsh (pqs.length + k) rb ∧ ConstIn cn rb)
-    (hFields : ihs.map (fun ih => ih.field.val) = (List.range' (k + 1) (fqsAll.length - (k + 1))).filter (fun g =>
-      match (List.ofFn (trees.exits j c))[g]? with | some (.recursive _ _) => true | _ => false))
-    (hIds : ihs.flatMap (fun ih => ih.args.map Prod.fst ++ [ih.ihId]) = (recOpened w).map (·.1.val))
-    (hAll : ∀ ih ∈ ihs, MinorWalkIHProp (out := out) (ps := ps) (priv := priv) (P := P) (L := L)
-      (pqs := pqs) (fqsAll := fqsAll) (j := j) (c := c) hFqsLen ih)
-    (hF2 : List.Forall₂ (MinorWalkRel (out := out) (recUniverses := recUniverses) (priv := priv) (resolve := resolve)
+    (hC2 : ∀ rt ∈ r.2.2.1, ∀ cn, ConstIn cn rt → ∃ rb, PeelRaw rsh (pqs.length + k) rb ∧ ConstIn cn rb) :
+    MinorWalkRel (out := out) (recUniverses := recUniverses) (priv := priv) (resolve := resolve)
       (b := b) (reg := reg) (L := L) (self := self) (pqs := pqs) (mqs := mqs) (fqsAll := fqsAll)
-      (preRaw := preRaw) (preGen := preGen) (k + 1) shs) ihs w) :
-    ∃ ihs' : List (GenIHT (memberCountT b reg) fqsAll.length),
-      ihs'.map (fun ih => ih.field.val) = (List.range' k (fqsAll.length - k)).filter (fun g =>
-        match (List.ofFn (trees.exits j c))[g]? with | some (.recursive _ _) => true | _ => false) ∧
-      ihs'.flatMap (fun ih => ih.args.map Prod.fst ++ [ih.ihId]) = (recOpened ((r, ihq) :: w)).map (·.1.val) ∧
-      (∀ ih ∈ ihs', MinorWalkIHProp (out := out) (ps := ps) (priv := priv) (P := P) (L := L)
-        (pqs := pqs) (fqsAll := fqsAll) (j := j) (c := c) hFqsLen ih) ∧
-      List.Forall₂ (MinorWalkRel (out := out) (recUniverses := recUniverses) (priv := priv) (resolve := resolve)
-        (b := b) (reg := reg) (L := L) (self := self) (pqs := pqs) (mqs := mqs) (fqsAll := fqsAll)
-        (preRaw := preRaw) (preGen := preGen) k (some (rsh, n) :: shs)) ihs' ((r, ihq) :: w) := by
-  let N := block_head out priv reg.length
-  let ih0 : GenIHT (memberCountT b reg) fqsAll.length :=
-    ⟨⟨k, hkLt⟩, ⟨match tgt with | .inl s => s.val | .inr a => b.types.length + a.val, htLt⟩,
-      r.2.2.2.map fun q => (q.1.val, OpenTerm.toGen (block_decode N L q.2)),
-      r.2.2.1.map fun rt => OpenTerm.toGen (block_decode N L rt),
-      ihq.1.val⟩
-  have h1 : (ih0 :: ihs).map (fun ih => ih.field.val) = (List.range' k (fqsAll.length - k)).filter (fun g =>
-      match (List.ofFn (trees.exits j c))[g]? with | some (.recursive _ _) => true | _ => false) := by
-    have hR : fqsAll.length - k = (fqsAll.length - (k + 1)) + 1 := by omega
-    rw [hR, List.range'_succ, List.filter_cons]
-    have hExAt : (List.ofFn (trees.exits j c))[k]? = some (.recursive tgt indices) := by
-      rw [List.getElem?_ofFn, dite_eq_left (hFqsLen ▸ hkLt), hExRec]
-    rw [hExAt]; exact congrArg (k :: ·) hFields
-  have h2 : (ih0 :: ihs).flatMap (fun ih => ih.args.map Prod.fst ++ [ih.ihId]) = (recOpened ((r, ihq) :: w)).map (·.1.val) := by
-    have hRecCons : (recOpened ((r, ihq) :: w)).map (·.1.val) =
-        r.2.2.2.map (·.1.val) ++ [ihq.1.val] ++ (recOpened w).map (·.1.val) := by
-      simp [recOpened, List.append_assoc]
-    rw [hRecCons, ← hIds]
-    simp only [List.flatMap_cons, ih0, List.map_map, List.append_assoc]; rfl
-  have h3 : ∀ ih' ∈ ih0 :: ihs, MinorWalkIHProp (out := out) (ps := ps) (priv := priv) (P := P) (L := L)
-      (pqs := pqs) (fqsAll := fqsAll) (j := j) (c := c) hFqsLen ih' := by
-    intro ih' hmem
-    rcases List.mem_cons.mp hmem with rfl | hmem
-    · refine ⟨tgt, indices, OpenTermH.const (Model.SessionHead.toGen hd) (ps.map ULevel.param), ?_,
-        rfl, ?_, hArgsLen, hIdxLen, hArgsSc, hIdxSc, hOpenPis⟩
-      · rw [List.getElem?_ofFn, dite_eq_left (hFqsLen ▸ hkLt), hExRec]
-      · dsimp only [ih0]; rw [hHdAt]; rfl
-    · exact hAll ih' hmem
-  have h4 : List.Forall₂ (MinorWalkRel (out := out) (recUniverses := recUniverses) (priv := priv) (resolve := resolve)
-      (b := b) (reg := reg) (L := L) (self := self) (pqs := pqs) (mqs := mqs) (fqsAll := fqsAll)
-      (preRaw := preRaw) (preGen := preGen) k (some (rsh, n) :: shs)) (ih0 :: ihs) ((r, ihq) :: w) :=
-    List.Forall₂.cons ⟨rfl, rfl, rfl, ⟨mq, hMqAt, hIhqEq⟩, hIhRawEq,
-      fun q hq cn hcn => let ⟨rb, hp, hc⟩ := hC1 q hq cn hcn; ⟨0, rsh, n, rb, rfl, (Nat.add_zero k).symm ▸ hp, hc⟩,
-      fun rt hrt cn hcn => let ⟨rb, hp, hc⟩ := hC2 rt hrt cn hcn; ⟨0, rsh, n, rb, rfl, (Nat.add_zero k).symm ▸ hp, hc⟩⟩
-      (minorWalkRel_shift hF2)
-  exact ⟨ih0 :: ihs, h1, h2, h3, h4⟩
+      (preRaw := preRaw) (preGen := preGen) k (some (rsh, n) :: shs) ih0 (r, ihq) :=
+  ⟨hId, hArgs, hIdx, ⟨mq, hMqAt, hIhqEq⟩, hIhRawEq,
+    fun q hq cn hcn => let ⟨rb, hp, hc⟩ := hC1 q hq cn hcn; ⟨0, rsh, n, rb, rfl, (Nat.add_zero k).symm ▸ hp, hc⟩,
+    fun rt hrt cn hcn => let ⟨rb, hp, hc⟩ := hC2 rt hrt cn hcn; ⟨0, rsh, n, rb, rfl, (Nat.add_zero k).symm ▸ hp, hc⟩⟩
 
 private theorem block_gen_minor_walk_recur {out : parse.Input} {ps unary binary recUniverses : List Model.Name}
     {priv : Nat → Model.Name} {resolve : GenHead → Model.Name}
@@ -39268,8 +39232,32 @@ private theorem block_gen_minor_walk_recur {out : parse.Input} {ps unary binary 
       simp only [recOpened, List.flatMap_cons]
       exact List.sublist_append_right _ _
     obtain ⟨ihs, hFields, hIds, hAll, hF2⟩ := ih (Nat.succ_le_of_lt hkLt) hoqs' hfqEq.2 hSDrest hndRest
-    exact block_gen_minor_walk_recur_pack hFqsLen hkLt htLt hExRec hMqAt hHdAt hArgsLen hIdxLen
-      hArgsSc hIdxSc hOpenPis hIhqEq hIhRawEq hC1 hC2 hFields hIds hAll hF2
+    let N := block_head out priv reg.length
+    let ih0 : GenIHT (memberCountT b reg) fqsAll.length :=
+      ⟨⟨k, hkLt⟩, ⟨match tgt with | .inl s => s.val | .inr a => b.types.length + a.val, htLt⟩,
+        r.2.2.2.map fun q => (q.1.val, OpenTerm.toGen (block_decode N L q.2)),
+        r.2.2.1.map fun rt => OpenTerm.toGen (block_decode N L rt),
+        ihq.1.val⟩
+    have h1 : (ih0 :: ihs).map (fun ih => ih.field.val) = (List.range' k (fqsAll.length - k)).filter (fun g =>
+        match (List.ofFn (trees.exits j c))[g]? with | some (.recursive _ _) => true | _ => false) := by
+      have hR : fqsAll.length - k = (fqsAll.length - (k + 1)) + 1 := by omega
+      rw [hR, List.range'_succ, List.filter_cons]
+      have hExAt : (List.ofFn (trees.exits j c))[k]? = some (.recursive tgt indices) := by
+        rw [List.getElem?_ofFn, dite_eq_left (hFqsLen ▸ hkLt), hExRec]
+      rw [hExAt]; exact congrArg (k :: ·) hFields
+    have h2 : (ih0 :: ihs).flatMap (fun ih => ih.args.map Prod.fst ++ [ih.ihId]) = (recOpened ((r, ihq) :: w)).map (·.1.val) := by
+      have hRecCons : (recOpened ((r, ihq) :: w)).map (·.1.val) =
+          r.2.2.2.map (·.1.val) ++ [ihq.1.val] ++ (recOpened w).map (·.1.val) := by
+        simp [recOpened, List.append_assoc]
+      rw [hRecCons, ← hIds]
+      simp only [List.flatMap_cons, ih0, List.map_map, List.append_assoc]; rfl
+    have h3_0 := block_gen_minor_walk_recur_ihProp (ih0 := ih0) hFqsLen rfl
+      hExRec hHdAt hArgsLen hIdxLen hArgsSc hIdxSc hOpenPis
+    have h4_0 := block_gen_minor_walk_recur_rel (k := k) (shs := shs) (ih0 := ih0)
+      rfl rfl rfl hMqAt hIhqEq hIhRawEq hC1 hC2
+    exact ⟨ih0 :: ihs, h1, h2,
+      fun ih' hm => by rcases List.mem_cons.mp hm with rfl | hm; exact h3_0; exact hAll ih' hm,
+      List.Forall₂.cons h4_0 (minorWalkRel_shift hF2)⟩
 
 private theorem block_gen_minor_walk {out : parse.Input} {ps unary binary recUniverses : List Model.Name}
     {priv : Nat → Model.Name} {resolve : GenHead → Model.Name}
