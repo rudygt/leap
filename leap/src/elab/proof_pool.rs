@@ -180,7 +180,7 @@ pub(crate) struct ProofPoolSession {
     deferred_driver_patches: Vec<(Name, Const, Vec<Name>, Vec<Const>, Vec<Const>)>,
     // A query can join earlier proofs inside a tactic or an example. The
     // caller may consume or discard its own compile queue before returning.
-    // Keep committed proof work here until the file driver has control.
+    // Publish committed code at the next compiler boundary or driver commit.
     compile_queue: Vec<super::CompileGroup>,
     inline_marks: Vec<(Name, u8, bool)>,
     implemented_by: Vec<(Name, Name)>,
@@ -933,17 +933,34 @@ pub(crate) fn drain_pending_proofs(
         }
         Ok(())
     })();
-    if driver_consts.is_some() {
-        e.compile_queue.append(&mut session.compile_queue);
-        e.inline_marks.append(&mut session.inline_marks);
-        e.implemented_by.append(&mut session.implemented_by);
-    }
     e.proof_pool = Some(session);
     res?;
-    if driver_consts.is_some() && (!e.compile_queue.is_empty() || !e.inline_marks.is_empty() || !e.implemented_by.is_empty()) {
-        e.lean_meta_compile().map_err(|ex| e.failure_text(ex))?;
+    if driver_consts.is_some() {
+        e.compile_committed_proofs().map_err(|ex| e.failure_text(ex))?;
     }
     Ok(errors)
+}
+
+impl<C: crate::core::Core> Elab<C> {
+    /// A realization can replace a closed term in the compiler cache. Publish
+    /// earlier proof code before a later definition chooses its lifted names.
+    pub(super) fn compile_pending_proofs(&mut self) -> R<()> {
+        self.drain_pending_proofs_barrier().map_err(Ex::error)?;
+        self.compile_committed_proofs()
+    }
+
+    /// Keep the command's queue intact, including the offsets of its cliques.
+    /// A sliding-window commit compiles only the prefix it has joined.
+    fn compile_committed_proofs(&mut self) -> R<()> {
+        let Some(session) = self.proof_pool.as_mut() else { return Ok(()) };
+        if session.compile_queue.is_empty() && session.inline_marks.is_empty() && session.implemented_by.is_empty() {
+            return Ok(());
+        }
+        let groups = std::mem::take(&mut session.compile_queue);
+        let inlines = std::mem::take(&mut session.inline_marks);
+        let impls = std::mem::take(&mut session.implemented_by);
+        self.compile_groups(groups, inlines, impls)
+    }
 }
 
 /// Blocking drain of ALL pending proofs AND pending async frontend linters (called before EOI / end_file).

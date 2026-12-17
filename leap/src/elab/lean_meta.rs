@@ -5694,14 +5694,26 @@ impl<C: Core> Elab<C> {
     /// Lean's `compileDecls` on the first `n` definitions of the compile queue, with the code generation hints applied
     /// so far.
     pub(super) fn compile_queued(&mut self, n: usize) -> R<()> {
+        if n != 0 {
+            self.compile_pending_proofs()?;
+        }
         let rest = self.compile_queue.split_off(n);
-        let mut groups = std::mem::replace(&mut self.compile_queue, rest);
+        let groups = std::mem::replace(&mut self.compile_queue, rest);
+        let inlines = std::mem::take(&mut self.inline_marks);
+        let impls = std::mem::take(&mut self.implemented_by);
+        self.compile_groups(groups, inlines, impls)
+    }
+
+    pub(super) fn compile_groups(
+        &mut self,
+        mut groups: Vec<super::CompileGroup>,
+        mut inlines: Vec<(Name, u8, bool)>,
+        mut impls: Vec<(Name, Name)>,
+    ) -> R<()> {
         // Lean's `compileDecls` compiles nothing unless every name is in the environment (one an elaboration
         // attempt added and then rolled back is not).
         groups.retain(|group| group.names.iter().all(|&n| self.m.sees_name_in_view(n)));
-        let mut inlines = std::mem::take(&mut self.inline_marks);
         inlines.retain(|&(n, _, _)| self.m.sees_name_in_view(n));
-        let mut impls = std::mem::take(&mut self.implemented_by);
         impls.retain(|&(n, i)| self.m.sees_name_in_view(n) && self.m.sees_name_in_view(i));
         if !groups.iter().any(|g| g.realized_for.is_some() || g.compiler_options.is_some()) {
             return self.compile_batch(&groups, &inlines, &impls, false);
@@ -5752,6 +5764,7 @@ impl<C: Core> Elab<C> {
 
     /// Compile a published declaration group before elaborating its dependents.
     pub(super) fn compile_published(&mut self, names: &[Name]) -> R<()> {
+        self.compile_pending_proofs()?;
         let group = super::CompileGroup { names: names.to_vec(), errors: super::CompileErrors::Report, reference: self.reference.clone(), realized_for: None, compiler_options: None };
         self.compile_batch(&[group], &[], &[], false)
     }
@@ -5759,6 +5772,7 @@ impl<C: Core> Elab<C> {
     /// Compile the executable part of recursive recovery within its synchronous attempt.
     /// If the compiler declines it, the caller restores the clique and installs sorry bodies.
     pub(super) fn compile_recovery(&mut self, from: usize) -> R<()> {
+        self.compile_pending_proofs()?;
         let groups = self.compile_queue.split_off(from);
         self.compile_batch(&groups, &[], &[], true)
     }
