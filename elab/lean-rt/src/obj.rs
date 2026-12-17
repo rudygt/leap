@@ -244,6 +244,9 @@ pub fn report_nonlinear(what: &str) {
 
 const SMALL: usize = 512;
 const CHUNK: usize = 1 << 16;
+/// Keep small working sets reusable. Above this floor ordinary sweeps back off
+/// geometrically, while a proof worker can reclaim immediately between jobs.
+const RECLAIM_MIN: usize = 8 << 20;
 // Bit zero locks the process-wide layout as soon as an allocator starts. All threads use the same
 // alignment, including when a cell is released by a thread other than its allocator.
 static CHUNK_LAYOUT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(CHUNK);
@@ -305,7 +308,7 @@ struct Free {
 impl Free {
     const fn new() -> Self {
         Self { heads: [ptr::null_mut(); SMALL / 8 + 1], next: ptr::null_mut(), end: ptr::null_mut(), beats: 0, addr_uses: 0, impure_epoch: 0, reserved: 0, tails: 0,
-            chunks: ptr::null_mut(), chunk_size: 0, owner: 0, reclaim_at: 64 << 20, permanent: Permanent::new() }
+            chunks: ptr::null_mut(), chunk_size: 0, owner: 0, reclaim_at: RECLAIM_MIN, permanent: Permanent::new() }
     }
 }
 
@@ -344,7 +347,7 @@ pub fn after_fork() {
         f.chunks = ptr::null_mut();
         f.reserved = 0;
         f.tails = 0;
-        f.reclaim_at = 64 << 20;
+        f.reclaim_at = RECLAIM_MIN;
         // Inherited chunks belong to another owner: this thread neither counts nor releases them.
         f.owner = NEXT_OWNER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         f.permanent = Permanent::new();
@@ -447,15 +450,15 @@ pub fn release_unused_small_objects() -> usize {
     with_free(|f| {
         if f.reserved < f.reclaim_at { return 0; }
         let released = release_empty_chunks(f);
-        f.reclaim_at = (f.reserved * 2).max(64 << 20);
+        f.reclaim_at = (f.reserved * 2).max(RECLAIM_MIN);
         released
     })
 }
 
-/// Return completely empty small-object chunks whenever reserved bytes exceed 8 MiB, without geometric backoff.
+/// Return empty chunks above the allocator’s reuse floor without geometric backoff.
 pub fn reclaim_unused_small_objects_now() -> usize {
     with_free(|f| {
-        if f.reserved < (8 << 20) { return 0; }
+        if f.reserved < RECLAIM_MIN { return 0; }
         release_empty_chunks(f)
     })
 }
