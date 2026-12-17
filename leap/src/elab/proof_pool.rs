@@ -57,12 +57,7 @@ struct ProofCommitPacket {
 
 enum InlineLintAttach {
     /// Run stateless frontend linters right on the proof worker that already holds the proof's `InfoTree`s.
-    Run {
-        stx: BranchSyntax,
-        header_info: Option<BranchInfoTrees>,
-        native_scope: BranchNativeScope,
-        options: BranchScopeOptions,
-    },
+    Run(Box<LintJobPacket>),
     /// Return the proof trees to the command thread or a subsequent linter job.
     ReturnInfo(Sender<Result<Option<BranchInfoTrees>, String>>),
 }
@@ -497,46 +492,9 @@ pub(crate) fn try_offload_command_linters(
     };
     let cmd_id = session.current_cmd_id;
 
-    if session.current_cmd_proofs == 1
-        && session.inline_lint.as_ref().is_some_and(|h| h.cmd_id == cmd_id)
-    {
-        let native_scope = match BranchNativeScope::capture(&e.scope, &e.m, &e.file_text) {
-            Ok(ns) => ns,
-            Err(_) => {
-                e.proof_pool = Some(session);
-                request_sync_fallback_info(e);
-                return Ok(false);
-            }
-        };
-        let options = match lean_meta::with_proof_runtime(e, |rt| {
-            BranchScopeOptions::capture(rt).map_err(|lean_rt::interp::Trap(m)| m)
-        }) {
-            Some(Ok(opts)) => opts,
-            _ => {
-                e.proof_pool = Some(session);
-                request_sync_fallback_info(e);
-                return Ok(false);
-            }
-        };
-        let stx = BranchSyntax::capture(top_ref, &e.m.st, &e.file_text);
-        session.buckets[cmd_id].lint_index = e.lean_meta_record_frontend_lint_cmd(top_ref)?;
-
-        let handle = session.inline_lint.take().expect("checked inline_lint");
-        let _ = handle.attach_tx.send(InlineLintAttach::Run {
-            stx,
-            header_info,
-            native_scope,
-            options,
-        });
-        session.pending_lints.push_back(PendingLint {
-            cmd_id,
-            receiver: handle.lint_rx,
-        });
-        e.proof_pool = Some(session);
-        return Ok(true);
-    }
-
-    // General path: 0-theorem commands (`def`, `structure`, `open`, ...) or multi-theorem commands.
+    // A linter observes the completed command, including the declaration,
+    // its attributes and the command's extension states. This applies even
+    // when it runs on the worker that just proved the theorem.
     let env_cap = BranchProofSignature::capture_lint_env(e, &mut session.capture, &session.step_log);
     let (target_step, transient, native_scope, options) = match env_cap {
         Ok(v) => v,
@@ -566,9 +524,15 @@ pub(crate) fn try_offload_command_linters(
         header_info,
         proof_infos,
     };
-    let receiver = session.ensure_worker_capacity(e, 1)?.submit_stateful(move |worker, cursor| {
-        run_lint_job(packet, worker, cursor)
-    })?;
+    let receiver = if let Some(handle) = session.inline_lint.take() {
+        debug_assert_eq!(handle.cmd_id, cmd_id);
+        let _ = handle.attach_tx.send(InlineLintAttach::Run(Box::new(packet)));
+        handle.lint_rx
+    } else {
+        session.ensure_worker_capacity(e, 1)?.submit_stateful(move |worker, cursor| {
+            run_lint_job(packet, worker, cursor, Vec::new())
+        })?
+    };
     session.pending_lints.push_back(PendingLint { cmd_id, receiver });
     e.proof_pool = Some(session);
     Ok(true)
@@ -595,6 +559,7 @@ fn run_pool_job(
     }
     let perm_records_len = e.module_records.len();
     let saved_eqn_owner = e.eqn_thm_owner.clone();
+    let mut local_lint = None;
     let _ = e.with_discarded_environment(|e| {
         let (body, commit, inherited) = match sig.install_transient(e) {
             Ok(v) => v,
@@ -605,7 +570,6 @@ fn run_pool_job(
             }
         };
         e.m.clear_proof_caches();
-        let decl_name = commit.decl_name;
         let val_stx = body.val.clone();
         e.info.enabled = info_enabled;
         e.info.trees.clear();
@@ -751,21 +715,6 @@ fn run_pool_job(
         let rendered_errors = e.command_logged_errors();
         let messages = e.take_module_messages();
 
-        // Save theorem Const for optional in-place linting before moving `out` into `BranchTheorem`.
-        let thm_const_for_lint = out.as_ref().ok().map(|el| {
-            let ty = crate::env::strip_unexported_mdata(&mut e.m.st, el.ty);
-            let val = crate::env::strip_unexported_mdata(&mut e.m.st, el.value);
-            (
-                Const {
-                    name: decl_name,
-                    lparams: el.lparams.clone(),
-                    ty,
-                    kind: crate::env::Kind::Thm { value: val.into(), all: el.all.clone() },
-                    unsafe_: false,
-                },
-                el.exported,
-            )
-        });
         let result = match out {
             Ok(el) => Ok(BranchTheorem::capture(el, &e.m.st)),
             Err(ex) => Err(format!("{ex:?}")),
@@ -799,49 +748,13 @@ fn run_pool_job(
         }
 
         match attach_rx.recv() {
-            Ok(InlineLintAttach::Run { stx, header_info, native_scope, options }) => {
-                let res = (|| -> Result<LintResultPacket, String> {
-                    let proof_trees = if info_enabled {
-                        e.lean_meta_convert_proof_info_local(header_fvar_limit, cmd_info_epoch, worker_epoch)?
-                    } else {
-                        Vec::new()
-                    };
-                    e.info.enabled = false;
-                    e.info.trees.clear();
-                    e.info.assignment.clear();
-
-                    // Install theorem & scope for the command's linters inside this discarded env.
-                    if let Some((c, exp)) = thm_const_for_lint && !e.m.contains_kernel(decl_name) {
-                        e.m.add_const(c, exp);
-                    }
-                    e.reset();
-                    let (opts, lint_inherited) = options.install();
-                    e.scope = native_scope.replay_for_lint(&mut e.m, opts);
-                    e.scope.sync(&mut e.m);
-                    e.m.clear_branch_arena();
-                    let stx = stx.replay(&mut e.m.st);
-
-                    let mut trees = Vec::new();
-                    if let Some(hdr) = &header_info {
-                        trees.extend(e.lean_meta_replay_branch_info(hdr)?);
-                    }
-                    trees.extend(proof_trees);
-
-                    let mut errors = Vec::new();
-                    let linted = lint_inherited.with(|| e.lean_meta_run_preconverted_linters(&stx, trees));
-                    lean_meta::finish_worker_tasks(e)?;
-                    match linted {
-                        Ok(()) => errors = e.command_logged_errors(),
-                        Err(ex) => errors.push(format!("{ex:?}")),
-                    }
-                    let messages = e.take_module_messages();
-                    Ok(LintResultPacket {
-                        entries: e.take_lint_entries()?,
-                        errors,
-                        messages,
-                    })
-                })();
-                let _ = lint_tx.send(res);
+            Ok(InlineLintAttach::Run(packet)) => {
+                let trees = if info_enabled {
+                    e.lean_meta_convert_proof_info_local(header_fvar_limit, cmd_info_epoch, worker_epoch)
+                } else {
+                    Ok(Vec::new())
+                };
+                local_lint = Some((packet, trees));
             }
             Ok(InlineLintAttach::ReturnInfo(info_tx)) => {
                 let res = if info_enabled {
@@ -867,36 +780,19 @@ fn run_pool_job(
     });
     e.module_records.truncate(perm_records_len);
     e.eqn_thm_owner = saved_eqn_owner;
-    e.realized_by.clear();
-    e.realized_consts.clear();
-    e.realizations_enabled.clear();
-    e.held_realizations.clear();
-    e.realized_for.clear();
-    e.realizations_of.clear();
-    e.realizations_off.clear();
-    e.realization_barriers.clear();
-    e.dropped_realized.clear();
-    e.replayed.clear();
-    e.branch_decls.clear();
-    e.branch_realized.clear();
-    e.async_realized.clear();
-    e.async_log.clear();
-    e.async_linted = 0;
-    e.branch_only_realized.clear();
-    e.private_realizations.clear();
-    e.unsafe_cliques.clear();
-    e.superseded.clear();
-    e.proof_branches.clear();
-    e.proof_branch_starts.clear();
-    e.aux_name_base = Name::ANON;
-    e.aux_name_idx = 1;
-    e.aux_name_parents.clear();
+    clear_branch_state(e);
+    if let Some((packet, trees)) = local_lint {
+        e.reset();
+        let result = trees.and_then(|trees| run_lint_job(*packet, e, cursor, trees));
+        let _ = lint_tx.send(result);
+    }
 }
 
 fn run_lint_job(
     packet: LintJobPacket,
     e: &mut Elab<NativeMeta>,
     cursor: &mut super::proof_worker::WorkerCursor,
+    local_trees: Vec<super::info_tree::LeanTree>,
 ) -> Result<LintResultPacket, String> {
     lean_meta::sync_worker_local_registry(e);
     BranchProofSignature::advance_worker(&packet.step_log, packet.target_step, e, cursor)?;
@@ -913,6 +809,7 @@ fn run_lint_job(
         if let Some(hdr) = &packet.header_info {
             trees.extend(e.lean_meta_replay_branch_info(hdr).map_err(Ex::error)?);
         }
+        trees.extend(local_trees);
         for info in packet.proof_infos {
             if let Some(pf) = info.recv().map_err(|_| Ex::error("proof worker info exited".to_string()))?.map_err(Ex::error)? {
                 trees.extend(e.lean_meta_replay_branch_info(&pf).map_err(Ex::error)?);
@@ -938,6 +835,11 @@ fn run_lint_job(
     });
     e.module_records.truncate(perm_records_len);
     e.eqn_thm_owner = saved_eqn_owner;
+    clear_branch_state(e);
+    res.map_err(|ex| format!("{ex:?}"))
+}
+
+fn clear_branch_state(e: &mut Elab<NativeMeta>) {
     e.realized_by.clear();
     e.realized_consts.clear();
     e.realizations_enabled.clear();
@@ -962,7 +864,6 @@ fn run_lint_job(
     e.aux_name_base = Name::ANON;
     e.aux_name_idx = 1;
     e.aux_name_parents.clear();
-    res.map_err(|ex| format!("{ex:?}"))
 }
 
 /// Drain completed pending proofs in exact source order.
