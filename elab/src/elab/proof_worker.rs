@@ -9,7 +9,6 @@ use std::thread::{Builder, JoinHandle};
 #[derive(Default)]
 pub(super) struct WorkerCursor {
     pub step: usize,
-    pub fn_ids: rustc_hash::FxHashMap<u32, u32>,
     pub remapped_nodes: rustc_hash::FxHashMap<u32, lean_rt::obj::Obj>,
     pub info_verifier: Option<lean_rt::containers::SendVerifier>,
     pub info_pure_cache: crate::elab::lean_meta::PureNodeCache,

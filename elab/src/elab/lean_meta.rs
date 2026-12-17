@@ -5974,8 +5974,7 @@ impl<C: Core> Elab<C> {
         let Some(mut meta) = Meta::enter(self) else {
             return Ok(Vec::new());
         };
-        let empty = rustc_hash::FxHashMap::default();
-        trees.replay(&mut meta.rt, &empty)
+        trees.replay(&mut meta.rt)
     }
 
     pub(crate) fn lean_meta_frontend_linters(&mut self, stx: &crate::syntax::Syntax) -> R<()> {

@@ -1534,22 +1534,22 @@ impl<H: Host> Rt<H> {
     /// The imported functions have the same IDs in every runtime using this directory.
     pub fn imported_function_count(&self) -> usize { self.fns.imported_len() }
 
-    /// The functions this runtime has beyond its imports, and its replacements of imported ones, for another runtime
-    /// of this process ([`Rt::install_local_decls`]): each one's ID here, name and current declaration, the
-    /// declarations marked shared between threads. A function this runtime registers (a host primitive known by name)
-    /// is installed by name. One with neither a declaration nor a registration (a name referenced only, or a head given
-    /// decoded) has nothing to install: [`LocalDecls::refused`] lists them.
-    /// Fast structural fingerprint of local/changed declarations so incremental proof step capture
-    /// can skip cloning `LocalDecls` when nothing changed.
+    /// Local declarations already in the shared directory travel through its
+    /// update log. An import overridden by the command runtime still needs
+    /// to be replayed as part of the command snapshot.
+    fn snapshot_locals(&self) -> std::ops::Range<usize> {
+        let start = self.fns.imported_len();
+        start..if self.local_registry.is_some() { start } else { self.fns.len() }
+    }
+
+    /// Structural fingerprint for incremental capture of the command snapshot.
     pub fn local_decls_fingerprint(&self) -> u64 {
-        let imported = self.fns.imported_len();
-        let mut h: u64 = (self.fns.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ (self.fns.changed.len() as u64);
+        let mut h = self.fns.changed.len() as u64;
         for (&id, f) in &self.fns.changed {
             let src = f.head.as_ref().map_or(0, Head::source_addr) as u64;
             h = h.wrapping_add(((id as u64) << 32) ^ src).rotate_left(13);
         }
-        for id in imported..self.fns.len() {
+        for id in self.snapshot_locals() {
             let f = &self.fns[id];
             let src = f.head.as_ref().map_or(0, Head::source_addr) as u64;
             let is_prim = f.kind.is_prim() as u64;
@@ -1558,12 +1558,13 @@ impl<H: Host> Rt<H> {
         h
     }
 
+    /// Transfer functions that are outside the shared directory by name.
     pub fn local_decls(&self) -> LocalDecls {
         let imported = self.fns.imported_len();
         let mut local = LocalDecls::default();
         let mut changed_ids: Vec<u32> = self.fns.changed.keys().copied().collect();
         changed_ids.sort_unstable();
-        for id in changed_ids.into_iter().map(|i| i as usize).chain(imported..self.fns.len()) {
+        for id in changed_ids.into_iter().map(|i| i as usize).chain(self.snapshot_locals()) {
             let f = &self.fns[id];
             if id < imported {
                 let Some(changed) = self.fns.changed.get(&(id as u32)).map(Box::as_ref) else { continue };
@@ -2180,10 +2181,22 @@ impl<H: Host> Rt<H> {
         matches!(self.entry[f as usize], Entry::Const(_) | Entry::ConstShared(_))
     }
 
-    /// A locally added or replaced constant whose value this runtime has already computed.
-    pub fn has_local_constant_value(&self, f: u32) -> bool {
+    /// Check just the functions reachable from a graph, including those
+    /// allocated on another thread since this runtime last synchronized.
+    pub fn check_closure_transfer(&mut self, f: u32) -> Result<(), &'static str> {
+        self.ensure_fn_id(f);
         let id = f as usize;
-        self.is_constant(f) && (id >= self.fns.imported_len() || self.fns.is_changed(id))
+        if id < self.fns.imported_len() && !self.fns.is_changed(id) {
+            return Ok(());
+        }
+        let fun = &self.fns[id];
+        if !fun.kind.is_prim() && fun.head.as_ref().and_then(Head::source).is_none() {
+            return Err("closure without a transferable declaration");
+        }
+        if self.is_constant(f) {
+            return Err("module-local cached constant");
+        }
+        Ok(())
     }
 
     /// A closure of `g` with the owned arguments `args` (the IR's `pap`).
@@ -4956,6 +4969,8 @@ mod tests {
         assert_ne!(first, other);
         let name = Obj::<crate::views::Name>::of_str("Pool.identity");
         let id = owner.fun_id_of(name.borrow());
+        assert!(worker.check_closure_transfer(id).is_ok());
+        assert!(worker.check_closure_transfer(first).is_err());
         let result = worker.apply_objs(Obj::closure(id, 1), [Obj::scalar(42)]).unwrap();
         assert_eq!(result.borrow().addr(), bx(42) as usize);
         assert_eq!(worker.fun_id_of(name.borrow()), id);
@@ -4978,8 +4993,10 @@ mod tests {
         let imports = owner.initialized_constants();
         assert!(imports.values.is_empty());
         worker.install_initialized_constants(imports);
+        let initial = owner.local_decls();
         worker.install_shared_local_registry(owner.shared_local_registry());
-        worker.install_local_decls(&owner.local_decls());
+        assert!(owner.local_decls().decls.is_empty());
+        worker.install_local_decls(&initial);
         assert!(matches!(worker.entry[0], Entry::Const(v) if v == value));
     }
 

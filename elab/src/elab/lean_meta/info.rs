@@ -1657,21 +1657,19 @@ impl BranchInfoTrees {
         }
         let stripped: Vec<Obj> = trees.iter().map(|t| strip_info_tree_envs(t.0.borrow()).erase()).collect();
         let refs: Vec<Ref<'_>> = stripped.iter().map(Obj::borrow).collect();
-        let empty = rustc_hash::FxHashSet::default();
         let v = verifier.get_or_insert_with(|| lean_rt::containers::SendVerifier::new(&rt.host.im));
-        let graph = super::proof_graph::BranchLeanGraph::capture_with_pure_cache(rt, &refs, &empty, v, pure_cache)?;
+        let graph = super::proof_graph::BranchLeanGraph::capture_with_pure_cache(rt, &refs, v, pure_cache)?;
         Ok(Self { graph })
     }
 
     pub(in crate::elab) fn replay<C: Core>(
         &self,
         rt: &mut Rt<H<C>>,
-        fn_ids: &rustc_hash::FxHashMap<u32, u32>,
     ) -> Result<Vec<LeanTree>, String> {
         let module = rt.elab().module;
         let cur_env = env::environment(rt, module).map_err(|Trap(t)| t)?;
         let mut empty_cache = rustc_hash::FxHashMap::default();
-        let replayed = self.graph.replay(rt, fn_ids, &mut empty_cache);
+        let replayed = self.graph.replay(rt, &mut empty_cache);
         let mut out = Vec::with_capacity(replayed.len());
         for obj in replayed {
             let tree = obj.downcast::<lean::InfoTree>().map_err(|e| format!("replayed info tree: {e}"))?;

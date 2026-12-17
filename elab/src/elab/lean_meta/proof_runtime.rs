@@ -236,7 +236,7 @@ mod tests {
                     // Under a persistent parent, as a value the proof worker receives.
                     let parent = lean_rt::obj::Obj::ctor(0, [root.clone(), untouched.clone()], 0);
                     parent.mark_persistent();
-                    BranchLeanGraph::capture(&mut layer.rt, &[parent.borrow()], &rustc_hash::FxHashSet::default()).unwrap()
+                    BranchLeanGraph::capture(&mut layer.rt, &[parent.borrow()]).unwrap()
                 };
                 let runtime = ProofRuntime::capture(&mut main).unwrap();
                 let worker = ProofWorker::start_native(runtime, move || Elab::new(crate::load(&snapshot))).unwrap();
@@ -250,7 +250,7 @@ mod tests {
                         let there = e.m.env.add_mapped_module(crate::env::MappedModule::deferred(path, 0, len, hash));
                         assert_ne!(there, m);
                         let mut layer = super::super::Meta::<NativeMeta>::enter(e).unwrap();
-                        let copied = graph.replay(&mut layer.rt, &rustc_hash::FxHashMap::default(), &mut rustc_hash::FxHashMap::default());
+                        let copied = graph.replay(&mut layer.rt, &mut rustc_hash::FxHashMap::default());
                         let parent = copied[0].borrow();
                         // The untouched root: first Lean's observation, then native use.
                         let untouched = parent.field(1);
@@ -384,10 +384,10 @@ mod tests {
                     let root = lean_rt::obj::Obj::ctor(0, [handle, pure.clone()], 0);
                     let address = root.borrow().field(0).addr();
                     let packet = super::super::proof_graph::BranchLeanGraph::capture(
-                        &mut layer.rt, &[root.borrow()], &rustc_hash::FxHashSet::default(),
+                        &mut layer.rt, &[root.borrow()],
                     ).unwrap();
                     let repeated = super::super::proof_graph::BranchLeanGraph::capture(
-                        &mut layer.rt, &[root.borrow()], &rustc_hash::FxHashSet::default(),
+                        &mut layer.rt, &[root.borrow()],
                     ).unwrap();
                     assert!(repeated.reuses(pure.borrow()));
                     let lasting_handle = super::super::handles::expr(&mut layer.rt.host, ty);
@@ -395,7 +395,7 @@ mod tests {
                     lasting.mark_persistent();
                     let lasting_address = lasting.borrow().field(0).addr();
                     let lasting_packet = super::super::proof_graph::BranchLeanGraph::capture(
-                        &mut layer.rt, &[lasting.borrow()], &rustc_hash::FxHashSet::default(),
+                        &mut layer.rt, &[lasting.borrow()],
                     ).unwrap();
                     (packet, repeated, address, pure.borrow().addr(), lasting_packet, lasting_address)
                 };
@@ -411,14 +411,14 @@ mod tests {
                         assert_eq!(e.m.massign[goal_id as usize], Some(e.m.st.fvar(fvar_id)));
                         let (graph, repeated_graph, source_handle, pure, lasting_graph, lasting_handle) = graph;
                         let mut layer = super::super::Meta::<NativeMeta>::enter(e).unwrap();
-                        let copied = graph.replay(&mut layer.rt, &rustc_hash::FxHashMap::default(), &mut rustc_hash::FxHashMap::default());
+                        let copied = graph.replay(&mut layer.rt, &mut rustc_hash::FxHashMap::default());
                         let child = copied[0].borrow().field(0);
                         assert_ne!(child.addr(), source_handle);
-                        let repeated = repeated_graph.replay(&mut layer.rt, &rustc_hash::FxHashMap::default(), &mut rustc_hash::FxHashMap::default());
+                        let repeated = repeated_graph.replay(&mut layer.rt, &mut rustc_hash::FxHashMap::default());
                         assert_eq!(repeated[0].borrow().field(1).addr(), pure);
                         assert_ne!(repeated[0].borrow().field(0).addr(), source_handle);
                         let (_, copied_id) = super::super::handles::handle_id(child).unwrap();
-                        let lasting = lasting_graph.replay(&mut layer.rt, &rustc_hash::FxHashMap::default(), &mut rustc_hash::FxHashMap::default());
+                        let lasting = lasting_graph.replay(&mut layer.rt, &mut rustc_hash::FxHashMap::default());
                         let lasting_child = lasting[0].borrow().field(0);
                         assert_ne!(lasting_child.addr(), lasting_handle);
                         let (_, lasting_id) = super::super::handles::handle_id(lasting_child).unwrap();

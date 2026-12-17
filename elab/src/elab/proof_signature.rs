@@ -77,7 +77,7 @@ impl ProofStepDelta {
         self.module.install_permanent(e)?;
         lean_meta::with_proof_runtime(e, |rt| {
             lean_meta::install_proof_scope_ref(rt, &self.ext_scope);
-            self.ext_states.install_incremental(rt, &mut cursor.fn_ids, &mut cursor.remapped_nodes)
+            self.ext_states.install_incremental(rt, &mut cursor.remapped_nodes)
         }).ok_or("proof worker has no Lean runtime")??;
         Ok(())
     }

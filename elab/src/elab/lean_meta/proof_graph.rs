@@ -52,42 +52,38 @@ impl BranchLeanGraph {
     #[cfg(test)]
     pub(super) fn reuses(&self, o: Ref<'_>) -> bool { self.shared_roots.contains(&o.addr()) }
 
-    pub(super) fn capture<C: Core>(rt: &mut Rt<MetaHost<C>>, roots: &[Ref<'_>], refused_functions: &FxHashSet<u32>) -> Result<Self, String> {
-        super::env::with_proof_objects(rt, |rt, objects| Self::capture_indexed(rt, objects, roots, refused_functions, None, None, None))
+    pub(super) fn capture<C: Core>(rt: &mut Rt<MetaHost<C>>, roots: &[Ref<'_>]) -> Result<Self, String> {
+        super::env::with_proof_objects(rt, |rt, objects| Self::capture_indexed(rt, objects, roots, None, None, None))
     }
 
     pub(super) fn capture_with_pure_cache<C: Core>(
         rt: &mut Rt<MetaHost<C>>,
         roots: &[Ref<'_>],
-        refused_functions: &FxHashSet<u32>,
         verifier: &mut SendVerifier,
         pure_cache: &mut PureNodeCache,
     ) -> Result<Self, String> {
         super::env::with_proof_objects(rt, |rt, objects| {
-            Self::capture_indexed(rt, objects, roots, refused_functions, Some(verifier), None, Some(pure_cache))
+            Self::capture_indexed(rt, objects, roots, Some(verifier), None, Some(pure_cache))
         })
     }
 
     pub(super) fn capture_with_cache<C: Core>(
         rt: &mut Rt<MetaHost<C>>,
         roots: &[Ref<'_>],
-        refused_functions: &FxHashSet<u32>,
         verifier: &mut SendVerifier,
         cache: &mut GraphCaptureCache,
     ) -> Result<Self, String> {
-        super::env::with_proof_objects(rt, |rt, objects| Self::capture_indexed(rt, objects, roots, refused_functions, Some(verifier), Some(cache), None))
+        super::env::with_proof_objects(rt, |rt, objects| Self::capture_indexed(rt, objects, roots, Some(verifier), Some(cache), None))
     }
 
     fn capture_indexed<'a, C: Core>(
         rt: &mut Rt<MetaHost<C>>,
         objects: &mut handles::Objects,
         roots: &[Ref<'a>],
-        refused_functions: &FxHashSet<u32>,
         verifier: Option<&mut SendVerifier>,
         mut cache: Option<&mut GraphCaptureCache>,
         mut pure_cache: Option<&mut PureNodeCache>,
     ) -> Result<Self, String> {
-        let imported_fns = rt.imported_function_count();
         let mut seen = FxHashSet::default();
         let mut impure = FxHashSet::default();
         let mut image_roots = FxHashSet::default();
@@ -107,8 +103,7 @@ impl BranchLeanGraph {
             if o.is_scalar() { continue; }
             let kind = o.object_kind();
             if ready {
-                let local_closure = o.closure().is_some_and(|c| (c.fun_id() as usize) >= imported_fns);
-                if local_closure || matches!(kind, ObjKind::External | ObjKind::Ref | ObjKind::Thunk | ObjKind::Task | ObjKind::Promise) {
+                if matches!(kind, ObjKind::External | ObjKind::Ref | ObjKind::Thunk | ObjKind::Task | ObjKind::Promise) {
                     if impure.insert(o.addr()) && cache.is_some() {
                         newly_impure_addrs.push(o.addr());
                     }
@@ -152,12 +147,8 @@ impl BranchLeanGraph {
             match kind {
                 ObjKind::Ctor(_) | ObjKind::Array | ObjKind::Closure => {
                     if let Some(closure) = o.closure() {
-                        let fid = closure.fun_id();
-                        if refused_functions.contains(&fid) {
-                            refusals.insert("closure without a transferable declaration".to_string());
-                        }
-                        if rt.has_local_constant_value(fid) {
-                            refusals.insert("module-local cached constant".to_string());
+                        if let Err(reason) = rt.check_closure_transfer(closure.fun_id()) {
+                            refusals.insert(reason.to_string());
                         }
                     }
                     pending.extend(o.children().rev().map(|field| (field, false)));
@@ -218,9 +209,8 @@ impl BranchLeanGraph {
         let owned: Vec<Obj> = if send_replacements.is_empty() {
             roots.iter().map(|&o| o.to_owned()).collect()
         } else {
-            let empty_fns = FxHashMap::default();
             roots.iter().map(|&o| {
-                remap(o, &image_roots, &shared_roots, &send_replacements, &empty_fns, usize::MAX, &mut send_memo)
+                remap(o, &image_roots, &shared_roots, &send_replacements, &mut send_memo)
             }).collect()
         };
         // Remap lazy_tries keys if a lazy_marker was copied during send_remap (e.g. its entries hit reused_impure).
@@ -286,10 +276,12 @@ impl BranchLeanGraph {
     pub(super) fn replay<C: Core>(
         &self,
         rt: &mut Rt<MetaHost<C>>,
-        function_ids: &FxHashMap<u32, u32>,
         cached_nodes: &mut FxHashMap<u32, Obj>,
     ) -> Vec<Obj> {
         assert_eq!(rt.imported_function_count(), self.imported_functions, "proof runtimes share the same imported functions");
+        // The graph can arrive from either side of the pool. Closure IDs
+        // belong to the shared directory, including closures in info trees.
+        rt.sync_local_registry();
         let terms = self.terms.replay_ref(rt.elab().m.st());
         let mut exprs = terms.exprs.into_iter();
         let mut levels = terms.levels.into_iter();
@@ -314,8 +306,6 @@ impl BranchLeanGraph {
                 &self.lazy_tries,
                 &self.reused_impure,
                 &self.save_impure,
-                function_ids,
-                self.imported_functions,
                 &mut memo,
                 cached_nodes,
             )
@@ -333,8 +323,6 @@ fn remap_worker<C: Core>(
     lazy_tries: &FxHashMap<usize, usize>,
     reused_impure: &FxHashMap<usize, u32>,
     save_impure: &FxHashMap<usize, u32>,
-    function_ids: &FxHashMap<u32, u32>,
-    imported: usize,
     memo: &mut FxHashMap<usize, Obj>,
     cached_nodes: &mut FxHashMap<u32, Obj>,
 ) -> Obj {
@@ -376,11 +364,10 @@ fn remap_worker<C: Core>(
             }
             super::simp::trie::lazy::rebuild_from_graph(rt, lkind, base, entries)
         } else {
-            let needs_copy = o.closure().is_some_and(|c| (c.fun_id() as usize) >= imported)
-                || o.children().any(|child| !child.is_scalar() && !certified(child)
+            let needs_copy = o.children().any(|child| !child.is_scalar() && !certified(child)
                     && !memo.get(&child.addr()).expect("mapped child").borrow().same(child));
             if needs_copy {
-                copy_with_children(o, image_roots, shared_roots, function_ids, imported, memo)
+                copy_with_children(o, image_roots, shared_roots, memo)
             } else {
                 o.to_owned()
             }
@@ -393,9 +380,9 @@ fn remap_worker<C: Core>(
     memo.get(&root.addr()).expect("mapped root").clone()
 }
 
-/// Copy only the path from `root` to `replacements` and local closures, preserving every other node by reference.
+/// Copy only the path from `root` to `replacements`, preserving every other node by reference.
 fn remap(root: Ref<'_>, image_roots: &FxHashSet<usize>, shared_roots: &FxHashSet<usize>,
-    replacements: &FxHashMap<usize, Obj>, function_ids: &FxHashMap<u32, u32>, imported: usize,
+    replacements: &FxHashMap<usize, Obj>,
     memo: &mut FxHashMap<usize, Obj>) -> Obj {
     let certified = |o: Ref<'_>| image_roots.contains(&o.addr()) || shared_roots.contains(&o.addr());
     if root.is_scalar() || certified(root) { return root.to_owned(); }
@@ -411,20 +398,18 @@ fn remap(root: Ref<'_>, image_roots: &FxHashSet<usize>, shared_roots: &FxHashSet
             pending.extend(o.children().rev().map(|child| (child, false)));
             continue;
         }
-        let needs_copy = o.closure().is_some_and(|c| (c.fun_id() as usize) >= imported)
-            || o.children().any(|child| !child.is_scalar() && !certified(child)
+        let needs_copy = o.children().any(|child| !child.is_scalar() && !certified(child)
                 && !memo.get(&child.addr()).expect("mapped child").borrow().same(child));
-        let value = if needs_copy { copy_with_children(o, image_roots, shared_roots, function_ids, imported, memo) }
+        let value = if needs_copy { copy_with_children(o, image_roots, shared_roots, memo) }
         else { o.to_owned() };
         memo.insert(o.addr(), value);
     }
     memo.get(&root.addr()).expect("mapped root").clone()
 }
 
-/// Allocate a copy of `o` with its children replaced by their mapped values, and for a closure the
-/// worker's function.
-fn copy_with_children(o: Ref<'_>, image_roots: &FxHashSet<usize>, shared_roots: &FxHashSet<usize>, function_ids: &FxHashMap<u32, u32>,
-    imported: usize, memo: &FxHashMap<usize, Obj>) -> Obj {
+/// Replace captured values while keeping the function ID shared by all runtimes.
+fn copy_with_children(o: Ref<'_>, image_roots: &FxHashSet<usize>, shared_roots: &FxHashSet<usize>,
+    memo: &FxHashMap<usize, Obj>) -> Obj {
     let mapped = |old: Ref<'_>| -> Obj {
         if old.is_scalar() || image_roots.contains(&old.addr()) || shared_roots.contains(&old.addr()) { old.to_owned() }
         else { memo.get(&old.addr()).expect("mapped child").clone() }
@@ -441,10 +426,7 @@ fn copy_with_children(o: Ref<'_>, image_roots: &FxHashSet<usize>, shared_roots: 
         ObjKind::Array => Obj::array(o.children().map(mapped)),
         ObjKind::Closure => {
             let closure = o.closure().expect("a closure");
-            let source = closure.fun_id();
-            let target = function_ids.get(&source).copied()
-                .unwrap_or_else(|| { assert!((source as usize) < imported, "a local closure has a worker function"); source });
-            Obj::closure_of(target, closure.arity(), o.children().map(mapped).collect())
+            Obj::closure_of(closure.fun_id(), closure.arity(), o.children().map(mapped).collect())
         }
         _ => unreachable!("only immutable compounds have changed children"),
     }
@@ -462,24 +444,25 @@ mod tests {
         let mut replacements = FxHashMap::default();
         replacements.insert(old.borrow().addr(), replacement.clone().erase());
         let mut memo = FxHashMap::default();
-        let copied = remap(root.borrow(), &FxHashSet::default(), &FxHashSet::default(), &replacements, &FxHashMap::default(), 0, &mut memo);
+        let copied = remap(root.borrow(), &FxHashSet::default(), &FxHashSet::default(), &replacements, &mut memo);
         assert!(!copied.borrow().same(root.borrow()));
         assert!(copied.borrow().field(0).same(replacement.borrow()));
         assert!(copied.borrow().field(1).same(replacement.borrow()));
         assert!(root.borrow().field(0).same(old.borrow()));
-        let unchanged = remap(root.borrow(), &FxHashSet::default(), &FxHashSet::default(), &FxHashMap::default(), &FxHashMap::default(), 0, &mut FxHashMap::default());
+        let unchanged = remap(root.borrow(), &FxHashSet::default(), &FxHashSet::default(), &FxHashMap::default(), &mut FxHashMap::default());
         assert!(unchanged.borrow().same(root.borrow()));
     }
 
     #[test]
-    fn remapping_replaces_a_runtime_local_closure_id() {
-        let source = Obj::closure(99, 1);
-        let mut functions = FxHashMap::default();
-        functions.insert(99, 121);
-        let copied = remap(source.borrow(), &FxHashSet::default(), &FxHashSet::default(), &FxHashMap::default(), &functions, 10, &mut FxHashMap::default());
-        assert_eq!(source.borrow().closure().unwrap().fun_id(), 99);
-        assert_eq!(copied.borrow().closure().unwrap().fun_id(), 121);
-        assert!(!source.borrow().same(copied.borrow()));
+    fn remapping_preserves_local_closure_ids_and_replaces_captures() {
+        let captured = Obj::string("header").erase();
+        let source = Obj::closure_of(99, 2, vec![captured.clone()]);
+        let replacement = Obj::string("worker").erase();
+        let replacements = FxHashMap::from_iter([(captured.borrow().addr(), replacement.clone())]);
+        let copied = remap(source.borrow(), &FxHashSet::default(), &FxHashSet::default(), &replacements, &mut FxHashMap::default());
+        assert_eq!(copied.borrow().closure().unwrap().fun_id(), 99);
+        assert!(copied.borrow().children().next().unwrap().same(replacement.borrow()));
+        assert!(source.borrow().children().next().unwrap().same(captured.borrow()));
     }
 
     #[test]
@@ -490,7 +473,7 @@ mod tests {
         let root = Obj::ctor(0, [imported.clone(), old.clone().erase()], 0);
         let replacement = Obj::string("worker");
         let replacements = FxHashMap::from_iter([(old.borrow().addr(), replacement.clone().erase())]);
-        let copied = remap(root.borrow(), &FxHashSet::default(), &FxHashSet::default(), &replacements, &FxHashMap::default(), 0, &mut FxHashMap::default());
+        let copied = remap(root.borrow(), &FxHashSet::default(), &FxHashSet::default(), &replacements, &mut FxHashMap::default());
         assert!(copied.borrow().field(0).same(imported.borrow()));
         assert!(copied.borrow().field(1).same(replacement.borrow()));
     }
@@ -500,7 +483,7 @@ mod tests {
         let root = Obj::ctor(0, [Obj::scalar(1)], 0);
         assert!(root.is_exclusive());
         let shared = FxHashSet::from_iter([root.borrow().addr()]);
-        let copy = remap(root.borrow(), &FxHashSet::default(), &shared, &FxHashMap::default(), &FxHashMap::default(), 0,
+        let copy = remap(root.borrow(), &FxHashSet::default(), &shared, &FxHashMap::default(),
             &mut FxHashMap::default());
         assert!(copy.borrow().same(root.borrow()));
         assert!(!root.is_exclusive());

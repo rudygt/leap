@@ -1825,9 +1825,8 @@ impl BranchExtensionStates {
             for (i, s) in realize::version_states(rt, checked_version) { checked_states.push((i, add(s))); }
         }
         let local_decls = rt.local_decls();
-        let refused = local_decls.refused().iter().map(|&(id, _)| id).collect();
         let root_refs: Vec<_> = roots.iter().map(|s| s.ref_handle()).collect();
-        let graph = super::proof_graph::BranchLeanGraph::capture(rt, &root_refs, &refused)?;
+        let graph = super::proof_graph::BranchLeanGraph::capture(rt, &root_refs)?;
         Ok(Self { local_decls, graph, base, current: current_states, checked: checked_states,
             checked_is_current, checked_constants,
             scope_len: rt.host.exts.scope_log.len() })
@@ -1841,9 +1840,9 @@ impl BranchExtensionStates {
         if rt.host.exts.scope_log.len() != self.scope_len {
             return Err("proof scope operations differ at extension install".into());
         }
-        let function_ids = rt.install_local_decls(&self.local_decls);
+        rt.install_local_decls(&self.local_decls);
         let mut empty_cache = FxHashMap::default();
-        let values = self.graph.replay(rt, &function_ids, &mut empty_cache);
+        let values = self.graph.replay(rt, &mut empty_cache);
         let state = |index: usize| State::of(values[index].borrow());
         let revision = super::record_revision();
         for (i, index) in self.base {
@@ -1895,7 +1894,6 @@ pub(in crate::elab) struct BranchExtensionStateTracker {
     checked_states: FxHashMap<usize, State>,
     checked_is_current: bool,
     local_decls_fp: Option<u64>,
-    cached_refused: rustc_hash::FxHashSet<u32>,
     seen_record_id: u64,
     lean_record_exts: rustc_hash::FxHashSet<usize>,
     send_verifier: Option<lean_rt::containers::SendVerifier>,
@@ -2082,21 +2080,14 @@ impl BranchExtensionStatesDelta {
         }
 
         let fp = rt.local_decls_fingerprint();
-        let (local_decls, next_refused) = if tracker.local_decls_fp != Some(fp) {
-            let ld = rt.local_decls();
-            let refused: rustc_hash::FxHashSet<u32> = ld.refused().iter().map(|&(id, _)| id).collect();
-            (Some(ld), Some(refused))
-        } else {
-            (None, None)
-        };
+        let local_decls = (tracker.local_decls_fp != Some(fp)).then(|| rt.local_decls());
 
         let graph = if roots.is_empty() {
             None
         } else {
-            let refused = next_refused.as_ref().unwrap_or(&tracker.cached_refused);
             let root_refs: Vec<_> = roots.iter().map(|s| s.ref_handle()).collect();
             let verifier = tracker.send_verifier.get_or_insert_with(|| lean_rt::containers::SendVerifier::new(&rt.host.im));
-            Some(super::proof_graph::BranchLeanGraph::capture_with_cache(rt, &root_refs, refused, verifier, &mut tracker.graph_cache)?)
+            Some(super::proof_graph::BranchLeanGraph::capture_with_cache(rt, &root_refs, verifier, &mut tracker.graph_cache)?)
         };
 
         // Commit tracker updates only after capture succeeds.
@@ -2105,9 +2096,6 @@ impl BranchExtensionStatesDelta {
         tracker.checked_states = next_checked_states;
         tracker.checked_is_current = checked_is_current;
         tracker.local_decls_fp = Some(fp);
-        if let Some(refused) = next_refused {
-            tracker.cached_refused = refused;
-        }
         tracker.seen_record_id = max_seen_id;
         tracker.lean_record_exts.extend(extra_lean_exts);
         tracker.initialized = true;
@@ -2137,7 +2125,6 @@ impl BranchExtensionStatesDelta {
     pub(in crate::elab) fn install_incremental<C: Core>(
         &self,
         rt: &mut Rt<H<C>>,
-        function_ids: &mut FxHashMap<u32, u32>,
         cached_nodes: &mut FxHashMap<u32, Obj>,
     ) -> Result<(), String> {
         if rt.host.exts.scope_log.len() != self.scope_len {
@@ -2148,10 +2135,10 @@ impl BranchExtensionStatesDelta {
             ));
         }
         if let Some(local_decls) = &self.local_decls {
-            *function_ids = rt.install_local_decls(local_decls);
+            rt.install_local_decls(local_decls);
         }
         let values = match &self.graph {
-            Some(g) => g.replay(rt, function_ids, cached_nodes),
+            Some(g) => g.replay(rt, cached_nodes),
             None => Vec::new(),
         };
         let state = |index: usize| State::of(values[index].borrow());
