@@ -40,6 +40,13 @@ unsafe def loadWorkspaceHere (installPath : String) : IO Workspace := do
   let some ws := ws? | throw <| IO.userError s!"could not load Lake workspace {config.wsDir}: {log}"
   return ws
 
+/-- Load the workspace for a user-facing command, printing Lake's configuration diagnostics.
+Internal queries such as `options` return only their machine-readable output. -/
+unsafe def loadWorkspaceForCLI (installPath : String) : IO Workspace := do
+  let config ← loadConfigHere installPath
+  let some ws ← withWorkspaceLock config.wsDir (Lake.loadWorkspace config).toBaseIO | IO.Process.exit 1
+  return ws
+
 /-- `lake update PACKAGE…` in the current directory, with the toolchain installed at `installPath`: Lake's
 `updateManifest`, which resolves the root's dependencies (all, or `packages` and what they require), materializes them,
 writes the manifest and runs the packages' post-update hooks, its log printed as Lake prints it. Exits 1 when it fails. -/
@@ -719,13 +726,13 @@ toolchain's installation. -/
 unsafe def runMain : List String → IO Unit
   | ["options", targetList, installPath] => do options (← loadWorkspaceHere installPath) targetList
   | "meta" :: out :: installPath :: keep :: nativesSysroot :: nativesOut :: specs => do
-      workspaceMeta (← loadWorkspaceHere installPath) out keep nativesSysroot nativesOut specs
+      workspaceMeta (← loadWorkspaceForCLI installPath) out keep nativesSysroot nativesOut specs
   | ["natives", libraries, out, installPath] => do natives (← loadWorkspaceHere installPath) libraries out
   | ["natives-check", libraries, out, installPath] => do nativesCheck (← loadWorkspaceHere installPath) libraries out
   | ["custom-targets", targetsFile, installPath] => do customTargets (← loadWorkspaceHere installPath) targetsFile
   | ["stock", modules, out, installPath, githash] => do stock (← loadWorkspaceHere installPath) modules out githash
   | ["driver", kind, out, installPath] => do driver (← loadWorkspaceHere installPath) kind out
-  | "script" :: pkg :: name :: installPath :: args => do script (← loadWorkspaceHere installPath) pkg name args
+  | "script" :: pkg :: name :: installPath :: args => do script (← loadWorkspaceForCLI installPath) pkg name args
   | "update" :: installPath :: packages => do update installPath packages
   | _ => throw <| IO.userError <|
       "expected `options TARGETS PREFIX`, `plan OUT PREFIX KEEP TARGET…`, `natives LIBRARIES OUT PREFIX`, " ++

@@ -13,7 +13,7 @@ Your own stream (from the orchestrator) says which of these you're driving. Spee
 
 ## How to work
 
-- The goal is a correct and complete Lean elaborator, not passing boards; failing modules only point at what to do next. Port a component whole: read Lean's source for it, port every branch, option and error path, and compute from the same data Lean does. No special cases, no stubs for paths Lean handles, no fixes that only make one test pass.
+- The goal is a correct and complete Lean elaborator, not passing boards; failing modules only point at what to do next. Port a component whole: read Lean's source for it, port every branch, option and error path, and compute from the same data Lean does. No special cases, no stubs for paths Lean handles, no fixes that only make one test pass. Dedicated fast paths are for Lean behavior a very large number of Lean users rely on (core, widely used Batteries or Mathlib tactics and extensions), identified robustly; never for one project or library its users don't share, and never for building one library itself (a shortcut that only speeds up building Mathlib, not projects that use it, doesn't qualify).
 - Fix a class of bug by design (types, data structures, invariants), not with runtime checks or guards.
 - Design for speed and memory up front: no copied environments or extension states, no eager work Lean does lazily, no per-command work Lean skips.
 - Shared scripts and tooling (`bench/remote`, `bench/gate`, the lanes) have no owner: when one slows or blocks your work, fix it yourself.
@@ -22,7 +22,7 @@ Your own stream (from the orchestrator) says which of these you're driving. Spee
 - Decide implementation questions yourself. Work autonomously through your stream; while a long job runs, work on the next thing.
 - Don't do evidence work: no certificates, status narratives, run reports or bookkeeping files. Docs are evergreen: what the system is and how to run it, no history and no commit hashes.
 - Kernel proof workers must fix Lean warnings as soon as they appear. Never ship proof code with warnings or suppress them to pass the build. Follow the proof landing rules in [kernel/AGENTS.md](../kernel/AGENTS.md).
-- Develop kernel proofs at 20,000 heartbeats. Use 20,000 from the first attempt when removing an override. Fix slow proofs immediately. Only an individual proof that would require major reengineering at 20,000 may use Lean's default 200,000. Never exceed 200,000 or disable the limit.
+- Develop kernel proofs at 20,000 heartbeats. Use 20,000 from the first attempt when removing an override. Fix slow proofs immediately. Only an individual proof that would require major reengineering at 20,000 may use Lean's default 200,000. Never exceed 200,000 or disable the limit. Never make a proof, tactic or command depend on heartbeat counts or time (`IO.getNumHeartbeats`, splitting work into batches to fit a limit): fix the bottleneck instead.
 - A fix for a failure in a real project counts only after a plain `leap build` (no targets) of the whole project passes on the same warm checkout, so every downstream module, including audit modules, builds with the fix.
 
 ## Compatibility

@@ -1,23 +1,20 @@
 #!/usr/bin/env python3
-"""pr-watch.py: start the pull-request checks (bench/remote/pr-check) of each open PR to main, not a draft, whose head
-branch is zksecurity/leap's own (not a fork's) and whose head commit was authored or pushed by mitschabaude-bot or a
-member of the zksecurity organization, once per head commit: a commit with either check's status, or that this host
-submitted (R/pr-watch/SHA), is not checked again. A newer head of a PR cancels the PR's running check of an older one,
-whose statuses then name the newer head. A draft runs no checks: marking it ready for review starts them at its head. A
-fork's PR, or a commit no member authored or pushed, waits for a maintainer to review it and run pr-check. The compile
-check runs on PR_VM, and each check's end is an event in infra's thread. Run each minute by watch-main.sh (duty_minute),
-while ~/code/leap's checkout is on origin/main's history, as pr-check needs."""
+"""pr-watch.py: start the pull-request CI (bench/remote/pr-check) of each open PR to main that is not a draft, once
+per head commit: a commit with either check's status, or that this host submitted (R/pr-watch/SHA), is not checked
+again. A PR whose head branch is zksecurity/leap's own runs at once: pushing there takes write access, which only the
+repository's collaborators have. Any other PR (a fork's) runs once a collaborator with write access approves its head
+commit in a review (GitHub's approving review, on that commit): each new push waits for a new approval, as GitHub's
+"approve and run" does. A draft runs no checks: marking it ready for review starts them at its head. A newer head of a
+PR cancels the PR's running check of an older one, whose statuses then name the newer head. Each check's end is an
+event in infra's thread. Run each minute by watch-main.sh (duty_minute), while ~/code/leap's checkout is on
+origin/main's history, as pr-check needs."""
 import json
 import os
 from pathlib import Path
 import subprocess
 
 REPO = "zksecurity/leap"
-ORG = "zksecurity"
-BOT = "mitschabaude-bot"
 CONTEXTS = ("Leap / Internal CI", "Leap / CLI smoke and performance")
-# The VM the checks' compile check runs on (pr-check's REMOTE_VM): no worker's own.
-PR_VM = "bx_sz236e6j"
 ROOT = Path.home() / "code/leap"
 R = Path.home() / "code/leap-scratch/remote"
 SUBMITTED = R / "pr-watch"
@@ -27,27 +24,25 @@ def gh(*args):
     return json.loads(subprocess.check_output(["gh", "api", *args], timeout=60))
 
 
-member_cache = {}
+writers = {}
 
 
-def trusted(login):
-    """Whether LOGIN is mitschabaude-bot or a member of the zksecurity organization."""
-    if not login:
-        return False
-    if login not in member_cache:
-        member_cache[login] = login == BOT or subprocess.run(
-            ["gh", "api", "--silent", f"orgs/{ORG}/members/{login}"], capture_output=True, timeout=60).returncode == 0
-    return member_cache[login]
+def can_write(login):
+    """Whether LOGIN has write access to the repository (admin, maintain or write)."""
+    if login not in writers:
+        permission = gh(f"repos/{REPO}/collaborators/{login}/permission").get("permission")
+        writers[login] = permission in ("admin", "maintain", "write")
+    return writers[login]
 
 
-def eligible(pr):
-    """Whether PR's head commit was authored or pushed by a trusted login (trusted)."""
-    sha, branch = pr["head"]["sha"], pr["head"]["ref"]
-    commit = gh(f"repos/{REPO}/commits/{sha}")
-    if trusted((commit.get("author") or {}).get("login")):
+def admitted(pr):
+    """Whether PR's head commit runs: a branch of the repository's own, or a head a writer approved in a review."""
+    if (pr["head"].get("repo") or {}).get("full_name") == REPO:
         return True
-    pushes = gh(f"repos/{REPO}/activity?ref=refs/heads/{branch}&activity_type=push&per_page=30")
-    return any(p.get("after") == sha and trusted((p.get("actor") or {}).get("login")) for p in pushes)
+    sha = pr["head"]["sha"]
+    reviews = gh(f"repos/{REPO}/pulls/{pr['number']}/reviews?per_page=100")
+    return any(r.get("state") == "APPROVED" and r.get("commit_id") == sha and can_write((r.get("user") or {}).get("login"))
+               for r in reviews)
 
 
 def running_checks(number):
@@ -76,14 +71,14 @@ def main():
     SUBMITTED.mkdir(exist_ok=True)
     infra = (R / "kernel-audit/infra").read_text().strip()
     for pr in gh(f"repos/{REPO}/pulls?state=open&base=main&per_page=100"):
-        if pr.get("draft") or (pr["head"].get("repo") or {}).get("full_name") != REPO:
+        if pr.get("draft"):
             continue
         number, sha = pr["number"], pr["head"]["sha"]
         if (SUBMITTED / sha).exists():
             continue
         if {s["context"] for s in gh(f"repos/{REPO}/commits/{sha}/statuses?per_page=100")} & set(CONTEXTS):
             continue
-        if not eligible(pr):
+        if not admitted(pr):
             continue
         jobs = running_checks(number)
         if sha in jobs.values():
@@ -97,7 +92,7 @@ def main():
             print(f"PR #{number}: cancelled the check of {old[:12]} (job {job}) for {sha[:12]}", flush=True)
         (SUBMITTED / sha).write_text(f"{number}\n")
         subprocess.run([str(ROOT / "bench/remote/pr-check"), "submit", str(number), sha], check=True, cwd=ROOT,
-                       env=dict(os.environ, REMOTE_VM=PR_VM, T3CODE_THREAD_ID=infra))
+                       env=dict(os.environ, T3CODE_THREAD_ID=infra))
         print(f"PR #{number}: submitted the checks of {sha[:12]}", flush=True)
 
 

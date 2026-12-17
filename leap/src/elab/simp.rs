@@ -2266,8 +2266,7 @@ impl<C: Core> Elab<C> {
                         let pt = self.m.infer(proof)?;
                         let pt = self.m.whnf(pt)?;
                         let E::Pi(name, ..) = self.m.st_ref().get(pt) else { return fail() };
-                        let name = self.m.st().names.erase_macro_scopes(name);
-                        self.m.st().names.append(tag, name)
+                        super::hygiene::append_tag(&mut self.m.st().names, tag, name)
                     };
                     let (rhs, h) = self.conv_goal_for_tagged(arg, tag)?;
                     e_new = self.m.st().app(e_new, rhs);
@@ -4759,16 +4758,12 @@ impl<C: Core> Elab<C> {
         self.m.restore(s);
         let ps = ps?;
         let plain = !inv && eq?;
-        // Stock's keys where the statement has `no_index` annotations.
-        let stock = self.m.info().no_index_keys.get(&(c, inv)).filter(|ks| ks.len() == ps.len());
+        // A theorem's type carries its no_index annotations. Compute its path in the current
+        // environment, including reducibility attributes installed after the theorem was declared.
         let mut out = Vec::new();
         for i in 0..ps.len() {
             let proof = if plain { LocalProof::Const(c) } else { LocalProof::ConstPre(c, i as u32, inv) };
             if let Some((keys, perm)) = self.local_proof_keys_val(proof)? {
-                let keys = match &stock {
-                    Some(ks) => ks[i].clone(),
-                    None => keys,
-                };
                 out.push((proof, keys, perm));
             }
         }

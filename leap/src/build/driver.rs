@@ -304,7 +304,7 @@ fn build_with(
     let deps = out.join("deps");
     std::fs::create_dir_all(&deps).expect("create OUT/deps");
     let _set_reader_lease = super::deps::acquire_reader_lease(&set.dir);
-    let (mut settings, leap_only, olean_only, skip_precompile, native_keys) = match inputs {
+    let (mut settings, leap_only, olean_only, skip_precompile, mut native_keys) = match inputs {
         super::Inputs::Stock { project, .. } => {
             let targets: Vec<_> = (full_deps..layout.names.len()).filter(|&k| selected[k]).map(|k| layout.names[k].as_str()).collect();
             let mut settings = super::options::resolve(project, lake_workspace, &targets);
@@ -459,6 +459,8 @@ fn build_with(
             },
         ));
     }
+    let selected_build_count = (full_deps..layout.names.len()).filter(|&k| selected[k]).count();
+    crate::elab::lean_meta::set_multi_module_build(selected_build_count >= 16);
     crate::elab::lean_meta::set_build_imports(&roots, startup_roots, &layout.names[full_deps..], images, parser_bootstrap.is_some() || toolchain);
     eprintln!("dependency snapshot prepared: {:.3} G instructions", (crate::instr::count_with_workers() - dependency_start) as f64 / 1e9);
     let i0 = crate::instr::raw();
@@ -578,7 +580,14 @@ fn build_with(
     m.modules = Some(modules);
     m.info.cache_views(&snap);
     let planned_modules: Vec<u32> = if program_extra.is_empty() {
-        order.iter().map(|&k| k as u32).collect()
+        if let Some(pre) = precomputed_user_cache.as_ref() {
+            order.iter().copied()
+                .filter(|&k| pre.hits[k].as_ref().and_then(|o| o.as_ref()).is_none())
+                .map(|k| k as u32)
+                .collect()
+        } else {
+            order.iter().map(|&k| k as u32).collect()
+        }
     } else {
         (layout.deps..full_deps)
             .chain(order.iter().copied())
@@ -634,6 +643,7 @@ fn build_with(
         e.restore_recursion(recursion);
     }
     drop(set_recursions);
+    crate::elab::return_freed_memory();
     let parser_boot = bootstrap.map(|set| std::rc::Rc::new(load_parser_bootstrap(set, &mut e.m.st.names)));
     let first_parser_name = e.m.st.names.len();
     let runtime = if shared_base_ps.is_some() {
@@ -735,6 +745,7 @@ fn build_with(
     let top_out = out;
     let lane_out;
     let mut save_lane_learning = false;
+    let mut in_process_single = false;
     let out: &Path = if let Some(lanes) = lanes.as_deref() {
         assert!(memory.is_none(), "the lanes' parent forks before starting a sampler");
         let dep_kernel_cache = (matches!(inputs, super::Inputs::Plan { .. })
@@ -774,8 +785,11 @@ fn build_with(
             zygote.build_image_caches();
         }
         crate::elab::return_freed_memory();
-        crate::elab::lean_meta::freeze_import_layers();
+        if zygote.remaining_unpublished() > 1 {
+            crate::elab::lean_meta::freeze_import_layers();
+        }
         super::startup_files::record(inputs, &started_list);
+        drop(started_list);
         let shared = (crate::instr::count_with_workers() - startup, crate::instr::cycles_with_workers() - startup_cycles);
         if *startup_only {
             drop(zygote);
@@ -783,6 +797,49 @@ fn build_with(
             std::mem::forget(cx);
             return Some(0);
         }
+        let single_k = if matches!(inputs, super::Inputs::Plan { .. })
+            && !toolchain
+            && parser_bootstrap.is_none()
+            && zygote.remaining_unpublished() == 1
+        {
+            zygote.prepare_single_in_process()
+        } else {
+            None
+        };
+        if let Some(only_k) = single_k {
+            if only_k >= layout.dep_end {
+                zygote.save_dependency_kernel_image(&set, cache_source, layout.dep_end);
+            }
+            drop(zygote);
+            set.modules = Vec::new();
+            let only_name = layout.names[only_k].clone();
+            settings.retain(|k, _| k == &only_name);
+            settings.shrink_to_fit();
+            native_keys.retain(|k, _| k == &only_name);
+            native_keys.shrink_to_fit();
+            crate::elab::lean_meta::trim_dependency_images_after_load();
+            crate::elab::lean_meta::set_single_module_mode(&mut cx.e);
+            cx.e.m.kernel_replayed.clear();
+            cx.e.m.kernel_replayed.shrink_to_fit();
+            crate::elab::return_freed_memory();
+            in_process_single = true;
+            if crate::instr::enabled() {
+                let unit = serde_json::json!({"unit": "startup", "module": null, "stage": "startup", "instructions": shared.0,
+                    "cycles": shared.1, "after": [], "resource": null});
+                std::fs::write(lanes.root.join("startup.jsonl"), format!("{unit}\n")).expect("write the lanes' startup unit");
+                let _ = std::fs::write(lanes.root.join("zygote.jsonl"), "");
+            }
+            cx.ps.layer_for_lane();
+            startup = crate::instr::count_with_workers();
+            startup_cycles = crate::instr::cycles_with_workers();
+            lane_out = lanes.root.join("0");
+            std::fs::create_dir_all(&lane_out).expect("create single lane output dir");
+            cx.out = lane_out.clone();
+            let s = super::checkpoint::Stripe::lane(lanes.checkpoints.clone(), 0, lanes.count);
+            lane = Some(s.forked_batch(&layout, &[only_k], &held.present));
+            stripe = Some(s);
+            &lane_out
+        } else {
         let track_mem = std::env::var_os("LEAP_PROFILE_BUILD").is_some() || !matches!(inputs, super::Inputs::Plan { .. });
         let index = match recovery::fork_lanes(lanes, out, shared, track_mem, &mut zygote) {
             recovery::Fork::Parent(code) => {
@@ -869,9 +926,29 @@ fn build_with(
         };
         lane = Some(stripe.as_ref().expect("a lane's stripe").forked_batch(&layout, &modules, &held.present));
         &lane_out
+        }
     } else if *startup_only {
         return Some(0);
-    } else { out };
+    } else {
+        if order.len() == 1
+            && matches!(inputs, super::Inputs::Plan { .. })
+            && !toolchain
+            && parser_bootstrap.is_none()
+        {
+            set.modules = Vec::new();
+            let only_name = layout.names[order[0]].clone();
+            settings.retain(|k, _| k == &only_name);
+            settings.shrink_to_fit();
+            native_keys.retain(|k, _| k == &only_name);
+            native_keys.shrink_to_fit();
+            crate::elab::lean_meta::trim_dependency_images_after_load();
+            crate::elab::lean_meta::set_single_module_mode(&mut cx.e);
+            cx.e.m.kernel_replayed.clear();
+            cx.e.m.kernel_replayed.shrink_to_fit();
+            crate::elab::return_freed_memory();
+        }
+        out
+    };
     // Each line one write, so a build that aborts leaves whole lines.
     let mut status = std::fs::File::options().create(true).write(true).append(stripe.is_some()).truncate(stripe.is_none())
         .open(out.join("status.jsonl")).expect("status.jsonl");
@@ -1148,7 +1225,7 @@ fn build_with(
                 if cache.is_some() { crate::elab::lean_meta::record_file_reads(&mut cx.e); }
                 let drop_export_after_start = !recovery::in_lane()
                     && run_main.is_none()
-                    && (stripe.is_none() || lane.is_none())
+                    && (in_process_single || stripe.is_none() || lane.is_none())
                     && sequential.len() == 0
                     && cx.reference.is_none();
                 let s = module(&mut cx, &layout.files[k], m, k, layout.stock[k], start, settings.as_deref().map(|raw| raw.get()), drop_export_after_start, &mut stages);
@@ -1326,6 +1403,11 @@ fn build_with(
                 }
             } else {
                 stripe.publish(k, &line);
+                if in_process_single {
+                    if let Ok(mut f) = std::fs::File::options().create(true).append(true).open(top_out.join("progress.jsonl")) {
+                        let _ = std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes());
+                    }
+                }
             }
         }
         recovery.leave();
@@ -1401,7 +1483,7 @@ fn build_with(
     }
     // A lane's process builds the one module its zygote claimed for it: the lane's next runs in a process forked afresh.
     if recovery::in_lane() { recovery::end_lane(recovery::NEXT_MODULE); }
-    None
+    if in_process_single { Some(0) } else { None }
 }
 
 fn compare_ir(
@@ -2292,6 +2374,10 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
     if let Err(reason) = crate::elab::lean_meta::begin_module(e, &file.to_string_lossy(), &text, settings) {
         return Status::Failed { stage: "import", command: None, line: None, kind: None, reason };
     }
+    if drop_export_after_start {
+        e.m.info.clear_views();
+        crate::elab::return_freed_memory();
+    }
     let mut mod_phase = crate::instr::raw();
     startup_phase("module begin", &mut mod_phase);
     // Import initializers register aliases before the imported parser descriptions use them.
@@ -2306,6 +2392,10 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
         fe.start_once(&mut cx.ps, &mut src, &cx.export);
         cx.export = Default::default();
         cx.ps.release_single_module_scratch();
+        e.m.env.clear_decode_memos();
+        e.reset();
+        e.m.st.ex.release_unused_pages();
+        lean_rt::obj::reclaim_unused_small_objects_now();
         crate::elab::return_freed_memory();
     } else {
         fe.start(&mut cx.ps, &mut src, &cx.export);
@@ -3675,7 +3765,7 @@ pub(super) fn apply_parser_effects(fe: &mut crate::parse::module::Frontend, ps: 
             ParserEffect::PushScope(_) => fe.push_scope(),
             ParserEffect::PopScope(_) => fe.pop_scope(),
             ParserEffect::EndLocalScope(d, _) => fe.end_local_scope(d),
-            ParserEffect::Activate(ns, _) => fe.activate(ns),
+            ParserEffect::Activate(ns, _) => fe.activate_with(ps, src, ns),
         }
     }
     Ok(registered)

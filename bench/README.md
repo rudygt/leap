@@ -6,7 +6,7 @@ Each measurement reports where time goes: Lake and dependency resolution, elabor
 
 Candidate workloads:
 
-- Proximity Prize submissions on Lean 4.34 ([zksecurity/dean-agents](https://github.com/zksecurity/dean-agents)), the workload dean's production numbers come from.
+- Proximity Prize submissions on Lean 4.34.
 - better.codes submissions, where verification takes hours.
 - Mathlib slices of increasing size.
 - Aegis verification tasks from [EasyProver](../lab/refs/easyprover.md): Rust translated to Lean with Aeneas.

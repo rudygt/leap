@@ -646,3 +646,8 @@ elab "#drop_bad" : command => do
         assert_eq!(use_r["status"], "built", "{label}: expected built status for Use, got {use_r}");
     }
 }
+
+#[test]
+fn native_evaluation_can_retry_after_state_restore() {
+    check_project(&[("Aeneas", include_str!("../fixtures/retry_native_evaluation.lean"))]);
+}

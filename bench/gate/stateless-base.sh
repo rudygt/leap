@@ -72,7 +72,8 @@ trap cleanup EXIT
 trap 'exit 143' TERM INT HUP
 
 echo "stateless-base: creating builder VM for $SNAP (key=$want, lean=$LEAN_TOOLCHAIN, sha=${HEAD_SHA:0:12})"
-vm=$(boat new --type xlarge --name "leap-ci-base-build-$$" --json | jq -r 'select(.event == "created") | .id' | head -1)
+# No environment (--no-env): the snapshot holds no GitHub token or agent credentials, whoever's job runs from it.
+vm=$(boat new --type xlarge --no-env --name "leap-ci-base-build-$$" --json | jq -r 'select(.event == "created") | .id' | head -1)
 [ -n "$vm" ] || { echo "stateless-base: boat new failed" >&2; exit 1; }
 
 # Record builder VM for spend.py
@@ -87,22 +88,19 @@ vm_ssh_config "$vm" || { echo "stateless-base: no ssh to $vm" >&2; exit 1; }
 echo "stateless-base: running vm-setup.sh on $vm"
 vm_ssh "$vm" "LEAN_TOOLCHAIN=$LEAN_TOOLCHAIN LEAN_ELAN=$LEAN_ELAN LEAN_TOOLCHAINS='$LEAN_TOOLCHAINS' bash -s" < <(cat "$HERE/../remote/vm-perf.sh" "$HERE/../remote/vm-setup.sh")
 
-echo "stateless-base: cloning origin/main into /home/agent/land"
-vm_ssh "$vm" 'set -euo pipefail
-  . /home/agent/.remote-env
-  rm -rf /home/agent/land
-  git clone --quiet --depth=50 https://github.com/zksecurity/leap.git /home/agent/land
+echo "stateless-base: cloning ${HEAD_SHA:0:12} into /home/agent/land"
+# A clone of the last 50 commits made here and sent over: the VM has no credentials to read the repository.
+clone=$(mktemp -d)
+git -C "$clone" init -q
+git -C "$clone" fetch -q --depth=50 "file://$REPO" "$HEAD_SHA"
+git -C "$clone" update-ref refs/ci/base "$HEAD_SHA"
+tar -C "$clone" -cf - .git | zstd -T4 -1 -q | vm_ssh_stream "$vm" 'set -euo pipefail
+  rm -rf /home/agent/land && mkdir /home/agent/land && zstd -d | tar -xf - -C /home/agent/land
   git -C /home/agent/land config receive.shallowUpdate true
   git -C /home/agent/land config receive.denyCurrentBranch ignore
-'
-
-# Push exact HEAD_SHA in case origin/main moved or differs slightly, and detach there
-GIT_SSH_COMMAND="ssh -F $R/ssh/$vm" git -C "$REPO" push -q -f "$vm:/home/agent/land" "$HEAD_SHA:refs/ci/base"
-vm_ssh "$vm" "set -euo pipefail
-  git -C /home/agent/land checkout -q --detach -f refs/ci/base
-  git -C /home/agent/land clean -fdq
-  echo '$HEAD_SHA' > /home/agent/land/.stateless-base-sha
-"
+  git -C /home/agent/land checkout -q --detach -f refs/ci/base'
+rm -rf "$clone"
+vm_ssh "$vm" "echo '$HEAD_SHA' > /home/agent/land/.stateless-base-sha"
 
 echo "stateless-base: precompiling release Cargo deps, lean-meta, and leapexport"
 vm_ssh "$vm" 'set -euo pipefail
