@@ -4823,22 +4823,6 @@ theorem inductive_add_typed_repM_refusal {blake3 : List UInt8 → Model.Digest}
 
 /-! ### Active-view inductive block registration helpers -/
 
-private theorem aux_recursor_str_eq {k : Nat} {initial suffix : String} {text : Str} {digits : U64}
-    (seed : alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr "rec_") = Result.ok initial)
-    (num : digits.val = k + 1)
-    (decimal : env.push_decimal initial digits = Result.ok suffix)
-    (deref : alloc.string.String.Insts.CoreOpsDerefDerefStr.deref suffix = Result.ok text) :
-    strToUTF8? text = some s!"rec_{k + 1}" := by
-  have hinit : initial = "rec_" := by
-    have h1 := RegisterInstalledProof.registration_text (strOfString_stringOfStr seed)
-    have h2 := RegisterInstalledProof.registration_text (strOfString_toStr (by rw [U32.max_eq]; decide : "rec_".toByteArray.size ≤ U32.max))
-    exact Option.some.inj (h1.symm.trans h2)
-  have hsuf := Layered.Check.push_decimal_eq_toString initial digits suffix decimal
-  rw [hinit, num] at hsuf
-  have htext := RegisterInstalledProof.registration_text deref
-  rw [hsuf] at htext
-  simpa only [toString] using htext
-
 /-- Generated recursor suffix predicate (`"rec"` or `"rec_1"`, `"rec_2"`, …). -/
 private def IsRecSuffix (suf : String) : Prop :=
   suf = "rec" ∨ ∃ a : Nat, suf = s!"rec_{a + 1}"

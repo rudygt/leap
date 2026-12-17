@@ -25257,34 +25257,6 @@ private theorem restoreViewColumns {s out : parse.Input} {k : Model.KM} {ctr : N
     rw [trace.partials, current, ite_eq_right (Option.isSome_iff_ne_none.mp active)]
     exact (pref.active active).2
 
-private theorem fmLook_keys_length {K V : Type} [DecidableEq K]
-    {a b : KernelModel.FiniteMap K V} (same : fmLook a = fmLook b) :
-    a.entries.length = b.entries.length := by
-  have membership (m : KernelModel.FiniteMap K V) (key : K) :
-      key ∈ m.entries.map Prod.fst ↔ (fmLook m key).isSome := by
-    simp only [fmLook, Option.isSome_map, List.find?_isSome, List.mem_map, decide_eq_true_eq]
-  have abr : a.entries.map Prod.fst ⊆ b.entries.map Prod.fst := by
-    intro k hk
-    exact (membership b k).mpr (same ▸ (membership a k).mp hk)
-  have bar : b.entries.map Prod.fst ⊆ a.entries.map Prod.fst := by
-    intro k hk
-    exact (membership a k).mpr (same.symm ▸ (membership b k).mp hk)
-  simpa only [List.length_map] using
-    Nat.le_antisymm (a.unique.length_le_of_subset abr) (b.unique.length_le_of_subset bar)
-
-private theorem mapLen_snap {V : Type} {a b : storage.Map U32 V}
-    (snapshot : mapSnap a = mapSnap b) (base : a.flat = b.flat) :
-    Layered.Session.mapLen a = Layered.Session.mapLen b := by
-  have overlaySame := congrArg Prod.fst snapshot
-  have sizes := fmLook_keys_length (congrArg Prod.fst overlaySame)
-  have len := congrArg Prod.snd snapshot
-  unfold Layered.Session.mapLen storage.Map.impl.len
-  rw [base]
-  cases b.flat <;> simp only [core.option.Option.is_none, Option.isNone, ↓reduceIte]
-  · unfold std.collections.hash.map.HashMap.len
-    exact congrArg Result.ok (UScalar.eq_of_val_eq sizes)
-  · exact congrArg Result.ok len
-
 private theorem rewindViewMap {K V : Type} [DecidableEq K]
     {H : core.hash.Hash K} {E : core.cmp.Eq K} {S : storage.StableHash K} {C : core.clone.Clone K}
     {field : parse.views.ModuleViews → storage.Map K V} {s out : parse.views.ModuleViews}
