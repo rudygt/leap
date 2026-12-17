@@ -7688,7 +7688,8 @@ private theorem partialRepl_spine_constName {P : List OpenBinderT} {lsB : List U
 
 /-! #### Bridging `DExpr.Mentions`, `OpenTerm.mentions`, `ClosedAt`, and `AllPrivGood` -/
 
-private theorem openTerm_mentions_mono {a₁ a₂ : List SessionHead}
+/-- `OpenTerm.mentions` is monotone in the tracked head list. -/
+theorem openTerm_mentions_mono {a₁ a₂ : List SessionHead}
     (hsub : ∀ x ∈ a₁, x ∈ a₂) :
     ∀ {t : OpenTerm}, OpenTerm.mentions a₁ t = true → OpenTerm.mentions a₂ t = true := by
   intro t; induction t with
@@ -7714,7 +7715,8 @@ private theorem openTerm_mentions_mono {a₁ a₂ : List SessionHead}
     · exact Or.inl (Or.inr (ih2 h2))
     · exact Or.inr (ih3 h3)
 
-private theorem openTerm_mentions_lvlMapEq {active : List SessionHead} :
+/-- `OpenTerm.mentions` is invariant under level-only rewrites (`OpenTermH.LvlMapEq`). -/
+theorem openTerm_mentions_lvlMapEq {active : List SessionHead} :
     ∀ {t₁ t₂ : OpenTerm}, OpenTermH.LvlMapEq t₁ t₂ →
       OpenTerm.mentions active t₁ = OpenTerm.mentions active t₂ := by
   intro t₁ t₂ h

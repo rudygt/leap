@@ -3059,7 +3059,8 @@ private theorem genTerm_apps_spine_args (f : GenTerm) (xs : List GenTerm) (hf : 
       simp [OpenTermH.spine, List.append_assoc]
   rw [hgo, hf, List.nil_append]
 
-private theorem openTerm_toGen_freeIn (e : OpenTerm) (z : Nat) :
+/-- Embedding an `OpenTerm` into `GenTerm` via `OpenTerm.toGen` preserves free-variable occurrences. -/
+theorem openTerm_toGen_freeIn (e : OpenTerm) (z : Nat) :
     (OpenTerm.toGen e).freeIn z = e.freeIn z := by
   unfold OpenTerm.toGen
   induction e with

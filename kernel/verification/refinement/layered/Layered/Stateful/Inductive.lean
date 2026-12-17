@@ -23456,16 +23456,20 @@ private theorem block_decode_close (N : U32 → SessionHead) (L : U32 → ULevel
       simp [RawTerm.close, block_decode, OpenTermH.abstractAt, OpenTermH.mapVars, h, h']
   | _ => simp_all only [RawTerm.close, block_decode, OpenTermH.abstractAt, OpenTermH.mapVars]
 
-private theorem block_decode_bind (N : U32 → SessionHead) (L : U32 → ULevel)
-    (qs : List (U32 × RawTerm)) (r : RawTerm) :
-    block_decode N L (bindRaw false qs r) =
-      OpenTermH.bindRaw false (qs.map (block_binder N L)) (block_decode N L r) := by
+private theorem block_decode_bindRaw (N : U32 → SessionHead) (L : U32 → ULevel)
+    (isLam : Bool) (qs : List (U32 × RawTerm)) (r : RawTerm) :
+    block_decode N L (bindRaw isLam qs r) =
+      OpenTermH.bindRaw isLam (qs.map (block_binder N L)) (block_decode N L r) := by
   induction qs with
   | nil => rfl
   | cons q qs ih =>
-    change OpenTermH.pi (block_decode N L q.2) (block_decode N L ((bindRaw false qs r).close q.1 0)) = _
-    rw [block_decode_close, ih]
-    rfl
+    cases isLam with
+    | false =>
+      change OpenTermH.pi (block_decode N L q.2) (block_decode N L ((bindRaw false qs r).close q.1 0)) = _
+      rw [block_decode_close, ih]; rfl
+    | true =>
+      change OpenTermH.lam (block_decode N L q.2) (block_decode N L ((bindRaw true qs r).close q.1 0)) = _
+      rw [block_decode_close, ih]; rfl
 
 private theorem block_decode_public (priv : Nat → Model.Name) (N : U32 → SessionHead) (L : U32 → ULevel)
     (r : RawTerm) :
@@ -23550,7 +23554,7 @@ private theorem block_shape_model {N : U32 → SessionHead} {L : U32 → ULevel}
         (GenHead.name ∘ GenHead.close priv) := by
   have body := Model.openTermH_spine_apps_eq (block_decode N L r)
   rw [sp] at body
-  rw [block_decode_bind, ← body]
+  rw [block_decode_bindRaw, ← body]
   unfold recShapeT OpenTerm.toGen
   rw [openTermH_mapHead_bindRaw Model.SessionHead.toGen, openTermH_mapHead_apps]
   simp only [OpenTermH.mapHead, openTermH_mapHead_bindRaw, List.map_append, openTermH_mapHead_vars]
@@ -34912,31 +34916,6 @@ private theorem flatMap_getElem?_at {α β : Type} (f : α → List β) :
 private def rebindVars {Hd : Type} (xs ys : List Nat) (t : OpenTermH Hd) : OpenTermH Hd :=
   (t.abstractRev xs 0).openAt ys
 
-private theorem openTermH_abstractRev_free_of_not_mem {Hd : Type} :
-    ∀ (xs : List Nat) (d x : Nat), x ∉ xs → (OpenTermH.free (Hd := Hd) x).abstractRev xs d = .free x
-  | [], _, _, _ => rfl
-  | y :: xs, d, x, h => by
-    simp only [OpenTermH.abstractRev]
-    have hne : x ≠ y := fun heq => h (heq ▸ List.mem_cons_self)
-    rw [openTermH_abstractRev_free_of_not_mem xs d x (fun hm => h (List.mem_cons_of_mem _ hm))]
-    simp [OpenTermH.abstractAt, OpenTermH.mapVars, hne]
-
-private theorem openTermH_abstractRev_free_getElem {Hd : Type} :
-    ∀ (xs : List Nat) (d i : Nat) (hi : i < xs.length), xs.Nodup →
-      (OpenTermH.free (Hd := Hd) (xs[i]'hi)).abstractRev xs d = .bound (d + (xs.length - 1 - i))
-  | [], _, _, hi, _ => (Nat.not_lt_zero _ hi).elim
-  | y :: xs, d, 0, _, hnd => by
-    obtain ⟨hy, _⟩ := List.nodup_cons.mp hnd
-    simp only [OpenTermH.abstractRev, List.getElem_cons_zero, List.length_cons]
-    rw [openTermH_abstractRev_free_of_not_mem xs d y hy]
-    simp [OpenTermH.abstractAt, OpenTermH.mapVars]
-  | y :: xs, d, i + 1, hi, hnd => by
-    obtain ⟨_, hnd'⟩ := List.nodup_cons.mp hnd
-    simp only [OpenTermH.abstractRev, List.getElem_cons_succ, List.length_cons]
-    rw [openTermH_abstractRev_free_getElem xs d i (Nat.lt_of_succ_lt_succ hi) hnd']
-    have hsub : xs.length - 1 - i = xs.length - (i + 1) := by omega
-    simp [OpenTermH.abstractAt, OpenTermH.mapVars, hsub]
-
 private theorem openTermH_openAt_bound {Hd : Type} (ys : List Nat) {j : Nat} (hj : j < ys.length) :
     (OpenTermH.bound (Hd := Hd) (ys.length - 1 - j)).openAt ys = .free (ys[j]'hj) := by
   have hlt : ys.length - 1 - j < ys.length := by omega
@@ -34948,7 +34927,7 @@ private theorem rebindVars_free_getElem {Hd : Type} {xs ys : List Nat}
     rebindVars xs ys (OpenTermH.free (Hd := Hd) (xs[i]'hi)) = .free (ys[i]'(hlen ▸ hi)) := by
   have hi' : i < ys.length := hlen ▸ hi
   unfold rebindVars
-  rw [openTermH_abstractRev_free_getElem xs 0 i hi hnd, Nat.zero_add]
+  rw [OpenTermH.abstractRev_free_getElem hnd 0 i hi, Nat.zero_add]
   have h1 : xs.length - 1 - i = ys.length - 1 - i := by rw [hlen]
   rw [h1]
   exact openTermH_openAt_bound ys hi'
@@ -35062,17 +35041,6 @@ private theorem openAt_abstractRev_self {Hd : Type} {ys : List Nat} (hnd : ys.No
     simp only [OpenTermH.ClosedAt] at hcl
     simp only [OpenTermH.mapVars, ih hcl]
 
-private theorem bindRaw_closedAt {Hd : Type} (isLam : Bool) :
-    ∀ {bs : List (OpenBinderH Hd)} {body : OpenTermH Hd},
-      (∀ b ∈ bs, b.2.ClosedAt 0) → body.ClosedAt 0 → (OpenTermH.bindRaw isLam bs body).ClosedAt 0
-  | [], _, _, hbody => hbody
-  | (x, A) :: bs, body, hbs, hbody => by
-    have hA := hbs (x, A) List.mem_cons_self
-    have hRest := bindRaw_closedAt isLam (fun b hb => hbs b (List.mem_cons_of_mem _ hb)) hbody
-    have hAbs : ((OpenTermH.bindRaw isLam bs body).abstractAt x 0).ClosedAt 1 :=
-      OpenTermH.closedAt_abstractAt (x := x) (d := 0) hRest
-    cases isLam <;> exact ⟨hA, hAbs⟩
-
 /-- Opening leading `Π` binders of `bindRaw false (pre ++ rest) body` at `ys.map .free` yields
 `bindRaw false rest' body'` with `rest'` and `body'` rebound from `(pre ++ rest)` to `(ys ++ zs)`. -/
 private theorem openPis_rebind_bindRaw {Hd : Type}
@@ -35103,7 +35071,7 @@ private theorem openPis_rebind_bindRaw {Hd : Type}
     obtain ⟨y, _, rfl⟩ := List.mem_map.mp hv; trivial)
   rw [hres, Option.some.injEq]
   have hinnerCl : (OpenTermH.bindRaw false rest body).ClosedAt 0 :=
-    bindRaw_closedAt false hrestCl hbodyCl
+    openTerm_closedAt_bindRaw (lambda := false) hrestCl hbodyCl
   have habsCl : ((OpenTermH.bindRaw false rest body).abstractRev (pre.map Prod.fst) 0).ClosedAt (0 + ys.length) := by
     rw [← hpreLen, ← List.length_map Prod.fst]
     exact OpenTermH.closedAt_abstractRev hinnerCl
@@ -35166,7 +35134,7 @@ private theorem openPis_rebind_bindRaw {Hd : Type}
     obtain ⟨i, _, rfl⟩ := List.mem_map.mp hb
     exact hopenCl (by simp [hpreLen, hrestLen]) (hrestCl _ (List.getElem_mem i.isLt))
   have hbody'Cl : body'.ClosedAt 0 := hopenCl (by simp [hpreLen, hrestLen]) hbodyCl
-  exact openAt_abstractRev_self hndY (bindRaw_closedAt false hrest'Cl hbody'Cl)
+  exact openAt_abstractRev_self hndY (openTerm_closedAt_bindRaw (lambda := false) hrest'Cl hbody'Cl)
 
 
 private theorem dec_substBlock_frees (N : U32 → SessionHead) (L : U32 → ULevel)
@@ -35468,35 +35436,58 @@ private theorem rebindVars_mapHead {Hd₁ Hd₂ : Type} (f : Hd₁ → Hd₂) (x
   unfold rebindVars OpenTermH.openAt
   rw [openAt_mapHead, OpenTermH.abstractRev_mapHead]
 
-private theorem close_abstractAt_levelsIn {priv : Nat → Name} {us : List Name} {x : Nat} :
-    ∀ (d : Nat) (t : GenTerm), (GenTerm.close priv t).LevelsIn us → (GenTerm.close priv (t.abstractAt x d)).LevelsIn us
-  | _, .bound _, _ | _, .natLit _, _ | _, .strLit _, _ => trivial
-  | _, .sort _, h | _, .const _ _, h => h
-  | _, .free y, _ => by simp only [OpenTermH.abstractAt, OpenTermH.mapVars]; split <;> trivial
-  | d, .app f a, ⟨hf, ha⟩ => ⟨close_abstractAt_levelsIn d f hf, close_abstractAt_levelsIn d a ha⟩
-  | d, .lam a b, ⟨ha, hb⟩ => ⟨close_abstractAt_levelsIn d a ha, close_abstractAt_levelsIn (d + 1) b hb⟩
-  | d, .pi a b, ⟨ha, hb⟩ => ⟨close_abstractAt_levelsIn d a ha, close_abstractAt_levelsIn (d + 1) b hb⟩
-  | d, .letE t v b, ⟨ht, hv, hb⟩ => ⟨close_abstractAt_levelsIn d t ht, close_abstractAt_levelsIn d v hv, close_abstractAt_levelsIn (d + 1) b hb⟩
-  | d, .proj _ _ s, hs => close_abstractAt_levelsIn d s hs
+private theorem levelsIn_close_abstractAt {us : List Model.Name} {f : Nat → Model.Name} :
+    ∀ (x d : Nat) (t : GenTerm), (GenTerm.close f (t.abstractAt x d)).LevelsIn us ↔ (GenTerm.close f t).LevelsIn us
+  | _, _, .bound _ | _, _, .natLit _ | _, _, .strLit _ | _, _, .sort _ | _, _, .const _ _ => Iff.rfl
+  | x, d, .free y => by unfold OpenTermH.abstractAt OpenTermH.mapVars; split <;> exact Iff.rfl
+  | x, d, .app a b => and_congr (levelsIn_close_abstractAt x d a) (levelsIn_close_abstractAt x d b)
+  | x, d, .lam a b => and_congr (levelsIn_close_abstractAt x d a) (levelsIn_close_abstractAt x (d + 1) b)
+  | x, d, .pi a b => and_congr (levelsIn_close_abstractAt x d a) (levelsIn_close_abstractAt x (d + 1) b)
+  | x, d, .letE a b c => and_congr (levelsIn_close_abstractAt x d a)
+      (and_congr (levelsIn_close_abstractAt x d b) (levelsIn_close_abstractAt x (d + 1) c))
+  | x, d, .proj _ _ s => levelsIn_close_abstractAt x d s
 
-private theorem close_bindRaw_levelsIn {priv : Nat → Name} {us : List Name} (isLam : Bool) :
-    ∀ (bs : List (OpenBinderH GenHead)) {body : GenTerm},
-      (∀ b ∈ bs, (GenTerm.close priv b.2).LevelsIn us) → (GenTerm.close priv body).LevelsIn us →
-      (GenTerm.close priv (OpenTermH.bindRaw isLam bs body)).LevelsIn us
-  | [], _, _, hbody => hbody
-  | (x, A) :: bs, body, hbs, hbody => by
-    have hA := hbs (x, A) List.mem_cons_self
-    have hRest := close_bindRaw_levelsIn isLam bs (fun b hb => hbs b (List.mem_cons_of_mem _ hb)) hbody
-    cases isLam <;> exact ⟨hA, close_abstractAt_levelsIn 0 _ hRest⟩
+private theorem levelsIn_close_bindRaw {us : List Model.Name} {f : Nat → Model.Name} (isLam : Bool) :
+    ∀ (bs : List (OpenBinderH GenHead)) (body : GenTerm),
+      (GenTerm.close f (OpenTermH.bindRaw isLam bs body)).LevelsIn us ↔
+        (∀ b ∈ bs, (GenTerm.close f b.2).LevelsIn us) ∧ (GenTerm.close f body).LevelsIn us
+  | [], body => by simp [OpenTermH.bindRaw]
+  | b :: bs, body => by
+    have hcons : OpenTermH.bindRaw isLam (b :: bs) body =
+        if isLam then .lam b.2 ((OpenTermH.bindRaw isLam bs body).abstractOne b.1)
+        else .pi b.2 ((OpenTermH.bindRaw isLam bs body).abstractOne b.1) := rfl
+    rw [hcons]
+    cases isLam with
+    | true =>
+      simp only [↓reduceIte, GenTerm.close, Model.Term.LevelsIn, OpenTermH.abstractOne_eq_abstractAt,
+        levelsIn_close_abstractAt, levelsIn_close_bindRaw true bs body]
+      constructor
+      · rintro ⟨h1, h2, h3⟩
+        exact ⟨fun x hx => by rcases List.mem_cons.mp hx with rfl | hx; exact h1; exact h2 x hx, h3⟩
+      · rintro ⟨h1, h2⟩
+        exact ⟨h1 b List.mem_cons_self, fun x hx => h1 x (List.mem_cons_of_mem _ hx), h2⟩
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte, GenTerm.close, Model.Term.LevelsIn,
+        OpenTermH.abstractOne_eq_abstractAt, levelsIn_close_abstractAt, levelsIn_close_bindRaw false bs body]
+      constructor
+      · rintro ⟨h1, h2, h3⟩
+        exact ⟨fun x hx => by rcases List.mem_cons.mp hx with rfl | hx; exact h1; exact h2 x hx, h3⟩
+      · rintro ⟨h1, h2⟩
+        exact ⟨h1 b List.mem_cons_self, fun x hx => h1 x (List.mem_cons_of_mem _ hx), h2⟩
 
-private theorem close_apps_levelsIn {priv : Nat → Name} {us : List Name} :
-    ∀ (args : List GenTerm) (f : GenTerm),
-      (GenTerm.close priv f).LevelsIn us → (∀ a ∈ args, (GenTerm.close priv a).LevelsIn us) →
-      (GenTerm.close priv (OpenTermH.apps f args)).LevelsIn us
-  | [], _, hf, _ => hf
-  | a :: args, f, hf, hargs =>
-    close_apps_levelsIn args (.app f a) ⟨hf, hargs a List.mem_cons_self⟩
-      (fun x hx => hargs x (List.mem_cons_of_mem _ hx))
+private theorem levelsIn_close_apps {us : List Model.Name} {f : Nat → Model.Name} :
+    ∀ (hd : GenTerm) (args : List GenTerm),
+      (GenTerm.close f (hd.apps args)).LevelsIn us ↔ (GenTerm.close f hd).LevelsIn us ∧ ∀ a ∈ args, (GenTerm.close f a).LevelsIn us
+  | hd, [] => by simp [OpenTermH.apps]
+  | hd, a :: args => by
+    change (GenTerm.close f ((OpenTermH.app hd a).apps args)).LevelsIn us ↔ _
+    rw [levelsIn_close_apps (.app hd a) args]
+    simp only [GenTerm.close, Model.Term.LevelsIn]
+    constructor
+    · rintro ⟨⟨h1, h2⟩, h3⟩
+      exact ⟨h1, fun x hx => by rcases List.mem_cons.mp hx with rfl | hx; exact h2; exact h3 x hx⟩
+    · rintro ⟨h1, h2⟩
+      exact ⟨⟨h1, h2 a List.mem_cons_self⟩, fun x hx => h2 x (List.mem_cons_of_mem _ hx)⟩
 
 private theorem hasConst_abstractAt {h : GenHead} {ls : List ULevel} {x : Nat} :
     ∀ (d : Nat) (t : GenTerm), GenTerm.HasConst h ls (t.abstractAt x d) → GenTerm.HasConst h ls t
@@ -35595,7 +35586,7 @@ private theorem generateViewsT_viewLevels {k : Nat} (genP : List (OpenBinderH Ge
       (OpenTermH.apps (.const (sorts j').family (ps.map ULevel.param))
         (OpenTermH.vars genP ++ OpenTermH.vars (sorts j').indices))).LevelsIn recUniverses := by
     intro j'
-    refine close_apps_levelsIn _ _ hpsLv fun a ha => ?_
+    refine (levelsIn_close_apps _ _).mpr ⟨hpsLv, fun a ha => ?_⟩
     rcases List.mem_append.mp ha with ha | ha
     · exact hvarsLv _ _ ha
     · exact hvarsLv _ _ ha
@@ -35604,7 +35595,7 @@ private theorem generateViewsT_viewLevels {k : Nat} (genP : List (OpenBinderH Ge
         [((sorts j').majorId, OpenTermH.apps (.const (sorts j').family (ps.map ULevel.param))
           (OpenTermH.vars genP ++ OpenTermH.vars (sorts j').indices))]) (.sort elim))).LevelsIn recUniverses := by
     intro j'
-    refine close_bindRaw_levelsIn false _ (fun b hb => ?_) helim
+    refine (levelsIn_close_bindRaw false _ _).mpr ⟨fun b hb => ?_, helim⟩
     rcases List.mem_append.mp hb with hb | hb
     · exact hIdxLv j' b hb
     · simp only [List.mem_singleton] at hb; subst hb; exact hMajorLv j'
@@ -35619,21 +35610,21 @@ private theorem generateViewsT_viewLevels {k : Nat} (genP : List (OpenBinderH Ge
               (OpenTermH.vars genP ++ OpenTermH.vars c.fields)])))).LevelsIn recUniverses := by
     intro j' c hc
     obtain ⟨hFLv, hRLv, hIHLv⟩ := hCtorLv j' c hc
-    refine close_bindRaw_levelsIn false _ (fun b hb => ?_) ?_
+    refine (levelsIn_close_bindRaw false _ _).mpr ⟨fun b hb => ?_, ?_⟩
     · rcases List.mem_append.mp hb with hb | hb
       · exact hFLv b hb
       · obtain ⟨ih, hih, rfl⟩ := List.mem_map.mp hb
         obtain ⟨hALv, hILv⟩ := hIHLv ih hih
-        refine close_bindRaw_levelsIn false _ hALv (close_apps_levelsIn _ _ trivial fun a ha => ?_)
+        refine (levelsIn_close_bindRaw false _ _).mpr ⟨hALv, (levelsIn_close_apps _ _).mpr ⟨trivial, fun a ha => ?_⟩⟩
         rcases List.mem_append.mp ha with ha | ha
         · exact hILv a ha
         · simp only [List.mem_singleton] at ha; subst ha
-          exact close_apps_levelsIn _ _ trivial (hvarsLv _)
-    · refine close_apps_levelsIn _ _ trivial fun a ha => ?_
+          exact (levelsIn_close_apps _ _).mpr ⟨trivial, hvarsLv _⟩
+    · refine (levelsIn_close_apps _ _).mpr ⟨trivial, fun a ha => ?_⟩
       rcases List.mem_append.mp ha with ha | ha
       · exact hRLv a ha
       · simp only [List.mem_singleton] at ha; subst ha
-        refine close_apps_levelsIn _ _ hpsLv fun x hx => ?_
+        refine (levelsIn_close_apps _ _).mpr ⟨hpsLv, fun x hx => ?_⟩
         rcases List.mem_append.mp hx with hx | hx
         · exact hvarsLv _ _ hx
         · exact hvarsLv _ _ hx
@@ -35659,7 +35650,7 @@ private theorem generateViewsT_viewLevels {k : Nat} (genP : List (OpenBinderH Ge
       obtain ⟨c, hc, rfl⟩ := List.mem_map.mp hb
       exact hMinLv j' c hc
   constructor
-  · refine close_bindRaw_levelsIn false _ (fun b hb => ?_) (close_apps_levelsIn _ _ trivial fun a ha => ?_)
+  · refine (levelsIn_close_bindRaw false _ _).mpr ⟨fun b hb => ?_, (levelsIn_close_apps _ _).mpr ⟨trivial, fun a ha => ?_⟩⟩
     · rcases List.mem_append.mp hb with hb | hb
       · rcases List.mem_append.mp hb with hb | hb
         · exact hPreLv b hb
@@ -35672,7 +35663,7 @@ private theorem generateViewsT_viewLevels {k : Nat} (genP : List (OpenBinderH Ge
     obtain ⟨c, hc, rfl⟩ := List.mem_map.mp hr
     obtain ⟨hFLv, hRLv, hIHLv⟩ := hCtorLv j c hc
     constructor
-    · refine close_bindRaw_levelsIn true _ (fun b hb => ?_) (close_apps_levelsIn _ _ trivial fun a ha => ?_)
+    · refine (levelsIn_close_bindRaw true _ _).mpr ⟨fun b hb => ?_, (levelsIn_close_apps _ _).mpr ⟨trivial, fun a ha => ?_⟩⟩
       · rcases List.mem_append.mp hb with hb | hb
         · exact hPreLv b hb
         · exact hFLv b hb
@@ -35680,13 +35671,13 @@ private theorem generateViewsT_viewLevels {k : Nat} (genP : List (OpenBinderH Ge
         · exact hvarsLv _ _ ha
         · obtain ⟨ih, hih, rfl⟩ := List.mem_map.mp ha
           obtain ⟨hALv, hILv⟩ := hIHLv ih hih
-          refine close_bindRaw_levelsIn true _ hALv (close_apps_levelsIn _ _ hrecLv fun x hx => ?_)
+          refine (levelsIn_close_bindRaw true _ _).mpr ⟨hALv, (levelsIn_close_apps _ _).mpr ⟨hrecLv, fun x hx => ?_⟩⟩
           rcases List.mem_append.mp hx with hx | hx
           · rcases List.mem_append.mp hx with hx | hx
             · exact hvarsLv _ _ hx
             · exact hILv x hx
           · simp only [List.mem_singleton] at hx; subst hx
-            exact close_apps_levelsIn _ _ trivial (hvarsLv _)
+            exact (levelsIn_close_apps _ _).mpr ⟨trivial, hvarsLv _⟩
     · intro h ls hcon hmem
       rw [hViewsNames] at hmem
       let recNamesList := List.ofFn fun j' : Fin k => (sorts j').recName
@@ -35964,20 +35955,6 @@ private def PeelSlot {L : LogicalWorld} {en : nbe.Engine}
     ExprDenotes L.E .all L.B L.nodes L.srcLevels L.ps L.hnodup (varTele Γk) φk ty D ∧
     ExprProjTeleOK L.E L.B L.nodes ty D ∧
     (L.E[Γk] ⊢ D ≡ Metalean.Ctx.entry Γ_out (Nat.zero_le (n + k.val)) hkn : .sort u)
-
-private theorem ctx_pi_append' {ζ : Sigs} {ℓ a b c : Nat}
-    (Γ₁ : Metalean.Ctx ζ ℓ a b) (Γ₂ : Metalean.Ctx ζ ℓ b c) (t : Expr ζ ℓ c) :
-    (Γ₁ ++ Γ₂).pi t = Γ₁.pi (Γ₂.pi t) := by
-  induction Γ₂ with
-  | nil => rfl
-  | snoc _ _ ih => exact ih _
-
-private theorem ctxWF_append_left' {ζ : Sigs} {E : Env ζ} {ℓ a b : Nat}
-    {Γ₁ : Metalean.Ctx ζ ℓ 0 a} {Γ₂ : Metalean.Ctx ζ ℓ a b} (h : E[Γ₁ ++ Γ₂] ⊢ ok) :
-    E[Γ₁] ⊢ ok := by
-  induction Γ₂ with
-  | nil => exact h
-  | snoc _ _ ih => cases h with | snoc h' _ => exact ih h'
 
 private theorem splitTele0_eq_of_eq {ζ : Sigs} {ℓ p q1 q2 m : Nat}
     (Γ : Metalean.Ctx ζ ℓ 0 m) (h1 : m = p + q1) (h2 : m = p + q2) :
@@ -36477,7 +36454,7 @@ private theorem instPis_sound
           Γm = (Γ ++ Δ_par).castEnd hm → L.E[Γm] ⊢ ok := by
         rintro _ rfl _ rfl; exact hΓFull
       exact h1 _ hdim _ hcat.symm
-    have hΓA0 : L.E[Γ.snoc A0] ⊢ ok := ctxWF_append_left' hΓCast
+    have hΓA0 : L.E[Γ.snoc A0] ⊢ ok := Layered.Check.ctxWF_append_left hΓCast
     have hΓ : L.E[Γ] ⊢ ok := by cases hΓA0 with | snoc h' _ => exact h'
     obtain ⟨w', uw, hStrW, havW, hWD, hWP, hWty, hEW⟩ :=
       piStep_sound hSubW hKn hkm huns hL hRes hLps hLu hnd hLnd hΓ hβ0 hPart0 hFree0 hClean0 hw hStrE havE hED hEP hEty
@@ -36495,7 +36472,7 @@ private theorem instPis_sound
     have hPiSplit : L.E[.nil] ⊢ Γ.pi (.forallE A B) ≡ ((Γ.snoc A0) ++ Δ_tail).pi (hdim ▸ R) typ :=
       hPiCast _ hdim _ _ hcat.symm rfl
     have hPi0 : L.E[.nil] ⊢ Γ.pi (.forallE A B) ≡ Γ.pi (.forallE A0 (Δ_tail.pi (hdim ▸ R))) typ := by
-      rw [ctx_pi_append'] at hPiSplit; exact hPiSplit
+      rw [Layered.Check.ctx_pi_append] at hPiSplit; exact hPiSplit
     have ⟨_, hFaEq⟩ := ctx_pi_inj L.hE hΓ hPi0
     have ⟨hAA0, hBTail⟩ := TypeEq.forallE_inj L.hE hΓ hFaEq
     -- Open `b` at `q.1`, transport `B` from `Γ.snoc A` to `Γ.snoc A0` via `CtxEquiv`!
@@ -36521,7 +36498,7 @@ private theorem instPis_sound
       Leap.SessionTheory.ctxEquiv_toRight (ctxEquiv_symm hCtxEq) hB
     have hPi1 : L.E[.nil] ⊢ (Γ.snoc A0).pi B ≡ ((Γ.snoc A0) ++ Δ_tail).pi (hdim ▸ R) typ := by
       have h1 : L.E[Γ.snoc A0] ⊢ B ≡ Δ_tail.pi (hdim ▸ R) typ := typeEq_ctxEquiv_toRight (ctxEquiv_symm hCtxEq) hBTail
-      rw [ctx_pi_append']; exact ctxEquiv_pi_typeEq L.hE hΓA0 (Leap.SessionTheory.ctxEquiv_refl hΓA0) h1
+      rw [Layered.Check.ctx_pi_append]; exact ctxEquiv_pi_typeEq L.hE hΓA0 (Leap.SessionTheory.ctxEquiv_refl hΓA0) h1
     have ⟨hqsLt, hpwRest⟩ := List.pairwise_cons.mp hpw
     have hfresh1 : ∀ r ∈ qs, extendFree φ q.1 r.1 = none := fun r hr => by
       have hne : r.1 ≠ q.1 := fun heq => by have := hqsLt r hr; rw [heq] at this; omega
@@ -36629,67 +36606,6 @@ private theorem instPis_sound
 
 /-! ### Row 7 Module 2: Decode bridges, IH scope, K0/cone worlds, gadgets, and level bounds -/
 
-private theorem openTermH_mapHead_apps {Hd₁ Hd₂ : Type} (f : Hd₁ → Hd₂) :
-    ∀ (t : OpenTermH Hd₁) (xs : List (OpenTermH Hd₁)),
-      (t.apps xs).mapHead f = (t.mapHead f).apps (xs.map (OpenTermH.mapHead f))
-  | _, [] => rfl
-  | t, x :: xs => by
-    simp only [OpenTermH.apps, List.foldl_cons, List.map_cons]
-    exact openTermH_mapHead_apps f (.app t x) xs
-
-private theorem openTermH_mapHead_mapVars {Hd₁ Hd₂ : Type} (f : Hd₁ → Hd₂)
-    (onB₁ onF₁ : Nat → Nat → OpenTermH Hd₁) (onB₂ onF₂ : Nat → Nat → OpenTermH Hd₂)
-    (hB : ∀ d i, (onB₁ d i).mapHead f = onB₂ d i)
-    (hF : ∀ d x, (onF₁ d x).mapHead f = onF₂ d x) :
-    ∀ (d : Nat) (t : OpenTermH Hd₁),
-      (t.mapVars onB₁ onF₁ d).mapHead f = (t.mapHead f).mapVars onB₂ onF₂ d
-  | d, .bound i => hB d i
-  | d, .free x => hF d x
-  | _, .sort _ | _, .const _ _ | _, .natLit _ | _, .strLit _ => rfl
-  | d, .app a b => by
-    simp [OpenTermH.mapVars, OpenTermH.mapHead, openTermH_mapHead_mapVars f onB₁ onF₁ onB₂ onF₂ hB hF d a,
-      openTermH_mapHead_mapVars f onB₁ onF₁ onB₂ onF₂ hB hF d b]
-  | d, .lam a b | d, .pi a b => by
-    simp [OpenTermH.mapVars, OpenTermH.mapHead, openTermH_mapHead_mapVars f onB₁ onF₁ onB₂ onF₂ hB hF d a,
-      openTermH_mapHead_mapVars f onB₁ onF₁ onB₂ onF₂ hB hF (d + 1) b]
-  | d, .letE a b c => by
-    simp [OpenTermH.mapVars, OpenTermH.mapHead, openTermH_mapHead_mapVars f onB₁ onF₁ onB₂ onF₂ hB hF d a,
-      openTermH_mapHead_mapVars f onB₁ onF₁ onB₂ onF₂ hB hF d b,
-      openTermH_mapHead_mapVars f onB₁ onF₁ onB₂ onF₂ hB hF (d + 1) c]
-  | d, .proj _ _ s => by
-    simp [OpenTermH.mapVars, OpenTermH.mapHead, openTermH_mapHead_mapVars f onB₁ onF₁ onB₂ onF₂ hB hF d s]
-
-private theorem openTermH_mapHead_abstractAt {Hd₁ Hd₂ : Type} (f : Hd₁ → Hd₂) (x d : Nat) (t : OpenTermH Hd₁) :
-    (t.abstractAt x d).mapHead f = (t.mapHead f).abstractAt x d :=
-  openTermH_mapHead_mapVars f _ _ _ _ (fun _ _ => rfl) (fun _ _ => by split <;> rfl) d t
-
-private theorem openTermH_mapHead_bindRaw {Hd₁ Hd₂ : Type} (f : Hd₁ → Hd₂) (isLam : Bool) :
-    ∀ (bs : List (OpenBinderH Hd₁)) (body : OpenTermH Hd₁),
-      (OpenTermH.bindRaw isLam bs body).mapHead f =
-        OpenTermH.bindRaw isLam (bs.map fun b => (b.1, b.2.mapHead f)) (body.mapHead f)
-  | [], _ => rfl
-  | (x, d) :: bs, body => by
-    have ih := openTermH_mapHead_bindRaw f isLam bs body
-    cases isLam with
-    | false =>
-      change (OpenTermH.pi d ((OpenTermH.bindRaw false bs body).abstractOne x)).mapHead f =
-        OpenTermH.pi (d.mapHead f) ((OpenTermH.bindRaw false (bs.map fun b => (b.1, b.2.mapHead f)) (body.mapHead f)).abstractOne x)
-      rw [OpenTermH.mapHead, OpenTermH.abstractOne_eq_abstractAt, OpenTermH.abstractOne_eq_abstractAt,
-        openTermH_mapHead_abstractAt, ih]
-    | true =>
-      change (OpenTermH.lam d ((OpenTermH.bindRaw true bs body).abstractOne x)).mapHead f =
-        OpenTermH.lam (d.mapHead f) ((OpenTermH.bindRaw true (bs.map fun b => (b.1, b.2.mapHead f)) (body.mapHead f)).abstractOne x)
-      rw [OpenTermH.mapHead, OpenTermH.abstractOne_eq_abstractAt, OpenTermH.abstractOne_eq_abstractAt,
-        openTermH_mapHead_abstractAt, ih]
-
-private theorem openTermH_bindRaw_append {Hd : Type} (isLam : Bool) :
-    ∀ (xs bs : List (OpenBinderH Hd)) (body : OpenTermH Hd),
-      OpenTermH.bindRaw isLam (xs ++ bs) body =
-        OpenTermH.bindRaw isLam xs (OpenTermH.bindRaw isLam bs body)
-  | [], _, _ => rfl
-  | (_, _) :: xs, bs, body => by
-    cases isLam <;> simp [OpenTermH.bindRaw]
-
 private theorem openTerm_toGen_apps (t : OpenTerm) (xs : List OpenTerm) :
     OpenTerm.toGen (t.apps xs) = (OpenTerm.toGen t).apps (xs.map OpenTerm.toGen) :=
   openTermH_mapHead_apps SessionHead.toGen t xs
@@ -36735,149 +36651,16 @@ private theorem openTerm_toGen_mapHead_resolve {priv : Nat → Model.Name} {reso
       simp [OpenTerm.toGen, OpenTermH.mapHead, SessionHead.toGen, GenHead.close, hF]
       exact openTerm_toGen_mapHead_resolve hN hF s
 
-private theorem openTerm_allNames_mapVars_eq (onB onF : Nat → Nat → OpenTerm)
-    (hB : ∀ d i, (onB d i).allNames = []) (hF : ∀ d x, (onF d x).allNames = []) :
-    ∀ (d : Nat) (t : OpenTerm), (t.mapVars onB onF d).allNames = t.allNames
-  | d, .bound i => hB d i
-  | d, .free x => hF d x
-  | _, .sort _ | _, .natLit _ | _, .strLit _ => rfl
-  | _, .const h _ => by cases h <;> rfl
-  | d, .app a b => by
-    simp [OpenTermH.mapVars, OpenTermH.allNames, openTerm_allNames_mapVars_eq onB onF hB hF d a,
-      openTerm_allNames_mapVars_eq onB onF hB hF d b]
-  | d, .lam a b | d, .pi a b => by
-    simp [OpenTermH.mapVars, OpenTermH.allNames, openTerm_allNames_mapVars_eq onB onF hB hF d a,
-      openTerm_allNames_mapVars_eq onB onF hB hF (d + 1) b]
-  | d, .letE a b c => by
-    simp [OpenTermH.mapVars, OpenTermH.allNames, openTerm_allNames_mapVars_eq onB onF hB hF d a,
-      openTerm_allNames_mapVars_eq onB onF hB hF d b, openTerm_allNames_mapVars_eq onB onF hB hF (d + 1) c]
-  | d, .proj h _ s => by
-    cases h <;> simp [OpenTermH.mapVars, OpenTermH.allNames, openTerm_allNames_mapVars_eq onB onF hB hF d s]
-
-private theorem openTerm_allNames_shift (v : OpenTerm) (k : Nat) :
-    (OpenTermH.shift v k).allNames = v.allNames :=
-  openTerm_allNames_mapVars_eq _ _ (fun _ _ => by split <;> rfl) (fun _ _ => rfl) 0 v
-
-private theorem openTerm_allNames_substOne (b v : OpenTerm) (d : Nat) (n : Model.Name)
-    (hn : n ∈ (b.substOne v d).allNames) : n ∈ b.allNames ∨ n ∈ v.allNames := by
-  have aux : ∀ (d : Nat) (t : OpenTerm),
-      n ∈ (t.mapVars (fun d i => if i < d then .bound i else if i = d then OpenTermH.shift v d else .bound (i - 1))
-            (fun _ x => .free x) d).allNames → n ∈ t.allNames ∨ n ∈ v.allNames := by
-    intro d t
-    induction t generalizing d with
-    | bound i =>
-      intro h; simp only [OpenTermH.mapVars] at h
-      split at h
-      · simp [OpenTermH.allNames] at h
-      · split at h
-        · rw [openTerm_allNames_shift] at h; exact Or.inr h
-        · simp [OpenTermH.allNames] at h
-    | free _ | sort _ | natLit _ | strLit _ => intro h; simp [OpenTermH.mapVars, OpenTermH.allNames] at h
-    | const _ _ => intro h; exact Or.inl h
-    | app a b iha ihb =>
-      intro h; simp only [OpenTermH.mapVars, OpenTermH.allNames, List.mem_append] at h ⊢
-      rcases h with ha | hb
-      · exact (iha d ha).imp Or.inl id
-      · exact (ihb d hb).imp Or.inr id
-    | lam a b iha ihb | pi a b iha ihb =>
-      intro h; simp only [OpenTermH.mapVars, OpenTermH.allNames, List.mem_append] at h ⊢
-      rcases h with ha | hb
-      · exact (iha d ha).imp Or.inl id
-      · exact (ihb (d + 1) hb).imp Or.inr id
-    | letE a b c iha ihb ihc =>
-      intro h; simp only [OpenTermH.mapVars, OpenTermH.allNames, List.mem_append] at h ⊢
-      rcases h with (ha | hb) | hc
-      · exact (iha d ha).imp (fun x => Or.inl (Or.inl x)) id
-      · exact (ihb d hb).imp (fun x => Or.inl (Or.inr x)) id
-      · exact (ihc (d + 1) hc).imp Or.inr id
-    | proj h _ s ihs =>
-      cases h with
-      | «name» _ =>
-        intro h; simp only [OpenTermH.mapVars, OpenTermH.allNames, List.mem_cons] at h ⊢
-        rcases h with rfl | hs
-        · exact Or.inl (Or.inl rfl)
-        · exact (ihs d hs).imp Or.inr id
-      | priv _ =>
-        intro h; simp only [OpenTermH.mapVars, OpenTermH.allNames] at h ⊢
-        exact ihs d h
-  exact aux d b hn
-
-private theorem openTerm_allNames_abstractAt (x d : Nat) (t : OpenTerm) :
-    (t.abstractAt x d).allNames = t.allNames :=
-  openTerm_allNames_mapVars_eq _ _ (fun _ _ => rfl) (fun _ _ => by split <;> rfl) d t
-
 private theorem openTerm_allNames_abstractRev :
-    ∀ (xs : List Nat) (d : Nat) (t : OpenTerm), (t.abstractRev xs d).allNames = t.allNames
-  | [], _, _ => rfl
-  | x :: xs, d, t => by
-    simp only [OpenTermH.abstractRev]
-    rw [openTerm_allNames_abstractAt, openTerm_allNames_abstractRev xs d t]
-
-private theorem openTerm_allNames_apps :
-    ∀ (f : OpenTerm) (xs : List OpenTerm) (n : Model.Name),
-      n ∈ (f.apps xs).allNames → n ∈ f.allNames ∨ ∃ x ∈ xs, n ∈ x.allNames
-  | _, [], _, hn => Or.inl hn
-  | f, x :: xs, n, hn => by
-    simp only [OpenTermH.apps, List.foldl_cons] at hn
-    rcases openTerm_allNames_apps (.app f x) xs n hn with hfx | ⟨y, hy, hyn⟩
-    · rcases List.mem_append.mp hfx with hf | hx
-      · exact Or.inl hf
-      · exact Or.inr ⟨x, List.mem_cons_self, hx⟩
-    · exact Or.inr ⟨y, List.mem_cons_of_mem _ hy, hyn⟩
-
-private theorem openTerm_allNames_spine :
-    ∀ (e : OpenTerm) (n : Model.Name),
-      (n ∈ e.spine.1.allNames → n ∈ e.allNames) ∧
-      (∀ a ∈ e.spine.2, n ∈ a.allNames → n ∈ e.allNames)
-  | .app f a, n => by
-    have ih := openTerm_allNames_spine f n
-    constructor
-    · intro h
-      simp only [OpenTermH.spine] at h
-      exact List.mem_append_left _ (ih.1 h)
-    · intro x hx hxn
-      simp only [OpenTermH.spine, List.mem_append, List.mem_singleton] at hx
-      rcases hx with hxf | rfl
-      · exact List.mem_append_left _ (ih.2 x hxf hxn)
-      · exact List.mem_append_right _ hxn
-  | .bound _, _ | .free _, _ | .sort _, _ | .const _ _, _ | .lam _ _, _ | .pi _ _, _
-  | .letE _ _ _, _ | .proj _ _ _, _ | .natLit _, _ | .strLit _, _ =>
-    ⟨fun h => h, fun _ hx => by simp [OpenTermH.spine] at hx⟩
-
-private theorem openTerm_allNames_lvlMapEq {a b : OpenTerm} (h : OpenTermH.LvlMapEq a b) :
-    a.allNames = b.allNames := by
-  induction h with
-  | bound | free | sort _ | natLit | strLit => rfl
-  | const _ => cases ‹SessionHead› <;> rfl
-  | app _ _ iha ihb | lam _ _ iha ihb | pi _ _ iha ihb => simp [OpenTermH.allNames, iha, ihb]
-  | letE _ _ _ iha ihb ihc => simp [OpenTermH.allNames, iha, ihb, ihc]
-  | proj _ ih => cases ‹SessionHead› <;> simp [OpenTermH.allNames, ih]
-
-private theorem openTerm_allNames_substLevels (ps : List Model.Name) (us : List ULevel) :
-    ∀ (e : OpenTerm), (e.substLevels ps us).allNames = e.allNames
-  | .bound _ | .free _ | .sort _ | .natLit _ | .strLit _ => rfl
-  | .const h _ => by cases h <;> rfl
-  | .app a b | .lam a b | .pi a b => by
-    simp [OpenTermH.substLevels, OpenTermH.allNames, openTerm_allNames_substLevels ps us a,
-      openTerm_allNames_substLevels ps us b]
-  | .letE a b c => by
-    simp [OpenTermH.substLevels, OpenTermH.allNames, openTerm_allNames_substLevels ps us a,
-      openTerm_allNames_substLevels ps us b, openTerm_allNames_substLevels ps us c]
-  | .proj h _ s => by
-    cases h <;> simp [OpenTermH.substLevels, OpenTermH.allNames, openTerm_allNames_substLevels ps us s]
-
-private theorem openTerm_allNames_toOpen :
-    ∀ (t : Model.Term), t.toOpen.allNames = t.mentions
-  | .bound _ | .free _ | .sort _ | .natLit _ | .strLit _ => rfl
-  | .const _ _ => rfl
-  | .app a b | .lam a b | .pi a b => by
-    simp [Model.Term.toOpen, OpenTermH.allNames, Model.Term.mentions,
-      openTerm_allNames_toOpen a, openTerm_allNames_toOpen b]
-  | .letE a b c => by
-    simp [Model.Term.toOpen, OpenTermH.allNames, Model.Term.mentions,
-      openTerm_allNames_toOpen a, openTerm_allNames_toOpen b, openTerm_allNames_toOpen c]
-  | .proj _ _ s => by
-    simp [Model.Term.toOpen, OpenTermH.allNames, Model.Term.mentions, openTerm_allNames_toOpen s]
+    ∀ (xs : List Nat) (d : Nat) (t : OpenTerm) (n : Model.Name),
+      n ∈ (t.abstractRev xs d).allNames → n ∈ t.allNames
+  | [], _, _, _, hn => hn
+  | _ :: xs, d, t, n, hn => by
+    simp only [OpenTermH.abstractRev, OpenTermH.abstractAt] at hn
+    have h1 := openTerm_mapVars_allNames (S := [])
+      (fun _ _ _ h => by simp [OpenTermH.allNames] at h)
+      (fun _ _ _ h => by split at h <;> simp [OpenTermH.allNames] at h) (d + xs.length) _ n hn
+    exact openTerm_allNames_abstractRev xs d t n (h1.resolve_right List.not_mem_nil)
 
 private theorem openTerm_gadgetArg_mem_spine {unary binary : List Model.Name} {x y : OpenTerm}
     (h : OpenTerm.gadgetArg unary binary x = some y) : y ∈ x.spine.2 := by
@@ -36911,7 +36694,7 @@ private theorem openTerm_allNames_unannotatesT {unary binary : List Model.Name} 
   | done _ => intro n hn; exact hn
   | strip hgad _ ih =>
     intro n hn
-    exact (openTerm_allNames_spine _ n).2 _ (openTerm_gadgetArg_mem_spine hgad) (ih n hn)
+    exact (openTerm_spine_allNames _ n).mpr (Or.inr ⟨_, openTerm_gadgetArg_mem_spine hgad, ih n hn⟩)
 
 private theorem block_exposeStep_out {s cur : parse.Input} {g : RepGhost} {k : Model.K}
     {rows : List Model.Row} {inds : Slice inductive.Ind} {priv : Nat → Model.Name} {r : Nat}
@@ -36924,25 +36707,25 @@ private theorem block_exposeStep_out {s cur : parse.Input} {g : RepGhost} {k : M
   intro n hn a eq
   rcases hstep with ⟨A, b, v, rest, hsp, rfl⟩ | ⟨A, v, b, rest, hsp, rfl⟩ |
       ⟨fn, us, rest, row, val, hints, V', hsp, hrow, -, hkind, -, -, -, hlvl, rfl⟩
-  · rcases openTerm_allNames_apps _ _ n hn with hb | ⟨arg, harg, hargN⟩
-    · rcases openTerm_allNames_substOne b v 0 n hb with hbn | hvn
-      · have h1 := (openTerm_allNames_spine x n).1 (by rw [hsp]; exact List.mem_append_right _ hbn)
+  · rcases (openTerm_apps_allNames _ _ n).mp hn with hb | ⟨arg, harg, hargN⟩
+    · rcases openTerm_substOne_allNames v b 0 n hb with hbn | hvn
+      · have h1 := (openTerm_spine_allNames x n).mpr (Or.inl (by rw [hsp]; exact List.mem_append_right _ hbn))
         exact hx n h1 a eq
-      · have h2 := (openTerm_allNames_spine x n).2 v (by rw [hsp]; exact List.mem_cons_self) hvn
+      · have h2 := (openTerm_spine_allNames x n).mpr (Or.inr ⟨v, by rw [hsp]; exact List.mem_cons_self, hvn⟩)
         exact hx n h2 a eq
-    · have h3 := (openTerm_allNames_spine x n).2 arg (by rw [hsp]; exact List.mem_cons_of_mem _ harg) hargN
+    · have h3 := (openTerm_spine_allNames x n).mpr (Or.inr ⟨arg, by rw [hsp]; exact List.mem_cons_of_mem _ harg, hargN⟩)
       exact hx n h3 a eq
-  · rcases openTerm_allNames_apps _ _ n hn with hb | ⟨arg, harg, hargN⟩
-    · rcases openTerm_allNames_substOne b v 0 n hb with hbn | hvn
-      · have h1 := (openTerm_allNames_spine x n).1 (by rw [hsp]; exact List.mem_append_right _ hbn)
+  · rcases (openTerm_apps_allNames _ _ n).mp hn with hb | ⟨arg, harg, hargN⟩
+    · rcases openTerm_substOne_allNames v b 0 n hb with hbn | hvn
+      · have h1 := (openTerm_spine_allNames x n).mpr (Or.inl (by rw [hsp]; exact List.mem_append_right _ hbn))
         exact hx n h1 a eq
-      · have h2 := (openTerm_allNames_spine x n).1
-          (by rw [hsp]; exact List.mem_append_left _ (List.mem_append_right _ hvn))
+      · have h2 := (openTerm_spine_allNames x n).mpr (Or.inl
+          (by rw [hsp]; exact List.mem_append_left _ (List.mem_append_right _ hvn)))
         exact hx n h2 a eq
-    · have h3 := (openTerm_allNames_spine x n).2 arg (by rw [hsp]; exact harg) hargN
+    · have h3 := (openTerm_spine_allNames x n).mpr (Or.inr ⟨arg, by rw [hsp]; exact harg, hargN⟩)
       exact hx n h3 a eq
-  · rcases openTerm_allNames_apps _ _ n hn with hvn | ⟨arg, harg, hargN⟩
-    · rw [← openTerm_allNames_lvlMapEq hlvl, openTerm_allNames_substLevels, openTerm_allNames_toOpen] at hvn
+  · rcases (openTerm_apps_allNames _ _ n).mp hn with hvn | ⟨arg, harg, hargN⟩
+    · rw [← openTerm_lvlMapEq_allNames hlvl, openTerm_substLevels_allNames, openTerm_allNames_toOpen] at hvn
       have hrowMem : row ∈ rows := (List.mem_filter.mp (hin.rowsSafe.symm ▸ hrow)).1
       obtain ⟨hR, dR, hgR, hdenR⟩ := hin.forward row hrowMem
       have hdk := hdenR.kind
@@ -36958,7 +36741,7 @@ private theorem block_exposeStep_out {s cur : parse.Input} {g : RepGhost} {k : M
         rw [hEqH, absent ind hindMem] at hgCn
         cases hgCn
       | _ => rw [hk] at hdk; cases hdk
-    · have h3 := (openTerm_allNames_spine x n).2 arg (by rw [hsp]; exact harg) hargN
+    · have h3 := (openTerm_spine_allNames x n).mpr (Or.inr ⟨arg, by rw [hsp]; exact harg, hargN⟩)
       exact hx n h3 a eq
 
 private theorem block_fieldWalk_out {s cur : parse.Input} {g : RepGhost} {k : Model.K}
@@ -36980,7 +36763,7 @@ private theorem block_fieldWalk_out {s cur : parse.Input} {g : RepGhost} {k : Mo
       hx n (List.mem_append_left _ (openTerm_allNames_unannotatesT hun n hn))
     have hB : ∀ n ∈ (B.substOne (.free i) 0).allNames, ∀ a : Fin r, n ≠ priv a.val := by
       intro n hn
-      rcases openTerm_allNames_substOne B (.free i) 0 n hn with hb | hf
+      rcases openTerm_substOne_allNames (.free i) B 0 n hn with hb | hf
       · exact hx n (List.mem_append_right _ hb)
       · simp [OpenTermH.allNames] at hf
     obtain ⟨ihB, ihZ⟩ := ih hB
@@ -36989,26 +36772,6 @@ private theorem block_fieldWalk_out {s cur : parse.Input} {g : RepGhost} {k : Mo
     rcases List.mem_cons.mp hq with rfl | hq'
     · exact hA
     · exact ihB q hq'
-
-private theorem openTerm_allNames_bindRaw :
-    ∀ (isLam : Bool) (bs : List OpenBinderT) (body : OpenTerm) (n : Model.Name),
-      ((∃ q ∈ bs, n ∈ q.2.allNames) ∨ n ∈ body.allNames) ↔
-      n ∈ (OpenTermH.bindRaw isLam bs body).allNames := by
-  intro isLam bs body n
-  induction bs with
-  | nil => simp [OpenTermH.bindRaw]
-  | cons q bs ih =>
-    cases isLam with
-    | false =>
-      change ((∃ r ∈ q :: bs, n ∈ r.2.allNames) ∨ n ∈ body.allNames) ↔
-        n ∈ (OpenTermH.pi q.2 ((OpenTermH.bindRaw false bs body).abstractOne q.1)).allNames
-      rw [OpenTermH.allNames, List.mem_append, OpenTermH.abstractOne_eq_abstractAt, openTerm_allNames_abstractAt, ← ih]
-      simp [or_assoc]
-    | true =>
-      change ((∃ r ∈ q :: bs, n ∈ r.2.allNames) ∨ n ∈ body.allNames) ↔
-        n ∈ (OpenTermH.lam q.2 ((OpenTermH.bindRaw true bs body).abstractOne q.1)).allNames
-      rw [OpenTermH.allNames, List.mem_append, OpenTermH.abstractOne_eq_abstractAt, openTerm_allNames_abstractAt, ← ih]
-      simp [or_assoc]
 
 private theorem block_ih_out {s cur : parse.Input} {g : RepGhost} {k : Model.K}
     {rows : List Model.Row} {b : BlockDecl} {reg : Registry} {roots : BlockExpandedRoots b reg}
@@ -37033,15 +36796,17 @@ private theorem block_ih_out {s cur : parse.Input} {g : RepGhost} {k : Model.K}
     intro n hn
     apply rootOut j c n
     rw [(layout.1 j c).2.1]
-    exact (openTerm_allNames_bindRaw false _ _ n).mp
-      (Or.inr ((openTerm_allNames_bindRaw false _ _ n).mp (Or.inl ⟨_, List.getElem_mem gIdx.isLt, hn⟩)))
+    rw [openTerm_bindRaw_allNames, List.mem_append]
+    right
+    rw [openTerm_bindRaw_allNames, List.mem_append, List.mem_flatMap]
+    exact Or.inl ⟨_, List.getElem_mem gIdx.isLt, hn⟩
   obtain ⟨hArgs, hZ⟩ := block_fieldWalk_out hin grow keys absent aux walk hDomOut
   refine ⟨hArgs, ?_⟩
   intro t ix hEx e he n hn
   rw [hEx] at exit
   obtain ⟨_, -, hSp, -, -⟩ := exit
   have hInZ : n ∈ (trees.tails j c gIdx).allNames :=
-    (openTerm_allNames_spine _ n).2 e (by rw [hSp]; exact List.mem_append_right _ he) hn
+    (openTerm_spine_allNames _ n).mpr (Or.inr ⟨e, by rw [hSp]; exact List.mem_append_right _ he, hn⟩)
   exact hZ n hInZ
 
 private theorem openTerm_mentions_abstractAt (hd : SessionHead) (x d : Nat) (t : OpenTerm) :
@@ -37180,7 +36945,7 @@ private theorem block_gen_shape_peel_decode {out : parse.Input} {ps : List Model
       recShapeT (P.map OpenBinderT.toGen) (earlier.map OpenBinderT.toGen)
         ((trees.args j c gIdx).map OpenBinderT.toGen)
         (.const (Model.SessionHead.toGen hd) (ps.map ULevel.param)) (indices.map OpenTerm.toGen) := by
-    simp only [shapeOpen, inner, recShapeT, openTerm_toGen_bindRaw, openTermH_bindRaw_append,
+    simp only [shapeOpen, inner, recShapeT, openTerm_toGen_bindRaw, OpenTermH.bindRaw_append,
       List.map_append, openTerm_toGen_apps, openTerm_toGen_vars]
     rfl
   rw [← hShapeEq, block_gen_close, GenTerm.toTerm?_of_toOpen] at htm
@@ -37201,10 +36966,11 @@ private theorem block_gen_shape_peel_decode {out : parse.Input} {ps : List Model
   have hhd' : memberHeadT b reg tIdx = some hd := by cases tgt <;> exact hhd
   refine ⟨hd, hhd', block_root_decode inj levels ?_ ?_ hdenB hreadB⟩
   · intro n hn a
-    rw [openTerm_allNames_abstractRev] at hn
-    rcases (openTerm_allNames_bindRaw false _ _ n).mpr hn with ⟨q, hq, hqn⟩ | hbody
+    have hn := openTerm_allNames_abstractRev _ _ _ _ hn
+    rw [openTerm_bindRaw_allNames, List.mem_append, List.mem_flatMap] at hn
+    rcases hn with ⟨q, hq, hqn⟩ | hbody
     · exact ihOut.1 q hq n hqn a
-    · rcases openTerm_allNames_apps _ _ n hbody with hhdN | ⟨arg, harg, hargN⟩
+    · rcases (openTerm_apps_allNames _ _ n).mp hbody with hhdN | ⟨arg, harg, hargN⟩
       · intro heq
         cases hd with
         | «name» nm =>
@@ -38163,21 +37929,6 @@ private theorem block_gen_raw_levelsIn {out : parse.Input} {W : Layered.Nbe.Worl
       exact ihs (raw := sr) rs
     | _ => rw [hNodes _ _ hc] at *; cases Option.some.inj ‹_›
 
-private theorem block_decode_bindRaw (N : U32 → SessionHead) (L : U32 → ULevel)
-    (isLam : Bool) (qs : List (U32 × RawTerm)) (r : RawTerm) :
-    block_decode N L (bindRaw isLam qs r) =
-      OpenTermH.bindRaw isLam (qs.map (block_binder N L)) (block_decode N L r) := by
-  induction qs with
-  | nil => rfl
-  | cons q qs ih =>
-    cases isLam with
-    | false =>
-      change OpenTermH.pi (block_decode N L q.2) (block_decode N L ((bindRaw false qs r).close q.1 0)) = _
-      rw [block_decode_close, ih]; rfl
-    | true =>
-      change OpenTermH.lam (block_decode N L q.2) (block_decode N L ((bindRaw true qs r).close q.1 0)) = _
-      rw [block_decode_close, ih]; rfl
-
 private theorem openTermH_spine_mapVars_const {Hd : Type}
     (onB onF : Nat → Nat → OpenTermH Hd) :
     ∀ (d : Nat) (t : OpenTermH Hd),
@@ -38401,14 +38152,6 @@ private theorem genTermNoPriv_of_constIn {N : U32 → SessionHead} {L : U32 → 
     | letE _ _ _ ih1 ih2 ih3 => exact ⟨ih1 ht.1, ih2 ht.2.1, ih3 ht.2.2⟩
     | proj hd _ _ ih => obtain ⟨⟨nm, rfl⟩, hs⟩ := ht; exact ih hs
   exact go _ h1
-
-private theorem forall₂_varOK_functional {N : scope_backend.Storage}
-    {L : alloc.vec.Vec (U32 × Option U32)} :
-    ∀ {xs : List U32} {a b : List (U32 × RawTerm)},
-      List.Forall₂ (VarOK N L) xs a → List.Forall₂ (VarOK N L) xs b → a = b
-  | [], [], [], .nil, .nil => rfl
-  | _ :: _, _ :: _, _ :: _, .cons h1 ha, .cons h2 hb => by
-    rw [h1.functional h2, forall₂_varOK_functional ha hb]
 
 private theorem ruleIn_eq_of_minorCert {self : inductive.Recursors} {N : scope_backend.Storage}
     {L : alloc.vec.Vec (U32 × Option U32)}
@@ -38709,32 +38452,6 @@ private theorem openTermH_freeIn_spine {Hd : Type} :
   | .lam _ _, _ | .pi _ _, _ | .letE _ _ _, _ | .proj _ _ _, _
   | .natLit _, _ | .strLit _, _ => ⟨id, fun _ h => by simp [OpenTermH.spine] at h⟩
 
-private theorem openTerm_mentions_mono {hs₁ hs₂ : List SessionHead}
-    (hsub : ∀ h ∈ hs₁, h ∈ hs₂) :
-    ∀ (t : OpenTerm), OpenTerm.mentions hs₁ t = true → OpenTerm.mentions hs₂ t = true
-  | .bound _ | .free _ | .sort _ => fun h => by cases h
-  | .natLit _ => fun h => by
-    simp only [OpenTerm.mentions, List.any_eq_true, List.contains_eq_mem, decide_eq_true_eq] at h ⊢
-    obtain ⟨n, hn, hm⟩ := h; exact ⟨n, hn, hsub _ hm⟩
-  | .strLit _ => fun h => by
-    simp only [OpenTerm.mentions, List.any_eq_true, List.contains_eq_mem, decide_eq_true_eq] at h ⊢
-    obtain ⟨n, hn, hm⟩ := h; exact ⟨n, hn, hsub _ hm⟩
-  | .const hd _ => fun h => by
-    simp only [OpenTerm.mentions, List.contains_eq_mem, decide_eq_true_eq] at h ⊢
-    exact hsub hd h
-  | .app f a | .lam f a | .pi f a => fun h => by
-    simp only [OpenTerm.mentions, Bool.or_eq_true] at h ⊢
-    exact h.imp (openTerm_mentions_mono hsub f) (openTerm_mentions_mono hsub a)
-  | .letE t v b => fun h => by
-    simp only [OpenTerm.mentions, Bool.or_eq_true] at h ⊢
-    rcases h with (ht | hv) | hb
-    · exact Or.inl (Or.inl (openTerm_mentions_mono hsub t ht))
-    · exact Or.inl (Or.inr (openTerm_mentions_mono hsub v hv))
-    · exact Or.inr (openTerm_mentions_mono hsub b hb)
-  | .proj hd _ s => fun h => by
-    simp only [OpenTerm.mentions, Bool.or_eq_true, List.contains_eq_mem, decide_eq_true_eq] at h ⊢
-    exact h.imp (hsub hd) (openTerm_mentions_mono hsub s)
-
 private theorem openTerm_mentions_toOpen_priv_false (a : Nat) :
     ∀ (t : Model.Term), OpenTerm.mentions [.priv a] t.toOpen = false
   | .bound _ | .free _ | .sort _ | .natLit _ | .strLit _ => rfl
@@ -38760,51 +38477,6 @@ private theorem openTerm_mentions_substLevels (hd : SessionHead) (ps : List Mode
       openTerm_mentions_substLevels hd ps us v, openTerm_mentions_substLevels hd ps us b]
   | .proj _ _ s => by
     simp [OpenTermH.substLevels, OpenTerm.mentions, openTerm_mentions_substLevels hd ps us s]
-
-private theorem openTerm_mentions_lvlMapEq (hd : SessionHead) {a b : OpenTerm}
-    (h : OpenTermH.LvlMapEq a b) : OpenTerm.mentions [hd] a = OpenTerm.mentions [hd] b := by
-  induction h with
-  | bound | free | sort | natLit | strLit => rfl
-  | const _ => rfl
-  | app _ _ ih1 ih2 | lam _ _ ih1 ih2 | pi _ _ ih1 ih2 => simp [OpenTerm.mentions, ih1, ih2]
-  | letE _ _ _ ih1 ih2 ih3 => simp [OpenTerm.mentions, ih1, ih2, ih3]
-  | proj _ ih => simp [OpenTerm.mentions, ih]
-
-private theorem openTermH_closedAt_substOne {Hd : Type} :
-    ∀ {b v : OpenTermH Hd} {d : Nat}, b.ClosedAt (d + 1) → v.ClosedAt 0 → (b.substOne v d).ClosedAt d
-  | .bound i, v, d, hb, hv => by
-    simp only [OpenTermH.ClosedAt] at hb
-    simp only [OpenTermH.substOne, OpenTermH.mapVars]
-    split
-    · rename_i hlt; exact hlt
-    · split
-      · have hsh : ∀ (c : Nat) (u : OpenTermH Hd), u.ClosedAt c →
-            (u.mapVars (fun k j => .bound (if j < k then j else j + d)) (fun _ z => .free z) c).ClosedAt (c + d) := by
-          intro c u hu
-          induction u generalizing c with
-          | bound j =>
-            simp only [OpenTermH.ClosedAt] at hu
-            simp only [OpenTermH.mapVars, OpenTermH.ClosedAt]
-            split <;> omega
-          | free _ | sort _ | const _ _ | natLit _ | strLit _ => trivial
-          | app _ _ ih1 ih2 => exact ⟨ih1 c hu.1, ih2 c hu.2⟩
-          | lam _ _ ih1 ih2 | pi _ _ ih1 ih2 =>
-            exact ⟨ih1 c hu.1, by simpa [Nat.add_right_comm] using ih2 (c + 1) hu.2⟩
-          | letE _ _ _ ih1 ih2 ih3 =>
-            exact ⟨ih1 c hu.1, ih2 c hu.2.1, by simpa [Nat.add_right_comm] using ih3 (c + 1) hu.2.2⟩
-          | proj _ _ _ ih => exact ih c hu
-        simpa [OpenTermH.shift] using hsh 0 v hv
-      · simp only [OpenTermH.ClosedAt]; omega
-  | .free _, _, _, _, _ | .sort _, _, _, _, _ | .const _ _, _, _, _, _
-  | .natLit _, _, _, _, _ | .strLit _, _, _, _, _ => trivial
-  | .app f a, _, _, hb, hv =>
-    ⟨openTermH_closedAt_substOne (b := f) hb.1 hv, openTermH_closedAt_substOne (b := a) hb.2 hv⟩
-  | .lam a b, _, _, hb, hv | .pi a b, _, _, hb, hv =>
-    ⟨openTermH_closedAt_substOne (b := a) hb.1 hv, openTermH_closedAt_substOne (b := b) hb.2 hv⟩
-  | .letE t u b, _, _, hb, hv =>
-    ⟨openTermH_closedAt_substOne (b := t) hb.1 hv, openTermH_closedAt_substOne (b := u) hb.2.1 hv,
-     openTermH_closedAt_substOne (b := b) hb.2.2 hv⟩
-  | .proj _ _ s, _, _, hb, hv => openTermH_closedAt_substOne (b := s) hb hv
 
 private theorem openTerm_mentions_substOne_false (hd : SessionHead) :
     ∀ (b v : OpenTerm) (d : Nat),
@@ -38903,7 +38575,7 @@ private theorem fieldWalkT_closed_scoped_priv {rows₀ : List Model.Row}
     · refine ⟨fun hcl => ?_, fun hsc k hk => ?_, fun n hn => ?_⟩
       · obtain ⟨h1, h2⟩ := openTermH_closedAt_spine hcl
         rw [hsp] at h1 h2
-        exact openTermH_closedAt_apps (openTermH_closedAt_substOne h1.2 (h2 v List.mem_cons_self))
+        exact openTermH_closedAt_apps (openTermH_closedAt_substOne (h2 v List.mem_cons_self) h1.2)
           (fun a ha => h2 a (List.mem_cons_of_mem _ ha))
       · rcases openTermH_freeIn_apps hk with hb | ⟨a, ha, hka⟩
         · rcases openTermH_freeIn_substOne b v 0 k hb with hkb | hkv
@@ -38919,7 +38591,7 @@ private theorem fieldWalkT_closed_scoped_priv {rows₀ : List Model.Row}
     · refine ⟨fun hcl => ?_, fun hsc k hk => ?_, fun n hn => ?_⟩
       · obtain ⟨h1, h2⟩ := openTermH_closedAt_spine hcl
         rw [hsp] at h1 h2
-        exact openTermH_closedAt_apps (openTermH_closedAt_substOne h1.2.2 h1.2.1) h2
+        exact openTermH_closedAt_apps (openTermH_closedAt_substOne h1.2.1 h1.2.2) h2
       · rcases openTermH_freeIn_apps hk with hb | ⟨a, ha, hka⟩
         · rcases openTermH_freeIn_substOne b v 0 k hb with hkb | hkv
           · exact hsc k ((openTermH_freeIn_spine (t := x)).1 (by rw [hsp]; simp [OpenTermH.freeIn, hkb]))
@@ -38986,7 +38658,7 @@ private theorem fieldWalkT_closed_scoped_priv {rows₀ : List Model.Row}
       · obtain ⟨_, h2⟩ := openTerm_mentions_spine_false (.priv n) hn
         rw [hsp] at h2
         have hVM : OpenTerm.mentions [.priv n] V' = false := by
-          rw [← openTerm_mentions_lvlMapEq (.priv n) hlvl, openTerm_mentions_substLevels,
+          rw [← openTerm_mentions_lvlMapEq (active := [.priv n]) hlvl, openTerm_mentions_substLevels,
             openTerm_mentions_toOpen_priv_false]
         exact openTerm_mentions_apps_false (.priv n) _ _ hVM h2
   intro dom z args xs hwalk
@@ -39003,7 +38675,7 @@ private theorem fieldWalkT_closed_scoped_priv {rows₀ : List Model.Row}
   | @peel A A' B i bs z hu _ _ _ ih =>
     intro hcl hsc
     obtain ⟨hUC, hUS, hUM⟩ := hUn hu
-    have hBCl : (B.substOne (.free i) 0).ClosedAt 0 := openTermH_closedAt_substOne hcl.2 trivial
+    have hBCl : (B.substOne (.free i) 0).ClosedAt 0 := openTermH_closedAt_substOne (v := .free i) trivial hcl.2
     have hBSc : ∀ x, (B.substOne (.free i) 0).freeIn x = true → x ∈ xs ++ [i] := by
       intro x hx
       rcases openTermH_freeIn_substOne B (.free i) 0 x hx with hb | hi'
@@ -39111,18 +38783,6 @@ private theorem openTerm_toGen_closedAt {t : OpenTerm} {d : Nat} (h : t.ClosedAt
   | lam _ _ i1 i2 | pi _ _ i1 i2 => exact ⟨i1 h.1, i2 h.2⟩
   | letE _ _ _ i1 i2 i3 => exact ⟨i1 h.1, i2 h.2.1, i3 h.2.2⟩
   | proj _ _ _ i1 => exact i1 h
-
-private theorem openTerm_toGen_freeIn (x : Nat) (t : OpenTerm) : (OpenTerm.toGen t).freeIn x = t.freeIn x := by
-  induction t with
-  | bound _ | free _ | sort _ | const _ _ | natLit _ | strLit _ => rfl
-  | app f a i1 i2 | lam f a i1 i2 | pi f a i1 i2 =>
-    change ((OpenTerm.toGen f).freeIn x || (OpenTerm.toGen a).freeIn x) = (f.freeIn x || a.freeIn x)
-    rw [i1, i2]
-  | letE a b c i1 i2 i3 =>
-    change ((OpenTerm.toGen a).freeIn x || (OpenTerm.toGen b).freeIn x || (OpenTerm.toGen c).freeIn x) =
-      (a.freeIn x || b.freeIn x || c.freeIn x)
-    rw [i1, i2, i3]
-  | proj _ _ _ i1 => exact i1
 
 private theorem block_gen_recIH_step {out : parse.Input} {ps unary binary recUniverses : List Model.Name}
     {priv : Nat → Model.Name} {resolve : GenHead → Model.Name}
@@ -39358,7 +39018,7 @@ private theorem block_gen_recIH_step {out : parse.Input} {ps unary binary recUni
         Nat.min_eq_left hi'.le, Nat.min_eq_left (hArgsLenEq.symm ▸ hi').le]
     · exact openTerm_toGen_closedAt (hArgsCl _ (List.getElem_mem (hArgsLenEq.symm ▸ hi')))
     · intro x hx
-      exact hBiSc x (openTerm_toGen_freeIn x _ ▸ hx)
+      exact hBiSc x (openTerm_toGen_freeIn _ x ▸ hx)
   have hIdxScope : ∀ e ∈ idxG, ScopedG (genP.map Prod.fst ++ (gcFields.take k).map Prod.fst ++ args.map Prod.fst) 0 e := by
     intro e he
     rw [hIdxGeq] at he
@@ -39370,7 +39030,7 @@ private theorem block_gen_recIH_step {out : parse.Input} {ps unary binary recUni
     apply rebindVars_scopedG hSrcDstLen
     · exact openTerm_toGen_closedAt (hIdxCl e0 he0)
     · intro x hx
-      exact hIdxSc e0 he0 x (openTerm_toGen_freeIn x _ ▸ hx)
+      exact hIdxSc e0 he0 x (openTerm_toGen_freeIn _ x ▸ hx)
   -- openPis on recShapeT
   have hOpenPis : OpenTermH.openPis
       (recShapeT (P.map OpenBinderT.toGen) (((trees.fields j c).take k).map OpenBinderT.toGen)
@@ -39432,7 +39092,7 @@ private theorem block_gen_recIH_step {out : parse.Input} {ps unary binary recUni
               simp only [List.take_succ_cons, List.map_cons, List.mem_append, List.mem_cons] at this ⊢
               tauto
         simp only [List.getElem_map] at hx
-        have h1 := go _ _ hBS i hi' x (openTerm_toGen_freeIn x _ ▸ hx)
+        have h1 := go _ _ hBS i hi' x (openTerm_toGen_freeIn _ x ▸ hx)
         have hEqFst : ∀ (bs : List OpenBinderT), (bs.map OpenBinderT.toGen).map Prod.fst = bs.map Prod.fst := fun bs => by
           simp [OpenBinderT.toGen, List.map_map, Function.comp]
         rw [List.map_append, hEqFst, hEqFst, ← List.map_take, hEqFst]
@@ -39449,7 +39109,7 @@ private theorem block_gen_recIH_step {out : parse.Input} {ps unary binary recUni
             have hEqFst : ∀ (bs : List OpenBinderT), (bs.map OpenBinderT.toGen).map Prod.fst = bs.map Prod.fst := fun bs => by
               simp [OpenBinderT.toGen, List.map_map, Function.comp]
             rw [List.map_append, hEqFst, hEqFst, hEqFst]
-            simpa [List.append_assoc] using hIdxSc e0 he0 x (openTerm_toGen_freeIn x _ ▸ hax))
+            simpa [List.append_assoc] using hIdxSc e0 he0 x (openTerm_toGen_freeIn _ x ▸ hax))
     have hVarsEq : ((pqs ++ fqsAll.take k).map (·.1.val)).map (OpenTermH.free (Hd := GenHead)) =
         OpenTermH.vars genP ++ OpenTermH.vars (gcFields.take k) := by
       simp only [genP, gcFields, OpenTermH.vars, ← List.map_take, List.map_append, List.map_map]; rfl
@@ -39968,7 +39628,7 @@ private theorem block_gen_ctor_denote {out : parse.Input} {ps recUniverses : Lis
     exact Prod.ext rfl (openTerm_toGen_mapHead_resolve hResN hResF _).symm
   constructor
   · rw [hZq2, block_decode_bindRaw, block_decode_bindRaw, openTerm_toGen_bindRaw, openTerm_toGen_bindRaw,
-      openTermH_mapHead_bindRaw, openTermH_mapHead_bindRaw, openTermH_bindRaw_append, openTermH_mapHead_bindRaw,
+      openTermH_mapHead_bindRaw, openTermH_mapHead_bindRaw, OpenTermH.bindRaw_append, openTermH_mapHead_bindRaw,
       openTermH_mapHead_bindRaw]
     have h1 := hFqsBindEq
     have h2 : (((w.map Prod.snd).map (block_binder N L)).map OpenBinderT.toGen).map
@@ -40038,7 +39698,7 @@ private theorem block_gen_ctor_denote {out : parse.Input} {ps recUniverses : Lis
     unfold ruleRaw
     rw [hPreRaw, block_decode_bindRaw, block_decode_bindRaw, block_decode_bindRaw, block_decode_bindRaw,
       openTerm_toGen_bindRaw, openTerm_toGen_bindRaw, openTerm_toGen_bindRaw, openTerm_toGen_bindRaw,
-      ← openTermH_bindRaw_append, ← openTermH_bindRaw_append, ← openTermH_bindRaw_append,
+      ← OpenTermH.bindRaw_append, ← OpenTermH.bindRaw_append, ← OpenTermH.bindRaw_append,
       openTermH_mapHead_bindRaw, openTermH_mapHead_bindRaw]
     have hAllBindEq : ((((pqs.map (block_binder N L)).map OpenBinderT.toGen ++
           (mqs.map (block_binder N L)).map OpenBinderT.toGen) ++
@@ -40293,7 +39953,7 @@ private theorem block_gen_ctor_at {out : parse.Input} {ps unary binary recUniver
       rebindVars ((trees.params j c).map Prod.fst) (pqs.map (·.1.val))
         (OpenTermH.bindRaw false (trees.fields j c) (trees.ret j c)) := by
     have hClF : (OpenTermH.bindRaw false (trees.fields j c) (trees.ret j c)).ClosedAt 0 :=
-      bindRaw_closedAt false hOpenC.2.2.2.2.2.2.1 hOpenC.2.2.2.2.2.2.2
+      openTerm_closedAt_bindRaw (lambda := false) hOpenC.2.2.2.2.2.2.1 hOpenC.2.2.2.2.2.2.2
     rw [dec_substBlock_frees_openAt (hcl := by
       rw [hRbP, ← hParamsLen]; simpa [Nat.zero_add] using OpenTermH.closedAt_abstractRev (xs := (trees.params j c).map Prod.fst) hClF), hRbP]; rfl
   -- FieldPeel length and decoding
@@ -40449,12 +40109,12 @@ private theorem block_gen_ctor_at {out : parse.Input} {ps unary binary recUniver
         cases hm : OpenTerm.mentions [.priv a] q.2 with
         | false => rfl
         | true =>
-          have := openTerm_mentions_mono (hs₁ := [.priv a])
-            (hs₂ := (b.types.map fun t => SessionHead.name t.sig.name) ++
+          have := openTerm_mentions_mono (a₁ := [.priv a])
+            (a₂ := (b.types.map fun t => SessionHead.name t.sig.name) ++
               List.ofFn (fun a' : Fin reg.length => SessionHead.priv a'.val))
             (fun h hh => by
               simp only [List.mem_singleton] at hh; subst hh
-              exact List.mem_append_right _ (List.mem_ofFn.mpr ⟨⟨a, ha⟩, rfl⟩)) q.2 hm
+              exact List.mem_append_right _ (List.mem_ofFn.mpr ⟨⟨a, ha⟩, rfl⟩)) hm
           rw [this] at hAv; cases hAv
       · have hRootM : OpenTerm.mentions [.priv a] (roots.root j c) = false := by
           cases hm : OpenTerm.mentions [.priv a] (roots.root j c) with
@@ -40485,12 +40145,12 @@ private theorem block_gen_ctor_at {out : parse.Input} {ps unary binary recUniver
         cases hm : OpenTerm.mentions [.priv a] e with
         | false => rfl
         | true =>
-          have := openTerm_mentions_mono (hs₁ := [.priv a])
-            (hs₂ := (b.types.map fun t => SessionHead.name t.sig.name) ++
+          have := openTerm_mentions_mono (a₁ := [.priv a])
+            (a₂ := (b.types.map fun t => SessionHead.name t.sig.name) ++
               List.ofFn (fun a' : Fin reg.length => SessionHead.priv a'.val))
             (fun h hh => by
               simp only [List.mem_singleton] at hh; subst hh
-              exact List.mem_append_right _ (List.mem_ofFn.mpr ⟨⟨a, ha⟩, rfl⟩)) e hm
+              exact List.mem_append_right _ (List.mem_ofFn.mpr ⟨⟨a, ha⟩, rfl⟩)) hm
           dsimp only at hAv; rw [this] at hAv; cases hAv
       · have hRootM : OpenTerm.mentions [.priv a] (roots.root j c) = false := by
           cases hm : OpenTerm.mentions [.priv a] (roots.root j c) with
@@ -40723,7 +40383,7 @@ private theorem block_gen_ctor_at {out : parse.Input} {ps unary binary recUniver
         (ys := (pqs ++ fqs.take i).map (·.1.val))
         (by simp [hParamsLen, Nat.min_eq_left hiF.le, Nat.min_eq_left (hFqsLen ▸ hiF).le])
         (openTerm_toGen_closedAt (hOpenC.2.2.2.2.2.2.1 _ (List.getElem_mem (hFqsLen ▸ hiF))))
-        (fun x hx => by rw [hOpenC.1]; exact hFieldsRetSc.1 i (hFqsLen ▸ hiF) x (openTerm_toGen_freeIn x _ ▸ hx))
+        (fun x hx => by rw [hOpenC.1]; exact hFieldsRetSc.1 i (hFqsLen ▸ hiF) x (openTerm_toGen_freeIn _ x ▸ hx))
       have hYsEq : (pqs ++ fqs.take i).map (·.1.val) = genP.map Prod.fst ++ (gc.fields.take i).map Prod.fst := by
         simp only [genP, gc, gcFields, ← List.map_take, List.map_append, List.map_map]; rfl
       dsimp only [OpenTerm.toGen] at h1 ⊢
@@ -40785,7 +40445,7 @@ private theorem block_gen_ctor_at {out : parse.Input} {ps unary binary recUniver
       have h1 := hFieldsRetSc.2 x ((openTermH_freeIn_spine (t := trees.ret j c)).2 a (by rw [hRetSpEq]; exact List.mem_append_right _ ha) hx)
       simpa [srcPF, hOpenC.1] using h1
     have h1 := rebindVars_scopedG (xs := srcPF) (ys := dstPF) (by simp [srcPF, dstPF, hParamsLen, hFqsLen])
-      (openTerm_toGen_closedAt hCl) (fun x hx => hSc x (openTerm_toGen_freeIn x _ ▸ hx))
+      (openTerm_toGen_closedAt hCl) (fun x hx => hSc x (openTerm_toGen_freeIn _ x ▸ hx))
     have hDstEq : dstPF = genP.map Prod.fst ++ gc.fields.map Prod.fst := by
       simp only [dstPF, genP, gc, gcFields, List.map_append, List.map_map]; rfl
     dsimp only [OpenTerm.toGen] at h1 ⊢
@@ -41503,7 +41163,7 @@ private theorem block_gen_readings_idx {mode : BlockStageMode} {s cur out : pars
       (((Metalean.Ctx.nil : Metalean.Ctx host.ζ recps.val.length 0 0) ++ Δ_P).pi (exprRecast rfl hLenP.symm
         (hRecpsQ.length_eq.symm ▸ ((Metalean.InstLevel.inst rLs (fe.indices j)).pi (.sort (fe.level{rLs}))))) ) typ := by
     have h1 := Metalean.TypeEq.ofDefEq ((fe.A_conv j).instLevel rLs)
-    rw [teleInstL_pi, teleInstL_append, ctx_pi_append'] at h1
+    rw [teleInstL_pi, teleInstL_append, Layered.Check.ctx_pi_append] at h1
     have h2 : host.E[.nil] ⊢ (hRecpsQ.length_eq.symm ▸ (fe.A j){rLs} : Expr host.ζ recps.val.length 0) ≡
         (ctxRecast rfl hLenP.symm (hRecpsQ.length_eq.symm ▸ Metalean.InstLevel.inst rLs fe.params)).pi
           (exprRecast rfl hLenP.symm (hRecpsQ.length_eq.symm ▸ ((Metalean.InstLevel.inst rLs (fe.indices j)).pi (.sort (fe.level{rLs}))))) typ := by
@@ -41519,7 +41179,7 @@ private theorem block_gen_readings_idx {mode : BlockStageMode} {s cur out : pars
       have hRty : host.E[ctxRecast rfl hLenP.symm (hRecpsQ.length_eq.symm ▸ Metalean.InstLevel.inst rLs fe.params)] ⊢
           exprRecast rfl hLenP.symm (hRecpsQ.length_eq.symm ▸ ((Metalean.InstLevel.inst rLs (fe.indices j)).pi (.sort (fe.level{rLs})))) typ := by
         have h0 := (fe.A_conv j).right.instLevel rLs
-        rw [teleInstL_pi, teleInstL_append, ctx_pi_append'] at h0
+        rw [teleInstL_pi, teleInstL_append, Layered.Check.ctx_pi_append] at h0
         have hBody : host.E[Metalean.InstLevel.inst rLs fe.params] ⊢
             (Metalean.InstLevel.inst rLs (fe.indices j)).pi (.sort (fe.level{rLs})) typ := by
           simpa using pi_body_sort (Γ := .nil) h0
@@ -42046,7 +41706,7 @@ private theorem block_gen_readings {mode : BlockStageMode} {s cur out : parse.In
           ((hRecpsQ.length_eq.symm ▸ (Metalean.InstLevel.inst rLs (fe.indices j0))).pi
             (.sort (hRecpsQ.length_eq.symm ▸ (fe.level){rLs}))) typ := by
       have h1 := Metalean.TypeEq.ofDefEq ((fe.A_conv j0).instLevel rLs)
-      rw [teleInstL_pi, teleInstL_append, ctx_pi_append'] at h1
+      rw [teleInstL_pi, teleInstL_append, Layered.Check.ctx_pi_append] at h1
       have hCast : ∀ {a b : Nat} (eq : a = b) (x : Expr host.ζ a 0)
           (P0 : Metalean.Ctx host.ζ a 0 fe.np) (I0 : Metalean.Ctx host.ζ a fe.np (fe.np + fe.nidx j0))
           (lv : Level a),
@@ -42183,59 +41843,6 @@ private theorem levelsIn_close_iff_mapHead {us : List Model.Name} {f g : Nat →
   | .letE a b c => and_congr (levelsIn_close_iff_mapHead a)
       (and_congr (levelsIn_close_iff_mapHead b) (levelsIn_close_iff_mapHead c))
   | .proj _ _ s => levelsIn_close_iff_mapHead s
-
-private theorem levelsIn_close_abstractAt {us : List Model.Name} {f : Nat → Model.Name} :
-    ∀ (x d : Nat) (t : GenTerm), (GenTerm.close f (t.abstractAt x d)).LevelsIn us ↔ (GenTerm.close f t).LevelsIn us
-  | _, _, .bound _ | _, _, .natLit _ | _, _, .strLit _ | _, _, .sort _ | _, _, .const _ _ => Iff.rfl
-  | x, d, .free y => by unfold OpenTermH.abstractAt OpenTermH.mapVars; split <;> exact Iff.rfl
-  | x, d, .app a b => and_congr (levelsIn_close_abstractAt x d a) (levelsIn_close_abstractAt x d b)
-  | x, d, .lam a b => and_congr (levelsIn_close_abstractAt x d a) (levelsIn_close_abstractAt x (d + 1) b)
-  | x, d, .pi a b => and_congr (levelsIn_close_abstractAt x d a) (levelsIn_close_abstractAt x (d + 1) b)
-  | x, d, .letE a b c => and_congr (levelsIn_close_abstractAt x d a)
-      (and_congr (levelsIn_close_abstractAt x d b) (levelsIn_close_abstractAt x (d + 1) c))
-  | x, d, .proj _ _ s => levelsIn_close_abstractAt x d s
-
-private theorem levelsIn_close_bindRaw {us : List Model.Name} {f : Nat → Model.Name} (isLam : Bool) :
-    ∀ (bs : List (OpenBinderH GenHead)) (body : GenTerm),
-      (GenTerm.close f (OpenTermH.bindRaw isLam bs body)).LevelsIn us ↔
-        (∀ b ∈ bs, (GenTerm.close f b.2).LevelsIn us) ∧ (GenTerm.close f body).LevelsIn us
-  | [], body => by simp [OpenTermH.bindRaw]
-  | b :: bs, body => by
-    have hcons : OpenTermH.bindRaw isLam (b :: bs) body =
-        if isLam then .lam b.2 ((OpenTermH.bindRaw isLam bs body).abstractOne b.1)
-        else .pi b.2 ((OpenTermH.bindRaw isLam bs body).abstractOne b.1) := rfl
-    rw [hcons]
-    cases isLam with
-    | true =>
-      simp only [↓reduceIte, GenTerm.close, Model.Term.LevelsIn, OpenTermH.abstractOne_eq_abstractAt,
-        levelsIn_close_abstractAt, levelsIn_close_bindRaw true bs body]
-      constructor
-      · rintro ⟨h1, h2, h3⟩
-        exact ⟨fun x hx => by rcases List.mem_cons.mp hx with rfl | hx; exact h1; exact h2 x hx, h3⟩
-      · rintro ⟨h1, h2⟩
-        exact ⟨h1 b List.mem_cons_self, fun x hx => h1 x (List.mem_cons_of_mem _ hx), h2⟩
-    | false =>
-      simp only [Bool.false_eq_true, ↓reduceIte, GenTerm.close, Model.Term.LevelsIn,
-        OpenTermH.abstractOne_eq_abstractAt, levelsIn_close_abstractAt, levelsIn_close_bindRaw false bs body]
-      constructor
-      · rintro ⟨h1, h2, h3⟩
-        exact ⟨fun x hx => by rcases List.mem_cons.mp hx with rfl | hx; exact h1; exact h2 x hx, h3⟩
-      · rintro ⟨h1, h2⟩
-        exact ⟨h1 b List.mem_cons_self, fun x hx => h1 x (List.mem_cons_of_mem _ hx), h2⟩
-
-private theorem levelsIn_close_apps {us : List Model.Name} {f : Nat → Model.Name} :
-    ∀ (hd : GenTerm) (args : List GenTerm),
-      (GenTerm.close f (hd.apps args)).LevelsIn us ↔ (GenTerm.close f hd).LevelsIn us ∧ ∀ a ∈ args, (GenTerm.close f a).LevelsIn us
-  | hd, [] => by simp [OpenTermH.apps]
-  | hd, a :: args => by
-    change (GenTerm.close f ((OpenTermH.app hd a).apps args)).LevelsIn us ↔ _
-    rw [levelsIn_close_apps (.app hd a) args]
-    simp only [GenTerm.close, Model.Term.LevelsIn]
-    constructor
-    · rintro ⟨⟨h1, h2⟩, h3⟩
-      exact ⟨h1, fun x hx => by rcases List.mem_cons.mp hx with rfl | hx; exact h2; exact h3 x hx⟩
-    · rintro ⟨h1, h2⟩
-      exact ⟨⟨h1, h2 a List.mem_cons_self⟩, fun x hx => h2 x (List.mem_cons_of_mem _ hx)⟩
 
 private theorem genTermNoPriv_abstractAt {x : Nat} :
     ∀ {t : GenTerm} {d : Nat}, genTermNoPriv t → genTermNoPriv (t.abstractAt x d) := by
@@ -44921,10 +44528,6 @@ end
 end Row7GenerateHelpers
 
 
-/-- m3-inductive §2.2 S6. The generator starts with with_safety, which opens a fresh local context.
-The side checks install the generated package, and install_rules resets the checking store. The accepted
-`check_computation_rules` gives the safe-row references of the generated recursors' types and rule right-hand
-sides (§2.9). -/
 private theorem denotesTerm_closed_of_raw {s : parse.Input} {e : U32} {t : Model.Term}
     (ht : DenotesTerm s e t) :
     ∀ {raw : RawTerm}, RawTermDenotes (termCell s.t.scope) e raw →
@@ -45011,6 +44614,10 @@ private theorem denotesTerm_closed_of_raw {s : parse.Input} {e : U32} {t : Model
     | bound h | free h | sort h | const h | app h _ _ | lam h _ _ | pi h _ _ | letE h _ _ _ | natLit h | strLit h =>
       rw [hc] at h; cases h
 
+/-- m3-inductive §2.2 S6. The generator starts with with_safety, which opens a fresh local context.
+The side checks install the generated package, and install_rules resets the checking store. The accepted
+`check_computation_rules` gives the safe-row references of the generated recursors' types and rule right-hand
+sides (§2.9). -/
 private theorem block_stage_generate {mode : BlockStageMode} {Q : Prop} {s cur declared checked out : parse.Input}
     {k : Model.K} {g : RepGhost} {rows : List Model.Row}
     {checks store spare checkedStore outStore : nbe.Store} {ck ck' : check.Checker}
