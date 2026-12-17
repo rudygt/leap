@@ -537,19 +537,90 @@ def _partial_package_projection(init_rows, out: Path):
     b.write(out / "partial-package-projection.ndjson")
 
 
-def _recursor_universe_parameter_capture(init_rows, out: Path):
-    b = Builder(*_primitive_prefix(init_rows, {"Eq"}))
-    eq_id = b.names["Eq"]
-    ind_idx = next(
-        i for i, row in enumerate(b.rows)
-        if "inductive" in row and any(t["name"] == eq_id for t in row["inductive"]["types"])
-    )
-    ind_row = b.rows.pop(ind_idx)
+def _recursor_universe_parameter_cases(init_rows, out: Path):
+    def base_eq():
+        b = Builder(*_primitive_prefix(init_rows, {"Eq"}))
+        eq_id = b.names["Eq"]
+        ind_idx = next(
+            i for i, row in enumerate(b.rows)
+            if "inductive" in row and any(t["name"] == eq_id for t in row["inductive"]["types"])
+        )
+        ind_row = b.rows.pop(ind_idx)
+        return b, ind_row
+
+    # Rogue universe parameters on Eq.rec while its terms still mention u and u_1.
+    b, ind_row = base_eq()
     rogue_v = b.name("rogue_rec_v")
     rogue_w = b.name("rogue_rec_w")
     ind_row["inductive"]["recs"][0]["levelParams"] = [rogue_v, rogue_w]
     b.rows.append(ind_row)
     b.write(out / "recursor-universe-parameter-capture.ndjson")
+
+    # Control: Eq.rec declares its own generated universe parameters [u, u_1].
+    b, ind_row = base_eq()
+    b.rows.append(ind_row)
+    b.write(out / "recursor-own.ndjson")
+
+    # Renamed by position: u -> v, u_1 -> w.
+    b, ind_row = base_eq()
+    u_id, u1_id = ind_row["inductive"]["recs"][0]["levelParams"]
+    for row in b.rows:
+        if row.get("in") == u_id:
+            row["str"]["str"] = "v"
+        elif row.get("in") == u1_id:
+            row["str"]["str"] = "w"
+    b.rows.append(ind_row)
+    b.write(out / "recursor-renamed.ndjson")
+
+    # Swapped parameter order: [u_1, u].
+    b, ind_row = base_eq()
+    u_id, u1_id = ind_row["inductive"]["recs"][0]["levelParams"]
+    ind_row["inductive"]["recs"][0]["levelParams"] = [u1_id, u_id]
+    b.rows.append(ind_row)
+    b.write(out / "recursor-swapped.ndjson")
+
+    # Under the generated parameter names, a term mentions an undeclared parameter x instead of u.
+    b, ind_row = base_eq()
+    u_id, _ = ind_row["inductive"]["recs"][0]["levelParams"]
+    x_id = b.fresh()
+    x_row = {"in": x_id, "str": {"pre": 0, "str": "x"}}
+    il_idx = next(i for i, row in enumerate(b.rows) if "il" in row and row.get("param") == u_id)
+    b.rows[il_idx]["param"] = x_id
+    b.rows.insert(il_idx, x_row)
+    b.rows.append(ind_row)
+    b.write(out / "recursor-stray.ndjson")
+
+
+def _string_list_constructor(init_rows, out: Path):
+    b = Builder(*_primitive_prefix(init_rows, {"Nat", "List"}))
+    one = b.level("succ", 0)
+    type_ = b.expr("sort", one)
+    nat = b.c("Nat")
+    zero = b.c("Nat.zero")
+    b.declaration("Char", type_, nat)
+    char = b.c("Char")
+    b.declaration("Char.ofNat", b.pi(nat, char), b.lam(nat, b.b(0)))
+    chars = b.app(b.c("List", 0), char)
+    b.declaration("String", type_, chars)
+    string = b.c("String")
+    # String.ofList data := List.cons Char (Char.ofNat Nat.zero) data, a constructor-headed spine.
+    of_list_body = b.app(b.c("List.cons", 0), char, b.app(b.c("Char.ofNat"), zero), b.b(0))
+    b.declaration("String.ofList", b.pi(chars, string), b.lam(chars, of_list_body))
+    lit1 = None
+    for i, text in enumerate(["", "abc", "λ🦀"]):
+        lit = b.expr("strVal", text)
+        if i == 1:
+            lit1 = lit
+        b.declaration(f"literal{i}", string, lit)
+    # The support signatures are exact; List.rec must remain stuck on the string literal.
+    motive = b.lam(chars, nat)
+    cons_case = b.lam(char, b.lam(chars, b.lam(nat, zero)))
+    rec_app = b.app(b.c("List.rec", one, 0), char, motive, zero, cons_case, lit1)
+    b.declaration("Family", b.pi(nat, type_))
+    family = b.c("Family")
+    b.declaration("baseValue", b.app(family, zero))
+    b.declaration("badReduction", b.app(family, rec_app), b.c("baseValue"))
+    b.write(out / "string-list-constructor.ndjson")
 
 
 def _excluded_definition_prefix(init_rows, *, control=False):
@@ -779,7 +850,8 @@ def generate(root: Path) -> None:
     _signature_rewind_shadow_source(ce)
     _string_literal_missing_nat_support(ce)
     _partial_package_projection(init_rows, ce)
-    _recursor_universe_parameter_capture(init_rows, ce)
+    _recursor_universe_parameter_cases(init_rows, ce)
+    _string_list_constructor(init_rows, ce)
     _excluded_definition_cases(init_rows, ce)
     _let_annotation_cases(init_rows, verif / "typing-cases")
     _duplicate_driver_cases(init_rows, verif / "driver-cases")
