@@ -238,6 +238,7 @@ enum BranchMatcherKind {
 pub(super) struct BranchModuleWatermark {
     next_env_idx: usize,
     module_records: usize,
+    simp_len: usize,
     module_matchers: usize,
     module_aux_lemmas: usize,
     adoption_version: Option<crate::modules::AdoptionVersion>,
@@ -256,6 +257,7 @@ pub(super) struct BranchModuleWatermark {
 pub(super) struct BranchModuleWatermarkUpdate {
     next_env_idx: usize,
     module_records: usize,
+    simp_len: usize,
     module_matchers: usize,
     module_aux_lemmas: usize,
     adoption_version: crate::modules::AdoptionVersion,
@@ -274,6 +276,7 @@ impl BranchModuleWatermark {
     pub(super) fn apply(&mut self, u: BranchModuleWatermarkUpdate) {
         self.next_env_idx = u.next_env_idx;
         self.module_records = u.module_records;
+        self.simp_len = u.simp_len;
         self.module_matchers = u.module_matchers;
         self.module_aux_lemmas = u.module_aux_lemmas;
         self.adoption_version = Some(u.adoption_version);
@@ -487,6 +490,12 @@ fn permanent_roots(terms: &BranchTerms, st: &mut Store) -> TermRoots {
     roots
 }
 
+enum BranchSimp {
+    Add(serde_json::Value, Option<usize>),
+    Erase { set: u32, origins: Vec<(u32, bool)>, depth: usize },
+    Leave(usize),
+}
+
 /// Strictly monotonic permanent module additions between two checkpoints.
 pub(super) struct BranchModuleStep {
     adoptions: Vec<(usize, Exported)>,
@@ -502,6 +511,7 @@ pub(super) struct BranchModuleStep {
     wf_eqns: Vec<BranchWfEqn>,
     structural_eqns: Vec<BranchStructuralEqn>,
     partial_eqns: Vec<BranchPartialFixpoint>,
+    simp: Vec<BranchSimp>,
 }
 
 impl BranchModuleStep {
@@ -673,12 +683,36 @@ impl BranchModuleStep {
                 });
             }
         }
+        // Global and local operations must be replayed together. An erasure
+        // changes precisely the set as it stood at that point in the scope.
+        let mut simp = Vec::new();
+        let mut simp_len = 0;
+        if let Some(log) = &m.info.proof_simp {
+            use crate::meta::layers::Take;
+            simp_len = log.len();
+            if simp_len < wm.simp_len {
+                return Err("simp scope history shrank since previous checkpoint".into());
+            }
+            for i in wm.simp_len..simp_len {
+                simp.push(match &log[i] {
+                    Take::Entry(r) => BranchSimp::Add(r.to_json(&m.st.names), None),
+                    Take::LocalSimp(r, depth) => BranchSimp::Add(r.to_json(&m.st.names), Some(*depth)),
+                    Take::EraseSimp { set, origins, depth } => BranchSimp::Erase {
+                        set: add_name(*set),
+                        origins: origins.iter().map(|&(n, inv)| (add_name(n), inv)).collect(),
+                        depth: *depth,
+                    },
+                    Take::LeaveSimpScope(depth) => BranchSimp::Leave(*depth),
+                });
+            }
+        }
         let eqn_terms = BranchTerms::capture(&m.st, &eqn_roots);
         let update = BranchModuleWatermarkUpdate {
             adoption_version: modules.adoption_version(),
             adoptions: adoptions.clone(),
             next_env_idx: env_len,
             module_records: e.module_records.len(),
+            simp_len,
             module_matchers: e.module_matchers.len(),
             module_aux_lemmas: e.module_aux_lemmas.len(),
             new_eqn_owners,
@@ -704,6 +738,7 @@ impl BranchModuleStep {
             wf_eqns,
             structural_eqns,
             partial_eqns,
+            simp,
         }, update))
     }
 
@@ -724,7 +759,7 @@ impl BranchModuleStep {
                 e.m.add_const(c, export);
             }
         }
-        if !self.wf_eqns.is_empty() || !self.structural_eqns.is_empty() || !self.partial_eqns.is_empty() {
+        if !self.wf_eqns.is_empty() || !self.structural_eqns.is_empty() || !self.partial_eqns.is_empty() || !self.simp.is_empty() {
             let eq = permanent_roots(&self.eqn_terms, &mut e.m.st);
             let nm = |i: u32| eq.names[i as usize];
             let ex = |i: u32| eq.exprs[i as usize];
@@ -775,10 +810,29 @@ impl BranchModuleStep {
                     e.pf_eqn_infos.insert(name, info.clone());
                 }
             }
+            for op in &self.simp {
+                match op {
+                    BranchSimp::Add(value, depth) => {
+                        let record = Record::from_value(&mut e.m.st.names, value)?;
+                        if let Some(depth) = depth {
+                            e.m.add_local_simp_entry(&record, *depth);
+                        } else {
+                            e.m.add_held_entry(&record);
+                        }
+                    }
+                    BranchSimp::Erase { set, origins, depth } => {
+                        let origins = origins.iter().map(|&(i, inv)| (nm(i), inv)).collect();
+                        e.m.erase_simp(nm(*set), origins, *depth);
+                    }
+                    BranchSimp::Leave(depth) => e.m.leave_local_simp_scope(*depth),
+                }
+            }
         }
         for value in &self.records {
             let record = Record::from_value(&mut e.m.st.names, value)?;
-            if matches!(record, Record::GrindEmatch { .. } | Record::Simproc { .. }) {
+            if record.is_simp_entry() {
+                e.m.log_entry(&record);
+            } else if matches!(record, Record::GrindEmatch { .. } | Record::Simproc { .. }) {
                 e.m.add_held_entry(&record);
             } else {
                 e.m.add_entry(&record);

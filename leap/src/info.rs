@@ -895,6 +895,9 @@ pub(crate) struct SimpSaved {
     simp_data: crate::shared::Shared<FxHashMap<Name, crate::shared::Shared<SimpSet>>>,
     big_lits: crate::shared::Shared<FxHashMap<num_bigint::BigUint, u32>>,
     saved_simp: crate::shared::Shared<Vec<SavedSimpSet>>,
+    /// The module's simp operations in application order, including local entries
+    /// and erasures omitted from its export. Snapshots roll back the log with the sets.
+    pub(crate) proof_simp: Option<im::Vector<crate::meta::layers::Take>>,
     defeq: InfoNameSet,
     backward_defeq: InfoNameSet,
 }
@@ -1882,6 +1885,9 @@ pub struct Info {
     /// them (`Meta::add_entry`), which [`Info::simp_set`] shows after the mapped sets.
     pub(crate) simp_data: crate::shared::Shared<FxHashMap<Name, crate::shared::Shared<SimpSet>>>,
     saved_simp: crate::shared::Shared<Vec<SavedSimpSet>>,
+    /// The module's simp operations in application order, including local entries
+    /// and erasures omitted from its export. Snapshots roll back the log with the sets.
+    pub(crate) proof_simp: Option<im::Vector<crate::meta::layers::Take>>,
     /// What the latest entries of Lean code's environment made of the module's simp sets ([`Info::entered_simp`]),
     /// shared by the clones of this state. Native runs enter the same environment again and again (`overlay::enter`),
     /// each time adding the same theorems to sets the saved entries share, which copies each set the entry adds to;

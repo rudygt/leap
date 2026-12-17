@@ -229,6 +229,7 @@ impl Info {
         SimpSaved {
             simp_data: self.simp_data.clone(),
             big_lits: self.big_lits.clone(),
+            proof_simp: self.proof_simp.clone(),
             saved_simp: self.saved_simp.clone(),
             defeq: self.defeq.clone(),
             backward_defeq: self.backward_defeq.clone(),
@@ -238,6 +239,7 @@ impl Info {
     pub(crate) fn restore_simp_state(&mut self, saved: SimpSaved) {
         self.simp_data = saved.simp_data;
         self.big_lits = saved.big_lits;
+        self.proof_simp = saved.proof_simp;
         self.saved_simp = saved.saved_simp;
         self.defeq = saved.defeq;
         self.backward_defeq = saved.backward_defeq;
@@ -246,6 +248,7 @@ impl Info {
     pub(crate) fn swap_simp_state(&mut self, saved: &mut SimpSaved) {
         std::mem::swap(&mut self.simp_data, &mut saved.simp_data);
         std::mem::swap(&mut self.big_lits, &mut saved.big_lits);
+        std::mem::swap(&mut self.proof_simp, &mut saved.proof_simp);
         std::mem::swap(&mut self.saved_simp, &mut saved.saved_simp);
         std::mem::swap(&mut self.defeq, &mut saved.defeq);
         std::mem::swap(&mut self.backward_defeq, &mut saved.backward_defeq);
@@ -1165,6 +1168,7 @@ impl Clone for Info {
             big_lits: self.big_lits.clone(),
             simp_sets: self.simp_sets.clone(),
             simp_data: self.simp_data.clone(),
+            proof_simp: self.proof_simp.clone(),
             saved_simp: self.saved_simp.clone(),
             simp_entries: self.simp_entries.clone(),
             simp_restage_delta: None,
@@ -1444,6 +1448,7 @@ impl ProofInfoBase {
             big_lits: self.big_lits.clone(),
             simp_sets: self.simp_sets.clone(),
             simp_data: self.simp_data.clone(),
+            proof_simp: None,
             saved_simp: self.saved_simp.clone(),
             simp_entries: std::rc::Rc::new(std::cell::RefCell::new(SimpEntries::default())),
             simp_restage_delta: None,

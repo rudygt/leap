@@ -2695,6 +2695,7 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
     }
     if let Some(session) = e.proof_pool.take() {
         stages.worker_proofs = session.worker_proofs;
+        e.m.info.proof_simp = None;
     }
     let end = e.end_file();
     stages.elaborated(i0, meta0, workers0);

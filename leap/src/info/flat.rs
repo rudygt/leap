@@ -3034,6 +3034,7 @@ pub(super) fn read_elab(dir: &Path, stamp: u64, schema: u64) -> Info {
         simp_sets: super::SimpSets::map(&dir.join("simp.bin"), stamp).into(),
         simp_data: Default::default(),
         saved_simp: Default::default(),
+        proof_simp: None,
         simp_entries: Default::default(),
         simp_restage_delta: None,
         inst_restage_delta: None,

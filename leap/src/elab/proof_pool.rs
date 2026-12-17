@@ -160,6 +160,7 @@ impl ProofPoolSession {
         e.m.st.ex.rewind();
         e.m.st.lv.rewind();
         let base = e.m.snapshot_for_proof_worker();
+        e.m.info.proof_simp = Some(Default::default());
         Some(Self {
             base,
             rec_eqn_infos: e.rec_eqn_infos.clone(),
