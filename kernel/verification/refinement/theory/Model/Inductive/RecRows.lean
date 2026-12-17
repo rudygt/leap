@@ -940,6 +940,9 @@ theorem genSort_noPriv (P : Pred) (b : BlockDecl) (syn : BlockSyn b) (bev : Bloc
     (∀ x ∈ syn.genP, genTermNoPriv x.2) ∧
     (∀ j : Fin (memberCountT b syn.registry), ∀ x ∈ (syn.genSorts j).indices, genTermNoPriv x.2) := by
   have hbNe : b.types ≠ [] := hlay.1
+  have hndRec := recUniverses_nodup P b syn hlay
+  let rLs := recLs P b syn bev hlay
+  have hrLs := recLs_denotes P b syn bev hlay
   obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _,
     _, _, _, _, _, _, hgen, _, _, _⟩ := hlay
   obtain ⟨_, _, hgenSorts, _, _, _, _, _⟩ := hgen
@@ -961,9 +964,9 @@ theorem genSort_noPriv (P : Pred) (b : BlockDecl) (syn : BlockSyn b) (bev : Bloc
       have h1 : syn.genP[i]'hi = (P'[i]'hiP').toGen := by simp [← hP'eq]
       rw [h1]; rfl
     rw [hEq]
-    obtain ⟨D, _, hrd, _⟩ := hfr.1.2 ⟨i, by rw [← hfr.1.1]; exact hi⟩
-    have hrd' : Reads P.E .all P.ρ syn.universes bev.universes_nodup
-        (LocalTele.ofCtx (teleTake (closedTele bev.fe.params) i (by rw [← hfr.1.1]; exact Nat.le_of_lt hi)))
+    obtain ⟨D, _, hrd, _⟩ := hfr.1.2 ⟨i, by rw [← hfr.1.1]; exact hi⟩ hndRec rLs hrLs
+    have hrd' : Reads P.E .all P.ρ syn.recUniverses hndRec
+        (LocalTele.ofCtx ((teleTake (closedTele bev.fe.params) i (by rw [← hfr.1.1]; exact Nat.le_of_lt hi)){rLs}))
         (localMapT ((syn.genP.take i).map Prod.fst) (0 + i))
         (OpenTerm.close bev.priv (P'[i]'hiP').2) D := by
       simpa only [hEq, GenTerm.close_toGen] using hrd.1
@@ -978,9 +981,9 @@ theorem genSort_noPriv (P : Pred) (b : BlockDecl) (syn : BlockSyn b) (bev : Bloc
       rw [h1]; rfl
     rw [hEq]
     obtain ⟨hIlen, hIrd⟩ := hfr.2 j
-    obtain ⟨D, _, hrd, _⟩ := hIrd ⟨i, by rw [← hIlen]; exact hi⟩
-    have hrd' : Reads P.E .all P.ρ syn.universes bev.universes_nodup
-        (LocalTele.ofCtx (bev.fe.params ++ teleTake (bev.fe.indices j) i (by rw [← hIlen]; exact Nat.le_of_lt hi)))
+    obtain ⟨D, _, hrd, _⟩ := hIrd ⟨i, by rw [← hIlen]; exact hi⟩ hndRec rLs hrLs
+    have hrd' : Reads P.E .all P.ρ syn.recUniverses hndRec
+        (LocalTele.ofCtx ((bev.fe.params ++ teleTake (bev.fe.indices j) i (by rw [← hIlen]; exact Nat.le_of_lt hi)){rLs}))
         (localMapT (syn.genP.map Prod.fst ++ ((syn.genSorts j).indices.take i).map Prod.fst) (bev.fe.np + i))
         (OpenTerm.close bev.priv (idx'[i]'hiI').2) D := by
       simpa only [hEq, GenTerm.close_toGen] using hrd.1
