@@ -355,8 +355,13 @@ pub(crate) fn block<H: Host>(rt: &mut Rt<H>) -> R<()> {
                 switch_to(rt, next);
             } else if !run_ready(rt)? {
                 if !rt.tasks.sched.fibers[cur].as_ref().unwrap().blocked { continue; }
+                // Publication replaces OBSERVED_PENDING_TASK with the result
+                // before notifying other schedulers. Check for remote work
+                // first, then acquire its result even if the notification
+                // generation has not changed yet.
+                let pending = shared_pending(rt);
                 if process_shared_completions(rt, true)? { continue; }
-                if shared_pending(rt) {
+                if pending {
                     let before = COMPLETION_GENERATION.load(Ordering::Acquire);
                     crate::prims::uv::poll_nowait(rt)?;
                     if !rt.tasks.sched.fibers[cur].as_ref().unwrap().blocked { continue; }
@@ -1119,6 +1124,22 @@ mod tests {
             Ok(_) => panic!("expected deadlock on unshared leaked promise"),
         };
         assert!(err.0.contains("waiting on something no running task"), "{}", err.0);
+    }
+
+    #[test]
+    fn published_task_wakes_a_waiter_before_the_owner_notifies() {
+        let mut owner = Rt::new(NoHost);
+        let mut waiter = Rt::new(NoHost);
+        let task = pending_task(&mut owner, Obj::scalar(0));
+        task.mark_mt();
+        let me = current(&mut waiter);
+        waiter.tasks.waiters.insert(task.borrow().addr(), (task.clone(), vec![me]));
+        assert!(shared_pending(&waiter));
+        assert!(task.borrow().task_publish(Obj::scalar(42)));
+        assert!(!shared_pending(&waiter));
+        waiter.tasks.seen_completion = COMPLETION_GENERATION.load(Ordering::Acquire);
+        block(&mut waiter).unwrap();
+        assert!(waiter.tasks.waiters.is_empty());
     }
 
     /// A shared promise owned by this runtime may complete remotely only while another runtime or a `PublishedObj`
