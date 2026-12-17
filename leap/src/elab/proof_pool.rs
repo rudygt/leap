@@ -1254,7 +1254,9 @@ fn commit_one_proof(
                         e.keep_refused_kernel_form(*axiom);
                     }
                 }
-                let added = e.m.find_kernel(cname).cloned().expect("installed staged const");
+                // The caller's current public view may expose only the axiom.
+                // The kernel batch and the file must share the installed body.
+                let added = e.m.env_get(cname).cloned().expect("installed staged const");
                 if st.in_branch_decls {
                     if let Some(branch_list) = e.proof_branches.get_mut(&decl_name) {
                         let mut v = branch_list.to_vec();
@@ -1285,7 +1287,7 @@ fn commit_one_proof(
                         e.keep_refused_kernel_form(*axiom);
                     }
                 }
-                let added = e.m.find_kernel(cname).cloned().expect("installed after const");
+                let added = e.m.env_get(cname).cloned().expect("installed after const");
                 if st.in_branch_decls {
                     if let Some(branch_list) = e.proof_branches.get_mut(&decl_name) {
                         let mut v = branch_list.to_vec();
@@ -1393,7 +1395,7 @@ fn commit_one_proof(
                         }
                     }
                     while let Some(dep) = worklist.pop() {
-                        if let Some(dc) = e.m.find_kernel(dep) {
+                        if let Some(dc) = e.m.env_get(dep) {
                             raw_deps.clear();
                             collect_const_deps(&e.m.st, &e.m.env, dc, &mut raw_deps);
                             for sub in raw_deps.drain(..) {
