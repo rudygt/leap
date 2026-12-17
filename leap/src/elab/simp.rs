@@ -3660,24 +3660,27 @@ impl<C: Core> Elab<C> {
             // (`caller_zeta`), as simp gives only its own steps its configuration.
             let tag = self.m.n("simp.discharger");
             let g = self.m.new_mvar_named(ty, crate::meta::MKind::SyntheticOpaque, tag);
-            let mut gs = vec![self.mvar_id(g)];
-            let lctx = self.m.lctx();
+            let id = self.mvar_id(g);
             let (on, set) = self.caller_zeta(ctx);
             let zeta = self.m.enter_zeta_delta(on, set);
             // `Term.runTactic`'s `withInfoHole`: the run's info trees are the goal's hole's, which no tree has, so that
             // what the discharger's tactics record (their unused simp arguments, say) is not the command's; its
             // messages are.
-            let ok = self.with_tactic_context(lctx, |me| me.with_unreferenced_info_hole(|me| me.backtracking(&mut gs, |me, gs| {
-                me.eval_tactic(&tac, gs)?;
-                me.prune(gs);
-                if gs.is_empty() { Ok(()) } else { err("discharger: unsolved goals") }
-            })));
+            let result = self.without_modifying_elab_meta_state_with_info(|me| {
+                me.with_synthesize(|me| me.with_unreferenced_info_hole(|me| {
+                    me.run_tactic(id, &tac, super::tactic::TacticKind::Term, false)
+                }))?;
+                let proof = me.m.instantiate_mvars(g);
+                Ok((!me.m.st_ref().has_mvar(proof)).then_some(proof))
+            });
             self.m.exit_zeta_delta(zeta);
-            self.m.set_lctx(lctx);
-            let ok = ok?;
-            // A proof that still has metavariables is no discharge.
-            let proof = self.m.instantiate_mvars(g);
-            return Ok((ok.is_ok() && !self.m.st_ref().has_mvar(proof)).then_some(proof));
+            return match result {
+                Ok(proof) => Ok(proof),
+                Err(ex) => {
+                    ex.into_caught().map_err(crate::meta::Runtime::raise)?;
+                    Ok(None)
+                }
+            };
         }
         if ctx.norm_cast == Some(NormCastStep::Up) {
             // `NormCast.prove`: a hypothesis of the type.
@@ -4769,12 +4772,12 @@ impl<C: Core> Elab<C> {
     /// The theorems `preprocess` makes of the constant `c`, with their keys and whether they are permutations.
     pub(super) fn const_thms(&mut self, c: Name, inv: bool) -> R<Vec<ConstThm>> {
         let s = self.m.save();
-        self.m.enter_depth();
+        let saved_level_depth = self.m.enter_depth();
         let val = self.const_fresh_levels(c);
         let ps = self.preprocess(val, inv, true);
         // Lean's `shouldPreprocess`: a statement concluding in an equation is the constant itself.
         let eq = self.m.infer(val).and_then(|t| self.should_preprocess(t)).map(|p| !p);
-        self.m.exit_depth();
+        self.m.exit_depth(saved_level_depth);
         self.m.restore(s);
         let ps = ps?;
         let plain = !inv && eq?;
@@ -4793,9 +4796,9 @@ impl<C: Core> Elab<C> {
     /// The keys of a local theorem, its proof instantiated in a fresh metavariable depth.
     fn local_proof_keys_val(&mut self, p: LocalProof) -> R<Option<(Vec<crate::meta::discr::Key>, bool)>> {
         let s = self.m.save();
-        self.m.enter_depth();
+        let saved_level_depth = self.m.enter_depth();
         let r = self.local_proof(p).and_then(|v| self.thm_keys(v, SimpCfg::global_index(), FxHashSet::default()));
-        self.m.exit_depth();
+        self.m.exit_depth(saved_level_depth);
         self.m.restore(s);
         r
     }
@@ -5041,7 +5044,7 @@ impl<C: Core> Elab<C> {
     /// The discrimination tree path of an equation's left side under its index configuration and unfolded lets.
     pub(super) fn thm_keys(&mut self, val: Expr, cfg: SimpCfg, zeta_set: FxHashSet<u32>) -> R<Option<(Vec<crate::meta::discr::Key>, bool)>> {
         let s = self.m.save();
-        self.m.enter_depth();
+        let saved_level_depth = self.m.enter_depth();
         let r = (|| {
             let t = self.m.infer(val)?;
             let t = self.m.instantiate_mvars(t);
@@ -5060,7 +5063,7 @@ impl<C: Core> Elab<C> {
             }
             Ok(Some((keys, perm)))
         })();
-        self.m.exit_depth();
+        self.m.exit_depth(saved_level_depth);
         // `mkSimpTheoremKeys`'s depth scope preserves the zeta-delta reductions observed during indexing.
         if r.is_ok() {
             self.m.restore_preserving_zeta(s);
@@ -5186,7 +5189,7 @@ impl<C: Core> Elab<C> {
         if ctx.cfg.suggestions {
             return err("+suggestions requires using simp? instead of simp");
         }
-        ctx.disch = Self::discharger(&stx.arg(2));
+        ctx.disch = self.discharger(&stx.arg(2));
         let loc = stx.arg(5);
         let stats = self.with_simp_loop_check(&mut ctx, &args, |me, ctx| me.simp_location(ctx, &loc, goals))?;
         if self.m.opts().simp_trace {
@@ -5450,7 +5453,7 @@ impl<C: Core> Elab<C> {
 
     fn tac_simp_all_at(&mut self, stx: &Syntax, g: u32, goals: &mut Vec<u32>) -> R<()> {
         let only = stx.arg(3).nargs() > 0;
-        if Self::discharger(&stx.arg(2)).is_some() {
+        if stx.arg(2).nargs() > 0 {
             return err("Tactic `simp_all` does not support the `discharger` option");
         }
         let simp = self.m.n("simp");
@@ -5698,9 +5701,13 @@ impl<C: Core> Elab<C> {
         Ok((expr, ctx))
     }
 
-    /// The tactic of an optional `(disch := tac)`.
-    pub(super) fn discharger(opt: &Syntax) -> Option<Syntax> {
-        (opt.nargs() > 0).then(|| opt.arg(0).arg(3))
+    /// `tacticToDischarge` wraps the sequence in `try (tac)`. Like a `by` block, `runTactic`
+    /// takes its second argument as the body, so the parentheses run even on a failed attempt.
+    pub(super) fn discharger(&self, opt: &Syntax) -> Option<Syntax> {
+        (opt.nargs() > 0).then(|| {
+            let body = Syntax::node(self.k.tactic_paren, vec![Syntax::atom("("), opt.arg(0).arg(3), Syntax::atom(")")]);
+            Syntax::node(self.k.tactic_try, vec![Syntax::atom("try"), body])
+        })
     }
 
 
@@ -5795,7 +5802,7 @@ impl<C: Core> Elab<C> {
     pub(super) fn tac_dsimp(&mut self, stx: &Syntax, goals: &mut Vec<u32>) -> R<()> {
         self.main_goal_pub(goals)?;
         let only = stx.arg(3).nargs() > 0;
-        if Self::discharger(&stx.arg(2)).is_some() {
+        if stx.arg(2).nargs() > 0 {
             return err("Tactic `dsimp` does not support the `discharger` option");
         }
         let mut ctx = self.simp_ctx(only, &stx.arg(1), &stx.arg(4), super::simp_args::SimpKind::DSimp, goals)?;
