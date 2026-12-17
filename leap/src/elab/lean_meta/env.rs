@@ -10263,8 +10263,9 @@ pub(super) fn capture_worker_env_seed<C: Core>(rt: &Rt<H<C>>) -> WorkerEnvSeed {
     let mut import_built = Vec::new();
     if let Some(built) = &rt.host.exts.import_built {
         for (&ext_idx, (state, taker)) in &built.states {
-            if let Ok(send) = lean_rt::containers::SendObjs::try_new(vec![state.ref_handle().to_owned()], &rt.host.im) {
-                send.as_slice()[0].mark_persistent();
+            // Imported states with native handles are built lazily in each
+            // worker. The seed owns shared roots for the lifetime of the pool.
+            if let Ok(send) = lean_rt::containers::SendObjs::try_portable(vec![state.ref_handle().to_owned()], &rt.host.im) {
                 import_built.push((ext_idx, send, taker.is_some()));
             }
         }

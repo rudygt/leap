@@ -565,15 +565,17 @@ pub enum ConcreteDiscrTrie<'a, T> {
 #[derive(Clone)]
 pub struct SendObjs(Vec<Obj>);
 
-// SAFETY: `SendObjs::try_new` verifies every reachable object outside immutable mapped images is either a scalar,
+// SAFETY: Both constructors verify every reachable object outside immutable mapped images is either a scalar,
 // an immutable value (`Ctor`/`Array`/`Closure`/`String`/`ScalarArray`/`StructArray`/`BigNum`), or a sendable external
 // (`Ref::is_sendable_external`), refusing `Ref`/`Thunk`/`Task`/`Promise` and non-sync externals, and marks every root
 // multi-threaded (`mark_mt`) so shared reference counts are atomic.
 unsafe impl Send for SendObjs {}
 
 impl SendObjs {
-    /// Verify `roots` are safe to move to another thread, mark every reachable object multi-threaded, and wrap them.
-    pub fn try_new(roots: Vec<Obj>, images: &crate::images::Images) -> Result<Self, &'static str> {
+    /// Values usable directly in another runtime with the same function directory.
+    /// A sendable external can still refer to a slot in the sender's handle table.
+    /// Only graph transport, which remaps such slots, can accept those objects.
+    pub fn try_portable(roots: Vec<Obj>, images: &crate::images::Images) -> Result<Self, &'static str> {
         let mut ranges = Vec::new();
         images.mapped_ranges(&mut ranges);
         ranges.sort_unstable();
@@ -598,11 +600,7 @@ impl SendObjs {
                 ObjKind::Ctor(_) | ObjKind::Array | ObjKind::Closure => {
                     pending.extend(o.children());
                 }
-                ObjKind::External => {
-                    if !o.is_sendable_external() {
-                        return Err("non-Send external object");
-                    }
-                }
+                ObjKind::External => return Err("runtime-specific external object"),
                 ObjKind::Ref | ObjKind::Thunk | ObjKind::Task | ObjKind::Promise => {
                     return Err("mutable cell or task");
                 }
@@ -728,6 +726,15 @@ mod tests {
             .unwrap();
         assert_eq!(output.status.code(), Some(1));
         assert!(String::from_utf8_lossy(&output.stderr).contains("array marked by `Array.markLinear` was used non-linearly"));
+    }
+
+    #[test]
+    fn sendable_handle_is_not_portable_across_runtimes() {
+        let handle = crate::obj::ExternalEntry::new(1, 0, 0);
+        let root = Obj::ctor(0, [handle.object().to_owned()], 0);
+        let images = crate::images::Images::new(Vec::new());
+        assert!(SendVerifier::new(&images).try_wrap(vec![root.clone()]).is_ok());
+        assert!(SendObjs::try_portable(vec![root], &images).is_err());
     }
 
     struct Pending(std::cell::RefCell<Vec<u32>>);

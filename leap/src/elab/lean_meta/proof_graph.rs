@@ -228,7 +228,7 @@ impl BranchLeanGraph {
         }
         let roots_send = match verifier {
             Some(v) => v.try_wrap(owned),
-            None => SendObjs::try_new(owned, &rt.host.im),
+            None => SendVerifier::new(&rt.host.im).try_wrap(owned),
         }.map_err(str::to_string)?;
 
         // Commit pure-only cache if used (no impure node IDs!).
