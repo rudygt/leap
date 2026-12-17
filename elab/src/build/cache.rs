@@ -475,7 +475,7 @@ pub(super) fn dependency_set(set: &crate::artifact::Hash) -> String {
 
 /// Parsed stock parser entries and their visible dependency prefixes, before project entries are replaced.
 pub(super) fn parser_plan(export: &Path, plan: &[u8]) -> String {
-    let mut key = Key::new(b"parser import plan");
+    let mut key = Key::new(b"parser import plan flat v1");
     let symlink = std::fs::symlink_metadata(export).expect("parser export").is_symlink();
     key.file(export, symlink);
     key.bytes(plan);
@@ -483,7 +483,7 @@ pub(super) fn parser_plan(export: &Path, plan: &[u8]) -> String {
 }
 
 pub(super) fn parsers(export: &[u8], plan: &[u8], runtime: &[[u8; 32]]) -> String {
-    let mut key = Key::new(b"dependency parsers with persisted exprs");
+    let mut key = Key::new(b"dependency parsers flat v1");
     key.bytes(blake3::hash(export).as_bytes());
     key.bytes(plan);
     for fingerprint in runtime { key.bytes(fingerprint); }

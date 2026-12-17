@@ -256,7 +256,9 @@ fn tokens<C: Core>(rt: &mut Rt<H<C>>, table: &TokenTable) -> R<Obj<lean::DataTri
     if let Some((old, trie)) = &rt.host.parsing.tokens && old.shares_root(table) {
         return Ok(trie.clone());
     }
-    let names = Obj::array_of(table.iter().map(Obj::<Str>::string_of).collect::<Vec<_>>().into_iter());
+    let mut items = Vec::new();
+    table.for_each(|tk| items.push(Obj::<Str>::string_of(tk)));
+    let names = Obj::array_of(items.into_iter());
     let trie = lean_rt::calls::parser_tokens(rt, names.borrow())?;
     rt.host.parsing.tokens = Some((table.clone(), trie.clone()));
     Ok(trie)

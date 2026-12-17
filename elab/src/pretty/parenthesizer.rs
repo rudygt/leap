@@ -196,7 +196,7 @@ impl<'a, 'b> Parenthesizer<'a, 'b> {
                 _ => {}
             }
         }
-        let node = self.g().node(p).clone();
+        let node = self.g().node_owned(p);
         match node {
             P::Hole(n) => err(format!("parenthesizer of {} while it is being defined", self.names().display(n))),
             P::Alias(q) => self.run(q),
