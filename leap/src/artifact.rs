@@ -35,8 +35,8 @@ pub type Hash = [u8; 32];
 /// are the artifacts' format: a change that keeps the bytes keeps it, one that changes them makes every dependency set
 /// of the old format unreadable (`bench/remote/artifact-format.py`).
 pub const FORMAT: [(&str, &str); 6] = [
-    ("container", "7f954a32201a06915d75145deca70bc974ed770248a1db4fa03236d1a1ee1c62"),
-    ("entries", "ce82d9d070449f5f1f1b5ec7bb71555ceb79cb3e34f0068a0de540cf5259eb56"),
+    ("container", "39fb361f5229a83c46460a241725a789a618c34f17795687e78b0d750f6c1728"),
+    ("entries", "00778030c8f12cc250dce4f23ba9e33ad61487d35c75132ee057ee85d5bcb682"),
     ("constants", "e7308e45322134fd0d0abaa24f05c8ce169a811ac3c9c531e708da1ec3d12542"),
     ("records", "ffb7390c127c18fdf44a7eff25bc9d7059ac4dda8b9b30297d0c25b2ca6c0fbe"),
     ("module", "ef773ea0d975e4f35e3d6f1e4966c662c4589a7a18b37389994b9e0d5d015f7e"),
@@ -58,7 +58,7 @@ fn format_digest() -> blake3::Hash {
 
 /// The format's digest ([`format_digest`], which a test checks): what tools without BLAKE3 read of a revision's format
 /// (`bench/remote/artifact-format.py`).
-pub const FORMAT_DIGEST: &str = "58ffc259f9261bb8408d70c369df3b598e12dde6f26c30624ce01325f9d937ef";
+pub const FORMAT_DIGEST: &str = "15da0b45a949e5f571237dadcec806a36c96ea82e41d2ee9adba8e0944b0ac9a";
 
 /// The toolchain identity every kernel section of the build names and every dependency set records: its format's
 /// digest.

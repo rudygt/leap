@@ -277,21 +277,15 @@ impl Meta {
     /// `synthInstance?`: an instance of the class `ty`, if one is found.
     pub fn synth_instance(&mut self, ty: Expr) -> R<Option<Expr>> {
         self.sync_reducibility();
-        let eta_saved = (!self.eta_struct).then(|| self.enter_eta_struct(true));
-        let zeta_saved = (!self.zeta_delta).then(|| {
-            let set = self.zeta_delta_set.clone();
-            self.enter_zeta_delta(true, set)
-        });
-        let old_cfg = std::mem::replace(&mut self.cfg, super::defeq::Cfg {
-            stuck_ex: true,
-            fo_approx: true,
-            ctx_approx: true,
-            const_approx: false,
-            univ_approx: false,
-            in_tc: true,
-            ..Default::default()
-        });
-        let old_t = std::mem::replace(&mut self.transparency, T::Instances);
+        let old_cfg = self.cfg;
+        let old_t = self.transparency;
+        self.cfg.stuck_ex = true;
+        self.cfg.fo_approx = true;
+        self.cfg.ctx_approx = true;
+        self.cfg.const_approx = false;
+        self.cfg.univ_approx = false;
+        self.cfg.in_tc = true;
+        self.transparency = T::Instances;
         let i0 = if self.trace_tc_stats { crate::instr::count() } else { 0 };
         let r = self.trace_action(Class::Synth, |me| me.synth_core(ty), |me, result| {
             (me.instantiate_mvars(ty).into(), matches!(result, Ok(Some(_))))
@@ -302,8 +296,6 @@ impl Meta {
         }
         self.cfg = old_cfg;
         self.transparency = old_t;
-        if let Some(s) = zeta_saved { self.exit_zeta_delta(s); }
-        if let Some(s) = eta_saved { self.exit_eta_struct(s); }
         r
     }
 

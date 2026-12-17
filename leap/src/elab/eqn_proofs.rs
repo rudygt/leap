@@ -93,16 +93,10 @@ impl<C: Core> Elab<C> {
         self.m.module_of(n).is_some() || self.m.env().index_of(n).is_some_and(|i| i < self.m.env().imported_len())
     }
 
-    pub(super) fn check_realization_owner(&self, owner: Name, const_name: Option<Name>) -> R<()> {
+    pub(super) fn check_realization_owner(&self, owner: Name) -> R<()> {
         if self.can_realize_for(owner) { return Ok(()); }
-        let owner = self.m.st_ref().names.display(owner);
-        match const_name {
-            Some(c) => {
-                let c = self.m.st_ref().names.display(c);
-                err(format!("trying to realize `{c}` but `enableRealizationsForConst` must be called for `{owner}` first"))
-            }
-            None => err(format!("trying to realize `Lean.ConstantInfo` value but `enableRealizationsForConst` must be called for `{owner}` first")),
-        }
+        let name = self.m.st_ref().names.display(owner);
+        err(format!("trying to realize `Lean.ConstantInfo` value but `enableRealizationsForConst` must be called for '{name}' first"))
     }
 
     /// A constant realized on demand: in a file build a constant of the module (one an imported module realized too
@@ -116,7 +110,7 @@ impl<C: Core> Elab<C> {
 
     /// Add a realization whose name may also be reserved by a Lean predicate.
     pub(in crate::elab) fn add_realized_const_with_reservation(&mut self, for_const: Name, c: Const, lean_reserved: bool, check_limit: Option<crate::kernel::worker::CheckLimit>) -> R<()> {
-        self.check_realization_owner(for_const, Some(c.name))?;
+        self.check_realization_owner(for_const)?;
         let name = c.name;
         self.note_realized(name);
         if !self.in_file {

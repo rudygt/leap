@@ -516,7 +516,7 @@ unsafe def stock (ws : Workspace) (modules out : System.FilePath) (githash : Str
   let ws := { ws with lakeEnv := { ws.lakeEnv with githashOverride := githash } }
   let mods := (← IO.FS.lines modules).filterMap (ws.findModule? ·.toName)
   let rows ← ws.runBuild (cfg := { noBuild := true, verbosity := .quiet }) do
-    let jobs ← mods.mapM fun mod => unmonitored do return (← mod.elabArts.fetch).mapResult (sync := true) fun
+    let jobs ← mods.mapM fun mod => unmonitored do return (← mod.leanArts.fetch).mapResult (sync := true) fun
       | .ok _ s => .ok (some (mod.name.toString, mod.oleanFile.toString)) { s with log := {} }
       -- Out of date, or an import is: Lake would build it.
       | .error _ s => .ok none { s with log := {}, wantsRebuild := false }
