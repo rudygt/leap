@@ -1687,6 +1687,12 @@ impl Modules {
         AdoptionVersion(crate::shared::Shared::identity(&self.adopted))
     }
 
+    /// The discarded proof branch already shares its adoption table with
+    /// the parent. Keep that baseline and only scan if the branch writes it.
+    pub(crate) fn proof_adoptions(&self) -> ProofAdoptions {
+        ProofAdoptions(self.adopted.clone())
+    }
+
     /// Imported constants taken up by this module, in environment order.
     pub(crate) fn adopted_by(&self, m: u32) -> Vec<(usize, Exported)> {
         let mut out: Vec<(usize, Exported)> = self.adopted.iter()
@@ -2437,5 +2443,19 @@ pub(crate) struct AdoptionVersion(crate::shared::Identity<FxHashMap<u32, Vec<(u3
 impl AdoptionVersion {
     pub(crate) fn matches(&self, modules: &Modules) -> bool {
         self.0.is(&modules.adopted)
+    }
+}
+
+pub(crate) struct ProofAdoptions(crate::shared::Shared<FxHashMap<u32, Vec<(u32, Exported)>>>);
+
+impl ProofAdoptions {
+    pub(crate) fn additions(&self, modules: &Modules, owner: u32) -> Vec<(usize, Exported)> {
+        if crate::shared::Shared::ptr_eq(&self.0, &modules.adopted) {
+            return Vec::new();
+        }
+        let mut adopted = modules.adopted_by(owner);
+        adopted.retain(|&(i, _)| !self.0.get(&(i as u32))
+            .is_some_and(|owners| owners.iter().any(|&(m, _)| m == owner)));
+        adopted
     }
 }

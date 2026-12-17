@@ -51,7 +51,7 @@ enum InlineLintAttach {
         native_scope: BranchNativeScope,
         options: BranchScopeOptions,
     },
-    /// Synchronous fallback on the command thread needs the proof's converted `BranchInfoTrees` back.
+    /// Return the proof trees to the command thread or a subsequent linter job.
     ReturnInfo(Sender<Result<Option<BranchInfoTrees>, String>>),
 }
 
@@ -223,14 +223,6 @@ impl ProofPoolSession {
         if let Some(b) = self.buckets.get_mut(self.current_cmd_id) {
             b.main_messages.extend(messages);
         }
-    }
-
-    pub(crate) fn has_pending(&self) -> bool {
-        !self.pending_proofs.is_empty() || !self.pending_lints.is_empty()
-    }
-
-    pub(crate) fn oldest_pending_name(&self) -> Option<Name> {
-        self.pending_proofs.front().map(|p| p.decl_name)
     }
 
     fn in_flight(&self) -> usize {
@@ -607,9 +599,7 @@ fn run_pool_job(
         e.info.assignment.clear();
         let info_start = e.info.trees.len();
         let env_len_before = e.m.env.len();
-        let adopted_before: FxHashSet<usize> = e.m.modules.as_ref()
-            .and_then(|mods| mods.current.map(|cur| mods.adopted_by(cur).into_iter().map(|(i, _)| i).collect()))
-            .unwrap_or_default();
+        let adoptions = e.m.modules.as_ref().expect("proof worker in module").proof_adoptions();
         let aux_before_names: FxHashSet<Name> = e.m.aux.entries().map(|(c, _)| c.name).collect();
         let inline_before = e.inline_marks.len();
         let impl_before = e.implemented_by.len();
@@ -644,13 +634,11 @@ fn run_pool_job(
                     cs.push(c.clone());
                 }
             }
-            for (i, exp) in modules.adopted_by(current) {
-                if !adopted_before.contains(&i) {
-                    let c = e.m.env.at(&e.m.st, i);
-                    if !by_name.contains_key(&c.name) {
-                        by_name.insert(c.name, exp);
-                        cs.push(c.clone());
-                    }
+            for (i, exp) in adoptions.additions(modules, current) {
+                let c = e.m.env.at(&e.m.st, i);
+                if let std::collections::hash_map::Entry::Vacant(slot) = by_name.entry(c.name) {
+                    slot.insert(exp);
+                    cs.push(c.clone());
                 }
             }
             let mut aux_new: Vec<(String, Const, Exported)> = Vec::new();

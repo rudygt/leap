@@ -1406,8 +1406,13 @@ mod tests {
         assert!(worker.m.env.index_of(other).is_some());
         assert!(!worker.m.contains_kernel(other));
         let len = owner.m.env.len();
+        let before = owner.m.modules.as_ref().unwrap().proof_adoptions();
+        let index = owner.m.env.index_of(name).unwrap();
         assert!(owner.m.adopt_const(&decl, Exported::AsIs));
         assert_eq!(owner.m.env.len(), len);
+        let modules = owner.m.modules.as_ref().unwrap();
+        assert_eq!(before.additions(modules, modules.current.unwrap()), [(index, Exported::AsIs)]);
+        assert!(modules.proof_adoptions().additions(modules, modules.current.unwrap()).is_empty());
         advance(&mut owner, &mut worker);
         assert!(worker.m.find(name).is_some());
         assert!(!worker.m.contains_kernel(other));
