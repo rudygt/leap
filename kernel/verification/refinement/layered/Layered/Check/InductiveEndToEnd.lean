@@ -14,6 +14,7 @@ import Layered.Check.InductiveObligations
 import Layered.Check.LitCerts
 import Layered.Check.InductiveFront
 import Layered.Check.StageTransport
+import SessionTheory.ListLemmas
 
 /-!
 # End-to-End Non-Nested Inductive Soundness (`InductiveEndToEnd`)
@@ -1945,15 +1946,6 @@ private theorem indHeadSpec_type_eq_map_instL {ζ₀ : Sigs} {E₀ : Env ζ₀} 
   rw [Ctx.map_pi, Ctx.pi_instL, Ctx.map_append]
   rfl
 
-theorem forall₂_mem_exists_left {α β : Type _} {R : α → β → Prop} :
-    ∀ {l₁ : List α} {l₂ : List β}, List.Forall₂ R l₁ l₂ → ∀ {b : β}, b ∈ l₂ → ∃ a ∈ l₁, R a b
-  | _, _, .nil, _, hb => absurd hb List.not_mem_nil
-  | a :: _, _ :: _, .cons hab hrest, _, hb => by
-    rcases List.mem_cons.mp hb with rfl | hb
-    · exact ⟨a, List.mem_cons_self, hab⟩
-    · obtain ⟨a', ha', h'⟩ := forall₂_mem_exists_left hrest hb
-      exact ⟨a', List.mem_cons_of_mem _ ha', h'⟩
-
 /-- A phase-2 constructor walk whose parameter binders are the block's phase-1 parameter locals moves to the
 phase-1 known constants when the parameter locals' types and the constructor type hold no gated literal. -/
 theorem ctorWalk_lit_params {rowsF : U32 → Option env.Decl} {ck1 ck3 : check.Checker} {G3 : Ghost} {Δ3 : Ctx}
@@ -2929,7 +2921,7 @@ resume_proof generateRows := by
 resume_proof generateRows := by
   have hdsNames : ∀ d ∈ ds, d.name ∈ inds.val.map (·.d.name) := by
     intro d hd
-    obtain ⟨⟨ind, il⟩, hmem, hrow⟩ := forall₂_mem_exists_left hds1 hd
+    obtain ⟨⟨ind, il⟩, hmem, hrow⟩ := List.Forall₂.mem_right hds1 _ hd
     obtain ⟨_, _, -, rfl⟩ := hrow
     exact List.mem_map.mpr ⟨ind, List.of_mem_zip hmem |>.1, rfl⟩
   have hpCast : TeleWF L₀.E (fun _ => True) .nil (hnlevels ▸ hnparams ▸ I.params) := by

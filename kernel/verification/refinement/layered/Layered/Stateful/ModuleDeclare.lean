@@ -1,4 +1,5 @@
 import Layered.Stateful.ModuleImport
+import SessionTheory.ListLemmas
 import Layered.Stateful.ModuleBegin
 import Layered.Stateful.DeclareP
 import Layered.Stateful.DeclareMutualP
@@ -39,7 +40,7 @@ private theorem lowered_mutual_members {s : parse.Input}
   have member : (q, value) ∈ built.zip values := by
     refine List.mem_iff_getElem.mpr ⟨i, by simp only [List.length_zip, lt_min_iff]; exact ⟨bounded, valueBound⟩, ?_⟩
     rw [List.getElem_zip, atQ]
-  obtain ⟨raw, _, _, denoted, kind, _, _, _, _⟩ := Model.forall₂_mem_right lowered member
+  obtain ⟨raw, _, _, denoted, kind, _, _, _, _⟩ := List.Forall₂.mem_right lowered _ member
   have valueDenoted : DenotesTerm s q.2 value.value := by
     have denKind := denoted.kind
     rw [kind] at denKind
@@ -1527,7 +1528,7 @@ private theorem mutual_definitions_model_rows {s out : parse.Input}
       exact den
   refine ⟨values.map row, denoted, relation, modelNonempty, sfOk, uniqueNames, ?_, ?_⟩
   · intro v mem
-    obtain ⟨q, inBuilt, paired⟩ := Model.forall₂_mem_right ready mem
+    obtain ⟨q, inBuilt, paired⟩ := List.Forall₂.mem_right ready _ mem
     obtain ⟨⟨_, _, den, _, _, _, _, nodup⟩, checked⟩ := paired
     obtain ⟨vacant, named, _⟩ := valid q inBuilt
     have fresh := fresh_name_from_vacant rep.views rep.packed.keys.keys rep.packed.envRows inv den.name named vacant
@@ -1547,7 +1548,7 @@ private theorem mutual_member_model_refs {s : parse.Input} {k : Model.KM}
       (n ∈ (Model.allRows k.toK.entries).map Model.Row.name ∧ Model.Visible k n) ∨
       n ∈ values.map (·.sig.name) := by
   intro v mem n mentions
-  obtain ⟨q, rawMem, den, val⟩ := Model.forall₂_mem_right aligned mem
+  obtain ⟨q, rawMem, den, val⟩ := List.Forall₂.mem_right aligned _ mem
   obtain ⟨tyRoots, valRoots, _, _⟩ := roots q rawMem
   rcases List.mem_append.mp mentions with ty | value
   · obtain ⟨key, named, read⟩ := denotes_mentions_reach den.2.2 ty
@@ -1906,7 +1907,7 @@ private theorem mutual_declaration_inner_success {blake3 : List UInt8 → Model.
         ⟨next, no, nextCount, viewsEq.symm ▸ ro, length, by omega⟩
     have hprefixSafe : PrefixSafeRowRefs (k.toK.entries ++ [entry.toEntry]) :=
       rep.prefixSafeRowRefs.append_non_former_ctor fun r hr _ _ hkind => by
-        obtain ⟨rawRow, rawMem, den⟩ := Model.forall₂_mem_right rowOrder hr
+        obtain ⟨rawRow, rawMem, den⟩ := List.Forall₂.mem_right rowOrder _ hr
         obtain ⟨_, _, hk⟩ := definitions rawRow rawMem
         have hdk := den.kind; rw [hk] at hdk
         rcases hkind with hf | ⟨_, _, _, hc⟩
@@ -1947,7 +1948,7 @@ private theorem mutual_declaration_inner_success {blake3 : List UInt8 → Model.
     have owned : entry.owner = some v.module := by simp [entry, view]
     have hprefixSafe : PrefixSafeRowRefs (k.toK.entries ++ [entry.toEntry]) :=
       rep.prefixSafeRowRefs.append_non_former_ctor fun r hr _ _ hkind => by
-        obtain ⟨rawRow, rawMem, den⟩ := Model.forall₂_mem_right rowOrder hr
+        obtain ⟨rawRow, rawMem, den⟩ := List.Forall₂.mem_right rowOrder _ hr
         obtain ⟨_, _, hk⟩ := definitions rawRow rawMem
         have hdk := den.kind; rw [hk] at hdk
         rcases hkind with hf | ⟨_, _, _, hc⟩
@@ -4627,7 +4628,7 @@ private theorem inductive_rowsOf_no_quotient_and_nonempty {es : List Model.Entry
               rw [List.getElem_take, List.getElem_drop]
               congr 1; omega
             rw [← hget]; exact List.getElem_mem hsub
-          obtain ⟨ic, _, _, hk⟩ := Model.forall₂_mem_right hctors hmemC
+          obtain ⟨ic, _, _, hk⟩ := List.Forall₂.mem_right hctors _ hmemC
           rw [hrAt, hq] at hk; cases hk
         · obtain ⟨_, _, _, _, _, _, _, hinst⟩ := hgen
           obtain ⟨hlenG, hrecs⟩ := hinst
@@ -4648,7 +4649,7 @@ private theorem inductive_rowsOf_no_quotient_and_nonempty {es : List Model.Entry
               rw [List.getElem_take, List.getElem_drop]
               congr 1; omega
             rw [← hget]; exact List.getElem_mem hsub
-          obtain ⟨ic, _, _, hk⟩ := Model.forall₂_mem_right hctors hmemC
+          obtain ⟨ic, _, _, hk⟩ := List.Forall₂.mem_right hctors _ hmemC
           rw [hrAt, hq] at hk; cases hk
         · by_cases h3 : idx < b.types.length + Model.totalCtorsT b + b.types.length
           · have hsub : idx - (b.types.length + Model.totalCtorsT b) < b.types.length := by omega
@@ -6997,7 +6998,7 @@ private theorem registered_recDisplaySuffix
                   show b.types.length + (idx - b.types.length) = idx by omega]
                 exact Option.some.inj ((List.getElem?_eq_getElem (by omega)).symm.trans hr0)
               rw [← hget]; exact List.getElem_mem hsub
-            obtain ⟨_, _, _, hkc⟩ := Model.forall₂_mem_right hctorsRs hmemC
+            obtain ⟨_, _, _, hkc⟩ := List.Forall₂.mem_right hctorsRs _ hmemC
             rw [hk] at hkc; cases hkc
         -- `r.name = nm0` comes from `names.val`, hence from `b.types.flatMap (fun i => i.sig.name :: i.ctors.map ...)`
         have hnmInFC : r.name ∈ (rs.take (b.types.length + Model.totalCtorsT b)).map (·.name) := by
@@ -7928,7 +7929,7 @@ private theorem registered_active_views
       rcases List.mem_append.mp hmem with hold | hnew
       · obtain ⟨h, raw, hfound, hmean⟩ := rep.views.effectiveForward row hold
         exact ⟨h, raw, hkeeps h raw hfound, hmean.mono hgrowOut⟩
-      · obtain ⟨raw, hrm, hden⟩ := Model.forall₂_mem_right horderedOut hnew
+      · obtain ⟨raw, hrm, hden⟩ := List.Forall₂.mem_right horderedOut _ hnew
         exact ⟨raw.name, raw, htableRaws raw hrm, hden⟩
     · -- effectiveBackward
       intro h raw hrow
@@ -8328,7 +8329,7 @@ private theorem inductive_names_fresh {s s₁ : parse.Input} {g : RepGhost}
       obtain ⟨r, hrMem, hnmEq, _⟩ := Model.forall₂_mem_left hctorsRs hicM
       exact ⟨r, List.mem_of_mem_drop (List.mem_of_mem_take hrMem), hnmEq⟩
   obtain ⟨r, hrMem, hrNm⟩ := hrowIn
-  obtain ⟨raw, hrawMem, hrawDen⟩ := Model.forall₂_mem_right hfor2 hrMem
+  obtain ⟨raw, hrawMem, hrawDen⟩ := List.Forall₂.mem_right hfor2 _ hrMem
   have hkeyEq : key = raw.name := DenotesName.inj hkeys₁ (hdnS.mono hgrow) (hrNm.symm ▸ hrawDen.name)
   exact hkeyEq ▸ hfresh raw hrawMem
 

@@ -1,4 +1,5 @@
 import Layered.Stateful.CheckedBlock
+import SessionTheory.ListLemmas
 
 /-! The session inductive declaration arm on its generated run. -/
 
@@ -77,14 +78,14 @@ theorem RepRows.of_checked_block {s s' : parse.Input} {k : Model.K} {g : RepGhos
     rcases List.mem_append.mp hr with old | new
     · obtain ⟨h, raw, row, den⟩ := rows.complete r old
       exact ⟨h, raw, keep h raw row, den.mono grow⟩
-    · obtain ⟨raw, mem, den⟩ := HostBridge.forall₂_mem_right denote new
+    · obtain ⟨raw, mem, den⟩ := List.Forall₂.mem_right denote _ new
       exact ⟨raw.«name», raw, (table _ _).mpr (.inr ⟨mem, rfl⟩), den⟩
   · change ∃ r ∈ Model.allRows (k.entries ++ _), _
     rw [allEq]
     rcases (table h raw).mp hraw with old | ⟨mem, -⟩
     · obtain ⟨r, hr, den⟩ := rows.sound h raw old
       exact ⟨r, List.mem_append_left _ hr, den.mono grow⟩
-    · obtain ⟨r, hr, den⟩ := HostBridge.forall₂_mem_right denote.flip mem
+    · obtain ⟨r, hr, den⟩ := List.Forall₂.mem_right denote.flip _ mem
       exact ⟨r, List.mem_append_right _ hr, den⟩
   · intro n d hd unsafeD kindD m ment
     rcases (table n d).mp hd with old | ⟨mem, -⟩

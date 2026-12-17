@@ -4,6 +4,7 @@ import Layered.Nbe.Physical.InvBatchE
 import Layered.Nbe.Physical.PureHelpers
 import LeapRefinement.Host.PureRun
 import LeapRefinement.Host.Twin.Bodies.L014_0
+import SessionTheory.ListLemmas
 
 /-!
 # Batch E (3/4): Binders, Eta, Structure Eta, and Unit Conversion Step Proofs
@@ -212,16 +213,6 @@ private theorem forall₂_mem_reads_be {R : Rd} {vs : List nbe.V} {vals : List C
     rcases List.mem_cons.mp hu with rfl | hu'
     · exact ⟨_, hr⟩
     · exact ih hu'
-
-private theorem forall₂_getElem_be {α β : Type} {P : α → β → Prop} {xs : List α} {ys : List β}
-    (hfor : List.Forall₂ P xs ys) {i : Nat} {x : α} {y : β}
-    (hx : xs[i]? = some x) (hy : ys[i]? = some y) : P x y := by
-  induction hfor generalizing i with
-  | nil => simp at hx
-  | cons hxy _ ih =>
-    cases i with
-    | zero => simp at hx hy; subst hx; subst hy; exact hxy
-    | succ i' => simp at hx hy; exact ih hx hy
 
 private theorem derives_lift_locals_be {W} {L1 L2 : LocalTable} {Δ : Ctx} {f : Form}
     (hL : LocalTable.Grows L1 L2) (hcur : FrameCurrent Δ L2)
@@ -1573,7 +1564,7 @@ theorem conv_structure_eta_loop_step {W : World} {fs : Proof.Core.Functions}
         rw [← hi2Val] at h1
         exact Option.some.inj (h1.symm.trans hIdx1)
       subst hfvEq
-      have hfvR0 : ReadsVal (EngineRd en) fv0 a := forall₂_getElem_be hforY hfv0Get haGet
+      have hfvR0 : ReadsVal (EngineRd en) fv0 a := List.Forall₂.getElem? hforY hfv0Get haGet
       have hfvR1 : ReadsVal (EngineRd e1') fv0 a := hfvR0.mono hp1.ext
       have hG1fv : G1.handles.val fv0 = G.handles.val fv0 := hp1.ghost.valOrigin hfvR0
       have hfvMem : fv0 ∈ yVs := List.mem_of_getElem? hfv0Get
@@ -3807,7 +3798,7 @@ theorem conv_structure_eta_loop_stepP {W : World} {cl : PureClosures} {own : Opt
         rw [← hi2Val] at h1
         exact Option.some.inj (h1.symm.trans hIdx1)
       subst hfvEq
-      have hfvR0 : ReadsVal (EngineRd en) fv0 a := forall₂_getElem_be hforY hfv0Get haGet
+      have hfvR0 : ReadsVal (EngineRd en) fv0 a := List.Forall₂.getElem? hforY hfv0Get haGet
       have hfvR1 : ReadsVal (EngineRd e1') fv0 a := hfvR0.mono hp1.ext
       have hG1fv : G1.handles.val fv0 = G.handles.val fv0 := hp1.ghost.valOrigin hfvR0
       have hfvMem : fv0 ∈ yVs := List.mem_of_getElem? hfv0Get

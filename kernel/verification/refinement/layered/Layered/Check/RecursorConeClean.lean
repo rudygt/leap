@@ -1,4 +1,5 @@
 import Layered.Check.QuoteRel
+import SessionTheory.ListLemmas
 import Layered.Check.RecursorDeclarations
 import Layered.Check.NameScoping
 import Layered.Check.BlockDecls
@@ -711,17 +712,17 @@ private theorem minorCert_leafIn {self : inductive.Recursors} {nodes : scope_bac
           · obtain ⟨q, _, rfl⟩ := List.mem_map.mp ha; cases hca
   · obtain ⟨-, hFr, hFv, -, hDec⟩ := hy
     refine ⟨fun a ha c hc => ?_, fun q hq c hc => ?_, fun dec hdec => ?_⟩
-    · obtain ⟨v, hv, hden⟩ := forall₂_mem_right_mem hFr a ha
+    · obtain ⟨v, hv, hden⟩ := List.Forall₂.mem_right hFr a ha
       obtain ⟨fq, _, hvF⟩ := forall₂_mem_left_mem hOpenF.1 hv
       obtain ⟨_, _, hcell, _, _⟩ := hvF
       have haEq : a = .free fq.1 := RawTermDenotes.functional hden (.free hcell)
       rw [haEq] at hc; cases hc
-    · obtain ⟨v, hv, hvQ⟩ := forall₂_mem_right_mem hFv q hq
+    · obtain ⟨v, hv, hvQ⟩ := List.Forall₂.mem_right hFv q hq
       obtain ⟨fq, hfq, hvF⟩ := forall₂_mem_left_mem hOpenF.1 hv
       have hqEq : q = fq := varOK_det hvQ hvF
       subst hqEq
       exact hSubP c (hfqsP q hfq c hc)
-    · obtain ⟨el, hel, hD⟩ := forall₂_mem_right_mem hDec dec hdec
+    · obtain ⟨el, hel, hD⟩ := List.Forall₂.mem_right hDec dec hdec
       obtain ⟨recR, hrecR, hRE⟩ := forall₂_mem_left_mem hRecEnt hel
       obtain ⟨rw, hrw, rfl⟩ := List.mem_map.mp hrecR
       obtain ⟨hxsP, hidxP, -⟩ := hW rw hrw
@@ -732,17 +733,17 @@ private theorem minorCert_leafIn {self : inductive.Recursors} {nodes : scope_bac
       · obtain ⟨_, _, hcell, _, _⟩ := hfVar
         have hEq : dec.2.1 = .free rw.1.1.1 := RawTermDenotes.functional hfDen (.free hcell)
         rw [hEq] at hc; cases hc
-      · obtain ⟨hidx, hhidx, hda⟩ := forall₂_mem_right_mem hidxDen a ha
+      · obtain ⟨hidx, hhidx, hda⟩ := List.Forall₂.mem_right hidxDen a ha
         obtain ⟨a', ha', hda'⟩ := forall₂_mem_left_mem hidxRE hhidx
         have hEq : a = a' := RawTermDenotes.functional hda hda'
         subst hEq
         exact hidxP a ha' c hc
-      · obtain ⟨x, hx, hdx⟩ := forall₂_mem_right_mem hxsDen a ha
+      · obtain ⟨x, hx, hdx⟩ := List.Forall₂.mem_right hxsDen a ha
         obtain ⟨xq, _, hvx⟩ := forall₂_mem_left_mem hxsOpen.1 hx
         obtain ⟨_, _, hcell, _, _⟩ := hvx
         have hEq : a = .free xq.1 := RawTermDenotes.functional hdx (.free hcell)
         rw [hEq] at hc; cases hc
-      · obtain ⟨x, hx, hvq⟩ := forall₂_mem_right_mem hxsVar q hq
+      · obtain ⟨x, hx, hvq⟩ := List.Forall₂.mem_right hxsVar q hq
         obtain ⟨xq, hxq, hvx⟩ := forall₂_mem_left_mem hxsOpen.1 hx
         have hEq : q = xq := varOK_det hvq hvx
         subst hEq
@@ -834,11 +835,7 @@ private theorem declOut_leafIn {self : inductive.Recursors} {inds : List inducti
                     · exact hD21 c hf
                     · exact hD2221 x hx c hcx
 
-/-! ### `ConeWorld` monotonicity, `RawConstIn`, and `LocalsAllowed` bridge -/
-
-/-- A term of the arena whose raw term has every constant satisfying `P`. -/
-def RawConstIn (nodes : scope_backend.Storage) (e : U32) (P : U32 → Prop) : Prop :=
-  ∃ raw, RawTermDenotes (termCell nodes) e raw ∧ ∀ c, ConstIn c raw → P c
+/-! ### `ConeWorld` monotonicity and `LocalsAllowed` bridge -/
 
 /-- A term of the arena whose raw term has every leaf satisfying `P`. -/
 def RawLeafIn (nodes : scope_backend.Storage) (e : U32) (P : ConeLeaf → Prop) : Prop :=
@@ -1969,8 +1966,8 @@ private theorem recursor_declarations_cone_finish
   have hIsP : ∀ iq ∈ Is, (∀ q ∈ iq.1, ∀ c, LeafIn c q.2 → P c) ∧
       (∀ c, LeafIn c iq.2.1.2 → P c) ∧ (∀ c, LeafIn c iq.2.2.2 → P c) := by
     intro iq hiq
-    obtain ⟨info, hinfoMem, hInfoIn⟩ := forall₂_mem_right_mem hIs iq hiq
-    obtain ⟨ind, hindMem, ⟨_, hMC⟩⟩ := forall₂_mem_right_mem hcertsM info hinfoMem
+    obtain ⟨info, hinfoMem, hInfoIn⟩ := List.Forall₂.mem_right hIs iq hiq
+    obtain ⟨ind, hindMem, ⟨_, hMC⟩⟩ := List.Forall₂.mem_right hcertsM info hinfoMem
     obtain ⟨qsI', hrunI', hqsIC'⟩ := hRestConst info hinfoMem
     have hqsIEq : iq.1 = qsI' := varOK_list_det hInfoIn.1 hrunI'.1
     have hIdxP : ∀ q ∈ iq.1, ∀ c, LeafIn c q.2 → P c := by rw [hqsIEq]; exact hqsIC'
@@ -2290,7 +2287,7 @@ private theorem recursor_declarations_cone_core {rows : U32 → Option env.Decl}
     (by simpa [alloc.vec.Vec.deref] using hR) hi0v hq3.outer.store (TermArenasExtend.refl _) hdecl
   have hIsK : ∀ iq ∈ Is, ∀ q ∈ iq.1, ∀ c, ConstIn c q.2 → K c := by
     intro iq hiq q hq c hc
-    obtain ⟨info, hinfoMem, hInfoOK⟩ := forall₂_mem_right_mem hIs iq hiq
+    obtain ⟨info, hinfoMem, hInfoOK⟩ := List.Forall₂.mem_right hIs iq hiq
     obtain ⟨qsI, hrunI, hqC⟩ := hRestConst info (by rwa [← hRestEq])
     have hEq : iq.1 = qsI := varOK_list_det hInfoOK.1 hrunI.1
     exact (hqC q (hEq ▸ hq)).2 c hc

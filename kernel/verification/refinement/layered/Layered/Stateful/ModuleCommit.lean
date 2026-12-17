@@ -3,6 +3,7 @@ import Layered.Stateful.ModuleFlush
 import Layered.Stateful.ModuleEncode
 import Layered.Stateful.ModuleBegin
 import LeapRefinement.Transfer.Twin.ArtifactEncode
+import SessionTheory.ListLemmas
 
 /-!
 # Module inner commit and publication encoding (`commit_module_inner_for_encode_sim`, `commit_encodes`)
@@ -26,14 +27,6 @@ open Leap.Statement Leap.Host Leap.Host.PureRun
 open Leap.Host.Occurrence (Body MBody)
 open Leap.Host.Accessors (GetKind)
 open EnterViewProof (EnvNonDeclEq arenasExtend_of_eq mapLen_insert_u32_fresh findRow_of_mem_nodup)
-
-private theorem forall₂_getElem? {α β : Type} {R : α → β → Prop} {xs : List α} {ys : List β}
-    {i : Nat} {a : α} {b : β}
-    (h : List.Forall₂ R xs ys) (ha : xs[i]? = some a) (hb : ys[i]? = some b) : R a b := by
-  obtain ⟨hl, hg⟩ := List.forall₂_iff_get.mp h
-  obtain ⟨hi, hax⟩ := List.getElem?_eq_some_iff.mp ha
-  obtain ⟨_, hby⟩ := List.getElem?_eq_some_iff.mp hb
-  simpa [hax, hby] using hg i hi (hl ▸ hi)
 
 private theorem cursor_after {α : Type} {own : Option InputId} {b : Body pureSignature α}
     {q mid : Cursor pureSignature} {r : α}
@@ -1135,7 +1128,7 @@ private theorem restore_partial_definitions_unmask_full
     have hltM : i < kFl.masked.length := hlen ▸ hltP
     let m := kFl.masked[i]'hltM
     have hmAt : kFl.masked[i]? = some m := List.getElem?_eq_getElem hltM
-    have hpair := forall₂_getElem? maskedExact hi hmAt
+    have hpair := List.Forall₂.getElem? maskedExact hi hmAt
     obtain ⟨hdenD, d', hrowD', hdenNm, hkD', huD'⟩ := hpair
     have hmMem : m ∈ kFl.masked := List.getElem_mem hltM
     have hpartFlag := maskedFlags m hmMem
@@ -1473,7 +1466,7 @@ private theorem restore_partial_definitions_unmask_full
           have hlt : i < m.original.params.length :=
             hden0.params.length_eq ▸ (List.getElem?_eq_some_iff.mp hi).1
           exact hltName p (m.original.params[i]'hlt)
-            (forall₂_getElem? hden0.params hi (List.getElem?_eq_getElem hlt))
+            (List.Forall₂.getElem? hden0.params hi (List.getElem?_eq_getElem hlt))
         · cases hk : d0.kind <;> rw [hk] at hp <;> simp [plainKind] at hp ⊢
       · push Not at hmem
         rw [hrows2_not_mem n hmem] at hd
@@ -1864,7 +1857,7 @@ theorem repViewsPrePublish_commit_close_core
     refine unmaskedRows_same_dom hndPds (fun d hd => ?_)
     obtain ⟨i, hi⟩ := List.mem_iff_getElem?.mp hd
     have hlt : i < kFl.masked.length := hv.maskedExact.length_eq ▸ (List.getElem?_eq_some_iff.mp hi).1
-    obtain ⟨_, d', hrow, _⟩ := forall₂_getElem? hv.maskedExact hi (List.getElem?_eq_getElem hlt)
+    obtain ⟨_, d', hrow, _⟩ := List.Forall₂.getElem? hv.maskedExact hi (List.getElem?_eq_getElem hlt)
     exact ⟨d', hrow⟩
   -- Effective rows of `k'` (= `Model.allRows kFl.toK.entries`) correspond exactly to `rows2`!
   have hk'Eff : k'.effectiveRows = Model.allRows kFl.toK.entries := by
@@ -1891,7 +1884,7 @@ theorem repViewsPrePublish_commit_close_core
       have hlt : i < kFl.masked.length := hv.maskedExact.length_eq ▸ (List.getElem?_eq_some_iff.mp hi).1
       let m := kFl.masked[i]'hlt
       have hmAt : kFl.masked[i]? = some m := List.getElem?_eq_getElem hlt
-      obtain ⟨hdenD, _⟩ := forall₂_getElem? hv.maskedExact hi hmAt
+      obtain ⟨hdenD, _⟩ := List.Forall₂.getElem? hv.maskedExact hi hmAt
       obtain ⟨r, hfind, hreq⟩ := hmaskedFind m (List.getElem_mem hlt)
       have hrMem : r ∈ Model.allRows kFl.toK.entries := by
         unfold Model.findRow at hfind
@@ -1909,7 +1902,7 @@ theorem repViewsPrePublish_commit_close_core
         have hlt : i < sFl.views.partial_definitions.val.length :=
           hv.maskedExact.length_eq.symm ▸ (List.getElem?_eq_some_iff.mp hi).1
         let d := sFl.views.partial_definitions.val[i]'hlt
-        obtain ⟨_, _, _, hdenD, _⟩ := forall₂_getElem? hv.maskedExact (List.getElem?_eq_getElem hlt) hi
+        obtain ⟨_, _, _, hdenD, _⟩ := List.Forall₂.getElem? hv.maskedExact (List.getElem?_eq_getElem hlt) hi
         have hrawNm : raw.«name» = h := hrowNames h raw hr2
         have hrEffNm : rEff.name = r.name := by
           rw [← hrMask]; unfold Model.maskRow; split <;> rfl
@@ -1936,7 +1929,7 @@ theorem repViewsPrePublish_commit_close_core
         hv.maskedExact.length_eq.symm ▸ (List.getElem?_eq_some_iff.mp hi).1
       let d := sFl.views.partial_definitions.val[i]'hlt
       have hdMem : d ∈ sFl.views.partial_definitions.val := List.getElem_mem hlt
-      obtain ⟨hdenD, _, _, hdenNm, _⟩ := forall₂_getElem? hv.maskedExact (List.getElem?_eq_getElem hlt) hi
+      obtain ⟨hdenD, _, _, hdenNm, _⟩ := List.Forall₂.getElem? hv.maskedExact (List.getElem?_eq_getElem hlt) hi
       obtain ⟨r0, hfind, hreq⟩ := hmaskedFind m hm
       have hfindR : Model.findRow kFl.toK.entries r.name = some r :=
         findRow_of_mem_nodup hndAll hr
@@ -1961,7 +1954,7 @@ theorem repViewsPrePublish_commit_close_core
         obtain ⟨i, hi⟩ := List.mem_iff_getElem?.mp hd
         have hlt : i < kFl.masked.length := hv.maskedExact.length_eq ▸ (List.getElem?_eq_some_iff.mp hi).1
         let m := kFl.masked[i]'hlt
-        obtain ⟨_, _, _, hdenNm, _⟩ := forall₂_getElem? hv.maskedExact hi (List.getElem?_eq_getElem hlt)
+        obtain ⟨_, _, _, hdenNm, _⟩ := List.Forall₂.getElem? hv.maskedExact hi (List.getElem?_eq_getElem hlt)
         rw [heq] at hdenNm
         have hnmEq := DenotesName.functional hdenNm (hrowNames h raw hrow ▸ hden.«name»)
         exact hmasked m (List.getElem_mem hlt) hnmEq
@@ -2064,7 +2057,7 @@ theorem repViewsPrePublish_commit_close_core
           have hreq : raw = d := (Option.some.inj hr2).symm; subst raw
           obtain ⟨i, hi⟩ := List.mem_iff_getElem?.mp hd
           have hlt : i < kFl.masked.length := hv.maskedExact.length_eq ▸ (List.getElem?_eq_some_iff.mp hi).1
-          obtain ⟨_, d', hrow', _⟩ := forall₂_getElem? hv.maskedExact hi (List.getElem?_eq_getElem hlt)
+          obtain ⟨_, d', hrow', _⟩ := List.Forall₂.getElem? hv.maskedExact hi (List.getElem?_eq_getElem hlt)
           obtain ⟨r0, _, hden0⟩ := hv.effectiveBackward d.«name» d' hrow'
           have hd'Nm : d'.«name» = d.«name» := hrowNames d.«name» d' hrow'
           exact ⟨d', hrow', r0, hden0, DenotesName.functional (hd'Nm ▸ hden0.«name») ((hden.«name»).mono hExtB)⟩
@@ -2085,7 +2078,7 @@ theorem repViewsPrePublish_commit_close_core
         obtain ⟨i, hi⟩ := List.mem_iff_getElem?.mp hd0
         have hlt : i < kFl.masked.length := hv.maskedExact.length_eq ▸ (List.getElem?_eq_some_iff.mp hi).1
         let m := kFl.masked[i]'hlt
-        obtain ⟨_, _, _, hdenNm, _⟩ := forall₂_getElem? hv.maskedExact hi (List.getElem?_eq_getElem hlt)
+        obtain ⟨_, _, _, hdenNm, _⟩ := List.Forall₂.getElem? hv.maskedExact hi (List.getElem?_eq_getElem hlt)
         rw [heq] at hdenNm
         have hcnEq : m.actualName = cn := DenotesName.functional hdenNm (hden.mono hExtB)
         have hneOwn := hv.maskOwners m (List.getElem_mem hlt)
@@ -3159,7 +3152,7 @@ theorem commit_close_after_flush_core
     have hlt : i < kFl.masked.length :=
       closeViews.maskedExact.length_eq ▸ (List.getElem?_eq_some_iff.mp hi).1
     obtain ⟨_, d'', hrow'', _, _, _, hty⟩ :=
-      forall₂_getElem? closeViews.maskedExact hi (List.getElem?_eq_getElem hlt)
+      List.Forall₂.getElem? closeViews.maskedExact hi (List.getElem?_eq_getElem hlt)
     rw [hrow''] at hrow
     cases Option.some.inj hrow
     exact hty
@@ -3177,7 +3170,7 @@ theorem commit_close_after_flush_core
     refine unmaskedRows_same_dom hndPds (fun d hd => ?_)
     obtain ⟨i, hi⟩ := List.mem_iff_getElem?.mp hd
     have hlt : i < kFl.masked.length := closeViews.maskedExact.length_eq ▸ (List.getElem?_eq_some_iff.mp hi).1
-    obtain ⟨_, d', hrow, _⟩ := forall₂_getElem? closeViews.maskedExact hi (List.getElem?_eq_getElem hlt)
+    obtain ⟨_, d', hrow, _⟩ := List.Forall₂.getElem? closeViews.maskedExact hi (List.getElem?_eq_getElem hlt)
     exact ⟨d', hrow⟩
   -- Step B: `env.Environment.commit_transaction`
   have hctSrc : env.Environment.commit_transaction s2_0.env = .ok e5 :=
@@ -5490,7 +5483,7 @@ theorem installedRows_from_owned_matches
     obtain ⟨j, hj⟩ := List.mem_iff_getElem?.mp hd
     have hltD : j < rows.declarations.val.length :=
       hdispForall.length_eq.symm ▸ (List.getElem?_eq_some_iff.mp hj).1
-    have hcd := forall₂_getElem? hdispForall (List.getElem?_eq_getElem hltD) hj
+    have hcd := List.Forall₂.getElem? hdispForall (List.getElem?_eq_getElem hltD) hj
     obtain ⟨od, hod, hgetD⟩ := committed_display_name_lookup hcd
     cases od with
     | none =>
@@ -5522,7 +5515,7 @@ theorem installedRows_from_owned_matches
     rw [List.getElem?_eq_getElem hltD] at hget
     have hltW : i.val < ((k.entries.filter (·.owner == some M.index)).flatMap (·.wireRows)).length :=
       hdeclsDen.length_eq ▸ hltD
-    have hdn := forall₂_getElem? hdeclsDen (List.getElem?_eq_getElem hltD) (List.getElem?_eq_getElem hltW)
+    have hdn := List.Forall₂.getElem? hdeclsDen (List.getElem?_eq_getElem hltD) (List.getElem?_eq_getElem hltW)
     rw [hrowNamesAt, List.getElem?_eq_getElem hltW, Option.map_some] at hnm
     cases Option.some.inj hnm
     exact ⟨rows.declarations.val[i.val]'hltD, hget, hdn⟩
@@ -5532,7 +5525,7 @@ theorem installedRows_from_owned_matches
     have hltD := (List.getElem?_eq_some_iff.mp hsome).1
     have hltW : i.val < ((k.entries.filter (·.owner == some M.index)).flatMap (·.wireRows)).length :=
       hdeclsDen.length_eq ▸ hltD
-    have hdn := forall₂_getElem? hdeclsDen hsome (List.getElem?_eq_getElem hltW)
+    have hdn := List.Forall₂.getElem? hdeclsDen hsome (List.getElem?_eq_getElem hltW)
     refine ⟨_, ?_, hdn, hdeclBnd h (List.mem_of_getElem? hsome)⟩
     rw [hrowNamesAt, List.getElem?_eq_getElem hltW]; rfl
   · -- name lookup bound
@@ -5578,7 +5571,7 @@ theorem installedRows_from_owned_matches
     rw [hru, List.getElem?_eq_getElem hrD] at hget
     let h := rows.declarations.val[r]'hrD
     let d := displays.val[r]'(hLen2 ▸ hrD)
-    have hcd := forall₂_getElem? hdispForall (List.getElem?_eq_getElem hrD)
+    have hcd := List.Forall₂.getElem? hdispForall (List.getElem?_eq_getElem hrD)
       (List.getElem?_eq_getElem (hLen2 ▸ hrD))
     obtain ⟨od, hod, hgetD⟩ := committed_display_name_lookup hcd
     refine ⟨h, d, hget, ?_, ?_, od, hod, hgetD⟩
@@ -7413,7 +7406,7 @@ private theorem no_fixed_copy_at_publication
     (p := fun (e : Model.MEntry) => e.rows.any (fun row => row.name == copiedName)) found
   obtain ⟨row, inEntry, sameName⟩ := List.any_eq_true.mp hasRow
   have inPayload := List.mem_flatMap.mpr ⟨entry, member, (entry.wireRows_mem_iff row).mpr inEntry⟩
-  obtain ⟨key, keyMem, denotes⟩ := Model.forall₂_mem_right hdeclsDen inPayload
+  obtain ⟨key, keyMem, denotes⟩ := List.Forall₂.mem_right hdeclsDen _ inPayload
   have rowName : row.name = copiedName := by simpa using sameName
   have sameKey := DenotesName.inj keys (rowName ▸ denotes) (copied.mono hExt1)
   exact distinctive (noFixedRelocation actual disp nm (sameKey ▸ keyMem) hco named fixed)

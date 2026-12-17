@@ -6799,17 +6799,29 @@ private theorem replaceQueueAt_noPriv_and_mentions
       (hq _ (List.mem_cons_self ..)) hreg (fun cs hcs => hq cs (List.mem_cons_of_mem _ hcs))
     exact ih hreg1 hq1
 
-private theorem blockLayoutPos_reg_mentions_primary {P : Pred} {b : BlockDecl} {syn : BlockSyn b}
-    {rs : List Row} (hlay : BlockLayoutPos P.rows b syn rs) (a : Fin syn.registry.length) :
-    (∀ p ∈ (syn.registry[a]).key.abstractedParams, NoPrivDExpr p) ∧
-    ∃ p ∈ (syn.registry[a]).key.abstractedParams,
+private theorem replaceQueueAt_reg_mentions_primary {rows : List Row} {b : BlockDecl} {ps : List Name}
+    {containers : List (Name × ContainerAt SessionHead Name)}
+    {seeds outss : List (List (DExpr SessionHead))} {reg : Registry}
+    (hcat : ContainerCatalogueT rows (b.types.map (·.sig.name)) containers seeds)
+    (hseedsF : List.Forall₂ (fun i cs =>
+      List.Forall₂ (fun c d =>
+        (OpenTerm.toClosedDExpr c.sig.type.toOpen).bind (DExpr.peelPis b.params) = some d)
+        i.ctors cs) b.types seeds)
+    (hrq : ReplaceQueueAt (fun hd => match hd with
+      | .name n => (containers.find? (·.1 == n)).map Prod.snd
+      | .priv _ => none)
+      ((b.types.map (·.sig.name)).map SessionHead.name) SessionHead.priv sessionLitSupport
+      b.params (ps.map RawUniv.param) List.nil seeds outss reg)
+    (a : Fin reg.length) :
+    (∀ p ∈ (reg[a]).key.abstractedParams, NoPrivDExpr p) ∧
+    ∃ p ∈ (reg[a]).key.abstractedParams,
       p.Mentions (· ∈ (b.types.map (·.sig.name)).map SessionHead.name) sessionLitSupport := by
-  have hcat := hlay.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-  have hseedsF := hlay.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-  have hrq := hlay.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-  have hcatNoPriv : ∀ hd ci, syn.containerFn hd = some ci → ∀ cs ∈ ci.siblingCtors, ∀ c ∈ cs, NoPrivDExpr c := by
+  let cFn : SessionHead → Option (ContainerAt SessionHead Name) := fun hd => match hd with
+    | .name n => (containers.find? (·.1 == n)).map Prod.snd
+    | .priv _ => none
+  have hcatNoPriv : ∀ (hd : SessionHead) ci, cFn hd = some ci → ∀ cs ∈ ci.siblingCtors, ∀ c ∈ cs, NoPrivDExpr c := by
     intro hd ci hci cs hcs c hc
-    obtain ⟨n, rfl, hmem⟩ := containerFn_mem_containers hci
+    obtain ⟨n, _, hmem⟩ := containerFn_mem_containers hci
     have hspec := hcat.2.2.1 (n, ci) hmem
     obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp hcs
     obtain ⟨_, hctJ, _, _, _, _, _, _, _, csS, _, _, _, _, _, _, hcsLen, hctRows⟩ :=
@@ -6817,7 +6829,7 @@ private theorem blockLayoutPos_reg_mentions_primary {P : Pred} {b : BlockDecl} {
     obtain ⟨k, hk, rfl⟩ := List.mem_iff_getElem.mp hc
     obtain ⟨rc, _, _, _, _, _, _, _, hrcDExpr⟩ := hctRows ⟨k, by dsimp only at hcsLen; omega⟩
     exact noPriv_of_toClosedDExpr_term hrcDExpr
-  have hseedsNoPriv : ∀ cs ∈ syn.seeds, ∀ c ∈ cs, NoPrivDExpr c := by
+  have hseedsNoPriv : ∀ cs ∈ seeds, ∀ c ∈ cs, NoPrivDExpr c := by
     intro cs hcs c hc
     obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp hcs
     have hlenS := hseedsF.length_eq
@@ -6833,7 +6845,17 @@ private theorem blockLayoutPos_reg_mentions_primary {P : Pred} {b : BlockDecl} {
       rw [hto, Option.bind_some] at hFk
       exact noPriv_peelPis b.params (noPriv_of_toClosedDExpr_term hto) hFk
   exact replaceQueueAt_noPriv_and_mentions hcatNoPriv hrq (fun _ h => nomatch h) hseedsNoPriv
-    (syn.registry[a]) (List.getElem_mem a.isLt)
+    (reg[a]) (List.getElem_mem a.isLt)
+
+private theorem blockLayoutPos_reg_mentions_primary {P : Pred} {b : BlockDecl} {syn : BlockSyn b}
+    {rs : List Row} (hlay : BlockLayoutPos P.rows b syn rs) (a : Fin syn.registry.length) :
+    (∀ p ∈ (syn.registry[a]).key.abstractedParams, NoPrivDExpr p) ∧
+    ∃ p ∈ (syn.registry[a]).key.abstractedParams,
+      p.Mentions (· ∈ (b.types.map (·.sig.name)).map SessionHead.name) sessionLitSupport :=
+  replaceQueueAt_reg_mentions_primary
+    hlay.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+    hlay.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+    hlay.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 a
 
 /-! #### Primary-constructor `DExprUnif` propagation for all `.priv` heads in `inst`'s primary fields -/
 
@@ -9383,6 +9405,26 @@ theorem entry_absParams_noPriv {P : Pred} {b : BlockDecl} {syn : BlockSyn b} {rs
     ∀ p ∈ (syn.registry[a]).key.abstractedParams,
       ¬ p.Mentions (fun hd => ∃ a, hd = .priv a) (fun _ _ => False) :=
   (blockLayoutPos_reg_mentions_primary hlay a).1
+
+/-- Registry key parameters produced by `ReplaceQueueAt` over a container catalogue and peeled
+constructor seeds mention no private head. -/
+theorem replaceQueueAt_entry_absParams_noPriv {rows : List Row} {b : BlockDecl} {ps : List Name}
+    {containers : List (Name × ContainerAt SessionHead Name)}
+    {seeds outss : List (List (DExpr SessionHead))} {reg : Registry}
+    (hcat : ContainerCatalogueT rows (b.types.map (·.sig.name)) containers seeds)
+    (hseedsF : List.Forall₂ (fun i cs =>
+      List.Forall₂ (fun c d =>
+        (OpenTerm.toClosedDExpr c.sig.type.toOpen).bind (DExpr.peelPis b.params) = some d)
+        i.ctors cs) b.types seeds)
+    (hrq : ReplaceQueueAt (fun hd => match hd with
+      | .name n => (containers.find? (·.1 == n)).map Prod.snd
+      | .priv _ => none)
+      ((b.types.map (·.sig.name)).map SessionHead.name) SessionHead.priv sessionLitSupport
+      b.params (ps.map RawUniv.param) List.nil seeds outss reg)
+    (a : Fin reg.length) :
+    ∀ p ∈ (reg[a]).key.abstractedParams,
+      ¬ p.Mentions (fun hd => ∃ a, hd = .priv a) (fun _ _ => False) :=
+  (replaceQueueAt_reg_mentions_primary hcat hseedsF hrq a).1
 
 /-- The installing step's walk at the written position of an ordinary field exits ordinarily. -/
 theorem installed_wr_exit_ord {P : Pred} {b : BlockDecl} {syn : BlockSyn b} (bev : BlockEv P b syn)

@@ -2,6 +2,7 @@ module
 
 public import Model.Inductive.FieldExchange
 public import Model.Inductive.Hosts
+public import SessionTheory.ListLemmas
 
 /-!
 # Exported facts about a block's rows (milestone 1c §1.2)
@@ -18,15 +19,6 @@ exported `BlockRows` lemmas (`fresh`, `reservedOK`, `kinds`, `not_quotient`, `pr
 namespace Model
 
 /-! ### List helpers -/
-
-theorem forall₂_mem_right {α β : Type _} {R : α → β → Prop} :
-    ∀ {l₁ : List α} {l₂ : List β}, List.Forall₂ R l₁ l₂ → ∀ {y : β}, y ∈ l₂ → ∃ x ∈ l₁, R x y
-  | _, _, .nil, _, hy => by cases hy
-  | _, _, .cons hxy hrest, _, hy => by
-    rcases List.mem_cons.mp hy with rfl | hy
-    · exact ⟨_, by simp, hxy⟩
-    · obtain ⟨x, hx, h⟩ := forall₂_mem_right hrest hy
-      exact ⟨x, List.mem_cons_of_mem _ hx, h⟩
 
 theorem forall₂_mem_left {α β : Type _} {R : α → β → Prop} :
     ∀ {l₁ : List α} {l₂ : List β}, List.Forall₂ R l₁ l₂ → ∀ {x : α}, x ∈ l₁ → ∃ y ∈ l₂, R x y
@@ -104,7 +96,7 @@ theorem cases (h : BlockShape b rs nst) {r : Row} (hr : r ∈ rs) :
       ∃ p i m mi rules kk T, r.kind = .recursor p i m mi rules kk T) := by
   rcases mem_take_drop_split b.types.length (totalCtorsT b) hr with h1 | h2 | h3
   · exact Or.inl (h.mem_take h1)
-  · obtain ⟨⟨t, c⟩, hic, hsig, hk⟩ := forall₂_mem_right h.ctors h2
+  · obtain ⟨⟨t, c⟩, hic, hsig, hk⟩ := List.Forall₂.mem_right h.ctors _ h2
     simp only [List.mem_flatMap, List.mem_map, Prod.mk.injEq] at hic
     obtain ⟨t', ht', c', hc', rfl, rfl⟩ := hic
     exact Or.inr (Or.inl ⟨t', ht', c', hc', hsig, hk⟩)

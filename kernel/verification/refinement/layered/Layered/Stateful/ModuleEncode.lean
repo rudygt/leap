@@ -1,5 +1,6 @@
 import Layered.Stateful.Module
 import Layered.Check.ModulePayloadWrites
+import SessionTheory.ListLemmas
 
 section ModuleEncodeSection
 set_option autoImplicit false
@@ -90,32 +91,6 @@ private theorem forall₂_flatMap {α β γ δ : Type} {S : γ → δ → Prop}
   induction h with
   | nil => exact .nil
   | cons hd _ ih => exact forall₂_append hd ih
-
-private theorem forall₂_getElem?_left {α β : Type} {R : α → β → Prop} {xs : List α} {ys : List β}
-    (h : List.Forall₂ R xs ys) {i : Nat} {x : α} (hx : xs[i]? = some x) :
-    ∃ y, ys[i]? = some y ∧ R x y := by
-  induction h generalizing i with
-  | nil => simp at hx
-  | cons hd _ ih =>
-    cases i with
-    | zero =>
-      simp only [List.getElem?_cons_zero, Option.some.injEq] at hx ⊢
-      exact ⟨_, rfl, hx ▸ hd⟩
-    | succ i =>
-      exact ih hx
-
-private theorem forall₂_getElem?_right {α β : Type} {R : α → β → Prop} {xs : List α} {ys : List β}
-    (h : List.Forall₂ R xs ys) {i : Nat} {y : β} (hy : ys[i]? = some y) :
-    ∃ x, xs[i]? = some x ∧ R x y := by
-  induction h generalizing i with
-  | nil => simp at hy
-  | cons hd _ ih =>
-    cases i with
-    | zero =>
-      simp only [List.getElem?_cons_zero, Option.some.injEq] at hy ⊢
-      exact ⟨_, rfl, hy ▸ hd⟩
-    | succ i =>
-      exact ih hy
 
 private theorem eq_of_nodup_map {α β : Type} {f : α → β} {L : List α}
     (hnd : (L.map f).Nodup) {a b : α} (ha : a ∈ L) (hb : b ∈ L) (hf : f a = f b) : a = b := by
@@ -1654,7 +1629,7 @@ theorem write_block_encodes {s : parse.Input} {k : Model.KM} {g : RepGhost} {ctr
   have hNoCopy : ∀ r ∈ e.rows, ∀ fn ∈ Model.fixedNames, ¬ Model.IsCopyOf fn r.name := by
     intro r hr fn hfn hcopy
     have hrWire : r ∈ e.wireRows := (e.wireRows_mem_iff r).mpr hr
-    obtain ⟨h, hhMem, hdenH⟩ := Model.forall₂_mem_right hNamesForall hrWire
+    obtain ⟨h, hhMem, hdenH⟩ := List.Forall₂.mem_right hNamesForall _ hrWire
     obtain ⟨row, display, hget, hdispCall, hreloc⟩ := memberWrites_mem_check_relocation hMembers hhMem
     have hgrow : g.rows h = some row :=
       (env_get_rows henc.repInput.packed.envRows h row).mp hget
@@ -1830,7 +1805,7 @@ private theorem resolve_name_final
   obtain ⟨_, _, hslot, hget₂⟩ := encoder_name_self_only henc₁ hcall
   have hgetF : finalEnc.rows.names.val[ref.index.val]? = some h :=
     EncoderDeclarationExactProof.prefixGetElem?_some hpreN hget₂
-  obtain ⟨nm, hdecGet, hden⟩ := forall₂_getElem?_left hfinalNames hgetF
+  obtain ⟨nm, hdecGet, hden⟩ := List.Forall₂.getElem?_left hfinalNames hgetF
   refine ⟨nm, ?_, hden⟩
   unfold Model.lookupSelf
   have hsl : ((wireRow ref).slot == Model.selfSlot) = true :=
@@ -1852,7 +1827,7 @@ private theorem resolve_level_final
   obtain ⟨_, _, hslot, hget₂⟩ := encoder_level_self_only henc₁ hcall
   have hgetF : finalEnc.rows.levels.val[ref.index.val]? = some h :=
     EncoderDeclarationExactProof.prefixGetElem?_some hpreL hget₂
-  obtain ⟨u, hdecGet, hden⟩ := forall₂_getElem?_left hfinalLevels hgetF
+  obtain ⟨u, hdecGet, hden⟩ := List.Forall₂.getElem?_left hfinalLevels hgetF
   refine ⟨u, ?_, hden⟩
   unfold Model.lookupSelf
   have hsl : ((wireRow ref).slot == Model.selfSlot) = true :=
@@ -1889,10 +1864,10 @@ private theorem resolve_term_final
   rw [hEqDT] at hForall₂
   have hst₂List : dT.toList[ref.index.val]? = some st₂ := by
     rw [← array_getElem?_eq_toList]; exact hst₂Get
-  obtain ⟨h', hh'₂, hdenH'₂⟩ := forall₂_getElem?_right hForall₂ hst₂List
+  obtain ⟨h', hh'₂, hdenH'₂⟩ := List.Forall₂.getElem?_right hForall₂ hst₂List
   have hh'F : finalEnc.rows.terms.val[ref.index.val]? = some h' :=
     EncoderDeclarationExactProof.prefixGetElem?_some hpreT hh'₂
-  obtain ⟨stF, hstFList, hdenH'F⟩ := forall₂_getElem?_left hfinalTerms hh'F
+  obtain ⟨stF, hstFList, hdenH'F⟩ := List.Forall₂.getElem?_left hfinalTerms hh'F
   rw [hin₂, hin₁] at hdenH hdenH'₂
   have hInstEq : stF.inst ownFn depsFinal = st₂.inst ownFn deps₂ :=
     DenotesTerm.functional hdenH'F hdenH'₂
@@ -3514,7 +3489,7 @@ private theorem write_block_decode_full
       rcases hshape with h1 | ⟨r0, hr0, hsh⟩
       · exact absurd (hlenEq.trans h1) hlen1
       · have hden0 : DenotesName s key r0.name := by
-          obtain ⟨y, hy, hR⟩ := forall₂_getElem?_left he.2.2 hkey0
+          obtain ⟨y, hy, hR⟩ := List.Forall₂.getElem?_left he.2.2 hkey0
           have hEq : y = r0 := Option.some.inj (hy.symm.trans hr0)
           exact hEq ▸ hR
         have hgrowKey : g.rows key = some row :=
@@ -3976,11 +3951,11 @@ theorem artifact_encode_sim_strong {H : Type} {inst : parse.artifact.SectionHash
   have hImpsInstalled : ∀ imp ∈ M.imports,
       ∃ mArt, k.artifactOf imp.1 = some mArt ∧ mArt.hash = imp.2 ∧ mArt.toolchain = M.toolchain := by
     intro imp himp
-    obtain ⟨_, _, _, mArt, _, _, hmArt, _, _, hmHash, _, hmTc⟩ := Model.forall₂_mem_right himps.2 himp
+    obtain ⟨_, _, _, mArt, _, _, hmArt, _, _, hmHash, _, hmTc⟩ := List.Forall₂.mem_right himps.2 _ himp
     exact ⟨mArt, hmArt, hmHash, hmTc⟩
   have hOwnDen : ∀ i h, rows.declarations.val[i]? = some h → DenotesName s h (ownFn i) := by
     intro i h hi
-    obtain ⟨r, hr, hden⟩ := forall₂_getElem?_left hOwnForall hi
+    obtain ⟨r, hr, hden⟩ := List.Forall₂.getElem?_left hOwnForall hi
     simp only [ownFn, hr, Option.map_some, Option.getD_some]
     exact hden
   have hInitOK : EncoderStateOK initial k M g ctr rows.declarations.val ownFn (fun _ _ => .anonymous) :=
@@ -4172,7 +4147,7 @@ theorem artifact_encode_sim_strong {H : Type} {inst : parse.artifact.SectionHash
       exact hFinalOK.importedNodup
     · intro p hp
       obtain ⟨slot, hslot⟩ := List.mem_iff_getElem?.mp hp
-      obtain ⟨art, hart, hstr, hdg⟩ := forall₂_getElem?_right hSparseMatch hslot
+      obtain ⟨art, hart, hstr, hdg⟩ := List.Forall₂.getElem?_right hSparseMatch hslot
       obtain ⟨idx32, mArt, hclos, _, hmArt, hstr', hdg', _, _⟩ := hFinalOK.importedValid slot art hart
       have hnmEq : mArt.name = p.1 := Option.some.inj (hstr'.symm.trans hstr)
       have hdgEq : mArt.hash = p.2 := hdg'.symm.trans hdg
@@ -4204,7 +4179,7 @@ theorem artifact_encode_sim_strong {H : Type} {inst : parse.artifact.SectionHash
       exact ⟨by rw [hRowCountEq, ← hOwnForall.length_eq]; exact hdr, rfl⟩
     | dep slot row =>
       obtain ⟨art, h0, idxU, hart, hidxVal, hdecl⟩ := hdr
-      obtain ⟨pair, hpair, hstrP, hdgP⟩ := forall₂_getElem?_left hSparseMatch hart
+      obtain ⟨pair, hpair, hstrP, hdgP⟩ := List.Forall₂.getElem?_left hSparseMatch hart
       obtain ⟨idx32, mArt, _, hlookArt, hmArt, hstrM, _, _, hdepDen⟩ := hFinalOK.importedValid slot art hart
       have hnmEq : mArt.name = pair.1 := Option.some.inj (hstrM.symm.trans hstrP)
       have hbyNm : k.artifactByName pair.1 = some (UInt32.ofNat idx32.val, mArt) := by

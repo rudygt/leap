@@ -2,6 +2,7 @@ module
 
 public import Model.Inductive.ZeroGraph
 public import Model.Inductive.CtorValidProof
+public import SessionTheory.ListLemmas
 
 /-!
 # The rank of the zero graph (milestone 1c §5, `zero-graph.md` §§3–7)
@@ -496,7 +497,7 @@ theorem specOrigin_no_priv
     · cases h1
     · rcases List.mem_append.mp hy with hp | hr
       · exact hps y hp j h1
-      · obtain ⟨x', hx', hrel⟩ := forall₂_mem_right hrest hr
+      · obtain ⟨x', hx', hrel⟩ := List.Forall₂.mem_right hrest _ hr
         have hlt : sizeOf y < sizeOf ((OpenTermH.const (SessionHead.name n) us).apps (ps ++ rest')) :=
           sizeOf_lt_apps_zr _ (List.mem_append_right _ hr)
         exact specOrigin_no_priv hps hθ hrel
@@ -1138,9 +1139,9 @@ theorem outss_ctor_spec {rows₀ : List Row} {b : BlockDecl} {syn : BlockSyn b} 
     obtain ⟨hjt, rfl⟩ := List.getElem?_eq_some_iff.mp ht
     obtain ⟨hct', rfl⟩ := List.getElem?_eq_some_iff.mp hct
     have hjs : j.val < syn.seeds.length := by rw [← hseedsF.length_eq]; exact hjt
-    have hF := forall₂_getElem hseedsF j.val hjt hjs
+    have hF := List.Forall₂.getElem hseedsF j.val hjt hjs
     have hcs : c.val < (syn.seeds[j.val]'hjs).length := by rw [← hF.length_eq]; exact hct'
-    have hseed := forall₂_getElem hF c.val hct' hcs
+    have hseed := List.Forall₂.getElem hF c.val hct' hcs
     obtain ⟨r, hr, hpeel⟩ := Option.bind_eq_some_iff.mp hseed
     refine ⟨r, _, by rw [← hroot]; exact hr, hpeel, ?_⟩
     have h2 : (syn.outss[j.val]?).bind (·[c.val]?) = (syn.seeds[j.val]?).bind (·[c.val]?) :=

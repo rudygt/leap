@@ -1,4 +1,5 @@
 import Layered.Check.BlockDecls
+import SessionTheory.ListLemmas
 import Layered.Check.Bind
 import Layered.Check.MetaStore
 
@@ -290,7 +291,7 @@ theorem mutual_definition_block_facts {inp out : parse.Input} {defs : alloc.vec.
     (h : declaration.Input.mutual_definition_block inp defs sf = Result.ok (.Ok (), out)) :
     DeclsClosed out.t out.env ∧ LiteralAdmission out := by
   obtain ⟨u, p, decls, hflags, hf, hmd⟩ := mutual_definition_block_calls h
-  have hmem : ∀ q ∈ decls.val, ∃ m ∈ defs.val, FromDef inp.env u p m q := fun q hq => forall₂_mem_in hf q hq
+  have hmem : ∀ q ∈ decls.val, ∃ m ∈ defs.val, FromDef inp.env u p m q := fun q hq => List.Forall₂.mem_right hf q hq
   have hfl : ∀ q ∈ decls.val, q.1.unsafe_ = true ∨ q.1.«partial» = true := by
     intro q hq
     obtain ⟨m, -, -, -, -, -, hu, hp, -⟩ := hmem q hq

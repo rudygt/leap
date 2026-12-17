@@ -1,6 +1,7 @@
 import Model.ProofParts
 import LeapRefinement.Fixpoint
 import Layered.Check.VerifierCalls
+import SessionTheory.ListLemmas
 import Layered.Stateful.Marks
 import Layered.Stateful.HostBridge
 import Layered.Check.QueryRead
@@ -1558,7 +1559,7 @@ private theorem queryRowNatSpelled {s : parse.Input} {rows : U32 → Option env.
     case Recursor.recursor =>
       obtain ⟨rule, mem, hasNat⟩ := kind
       have rules := kindDen.2.2.2.2.1
-      obtain ⟨rawRule, rawMember, ruleDen⟩ := HostBridge.forall₂_mem_right rules mem
+      obtain ⟨rawRule, rawMember, ruleDen⟩ := List.Forall₂.mem_right rules _ mem
       exact support (by
         simp only [declRoots, hk, List.mem_cons, List.mem_map]
         exact .inr ⟨rawRule, rawMember, rfl⟩) ruleDen.2.2 hasNat

@@ -1,5 +1,6 @@
 import Layered.Nbe.Physical.KeyEnvFrames
 import Layered.Nbe.Physical.Contracts
+import SessionTheory.ListLemmas
 
 /-!
 # Batch A2 Part 2: `union_vars`, `exact_vars`, `complete_env`, `prune_sparse`, `sparse_key`, `fast_key_env`
@@ -4015,14 +4016,6 @@ theorem fast_key_env_inline_spec {W G Δ} {en en' : nbe.Engine} {env1 : nbe.EnvI
 
 /-! ### 7. `prune_pushed_spec` and `fast_key_env_spec` -/
 
-private theorem forall₂_getElem {α β : Type} {R : α → β → Prop} :
-    ∀ {xs : List α} {ys : List β}, List.Forall₂ R xs ys →
-      ∀ (i : Nat) (hx : i < xs.length) (hy : i < ys.length), R (xs[i]'hx) (ys[i]'hy)
-  | [], [], .nil, _, hx, _ => by simp at hx
-  | _ :: _, _ :: _, .cons hab htl, 0, _, _ => hab
-  | _ :: _, _ :: _, .cons _ htl, i + 1, hx, hy =>
-    forall₂_getElem htl i (Nat.lt_of_succ_lt_succ hx) (Nat.lt_of_succ_lt_succ hy)
-
 private theorem pushArgs_substOpt (σ : CEnv) : ∀ (as_ : List CVal), (pushArgs σ as_).substOpt = σ.substOpt
   | [] => rfl
   | a :: as_ => by
@@ -4314,7 +4307,7 @@ private theorem collect_values_pushed_spec {W G Δ} {en : nbe.Engine} {base : nb
     let a := as_[as_.length - 1 - (maskIndices 64 m.val)[j]'hj]'(by omega)
     refine ⟨v, a, hget, ?_, ?_, huPushed v (List.getElem_mem hpIdx)⟩
     · rw [pushArgs_cell]; simp [show (maskIndices 64 m.val)[j]'hj < as_.length by omega, a]
-    · have := forall₂_getElem hargs (pushed.val.length - 1 - (maskIndices 64 m.val)[j]'hj) hpIdx (by omega)
+    · have := List.Forall₂.getElem hargs (pushed.val.length - 1 - (maskIndices 64 m.val)[j]'hj) hpIdx (by omega)
       simpa [v, a, hlenEq] using this
   · rw [ite_eq_right_of_eq_false _ _ (eq_false hk64)] at h
     have hkLt64 : pushed.val.length < 64 := by have : ¬ (64 ≤ pushed.val.length) := hk64; omega
@@ -4451,7 +4444,7 @@ private theorem collect_values_pushed_spec {W G Δ} {en : nbe.Engine} {base : nb
             · rw [hout2Val, List.getElem?_append_left (by rw [List.length_take, hlen1]; omega),
                 List.getElem?_take_of_lt hjLow, hget1]
             · rw [hidxEq, pushArgs_cell]; simp [show (maskIndices 64 low.val)[j]'hjLow' < as_.length by omega, a]
-            · have := forall₂_getElem hargs (pushed.val.length - 1 - (maskIndices 64 low.val)[j]'hjLow') hpIdx (by omega)
+            · have := List.Forall₂.getElem hargs (pushed.val.length - 1 - (maskIndices 64 low.val)[j]'hjLow') hpIdx (by omega)
               simpa [v, a, hlenEq] using this
           · have hjHigh : j - cnt1.val < (maskIndices 64 high.val).length := by omega
             have hidxEq : (maskIndices 64 m.val)[j]'hj = (maskIndices 64 high.val)[j - cnt1.val]'hjHigh + pushed.val.length := by
@@ -4491,7 +4484,7 @@ private theorem collect_values_pushed_spec {W G Δ} {en : nbe.Engine} {base : nb
       let a := as_[as_.length - 1 - (maskIndices 64 low.val)[j]'hjLow]'(by omega)
       refine ⟨v, a, hget1, ?_, ?_, huPushed v (List.getElem_mem hpIdx)⟩
       · rw [hidxEq, pushArgs_cell]; simp [show (maskIndices 64 low.val)[j]'hjLow < as_.length by omega, a]
-      · have := forall₂_getElem hargs (pushed.val.length - 1 - (maskIndices 64 low.val)[j]'hjLow) hpIdx (by omega)
+      · have := List.Forall₂.getElem hargs (pushed.val.length - 1 - (maskIndices 64 low.val)[j]'hjLow) hpIdx (by omega)
         simpa [v, a, hlenEq] using this
 
 private theorem trailingZeros_two_pow : ∀ (w k : Nat), k < w → StdModel.trailingZeros w (2 ^ k) = k
@@ -4577,7 +4570,7 @@ theorem prune_pushed_spec {W G Δ} {en en' : nbe.Engine} {base : nbe.EnvId}
       have hcellP : ∃ a, (pushArgs σ as_).cell idx0 = some a ∧ ReadsVal (EngineRd en) v a := by
         refine ⟨as_[as_.length - 1 - idx0]'(by omega), ?_, ?_⟩
         · rw [pushArgs_cell]; simp [show idx0 < as_.length by omega]
-        · have h2 := forall₂_getElem hargs (pushed.val.length - 1 - idx0) hpIdx (by omega)
+        · have h2 := List.Forall₂.getElem hargs (pushed.val.length - 1 - idx0) hpIdx (by omega)
           rw [← hvEq]; simpa [hlenEq] using h2
       have hvUs : UsableBy o (G.handles.val v) := huPushed v (hvEq ▸ List.getElem_mem hpIdx)
       obtain ⟨G', σ', _, hp', hrep', _, _, _, _, _, hsub', hres', hag', hu'⟩ :=

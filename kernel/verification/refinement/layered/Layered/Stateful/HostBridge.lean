@@ -4,6 +4,7 @@ import Layered.Check.DeclDerivesCert
 import Layered.Check.TermLevelsIn
 import Layered.Check.FootprintClosure
 import Layered.Check.WorkerJobSound
+import SessionTheory.ListLemmas
 
 /-!
 # Shared Physical-to-Model Host Bridge (`Layered/Stateful/HostBridge.lean`)
@@ -1341,15 +1342,6 @@ private theorem lv_eq' {lv : U32 → Option level_ast.Univ} {e : U32} {a b : lev
     (h : lv e = some a) (h' : lv e = some b) : a = b :=
   Option.some.inj (h.symm.trans h')
 
-theorem forall₂_mem_right {α β : Type} {R : α → β → Prop} :
-    ∀ {l1 : List α} {l2 : List β}, List.Forall₂ R l1 l2 → ∀ {b}, b ∈ l2 → ∃ a ∈ l1, R a b
-  | _, _, .nil, _, h => absurd h List.not_mem_nil
-  | _, _, .cons hab hrest, b, h => by
-    rcases List.mem_cons.mp h with rfl | h
-    · exact ⟨_, List.mem_cons_self .., hab⟩
-    · obtain ⟨a, ha, hr⟩ := forall₂_mem_right hrest h
-      exact ⟨a, List.mem_cons_of_mem _ ha, hr⟩
-
 /-- A physical level using only `psH` decodes to a model level whose parameters are in `psN`. -/
 theorem physLevel_paramsIn {W : Layered.Nbe.World} {decodeName : U32 → Option Model.Name}
     {psH : List U32} {psN : List Model.Name}
@@ -1406,7 +1398,7 @@ theorem physTermTree_levelsIn {W : Layered.Nbe.World} {decodeName : U32 → Opti
     | const h' hus =>
       cases nd_eq h h'
       intro l hl
-      obtain ⟨x, hx, hxl⟩ := forall₂_mem_right hls hl
+      obtain ⟨x, hx, hxl⟩ := List.Forall₂.mem_right hls _ hl
       exact physLevel_paramsIn hps hxl (hus x hx)
     | _ => exact absurd (nd_eq h ‹_›) (by simp)
   | app h _ _ ihf iha =>
@@ -1435,14 +1427,6 @@ theorem physTermTree_levelsIn {W : Layered.Nbe.World} {decodeName : U32 → Opti
     | proj h' hs => cases nd_eq h h'; exact ihs hs
     | _ => exact absurd (nd_eq h ‹_›) (by simp)
 
-
-theorem forall₂_getElem {α β : Type} {R : α → β → Prop} :
-    ∀ {l1 : List α} {l2 : List β}, List.Forall₂ R l1 l2 →
-      ∀ (i : Nat) (h1 : i < l1.length) (h2 : i < l2.length), R l1[i] l2[i]
-  | _, _, .nil, _, h1, _ => absurd h1 (by simp)
-  | _, _, .cons hab _, 0, _, _ => hab
-  | _, _, .cons _ hrest, i + 1, h1, h2 =>
-    forall₂_getElem hrest i (by simpa using h1) (by simpa using h2)
 
 /-! #### Level count casts -/
 
@@ -1505,7 +1489,7 @@ theorem physLevel_ulevel_denotes {srcLevels : Nat → Option level_ast.Univ}
     | param h' hi =>
       rename_i i
       cases lvl_eq_of h h'
-      have hget := forall₂_getElem hps i.val i.isLt (hps.length_eq ▸ i.isLt)
+      have hget := List.Forall₂.getElem hps i.val i.isLt (hps.length_eq ▸ i.isLt)
       have hnm := Option.some.inj (hdec.symm.trans (hi ▸ hget))
       rw [hnm]
       exact ulv_param hps.length_eq i
@@ -1541,7 +1525,7 @@ theorem raw_of_physLevel {srcLevels : Nat → Option level_ast.Univ}
   | param h hdec =>
     obtain ⟨i, hi, hnm⟩ := List.getElem_of_mem (show _ ∈ psN from hu)
     have hiH : i < psH.length := hps.length_eq ▸ hi
-    have hget := forall₂_getElem hps i hiH hi
+    have hget := List.Forall₂.getElem hps i hiH hi
     rw [hnm] at hget
     exact ⟨.param ⟨i, hiH⟩, .param h (hinj _ _ _ hget hdec)⟩
 
@@ -2770,7 +2754,7 @@ theorem lvlDenotes_of_model {decodeName : U32 → Option Model.Name}
   apply h
   intro i
   have hi : i.val < psH.length := by have := i.isLt; have := hps.length_eq; omega
-  have hget := forall₂_getElem hps i.val hi i.isLt
+  have hget := List.Forall₂.getElem hps i.val hi i.isLt
   calc ψ psN[i] = φ psH[i.val] := (hψ _ _ hget).symm
     _ = ν ⟨i.val, hi⟩ := hφ ⟨i.val, hi⟩
     _ = ν (Fin.cast hps.length_eq.symm i) := rfl
@@ -3028,7 +3012,7 @@ theorem rowReadsT_to_rowReadsAsC {P : Model.Pred} {ν : Model.Renaming} {W : Lay
       ⟨hctL, fun j hj => ?_⟩, hrecc, hfx, hlvl, ⟨ur, hEq.trans hrow.params.length_eq.symm, hur,
         level_pred_cast2 hEq hrow.params.length_eq.symm _ _ (LvlDenotes d.params ur) hLv⟩⟩
     have hjN : j < ctorsN.length := hctors.length_eq ▸ hj
-    have hget := forall₂_getElem hctors j hj hjN
+    have hget := List.Forall₂.getElem hctors j hj hjN
     have hC : ∃ r' ∈ C, r'.name = ctorsN[j] := hClosed r hrC _
       (List.mem_append_right _ (by rw [hrk]; exact List.mem_append_left _ (List.getElem_mem _)))
     obtain ⟨hres', hco'⟩ := predBindingTable_ref (P := P) (ν := ν) (g := g)

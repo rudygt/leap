@@ -1,6 +1,7 @@
 module
 
 public import Model.Module.Section
+public import Model.Inductive.Exports
 
 /-!
 # Module-layer transition system (`KM.Step`) and invariant (`KM.Inv`) (milestone 6a §2.3)
@@ -993,12 +994,10 @@ theorem KM.nativeNameOf_inj {k : KM} (hnd : (k.natives.map Prod.snd).Nodup) {i j
   exact hpi.symm.trans hqj
 
 theorem forall₂_exists_left {α β : Type} {R : α → β → Prop} :
-    ∀ {l₁ : List α} {l₂ : List β}, List.Forall₂ R l₁ l₂ → ∀ a ∈ l₁, ∃ b, R a b
-  | _, _, .nil, _, ha => by cases ha
-  | _, _, .cons hab hrest, a, ha => by
-    rcases List.mem_cons.mp ha with rfl | ha
-    · exact ⟨_, hab⟩
-    · exact forall₂_exists_left hrest a ha
+    ∀ {l₁ : List α} {l₂ : List β}, List.Forall₂ R l₁ l₂ → ∀ a ∈ l₁, ∃ b, R a b := by
+  intro l₁ l₂ h a ha
+  obtain ⟨b, _, hR⟩ := forall₂_mem_left h ha
+  exact ⟨b, hR⟩
 
 theorem getElem?_append_cases {α : Type} {L N : List α} {i : Nat} {y : α}
     (h : (L ++ N)[i]? = some y) :

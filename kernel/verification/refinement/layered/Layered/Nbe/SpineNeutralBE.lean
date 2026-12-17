@@ -1,4 +1,5 @@
 import Layered.Nbe.AllocationBE
+import SessionTheory.ListLemmas
 
 /-!
 # Flat-Spine Neutral Application, Projection, and View Helpers (`SpineNeutralBE`)
@@ -143,16 +144,6 @@ theorem slice_v_eq_true {s1 s2 : Slice nbe.V}
   · simp at h
 
 /-! ### 2. Slice / Vec Range & Extension Helpers -/
-
-private theorem forall₂_getElem {α β : Type} {r : α → β → Prop} {xs : List α} {ys : List β}
-    (h : List.Forall₂ r xs ys) (i : Nat) (hi1 : i < xs.length) (hi2 : i < ys.length) :
-    r (xs[i]'hi1) (ys[i]'hi2) := by
-  induction h generalizing i with
-  | nil => cases hi1
-  | cons hab htl ih =>
-    cases i with
-    | zero => exact hab
-    | succ i => exact ih i (by simpa using hi1) (by simpa using hi2)
 
 theorem vec_index_range_spec {α : Type} {v : alloc.vec.Vec α} {a b : Usize} {sl : Slice α}
     (h : alloc.vec.Vec.index (core.slice.index.SliceIndexRangeUsizeSlice α) v
@@ -532,7 +523,7 @@ private theorem neutral_apply_hit_reads {e : nbe.Engine} {head : nbe.Head} {pref
                       rw [List.getElem_append_right (by omega)]
                       congr 1; omega
                     rw [hcodeEq, hvalEq]
-                    exact forall₂_getElem hextra (k - plen.val) hkEx (by omega)
+                    exact List.Forall₂.getElem hextra (k - plen.val) hkEx (by omega)
     | _ =>
       rw [hval] at hcall
       simp at hcall
@@ -638,7 +629,7 @@ private theorem neutral_apply_head_hit_reads {e : nbe.Engine}
               · intro k hk
                 rw [hstoredGet k (by omega), hstoredEq, List.getElem?_eq_getElem hk]
               · intro k hk
-                exact forall₂_getElem hextra k hk (by omega)
+                exact List.Forall₂.getElem hextra k hk (by omega)
             · simp only [hlenEq, ↓reduceIte] at hcall
               cases Result.ok_injective hcall
     | _ =>
@@ -813,7 +804,7 @@ private theorem neutral_apply_head_vacant_nonempty {e e' : nbe.Engine} {head : n
       simp only [Nat.add_sub_cancel_left]
       exact List.getElem?_eq_getElem hk
     · intro k hk
-      exact (forall₂_getElem hextra k hk (by omega)).mono hext
+      exact (List.Forall₂.getElem hextra k hk (by omega)).mono hext
   have hspHandlesNew : SpineHandles (EngineRd { e with s := { e.s with vals := e1.s.vals, spines := spines1, spine_args := sa1, neus := ni1 } })
       spId extra.val := by
     refine ⟨⟨startId, totId⟩, hspGetNew, htotIdVal.symm, fun k hk => ?_⟩
@@ -1059,7 +1050,7 @@ private theorem neutral_apply_slice_vacant_pos {e e' : nbe.Engine} {head : nbe.H
           have hcodeEq : extraCodes[k - base.length]'(by omega) = extraCodes[k - bvs.length]'(by omega) := by
             congr 1; omega
           rw [hcodeEq]
-          exact (forall₂_getElem hextra (k - bvs.length) hkEx (by omega)).mono hext
+          exact (List.Forall₂.getElem hextra (k - bvs.length) hkEx (by omega)).mono hext
   exact ⟨hext, { hcl with
     neus := hni1Ready
     valsBound := bound
@@ -1160,7 +1151,7 @@ private theorem neutral_apply_slice_vacant_plen0 {e e' : nbe.Engine} {head : nbe
       simp only [Nat.add_sub_cancel_left]
       exact List.getElem?_eq_getElem hk
     · intro k hk
-      exact (forall₂_getElem hextra k hk (by omega)).mono hext
+      exact (List.Forall₂.getElem hextra k hk (by omega)).mono hext
   exact ⟨hext, { hcl with
     neus := hni1Ready
     valsBound := bound

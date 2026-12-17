@@ -1,4 +1,5 @@
 import Model.ProofParts
+import SessionTheory.ListLemmas
 import Layered.Stateful.ErrorImportP
 import Layered.Stateful.PackedPhys
 import Layered.Stateful.WorkerTypedP
@@ -9209,7 +9210,7 @@ private theorem query_params_nodup_denotes {s : parse.Input} (keys : NameKeysOK 
     obtain ⟨hx, hnd'⟩ := List.nodup_cons.mp hnd
     refine List.nodup_cons.mpr ⟨?_, query_params_nodup_denotes keys htail hnd'⟩
     intro hmem
-    obtain ⟨x', hx', hp'⟩ := Layered.Check.forall₂_mem_right_mem htail p hmem
+    obtain ⟨x', hx', hp'⟩ := List.Forall₂.mem_right htail p hmem
     exact hx ((DenotesName.inj keys hp hp') ▸ hx')
 
 private theorem flushPhysical_denotationArenas {s : parse.Input} {rows : U32 → Option env.Decl}

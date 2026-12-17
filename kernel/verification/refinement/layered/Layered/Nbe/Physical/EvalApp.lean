@@ -3,6 +3,7 @@ import Layered.Nbe.Physical.ApplySpine
 import LeapRefinement.Host.Twin.Bodies.L014_0
 import LeapRefinement.Host.PureRun
 import LeapRefinement.Host.Twin.Bodies.L021_1
+import SessionTheory.ListLemmas
 
 /-!
 # Batch A1 Application Spine Evaluation (`eval_lam_args`, `eval_app*`, `eval_term`)
@@ -227,14 +228,6 @@ private theorem pushArgs_append_one_ea (σ : CEnv) (as_ : List CVal) (x : CVal) 
   rw [List.foldl_append]
   rfl
 
-private theorem forall₂_getElem_ea {α β : Type} {R : α → β → Prop} :
-    ∀ {xs : List α} {ys : List β}, List.Forall₂ R xs ys →
-      ∀ (i : Nat) (hx : i < xs.length) (hy : i < ys.length), R (xs[i]'hx) (ys[i]'hy)
-  | [], [], .nil, _, hx, _ => by simp at hx
-  | _ :: _, _ :: _, .cons hab _, 0, _, _ => hab
-  | _ :: _, _ :: _, .cons _ htl, i + 1, hx, hy =>
-    forall₂_getElem_ea htl i (Nat.lt_of_succ_lt_succ hx) (Nat.lt_of_succ_lt_succ hy)
-
 private theorem usable_vals_post_ea {W : World} {G G' : Ghost} {Δ : Ctx} {en en' : nbe.Engine}
     {o : LocalOrigin} (hp : EnginePost W G Δ en en' G') :
     ∀ {us : List nbe.V} {as_ : List CVal}, List.Forall₂ (ReadsVal (EngineRd en)) us as_ →
@@ -290,7 +283,7 @@ private theorem eval_under_args_mut_loop_spec_ea {W : World} :
           rw [hdrop]; exact List.mem_cons_of_mem _ hu
         obtain ⟨k, hk, hget⟩ := List.mem_iff_getElem.mp hu
         have hreadU : ReadsVal (EngineRd en) u (asTl[k]'(by rw [← htl.length_eq]; exact hk)) :=
-          hget ▸ forall₂_getElem_ea htl k hk (by rw [← htl.length_eq]; exact hk)
+          hget ▸ List.Forall₂.getElem htl k hk (by rw [← htl.length_eq]; exact hk)
         rw [hp1.ghost.valOrigin hreadU]
         exact huSlice u hmemU
       obtain ⟨G2, hp2, hrep', hu'⟩ := ih hp1.inv hrep2 htl1 hallow huEnv2 huTl h

@@ -8,6 +8,7 @@ public import SessionTheory.Views
 public import SessionTheory.Reading
 public import SessionTheory.Rows
 public import SessionTheory.CtxEquiv
+public import SessionTheory.ListLemmas
 public import SessionTheory.NewRows
 public import SessionTheory.World
 public import SessionTheory.Block
