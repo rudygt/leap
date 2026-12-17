@@ -5120,6 +5120,7 @@ mod fvars_in_context_incremental_tests {
 /// Thread-shareable module-entry snapshot of [`Meta`], sharing imported names, constants, metadata, and views.
 #[derive(Clone)]
 pub(crate) struct ProofModuleBase {
+    kernel: Option<(u32, crate::shared::Shared<crate::kernel::worker::KernelSources>)>,
     st: crate::env::ProofStoreBase,
     env: crate::env::ProofEnvBase,
     info: crate::info::ProofInfoBase,
@@ -5141,6 +5142,7 @@ impl Meta {
         let info = self.info.snapshot_for_proof_worker();
         let modules = self.modules.as_mut().map(|m| m.snapshot_for_proof_worker());
         ProofModuleBase {
+            kernel: self.kernel.as_ref().and_then(|k| k.worker_pid()).map(|pid| (pid, self.root_kernels.sources.clone())),
             st,
             env,
             info,
@@ -5163,6 +5165,10 @@ impl ProofModuleBase {
         let env = self.env.install();
         let info = self.info.install();
         let mut m = Meta::new(st, env, info);
+        if let Some((pid, sources)) = &self.kernel {
+            m.root_kernels.sources = sources.clone();
+            m.root_kernels.set_proof_worker(*pid, m.env.len());
+        }
         m.modules = self.modules.as_ref().map(|md| md.install());
         m.visible = self.visible.clone();
         m.visible_constants = self.visible_constants.clone();

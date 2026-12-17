@@ -781,7 +781,7 @@ impl BranchModuleStep {
             let constants = self.constants.replay_ref(&mut e.m.st);
             assert_eq!(constants.len(), self.exports.len(), "module step constant exports");
             for (c, &export) in constants.into_iter().zip(&self.exports) {
-                e.m.add_const(c, export);
+                e.m.add_proof_header(c, export);
             }
         }
         if !self.wf_eqns.is_empty() || !self.structural_eqns.is_empty() || !self.partial_eqns.is_empty() || !self.simp.is_empty()

@@ -19,11 +19,21 @@ pub(super) struct Parent {
 /// while it runs; the caller's waits here.
 #[derive(Default)]
 pub struct RootKernels {
-    pub sources: crate::kernel::worker::KernelSources,
+    pub sources: crate::shared::Shared<crate::kernel::worker::KernelSources>,
+    proof: Option<ProofKernel>,
     /// Each root, by its module index.
     roots: rustc_hash::FxHashMap<u32, Root>,
     /// The kernels not in use, by root (none for the module's own).
     waiting: rustc_hash::FxHashMap<Option<u32>, crate::kernel::worker::BuildKernel>,
+}
+
+/// A proof worker's private query session. Its import view is immutable.
+/// Module steps contribute signatures in order, independently of the
+/// temporary declarations made inside a single proof.
+struct ProofKernel {
+    pid: u32,
+    own_from: usize,
+    pending: Vec<usize>,
 }
 
 /// What an import root's kernel is opened with.
@@ -40,6 +50,10 @@ pub struct Root {
 }
 
 impl RootKernels {
+    pub(super) fn set_proof_worker(&mut self, pid: u32, own_from: usize) {
+        self.proof = Some(ProofKernel { pid, own_from, pending: Vec::new() });
+    }
+
     /// Import root `root`, new: a kernel an earlier root of its index had (one a rollback forgot) is closed.
     pub fn add_root(&mut self, root: u32, r: Root) {
         self.waiting.remove(&Some(root));
@@ -158,6 +172,60 @@ pub(super) struct Tables {
 pub(super) type TablesKey = (usize, u64, bool, u64, usize);
 
 impl Meta {
+    pub(crate) fn add_proof_header(&mut self, c: crate::env::Const, export: crate::modules::Exported) {
+        let n = c.name;
+        self.add_const(c, export);
+        if let Some(proof) = self.root_kernels.proof.as_mut() {
+            proof.pending.push(self.env.index_of(n).expect("installed proof header"));
+            // The permanent declarations belong to every realization fork,
+            // not the local check queue of the outer elaborator.
+            if self.kernel.is_some() {
+                assert_eq!(self.kernel_pending.pop(), Some(n));
+            }
+        }
+    }
+
+    /// An explicit Lean kernel query needs its own read-only import view.
+    /// No kernel session, image mapping or replay is needed until that query.
+    pub(crate) fn prepare_proof_query(&mut self) -> super::R<()> {
+        use crate::kernel::worker::BuildKernel;
+        use crate::env::Kind;
+        let Some(proof) = &mut self.root_kernels.proof else { return Ok(()) };
+        let modules = self.modules.as_ref().expect("proof module");
+        let current = modules.current.expect("proof module");
+        if self.root_kernels.roots.contains_key(&current) { return Ok(()); }
+        if self.kernel.is_none() {
+            let sources = &self.root_kernels.sources;
+            let imports = modules.import_indices(current);
+            let sections: Vec<_> = sources.closure(&imports).into_iter().map(|(module, at)| {
+                let partial_axioms = crate::build::artifacts::module_partial_axioms(&sources.partial_axioms, modules, module.index);
+                (crate::kernel::worker::NativeModule { partial_axioms, ..module.clone() }, at.clone())
+            }).collect();
+            let partial = crate::build::artifacts::module_partial_axioms(&sources.partial_axioms, modules, current);
+            let name = self.st.names.display(modules.name(current));
+            // An import root publishes no artifact, so it gets a fresh slot,
+            // separate from the file's registered native module slot.
+            self.kernel = Some(BuildKernel::open_root_with(
+                || BuildKernel::open_session_on(proof.pid), sources, &sections,
+                modules.len() as u32, &name, &imports, &partial, proof.own_from,
+            ).map_err(super::Ex::error)?);
+        }
+        if !proof.pending.is_empty() {
+            let kernel = self.kernel.as_mut().expect("proof query session");
+            let headers = proof.pending.iter().map(|&i| self.env.at(&self.st, i)).collect::<Vec<_>>();
+            for &c in &headers {
+                // Async theorem signatures have no proof term in this view.
+                // The module's kernel checks the completed bodies separately.
+                if matches!(c.kind, Kind::Thm { .. }) {
+                    kernel.hold(&self.env, c.name, crate::env::Const { kind: Kind::Axiom, ..c.clone() });
+                }
+            }
+            kernel.submit(&self.st, &self.env, &headers).map_err(super::Ex::error)?;
+            proof.pending.clear();
+        }
+        Ok(())
+    }
+
     fn kernel_imported_sections(&self) -> Vec<(crate::kernel::worker::NativeModule, crate::kernel::worker::SectionAt)> {
         let modules = self.modules.as_ref().expect("the build's modules");
         let sources = &self.root_kernels.sources;
