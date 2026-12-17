@@ -5679,7 +5679,7 @@ impl<C: Core> Elab<C> {
         inlines.retain(|&(n, _, _)| self.m.sees_name_in_view(n));
         let mut impls = std::mem::take(&mut self.implemented_by);
         impls.retain(|&(n, i)| self.m.sees_name_in_view(n) && self.m.sees_name_in_view(i));
-        if !groups.iter().any(|g| g.realized_for.is_some()) {
+        if !groups.iter().any(|g| g.realized_for.is_some() || g.compiler_options.is_some()) {
             return self.compile_batch(&groups, &inlines, &impls, false);
         }
         // Declarations a realization queued (`realized_for.is_some()`) belong to that realization, not the enclosing
@@ -5696,7 +5696,8 @@ impl<C: Core> Elab<C> {
         while i < groups.len() {
             let realized = groups[i].realized_for.is_some();
             let mut j = i + 1;
-            while j < groups.len() && groups[j].realized_for.is_some() == realized {
+            while j < groups.len() && groups[j].realized_for.is_some() == realized
+                && groups[i].compiler_options.is_none() && groups[j].compiler_options.is_none() {
                 j += 1;
             }
             if realized {
@@ -5706,7 +5707,16 @@ impl<C: Core> Elab<C> {
                 r?;
             } else {
                 let (inlines, impls) = hints.take().unwrap_or_default();
-                self.compile_batch(&groups[i..j], &inlines, &impls, false)?;
+                if let Some(opts) = &groups[i].compiler_options {
+                    let Some(mut meta) = Meta::enter(self) else { return err("compileDecls without the meta layer") };
+                    let r = options::with_native(&mut meta.rt, opts.clone(), |rt| {
+                        rt.elab().compile_batch(&groups[i..j], &inlines, &impls, false)
+                    });
+                    drop(meta);
+                    r.map_err(|Trap(t)| crate::meta::Ex::error(t))??;
+                } else {
+                    self.compile_batch(&groups[i..j], &inlines, &impls, false)?;
+                }
             }
             i = j;
         }
@@ -5718,7 +5728,7 @@ impl<C: Core> Elab<C> {
 
     /// Compile a published declaration group before elaborating its dependents.
     pub(super) fn compile_published(&mut self, names: &[Name]) -> R<()> {
-        let group = super::CompileGroup { names: names.to_vec(), errors: super::CompileErrors::Report, reference: self.reference.clone(), realized_for: None };
+        let group = super::CompileGroup { names: names.to_vec(), errors: super::CompileErrors::Report, reference: self.reference.clone(), realized_for: None, compiler_options: None };
         self.compile_batch(&[group], &[], &[], false)
     }
 

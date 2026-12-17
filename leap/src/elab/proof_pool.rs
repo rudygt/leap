@@ -26,12 +26,19 @@ struct ProofRealization {
     memo: Option<(Vec<u32>, Vec<(bool, serde_json::Value)>)>,
 }
 
+struct BranchCompileGroup {
+    names: Vec<u32>,
+    errors: super::CompileErrors,
+    realized_for: Option<u32>,
+    options: Option<lean_rt::obj::PublishedObj<lean_rt::views::Options>>,
+}
+
 struct RealizationEffects {
     realizations: Vec<ProofRealization>,
     names: BranchTerms,
     inline_marks: Vec<(u32, u8, bool)>,
     implemented_by: Vec<(u32, u32)>,
-    compile_groups: Vec<(Vec<u32>, super::CompileErrors, Option<u32>)>,
+    compile_groups: Vec<BranchCompileGroup>,
     records_bytes: Vec<u8>,
 }
 use crate::core::Core as _;
@@ -664,11 +671,22 @@ fn run_pool_job(
                 }).collect();
                 let inline_marks: Vec<(u32, u8, bool)> = new_inlines.iter().map(|&(n, k, a)| (name_idx(n), k, a)).collect();
                 let implemented_by: Vec<(u32, u32)> = new_impls.iter().map(|&(n, imp)| (name_idx(n), name_idx(imp))).collect();
-                let compile_groups: Vec<(Vec<u32>, super::CompileErrors, Option<u32>)> = new_compiles.iter().map(|g| {
-                    let ns = g.names.iter().map(|&n| name_idx(n)).collect();
-                    let rf = g.realized_for.map(&mut name_idx);
-                    (ns, g.errors, rf)
-                }).collect();
+                let mut compile_groups = Vec::with_capacity(new_compiles.len());
+                for group in new_compiles {
+                    let options = match group.compiler_options.clone().map(lean_rt::obj::PublishedObj::pure).transpose() {
+                        Ok(options) => options,
+                        Err(err) => {
+                            let _ = proof_tx.send(Err(err));
+                            return Ok(());
+                        }
+                    };
+                    compile_groups.push(BranchCompileGroup {
+                        names: group.names.iter().copied().map(&mut name_idx).collect(),
+                        errors: group.errors,
+                        realized_for: group.realized_for.map(&mut name_idx),
+                        options,
+                    });
+                }
                 let names = BranchTerms::capture(&e.m.st, &TermRoots { names: names_vec, levels: Vec::new(), exprs: Vec::new() });
                 let records_bytes = if new_recs.is_empty() {
                     Vec::new()
@@ -1163,14 +1181,15 @@ fn commit_one_proof(
                         session.implemented_by.push((n, imp));
                     }
                 }
-                for (ns, errs, rf) in fx.compile_groups {
-                    let names: Vec<Name> = ns.into_iter().map(|i| replayed[i as usize]).filter(|n| newly_installed.contains(n)).collect();
+                for group in fx.compile_groups {
+                    let names: Vec<Name> = group.names.into_iter().map(at).filter(|n| newly_installed.contains(n)).collect();
                     if !names.is_empty() {
                         session.compile_queue.push(super::CompileGroup {
                             names,
-                            errors: errs,
+                            errors: group.errors,
                             reference: e.reference.clone(),
-                            realized_for: rf.map(|i| replayed[i as usize]),
+                            realized_for: group.realized_for.map(at),
+                            compiler_options: group.options.map(lean_rt::obj::PublishedObj::into_obj),
                         });
                     }
                 }

@@ -13045,15 +13045,21 @@ fn compile_decls<C: Core>(rt: &mut Rt<H<C>>, a: &[u64]) -> R<u64> {
     // The proof owns that compiler state and its diagnostics. Replay the
     // compilation silently for declarations that survive the proof commit.
     let replay = if IN_PROOF_WORKER.get() && rt.host.has_elab() && rt.elab().async_proof {
-        let decls = rt.object_arg(a, i).ok_or_else(|| Trap("compileDecls arguments".into()))?;
-        Some(decls.downcast::<lean_rt::view::Array<lean::Name>>().map_err(Trap)?)
+        let [decls, ctx] = rt.object_args(a, [i, i + 2]).ok_or_else(|| Trap("compileDecls arguments".into()))?;
+        let ctx = ctx.downcast::<lean::CoreContext>().map_err(Trap)?;
+        let opts = publish_value(rt, ctx.to_cold().options())?;
+        Some((decls.downcast::<lean_rt::view::Array<lean::Name>>().map_err(Trap)?, opts))
     } else {
         None
     };
     let result = rt.call_borrowing(rt.host.fns.compile_decls_in_place, &a[i..])?;
-    if let Some(decls) = replay {
+    if let Some((decls, opts)) = replay {
         let names = decls.iter().map(|n| super::syntax::native_name_ref(&mut rt.host, n)).collect();
-        rt.elab().queue_compile(names, crate::elab::CompileErrors::Ignore);
+        let e = rt.elab();
+        e.compile_queue.push(crate::elab::CompileGroup {
+            names, reference: e.reference.clone(), errors: crate::elab::CompileErrors::Ignore,
+            realized_for: None, compiler_options: Some(opts),
+        });
     }
     Ok(result)
 }

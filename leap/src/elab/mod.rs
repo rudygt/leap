@@ -197,6 +197,8 @@ pub(super) struct CompileGroup {
     pub(super) errors: CompileErrors,
     pub(super) reference: Syntax,
     pub(super) realized_for: Option<Name>,
+    /// The Core reader at a tactic's explicit compileDecls call.
+    pub(super) compiler_options: Option<lean_rt::obj::Obj<lean_rt::views::Options>>,
 }
 
 /// Compiler diagnostics for a declaration group. The variants match `Leap.CompileErrors`.

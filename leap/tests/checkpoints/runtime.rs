@@ -832,16 +832,18 @@ open Lean
 theorem poolCompile : True := by
   run_tac
     let name ← mkAuxDeclName (kind := `_compiled)
-    addAndCompile (.defnDecl {
-      name, levelParams := [], type := mkConst ``Nat, value := mkNatLit 42,
-      hints := .abbrev, safety := .safe
-    })
+    withOptions (fun opts => opts.set `compiler.extract_closed false) do
+      addAndCompile (.defnDecl {
+        name, levelParams := [], type := mkApp (mkConst ``List [.zero]) (mkConst ``Nat),
+        value := toExpr ([2, 3, 5, 7] : List Nat), hints := .abbrev, safety := .safe
+      })
   trivial
 "#);
     let project = check_project(&[("CompPoly", &source)]);
     check_pool_output(&project, "CompPoly");
     let names = ir_names(&project, "CompPoly");
     assert!(names.iter().any(|n| n.contains("poolCompile._compiled")), "{names:?}");
+    assert!(!names.iter().any(|n| n.contains("poolCompile._compiled") && n.contains("._closed_")), "{names:?}");
 }
 
 /// A following example joins the earlier proof, then compiles in its own
@@ -880,5 +882,25 @@ theorem poolMatchBinder (b : Bool) : True := by
   trivial
 "#);
     let project = check_project(&[("CompPoly", &source)]);
+    check_pool_output(&project, "CompPoly");
+}
+
+/// A private import loads induction principles without exposing them.
+/// A proof that realizes them again adopts the checked declarations.
+#[test]
+fn proof_pool_adopts_imported_realizations() {
+    let mut source = proof_pool_module("public import CompPoly.Bivariate.Bytes\nimport CompPoly.Bivariate.GuruswamiSudan");
+    source.push_str(r#"
+theorem poolSum_nonneg (xs : List Nat) : 0 ≤ funIndFixtureSum xs := by
+  induction xs using funIndFixtureSum.induct <;> omega
+theorem poolLoop_nonneg (n acc : Nat) : 0 ≤ funIndFixtureLoop n acc := by
+  fun_induction funIndFixtureLoop <;> omega
+"#);
+    let project = check_project(&[
+        ("CompPoly.Bivariate.Bytes", include_str!("../fixtures/fun_induction_producer.lean")),
+        ("CompPoly.Bivariate.CMvEquiv", include_str!("../fixtures/fun_induction_importer.lean")),
+        ("CompPoly.Bivariate.GuruswamiSudan", include_str!("../fixtures/repeated_realization_hider.lean")),
+        ("CompPoly", &source),
+    ]);
     check_pool_output(&project, "CompPoly");
 }
