@@ -27,7 +27,7 @@ impl<C: Core> CompilerWorker<C> {
         let (jobs, requests) = channel::<Job<C>>();
         let thread = Builder::new().name("Lean compiler".into()).stack_size(crate::stack::STACK_BYTES).spawn(move || {
             super::IMPORTS.with(|value| value.replace(imports));
-            let mut meta = Meta::<C>::from_initialized_images(&path, images, initialized, imports_directory, bootstrap);
+            let mut meta = Meta::<C>::from_initialized_images(&path, images, initialized, imports_directory, None, bootstrap);
             let initialization = env::extension_names(&mut meta.rt).and_then(|actual| {
                 if actual == expected { Ok(()) } else { Err(Trap("compiler runtime's extension indices differ".into())) }
             });

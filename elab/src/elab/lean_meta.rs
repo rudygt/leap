@@ -2232,7 +2232,12 @@ impl WorkerBootstrap {
 
 enum RuntimeInitialization<C: Core> {
     Run,
-    Reuse(lean_rt::interp::InitializedConstants, lean_rt::interp::SharedImports<MetaHost<C>>, WorkerBootstrap),
+    Reuse(
+        lean_rt::interp::InitializedConstants,
+        lean_rt::interp::SharedImports<MetaHost<C>>,
+        Option<lean_rt::interp::SharedLocalRegistry>,
+        WorkerBootstrap,
+    ),
 }
 
 impl<C: Core> Meta<C> {
@@ -2259,8 +2264,10 @@ impl<C: Core> Meta<C> {
     }
 
     fn from_initialized_images(path: &str, images: Images, initialized: lean_rt::interp::InitializedConstants,
-        shared: lean_rt::interp::SharedImports<MetaHost<C>>, bootstrap: WorkerBootstrap) -> Box<Self> {
-        Self::from_images_with_initialization(path, images, RuntimeInitialization::Reuse(initialized, shared, bootstrap))
+        shared: lean_rt::interp::SharedImports<MetaHost<C>>,
+        local_registry: Option<lean_rt::interp::SharedLocalRegistry>,
+        bootstrap: WorkerBootstrap) -> Box<Self> {
+        Self::from_images_with_initialization(path, images, RuntimeInitialization::Reuse(initialized, shared, local_registry, bootstrap))
     }
 
     fn from_images_with_initialization(
@@ -2275,14 +2282,14 @@ impl<C: Core> Meta<C> {
             t_phase = std::time::Instant::now();
         };
         let run_initializers = matches!(&initialization, RuntimeInitialization::Run);
-        let (mut rt, mut im, initialized, bootstrap) = match initialization {
+        let (mut rt, mut im, initialized, local_registry, bootstrap) = match initialization {
             RuntimeInitialization::Run => {
                 let (rt, im) = load_rt::<C>(images, None);
-                (rt, im, None, None)
+                (rt, im, None, None, None)
             }
-            RuntimeInitialization::Reuse(initialized, shared, bootstrap) => {
+            RuntimeInitialization::Reuse(initialized, shared, local_registry, bootstrap) => {
                 let (rt, im) = load_rt::<C>(images, Some(shared));
-                (rt, im, Some(initialized), Some(bootstrap))
+                (rt, im, Some(initialized), local_registry, Some(bootstrap))
             }
         };
         log_meta("load_rt");
@@ -2295,6 +2302,9 @@ impl<C: Core> Meta<C> {
         log_meta("release_ir_pages");
         if let Some(initialized) = initialized {
             rt.install_initialized_constants(initialized);
+        }
+        if let Some(local_registry) = local_registry {
+            rt.install_shared_local_registry(local_registry);
         }
         let cache = cache_dir();
         if let Some(boot) = bootstrap {
@@ -3129,6 +3139,18 @@ pub(in crate::elab) fn with_proof_runtime<C: Core, T>(e: &mut Elab<C>, f: impl F
     Some(f(&mut meta.rt))
 }
 
+pub(in crate::elab) fn sync_worker_local_registry<C: Core>(e: &mut Elab<C>) {
+    if let Some(mut meta) = Meta::enter(e) {
+        meta.rt.sync_local_registry();
+    }
+}
+
+pub(in crate::elab) fn finish_worker_tasks<C: Core>(e: &mut Elab<C>) {
+    if let Some(mut meta) = Meta::enter(e) {
+        let _ = lean_rt::tasks::finish(&mut meta.rt);
+    }
+}
+
 pub(in crate::elab) fn is_meta_reentered<C: Core>(e: &mut Elab<C>) -> bool {
     Meta::enter(e).is_some_and(|m| m.reentered())
 }
@@ -3556,6 +3578,9 @@ pub(super) fn supersede_hidden<C: Core>(rt: &mut Rt<MetaHost<C>>, names: &[Name]
 
 /// `forget_unseen`'s constants, with their auxiliary declarations.
 pub(super) fn forget_unseen_constants<C: Core>(rt: &mut Rt<MetaHost<C>>, epoch0: usize, env: Ref<'_>) -> Result<bool, String> {
+    if !rt.elab().pending_proof_names.is_empty() && rt.host.exts.newest_epoch() != epoch0 {
+        let _ = rt.elab().drain_pending_proofs_barrier();
+    }
     let mut dropped = env::dropped_constants(rt, epoch0, env::Env::of(env).map_err(|lean_rt::interp::Trap(t)| t)?).map_err(|Trap(t)| t)?;
     let rolled_back = !dropped.gone.is_empty() || !dropped.held.is_empty() || !dropped.superseded.is_empty();
     // A realization lives in the context of the constant it was realized for (`realizeConst`'s `forConst`): those of

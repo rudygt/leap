@@ -1685,6 +1685,13 @@ impl Modules {
     }
     /// Set module `m`'s export view of the environment's `i`-th constant, `c`. Realization replay updates that
     /// owner's view; independently realizing modules retain their own views, which import merges.
+    pub(crate) fn adopted_by(&self, m: u32) -> Vec<(usize, Exported)> {
+        let mut out: Vec<(usize, Exported)> = self.adopted.iter()
+            .filter_map(|(&i, owners)| owners.iter().find(|(owner, _)| *owner == m).map(|&(_, form)| (i as usize, form)))
+            .collect();
+        out.sort_unstable_by_key(|&(i, _)| i);
+        out
+    }
     pub fn adopt(&mut self, m: u32, i: usize, _c: &Const, export: Exported) {
         if self.of_const[i] == m {
             self.form[i] = export;

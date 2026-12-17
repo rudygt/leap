@@ -4,7 +4,7 @@ use super::{BUILD_MODULES, DEPENDENCY_IMAGES, DependencyImage, IMPORTS, Meta, Me
 use crate::elab::Elab;
 use crate::meta::Meta as NativeMeta;
 use lean_rt::images::Images;
-use lean_rt::interp::{InitializedConstants, SharedImports, Trap};
+use lean_rt::interp::{InitializedConstants, SharedImports, SharedLocalRegistry, Trap};
 use rustc_hash::FxHashMap;
 
 #[derive(Clone)]
@@ -14,6 +14,7 @@ pub(crate) struct ProofRuntime {
     expected_extensions: std::sync::Arc<FxHashMap<usize, String>>,
     initialized: InitializedConstants,
     imports_directory: SharedImports<MetaHost<NativeMeta>>,
+    local_registry: SharedLocalRegistry,
     bootstrap: std::sync::Arc<super::WorkerBootstrap>,
     imports: Option<std::sync::Arc<[String]>>,
     dependency_images: std::sync::Arc<FxHashMap<String, DependencyImage>>,
@@ -37,6 +38,7 @@ impl ProofRuntime {
             expected_extensions,
             initialized: rt.initialized_constants(),
             imports_directory: rt.shared_imports(),
+            local_registry: rt.shared_local_registry(),
             bootstrap: std::sync::Arc::new(super::WorkerBootstrap::capture(rt)),
             imports: IMPORTS.with(|imports| imports.borrow().as_ref().map(|v| v.clone().into())),
             dependency_images: std::sync::Arc::new(DEPENDENCY_IMAGES.with(|images| images.borrow().clone())),
@@ -67,6 +69,7 @@ impl ProofRuntime {
             self.images,
             self.initialized,
             self.imports_directory,
+            Some(self.local_registry),
             (*self.bootstrap).clone(),
         );
         self.precompiled.install_loaded_libs(&mut meta.rt);

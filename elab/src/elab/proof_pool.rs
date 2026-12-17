@@ -432,7 +432,7 @@ pub(super) fn try_dispatch_eligible_body(
         return Err(ex);
     }
 
-    let exported = if e.exporting() { Exported::AsIs } else { Exported::Absent };
+    let exported = e.aux_export(decl_name, super::decl::AuxKind::Thm);
     let effective_export = match e.private_decl_export(decl_name) {
         Some(Exported::AsIs) => Exported::Axiom,
         Some(exp) => exp,
@@ -655,6 +655,7 @@ fn run_pool_job(
     attach_rx: Receiver<InlineLintAttach>,
     lint_tx: Sender<Result<LintResultPacket, String>>,
 ) {
+    lean_meta::sync_worker_local_registry(e);
     if let Err(err) = BranchProofSignature::advance_worker(&sig.step_log, sig.target_step, e, cursor) {
         let _ = proof_tx.send(Err(err.clone()));
         let _ = lint_tx.send(Err(err));
@@ -680,6 +681,9 @@ fn run_pool_job(
         e.info.assignment.clear();
         let info_start = e.info.trees.len();
         let env_len_before = e.m.env.len();
+        let adopted_before: FxHashSet<usize> = e.m.modules.as_ref()
+            .and_then(|mods| mods.current.map(|cur| mods.adopted_by(cur).into_iter().map(|(i, _)| i).collect()))
+            .unwrap_or_default();
         let aux_before_names: FxHashSet<Name> = e.m.aux.entries().map(|(c, _)| c.name).collect();
         let inline_before = e.inline_marks.len();
         let impl_before = e.implemented_by.len();
@@ -699,21 +703,31 @@ fn run_pool_job(
                 })
             })
         });
+        lean_meta::finish_worker_tasks(e);
         let worker_elab_us = te0.elapsed().as_micros() as u64;
 
-        // Capture ALL newly realized constants in both `e.m.env` and `e.m.aux` (e.g. `match_k.splitter`, `else_eq`, `eq_1`).
+        // Capture ALL newly realized constants in `e.m.env`, adopted realizations, and `e.m.aux` (e.g. `match_k.splitter`, `else_eq`, `eq_1`).
         let realized_consts = {
             let env_len_after = e.m.env.len();
             let mut cs: Vec<Const> = Vec::new();
             let mut by_name: FxHashMap<Name, Exported> = Default::default();
+            let modules = e.m.modules.as_ref().expect("proof worker in module");
+            let current = modules.current.expect("proof worker current module");
             if env_len_after > env_len_before {
-                let modules = e.m.modules.as_ref().expect("proof worker in module");
-                let current = modules.current.expect("proof worker current module");
                 for i in env_len_before..env_len_after {
                     let c = e.m.env.at(&e.m.st, i);
                     let exp = modules.exported_form(current, i).unwrap_or(Exported::Absent);
                     by_name.insert(c.name, exp);
                     cs.push(c.clone());
+                }
+            }
+            for (i, exp) in modules.adopted_by(current) {
+                if !adopted_before.contains(&i) {
+                    let c = e.m.env.at(&e.m.st, i);
+                    if !by_name.contains_key(&c.name) {
+                        by_name.insert(c.name, exp);
+                        cs.push(c.clone());
+                    }
                 }
             }
             let mut aux_new: Vec<(String, Const, Exported)> = Vec::new();
@@ -854,7 +868,7 @@ fn run_pool_job(
                     e.info.assignment.clear();
 
                     // Install theorem & scope for the command's linters inside this discarded env.
-                    if let Some((c, exp)) = thm_const_for_lint && e.m.env_get(decl_name).is_none() {
+                    if let Some((c, exp)) = thm_const_for_lint && !e.m.contains_kernel(decl_name) {
                         e.m.add_const(c, exp);
                     }
                     e.reset();
@@ -873,6 +887,7 @@ fn run_pool_job(
                     let tl0 = Instant::now();
                     let mut errors = Vec::new();
                     let linted = lint_inherited.with(|| e.lean_meta_run_preconverted_linters(&stx, trees));
+                    lean_meta::finish_worker_tasks(e);
                     match linted {
                         Ok(()) => errors = e.command_logged_errors(),
                         Err(ex) => errors.push(format!("{ex:?}")),
@@ -941,6 +956,7 @@ fn run_lint_job(
     e: &mut Elab<NativeMeta>,
     cursor: &mut super::proof_worker::WorkerCursor,
 ) -> Result<LintResultPacket, String> {
+    lean_meta::sync_worker_local_registry(e);
     BranchProofSignature::advance_worker_at_least(&packet.step_log, packet.target_step, e, cursor)?;
     let perm_records_len = e.module_records.len();
     let saved_eqn_owner = e.eqn_thm_owner.clone();
@@ -961,6 +977,7 @@ fn run_lint_job(
         }
         let mut errors = Vec::new();
         let linted = inherited.with(|| e.lean_meta_run_preconverted_linters(&stx, trees));
+        lean_meta::finish_worker_tasks(e);
         match linted {
             Ok(()) => {
                 errors = e.command_logged_errors();
@@ -1014,6 +1031,15 @@ pub(crate) fn drain_pending_proofs(
     let Some(mut session) = e.proof_pool.take() else {
         return Ok(Vec::new());
     };
+    if keep_at_most == 0
+        && let Some(handle) = session.inline_lint.take()
+    {
+        let (itx, irx) = channel();
+        let _ = handle.attach_tx.send(InlineLintAttach::ReturnInfo(itx));
+        if let Some(p) = session.pending_proofs.iter_mut().rev().find(|p| p.cmd_id == handle.cmd_id) {
+            p.fallback_info_rx = Some(irx);
+        }
+    }
     let mut errors = Vec::new();
     let res = (|| -> Result<(), String> {
         if let Some(cs) = driver_consts.as_deref_mut() {
@@ -1220,7 +1246,7 @@ fn commit_one_proof(
                 let (next, cs) = crate::ingest::read_module(current, &bytes);
                 e.m.st = next;
                 for (c, export) in cs.into_iter().zip(exports) {
-                    if e.m.env_get(c.name).is_some() || before_map.contains_key(&c.name) {
+                    if e.m.contains_kernel(c.name) || before_map.contains_key(&c.name) {
                         continue;
                     }
                     let cname = c.name;
@@ -1237,7 +1263,7 @@ fn commit_one_proof(
 
             for (idx, baux) in packet.aux_decls.into_iter().enumerate() {
                 let (aux, in_branch_decls, in_branch_realized) = baux.replay(&mut e.m.st);
-                if e.m.env_get(aux.name).is_some() {
+                if e.m.contains_kernel(aux.name) {
                     continue;
                 }
                 let ty = crate::env::strip_unexported_mdata(&mut e.m.st, aux.ty);
@@ -1315,16 +1341,22 @@ fn commit_one_proof(
             let mut before_names = Vec::with_capacity(before_sorted_names.len());
             for cname in before_sorted_names {
                 let Some(st) = before_map.remove(&cname) else { continue };
-                if e.m.env_get(cname).is_some() { continue; }
-                let kp_len_before = e.m.kernel_pending.len();
-                e.install_const_with_limit(st.c, st.export, st.limit).map_err(|ex| format!("{ex:?}"))?;
-                if e.m.kernel_pending.len() > kp_len_before && e.m.kernel_pending.last() == Some(&cname) {
-                    e.m.kernel_pending.pop();
+                if e.m.contains_kernel(cname) { continue; }
+                let adopted = !st.in_branch_decls
+                    && !e.m.branch_hides(cname)
+                    && e.m.loaded_copy(cname).is_some()
+                    && (e.m.adopt_const(&st.c, st.export) || e.m.adopt_stand_in_realization(&st.c, st.export));
+                if !adopted {
+                    let kp_len_before = e.m.kernel_pending.len();
+                    e.install_const_with_limit(st.c, st.export, st.limit).map_err(|ex| format!("{ex:?}"))?;
+                    if e.m.kernel_pending.len() > kp_len_before && e.m.kernel_pending.last() == Some(&cname) {
+                        e.m.kernel_pending.pop();
+                    }
+                    if let Some(axiom) = st.replacement {
+                        e.keep_refused_kernel_form(*axiom);
+                    }
                 }
-                if let Some(axiom) = st.replacement {
-                    e.keep_refused_kernel_form(*axiom);
-                }
-                let added = e.m.env_get(cname).cloned().expect("installed staged const");
+                let added = e.m.find_kernel(cname).or_else(|| e.m.env_get(cname)).cloned().expect("installed staged const");
                 if st.in_branch_decls {
                     if let Some(branch_list) = e.proof_branches.get_mut(&decl_name) {
                         let mut v = branch_list.to_vec();
@@ -1340,16 +1372,22 @@ fn commit_one_proof(
             let mut after_names = Vec::with_capacity(after_staged.len());
             for st in after_staged {
                 let cname = st.c.name;
-                if e.m.env_get(cname).is_some() { continue; }
-                let kp_len_before = e.m.kernel_pending.len();
-                e.install_const_with_limit(st.c, st.export, st.limit).map_err(|ex| format!("{ex:?}"))?;
-                if e.m.kernel_pending.len() > kp_len_before && e.m.kernel_pending.last() == Some(&cname) {
-                    e.m.kernel_pending.pop();
+                if e.m.contains_kernel(cname) { continue; }
+                let adopted = !st.in_branch_decls
+                    && !e.m.branch_hides(cname)
+                    && e.m.loaded_copy(cname).is_some()
+                    && (e.m.adopt_const(&st.c, st.export) || e.m.adopt_stand_in_realization(&st.c, st.export));
+                if !adopted {
+                    let kp_len_before = e.m.kernel_pending.len();
+                    e.install_const_with_limit(st.c, st.export, st.limit).map_err(|ex| format!("{ex:?}"))?;
+                    if e.m.kernel_pending.len() > kp_len_before && e.m.kernel_pending.last() == Some(&cname) {
+                        e.m.kernel_pending.pop();
+                    }
+                    if let Some(axiom) = st.replacement {
+                        e.keep_refused_kernel_form(*axiom);
+                    }
                 }
-                if let Some(axiom) = st.replacement {
-                    e.keep_refused_kernel_form(*axiom);
-                }
-                let added = e.m.env_get(cname).cloned().expect("installed after const");
+                let added = e.m.find_kernel(cname).or_else(|| e.m.env_get(cname)).cloned().expect("installed after const");
                 if st.in_branch_decls {
                     if let Some(branch_list) = e.proof_branches.get_mut(&decl_name) {
                         let mut v = branch_list.to_vec();
