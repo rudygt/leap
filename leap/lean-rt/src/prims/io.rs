@@ -244,6 +244,24 @@ impl Io {
     pub fn set_source_relative_read(&mut self, on: bool) -> bool {
         std::mem::replace(&mut self.source_relative_read, on)
     }
+    /// Total count of recorded filesystem, environment, and process observations in the active observation bucket.
+    pub fn observed_count(&self) -> usize {
+        let bucket = if !self.observed_frozen {
+            self.observed.as_ref()
+        } else {
+            self.observed_after.as_ref()
+        };
+        bucket.map_or(0, |o| {
+            o.read.len()
+                + o.read_details.len()
+                + o.listed.len()
+                + o.stat.len()
+                + o.lstat.len()
+                + o.real.len()
+                + o.env.len()
+                + o.spawned.len()
+        })
+    }
     fn record(&mut self, f: impl FnOnce(&mut Observed)) {
         if !self.observed_frozen {
             if let Some(o) = &mut self.observed {

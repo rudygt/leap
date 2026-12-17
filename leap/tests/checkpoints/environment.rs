@@ -1264,6 +1264,237 @@ def spoofedVal : Nat := 7
     );
 }
 
+/// Aeneas's `Aeneas.Extract.Extract` `mkAttribute` attributes (`rustType`, `rustTraitDecl`, `rustFun`, `rustTraitImpl`,
+/// `rustConst`) call `getLocalFileName`, which strips everything before the last `"Aeneas"` path segment. Canonical
+/// `Aeneas.*` modules reuse across unequal-length checkouts with identical span output, while non-`Aeneas.*` modules,
+/// spoofed registrations outside `Aeneas.Extract.Extract`, and attribute configs that run `by`/IO fail closed.
+#[test]
+fn cross_worktree_dependency_set_reuses_aeneas_extract_get_local_file_name() {
+    use std::fs;
+    let fixture = Project::temporary("cross-wt-aeneas");
+    let root = &fixture.0;
+    let (leap, leap_home, elan) = leap_install(root);
+    let toolchain = concat!(env!("LEAN_TOOLCHAIN"), "\n");
+
+    let aeneas_lakefile = "import Lake\nopen Lake DSL\n\npackage aeneas\n\n@[default_target]\nlean_lib Aeneas\n";
+    let app_lakefile = "import Lake\nopen Lake DSL\n\npackage app\n\nrequire aeneas from \"packages/aeneas\"\n\n@[default_target]\nlean_lib App\n";
+
+    let extract_mod = r#"import Lean
+open Lean Elab Command
+
+namespace Aeneas.Extract
+
+def getLocalFileName : AttrM String := do
+  let name ← getFileName
+  let elems := name.splitOn "/"
+  let elems := (elems.map (String.splitOn (sep := "\\"))).flatten
+  let elems := elems.filterMap (fun s => if s = "" then none else some s)
+  let mut out := []
+  let mut found := false
+  for e in elems.reverse do
+    if e = "Aeneas" then
+      found := true
+      break
+    out := e :: out
+  if found
+  then pure (List.foldl (fun s0 s1 => s0 ++ "/" ++ s1) "Aeneas" out)
+  else pure name
+
+def mkExtension (name : Name := by exact decl_name%) :
+    IO (SimpleScopedEnvExtension (String × String) (Array (String × String))) :=
+  registerSimpleScopedEnvExtension {
+    name := name
+    initial := #[]
+    addEntry := Array.push
+  }
+
+def mkAttribute (extName : Name) (attrName : Name) (descr : String)
+    : IO (SimpleScopedEnvExtension (String × String) (Array (String × String))) := do
+  let ext ← mkExtension extName
+  let attr : AttributeImpl := {
+    name := attrName
+    descr
+    add := fun _declName stx attrKind => do
+      let fileName ← getLocalFileName
+      let pat := match stx with
+        | Syntax.node _ _ args => if h : 1 < args.size then args[1].isStrLit?.getD "" else ""
+        | _ => ""
+      ScopedEnvExtension.add ext (pat, fileName) attrKind
+  }
+  registerBuiltinAttribute attr
+  pure ext
+
+syntax (name := rustType) "rust_type" str : attr
+initialize rustTypes : SimpleScopedEnvExtension (String × String) (Array (String × String)) ←
+  mkAttribute `rustTypesArray `rustType "Register Rust type definitions"
+
+syntax (name := rustFun) "rust_fun" str (term)? : attr
+initialize rustFuns : SimpleScopedEnvExtension (String × String) (Array (String × String)) ←
+  mkAttribute `rustFunsArray `rustFun "Register Rust fun definitions"
+
+end Aeneas.Extract
+"#;
+
+    let aeneas_std_alloc = r#"import Aeneas.Extract.Extract
+
+@[rust_fun "alloc::alloc::clone"]
+def myClone : Nat := 1
+"#;
+    let aeneas_std_string = r#"import Aeneas.Extract.Extract
+
+def MyString : Type := String
+attribute [rust_type "alloc::string::String"] MyString
+"#;
+    let aeneas_root = "import Aeneas.Extract.Extract\nimport Aeneas.Std.Alloc\nimport Aeneas.Std.String\n";
+
+    let app_use = r#"import Aeneas.Std.Alloc
+import Aeneas.Std.String
+import Lean
+open Lean Elab Command
+
+#eval show CommandElabM Unit from do
+  let env ← getEnv
+  let funs := Aeneas.Extract.rustFuns.getState env
+  let tys := Aeneas.Extract.rustTypes.getState env
+  unless funs.any (fun (p, f) => p == "alloc::alloc::clone" && f == "Aeneas/Std/Alloc.lean") do
+    throwError s!"unexpected rustFuns: {funs}"
+  unless tys.any (fun (p, f) => p == "alloc::string::String" && f == "Aeneas/Std/String.lean") do
+    throwError s!"unexpected rustTypes: {tys}"
+
+def okVal : Nat := myClone
+"#;
+
+    // Negative control 1: non-`Aeneas.*` module applying `Aeneas.Extract`'s `@[rust_fun]`.
+    // `getLocalFileName` returns the full checkout path because there is no `"Aeneas"` segment.
+    let app_non_aeneas = r#"import Aeneas.Extract.Extract
+
+@[rust_fun "kernel::foo"]
+def kernelFoo : Nat := 2
+"#;
+
+    // Negative control 2: spoofed registration outside `Aeneas.Extract.Extract` even with `ref := Aeneas.Extract.mkAttribute`.
+    let app_spoof_reg = r#"import Lean
+open Lean Elab Command
+
+syntax (name := rustConst) "rust_const" str : attr
+
+initialize do
+  let attr : AttributeImpl := {
+    ref := `Aeneas.Extract.mkAttribute
+    name := `rustConst
+    descr := "Spoofed"
+    add := fun _declName _stx _kind => do
+      let n := (← getFileName).utf8ByteSize
+      logInfo m!"spoof.aeneas.len={n}"
+  }
+  registerBuiltinAttribute attr
+"#;
+    let app_use_spoof = r#"import App.SpoofReg
+
+@[rust_const "spoof::c"]
+def spoofConst : Nat := 3
+"#;
+
+    // Negative control 3: an `Aeneas.Std.*` module whose `rust_fun` uses a `by` tactic must fail closed despite
+    // having a canonical `Aeneas.*` module path.
+    let aeneas_tactic_cfg = r#"import Aeneas.Extract.Extract
+
+@[rust_fun "aeneas::tactic" (by exact 0)]
+def tacticCfgVal : Nat := 4
+"#;
+
+    let ws1 = root.join("wt1");
+    let ws2 = root.join("wt2-longer");
+    for (ws, tag) in [(&ws1, "wt1"), (&ws2, "wt2-longer")] {
+        let pkg = ws.join("packages/aeneas");
+        fs::create_dir_all(pkg.join("Aeneas/Extract")).unwrap();
+        fs::create_dir_all(pkg.join("Aeneas/Std")).unwrap();
+        fs::create_dir_all(ws.join("App")).unwrap();
+        fs::write(pkg.join("lean-toolchain"), toolchain).unwrap();
+        fs::write(pkg.join("lakefile.lean"), aeneas_lakefile).unwrap();
+        fs::write(pkg.join("Aeneas.lean"), aeneas_root).unwrap();
+        fs::write(pkg.join("Aeneas/Extract/Extract.lean"), extract_mod).unwrap();
+        fs::write(pkg.join("Aeneas/Std/Alloc.lean"), aeneas_std_alloc).unwrap();
+        fs::write(pkg.join("Aeneas/Std/String.lean"), aeneas_std_string).unwrap();
+        fs::write(pkg.join("Aeneas/Std/TacticCfg.lean"), aeneas_tactic_cfg).unwrap();
+
+        fs::write(ws.join("lean-toolchain"), toolchain).unwrap();
+        fs::write(ws.join("lakefile.lean"), app_lakefile).unwrap();
+        fs::write(ws.join("App/Use.lean"), app_use).unwrap();
+        fs::write(ws.join("App/NonAeneas.lean"), app_non_aeneas).unwrap();
+        fs::write(
+            ws.join("App/CheckNonAeneas.lean"),
+            format!(
+                "import App.NonAeneas\nimport Lean\nopen Lean Elab Command\n#eval show CommandElabM Unit from do\n  let funs := Aeneas.Extract.rustFuns.getState (← getEnv)\n  unless funs.any (fun (p, f) => p == \"kernel::foo\" && (f.splitOn \"/\").contains \"{tag}\") do\n    throwError s!\"stale non-Aeneas span: {{funs}}\"\n"
+            ),
+        )
+        .unwrap();
+        fs::write(ws.join("App/SpoofReg.lean"), app_spoof_reg).unwrap();
+        fs::write(ws.join("App/UseSpoof.lean"), app_use_spoof).unwrap();
+        fs::write(ws.join("App/UseTacticCfg.lean"), "import Aeneas.Std.TacticCfg\ndef useTacticCfg : Nat := tacticCfgVal\n").unwrap();
+    }
+
+    let run_build = |ws: &std::path::Path, targets: &[&str]| {
+        let mut command = Command::new(&leap);
+        command
+            .env("HOME", &leap_home)
+            .env("XDG_CACHE_HOME", leap_home.join(".cache"))
+            .env("ELAN_HOME", &elan)
+            .env("LEAP_BUILD_CACHE", run_cache())
+            .env("LAKE_NO_CACHE", "1")
+            .env("LEAP_NATIVE", "off")
+            .env_remove("LEAP_BUILD_LANES")
+            .env_remove("LEAN_PATH")
+            .env_remove("LEAP_LEAN_PATH")
+            .current_dir(ws)
+            .arg("build")
+            .args(targets);
+        run_fixture_command(&mut command)
+    };
+
+    let out1 = run_build(&ws1, &["App.Use", "App.CheckNonAeneas", "App.UseSpoof", "App.UseTacticCfg"]);
+    assert!(
+        out1.status.success(),
+        "wt1 build failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out1.stderr),
+    );
+
+    // 1. Fresh worktree wt2-longer reuses the ENTIRE Aeneas dependency set for App.Use with ZERO rebuilds.
+    let out2 = run_build(&ws2, &["App.Use"]);
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(out2.status.success(), "wt2-longer App.Use failed:\nstdout:\n{stdout2}\nstderr:\n{stderr2}");
+    assert!(
+        !stdout2.contains("Building dependency set") && !stderr2.contains("Building dependency set"),
+        "wt2-longer must reuse Aeneas dependency set from shared cache:\nstdout:\n{stdout2}\nstderr:\n{stderr2}",
+    );
+    assert!(
+        !stdout2.contains("Built Aeneas.") && !stderr2.contains("Built Aeneas."),
+        "wt2-longer must not rebuild any Aeneas module:\nstdout:\n{stdout2}\nstderr:\n{stderr2}",
+    );
+
+    // 2. Negative controls: non-Aeneas module, spoofed attribute outside Aeneas.Extract.Extract, and `by` tactic
+    // inside `rust_fun` in an `Aeneas.Std.*` module must all fail closed.
+    let out_neg = run_build(&ws2, &["App.CheckNonAeneas", "App.UseSpoof", "App.UseTacticCfg"]);
+    let stdout_n = String::from_utf8_lossy(&out_neg.stdout);
+    let stderr_n = String::from_utf8_lossy(&out_neg.stderr);
+    assert!(
+        out_neg.status.success(),
+        "wt2-longer negative controls failed:\nstdout:\n{stdout_n}\nstderr:\n{stderr_n}",
+    );
+    let spoof_len2 = ws2.join("App/UseSpoof.lean").to_string_lossy().len();
+    let spoof_msg2 = fs::read_to_string(ws2.join(".lake/leap/build/App.UseSpoof.messages")).unwrap_or_default();
+    assert!(
+        spoof_msg2.contains(&format!("spoof.aeneas.len={spoof_len2}")),
+        "spoofed rustConst outside Aeneas.Extract.Extract must fail closed (expected {spoof_len2}):\n{spoof_msg2}",
+    );
+    assert!(
+        stdout_n.contains("Built Aeneas.Std.TacticCfg") || stderr_n.contains("Built Aeneas.Std.TacticCfg"),
+        "Aeneas.Std.TacticCfg (`by` tactic inside rust_fun) must fail closed and rebuild:\nstdout:\n{stdout_n}\nstderr:\n{stderr_n}",
+    );
+}
+
 /// When a ready wave of modules whose `module_key`s are already in the user cache (`!unrecorded`) all miss the cache
 /// because a shared import was rebuilt with a new artifact/interface, `publish_cached` must return `true` after marking
 /// them uncached so `install` settles their imports (including cached siblings) before lane claim.
