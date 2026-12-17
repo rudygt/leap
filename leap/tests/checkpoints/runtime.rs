@@ -706,5 +706,10 @@ initialize addLinter poolLinter
 initialize addModuleLinter poolModuleLinter
 "#;
     let source = proof_pool_module("public meta import CompPoly.Bivariate.Bytes");
-    check_project(&[("CompPoly.Bivariate.Bytes", linter), ("CompPoly", &source)]);
+    let project = check_project(&[("CompPoly.Bivariate.Bytes", linter), ("CompPoly", &source)]);
+    // The same linter can run synchronously. Check that the file driver actually
+    // dispatched the theorems before relying on its results to test isolation.
+    let status = std::fs::read_to_string(project.0.join("out/status.jsonl")).unwrap();
+    let row: serde_json::Value = serde_json::from_str(status.lines().last().unwrap()).unwrap();
+    assert!(row["workerProofs"].as_u64().unwrap_or_default() > 0, "{row}");
 }

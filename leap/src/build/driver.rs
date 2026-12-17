@@ -44,6 +44,7 @@ struct Compared { compatible: bool, first_difference: Option<String>, ir_compati
 /// The stages of a module's build, with their user instructions.
 #[derive(Default)]
 pub(super) struct Stages {
+    worker_proofs: usize,
     load: u64,
     parse: u64,
     elaborate: u64,
@@ -1367,6 +1368,9 @@ fn build_with(
         line["instructions"] = json!({"load": stages.load, "parse": stages.parse, "elaborate": stages.elaborate, "compile": stages.compile, "check": stages.check, "write": stages.write, "compare": stages.compare, "standIn": stages.stand_in, "standInCheck": stages.stand_in_check,
             "total": crate::instr::count_with_workers() - module_start});
         line["instructionParts"] = InstructionParts::now().since(&parts_start);
+        if stages.worker_proofs != 0 {
+            line["workerProofs"] = json!(stages.worker_proofs);
+        }
         // The outermost runs of Lean's own elaborators, tactics and commands on the meta layer in the module, each with
         // every instruction of its run, nested work included: `{kind: [runs, instructions]}`.
         line["coreTactics"] = crate::elab::lean_meta::core_tactics_json(&crate::elab::lean_meta::take_core_tactics::<crate::meta::Meta>());
@@ -2686,7 +2690,9 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
             return first_error.unwrap_or(Status::Failed { stage: "check", command: None, line: None, kind: None, reason });
         }
     }
-    let _ = e.proof_pool.take();
+    if let Some(session) = e.proof_pool.take() {
+        stages.worker_proofs = session.worker_proofs;
+    }
     let end = e.end_file();
     stages.elaborated(i0, meta0, workers0);
     startup_phase("module commands", &mut mod_phase);

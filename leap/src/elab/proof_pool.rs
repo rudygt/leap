@@ -140,6 +140,8 @@ pub(crate) struct ProofPoolSession {
     deferred_driver_patches: Vec<(Name, Const, Vec<Name>, Vec<Const>, Vec<Const>)>,
     current_cmd_id: usize,
     current_cmd_proofs: usize,
+    /// Proof results received from workers during this module.
+    pub(crate) worker_proofs: usize,
     next_worker_epoch: usize,
     inline_theorems: usize,
     inline_body_us: u64,
@@ -191,6 +193,7 @@ impl ProofPoolSession {
             deferred_driver_patches: Vec::new(),
             current_cmd_id: 0,
             current_cmd_proofs: 0,
+            worker_proofs: 0,
             next_worker_epoch: 1 << 26,
             inline_theorems: 0,
             inline_body_us: 0,
@@ -288,7 +291,7 @@ pub(super) fn try_dispatch_eligible_body(
 ) -> R<Option<Elaborated>> {
     // A Lean caller can inspect its nested command's snapshot tasks and info
     // trees immediately on return, before the frontend commits this command.
-    if e.info_readers != 0 || e.in_example || e.m.opts().proof_as_sorry || e.m.opts().in_server {
+    if lean_meta::in_forwarded_command::<NativeMeta>() || e.in_example || e.m.opts().proof_as_sorry || e.m.opts().in_server {
         return Ok(None);
     }
     let Some(mut session) = e.proof_pool.take() else {
@@ -962,6 +965,7 @@ pub(crate) fn drain_pending_proofs(
             let Some(front) = session.pending_proofs.front() else { break };
             let r = front.receiver.recv().map_err(|_| "proof worker exited unexpectedly".to_string())?;
             let packet = r?;
+            session.worker_proofs += 1;
             let mut pending = session.pending_proofs.pop_front().expect("checked front");
             e.pending_proof_names.remove(&pending.decl_name);
 
