@@ -3771,7 +3771,11 @@ fn requests(
         };
         let report = kernel.take_report().filter(|_| result.is_err());
         reset_request_terms(kernel, store.as_mut().unwrap());
-        if kernel.input.take_large_checking_release() {
+        let released_large = kernel.input.take_large_checking_release();
+        if in_session() && result.is_ok() {
+            let _ = kernel.input.release_checking_memory();
+            collect_pages();
+        } else if released_large {
             collect_pages();
         }
         send(output, &endpoint.response(result, report, sample_cpu))?;

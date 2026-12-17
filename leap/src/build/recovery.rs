@@ -1537,7 +1537,12 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
                     lane_externs_len[i] = cur_len;
                     let is_olean = zygote.has_olean(k);
                     let ready_after = zygote.ready_count(|m| solo_retry_set.contains(&m));
-                    let threads = kernel_threads_for_lane(cores, running.len(), ready_after, process.solo);
+                    let demand = running.len().saturating_add(ready_after);
+                    let threads = if process.solo || demand <= 4 {
+                        kernel_threads_for_lane(cores, running.len(), ready_after, process.solo)
+                    } else {
+                        1
+                    };
                     let kernel = match zygote.fork_kernel(i, threads) {
                         Ok(kernel) => kernel,
                         Err(why) => {
