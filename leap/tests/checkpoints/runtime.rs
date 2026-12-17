@@ -866,3 +866,19 @@ example : True := by trivial
     let names = ir_names(&project, "CompPoly");
     assert!(names.iter().any(|n| n.contains("poolFlip.") && n.ends_with(".splitter")), "{names:?}");
 }
+
+/// The constructor-name linter reduces the type of the binder in the
+/// proof's info tree. The matcher only exists in that proof's environment.
+#[test]
+fn proof_pool_linter_can_reduce_a_proof_local_matcher() {
+    let mut source = proof_pool_module("public import Init");
+    source.push_str(r#"
+theorem poolMatchBinder (b : Bool) : True := by
+  have f : (match b with | true => Nat | false => Bool) → True :=
+    fun x => by clear x; trivial
+  clear f
+  trivial
+"#);
+    let project = check_project(&[("CompPoly", &source)]);
+    check_pool_output(&project, "CompPoly");
+}

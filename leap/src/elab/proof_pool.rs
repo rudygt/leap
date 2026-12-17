@@ -46,10 +46,48 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 
-struct ProofCommitPacket {
-    result: Result<BranchTheorem, String>,
+/// Proof trees can reference private matchers and realizations created by
+/// the body. The command commit and its linter share their portable terms.
+struct ProofDeclarations {
     aux_decls: Vec<BranchAuxDecl>,
     realized_consts: Option<(Vec<u8>, Vec<Exported>)>,
+}
+
+impl ProofDeclarations {
+    fn realizations<'a>(&'a self, st: &mut Store) -> impl Iterator<Item = (Const, Exported)> + use<'a> {
+        let (cs, exports) = if let Some((bytes, exports)) = &self.realized_consts {
+            let (next, cs) = crate::ingest::read_module(std::mem::replace(st, Store::empty()), bytes);
+            *st = next;
+            (cs, exports.as_slice())
+        } else {
+            (Vec::new(), &[][..])
+        };
+        cs.into_iter().zip(exports.iter().copied())
+    }
+
+    fn install_for_lint(&self, e: &mut Elab<NativeMeta>) {
+        for (c, export) in self.realizations(&mut e.m.st) {
+            if !e.m.contains_kernel(c.name) {
+                e.m.add_aux(c, export);
+            }
+        }
+        for decl in &self.aux_decls {
+            let (d, _, _) = decl.replay(&mut e.m.st);
+            if !e.m.contains_kernel(d.name) {
+                e.install_queued_aux(&d);
+            }
+        }
+    }
+}
+
+struct ProofInfo {
+    trees: BranchInfoTrees,
+    declarations: Arc<ProofDeclarations>,
+}
+
+struct ProofCommitPacket {
+    result: Result<BranchTheorem, String>,
+    declarations: Arc<ProofDeclarations>,
     realization_effects: Option<RealizationEffects>,
     rendered_errors: Vec<String>,
     messages: Vec<String>,
@@ -72,7 +110,7 @@ struct LintJobPacket {
     options: BranchScopeOptions,
     stx: BranchSyntax,
     header_info: Option<BranchInfoTrees>,
-    proof_infos: Vec<Receiver<Result<Option<BranchInfoTrees>, String>>>,
+    proof_infos: Vec<Receiver<Result<Option<ProofInfo>, String>>>,
 }
 
 struct LintResultPacket {
@@ -128,7 +166,7 @@ pub(crate) struct ProofPoolSession {
     pending_proofs: VecDeque<PendingProof>,
     /// Owned by this command's linter, even when an attribute has already
     /// demanded its proof and joined the proof result.
-    command_infos: Vec<Receiver<Result<Option<BranchInfoTrees>, String>>>,
+    command_infos: Vec<Receiver<Result<Option<ProofInfo>, String>>>,
     pending_lints: VecDeque<PendingLint>,
     pool: Option<ProofPool>,
     buckets: Vec<CommandBucket>,
@@ -494,7 +532,7 @@ fn run_pool_job(
     cmd_info_epoch: u64,
     worker_epoch: usize,
     proof_tx: Sender<Result<ProofCommitPacket, String>>,
-    info_tx: Sender<Result<Option<BranchInfoTrees>, String>>,
+    info_tx: Sender<Result<Option<ProofInfo>, String>>,
 ) {
     lean_meta::sync_worker_local_registry(e);
     if let Err(err) = BranchProofSignature::advance_worker(&sig.step_log, sig.target_step, e, cursor) {
@@ -677,10 +715,10 @@ fn run_pool_job(
             let _ = proof_tx.send(Err(error.clone()));
             return Ok(());
         }
+        let declarations = Arc::new(ProofDeclarations { aux_decls, realized_consts });
         let _ = proof_tx.send(Ok(ProofCommitPacket {
             result,
-            aux_decls,
-            realized_consts,
+            declarations: Arc::clone(&declarations),
             realization_effects,
             rendered_errors,
             messages,
@@ -710,7 +748,7 @@ fn run_pool_job(
         } else {
             Ok(None)
         };
-        let _ = info_tx.send(info);
+        let _ = info_tx.send(info.map(|trees| trees.map(|trees| ProofInfo { trees, declarations })));
 
         e.info.enabled = false;
         e.info.trees.clear();
@@ -744,7 +782,8 @@ fn run_lint_job(
         }
         for info in packet.proof_infos {
             if let Some(pf) = info.recv().map_err(|_| Ex::error("proof worker info exited".to_string()))?.map_err(Ex::error)? {
-                trees.extend(e.lean_meta_replay_branch_info(&pf).map_err(Ex::error)?);
+                pf.declarations.install_for_lint(e);
+                trees.extend(e.lean_meta_replay_branch_info(&pf.trees).map_err(Ex::error)?);
             }
         }
         let mut errors = Vec::new();
@@ -836,7 +875,7 @@ pub(crate) fn drain_pending_proofs(
         if driver_consts.is_some() && keep_at_most == 0 {
             for info in session.command_infos.drain(..) {
                 if let Some(pf) = info.recv().map_err(|_| "proof worker info exited".to_string())?? {
-                    let trees = e.lean_meta_replay_branch_info(&pf)?;
+                    let trees = e.lean_meta_replay_branch_info(&pf.trees)?;
                     e.info.trees.extend(trees.into_iter().map(Tree::Frozen));
                 }
             }
@@ -956,32 +995,29 @@ fn commit_one_proof(
                 limit: crate::kernel::worker::CheckLimit,
                 replacement: Option<Box<Const>>,
                 in_branch_decls: bool,
+                realization: bool,
             }
             let mut before_map: FxHashMap<Name, StagedConst> = Default::default();
             let mut before_order_input: Vec<Name> = Vec::new();
             let mut after_staged: Vec<StagedConst> = Vec::new();
 
-            if let Some((bytes, exports)) = packet.realized_consts {
-                let current = std::mem::replace(&mut e.m.st, Store::empty());
-                let (next, cs) = crate::ingest::read_module(current, &bytes);
-                e.m.st = next;
-                for (c, export) in cs.into_iter().zip(exports) {
-                    if e.m.contains_kernel(c.name) || before_map.contains_key(&c.name) {
-                        continue;
-                    }
-                    let cname = c.name;
-                    before_order_input.push(cname);
-                    before_map.insert(cname, StagedConst {
-                        c,
-                        export,
-                        limit: default_limit,
-                        replacement: None,
-                        in_branch_decls: false,
-                    });
+            for (c, export) in packet.declarations.realizations(&mut e.m.st) {
+                if e.m.contains_kernel(c.name) || before_map.contains_key(&c.name) {
+                    continue;
                 }
+                let cname = c.name;
+                before_order_input.push(cname);
+                before_map.insert(cname, StagedConst {
+                    c,
+                    export,
+                    limit: default_limit,
+                    replacement: None,
+                    in_branch_decls: false,
+                    realization: true,
+                });
             }
 
-            for (idx, baux) in packet.aux_decls.into_iter().enumerate() {
+            for (idx, baux) in packet.declarations.aux_decls.iter().enumerate() {
                 let (aux, in_branch_decls, in_branch_realized) = baux.replay(&mut e.m.st);
                 if e.m.contains_kernel(aux.name) {
                     continue;
@@ -1007,6 +1043,7 @@ fn commit_one_proof(
                     limit: aux.check_limit.unwrap_or(default_limit),
                     replacement: aux.kernel_replacement,
                     in_branch_decls,
+                    realization: in_branch_realized,
                 };
                 if idx < worker_aux_before {
                     if !before_map.contains_key(&aux.name) {
@@ -1057,74 +1094,40 @@ fn commit_one_proof(
                 sorted
             };
 
-            let mut before_consts = Vec::with_capacity(before_sorted_names.len());
-            let mut before_names = Vec::with_capacity(before_sorted_names.len());
-            for cname in before_sorted_names {
-                let Some(st) = before_map.remove(&cname) else { continue };
-                if e.m.contains_kernel(cname) { continue; }
-                let adopted = !st.in_branch_decls
-                    && !e.m.branch_hides(cname)
-                    && e.m.loaded_copy(cname).is_some()
-                    && (e.m.adopt_const(&st.c, st.export) || e.m.adopt_stand_in_realization(&st.c, st.export));
-                if !adopted {
-                    let kp_len_before = e.m.kernel_pending.len();
-                    e.install_const_with_limit(st.c, st.export, st.limit).map_err(|ex| e.failure_text(ex))?;
-                    if e.m.kernel_pending.len() > kp_len_before && e.m.kernel_pending.last() == Some(&cname) {
-                        e.m.kernel_pending.pop();
-                    }
+            // File output includes adopted realizations. Only declarations
+            // queued by the installation belong in this kernel transaction.
+            let mut install = |group: Vec<StagedConst>| -> Result<_, String> {
+                let queue_start = e.m.kernel_pending.len();
+                let mut consts = Vec::with_capacity(group.len());
+                for st in group {
+                    let name = st.c.name;
+                    if e.m.contains_kernel(name) { continue; }
+                    let added = if st.realization {
+                        e.install_realization(st.c, st.export, st.limit).map_err(|ex| e.failure_text(ex))?
+                    } else {
+                        e.install_const_with_limit(st.c, st.export, st.limit).map_err(|ex| e.failure_text(ex))?;
+                        e.m.env_get(name).cloned().expect("installed proof auxiliary")
+                    };
                     if let Some(axiom) = st.replacement {
                         e.keep_refused_kernel_form(*axiom);
                     }
-                }
-                // The caller's current public view may expose only the axiom.
-                // The kernel batch and the file must share the installed body.
-                let added = e.m.env_get(cname).cloned().expect("installed staged const");
-                if st.in_branch_decls {
-                    if let Some(branch_list) = e.proof_branches.get_mut(&decl_name) {
-                        let mut v = branch_list.to_vec();
-                        v.push(cname);
-                        *branch_list = v.into();
+                    if st.in_branch_decls && let Some(branch) = e.proof_branches.get_mut(&decl_name) {
+                        let mut names = branch.to_vec();
+                        names.push(name);
+                        *branch = names.into();
                     }
+                    consts.push(added);
                 }
-                before_consts.push(added);
-                before_names.push(cname);
-            }
-
-            let mut after_consts = Vec::with_capacity(after_staged.len());
-            let mut after_names = Vec::with_capacity(after_staged.len());
-            for st in after_staged {
-                let cname = st.c.name;
-                if e.m.contains_kernel(cname) { continue; }
-                let adopted = !st.in_branch_decls
-                    && !e.m.branch_hides(cname)
-                    && e.m.loaded_copy(cname).is_some()
-                    && (e.m.adopt_const(&st.c, st.export) || e.m.adopt_stand_in_realization(&st.c, st.export));
-                if !adopted {
-                    let kp_len_before = e.m.kernel_pending.len();
-                    e.install_const_with_limit(st.c, st.export, st.limit).map_err(|ex| e.failure_text(ex))?;
-                    if e.m.kernel_pending.len() > kp_len_before && e.m.kernel_pending.last() == Some(&cname) {
-                        e.m.kernel_pending.pop();
-                    }
-                    if let Some(axiom) = st.replacement {
-                        e.keep_refused_kernel_form(*axiom);
-                    }
-                }
-                let added = e.m.env_get(cname).cloned().expect("installed after const");
-                if st.in_branch_decls {
-                    if let Some(branch_list) = e.proof_branches.get_mut(&decl_name) {
-                        let mut v = branch_list.to_vec();
-                        v.push(cname);
-                        *branch_list = v.into();
-                    }
-                }
-                after_consts.push(added);
-                after_names.push(cname);
-            }
+                Ok((consts, e.m.kernel_pending.split_off(queue_start)))
+            };
+            let before = before_sorted_names.into_iter().map(|name| before_map.remove(&name).unwrap()).collect();
+            let (before_consts, before_names) = install(before)?;
+            let (after_consts, after_names) = install(after_staged)?;
 
             // Replay realization side effects (inline attributes, records, and splitter compile queue)
             // for constants newly installed by this proof commit.
             if let Some(fx) = packet.realization_effects {
-                let newly_installed: FxHashSet<Name> = before_names.iter().chain(after_names.iter()).copied().collect();
+                let newly_installed: FxHashSet<Name> = before_consts.iter().chain(&after_consts).map(|c| c.name).collect();
                 let replayed = fx.names.replay(&mut e.m.st).names;
                 let at = |i: u32| replayed[i as usize];
                 for r in fx.realizations {

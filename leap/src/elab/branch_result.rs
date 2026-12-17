@@ -1035,19 +1035,19 @@ impl BranchAuxDecl {
         }
     }
 
-    pub(super) fn replay(self, st: &mut Store) -> (super::decl::AuxDecl, bool, bool) {
-        let roots = self.terms.replay(st);
+    pub(super) fn replay(&self, st: &mut Store) -> (super::decl::AuxDecl, bool, bool) {
+        let roots = self.terms.replay_ref(st);
         let name = roots.names[0];
         let lparams = roots.names[1..1 + self.lparam_count].to_vec();
-        let all = match self.all {
+        let all = match &self.all {
             BranchBlock::Alone => Block::Alone,
-            BranchBlock::Mutual(idxs) => Block::Mutual(idxs.into_iter().map(|i| roots.names[i as usize]).collect()),
+            BranchBlock::Mutual(idxs) => Block::Mutual(idxs.iter().map(|&i| roots.names[i as usize]).collect()),
         };
         let ty = roots.exprs[0];
         let value = roots.exprs[1];
-        let kernel_replacement = self.kernel_replacement.map(|bytes| {
+        let kernel_replacement = self.kernel_replacement.as_ref().map(|bytes| {
             let current = std::mem::replace(st, Store::empty());
-            let (next, mut cs) = crate::ingest::read_module(current, &bytes);
+            let (next, mut cs) = crate::ingest::read_module(current, bytes);
             *st = next;
             Box::new(cs.pop().expect("aux kernel replacement const"))
         });
