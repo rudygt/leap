@@ -543,38 +543,16 @@ mod tests {
     /// redex: definitionally the generated rule, by the generated rule, but evaluation by it does not end.
     #[test]
     fn a_supplied_rule_returning_its_own_redex_is_rejected() {
-        let source = crate::fixtures::text!("tests/reserved/unsafe-nat")
-            .replace(r#""isUnsafe":true"#, r#""isUnsafe":false"#)
-            .replace(r#"{"in":71,"str":{"pre":0,"str":"Nat"}}"#, r#"{"in":71,"str":{"pre":0,"str":"N"}}"#)
-            .replace(r#"{"ctor":72,"nfields":0,"rhs":352}"#, r#"{"ctor":72,"nfields":0,"rhs":906}"#)
-            .replace(r#"{"inductive":"#, concat!(
-                r#"{"app":{"arg":12,"fn":353},"ie":900}"#, "\n",
-                r#"{"app":{"arg":7,"fn":900},"ie":901}"#, "\n",
-                r#"{"app":{"arg":1,"fn":901},"ie":902}"#, "\n",
-                r#"{"app":{"arg":339,"fn":902},"ie":903}"#, "\n",
-                r#"{"ie":904,"lam":{"binderInfo":"default","body":903,"name":77,"type":345}}"#, "\n",
-                r#"{"ie":905,"lam":{"binderInfo":"default","body":904,"name":76,"type":340}}"#, "\n",
-                r#"{"ie":906,"lam":{"binderInfo":"default","body":905,"name":15,"type":338}}"#, "\n",
-                r#"{"inductive":"#));
-        rejected(&source, "recursor reduction rule mismatch for 'N.zero'");
-        // The block with the generated rule is accepted.
-        let generated = source.replace(r#"{"ctor":72,"nfields":0,"rhs":906}"#, r#"{"ctor":72,"nfields":0,"rhs":352}"#);
-        check(&generated).unwrap();
+        check(crate::fixtures::text!("tests/recursor/generated")).unwrap();
+        rejected(crate::fixtures::text!("tests/recursor/redex"), "recursor reduction rule mismatch for 'N.zero'");
     }
 
     /// `N.rec` with the type `(fun _ : N => T) N.zero` for its generated type `T`: convertible to it by β, and not
     /// the generated type.
     #[test]
     fn a_supplied_recursor_type_other_than_the_generated_one_is_rejected() {
-        let source = crate::fixtures::text!("tests/reserved/unsafe-nat")
-            .replace(r#""isUnsafe":true"#, r#""isUnsafe":false"#)
-            .replace(r#"{"in":71,"str":{"pre":0,"str":"Nat"}}"#, r#"{"in":71,"str":{"pre":0,"str":"N"}}"#);
-        check(&source).unwrap();
-        let expanded = source.replace(r#""type":349"#, r#""type":902"#).replace(r#"{"inductive":"#, concat!(
-            r#"{"ie":901,"lam":{"binderInfo":"default","body":349,"name":74,"type":336}}"#, "\n",
-            r#"{"app":{"arg":339,"fn":901},"ie":902}"#, "\n",
-            r#"{"inductive":"#));
-        rejected(&expanded, "recursor type mismatch for N.rec");
+        check(crate::fixtures::text!("tests/recursor/generated")).unwrap();
+        rejected(crate::fixtures::text!("tests/recursor/expanded"), "recursor type mismatch for N.rec");
     }
 
     #[test]

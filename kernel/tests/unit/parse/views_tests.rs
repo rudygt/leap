@@ -741,10 +741,11 @@ fn a_store_does_not_carry_one_views_recognitions_into_another() {
 /// The reserved prelude without `propext`, its `Nat`, `Nat.zero`, `Nat.succ`, `Iff` and `Eq` owned by base module 0
 /// of two; base module 1 holds nothing.
 fn prelude_owned_by_base_module_zero() -> Input {
-    const PROPEXT: &str = r#""name":2140,"#;
-    let prelude: String = crate::fixtures::text!("tests/reserved/prelude")
+    let source = crate::fixtures::text!("tests/reserved/prelude");
+    let propext = format!(r#""name":{},"#, crate::fixtures::name_id(source, "propext"));
+    let prelude: String = source
         .lines()
-        .filter(|line| !(line.starts_with(r#"{"axiom":"#) && line.contains(PROPEXT)))
+        .filter(|line| !(line.starts_with(r#"{"axiom":"#) && line.contains(&propext)))
         .map(|line| format!("{line}\n"))
         .collect();
     let mut input = Input::new(NonZeroUsize::MIN);
