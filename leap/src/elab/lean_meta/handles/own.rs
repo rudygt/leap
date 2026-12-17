@@ -848,6 +848,10 @@ impl Objects {
     /// for the lifetime of this runtime may contain a handle in its table.
     pub(crate) fn copy_shared<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, root: Ref, previous: usize) -> R<Obj> {
         self.published.shared = true;
+        // A single command can replace a shared reference many times.
+        // Release dead versions as the index grows, including while a
+        // declaration is still elaborating.
+        self.published.collect_grown(&mut self.persistent);
         self.copy_cell(rt, root, previous)
     }
 
@@ -868,7 +872,11 @@ impl Objects {
         if let Some((_, output)) = self.stable.get(&key) {
             return Ok((output.clone(), true));
         }
-        if PUBLISH {
+        // The immutability walk only recognizes converted outputs. A
+        // repeated shared write may instead extend the original input,
+        // with handles still in it. Use the conversion walk directly in
+        // that case so it stops at the memoized input as well.
+        if PUBLISH && !(self.published.shared && !self.stable.is_empty()) {
             let images = &mut rt.host.hs.images;
             let known_prior = !previous.is_scalar()
                 && (images.contains(previous.addr())
@@ -912,8 +920,12 @@ impl Objects {
                     if o.same(prior) {
                         let node_kind = o.graph_node();
                         if !matches!(node_kind, lean_rt::obj::GraphNode::Task | lean_rt::obj::GraphNode::Promise) {
-                            // A shared published subtree may still contain mutable cells.
-                            values.insert(key, Out::UnchangedUnstable);
+                            // Shared writes take their predecessor from
+                            // the immutable publication index. Other delta
+                            // callers can pass an uncertified predecessor.
+                            if !self.published.shared {
+                                values.insert(key, Out::UnchangedUnstable);
+                            }
                             continue;
                         }
                     }
@@ -1182,6 +1194,12 @@ impl Objects {
                     if o.same(root) || shared {
                         self.published.retain(out);
                     }
+                    // A shared input that held native handles may occur
+                    // in many writes. Retain the conversion of the input
+                    // as well as certifying its portable result.
+                    if self.published.shared && shared && !o.same(out) {
+                        self.stable.insert(key, (o.to_owned(), output.clone()));
+                    }
                 } else if stable {
                     self.stable.insert(key, (o.to_owned(), output.clone()));
                 }
@@ -1339,6 +1357,30 @@ mod tests {
                 let second = shared.copy_shared(rt, next.borrow(), first.borrow().addr()).unwrap();
                 assert!(second.borrow().field(0).same(first.borrow()));
                 assert!(kind_of(second.borrow().field(1).field(0)).is_none());
+                assert!(first.borrow().same(second.borrow().field(1)));
+
+                // The input of a growing list can still contain native
+                // terms. Each write reuses the converted tail.
+                let mut input = local;
+                let mut output = first.clone();
+                for i in 0..1024 {
+                    let next = Obj::ctor(0, [Obj::scalar(i), input], 0);
+                    input = next.clone();
+                    let published = shared.copy_shared(rt, next.borrow(), output.borrow().addr()).unwrap();
+                    assert!(published.borrow().field(1).same(output.borrow()));
+                    output = published;
+                }
+
+                // One long command repeatedly swaps a reference. Only
+                // the last version and the live roots above must survive.
+                let mut value = Obj::scalar(0);
+                for i in 0..10_000 {
+                    let next = Obj::ctor(0, [Obj::scalar(i)], 0);
+                    value = shared.copy_shared(rt, next.borrow(), value.borrow().addr()).unwrap();
+                }
+                assert!(shared.published.nodes.len() < 4096);
+                assert!(shared.published.contains(first.borrow()));
+                assert!(shared.published.contains(value.borrow()));
             });
         }).unwrap().join().unwrap();
     }
