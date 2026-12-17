@@ -877,7 +877,7 @@ Trimming can replace the page handles in the flat bases of `decls`, `name_map` a
 
 Preserve length and, at every position, checkpoint, token identifier and `meaningOfInput`. These transport `HostTokensM6OK` and `MarksMatchTranscriptM6` for both session and paired module marks. Use the actual post-call representation in `HostSimM6`. A later rollback uses the refreshed journal and the saved environment agreement in `packedRollbackCore` to recover the original lookups. Keep the remaining marks aligned after rollback or commit.
 
-The module model for this route is in `theory/Model/Module/`. Its end-theorem files also reach `ModuleTheory.HeadTransport` through `layered/Layered/Check/SigsEmbSyntax.lean`. The DAG proof also reaches `ModuleTheory.Coupling` through `layered/Layered/Check/ModuleQuotients.lean`.
+The DAG proof uses `Model.ArtifactsCertified` in `theory/Model/Module/Corresp.lean` to relate installed artifacts to their sections. The proofs in `theory/Model/Module/Dag.lean` preserve this relation across commits and imports. In `layered/Layered/Stateful/DagSim.lean`, `pure_kernel_sound_multi_process` applies `dag_trace_sim` and derives the conclusion for each transcript with `soundDagTranscript_of_traceSim` in the absence of a hash collision.
 
 ---
 

@@ -30,8 +30,9 @@ The directory also holds the documents of the proof this layer builds on (sectio
 | [inductive-admission.md](inductive-admission.md), [nested-inductive-metatheory.md](nested-inductive-metatheory.md), [nested-inductive-consistency.md](nested-inductive-consistency.md) | Admission of inductive blocks and quotients, the metatheory of nested inductives, and their set model. |
 | [session-interface.md](session-interface.md), [session-theory.md](session-theory.md), [session-refinement.md](session-refinement.md) | The session theorem for the synchronous calls: worlds, coupling and settlement arms, and their refinement. |
 | [inductive-interface.md](inductive-interface.md), [inductive-theory.md](inductive-theory.md), [inductive-refinement.md](inductive-refinement.md) | The inductive declaration arm: its evidence, its theory side and its refinement. |
-| [module-interface.md](module-interface.md), [module-theory.md](module-theory.md), [module-refinement.md](module-refinement.md) | Module views and section artifacts. |
-| [image-interface.md](image-interface.md) | Startup images, frozen inputs, freeze and thaw. |
+| [module-interface.md](module-interface.md), [module-refinement.md](module-refinement.md) | Paper design for selecting source prefixes and replaying section artifacts. The Lean proof of module import is in [M6](stateful-layer-m6.md). |
+| [module-theory.md](module-theory.md) | Head renaming in the proof of `footprint_relative_soundness_and_consistency`. |
+| [image-interface.md](image-interface.md) | Paper design for external image sources. [M6](stateful-layer-m6.md) covers mapped loads, publication, freeze and thaw. |
 | [host-refinement.md](host-refinement.md) | The external declarations of the extraction and the linked library models: what the proof takes each to be, per pin. Read by the external-value check of the extraction. |
 | [kernel-end-statement.md](kernel-end-statement.md), [kernel-refinement.md](kernel-refinement.md) | The signed statement `KernelSound` (the specification text that `src/LeapRefinement/EndStatement/` transcribes for the call alphabets of milestones 1 to 3) and the refinement plan written for that statement. The proof uses definitions in that directory. Both exports take `StdLibAndImagePremises` from `src/LeapRefinement/Statement/BuildPremises.lean`. |
 
