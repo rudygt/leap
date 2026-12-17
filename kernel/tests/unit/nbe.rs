@@ -65,6 +65,56 @@ mod tests {
         )
     }
 
+    #[test]
+    fn exhaustion_suppresses_a_native_retry() {
+        let env = Environment::new();
+        let mut en = engine(&env);
+        en.wanted = Some(1);
+        en.budget.stop();
+        assert!(en.heartbeat().is_err());
+        assert_eq!(en.wanted(), Some(1));
+        en.budget.exhaust_memory();
+        assert!(en.heartbeat().is_err());
+        assert!(en.wanted().is_none());
+        assert!(en.budget.memory_exceeded());
+    }
+
+    #[test]
+    fn cached_walks_stop_before_publishing_a_cyclic_result() {
+        let env = Environment::new();
+        for increment in [false, true] {
+            let mut en = engine(&env);
+            en.budget = crate::limits::Budget::fixed(100);
+            let x = en.push(Val::Neutral(Head::Var(0, V(0)), 0));
+            let y = en.push(Val::Neutral(Head::Var(1, V(0)), 0));
+            en.s.vals[x.0 as usize].red = y.0;
+            en.s.vals[y.0 as usize].red = x.0;
+            if increment {
+                assert!(en.increment_operand(x, 0, y).is_err());
+            } else {
+                assert!(en.whnf(x).is_err());
+            }
+            assert!(en.budget.memory_exceeded());
+            assert_eq!(en.s.vals[x.0 as usize].whnf_or_domain, NONE);
+            assert_eq!(en.s.vals[y.0 as usize].whnf_or_domain, NONE);
+        }
+    }
+
+    #[test]
+    fn a_cached_walk_can_visit_every_value() {
+        let env = Environment::new();
+        let mut en = engine(&env);
+        let mut last = en.push(Val::Neutral(Head::Var(0, V(0)), 0));
+        let first = last;
+        for i in 1..8192 {
+            let next = en.push(Val::Neutral(Head::Var(i, V(0)), 0));
+            en.s.vals[last.0 as usize].red = next.0;
+            last = next;
+        }
+        en.s.vals[last.0 as usize].red = STUCK;
+        assert_eq!(en.whnf(first).unwrap(), last);
+    }
+
     /// A binder variable's level stays below `u32::MAX`.
     #[test]
     #[should_panic(expected = "binder depth overflow")]

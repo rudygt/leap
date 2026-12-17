@@ -6,6 +6,23 @@ mod tests {
     use std::num::NonZeroUsize;
 
     #[test]
+    fn a_query_declines_a_cyclic_reduction() {
+        use crate::env::{Decl, Kind};
+        let mut input = Input::new(NonZeroUsize::MIN);
+        let name = input.env.str_name(0, "Cyclic");
+        let value = input.t.constant(name, &[]);
+        let ty = input.t.node(Node::Sort(0));
+        // Install the cycle directly to exercise a query independently of declaration admission.
+        input.insert_decl(Decl {
+            name, params: vec![], ty, kind: Kind::Definition { value, hints: Hints::Abbrev },
+            unsafe_: false, partial: false, identity: None,
+        }).unwrap();
+        let err = input.whnf_under(vec![], value, 0).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(matches!(err.exception(), crate::error::KernelException::ExcessiveMemory));
+    }
+
+    #[test]
     fn whnf_and_def_eq_in_a_local_context() {
         let mut input = Input::new(NonZeroUsize::MIN);
         let name = input.env.str_name(0, "PropAlias");

@@ -114,4 +114,22 @@ mod tests {
             assert!(matches!(error.exception(), KernelException::DeepRecursion), "{error:?}");
         }
     }
+
+    #[test]
+    fn memory_polls_are_periodic_and_exhaustion_overrides_recovery() {
+        for mut budget in [Budget::unlimited(), Budget::fixed(5000)] {
+            for i in 0..=4096 {
+                budget.beat().unwrap();
+                assert_eq!(budget.sample_due(), i % 4096 == 0);
+            }
+            budget.check_store(5 << 30).unwrap();
+            let error = budget.check_store((5 << 30) + 1).unwrap_err();
+            assert_eq!(error.exit_code(), 2);
+            assert!(budget.spent());
+            budget.stop();
+            for e in [budget.beat().unwrap_err(), budget.finish(Ok(())).unwrap_err()] {
+                assert!(matches!(e.exception(), KernelException::ExcessiveMemory));
+            }
+        }
+    }
 }

@@ -26,6 +26,8 @@ python3 tests/threads.py                            # same output with one check
 
 The kernel does not have to match Lean's kernel exactly: the goal is a kernel that is sound, complete and practically as powerful as Lean's. Being stricter than Lean on inputs no elaborator produces is fine; rejecting anything real code needs is not.
 
+Each evaluator store has a fixed limit of 5 GiB of live table entries. The checker samples the store on the first heartbeat and every 4096 heartbeats thereafter. If the sample exceeds the limit, the checker declines with `KernelException::ExcessiveMemory` (exit 2). The limit excludes spare capacity, heap payloads such as large numerals and other stores. Walks following cached reductions are bounded by the current slot count.
+
 ## Bootstrap images and frozen bases
 
 The `leap_kernel::snapshot` library module provides `write_bootstrap` and `load_bootstrap_mapped` / `load_bootstrap_mapped_root` to persist and map a committed module-artifact replay, and `freeze` / `thaw` to share the same immutable base state in memory across sessions. `snapshot::path` keys base file names by the kernel build's ABI fingerprint.

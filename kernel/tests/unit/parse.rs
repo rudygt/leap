@@ -818,6 +818,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn workers_use_the_same_cache_groups() {
+        for total in [13, 257, 3 * LOCAL_CHUNK + 19, 17 * LOCAL_CHUNK + 3] {
+            for threads in [1, 4] {
+                let mut input = input_with(threads);
+                let names: Vec<_> = (0..total).map(|i| format!("group{total}t{threads}.n{i}")).collect();
+                queue_identities(&mut input, &names.iter().map(String::as_str).collect::<Vec<_>>());
+                input.check_queued_with_order((STORE_BYTES, STORE_BYTES), true).unwrap();
+                let prefix = format!("group{total}t{threads}.");
+                let stores = STORES.lock().unwrap();
+                let mut starts: Vec<usize> = stores.iter().filter_map(|(name, before, _)| {
+                    if before.is_some() { return None; }
+                    name.strip_prefix(&prefix)?.strip_prefix('n')?.parse().ok()
+                }).collect();
+                starts.sort_unstable();
+                assert_eq!(starts, (0..total).step_by(group_width(total)).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    /// The replay encounters two resource failures before an earlier invalid declaration.
+    #[test]
+    fn recheck_prefers_the_first_submission_even_after_a_decline() {
+        let mut input = input_with(1);
+        let names: Vec<_> = (0..64).map(|i| format!("replay{i}")).collect();
+        queue_identities(&mut input, &names.iter().map(String::as_str).collect::<Vec<_>>());
+        input.jobs[1].value = Some(input.t.node(Node::Sort(0)));
+        for i in [8, 2] {
+            let id = input.jobs[i].value.unwrap();
+            input.jobs[i].value = Some(input.t.app(id, id));
+            input.jobs[i].limits = crate::limits::Limits::spent();
+        }
+        let mut order = vec![8, 2, 7, 1];
+        order.extend((0..64).filter(|i| ![8, 2, 7, 1].contains(i)));
+        input.t.freeze();
+        let jobs = std::sync::Arc::new(std::mem::take(&mut input.jobs));
+        let (env, snapshot) = input.env.snapshot_for_checking();
+        let batch = Batch { jobs, order: std::sync::Arc::new(order), env, snapshot, reordered: true,
+            store_base: STORE_BASE_BYTES, store_max: STORE_BYTES };
+        let error = input.recheck(&batch, &[false; 64], 6).unwrap();
+        input.release_batch(batch);
+        assert_eq!(error.exit_code(), 1);
+        assert!(error.to_string().contains("replay1"), "{error}");
+        assert_eq!(store_of("replay7"), (None, 0));
+    }
+
+
     /// Coverage records each position once, as intervals that grow while positions follow on.
     #[test]
     fn coverage_extends_its_last_interval() {
@@ -989,7 +1036,7 @@ mod tests {
         drop(base);
         input.t.retire(lease);
         assert!(r.is_ok() && !panicked);
-        assert_eq!(covered, [(5, 10), (3, 5), (2, 3), (1, 2), (0, 1)]);
+        assert_eq!(covered, [(0, 10)]);
     }
 
     /// The cold re-check after a reordered batch fails checks again only the earlier declarations no worker covered:
@@ -1024,8 +1071,7 @@ mod tests {
     /// and in the cold re-check. The worker walks `gens_x`, a theorem whose check records a native authorisation, to
     /// `gens_a_last` in its generation, crosses into the next at `gens_b0` (after `autoParam`) and the one after at
     /// `gens_y` (after `semiOutParam`), each with a fresh store keeping the verdicts, as no engine-known name resolves
-    /// differently, and returns that store. The re-check of a later batch, which `settle_batch` hands the last store a
-    /// worker returned, checks `gens_d0` (after `optParam`) with it.
+    /// differently. The re-check of a later batch starts with a fresh store, even with pooled verdicts available.
     #[test]
     fn a_batch_over_context_generations_serves_each_check_its_generations_store() {
         use crate::declaration::{Declaration, Safety, Signature};
@@ -1077,8 +1123,9 @@ mod tests {
         assert_eq!(store_of("gens_b0"), (Some(a), kept));
         assert_eq!(store_of("gens_y").0, Some(b));
         let returned = input.stores.last().unwrap();
-        assert!(returned.generation() == Some(c) && returned.authorizations() > 0);
-        // A later batch, failing at `gens_late`, whose re-check gets that store.
+        assert_eq!(returned.generation(), Some(c));
+        // Give the pool a native verdict that the re-check must not inherit.
+        input.stores.last_mut().unwrap().verdicts().insert(div, true);
         axiom_named(&mut input, "optParam", prop);
         let d0 = define(&mut input, "gens_d0", arrow, identity);
         let uses_d0 = input.t.constant(d0, &[]);
@@ -1101,8 +1148,7 @@ mod tests {
         let error = input.recheck(&batch, &seen, batch.jobs.len()).unwrap().to_string();
         assert!(error.contains("gens_late"), "{error}");
         input.release_batch(batch);
-        assert_eq!(store_of("gens_d0").0, Some(c));
-        assert!(store_of("gens_d0").1 > 0);
+        assert_eq!(store_of("gens_d0"), (None, 0));
     }
 
     /// Declarations `fd_{tag}{i}` for `i < count`, each `Prop → Prop`.

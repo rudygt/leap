@@ -194,7 +194,7 @@ fn verify(t: &mut Terms, env: &Environment, context: &Context, verdicts: &mut Fx
     let mut verifier = Verifier { en: engine, next: 0, one: 0, nat, zero, succ, boolean: None };
     verifier.one = verifier.en.t.succ(0);
     verifier.boolean = boolean(env, &known);
-    let verdict = verifier.op(op, n, env, &closure).is_some();
+    let verdict = verifier.op(op, n, env, &closure).is_some() && !verifier.en.budget.memory_exceeded();
     *t = verifier.en.into_parts().0;
     t.rewind(checkpoint);
     verdict

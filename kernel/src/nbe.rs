@@ -1957,7 +1957,7 @@ impl<'a> Engine<'a> {
     /// The operation whose missing verdict stopped the check, which its owner authorizes (`native::authorized`)
     /// before checking again.
     pub(crate) fn wanted(&self) -> Option<Name> {
-        self.wanted
+        if self.budget.may_retry() { self.wanted } else { None }
     }
 
     pub(crate) fn limit_recursion(&mut self, max_rec_depth: u32) {
@@ -3995,6 +3995,15 @@ impl<'a> Engine<'a> {
             && self.s.vals.len() - start >= (start / 16).max(16 * 1024)
     }
 
+    /// Cached reductions can extend a walk without taking a heartbeat. Bound its scratch
+    /// entries by the current slot count. Slot zero is unused, so a walk that visits each
+    /// value once fits, including values created along the way.
+    #[cold]
+    fn fail_walk_limit(&mut self) -> Fail {
+        let error = self.budget.exhaust_memory();
+        self.fail(error)
+    }
+
     fn whnf_walk(&mut self, v: V) -> Result<V> {
         let mut cur = v;
         let mut trail = SmallVec::<[V; 8]>::new();
@@ -4002,6 +4011,9 @@ impl<'a> Engine<'a> {
             if self.s.vals[cur.0 as usize].whnf_or_domain != NONE {
                 cur = V(self.s.vals[cur.0 as usize].whnf_or_domain);
                 break;
+            }
+            if trail.len() >= self.s.vals.len() {
+                return Err(self.fail_walk_limit());
             }
             match self.step(cur, true)? {
                 Some(r) if matches!(self.view().val(r), Val::Neutral(..)) => {
@@ -4084,10 +4096,15 @@ impl<'a> Engine<'a> {
     /// cancelled, every heartbeat fails, and so does the check.
     #[inline]
     fn heartbeat(&mut self) -> Result<()> {
-        match self.budget.beat() {
-            Ok(()) => Ok(()),
-            Err(error) => Err(self.fail(error)),
+        if let Err(error) = self.budget.beat() {
+            return Err(self.fail(error));
         }
+        if self.budget.sample_due() {
+            if let Err(error) = self.budget.check_store(self.s.live_size()) {
+                return Err(self.fail(error));
+            }
+        }
+        Ok(())
     }
 
     /// The value of definition `n` at `levels`, evaluated once per store.
@@ -4310,12 +4327,17 @@ impl<'a> Engine<'a> {
         let mut pending = Vec::new();
         let mut stamp_root = self.s.vals[root.0 as usize].whnf_or_domain == NONE;
         loop {
+            let mut steps = 0;
             while let Val::Neutral(head, sp) = self.view().val(cur) {
                 let slot = &self.s.vals[cur.0 as usize];
                 if slot.whnf_or_domain != NONE {
                     cur = V(slot.whnf_or_domain);
                     break;
                 }
+                if steps >= self.s.vals.len() {
+                    return Err(self.fail_walk_limit());
+                }
+                steps += 1;
                 if slot.red == NONE
                     && matches!(head, Head::Const(n, _, Class::Definition) if n == add)
                     && self.view().spine_len(sp) == 2
@@ -4326,6 +4348,9 @@ impl<'a> Engine<'a> {
                     if a1 == one
                         && matches!(self.view().val(a0), Val::Neutral(Head::Const(_, _, Class::Recursor), _))
                     {
+                        if pending.len() >= self.s.vals.len() {
+                            return Err(self.fail_walk_limit());
+                        }
                         pending.push((root, cur));
                         root = a0;
                         cur = root;

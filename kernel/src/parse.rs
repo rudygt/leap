@@ -2521,7 +2521,7 @@ impl Input {
     /// any ordinary failure.
     fn settle_batch(&mut self, dispatched: Vec<Dispatched>, batch: Batch) -> Result<()> {
         let job_count = batch.jobs.len();
-        // The original indices some worker returned as checked.
+        // The original indices a worker checked, including any failed check.
         let mut seen = vec![false; job_count];
         let mut covered_count = 0usize;
         let mut coverage_ok = true;
@@ -2537,6 +2537,10 @@ impl Input {
                 self.stores.push(store);
             }
             if let Some(failure) = failure {
+                // Recheck starts after the failed check, including a failure at the group's first position.
+                if !lost {
+                    seen[failure.0] = true;
+                }
                 keep_earliest(if lost { &mut panic } else { &mut earliest }, failure);
             }
             match covered_indices(&batch.order, &covered, &mut seen) {
@@ -2554,8 +2558,7 @@ impl Input {
                 }
             }
             (None, Some((err_idx, err))) => Err(if batch.reordered && err_idx > 0 {
-                // Cold path: re-check any unverified job preceding `err_idx` in original submission order so the
-                // reported error is independent of the reordered schedule and thread count.
+                // Reproduce the cache history of every unseen job preceding the failure in submission order.
                 self.recheck(&batch, &seen, err_idx).unwrap_or(err)
             } else {
                 err
@@ -2568,8 +2571,7 @@ impl Input {
             err
         })
     }
-    /// The cold re-check of the jobs of `batch` before `before` that no worker covered, under [`catch_worker`]: the first
-    /// failure it finds, a panic included.
+    /// Check every unseen job preceding `before`, returning the earliest failure or a worker panic.
     fn recheck(&mut self, batch: &Batch, seen: &[bool], before: usize) -> Option<crate::error::Error> {
         let (terms, lease) = self.t.fork_leased();
         let base = terms.checkpoint();
@@ -2635,10 +2637,6 @@ impl Input {
             i += 1;
         }
         verdicts
-    }
-    /// The engine-known names as the environment names them ([`crate::synthetic::Context::LIVE`]).
-    pub(crate) fn live_known(&self) -> crate::nbe::Known {
-        crate::nbe::Known::new(&self.env, &crate::synthetic::Context::LIVE)
     }
     /// The binary Nat operations the current view resolves a spelling to (`spelling`).
     pub(crate) fn visible_operations(&self) -> Vec<Name> {
@@ -2764,8 +2762,10 @@ impl Input {
             let queues: std::sync::Arc<Vec<std::sync::Mutex<(usize, usize)>>> = std::sync::Arc::new(
                 (0..workers)
                     .map(|w| {
-                        let s = w * total / workers;
-                        let e = (w + 1) * total / workers;
+                        let width = group_width(total);
+                        let groups = total.div_ceil(width);
+                        let s = (w * groups / workers * width).min(total);
+                        let e = ((w + 1) * groups / workers * width).min(total);
                         std::sync::Mutex::new((s, e))
                     })
                     .collect(),
@@ -2795,8 +2795,7 @@ impl Input {
         let mut dispatched = Vec::with_capacity(workers);
         for worker_id in 0..workers {
             let (terms, lease) = self.t.fork_leased();
-            // A store refers only to frozen terms and its own universe levels,
-            // so it keeps its values and caches from one batch to the next.
+            // A worker returns its store to the pool even if it claims no group.
             let store = self.pooled_store();
             match self.checkers.run(work(worker_id, terms, store)) {
                 Ok(handle) => dispatched.push(Dispatched { handle, lease }),
@@ -2880,9 +2879,19 @@ const STORE_BASE_BYTES: usize = 4 << 20;
 const DECAY_STREAK: u32 = 4;
 /// Minimum batch size to reorder for worker store locality.
 const REORDER_MIN_JOBS: usize = 256;
-/// Chunk sizes for contiguous per-worker ranges and tail work-stealing.
-const LOCAL_CHUNK: usize = 64;
-const STEAL_MAX: usize = 512;
+/// Workers share cached reductions only within one fixed group of schedule positions.
+/// A worker takes a whole group even when stealing, so its cache history depends only on the batch.
+const LOCAL_CHUNK: usize = 1024;
+
+/// Divide small batches into enough groups for parallel checking. A group width divides
+/// the queue stride, so neither a front claim nor a tail steal splits a group.
+fn group_width(total: usize) -> usize {
+    let mut width = 1;
+    while width < LOCAL_CHUNK && width * 16 < total {
+        width *= 2;
+    }
+    width
+}
 
 /// A dispatched worker and the lease of its term fork, retired once its handle has delivered.
 struct Dispatched {
@@ -3281,6 +3290,12 @@ impl CheckingBudget {
         }
     }
 
+    /// A fresh group's adaptive budget. The release flag covers the entire worker run.
+    fn restart(&mut self) {
+        self.bytes = self.base;
+        self.small_streak = 0;
+    }
+
     fn decide(&mut self, live_before: usize, live_size: usize, cap_size: usize) -> StoreAction {
         let delta = live_size.saturating_sub(live_before);
         let doubled = delta.saturating_mul(2);
@@ -3371,7 +3386,7 @@ impl Ranges for Shared<'_> {
 }
 
 /// The next range of schedule positions worker `worker_id` checks: a chunk from the front of its own queue, else the
-/// back half (at most `STEAL_MAX`) of the fullest other queue, the first of equals; `None` once every queue is empty.
+/// last chunk of the fullest other queue, the first of equals; `None` once every queue is empty.
 /// Each queue's guard is released through `page_cache::unlock` as soon as it is read or written back, so no two are held
 /// at once.
 fn claim_range(
@@ -3399,7 +3414,7 @@ fn claim_range(
         unlock(q);
         return None;
     }
-    let steal = (rem / 2).clamp(1, STEAL_MAX).min(rem);
+    let steal = (1 + (q.1 - 1) % LOCAL_CHUNK).min(rem);
     let e = q.1;
     q.1 -= steal;
     unlock(q);
@@ -3572,8 +3587,13 @@ fn check_positions(
     base: crate::term::TermsCheckpoint,
     budget: &mut CheckingBudget,
 ) -> (Terms, Store, std::result::Result<(), (usize, crate::error::Error)>) {
+    let width = group_width(order.len());
     let mut position = start;
     while position < end {
+        if position % width == 0 {
+            store = Store::default();
+            budget.restart();
+        }
         let orig_idx = order[position];
         let r;
         (t, store, r) = check_one(t, env, store, &jobs[orig_idx], base, budget);
@@ -3655,24 +3675,48 @@ struct RecheckState<'a> {
     base: crate::term::TermsCheckpoint,
 }
 
-/// The cold re-check, run under [`catch_worker`]: check again, in submission order, each job before `before` that no
-/// worker covered, recording in `progress.at` the one being checked; its first failure and its store.
+/// A partially checked group ends its checked prefix at a failure. As in `check_one`, no store
+/// survives that failure. Run each remaining suffix in schedule order through its last job that
+/// could precede the reported error. A later error in the prefix cannot hide an earlier one.
 fn recheck_run(mut state: RecheckState<'_>, progress: &mut Progress) -> (Option<(usize, crate::error::Error)>, Store) {
-    let mut orig_idx = 0;
-    while orig_idx < state.before {
-        if !state.seen[orig_idx] {
-            progress.at = orig_idx;
-            let job = &state.batch.jobs[orig_idx];
+    let order = &state.batch.order;
+    let mut earliest = None;
+    let width = group_width(order.len());
+    let mut start = 0;
+    while start < order.len() {
+        let end = (start + width).min(order.len());
+        let mut stop = end;
+        while stop > start && (order[stop - 1] >= state.before || state.seen[order[stop - 1]]) {
+            stop -= 1;
+        }
+        let mut pos = start;
+        while pos < stop && state.seen[order[pos]] {
+            pos += 1;
+        }
+        if pos < stop {
+            state.store = Store::default();
+            progress.budget.restart();
+        }
+        while pos < stop {
+            let idx = order[pos];
+            progress.at = idx;
+            let job = &state.batch.jobs[idx];
             let (t, store, r) = check_one(state.terms, &state.batch.env, state.store, job, state.base, &mut progress.budget);
             state.terms = t;
             state.store = store;
             if let Err(e) = r {
-                return (Some((orig_idx, e)), state.store);
+                state.terms.rewind(state.base);
+                progress.budget.restart();
+                if idx < state.before {
+                    state.before = idx;
+                    earliest = Some((idx, e));
+                }
             }
+            pos += 1;
         }
-        orig_idx += 1;
+        start = end;
     }
-    (None, state.store)
+    (earliest, state.store)
 }
 
 fn check_job(
