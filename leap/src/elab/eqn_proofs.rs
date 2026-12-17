@@ -213,14 +213,19 @@ impl<C: Core> Elab<C> {
         if self.in_imported_realization {
             self.realization_local_consts.insert(n);
         }
-        self.dropped_realized.remove(&n);
+        let was_dropped = self.dropped_realized.remove(&n);
         let old = (self.branch_realized.contains(&n), self.async_realized.contains(&n));
         let mut export = None;
         let mut proof_only = false;
         self.branch_realized.insert(n);
         if self.async_proof {
-            self.async_realized.insert(n);
-            self.async_log.push(n);
+            // A constant already present on the main branch stays main-branch; replaying a
+            // nested realization inside a later asynchronous proof must not mark it async-only.
+            let already_on_main = !was_dropped && !old.1 && self.m.find(n).is_some() && !self.held_realizations.contains_key(&n);
+            if !already_on_main {
+                self.async_realized.insert(n);
+                self.async_log.push(n);
+            }
         } else if !self.in_example && self.async_realized.remove(&n) {
             proof_only = self.branch_only_realized.remove(&n);
             // Realized again on the main branch: its public view is this realization's (`asyncConstsMap.public`),
