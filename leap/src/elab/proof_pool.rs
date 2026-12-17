@@ -425,16 +425,6 @@ pub(crate) fn try_offload_command_linters(
         return Ok(false);
     };
 
-    let header_info = match e.lean_meta_capture_command_info(
-        &mut session.main_info_verifier,
-        &mut session.main_info_pure_cache,
-    ) {
-        Ok(h) => h,
-        Err(_) => {
-            e.proof_pool = Some(session);
-            return Ok(false);
-        }
-    };
     let cmd_id = session.current_cmd_id;
 
     // A linter observes the completed command, including the declaration,
@@ -443,6 +433,18 @@ pub(crate) fn try_offload_command_linters(
     let env_cap = BranchProofSignature::capture_lint_env(e, &mut session.capture, &session.step_log);
     let (target_step, transient, native_scope, options) = match env_cap {
         Ok(v) => v,
+        Err(_) => {
+            e.proof_pool = Some(session);
+            return Ok(false);
+        }
+    };
+    // A nonportable command environment keeps its linter on this thread.
+    // Only consume the command trees once the worker can take that environment.
+    let header_info = match e.lean_meta_capture_command_info(
+        &mut session.main_info_verifier,
+        &mut session.main_info_pure_cache,
+    ) {
+        Ok(h) => h,
         Err(_) => {
             e.proof_pool = Some(session);
             return Ok(false);
