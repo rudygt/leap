@@ -690,6 +690,11 @@ def poolLinter : Linter where
     if stx.isMissing then throwError "expected command syntax"
     unless (← poolTask.get).get == 1 do throwError "wrong task result"
     poolTask.set (Task.spawn fun _ => 1)
+    if stx.isOfKind ``Lean.Parser.Command.declaration then
+      let name := stx[1][1][0].getId
+      let env ← getEnv
+      unless env.contains name do throwError "missing declaration {name}"
+      if name != `poolAdd63 && env.contains `poolAdd63 then throwError "saw a later declaration"
 def poolModuleLinter : ModuleLinter where
   run := fun cmds => do
     let decls := cmds.filter (·.isOfKind ``Lean.Parser.Command.declaration)
