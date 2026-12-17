@@ -109,6 +109,7 @@ use std::sync::{Arc, Condvar, Mutex};
 struct PoolQueue {
     jobs: VecDeque<Job>,
     closed: bool,
+    startup_error: Option<String>,
 }
 
 /// Multi-worker pool for intra-module proof bodies and stateless frontend linters.
@@ -116,14 +117,14 @@ struct PoolQueue {
 pub(super) struct ProofPool {
     queue: Arc<(Mutex<PoolQueue>, Condvar)>,
     max_workers: usize,
-    threads: Vec<JoinHandle<()>>,
+    threads: Vec<JoinHandle<Result<(lean_rt::prims::io::Observed, bool), String>>>,
     worker_steps: Vec<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl ProofPool {
     pub(super) fn new(max_workers: usize) -> Self {
         Self {
-            queue: Arc::new((Mutex::new(PoolQueue { jobs: VecDeque::new(), closed: false }), Condvar::new())),
+            queue: Arc::new((Mutex::new(PoolQueue { jobs: VecDeque::new(), closed: false, startup_error: None }), Condvar::new())),
             max_workers: max_workers.max(1),
             threads: Vec::new(),
             worker_steps: Vec::new(),
@@ -152,12 +153,19 @@ impl ProofPool {
                 let (mut elab, _lifetime) = match bootstrap() {
                     Ok(started) => started,
                     Err(error) => {
-                        eprintln!("proof worker {idx} startup failed: {error}");
-                        return;
+                        // Drop outstanding senders so a caller waiting for the first
+                        // job is released even if no worker could enter the module.
+                        let (lock, cv) = &*queue;
+                        let mut q = lock.lock().expect("proof pool lock");
+                        q.startup_error = Some(error.clone());
+                        q.closed = true;
+                        q.jobs.clear();
+                        cv.notify_all();
+                        return Err(error);
                     }
                 };
+                super::lean_meta::record_file_reads(&mut elab);
                 let mut cursor = WorkerCursor::default();
-                let mut jobs_done: usize = 0;
                 let (lock, cv) = &*queue;
                 loop {
                     let job = {
@@ -174,7 +182,6 @@ impl ProofPool {
                     };
                     let Some(job) = job else { break };
                     job(&mut elab, &mut cursor);
-                    jobs_done += 1;
                     worker_step.store(cursor.step, std::sync::atomic::Ordering::Release);
                     if cursor.info_pure_cache.len_roots() > 1024 {
                         cursor.info_pure_cache.clear();
@@ -190,6 +197,9 @@ impl ProofPool {
                         crate::elab::return_freed_memory();
                     }
                 }
+                super::lean_meta::with_proof_runtime(&mut elab, |rt| {
+                    rt.io.take_observed().map(|o| (o, rt.file_name_observed()))
+                }).flatten().ok_or_else(|| "missing proof runtime observations".to_string())
             })
             .map_err(|e| format!("spawning proof pool worker: {e}"))?;
         self.threads.push(handle);
@@ -204,6 +214,9 @@ impl ProofPool {
         let (result, reply) = channel();
         let (lock, cv) = &*self.queue;
         let mut q = lock.lock().expect("proof pool lock");
+        if let Some(error) = &q.startup_error {
+            return Err(error.clone());
+        }
         q.jobs.push_back(Box::new(move |elab, cursor| {
             let _ = result.send(work(elab, cursor));
         }));
@@ -223,14 +236,32 @@ impl ProofPool {
     }
 }
 
+impl ProofPool {
+    /// File reads and source path observations affect the cached module even
+    /// when they only happened in a proof body or a linter.
+    pub(super) fn finish(mut self, e: &mut Elab<Meta>) -> Result<(), String> {
+        self.close();
+        while let Some(thread) = self.threads.pop() {
+            let (reads, path) = thread.join().map_err(|_| "proof worker panicked")??;
+            super::lean_meta::with_proof_runtime(e, |rt| {
+                rt.io.merge_observations(reads);
+                if path { rt.set_file_name_observed(true); }
+            }).ok_or("missing command runtime")?;
+        }
+        Ok(())
+    }
+
+    fn close(&self) {
+        let (lock, cv) = &*self.queue;
+        let mut q = lock.lock().expect("proof pool lock");
+        q.closed = true;
+        cv.notify_all();
+    }
+}
+
 impl Drop for ProofPool {
     fn drop(&mut self) {
-        {
-            let (lock, cv) = &*self.queue;
-            let mut q = lock.lock().expect("proof pool lock");
-            q.closed = true;
-            cv.notify_all();
-        }
+        self.close();
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }

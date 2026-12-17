@@ -2235,7 +2235,7 @@ enum RuntimeInitialization<C: Core> {
     Reuse(
         lean_rt::interp::InitializedConstants,
         lean_rt::interp::SharedImports<MetaHost<C>>,
-        Option<lean_rt::interp::SharedLocalRegistry>,
+        lean_rt::interp::SharedLocalRegistry,
         WorkerBootstrap,
     ),
 }
@@ -2265,7 +2265,7 @@ impl<C: Core> Meta<C> {
 
     fn from_initialized_images(path: &str, images: Images, initialized: lean_rt::interp::InitializedConstants,
         shared: lean_rt::interp::SharedImports<MetaHost<C>>,
-        local_registry: Option<lean_rt::interp::SharedLocalRegistry>,
+        local_registry: lean_rt::interp::SharedLocalRegistry,
         bootstrap: WorkerBootstrap) -> Box<Self> {
         Self::from_images_with_initialization(path, images, RuntimeInitialization::Reuse(initialized, shared, local_registry, bootstrap))
     }
@@ -2289,7 +2289,7 @@ impl<C: Core> Meta<C> {
             }
             RuntimeInitialization::Reuse(initialized, shared, local_registry, bootstrap) => {
                 let (rt, im) = load_rt::<C>(images, Some(shared));
-                (rt, im, Some(initialized), local_registry, Some(bootstrap))
+                (rt, im, Some(initialized), Some(local_registry), Some(bootstrap))
             }
         };
         log_meta("load_rt");
@@ -3145,14 +3145,9 @@ pub(in crate::elab) fn sync_worker_local_registry<C: Core>(e: &mut Elab<C>) {
     }
 }
 
-pub(in crate::elab) fn finish_worker_tasks<C: Core>(e: &mut Elab<C>) {
-    if let Some(mut meta) = Meta::enter(e) {
-        let _ = lean_rt::tasks::finish(&mut meta.rt);
-    }
-}
-
-pub(in crate::elab) fn is_meta_reentered<C: Core>(e: &mut Elab<C>) -> bool {
-    Meta::enter(e).is_some_and(|m| m.reentered())
+pub(in crate::elab) fn finish_worker_tasks<C: Core>(e: &mut Elab<C>) -> Result<(), String> {
+    let mut meta = Meta::enter(e).ok_or("proof worker has no Lean runtime")?;
+    lean_rt::tasks::finish(&mut meta.rt).map_err(|Trap(message)| message)
 }
 
 pub fn enter_module<C: Core>(e: &Elab<C>, view: &[(crate::name::Name, bool)], order: &[(crate::name::Name, bool)]) {
@@ -3706,6 +3701,12 @@ const FRONTEND_LINTER_REFS: [&str; 3] = [
     "_private.LeapMeta.0.Leap.frontendLinterStates",
     "_private.LeapMeta.0.Leap.frontendCodeQualityEntryTasks",
 ];
+
+fn frontend_cell<C: Core>(rt: &mut Rt<MetaHost<C>>, name: &str) -> Result<Obj<lean_rt::view::StRef<Any>>, String> {
+    let f = rt.find_str(name).ok_or_else(|| format!("unknown frontend reference {name}"))?;
+    let value = rt.call_objs(f, Vec::new()).map_err(|Trap(t)| t)?;
+    value.borrow().as_any_ref().map(|r| r.to_owned()).ok_or_else(|| format!("{name} is not a reference"))
+}
 
 /// Save `LeapMeta`'s cross-command frontend linter state at a command boundary.
 pub(crate) fn save_frontend_linters<C: Core>(e: &mut Elab<C>) -> FrontendLinterCheckpoint {
@@ -5859,22 +5860,55 @@ impl<C: Core> Elab<C> {
         ok
     }
 
-    /// Append a command syntax to `Leap.frontendLintCommands` on the main thread when its linters run asynchronously,
-    /// so end-of-file module linters (`runModuleLintersAsync`) still see every command.
-    pub(crate) fn lean_meta_record_frontend_lint_cmd(&mut self, stx: &crate::syntax::Syntax) {
-        let Some(mut meta) = Meta::enter(self) else { return };
+    /// Reserve the worker's place among synchronous linter tasks. The terminal
+    /// command reads both arrays in source order, regardless of completion order.
+    pub(crate) fn lean_meta_record_frontend_lint_cmd(&mut self, stx: &crate::syntax::Syntax) -> Result<usize, String> {
+        let mut meta = Meta::enter(self).ok_or("missing command runtime")?;
         let rt = &mut meta.rt;
-        if let Some(f) = rt.find_str("_private.LeapMeta.0.Leap.frontendLintCommands")
-            && let Ok(r) = rt.call_objs(f, Vec::new())
-            && let Some(cell) = r.borrow().as_any_ref()
-        {
-            let lean_stx = syntax::to_lean_owned(&mut rt.host, stx).erase();
-            let arr = cell.get_owned();
-            if let Ok(typed) = arr.downcast::<lean_rt::view::Array<Any>>() {
-                let next = typed.push(lean_stx).erase();
-                let _ = cell.swap(rt, next);
+        let syntax = syntax::to_lean_owned(&mut rt.host, stx).erase();
+        let empty = lean_rt::tasks::pure_task(rt, Obj::<lean_rt::view::Array<Any>>::empty().erase());
+        let mut index = 0;
+        for (name, value) in [(FRONTEND_LINTER_REFS[0], syntax), (FRONTEND_LINTER_REFS[2], empty)] {
+            let cell = frontend_cell(rt, name)?;
+            index = cell.borrow().take_with(rt, |_, a| {
+                let a = a.downcast::<lean_rt::view::Array<Any>>().map_err(Trap)?;
+                let n = a.borrow().as_slice().len();
+                Ok((a.push(value).erase(), n))
+            }).map_err(|Trap(t)| t)?;
+        }
+        Ok(index)
+    }
+
+    /// The worker's completed tasks never leave their runtime. Only the pure
+    /// code quality entries cross threads, and the next command starts empty.
+    pub(crate) fn take_lint_entries(&mut self) -> Result<Vec<PublishedObj>, String> {
+        let mut meta = Meta::enter(self).ok_or("missing linter runtime")?;
+        let rt = &mut meta.rt;
+        let commands = frontend_cell(rt, FRONTEND_LINTER_REFS[0])?;
+        commands.borrow().swap(rt, Obj::<lean_rt::view::Array<Any>>::empty().erase()).map_err(|Trap(t)| t)?;
+        let cell = frontend_cell(rt, FRONTEND_LINTER_REFS[2])?;
+        let tasks = cell.borrow().swap(rt, Obj::<lean_rt::view::Array<Any>>::empty().erase()).map_err(|Trap(t)| t)?;
+        let mut entries = Vec::new();
+        for task in tasks.borrow().children() {
+            let results = lean_rt::tasks::task_value(rt, task.to_owned()).map_err(|Trap(t)| t)?;
+            for entry in results.borrow().children() {
+                entries.push(PublishedObj::pure(entry.to_owned())?);
             }
         }
+        Ok(entries)
+    }
+
+    pub(crate) fn commit_lint_entries(&mut self, index: usize, entries: Vec<PublishedObj>) -> Result<(), String> {
+        if entries.is_empty() { return Ok(()); }
+        let mut meta = Meta::enter(self).ok_or("missing command runtime")?;
+        let rt = &mut meta.rt;
+        let cell = frontend_cell(rt, FRONTEND_LINTER_REFS[2])?;
+        let task = lean_rt::tasks::pure_task(rt, Obj::array(entries.into_iter().map(PublishedObj::into_obj)));
+        cell.borrow().take_with(rt, |_, a| {
+            let mut a = a.downcast::<lean_rt::view::Array<Any>>().map_err(Trap)?;
+            a.replace(index, task);
+            Ok((a.erase(), ()))
+        }).map_err(|Trap(t)| t)
     }
 
     /// Convert the main thread's command info trees and capture them as `BranchInfoTrees` for an async linter worker.

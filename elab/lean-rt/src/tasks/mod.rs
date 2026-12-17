@@ -539,7 +539,8 @@ pub(super) fn pending_task<H: Host>(rt: &mut Rt<H>, action: Obj) -> Obj {
     Obj::pending_task(action, rt.tasks.id)
 }
 
-fn pure_task<H: Host>(rt: &mut Rt<H>, result: Obj) -> Obj {
+/// Create a completed task in this runtime for an already computed result.
+pub fn pure_task<H: Host>(rt: &mut Rt<H>, result: Obj) -> Obj {
     let lasting = lasting_without_conversion(rt, result.borrow());
     let task = Obj::completed_task(result, rt.tasks.id);
     if lasting { task.borrow().task_mark_result_converted(); }
@@ -728,7 +729,7 @@ fn run_ready<H: Host>(rt: &mut Rt<H>) -> R<bool> {
     }
 }
 
-fn task_value<H: Host>(rt: &mut Rt<H>, task: Obj) -> R<Obj> {
+pub fn task_value<H: Host>(rt: &mut Rt<H>, task: Obj) -> R<Obj> {
     loop {
         if let Some(result) = value(rt, task.borrow())? {
             return Ok(result);

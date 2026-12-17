@@ -32,11 +32,20 @@ impl ProofRuntime {
         let mut meta = Meta::<NativeMeta>::enter(e).ok_or("no Lean meta layer")?;
         let rt = &mut meta.rt;
         let expected_extensions = std::sync::Arc::new(env::extension_names(rt).map_err(|Trap(error)| error)?);
+        // The frontend's module and command state is runtime-local. User
+        // initializers and their registrations still have process-wide identity.
+        let private = super::FRONTEND_LINTER_REFS.into_iter().chain([
+            "Leap.fileRef",
+            "_private.LeapMeta.0.Leap.commandPosRef",
+            "_private.LeapMeta.0.Leap.frontendProfile",
+            "Leap.closedTermsBefore",
+            "Leap.compileNGenCounts",
+        ]).filter_map(|name| rt.find_str(name)).collect::<Vec<_>>();
         Ok(Self {
             path,
             images: rt.host.im.clone(),
             expected_extensions,
-            initialized: rt.initialized_constants(),
+            initialized: rt.initialized_constants_except(&private),
             imports_directory: rt.shared_imports(),
             local_registry: rt.shared_local_registry(),
             bootstrap: std::sync::Arc::new(super::WorkerBootstrap::capture(rt)),
@@ -69,7 +78,7 @@ impl ProofRuntime {
             self.images,
             self.initialized,
             self.imports_directory,
-            Some(self.local_registry),
+            self.local_registry,
             (*self.bootstrap).clone(),
         );
         self.precompiled.install_loaded_libs(&mut meta.rt);

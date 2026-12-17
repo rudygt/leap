@@ -1028,9 +1028,6 @@ pub struct Exts {
     realizations: realize::Scopes,
     /// The import roots running programs' `importModules` made (`import_modules`), which number the next one's name.
     import_roots: usize,
-    /// The evaluations that installed declarations of an environment of their own (`load_reachable`), which number the
-    /// next one's scope.
-    eval_scopes: usize,
     /// The name each such evaluation ran under, by its function and its environment's own declarations (persistent, so
     /// their addresses are theirs): another evaluation of them reuses the scope its functions were installed under.
     eval_scoped: rustc_hash::FxHashMap<(u32, Vec<usize>), Ref<'static, lean::Name>>,
@@ -12271,8 +12268,10 @@ fn load_reachable<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, n: Ref<'_, lean::Nam
     if let Some(&scoped) = rt.host.exts.eval_scoped.get(&key) {
         return Ok(scoped);
     }
-    let k = rt.host.exts.eval_scopes;
-    rt.host.exts.eval_scopes += 1;
+    // A closure can escape through an IO.Ref to a different runtime. Its
+    // scoped function name must be unique across the shared ID space.
+    static NEXT_EVAL_SCOPE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let k = NEXT_EVAL_SCOPE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let decls = Obj::<lean_rt::view::Array<lean::IrDecl>>::array_of(own.iter().map(|&d| d.to_owned()));
     let out = lean_rt::calls::scope_ir_decls(rt, Obj::<lean_rt::view::Nat>::small(k), decls, n.to_owned())?.persist();
     let (decls, scoped) = (out.fst(), out.snd());

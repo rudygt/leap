@@ -78,6 +78,7 @@ struct LintJobPacket {
 }
 
 struct LintResultPacket {
+    entries: Vec<lean_rt::obj::PublishedObj>,
     errors: Vec<String>,
     messages: Vec<String>,
     worker_iconv_us: u64,
@@ -111,6 +112,7 @@ struct CommandBucket {
     main_messages: Vec<String>,
     proof_messages: Vec<String>,
     lint_messages: Vec<String>,
+    lint_index: usize,
     errors: Vec<String>,
     cmd_index: usize,
     cmd_line: usize,
@@ -167,11 +169,12 @@ pub(crate) struct ProofPoolSession {
     main_info_pure_cache: PureNodeCache,
     captured_runtime: Option<ProofRuntime>,
     step_log_pruned: usize,
-    pool: Option<ProofPool>,
     pending_proofs: VecDeque<PendingProof>,
     waiting_lints: VecDeque<WaitingLint>,
     pending_lints: VecDeque<PendingLint>,
+    // Drop the sender before the pool joins its threads, including on early errors.
     inline_lint: Option<InlineLintHandle>,
+    pool: Option<ProofPool>,
     buckets: Vec<CommandBucket>,
     deferred_driver_patches: Vec<(Name, Const, Vec<Name>, Vec<Const>, Vec<Const>)>,
     current_cmd_id: usize,
@@ -333,7 +336,9 @@ pub(super) fn try_dispatch_eligible_body(
     inputs: &DeclBodyInputs,
     commit: &AsyncProofCommit,
 ) -> R<Option<Elaborated>> {
-    if e.in_example || e.m.opts().proof_as_sorry || e.m.opts().in_server {
+    // A Lean caller can inspect its nested command's snapshot tasks and info
+    // trees immediately on return, before the frontend commits this command.
+    if e.info_readers != 0 || e.in_example || e.m.opts().proof_as_sorry || e.m.opts().in_server {
         return Ok(None);
     }
     let Some(mut session) = e.proof_pool.take() else {
@@ -572,7 +577,7 @@ pub(crate) fn try_offload_command_linters(
         };
         let stx = BranchSyntax::capture(top_ref, &e.m.st, &e.file_text);
         session.stats.lint_capture_us += t0.elapsed().as_micros() as u64;
-        e.lean_meta_record_frontend_lint_cmd(top_ref);
+        session.buckets[cmd_id].lint_index = e.lean_meta_record_frontend_lint_cmd(top_ref)?;
 
         let handle = session.inline_lint.take().expect("checked inline_lint");
         let _ = handle.attach_tx.send(InlineLintAttach::Run {
@@ -606,7 +611,7 @@ pub(crate) fn try_offload_command_linters(
     };
     let stx = BranchSyntax::capture(top_ref, &e.m.st, &e.file_text);
     session.stats.lint_capture_us += t0.elapsed().as_micros() as u64;
-    e.lean_meta_record_frontend_lint_cmd(top_ref);
+    session.buckets[cmd_id].lint_index = e.lean_meta_record_frontend_lint_cmd(top_ref)?;
 
     let remaining_proofs = session.pending_proofs.iter().filter(|p| p.cmd_id == cmd_id).count();
     let packet = LintJobPacket {
@@ -672,7 +677,6 @@ fn run_pool_job(
                 return Ok(());
             }
         };
-        // Fable #1: clear transient caches so worker and inline start from the exact same baseline.
         e.m.clear_proof_caches();
         let decl_name = commit.decl_name;
         let val_stx = body.val.clone();
@@ -703,10 +707,9 @@ fn run_pool_job(
                 })
             })
         });
-        lean_meta::finish_worker_tasks(e);
         let worker_elab_us = te0.elapsed().as_micros() as u64;
 
-        // Capture ALL newly realized constants in `e.m.env`, adopted realizations, and `e.m.aux` (e.g. `match_k.splitter`, `else_eq`, `eq_1`).
+        // Realizations can append an environment entry, adopt an import or create an auxiliary.
         let realized_consts = {
             let env_len_after = e.m.env.len();
             let mut cs: Vec<Const> = Vec::new();
@@ -832,7 +835,13 @@ fn run_pool_job(
             Err(ex) => Err(format!("{ex:?}")),
         };
 
-        // SEND PROOF RESULT IMMEDIATELY so the command thread and kernel NEVER wait for InfoTree conversion or linting!
+        // A task reachable from a shared reference must finish before this
+        // worker parks waiting for the command thread's lint decision.
+        if let Err(error) = lean_meta::finish_worker_tasks(e) {
+            let _ = proof_tx.send(Err(error.clone()));
+            let _ = lint_tx.send(Err(error));
+            return Ok(());
+        }
         let _ = proof_tx.send(Ok(ProofCommitPacket {
             result,
             aux_decls,
@@ -854,7 +863,6 @@ fn run_pool_job(
             e.info.trees.push(Tree::Context(context, Box::new(body_tree)));
         }
 
-        // Handle in-place linting or fallback info return without any cross-thread copy of proof InfoTrees!
         match attach_rx.recv() {
             Ok(InlineLintAttach::Run { stx, header_info, native_scope, options }) => {
                 let res = (|| -> Result<LintResultPacket, String> {
@@ -887,7 +895,7 @@ fn run_pool_job(
                     let tl0 = Instant::now();
                     let mut errors = Vec::new();
                     let linted = lint_inherited.with(|| e.lean_meta_run_preconverted_linters(&stx, trees));
-                    lean_meta::finish_worker_tasks(e);
+                    lean_meta::finish_worker_tasks(e)?;
                     match linted {
                         Ok(()) => errors = e.command_logged_errors(),
                         Err(ex) => errors.push(format!("{ex:?}")),
@@ -895,6 +903,7 @@ fn run_pool_job(
                     let messages = e.take_module_messages();
                     let worker_lint_us = tl0.elapsed().as_micros() as u64;
                     Ok(LintResultPacket {
+                        entries: e.take_lint_entries()?,
                         errors,
                         messages,
                         worker_iconv_us,
@@ -977,7 +986,7 @@ fn run_lint_job(
         }
         let mut errors = Vec::new();
         let linted = inherited.with(|| e.lean_meta_run_preconverted_linters(&stx, trees));
-        lean_meta::finish_worker_tasks(e);
+        lean_meta::finish_worker_tasks(e).map_err(Ex::error)?;
         match linted {
             Ok(()) => {
                 errors = e.command_logged_errors();
@@ -989,6 +998,7 @@ fn run_lint_job(
         let messages = e.take_module_messages();
         let worker_lint_us = t0.elapsed().as_micros() as u64;
         Ok(LintResultPacket {
+            entries: e.take_lint_entries().map_err(Ex::error)?,
             errors,
             messages,
             worker_iconv_us: 0,
@@ -1120,6 +1130,7 @@ pub(crate) fn drain_pending_proofs(
                     session.stats.worker_lint_us += pkt.worker_lint_us;
                     session.stats.lints_completed += 1;
                     if let Some(b) = session.buckets.get_mut(lint.cmd_id) {
+                        e.commit_lint_entries(b.lint_index, pkt.entries)?;
                         b.lint_messages.extend(pkt.messages);
                         b.errors.extend(pkt.errors);
                     }
@@ -1159,9 +1170,13 @@ pub(crate) fn drain_all_and_flush_messages(
             session.stats.worker_lint_us += pkt.worker_lint_us;
             session.stats.lints_completed += 1;
             if let Some(b) = session.buckets.get_mut(lint.cmd_id) {
+                e.commit_lint_entries(b.lint_index, pkt.entries)?;
                 b.lint_messages.extend(pkt.messages);
                 b.errors.extend(pkt.errors);
             }
+        }
+        if let Some(pool) = session.pool.take() {
+            pool.finish(e)?;
         }
         let mut first_err: Option<DeferredCommandError> = None;
         for b in session.buckets.drain(..) {
@@ -1356,7 +1371,7 @@ fn commit_one_proof(
                         e.keep_refused_kernel_form(*axiom);
                     }
                 }
-                let added = e.m.find_kernel(cname).or_else(|| e.m.env_get(cname)).cloned().expect("installed staged const");
+                let added = e.m.find_kernel(cname).cloned().expect("installed staged const");
                 if st.in_branch_decls {
                     if let Some(branch_list) = e.proof_branches.get_mut(&decl_name) {
                         let mut v = branch_list.to_vec();
@@ -1387,7 +1402,7 @@ fn commit_one_proof(
                         e.keep_refused_kernel_form(*axiom);
                     }
                 }
-                let added = e.m.find_kernel(cname).or_else(|| e.m.env_get(cname)).cloned().expect("installed after const");
+                let added = e.m.find_kernel(cname).cloned().expect("installed after const");
                 if st.in_branch_decls {
                     if let Some(branch_list) = e.proof_branches.get_mut(&decl_name) {
                         let mut v = branch_list.to_vec();
@@ -1433,7 +1448,6 @@ fn commit_one_proof(
                     for rec in recs {
                         if !e.module_records.contains(&rec) {
                             e.m.add_entry(&rec);
-                            let _ = e.m.log_entry(&rec);
                             e.module_records.push(rec);
                         }
                     }
@@ -1466,7 +1480,7 @@ fn commit_one_proof(
                         }
                     }
                     while let Some(dep) = worklist.pop() {
-                        if let Some(dc) = e.m.env_get(dep) {
+                        if let Some(dc) = e.m.find_kernel(dep) {
                             raw_deps.clear();
                             collect_const_deps(&e.m.st, &e.m.env, dc, &mut raw_deps);
                             for sub in raw_deps.drain(..) {

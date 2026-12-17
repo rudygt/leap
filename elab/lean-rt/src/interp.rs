@@ -195,35 +195,39 @@ enum InitializedValue {
     Shared(u64),
 }
 
-struct SharedLocalSlot {
-    name: Ref<'static, crate::views::Name>,
-    decl: Option<Obj<crate::views::IrDecl>>,
-    decl_rev: u64,
-    init_value: Option<InitializedValue>,
-    init_rev: u64,
+/// Reserve a name before resolving its declaration's callees. Consumers install
+/// each declaration once, without invalidating code on another runtime's stack.
+#[derive(Clone)]
+enum LocalUpdate {
+    Name(Ref<'static, crate::views::Name>),
+    Decl(u32, Obj<crate::views::IrDecl>),
+    Value(u32, InitializedValue),
+    Init(u32, u32),
+    Pending(u32, u32),
+    Export(u32, u32),
 }
 
 struct SharedLocalTable {
     imported_len: usize,
     directory_key: Option<blake3::Hash>,
-    slots: Vec<SharedLocalSlot>,
     by_name: NameMap<u32>,
-    inits: FxHashMap<u32, u32>,
-    uninitialized: FxHashMap<u32, u32>,
-    exports: Vec<(u32, u32)>,
-    replace_rev: u64,
-    meta_rev: u64,
+    updates: Vec<LocalUpdate>,
 }
 
-// SAFETY: every name in `slots` and `by_name` is persistent, every `IrDecl` is marked MT before
-// insertion, and every `InitializedValue` is persistent or MT-shared.
+// SAFETY: names are persistent, IR declarations own MT references and constant
+// values have a permanent persistent or MT reference in the originating runtime.
 unsafe impl Send for SharedLocalTable {}
 
-/// Process-shared local function ID registry shared between an owner runtime and its proof workers
-/// so closures referencing local functions (`id >= imported_len`) in process-global `IO.Ref`s,
-/// `import_built` extension states, or initialized constants always resolve to the exact same ID.
+/// Closures in shared IO references carry a function ID but no runtime identity.
+/// All runtimes using those references must agree on the entire ID space.
 #[derive(Clone)]
 pub struct SharedLocalRegistry(std::sync::Arc<std::sync::Mutex<SharedLocalTable>>);
+
+impl SharedLocalRegistry {
+    fn publish(&self, update: LocalUpdate) {
+        self.0.lock().expect("shared local registry").updates.push(update);
+    }
+}
 
 impl<H: Host> Clone for Entry<H> {
     fn clone(&self) -> Self {
@@ -1444,10 +1448,8 @@ pub struct Rt<H: Host> {
     pub(crate) file_name_observed: bool,
     /// Shared local function ID registry (`id >= imported_len`), active while proof workers share this process.
     local_registry: Option<SharedLocalRegistry>,
-    /// Last `SharedLocalTable::replace_rev` applied to this runtime.
-    local_replace_rev: u64,
-    /// Last `SharedLocalTable::meta_rev` applied to this runtime.
-    local_meta_rev: u64,
+    /// First registry update not yet installed in this runtime.
+    local_cursor: usize,
 }
 
 thread_local! {
@@ -1467,7 +1469,7 @@ pub(crate) fn observe_str_capi(addr: usize) {
 
 impl<H: Host> Rt<H> {
     pub fn new(host: H) -> Self {
-        Rt { registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), shared_maps: None, reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: Entries::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, fallback_native: FxHashMap::default(), prepared: None, taken: Default::default(), learning: None, directory_key: None, file_name_ptr: 0, file_name_observed: false, local_registry: None, local_replace_rev: 0, local_meta_rev: 0 }
+        Rt { registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), shared_maps: None, reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: Entries::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, fallback_native: FxHashMap::default(), prepared: None, taken: Default::default(), learning: None, directory_key: None, file_name_ptr: 0, file_name_observed: false, local_registry: None, local_cursor: 0 }
     }
 
     /// Track observations of the current module's `fileName` string object at `addr`.
@@ -1590,7 +1592,13 @@ impl<H: Host> Rt<H> {
     pub fn install_local_decls(&mut self, local: &LocalDecls) -> FxHashMap<u32, u32> {
         let mut ids = FxHashMap::default();
         for (id, name, decl) in &local.decls {
-            self.replace_ir_decl(decl.borrow());
+            // The same IR already installed from the shared registry can hold
+            // an initializer's result. Replaying it must preserve IO.Ref identity.
+            if self.find_name(*name).is_none_or(|i|
+                self.fns[i as usize].head.as_ref().map(Head::source_addr) != Some(decl.borrow().addr()))
+            {
+                self.replace_ir_decl(decl.borrow());
+            }
             ids.insert(*id, self.fun_id_of(*name));
         }
         for &(id, name) in &local.registered {
@@ -1669,10 +1677,16 @@ impl<H: Host> Rt<H> {
 
     /// Take the imported constants' process-wide initialized values for another runtime.
     pub fn initialized_constants(&self) -> InitializedConstants {
+        self.initialized_constants_except(&[])
+    }
+
+    /// Omit runtime-owned state. The receiving runtime retains the normal
+    /// initializer mapping and creates these values on first use.
+    pub fn initialized_constants_except(&self, private: &[u32]) -> InitializedConstants {
         let imported = self.fns.imported_len();
         let mut values = Vec::new();
         for (id, entry) in self.entry.iter_non_slow(imported) {
-            if let Some(value) = self.entry_to_initialized_value(id, entry) {
+            if !private.contains(&(id as u32)) && let Some(value) = self.entry_to_initialized_value(id, entry) {
                 values.push((id as u32, self.fns[id].name_addr(), value));
             }
         }
@@ -1705,66 +1719,53 @@ impl<H: Host> Rt<H> {
         }
         let imported = self.fns.imported_len();
         let total = self.fns.len();
-        let mut slots = Vec::with_capacity(total.saturating_sub(imported));
+        let mut updates = Vec::with_capacity(total - imported);
         let mut by_name = NameMap::default();
-        let mut exports = Vec::new();
         for id in imported..total {
             let name = self.fns[id].name();
-            let decl = self.fns[id].head.as_ref().and_then(Head::source).map(|d| {
-                if !d.is_mt() {
-                    d.mark_mt();
-                }
-                d.to_owned()
-            });
-            let init_value = self.entry_to_initialized_value(id, self.entry.get_copy(id));
-            if let Kind::Alias(imp) = self.fns[id].kind {
-                exports.push((id as u32, imp));
-            }
             by_name.insert(NameKey::of(name), id as u32);
-            slots.push(SharedLocalSlot { name, decl, decl_rev: 0, init_value, init_rev: 0 });
+            updates.push(LocalUpdate::Name(name));
         }
-        let imp_u32 = imported as u32;
-        let inits: FxHashMap<u32, u32> = self.inits.iter()
-            .filter(|&(&a, &b)| a >= imp_u32 || b >= imp_u32)
-            .map(|(&a, &b)| (a, b))
-            .collect();
-        let uninitialized: FxHashMap<u32, u32> = self.uninitialized.iter()
-            .filter(|&(&a, &b)| a >= imp_u32 || b >= imp_u32)
-            .map(|(&a, &b)| (a, b))
-            .collect();
-        for (&f, &imp) in &self.exported_original {
-            if f >= imp_u32 || imp >= imp_u32 {
-                exports.push((f, imp));
+        for id in imported..total {
+            if let Some(d) = self.fns[id].head.as_ref().and_then(Head::source) {
+                if !d.is_mt() { d.mark_mt(); }
+                updates.push(LocalUpdate::Decl(id as u32, d.to_owned()));
+            }
+            if let Some(value) = self.entry_to_initialized_value(id, self.entry.get_copy(id)) {
+                updates.push(LocalUpdate::Value(id as u32, value));
+            }
+            if let Kind::Alias(imp) = self.fns[id].kind {
+                updates.push(LocalUpdate::Export(id as u32, imp));
             }
         }
+        for (map, event) in [
+            (&self.inits, LocalUpdate::Init as fn(u32, u32) -> LocalUpdate),
+            (&self.uninitialized, LocalUpdate::Pending),
+            (&self.exported_original, LocalUpdate::Export),
+        ] {
+            for (&f, &imp) in map {
+                if f.max(imp) as usize >= imported {
+                    updates.push(event(f, imp));
+                }
+            }
+        }
+        self.local_cursor = updates.len();
         let reg = SharedLocalRegistry(std::sync::Arc::new(std::sync::Mutex::new(SharedLocalTable {
-            imported_len: imported,
-            directory_key: self.directory_key,
-            slots,
-            by_name,
-            inits,
-            uninitialized,
-            exports,
-            replace_rev: 0,
-            meta_rev: 1,
+            imported_len: imported, directory_key: self.directory_key, by_name, updates,
         })));
         self.local_registry = Some(reg.clone());
-        self.local_replace_rev = 0;
-        self.local_meta_rev = 1;
         reg
     }
 
-    /// Attach a shared local function registry to a freshly initialized worker runtime before any local IDs are allocated.
+    /// The imported directory must match before any local ID is allocated.
     pub fn install_shared_local_registry(&mut self, reg: SharedLocalRegistry) {
         {
-            let table = reg.0.lock().expect("shared local registry lock");
+            let table = reg.0.lock().expect("shared local registry");
             assert_eq!(self.fns.imported_len(), table.imported_len, "shared local registry imports differ");
             assert_eq!(self.directory_key, table.directory_key, "shared local registry directory differs");
-            assert_eq!(self.fns.len(), table.imported_len, "shared local registry requires no prior local functions");
+            assert_eq!(self.fns.len(), table.imported_len, "worker already allocated local IDs");
         }
         self.local_registry = Some(reg);
-        self.local_replace_rev = 0;
-        self.local_meta_rev = 0;
         self.sync_local_registry();
     }
 
@@ -1787,111 +1788,46 @@ impl<H: Host> Rt<H> {
         self.learn_decl(id, d.addr());
     }
 
-    /// Synchronize any newly registered, declared, replaced, or initialized local functions from the shared registry.
+    /// Acquire owned references under the lock, then link in the receiving runtime.
     pub fn sync_local_registry(&mut self) {
-        let Some(reg) = self.local_registry.clone() else { return };
-        let (new_slots, replaced_slots, inited_slots, meta, new_replace_rev, new_meta_rev) = {
-            let table = reg.0.lock().expect("shared local registry lock");
-            let total = table.imported_len + table.slots.len();
-            if self.fns.len() == total
-                && self.local_replace_rev == table.replace_rev
-                && self.local_meta_rev == table.meta_rev
-            {
-                return;
-            }
-            let start_idx = self.fns.len().saturating_sub(table.imported_len);
-            let mut new_slots = Vec::with_capacity(table.slots.len().saturating_sub(start_idx));
-            for (offset, slot) in table.slots[start_idx..].iter().enumerate() {
-                let id = (table.imported_len + start_idx + offset) as u32;
-                new_slots.push((id, slot.name, slot.decl.clone(), slot.init_value));
-            }
-            let mut replaced_slots = Vec::new();
-            let mut inited_slots = Vec::new();
-            if self.local_replace_rev != table.replace_rev {
-                for (idx, slot) in table.slots[..start_idx].iter().enumerate() {
-                    let id = (table.imported_len + idx) as u32;
-                    if slot.decl_rev > self.local_replace_rev
-                        && let Some(decl) = &slot.decl
-                    {
-                        replaced_slots.push((id, decl.clone()));
-                    }
-                    if slot.init_rev > self.local_replace_rev
-                        && let Some(v) = slot.init_value
-                    {
-                        inited_slots.push((id, v));
-                    }
-                }
-            }
-            let meta = if self.local_meta_rev != table.meta_rev {
-                Some((table.inits.clone(), table.uninitialized.clone(), table.exports.clone()))
-            } else {
-                None
-            };
-            (new_slots, replaced_slots, inited_slots, meta, table.replace_rev, table.meta_rev)
+        let Some(reg) = &self.local_registry else { return };
+        let updates = {
+            let table = reg.0.lock().expect("shared local registry");
+            let updates = table.updates[self.local_cursor..].to_vec();
+            self.local_cursor = table.updates.len();
+            updates
         };
-        for (id, name, decl, init_value) in new_slots {
-            debug_assert_eq!(self.fns.len(), id as usize);
-            let (kind, host) = self.registered_kind(name);
-            self.install_head(name, None, kind, host);
-            self.by_name.insert(NameKey::of(name), id);
-            if let Some(d) = decl {
-                self.attach_local_ir_decl(id, d.borrow());
+        for update in updates {
+            match update {
+                LocalUpdate::Name(name) => {
+                    let id = self.fns.len() as u32;
+                    let (kind, host) = self.registered_kind(name);
+                    self.install_head(name, None, kind, host);
+                    self.by_name.insert(NameKey::of(name), id);
+                }
+                LocalUpdate::Decl(id, decl) => self.attach_local_ir_decl(id, decl.borrow()),
+                LocalUpdate::Value(id, value) => {
+                    self.entry[id as usize] = match value {
+                        InitializedValue::Persistent(v) => Entry::Const(v),
+                        InitializedValue::Shared(v) => Entry::ConstShared(v),
+                    };
+                }
+                LocalUpdate::Init(f, init) => {
+                    self.uninitialized.remove(&f);
+                    self.inits.insert(f, init);
+                }
+                LocalUpdate::Pending(f, init) => { self.uninitialized.insert(f, init); }
+                LocalUpdate::Export(f, imp) => self.link_export(f, imp),
             }
-            if let Some(v) = init_value {
-                self.entry[id as usize] = match v {
-                    InitializedValue::Persistent(v) => Entry::Const(v),
-                    InitializedValue::Shared(v) => Entry::ConstShared(v),
-                };
-            }
-        }
-        let mut need_link_native = false;
-        for (id, d) in replaced_slots {
-            let f = &mut self.fns[id as usize];
-            f.head = None;
-            f.code = None;
-            if f.native.take().is_some() {
-                need_link_native = true;
-            }
-            self.fallback_native.remove(&id);
-            self.entry.set_slow(id as usize);
-            self.inline_bodies.remove(&id);
-            self.primitive_builtins.borrow_mut().remove(&id);
-            self.attach_local_ir_decl(id, d.borrow());
-        }
-        for (id, v) in inited_slots {
-            self.entry[id as usize] = match v {
-                InitializedValue::Persistent(v) => Entry::Const(v),
-                InitializedValue::Shared(v) => Entry::ConstShared(v),
-            };
         }
         self.refuse_signature_errors();
-        if need_link_native {
-            self.link_native();
-        }
-        if let Some((inits, uninitialized, exports)) = meta {
-            for (k, v) in inits {
-                self.inits.entry(k).or_insert(v);
-            }
-            for (k, v) in uninitialized {
-                if !self.inits.contains_key(&k) {
-                    self.uninitialized.entry(k).or_insert(v);
-                }
-            }
-            for (f, imp) in exports {
-                if matches!(self.fns[f as usize].kind, Kind::Missing) {
-                    self.fns[f as usize].kind = Kind::Alias(imp);
-                } else if self.fns[f as usize].host {
-                    self.exported_original.entry(f).or_insert(imp);
-                }
-            }
-        }
-        self.local_replace_rev = new_replace_rev;
-        self.local_meta_rev = new_meta_rev;
     }
 
     #[inline(always)]
     fn ensure_fn_id(&mut self, f: u32) {
-        if (f as usize) >= self.fns.len() {
+        if (f as usize) >= self.fns.len()
+            || ((f as usize) >= self.fns.imported_len() && self.fns[f as usize].head.is_none())
+        {
             self.sync_local_registry();
         }
     }
@@ -2112,16 +2048,17 @@ impl<H: Host> Rt<H> {
     pub fn export(&mut self, f: u32, imp: u32) {
         self.ensure_fn_id(f);
         self.ensure_fn_id(imp);
+        self.link_export(f, imp);
+        if f.max(imp) as usize >= self.fns.imported_len() && let Some(reg) = &self.local_registry {
+            reg.publish(LocalUpdate::Export(f, imp));
+        }
+    }
+
+    fn link_export(&mut self, f: u32, imp: u32) {
         if matches!(self.fns[f as usize].kind, Kind::Missing) {
             self.fns[f as usize].kind = Kind::Alias(imp);
         } else if self.fns[f as usize].host {
             self.exported_original.entry(f).or_insert(imp);
-        }
-        let imported = self.fns.imported_len() as u32;
-        if (f >= imported || imp >= imported) && let Some(reg) = &self.local_registry {
-            let mut table = reg.0.lock().expect("shared local registry lock");
-            table.exports.push((f, imp));
-            table.meta_rev += 1;
         }
     }
 
@@ -2141,17 +2078,7 @@ impl<H: Host> Rt<H> {
             if !d.is_mt() {
                 d.mark_mt();
             }
-            let mut table = reg.0.lock().expect("shared local registry lock");
-            if table.slots[id as usize - imported].decl.is_none() {
-                table.replace_rev += 1;
-                let rev = table.replace_rev;
-                let slot = &mut table.slots[id as usize - imported];
-                slot.decl = Some(d.to_owned());
-                slot.decl_rev = rev;
-                if self.local_replace_rev + 1 == rev {
-                    self.local_replace_rev = rev;
-                }
-            }
+            reg.publish(LocalUpdate::Decl(id, d.to_owned()));
         }
     }
 
@@ -2174,23 +2101,6 @@ impl<H: Host> Rt<H> {
         self.attach_local_ir_decl(id, d);
         self.refuse_signature_errors();
         if native { self.link_native(); }
-        let imported = self.fns.imported_len();
-        if (id as usize) >= imported && let Some(reg) = &self.local_registry {
-            if !d.is_mt() {
-                d.mark_mt();
-            }
-            let mut table = reg.0.lock().expect("shared local registry lock");
-            table.replace_rev += 1;
-            let rev = table.replace_rev;
-            let slot = &mut table.slots[id as usize - imported];
-            slot.decl = Some(d.to_owned());
-            slot.decl_rev = rev;
-            slot.init_value = None;
-            slot.init_rev = 0;
-            if self.local_replace_rev + 1 == rev {
-                self.local_replace_rev = rev;
-            }
-        }
     }
 
     /// Run `f` from native code `n` (compiled from its declaration), which takes parameters or not.
@@ -2303,8 +2213,8 @@ impl<H: Host> Rt<H> {
                 if let Some(&existing) = table.by_name.get(&NameKey::of(name)) {
                     existing
                 } else {
-                    let id = (table.imported_len + table.slots.len()) as u32;
-                    table.slots.push(SharedLocalSlot { name, decl: None, decl_rev: 0, init_value: None, init_rev: 0 });
+                    let id = (table.imported_len + table.by_name.len()) as u32;
+                    table.updates.push(LocalUpdate::Name(name));
                     table.by_name.insert(NameKey::of(name), id);
                     id
                 }
@@ -3264,21 +3174,14 @@ impl<H: Host> Rt<H> {
             v = obj.into_raw() as u64;
         }
         self.entry[f as usize] = if shared { Entry::ConstShared(v) } else { Entry::Const(v) };
-        let imported = self.fns.imported_len();
-        if (f as usize) >= imported && let Some(reg) = &self.local_registry {
-            let mut table = reg.0.lock().expect("shared local registry lock");
-            table.replace_rev += 1;
-            let rev = table.replace_rev;
-            let slot = &mut table.slots[f as usize - imported];
-            slot.init_value = Some(if shared {
-                InitializedValue::Shared(v)
-            } else {
-                InitializedValue::Persistent(v)
-            });
-            slot.init_rev = rev;
-            if self.local_replace_rev + 1 == rev {
-                self.local_replace_rev = rev;
-            }
+        // Only initializer results have shared identity. Ordinary closed terms
+        // evaluated lazily in one proof remain private to its runtime.
+        if f as usize >= self.fns.imported_len() && let Some(&init) = self.inits.get(&f)
+            && let Some(reg) = &self.local_registry
+        {
+            let value = if shared { InitializedValue::Shared(v) } else { InitializedValue::Persistent(v) };
+            let mut table = reg.0.lock().expect("shared local registry");
+            table.updates.extend([LocalUpdate::Init(f, init), LocalUpdate::Value(f, value)]);
         }
         self.learn_constant(f);
         Ok(Ok(v))
@@ -5035,6 +4938,68 @@ mod tests {
         assert_eq!(source(&worker, ids[&f]), local.borrow().addr());
         assert_eq!(decls.refused().iter().map(|&(id, _)| id).collect::<Vec<_>>(), [referenced]);
         assert!(!ids.contains_key(&referenced));
+    }
+
+    #[test]
+    fn local_closures_keep_their_ids_across_worker_allocations() {
+        fn identity(_: &mut Rt<TestHost>, args: &[u64]) -> R<u64> { Ok(args[0]) }
+        let mut owner = Rt::new(TestHost);
+        let mut worker = Rt::new(TestHost);
+        for rt in [&mut owner, &mut worker] {
+            rt.prim("Pool.identity", identity, Own::Borrow);
+            rt.fns.finish_imports();
+        }
+        let registry = owner.shared_local_registry();
+        worker.install_shared_local_registry(registry);
+        let first = owner.fun_id_of(Obj::<crate::views::Name>::of_str("Pool.owner").borrow());
+        let other = worker.fun_id_of(Obj::<crate::views::Name>::of_str("Pool.worker").borrow());
+        assert_ne!(first, other);
+        let name = Obj::<crate::views::Name>::of_str("Pool.identity");
+        let id = owner.fun_id_of(name.borrow());
+        let result = worker.apply_objs(Obj::closure(id, 1), [Obj::scalar(42)]).unwrap();
+        assert_eq!(result.borrow().addr(), bx(42) as usize);
+        assert_eq!(worker.fun_id_of(name.borrow()), id);
+        assert_eq!(owner.fns[other as usize].name().to_string(), "Pool.worker");
+    }
+
+    #[test]
+    fn replaying_local_declarations_preserves_initialized_values() {
+        let decl: Obj<crate::views::IrDecl> = Obj::ctor(1, [
+            Obj::<crate::views::Name>::of_str("Pool.ref").erase(),
+            Obj::array(std::iter::empty()), Obj::scalar(7), Obj::scalar(0),
+        ], 0).downcast().unwrap();
+        let mut owner = Rt::new(TestHost);
+        owner.fns.finish_imports();
+        owner.add_ir_decl(decl.borrow());
+        let value = Obj::string("persistent").persist().addr() as u64;
+        owner.entry[0] = Entry::Const(value);
+        let mut worker = Rt::new(TestHost);
+        worker.fns.finish_imports();
+        let imports = owner.initialized_constants();
+        assert!(imports.values.is_empty());
+        worker.install_initialized_constants(imports);
+        worker.install_shared_local_registry(owner.shared_local_registry());
+        worker.install_local_decls(&owner.local_decls());
+        assert!(matches!(worker.entry[0], Entry::Const(v) if v == value));
+    }
+
+    #[test]
+    fn private_frontend_constants_keep_the_initializer_without_the_owners_value() {
+        let mut owner = Rt::new(TestHost);
+        let init = ir(&mut owner, "new_frontend", 1, vec![Op::Unreachable], vec![]);
+        let cell = ir(&mut owner, "frontend", 0, vec![Op::Unreachable], vec![]);
+        let global = ir(&mut owner, "registered", 0, vec![Op::Unreachable], vec![]);
+        owner.fns.finish_imports();
+        owner.inits.insert(cell, init);
+        owner.entry[cell as usize] = Entry::Const(bx(1) as u64);
+        owner.entry[global as usize] = Entry::Const(bx(2) as u64);
+        let mut worker = Rt::new(TestHost);
+        worker.install_shared_imports(owner.shared_imports());
+        worker.install_initialized_constants(owner.initialized_constants_except(&[cell]));
+        assert!(owner.has_value(cell));
+        assert!(!worker.has_value(cell));
+        assert_eq!(worker.inits.get(&cell), Some(&init));
+        assert!(worker.has_value(global));
     }
 
     #[test]

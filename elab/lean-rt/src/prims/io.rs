@@ -185,6 +185,7 @@ impl Observed {
         self.listed.extend(other.listed);
         self.stat.extend(other.stat);
         self.lstat.extend(other.lstat);
+        self.stat_untracked |= other.stat_untracked;
         self.real.extend(other.real);
         self.env.extend(other.env);
         self.spawned.extend(other.spawned);
@@ -225,6 +226,13 @@ impl Io {
         self.observed_after_segments.clear();
         self.source_relative_read = false;
     }
+    /// Include reads made in another runtime of the same module.
+    pub fn merge_observations(&mut self, observations: Observed) {
+        if let Some(recording) = &mut self.observed {
+            recording.extend_from(observations);
+        }
+    }
+
     /// Finish recording and return the observations collected before `until`.
     pub fn take_observed(&mut self) -> Option<Observed> {
         self.observed_until = None;
