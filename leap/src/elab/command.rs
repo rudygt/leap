@@ -1867,8 +1867,7 @@ impl<C: Core> Elab<C> {
     /// Publish `recExt` before a declaration's attributes or realization environment can observe it.
     fn begin_predef_group(&mut self, group: &super::decl::PreDefGroup) -> R<()> {
         if !group.recursive { return Ok(()); }
-        for name in group.packed.into_iter().chain(group.members.iter().map(|(n, _)| *n)) {
-            let record = crate::record::Record::Tag(crate::record::Tag::Recursive, name);
+        for record in group.recursion_records() {
             self.m.add_entry(&record);
             self.effects.entries.push(record);
         }

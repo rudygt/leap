@@ -662,6 +662,10 @@ fn proof_pool_module(imports: &str) -> String {
 fn proof_pool_exports_public_theorems_and_transfers_header_matchers() {
     let mut source = proof_pool_module("public import Init");
     source.push_str(r#"
+theorem poolAddZero : (n : Nat) → 0 + n = n
+  | 0 => rfl
+  | n+1 => congrArg Nat.succ (poolAddZero n)
+
 inductive Choice where
   | yes | no | unknown | missing
 

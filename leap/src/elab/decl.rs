@@ -328,6 +328,16 @@ pub struct PreDefGroup {
     pub compile_end: usize,
 }
 
+impl PreDefGroup {
+    /// The recursion extension records the packed fixed point and each
+    /// source declaration in the clique.
+    pub(super) fn recursion_records(&self) -> impl Iterator<Item = crate::record::Record> + '_ {
+        self.packed.into_iter().chain(self.members.iter().map(|(n, _)| *n))
+            .filter(|_| self.recursive)
+            .map(|name| crate::record::Record::Tag(crate::record::Tag::Recursive, name))
+    }
+}
+
 /// Operations on a predefinition's equation options and saved environment, in publication order.
 pub enum PreDefRealization {
     SaveOptions(Name),
@@ -2043,7 +2053,6 @@ impl<C: Core> Elab<C> {
                         Ok(stub)
                     }
                     Ok(None) => {
-                        let t_inline = std::time::Instant::now();
                         let res = self.in_task_log(|me| me.elaborate_decl_body(inputs).and_then(|proof| {
                             me.commit_async_decl_body(proof, commit)
                         }).or_else(|ex| {
@@ -2051,7 +2060,7 @@ impl<C: Core> Elab<C> {
                             Err(Ex::abort())
                         }));
                         if let Some(pool) = self.proof_pool.as_mut() {
-                            pool.record_inline_theorem(t_inline.elapsed().as_micros() as u64);
+                            pool.record_inline_theorem();
                         }
                         res
                     }

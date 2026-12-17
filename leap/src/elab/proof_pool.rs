@@ -15,7 +15,19 @@ use crate::branch_terms::{BranchSyntax, BranchTerms, TermRoots};
 /// identical `.oleap` artifacts across runs and across worker counts.
 pub(crate) const COMMIT_WINDOW: usize = 32;
 
+/// Only constants published by the elaborator cross the branch boundary.
+/// Their realization keys allow a later synchronous request to promote a
+/// proof-local realization to the command branch's public view.
+struct ProofRealization {
+    name: u32,
+    owner: Option<u32>,
+    branch_only: bool,
+    private: bool,
+    memo: Option<(Vec<u32>, Vec<(bool, serde_json::Value)>)>,
+}
+
 struct RealizationEffects {
+    realizations: Vec<ProofRealization>,
     names: BranchTerms,
     inline_marks: Vec<(u32, u8, bool)>,
     implemented_by: Vec<(u32, u32)>,
@@ -144,7 +156,6 @@ pub(crate) struct ProofPoolSession {
     pub(crate) worker_proofs: usize,
     next_worker_epoch: usize,
     inline_theorems: usize,
-    inline_body_us: u64,
     activated: bool,
 }
 
@@ -196,15 +207,14 @@ impl ProofPoolSession {
             worker_proofs: 0,
             next_worker_epoch: 1 << 26,
             inline_theorems: 0,
-            inline_body_us: 0,
             activated: false,
         })
     }
 
-    pub(super) fn record_inline_theorem(&mut self, elapsed_us: u64) {
+    pub(super) fn record_inline_theorem(&mut self) {
         self.inline_theorems += 1;
-        self.inline_body_us += elapsed_us;
-        if self.inline_theorems >= 8 || (self.inline_theorems >= 4 && self.inline_body_us >= 250_000) {
+        // The same signatures must run on workers regardless of machine load.
+        if self.inline_theorems >= 4 {
             self.activated = true;
         }
     }
@@ -601,9 +611,8 @@ fn run_pool_job(
         e.info.trees.clear();
         e.info.assignment.clear();
         let info_start = e.info.trees.len();
-        let env_len_before = e.m.env.len();
+        let async_start = e.async_log.len();
         let adoptions = e.m.modules.as_ref().expect("proof worker in module").proof_adoptions();
-        let aux_before_names: FxHashSet<Name> = e.m.aux.entries().map(|(c, _)| c.name).collect();
         let inline_before = e.inline_marks.len();
         let impl_before = e.implemented_by.len();
         let compile_before = e.compile_queue.len();
@@ -622,18 +631,19 @@ fn run_pool_job(
             })
         });
 
-        // Realizations can append an environment entry, adopt an import or create an auxiliary.
+        // A recursive proof also uses temporary function declarations in
+        // the environment and auxiliary overlay. Only published effects and
+        // adoptions belong here. Auxiliary declarations travel separately,
+        // with their position relative to the theorem and kernel limits.
         let realized_consts = {
-            let env_len_after = e.m.env.len();
             let mut cs: Vec<Const> = Vec::new();
             let mut by_name: FxHashMap<Name, Exported> = Default::default();
             let modules = e.m.modules.as_ref().expect("proof worker in module");
             let current = modules.current.expect("proof worker current module");
-            if env_len_after > env_len_before {
-                for i in env_len_before..env_len_after {
-                    let c = e.m.env.at(&e.m.st, i);
-                    let exp = modules.exported_form(current, i).unwrap_or(Exported::Absent);
-                    by_name.insert(c.name, exp);
+            for c in &e.effects.consts {
+                let i = e.m.env.index_of(c.name).expect("published realization");
+                let export = modules.exported_form(current, i).expect("realization export");
+                if by_name.insert(c.name, export).is_none() {
                     cs.push(c.clone());
                 }
             }
@@ -644,22 +654,11 @@ fn run_pool_job(
                     cs.push(c.clone());
                 }
             }
-            let mut aux_new: Vec<(String, Const, Exported)> = Vec::new();
-            for (c, exp) in e.m.aux.entries() {
-                if !aux_before_names.contains(&c.name) && !by_name.contains_key(&c.name) {
-                    by_name.insert(c.name, exp);
-                    aux_new.push((e.m.st.names.display(c.name).to_string(), c.clone(), exp));
-                }
-            }
-            aux_new.sort_by(|a, b| a.0.cmp(&b.0));
-            for (_, c, _) in aux_new {
-                cs.push(c);
-            }
             if cs.is_empty() {
                 None
             } else {
                 let refs: Vec<&Const> = cs.iter().collect();
-                let (bytes, ordered) = crate::build::write::Writer::transport_ordered(&e.m.st, &refs);
+                let (bytes, ordered) = crate::build::write::Writer::transport_ordered_in(&e.m.st, &e.m.env, &refs);
                 let ordered_exps: Vec<Exported> = ordered.iter().map(|c| by_name[&c.name]).collect();
                 Some((bytes, ordered_exps))
             }
@@ -670,6 +669,10 @@ fn run_pool_job(
             let new_impls = &e.implemented_by[impl_before..];
             let new_compiles = &e.compile_queue[compile_before..];
             let mut new_recs: Vec<crate::record::Record> = e.module_records[perm_records_len..].to_vec();
+            // The signature cannot determine whether the body recurses.
+            if let Ok(proof) = &out {
+                new_recs.extend(proof.groups.iter().flat_map(PreDefGroup::recursion_records));
+            }
             new_recs.extend(e.effects.entries.visible_since(entries_before).cloned());
             new_recs.extend(e.new_entries.visible_since(new_entries_before).cloned());
             for reg in &e.aux_restore[aux_restore_before..] {
@@ -680,7 +683,8 @@ fn run_pool_job(
                     new_recs.push(rec);
                 }
             }
-            if new_inlines.is_empty() && new_impls.is_empty() && new_compiles.is_empty() && new_recs.is_empty() {
+            let realized = &e.async_log[async_start..];
+            if realized.is_empty() && new_inlines.is_empty() && new_impls.is_empty() && new_compiles.is_empty() && new_recs.is_empty() {
                 None
             } else {
                 let mut names_vec: Vec<Name> = Vec::new();
@@ -689,6 +693,26 @@ fn run_pool_job(
                     names_vec.push(n);
                     i
                 };
+                let mut seen = FxHashSet::default();
+                let realizations = realized.iter().copied().filter(|&n| seen.insert(n)).map(|n| {
+                    let owner = e.realization_owner(n, e.m.env.index_of(n)).map(|o| name_idx(o.name));
+                    let memo = e.realized_by.get(&n).map(|r| {
+                        let consts = r.consts.iter().copied().map(&mut name_idx).collect();
+                        let records = r.records.iter().map(|entry| {
+                            let (installed, record) = match entry {
+                                super::RealizationRecord::Installed(record) => (true, record),
+                                super::RealizationRecord::Pending(record) => (false, record),
+                            };
+                            (installed, record.to_json(&e.m.st.names))
+                        }).collect();
+                        (consts, records)
+                    });
+                    ProofRealization {
+                        name: name_idx(n), owner, memo,
+                        branch_only: e.branch_only_realized.contains(&n),
+                        private: e.private_realizations.contains(&n),
+                    }
+                }).collect();
                 let inline_marks: Vec<(u32, u8, bool)> = new_inlines.iter().map(|&(n, k, a)| (name_idx(n), k, a)).collect();
                 let implemented_by: Vec<(u32, u32)> = new_impls.iter().map(|&(n, imp)| (name_idx(n), name_idx(imp))).collect();
                 let compile_groups: Vec<(Vec<u32>, super::CompileErrors, Option<u32>)> = new_compiles.iter().map(|g| {
@@ -703,6 +727,7 @@ fn run_pool_job(
                     crate::record_bin::encode(&e.m.st.names, &new_recs)
                 };
                 Some(RealizationEffects {
+                    realizations,
                     names,
                     inline_marks,
                     implemented_by,
@@ -855,6 +880,8 @@ fn run_pool_job(
     e.branch_decls.clear();
     e.branch_realized.clear();
     e.async_realized.clear();
+    e.async_log.clear();
+    e.async_linted = 0;
     e.branch_only_realized.clear();
     e.private_realizations.clear();
     e.unsafe_cliques.clear();
@@ -924,6 +951,8 @@ fn run_lint_job(
     e.branch_decls.clear();
     e.branch_realized.clear();
     e.async_realized.clear();
+    e.async_log.clear();
+    e.async_linted = 0;
     e.branch_only_realized.clear();
     e.private_realizations.clear();
     e.unsafe_cliques.clear();
@@ -1273,6 +1302,27 @@ fn commit_one_proof(
             if let Some(fx) = packet.realization_effects {
                 let newly_installed: FxHashSet<Name> = before_names.iter().chain(after_names.iter()).copied().collect();
                 let replayed = fx.names.replay(&mut e.m.st).names;
+                let at = |i: u32| replayed[i as usize];
+                for r in fx.realizations {
+                    let n = at(r.name);
+                    // A later command may already have realized this name on
+                    // the main branch while the worker was still running.
+                    if !newly_installed.contains(&n) { continue; }
+                    e.async_realized.insert(n);
+                    if r.branch_only { e.branch_only_realized.insert(n); }
+                    if r.private { e.private_realizations.insert(n); }
+                    if let Some(owner) = r.owner { e.note_realization_owner(n, at(owner)); }
+                    if let Some((consts, records)) = r.memo {
+                        let records = records.into_iter().map(|(installed, value)| {
+                            let rec = crate::record::Record::from_value(&mut e.m.st.names, &value)?;
+                            Ok(if installed { super::RealizationRecord::Installed(rec) }
+                               else { super::RealizationRecord::Pending(rec) })
+                        }).collect::<Result<Vec<_>, String>>()?;
+                        let consts: std::rc::Rc<[Name]> = consts.into_iter().map(at).collect();
+                        e.realized_consts.extend(consts.iter().copied());
+                        e.realized_by.insert(n, super::Realization { consts, records: records.into() });
+                    }
+                }
                 for (ni, kind, attr) in fx.inline_marks {
                     let n = replayed[ni as usize];
                     if newly_installed.contains(&n) {
@@ -1305,6 +1355,15 @@ fn commit_one_proof(
                             e.module_records.push(rec);
                         }
                     }
+                }
+            }
+
+            // These declarations enter the file driver's output directly,
+            // bypassing the command's ordinary add_no_index_records pass.
+            for c in before_consts.iter().chain(&after_consts) {
+                if matches!(c.kind, crate::env::Kind::Thm { .. }) && crate::meta::discr::contains_noindex(&e.m.st, c.ty) {
+                    let records = e.no_index_records(c.name).map_err(|ex| format!("{ex:?}"))?;
+                    e.module_records.extend(records);
                 }
             }
 

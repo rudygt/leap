@@ -2596,6 +2596,9 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
                         Err(reason) => return first_error.unwrap_or(Status::Failed { stage: "elaborate", command: Some(k), line: Some(cmd_line), kind, reason }),
                     };
                     let linted = e.lean_meta_frontend_linters(&top_ref);
+                    if e.proof_pool.is_some() && let Err(reason) = crate::elab::lean_meta::finish_worker_tasks(e) {
+                        return first_error.unwrap_or(Status::Failed { stage: "elaborate", command: Some(k), line: Some(cmd_line), kind, reason });
+                    }
                     if linted.is_ok() {
                         errors.extend(proof_errors);
                         errors.extend(e.command_logged_errors());

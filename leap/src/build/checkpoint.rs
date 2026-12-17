@@ -1145,6 +1145,8 @@ impl<'a> Zygote<'a> {
     /// Whether this forked lane is running alone with no other module ready to build in parallel
     /// (e.g. a single-file warm edit or a serial bottleneck in the module graph).
     pub(super) fn solo_lane(&self, lane_index: usize) -> bool {
+        // Ready siblings cannot run concurrently in a single-lane build.
+        if self.lane_modules.len() == 1 { return true; }
         let other_active = self.lane_modules.iter().enumerate().any(|(i, ms)| i != lane_index && !ms.is_empty());
         if other_active {
             return false;
