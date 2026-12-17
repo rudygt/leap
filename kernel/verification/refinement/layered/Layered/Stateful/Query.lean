@@ -4935,7 +4935,8 @@ private theorem ruleCertifyFrame {ck : check.Checker} {e w : U32}
   all_goals rec_terms_return h keeps laws
 
 include laws in
-private theorem ruleWhnfFrame {ck : check.Checker} {e : U32}
+/-- Weak-head normalization preserves the checker term frame on every verdict. -/
+theorem ruleWhnfFrame {ck : check.Checker} {e : U32}
     {out : core.result.Result U32 (error_ast.Error error.Diagnostic) × check.Checker}
     (h : check.Checker.whnf ck e = .ok out) : keeps ck.en.t out.2.en.t := by
   unfold check.Checker.whnf at h
@@ -5785,7 +5786,8 @@ theorem unannotatedFrame {keeps : term.Terms → term.Terms → Prop}
     (call : inductive.unannotated ck e = .ok out) : keeps ck.en.t out.2.en.t :=
   laws.of_eq (unannotatedTerms call)
 
-private theorem checkedLocalFrame {keeps : term.Terms → term.Terms → Prop}
+/-- Opening a checked local preserves the checker term frame on every verdict. -/
+theorem checkedLocalFrame {keeps : term.Terms → term.Terms → Prop}
     (laws : CheckerTermFrame keeps) {ck : check.Checker} {e : U32} {binder : Option U32}
     {out : core.result.Result U32 (error_ast.Error error.Diagnostic) × check.Checker}
     (h : check.Checker.checked_local ck e binder = .ok out) :
