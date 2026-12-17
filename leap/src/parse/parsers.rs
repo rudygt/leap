@@ -1069,12 +1069,14 @@ impl Parsers {
     /// Discard parser-prefix caches and eval memos unused once a single-module build's starting
     /// scope has been constructed.
     pub fn release_single_module_scratch(&mut self) {
+        self.builtin = Scope { tokens: TokenTable::default(), cats: Default::default(), scoped: Default::default(), deferred_scoped: Default::default(), active: Default::default(), kinds: Default::default() };
         self.scopes = FxHashMap::default();
         self.layers = Vec::new();
         self.bases = FxHashMap::default();
         self.base_layers = FxHashMap::default();
         self.dependencies = FxHashSet::default();
         self.modules = FxHashMap::default();
+        self.lane_modules = FxHashMap::default();
         self.memo = self.memo.fresh();
         self.g.retain_decl_infos();
     }
@@ -1277,6 +1279,7 @@ impl Parsers {
         }
     }
 
+    #[allow(dead_code)]
     fn apply_module_once(&mut self, src: &mut Src, export: &Export, scope: &mut Scope, module: &str) {
         if export.module_entries_empty(module) {
             return;

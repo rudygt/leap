@@ -13,7 +13,7 @@ Your own stream (from the orchestrator) says which of these you're driving. Spee
 
 ## How to work
 
-- The goal is a correct and complete Lean elaborator, not passing boards; failing modules only point at what to do next. Port a component whole: read Lean's source for it, port every branch, option and error path, and compute from the same data Lean does. No special cases, no stubs for paths Lean handles, no fixes that only make one test pass.
+- The goal is a correct and complete Lean elaborator, not passing boards; failing modules only point at what to do next. Port a component whole: read Lean's source for it, port every branch, option and error path, and compute from the same data Lean does. No special cases, no stubs for paths Lean handles, no fixes that only make one test pass. Dedicated fast paths are for Lean behavior a very large number of Lean users rely on (core, widely used Batteries or Mathlib tactics and extensions), identified robustly; never for one project or library its users don't share, and never for building one library itself (a shortcut that only speeds up building Mathlib, not projects that use it, doesn't qualify).
 - Fix a class of bug by design (types, data structures, invariants), not with runtime checks or guards.
 - Design for speed and memory up front: no copied environments or extension states, no eager work Lean does lazily, no per-command work Lean skips.
 - Shared scripts and tooling (`bench/remote`, `bench/gate`, the lanes) have no owner: when one slows or blocks your work, fix it yourself.

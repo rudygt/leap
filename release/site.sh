@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
-# release/site.sh ROOT: copy the release site's files into the web root ROOT: ROOT/front.sh (the version-free `leap`
-# launcher that install.sh downloads), ROOT/CHANGELOG.md (from the top-level CHANGELOG.md), and ROOT/README.md with
-# ROOT/index.html rendering it (pandoc) from the top-level README.md, appending the measured footprint of the release in
-# ROOT/footprint.json (release/footprint.sh). The public install.sh is hosted directly from GitHub.
+# release/site.sh ROOT: copy the release site's files into the web root ROOT: ROOT/CHANGELOG.md (from the top-level
+# CHANGELOG.md), and ROOT/README.md with ROOT/index.html rendering it (pandoc) from the top-level README.md, appending
+# the measured footprint of the release in ROOT/footprint.json (release/footprint.sh). The public install.sh is hosted
+# directly from GitHub.
 set -euo pipefail
 root=$(realpath "$1")
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/.." && pwd)
 # Each site file is written beside its place and renamed into it.
 put() { chmod 644 "$root/$1.tmp" && mv "$root/$1.tmp" "$root/$1"; }
-cp "$here/front.sh" "$root/front.sh.tmp" && put front.sh
 cp "$repo/CHANGELOG.md" "$root/CHANGELOG.md.tmp" && put CHANGELOG.md
 python3 - "$root" "$repo/README.md" > "$root/README.md.tmp" <<'SIZES'
 import json, os, sys

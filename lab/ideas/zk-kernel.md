@@ -20,7 +20,7 @@ Not public: Attestable (Shahar Papini and Shahar Samocha, previously StarkWare) 
 
 ## Builds on
 
-[zklean](../refs/zklean.md), [Ix](../refs/ix.md), [zkPi](../refs/zkpi.md), [con-leche](../refs/con-leche.md), [Metamath Zero](../refs/metamath-zero.md), [dean](../refs/dean.md), [Lean Kernel Arena](../refs/lean-kernel-arena.md).
+[zklean](../refs/zklean.md), [Ix](../refs/ix.md), [zkPi](../refs/zkpi.md), [con-leche](../refs/con-leche.md), [Metamath Zero](../refs/metamath-zero.md), dean, [Lean Kernel Arena](../refs/lean-kernel-arena.md).
 
 ## Open questions
 

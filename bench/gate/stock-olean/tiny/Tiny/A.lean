@@ -26,3 +26,7 @@ notation:65 a " ⊕⊕ " b => Point.add a b
 instance (n : Nat) : OfNat Point n := ⟨⟨n, 0⟩⟩
 
 theorem Point.ofNat_x (n : Nat) : Point.x (no_index (OfNat.ofNat n)) = n := rfl
+
+namespace Last
+attribute [scoped cases_eliminator] Fin.lastCases
+end Last

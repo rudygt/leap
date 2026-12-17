@@ -8697,7 +8697,7 @@ fn build_state<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'_>) -> R<ImportState> {
         previous_state = Some(base_st.clone());
         let mut st = base_st.into_obj();
         let in_lane = rt.host.exts.lane_mode || crate::build::recovery::in_lane();
-    let single_use = in_lane || rt.host.exts.single_module_mode;
+        let single_use = in_lane || rt.host.exts.single_module_mode;
         let final_layer = pending.first().copied();
         let add_entry = p.ref_handle().field(3).to_owned();
         let steps: Vec<(Option<usize>, Ref<'static>)> = if in_lane && from_entries && target == rt.host.exts.dependency_layer {
