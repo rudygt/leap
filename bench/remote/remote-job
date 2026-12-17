@@ -43,7 +43,6 @@ case ${1:-} in
     cwd=$(pwd -P)
     # A landing's job lands a branch pushed to origin (land BRANCH), checked here so that a wrong name fails at once.
     if [ "$kind" = pr-check ]; then
-      [ -n "${REMOTE_VM:-}" ] || { echo "pr-check: set REMOTE_VM for the compile check" >&2; exit 2; }
       [[ $# == 2 && $1 =~ ^[1-9][0-9]*$ && $2 =~ ^[0-9a-f]{40}$ ]] || { echo "usage: pr-check submit NUMBER HEAD_SHA" >&2; exit 2; }
       top=$HOME/code/leap
       ref_sha=$2

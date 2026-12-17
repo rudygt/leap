@@ -12524,13 +12524,20 @@ pub fn run_initializers<C: Core>(rt: &mut Rt<H<C>>, module: Name) -> R<Result<()
                 continue;
             }
             let m = modules.get(k).ok_or_else(|| Trap("missing effective import".into()))?;
-            let linters_before = if name_text(m.to_import().module().erase()) == "Mathlib.Tactic.Linter.Header" {
+            let mod_name = name_text(m.to_import().module().erase());
+            let linters_before = if mod_name == "Mathlib.Tactic.Linter.Header" {
                 Some(linters_count(rt)?)
             } else {
                 None
             };
+            let prev_aeneas_init = rt.host.in_aeneas_extract_init;
+            if mod_name == "Aeneas.Extract.Extract" {
+                rt.host.in_aeneas_extract_init = true;
+            }
             if let Src::Image(i) = src {
-                if let Err(e) = run_image_initializers(rt, *i as usize, env_root.ref_handle(), opts, m)? {
+                let res = run_image_initializers(rt, *i as usize, env_root.ref_handle(), opts, m);
+                rt.host.in_aeneas_extract_init = prev_aeneas_init;
+                if let Err(e) = res? {
                     return Ok(Err(e));
                 }
                 if let Some(before) = linters_before {
@@ -12539,7 +12546,9 @@ pub fn run_initializers<C: Core>(rt: &mut Rt<H<C>>, module: Name) -> R<Result<()
                 continue;
             }
             let idx = Obj::<lean_rt::view::Nat>::small(k);
-            let out = lean_rt::calls::run_module_inits(rt, env_root.clone().into_obj(), opts, m, idx.borrow(), Erased)?;
+            let out = lean_rt::calls::run_module_inits(rt, env_root.clone().into_obj(), opts, m, idx.borrow(), Erased);
+            rt.host.in_aeneas_extract_init = prev_aeneas_init;
+            let out = out?;
             // `EST.Out.ok ()` or `EST.Out.error e`.
             if out.borrow().obj_tag() != 0 {
                 return Ok(Err(out.borrow().erase().field(0).to_owned().into_raw()));

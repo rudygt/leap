@@ -2266,8 +2266,7 @@ impl<C: Core> Elab<C> {
                         let pt = self.m.infer(proof)?;
                         let pt = self.m.whnf(pt)?;
                         let E::Pi(name, ..) = self.m.st_ref().get(pt) else { return fail() };
-                        let name = self.m.st().names.erase_macro_scopes(name);
-                        self.m.st().names.append(tag, name)
+                        super::hygiene::append_tag(&mut self.m.st().names, tag, name)
                     };
                     let (rhs, h) = self.conv_goal_for_tagged(arg, tag)?;
                     e_new = self.m.st().app(e_new, rhs);
