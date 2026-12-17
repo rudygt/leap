@@ -4,5 +4,5 @@ algorithms are copyright Microsoft Corporation and the Lean contributors, and ar
 licensed under Apache License 2.0. No Lean runtime or independent checker is linked
 or invoked by this program.
 
-The tests and profile-guided build use exports from Lean 4.35's Init modules
+The tests and profile-guided build use exports from the pinned Lean toolchain's Init modules
 (Apache License 2.0) produced by the lean4export writer bundled with Lean.
