@@ -4,6 +4,8 @@ A fast Lean 4 kernel in Rust. It type-checks declarations in parallel and checks
 
 The command-line checker reads a [lean4export](https://github.com/leanprover/lean4export) NDJSON stream on standard input and exits 0 to accept, 1 to reject and 2 to decline. Unsafe and partial definition records whose `all` list names several constants form one mutual block, declared like a typed `Declaration::MutualDefinitions`; their records follow each other among the declaration records, in `all` order. Safe definition records sharing an `all` list are separate declarations, as in Lean.
 
+The tests require Python 3.10+ and the stock Lean toolchain installed by `elan toolchain install leanprover/lean4:v4.35.0`. The bundled `leanexport` writes declaration closures for the Lean sources under `tests/`. Python builds malformed records and mutations. Both `cargo test` and the regression oracle generate their inputs under `target/fixtures/`, keyed by the generator and source contents. The PGO build uses the same toolchain to export `Init.Prelude`. An ordinary `cargo build` needs only Rust.
+
 ```sh
 ./build.sh                                          # profile-guided release build
 IN=export.ndjson KERNEL_THREADS=4 ./run.sh          # check an export
@@ -16,10 +18,9 @@ python3 tests/threads.py                            # same output with one check
 | path | what |
 | --- | --- |
 | [`src/`](src) | the checker: ingest (`parse.rs`, `ingest.rs`), term store (`arena.rs`, `term.rs`, `scope_*.rs`), evaluation and conversion (`nbe.rs`), inductive types and quotients (`inductive.rs`, `quotient.rs`), parallel checking (`check.rs`) |
-| [`verification/`](verification) | in-progress formal soundness proof in Lean (`metalean/`, `refinement/`, `aeneas/`) and hand-written test inputs the unit tests embed |
+| [`verification/`](verification) | in-progress formal soundness proof in Lean (`metalean/`, `refinement/`, `aeneas/`) |
 | [`verification/metalean/`](verification/metalean) | [metalean](https://github.com/intgrah/metalean) (Apache-2.0), copied at `8b370d94471efbf806ea2027ccc08d4e5271d47d` and developed here: Lean's idealised type theory formalised in Lean, with definitional inversion, unique typing and subject reduction proved, extended to nested inductives; see [`verification/README.md`](verification/README.md) |
 | [`tests/`](tests) | the regression oracle: Arena tests, con-leche fixtures and known soundness-bug witnesses, with deliberate deviations from con-leche listed in `deviations.tsv`, and the check that their verdicts and errors do not depend on the thread count |
-| [`pgo/`](pgo) | the Lean prelude export that trains the profile-guided build |
 
 [REPORT.md](REPORT.md) has the measurements against the official kernel, the full design, and the soundness argument with its limits.
 

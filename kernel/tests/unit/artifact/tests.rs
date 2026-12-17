@@ -372,7 +372,7 @@ fn bootstrap_scopes_independent_realizations() {
 #[test]
 fn bootstrap_resolves_terms_and_members_of_copied_packages() {
     // This package includes a forward reference from one definition to a sibling.
-    let stock = include_bytes!("../../tests/mutual-definitions/unsafe-clique.ndjson");
+    let stock = crate::fixtures::text!("tests/mutual-definitions/unsafe-clique").as_bytes();
     let mut producer = input();
     let mut lane = input();
     for (index, label) in [(1, "First"), (2, "Second")] {
@@ -393,7 +393,7 @@ fn bootstrap_resolves_terms_and_members_of_copied_packages() {
 
 #[test]
 fn bootstrap_recursors_follow_their_copied_former() {
-    let stock = include_str!("../../tests/api/quotient.ndjson");
+    let stock = crate::fixtures::text!("tests/api/quotient");
     let end = stock.find("{\"inductive\":").unwrap();
     let end = end + stock[end..].find('\n').unwrap();
     let fragment = stock[..end].replace(r#""str":"Eq""#, r#""str":"SampleEq""#);
@@ -493,8 +493,8 @@ fn bootstrap_unsafe_inductives_replay_as_unsafe_axioms() {
 #[test]
 fn bootstrap_preserves_kernel_packages_and_unsafe_mutual_blocks() {
     let fixtures: [&[u8]; 2] = [
-        include_bytes!("../../tests/api/quotient.ndjson"),
-        include_bytes!("../../tests/mutual-definitions/unsafe-clique.ndjson"),
+        crate::fixtures::text!("tests/api/quotient").as_bytes(),
+        crate::fixtures::text!("tests/mutual-definitions/unsafe-clique").as_bytes(),
     ];
     for stock in fixtures {
         let mut producer = input();
@@ -516,7 +516,7 @@ fn bootstrap_preserves_kernel_packages_and_unsafe_mutual_blocks() {
 fn import_rejects_relocating_a_reserved_declaration() {
     let left = module(1, "Left", &[]);
     let right = module(2, "Right", &[]);
-    let stock = include_bytes!("../../tests/api/quotient.ndjson");
+    let stock = crate::fixtures::text!("tests/api/quotient").as_bytes();
     let build = |module: &Module<'_>| {
         let mut producer = input();
         producer.name_native_module(module.index, module.name).unwrap();
@@ -539,7 +539,7 @@ fn publication_rejects_a_reserved_declaration_under_an_alias() {
     let mut producer = input();
     let stock = module(1, "Stock", &[]);
     producer.name_native_module(stock.index, stock.name).unwrap();
-    let fragment = include_bytes!("../../tests/api/quotient.ndjson");
+    let fragment = crate::fixtures::text!("tests/api/quotient").as_bytes();
     commit_stock_fixture(&mut producer, &stock, &fragment[..]).unwrap();
 
     let before = (producer.env.decls().len(), producer.name_count(), producer.term_counts());
@@ -1478,7 +1478,7 @@ fn bootstrap_replay_resolves_literal_support_from_earlier_blocks() {
     let module = module(1, "StringLiterals", &[]);
     let mut producer = input();
     producer.name_native_module(module.index, module.name).unwrap();
-    let fragment = include_bytes!("../../verification/counterexamples/string-ordinary.ndjson");
+    let fragment = crate::fixtures::text!("verification/counterexamples/string-ordinary").as_bytes();
     let section = commit_stock_fixture(&mut producer, &module, fragment).unwrap();
 
     let mut reader = input();
@@ -1528,7 +1528,7 @@ fn declare_pinned_add(input: &mut Input) {
     use crate::parse::{flag, uint};
 
     let mut doc = crate::json::Document::default();
-    for line in include_str!("../../tests/nat-init-4.35.0.ndjson").lines().skip(1) {
+    for line in crate::fixtures::text!("tests/nat-init-4.35.0").lines().skip(1) {
         let record = decode(&mut doc, line).unwrap();
         let Some(v) = input.commit_term(record).unwrap() else { continue };
         if let Some(block) = v.get("inductive") {
@@ -2025,7 +2025,7 @@ fn an_import_roots_input_replays_sections_at_their_names() {
     let extra_module = module(2, "Extra", &[]);
     let mut producer = input();
     producer.name_native_module(prelude_module.index, prelude_module.name).unwrap();
-    let prelude = commit_stock_fixture(&mut producer, &prelude_module, include_bytes!("../../tests/reserved/prelude.ndjson")).unwrap();
+    let prelude = commit_stock_fixture(&mut producer, &prelude_module, crate::fixtures::text!("tests/reserved/prelude").as_bytes()).unwrap();
     producer.name_native_module(extra_module.index, extra_module.name).unwrap();
     let extra = commit_stock_fixture(&mut producer, &extra_module, ROOT_EXTRA.as_bytes()).unwrap();
     let mut root = Input::new_root(NonZeroUsize::MIN);
@@ -2212,7 +2212,7 @@ fn an_import_roots_input_over_an_image_sees_its_imports_builtins() {
     let prelude_module = module(1, "Prelude", &[]);
     let mut producer = input();
     producer.name_native_module(prelude_module.index, prelude_module.name).unwrap();
-    let prelude = commit_stock_fixture(&mut producer, &prelude_module, include_bytes!("../../tests/reserved/prelude.ndjson")).unwrap();
+    let prelude = commit_stock_fixture(&mut producer, &prelude_module, crate::fixtures::text!("tests/reserved/prelude").as_bytes()).unwrap();
     let mut replay = input();
     replay.name_native_module(prelude_module.index, prelude_module.name).unwrap();
     replay.import_module_artifact(&prelude_module, &prelude.bytes, prelude.hash).unwrap();
@@ -2671,7 +2671,7 @@ fn quotients_of_two_packages_do_not_reduce_across() {
     let prelude_module = module(1, "Prelude", &[]);
     let mut producer = input();
     producer.name_native_module(prelude_module.index, prelude_module.name).unwrap();
-    let prelude = commit_stock_fixture(&mut producer, &prelude_module, include_bytes!("../../tests/reserved/prelude.ndjson")).unwrap();
+    let prelude = commit_stock_fixture(&mut producer, &prelude_module, crate::fixtures::text!("tests/reserved/prelude").as_bytes()).unwrap();
     let mut replay = input();
     replay.name_native_module(prelude_module.index, prelude_module.name).unwrap();
     replay.import_module_artifact(&prelude_module, &prelude.bytes, prelude.hash).unwrap();
@@ -2718,7 +2718,7 @@ fn an_import_root_with_the_prelude_has_its_quotients() {
     let prelude_module = module(1, "Prelude", &[]);
     let mut producer = input();
     producer.name_native_module(prelude_module.index, prelude_module.name).unwrap();
-    let prelude = commit_stock_fixture(&mut producer, &prelude_module, include_bytes!("../../tests/reserved/prelude.ndjson")).unwrap();
+    let prelude = commit_stock_fixture(&mut producer, &prelude_module, crate::fixtures::text!("tests/reserved/prelude").as_bytes()).unwrap();
     let mut root = Input::new_root(NonZeroUsize::MIN);
     root.name_native_module(prelude_module.index, prelude_module.name).unwrap();
     root.import_module_artifact(&prelude_module, &prelude.bytes, prelude.hash).unwrap();

@@ -531,6 +531,19 @@ fn uncopied(env: &mut crate::env::Environment, n: Name) -> Name {
     }
 }
 
+fn copy_name(source: &str, name: &str) -> String {
+    let id = crate::fixtures::name_id(source, name);
+    let prefix = format!(r#"{{"in":{id},"#);
+    let original = source.lines().find(|line| line.starts_with(&prefix)).unwrap();
+    let renamed = format!(
+        r#"{{"in":900001,{}
+{{"in":900002,"str":{{"pre":900001,"str":"_leap_copy"}}}}
+{{"in":{id},"num":{{"i":1,"pre":900002}}}}"#,
+        &original[prefix.len()..]
+    );
+    source.replace(original, &renamed)
+}
+
 /// Module 0 declares `Bool`; module 1, not importing it, declares the natural number package with its own `Bool`,
 /// which its view installs under the copy name `Bool._leap_copy.#1`. Module 1's `Nat.beq 0 1` is its own
 /// `Bool.false`: a type that reduces by its recursor on it is `Nat`.
@@ -539,12 +552,8 @@ fn a_copied_native_package_reduces_to_its_own_constructors() {
     use crate::declaration::Safety;
     let mut input = Input::new(NonZeroUsize::MIN);
     module(&mut input, 0, &[], bool_type).unwrap();
-    let reference = include_str!("../../tests/nat-init-4.35.0.ndjson");
-    let renamed = reference.replace(r#"{"in":493,"str":{"pre":0,"str":"Bool"}}"#, concat!(
-        r#"{"in":900001,"str":{"pre":0,"str":"Bool"}}"#, "\n",
-        r#"{"in":900002,"str":{"pre":900001,"str":"_leap_copy"}}"#, "\n",
-        r#"{"in":493,"num":{"i":1,"pre":900002}}"#));
-    assert_ne!(renamed, reference);
+    let reference = crate::fixtures::text!("tests/nat-init-4.35.0");
+    let renamed = copy_name(reference, "Bool");
     let (names, rest): (Vec<&str>, Vec<&str>) = renamed.lines().skip(1).partition(|l| l.starts_with(r#"{"in":"#));
     let header = renamed.lines().next().unwrap();
     let [names, rest] = [names, rest].map(|ls| std::iter::once(header).chain(ls).map(|l| format!("{l}\n")).collect::<String>());
@@ -594,12 +603,8 @@ fn a_copied_native_package_reduces_to_its_own_constructors() {
 #[test]
 fn an_operation_over_a_copied_helper_is_native() {
     let mut input = Input::new(NonZeroUsize::MIN);
-    let reference = include_str!("../../tests/nat-init-4.35.0.ndjson");
-    let renamed = reference.replace(r#"{"in":209,"str":{"pre":71,"str":"add"}}"#, concat!(
-        r#"{"in":900001,"str":{"pre":71,"str":"add"}}"#, "\n",
-        r#"{"in":900002,"str":{"pre":900001,"str":"_leap_copy"}}"#, "\n",
-        r#"{"in":209,"num":{"i":1,"pre":900002}}"#));
-    assert_ne!(renamed, reference);
+    let reference = crate::fixtures::text!("tests/nat-init-4.35.0");
+    let renamed = copy_name(reference, "Nat.add");
     let (names, rest): (Vec<&str>, Vec<&str>) = renamed.lines().skip(1).partition(|l| l.starts_with(r#"{"in":"#));
     let header = renamed.lines().next().unwrap();
     let [names, rest] = [names, rest].map(|ls| std::iter::once(header).chain(ls).map(|l| format!("{l}\n")).collect::<String>());
@@ -737,7 +742,7 @@ fn a_store_does_not_carry_one_views_recognitions_into_another() {
 /// of two; base module 1 holds nothing.
 fn prelude_owned_by_base_module_zero() -> Input {
     const PROPEXT: &str = r#""name":2140,"#;
-    let prelude: String = include_str!("../../tests/reserved/prelude.ndjson")
+    let prelude: String = crate::fixtures::text!("tests/reserved/prelude")
         .lines()
         .filter(|line| !(line.starts_with(r#"{"axiom":"#) && line.contains(PROPEXT)))
         .map(|line| format!("{line}\n"))
@@ -847,7 +852,7 @@ fn a_native_result_does_not_depend_on_what_the_view_names() {
     static NEVER: AtomicBool = AtomicBool::new(false);
     for order in [[2, 3], [3, 2]] {
         let mut input = Input::new(NonZeroUsize::MIN);
-        input.read(include_str!("../../tests/nat-init-4.35.0.ndjson").as_bytes(), None).unwrap();
+        input.read(crate::fixtures::text!("tests/nat-init-4.35.0").as_bytes(), None).unwrap();
         input.base_modules(&[("Base0".into(), vec![]), ("Base1".into(), vec![])]).unwrap();
         let rec = input.env.name_map()["PProd.rec"];
         input.base_owner(rec, 0).unwrap();
@@ -1377,7 +1382,7 @@ fn a_module_artifact_view_without_the_builtins_owner_resolves_none_of_its_spelli
     let prelude = Module { index: 1, name: "Prelude", toolchain: TOOLCHAIN, imports: &[], partial_axioms: &[] };
     input.name_native_module(1, "Prelude").unwrap();
     let cp = input.begin_module_artifact(&prelude).unwrap();
-    crate::parse::artifact::tests::declare_fragment(&mut input, include_bytes!("../../tests/reserved/prelude.ndjson")).unwrap();
+    crate::parse::artifact::tests::declare_fragment(&mut input, crate::fixtures::text!("tests/reserved/prelude").as_bytes()).unwrap();
     let section = input.commit_module_artifact(cp, &prelude, Provenance::StockBootstrap).unwrap();
     let imports = [Import { module: 1, hash: section.hash }];
     let owned: Vec<&str> = crate::synthetic::SPELLINGS.iter().copied().filter(|s| input.env.name_map().contains_key(*s)).collect();

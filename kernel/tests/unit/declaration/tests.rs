@@ -474,7 +474,7 @@ fn typed_record(input: &mut Input, v: crate::json::Value<'_>) -> Result<()> {
 }
 #[test]
 fn stock_eq_and_all_quotient_primitives_check_through_typed_ingress() {
-    let source = include_str!("../../tests/api/quotient.ndjson");
+    let source = crate::fixtures::text!("tests/api/quotient");
     let mut reference = input();
     reference.read(source.as_bytes(), None).unwrap();
     let mut typed = input();
@@ -516,7 +516,7 @@ fn stock_eq_and_all_quotient_primitives_check_through_typed_ingress() {
 fn quotient_type_fixture() -> (Input, Signature) {
     let mut input = input();
     let mut doc = Document::default();
-    let source = include_str!("../../tests/api/quotient.ndjson");
+    let source = crate::fixtures::text!("tests/api/quotient");
     for line in source.lines().skip(1) {
         match crate::ingest::decode(&mut doc, line).unwrap() {
             Record::Other(v) => {
@@ -1184,7 +1184,7 @@ fn separately_existing_types_cannot_be_redeclared_as_a_mutual_group() {
 
 #[test]
 fn typed_metadata_is_computed_and_export_metadata_is_validated() {
-    let source = include_str!("../../tests/api/quotient.ndjson");
+    let source = crate::fixtures::text!("tests/api/quotient");
     for (from, to, error) in [
         (r#""numNested":0"#, r#""numNested":1"#, "nested inductive count mismatch"),
         (r#""isRec":false"#, r#""isRec":true"#, "recursion metadata mismatch"),
@@ -1292,7 +1292,6 @@ fn mutual_block_types_do_not_see_siblings_and_values_use_their_arity() {
     let mut i = input();
     let a = i.env.name("A");
     let b = i.env.name("B");
-    let u = i.env.name("u");
     let sort = i.t.node(Node::Sort(0));
     let b_const = i.t.constant(b, &[]);
     // A type mentioning a sibling is out of scope.
@@ -1331,7 +1330,7 @@ fn mutual_block_types_do_not_see_siblings_and_values_use_their_arity() {
 
 #[test]
 fn quotient_lift_requires_quotient_constructor() {
-    let fixture = include_str!("../../tests/api/quotient.ndjson");
+    let fixture = crate::fixtures::text!("tests/api/quotient");
     for ndjson in [false, true] {
         let mut input = input();
         let natural = input.env.name("Nat");
@@ -1391,7 +1390,7 @@ fn quotient_eliminators_require_both_prerequisites_to_be_installed_and_safe() {
                 for ndjson in [false, true] {
                     let mut input = input();
                     let mut doc = Document::default();
-                    for line in include_str!("../../tests/api/quotient.ndjson").lines().skip(1) {
+                    for line in crate::fixtures::text!("tests/api/quotient").lines().skip(1) {
                         let value = doc.parse(line).unwrap();
                         if value.get("quot").is_some_and(|q|
                             &*q.field("kind").unwrap().as_str().unwrap() == kind)
@@ -1437,7 +1436,7 @@ fn quotient_primitives_require_the_primitive_quot_type() {
     // An ordinary constant named `Quot` with the canonical type must not let
     // `Quot.mk` and the eliminators in: with `Quot` an inductive that has
     // other inhabitants, `Quot.ind` over an empty `α` would prove anything.
-    let source = include_str!("../../tests/api/quotient.ndjson").replace(
+    let source = crate::fixtures::text!("tests/api/quotient").replace(
         r#"{"quot":{"kind":"type","levelParams":[11],"name":15,"type":43}}"#,
         r#"{"axiom":{"isUnsafe":false,"levelParams":[11],"name":15,"type":43}}"#,
     );
