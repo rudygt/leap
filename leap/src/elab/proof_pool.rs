@@ -133,6 +133,12 @@ pub(crate) struct ProofPoolSession {
     pool: Option<ProofPool>,
     buckets: Vec<CommandBucket>,
     deferred_driver_patches: Vec<(Name, Const, Vec<Name>, Vec<Const>, Vec<Const>)>,
+    // A query can join earlier proofs inside a tactic or an example. The
+    // caller may consume or discard its own compile queue before returning.
+    // Keep committed proof work here until the file driver has control.
+    compile_queue: Vec<super::CompileGroup>,
+    inline_marks: Vec<(Name, u8, bool)>,
+    implemented_by: Vec<(Name, Name)>,
     current_cmd_id: usize,
     /// Proof results received from workers during this module.
     pub(crate) worker_proofs: usize,
@@ -185,6 +191,9 @@ impl ProofPoolSession {
             pending_lints: VecDeque::new(),
             buckets: Vec::new(),
             deferred_driver_patches: Vec::new(),
+            compile_queue: Vec::new(),
+            inline_marks: Vec::new(),
+            implemented_by: Vec::new(),
             current_cmd_id: 0,
             worker_proofs: 0,
             next_worker_epoch: 1 << 26,
@@ -818,8 +827,7 @@ pub(crate) fn drain_pending_proofs(
                 pending,
                 packet,
                 driver_consts.as_deref_mut(),
-                &mut session.deferred_driver_patches,
-                &mut session.buckets,
+                &mut session,
                 &mut errors,
             )?;
         }
@@ -856,12 +864,13 @@ pub(crate) fn drain_pending_proofs(
         }
         Ok(())
     })();
+    if driver_consts.is_some() {
+        e.compile_queue.append(&mut session.compile_queue);
+        e.inline_marks.append(&mut session.inline_marks);
+        e.implemented_by.append(&mut session.implemented_by);
+    }
     e.proof_pool = Some(session);
     res?;
-    // A kernel query can drain proofs inside a live tactic frame. Running a
-    // compilation command there would replace its metavariable context and
-    // consume the enclosing declaration's own compile queue. Only the file
-    // driver, at a command boundary, owns that queue.
     if driver_consts.is_some() && (!e.compile_queue.is_empty() || !e.inline_marks.is_empty() || !e.implemented_by.is_empty()) {
         e.lean_meta_compile().map_err(|ex| e.failure_text(ex))?;
     }
@@ -909,19 +918,17 @@ pub(crate) fn drain_all_and_flush_messages(
     res
 }
 
-#[allow(clippy::too_many_arguments)]
 fn commit_one_proof(
     e: &mut Elab<NativeMeta>,
     pending: PendingProof,
     packet: ProofCommitPacket,
     mut driver_consts: Option<&mut Vec<Const>>,
-    deferred_driver_patches: &mut Vec<(Name, Const, Vec<Name>, Vec<Const>, Vec<Const>)>,
-    buckets: &mut [CommandBucket],
+    session: &mut ProofPoolSession,
     errors: &mut Vec<String>,
 ) -> Result<(), String> {
     let decl_name = pending.decl_name;
     let cmd_id = pending.cmd_id;
-    if let Some(b) = buckets.get_mut(cmd_id) {
+    if let Some(b) = session.buckets.get_mut(cmd_id) {
         b.proof_messages.extend(packet.messages);
         b.errors.extend(packet.rendered_errors.iter().cloned());
     } else {
@@ -1143,20 +1150,20 @@ fn commit_one_proof(
                 for (ni, kind, attr) in fx.inline_marks {
                     let n = replayed[ni as usize];
                     if newly_installed.contains(&n) {
-                        e.inline_marks.push((n, kind, attr));
+                        session.inline_marks.push((n, kind, attr));
                     }
                 }
                 for (ni, impi) in fx.implemented_by {
                     let n = replayed[ni as usize];
                     let imp = replayed[impi as usize];
                     if newly_installed.contains(&n) {
-                        e.implemented_by.push((n, imp));
+                        session.implemented_by.push((n, imp));
                     }
                 }
                 for (ns, errs, rf) in fx.compile_groups {
                     let names: Vec<Name> = ns.into_iter().map(|i| replayed[i as usize]).filter(|n| newly_installed.contains(n)).collect();
                     if !names.is_empty() {
-                        e.compile_queue.push(super::CompileGroup {
+                        session.compile_queue.push(super::CompileGroup {
                             names,
                             errors: errs,
                             reference: e.reference.clone(),
@@ -1245,13 +1252,13 @@ fn commit_one_proof(
                     patch_consts_vec(cs, decl_name, &updated_thm, &pulled_names, &before_consts, &after_consts)
                 });
             if !patched {
-                deferred_driver_patches.push((decl_name, updated_thm, pulled_names, before_consts, after_consts));
+                session.deferred_driver_patches.push((decl_name, updated_thm, pulled_names, before_consts, after_consts));
             }
         }
         Err(err_msg) => {
             if !reported {
                 errors.push(err_msg.clone());
-                if let Some(b) = buckets.get_mut(cmd_id) {
+                if let Some(b) = session.buckets.get_mut(cmd_id) {
                     b.errors.push(err_msg);
                 }
             }
@@ -1265,7 +1272,7 @@ fn commit_one_proof(
                             patch_consts_vec(cs, decl_name, &updated, &[], &[], &[])
                         });
                     if !patched {
-                        deferred_driver_patches.push((decl_name, updated, Vec::new(), Vec::new(), Vec::new()));
+                        session.deferred_driver_patches.push((decl_name, updated, Vec::new(), Vec::new(), Vec::new()));
                     }
                 }
             }

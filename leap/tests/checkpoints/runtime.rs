@@ -821,3 +821,48 @@ fn proof_pool_reports_a_runtime_limit_once() {
     let reason = row["reason"].as_str().unwrap();
     assert_eq!(reason.matches("maximum recursion depth has been reached").count(), 1, "{row}");
 }
+
+/// A tactic compiles a private auxiliary definition in the proof's
+/// environment. The module must retain its executable code.
+#[test]
+fn proof_pool_publishes_auxiliary_code_compiled_by_tactics() {
+    let mut source = proof_pool_module("public meta import Lean.Elab.Tactic.BuiltinTactic");
+    source.push_str(r#"
+open Lean
+theorem poolCompile : True := by
+  run_tac
+    let name ← mkAuxDeclName (kind := `_compiled)
+    addAndCompile (.defnDecl {
+      name, levelParams := [], type := mkConst ``Nat, value := mkNatLit 42,
+      hints := .abbrev, safety := .safe
+    })
+  trivial
+"#);
+    let project = check_project(&[("CompPoly", &source)]);
+    check_pool_output(&project, "CompPoly");
+    let names = ir_names(&project, "CompPoly");
+    assert!(names.iter().any(|n| n.contains("poolCompile._compiled")), "{names:?}");
+}
+
+/// A following example joins the earlier proof, then compiles in its own
+/// discarded environment. The proof's splitter belongs to the module.
+#[test]
+fn proof_pool_preserves_queued_compilation_across_examples() {
+    let mut source = proof_pool_module("public import Init");
+    source.push_str(r#"
+@[expose] def poolFlip (b : Bool) : Nat :=
+  match b with
+  | true => 1
+  | false => 0
+
+theorem poolFlip_le (b : Bool) : poolFlip b ≤ 1 := by
+  unfold poolFlip
+  split <;> decide
+
+example : True := by trivial
+"#);
+    let project = check_project(&[("CompPoly", &source)]);
+    check_pool_output(&project, "CompPoly");
+    let names = ir_names(&project, "CompPoly");
+    assert!(names.iter().any(|n| n.contains("poolFlip.") && n.ends_with(".splitter")), "{names:?}");
+}

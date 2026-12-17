@@ -13040,7 +13040,22 @@ fn add_decl_in<C: Core>(rt: &mut Rt<H<C>>, call: AddDecl<'_>) -> R<Obj> {
 /// `Leap.compileDeclsInPlace` makes.
 fn compile_decls<C: Core>(rt: &mut Rt<H<C>>, a: &[u64]) -> R<u64> {
     // `decls`, `logErrors`, the Core context and state and the world, after any erased arguments.
-    rt.call_borrowing(rt.host.fns.compile_decls_in_place, &a[a.len() - 5..])
+    let i = a.len() - 5;
+    // A tactic may need executable code immediately to evaluate a certificate.
+    // The proof owns that compiler state and its diagnostics. Replay the
+    // compilation silently for declarations that survive the proof commit.
+    let replay = if IN_PROOF_WORKER.get() && rt.host.has_elab() && rt.elab().async_proof {
+        let decls = rt.object_arg(a, i).ok_or_else(|| Trap("compileDecls arguments".into()))?;
+        Some(decls.downcast::<lean_rt::view::Array<lean::Name>>().map_err(Trap)?)
+    } else {
+        None
+    };
+    let result = rt.call_borrowing(rt.host.fns.compile_decls_in_place, &a[i..])?;
+    if let Some(decls) = replay {
+        let names = decls.iter().map(|n| super::syntax::native_name_ref(&mut rt.host, n)).collect();
+        rt.elab().queue_compile(names, crate::elab::CompileErrors::Ignore);
+    }
+    Ok(result)
 }
 
 /// The constants of a definition, theorem, axiom, opaque or mutual-definition `Declaration` (borrowed), as auxiliary
