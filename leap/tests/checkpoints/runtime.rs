@@ -658,6 +658,19 @@ fn proof_pool_module(imports: &str) -> String {
     source
 }
 
+fn check_pool_output(project: &Project, module: &str) {
+    let out = project.0.join("out");
+    let status = std::fs::read_to_string(out.join("status.jsonl")).unwrap();
+    let row = status.lines().map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|row| row["module"] == module).unwrap();
+    assert!(row["workerProofs"].as_u64().unwrap_or_default() >= 60, "{row}");
+    let file = out.join(format!("{module}.messages"));
+    if file.exists() {
+        let messages = std::fs::read_to_string(file).unwrap();
+        assert!(messages.is_empty(), "{messages}");
+    }
+}
+
 #[test]
 fn proof_pool_exports_public_theorems_and_transfers_header_matchers() {
     let mut source = proof_pool_module("public import Init");
@@ -665,6 +678,29 @@ fn proof_pool_exports_public_theorems_and_transfers_header_matchers() {
 theorem poolAddZero : (n : Nat) → 0 + n = n
   | 0 => rfl
   | n+1 => congrArg Nat.succ (poolAddZero n)
+
+abbrev poolDenote (p : Nat × Nat) : Prop := p.1 = p.2
+set_option allowUnsafeReducibility true in
+attribute [semireducible] poolDenote
+theorem poolDenote_self (n : Nat) : poolDenote (n, n) := by simp [poolDenote]
+
+section
+def poolLocalValue (n : Nat) : Nat := 0 + n
+@[local simp] theorem poolLocal (n : Nat) : poolLocalValue n = n := Nat.zero_add n
+theorem poolLocalUse (n : Nat) : poolLocalValue n = n := by simp
+end
+
+def poolHead : List Nat → Nat
+  | [] => 0
+  | n :: _ => n
+@[simp, grind =] theorem poolHead_nil : poolHead [] = 0 := by simp [poolHead]
+def poolHeadNext (xs : List Nat) := poolHead xs + 1
+
+structure PoolPoint where
+  x : Nat
+
+@[ext] theorem PoolPoint.ext {a b : PoolPoint} (h : a.x = b.x) : a = b := by
+  cases a; cases b; exact congrArg PoolPoint.mk h
 
 inductive Choice where
   | yes | no | unknown | missing
@@ -676,10 +712,54 @@ theorem poolMatch (c : Choice) :
     | _ => c ≠ .yes ∧ c ≠ .no := by
   split <;> simp_all
 "#);
-    check_project(&[
+    let project = check_project(&[
         ("CompPoly.Bivariate.Bytes", &source),
         ("CompPoly", "module\npublic import CompPoly.Bivariate.Bytes\npublic section\ntheorem usePool (n : Nat) : n + 63 = 63 + n := poolAdd63 n\nexample := poolMatch Choice.no\n"),
     ]);
+    check_pool_output(&project, "CompPoly.Bivariate.Bytes");
+}
+
+/// Both the signature and the well-founded recursion tactic create an
+/// auxiliary theorem under the declaration's name.
+#[test]
+fn proof_pool_decreasing_proofs_keep_header_auxiliaries() {
+    let mut source = proof_pool_module("public import Init");
+    source.push_str(r#"
+private theorem poolDecrease (n m : Nat) (h : n < m) :
+    (⟨n, by omega⟩ : Fin (m + 1)).val = n := by
+  cases n with
+  | zero => rfl
+  | succ k => exact congrArg Nat.succ (poolDecrease k m (by omega))
+termination_by n + 1
+decreasing_by omega
+"#);
+    let project = check_project(&[("CompPoly", &source)]);
+    check_pool_output(&project, "CompPoly");
+}
+
+#[test]
+fn proof_pool_kernel_queries_see_imports_and_prior_signatures() {
+    let mut source = proof_pool_module("public import Mathlib.Algebra.Group.Defs\npublic meta import Lean.Elab.Tactic.BuiltinTactic");
+    source.push_str(r#"
+open Lean
+theorem poolChecked : True := by
+  run_tac
+    let env ← getEnv
+    for name in [`Nat.add_comm, `poolAdd0, `poolAdd63] do
+      unless (Kernel.check env {} (mkConst name)).isOk do
+        throwError "kernel could not check {name}"
+    if (Kernel.check env {} (mkConst `poolFuture)).isOk then
+      throwError "kernel saw a future theorem"
+    Elab.Tactic.closeMainGoal `run_tac (mkConst ``True.intro)
+theorem poolFuture : True := by trivial
+
+@[to_additive]
+theorem pool_mul_one {M : Type} [Monoid M] (a : M) : a * 1 = a := by simp
+
+theorem poolAfterAttr {M : Type} [AddMonoid M] (a : M) : a + 0 = a := by exact pool_add_zero a
+"#);
+    let project = check_project(&[("CompPoly", &source)]);
+    check_pool_output(&project, "CompPoly");
 }
 
 #[test]
@@ -711,11 +791,7 @@ initialize addModuleLinter poolModuleLinter
 "#;
     let source = proof_pool_module("public meta import CompPoly.Bivariate.Bytes");
     let project = check_project(&[("CompPoly.Bivariate.Bytes", linter), ("CompPoly", &source)]);
-    // The same linter can run synchronously. Check that the file driver actually
-    // dispatched the theorems before relying on its results to test isolation.
-    let status = std::fs::read_to_string(project.0.join("out/status.jsonl")).unwrap();
-    let row: serde_json::Value = serde_json::from_str(status.lines().last().unwrap()).unwrap();
-    assert!(row["workerProofs"].as_u64().unwrap_or_default() > 0, "{row}");
+    check_pool_output(&project, "CompPoly");
 }
 
 #[test]

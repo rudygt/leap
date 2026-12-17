@@ -502,6 +502,9 @@ fn run_pool_job(
                 return Ok(());
             }
         };
+        // The command thread owns the header queue. A rollback in the
+        // body can remove entries, so follow its live prefix with a task mark.
+        let header = e.mark_task_entries();
         e.m.clear_proof_caches();
         let val_stx = body.val.clone();
         e.info.enabled = info_enabled;
@@ -637,7 +640,8 @@ fn run_pool_job(
         e.implemented_by.truncate(impl_before);
         e.compile_queue.truncate(compile_before);
 
-        let aux_decls: Vec<BranchAuxDecl> = e.aux_decls.iter().map(|a| {
+        let [header_len, _, _] = header.positions();
+        let aux_decls: Vec<BranchAuxDecl> = e.aux_decls[header_len..].iter().map(|a| {
             BranchAuxDecl::capture(
                 a,
                 &e.m.st,
@@ -649,7 +653,10 @@ fn run_pool_job(
         let messages = e.take_module_messages();
 
         let result = match out {
-            Ok(el) => Ok(BranchTheorem::capture(el, &e.m.st)),
+            Ok(mut el) => {
+                el.aux_before -= header_len;
+                Ok(BranchTheorem::capture(el, &e.m.st))
+            }
             Err(ex) => Err(format!("{ex:?}")),
         };
 

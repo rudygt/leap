@@ -924,43 +924,43 @@ fn header_records(e: &Elab<crate::meta::Meta>) -> impl Iterator<Item = (crate::r
 pub(super) struct BranchTransientHeader {
     command_pos: u32,
     command_scope: u64,
-    aux_bytes: Vec<u8>,
-    aux_exports: Vec<Exported>,
+    command_aux_name_idx: usize,
+    quotation: super::hygiene::BranchQuotation,
+    overlay: BranchConsts,
+    overlay_flags: Vec<(Exported, crate::meta::aux::Check)>,
+    queued: Vec<BranchAuxDecl>,
     pending_records: Vec<u8>,
 }
 
 impl BranchTransientHeader {
     pub(super) fn capture(e: &Elab<crate::meta::Meta>) -> Self {
         let m = &e.m;
-        let aux: Vec<_> = m.aux.entries().map(|(c, export)| (c.clone(), export)).collect();
-        let (aux_bytes, aux_exports) = if aux.is_empty() {
-            (Vec::new(), Vec::new())
-        } else {
-            let refs: Vec<&crate::env::Const> = aux.iter().map(|(c, _)| c).collect();
-            let mut by_name: rustc_hash::FxHashMap<Name, Exported> = Default::default();
-            for (c, exp) in &aux {
-                by_name.insert(c.name, *exp);
-            }
-            let (bytes, ordered) = crate::build::write::Writer::transport_ordered(&m.st, &refs);
-            let exports: Vec<Exported> = ordered.iter().map(|c| by_name[&c.name]).collect();
-            (bytes, exports)
-        };
+        // The overlay is for lookup. The queue also reserves names and supplies
+        // the dependencies of synchronous checks before publication. A queued
+        // declaration can have a different preliminary form in the overlay.
+        let (constants, overlay_flags): (Vec<_>, Vec<_>) = m.aux.entries()
+            .map(|(c, export, check)| (c.clone(), (export, check))).unzip();
+        let overlay = BranchConsts::capture(&m.st, &constants);
+        let queued = e.aux_decls.iter().map(|d| BranchAuxDecl::capture(d, &m.st, false, false)).collect();
         let records = header_records(e).map(|(_, record)| record).collect::<Vec<_>>();
         let pending_records = crate::record_bin::encode(&m.st.names, &records);
-        Self { command_pos: e.command_pos, command_scope: e.command_scope, aux_bytes, aux_exports, pending_records }
+        Self {
+            command_pos: e.command_pos, command_scope: e.command_scope,
+            command_aux_name_idx: e.command_aux_name_idx, quotation: super::hygiene::BranchQuotation::capture(),
+            overlay, overlay_flags, queued, pending_records,
+        }
     }
 
     pub(super) fn install_transient(self, e: &mut Elab<crate::meta::Meta>) -> Result<(), String> {
         e.command_pos = self.command_pos;
         e.command_scope = self.command_scope;
-        if !self.aux_bytes.is_empty() {
-            let current = std::mem::replace(&mut e.m.st, Store::empty());
-            let (next, constants) = crate::ingest::read_module(current, &self.aux_bytes);
-            e.m.st = next;
-            assert_eq!(constants.len(), self.aux_exports.len(), "transient aux constant exports");
-            for (c, export) in constants.into_iter().zip(self.aux_exports) {
-                e.m.aux.push(c, export);
-            }
+        e.command_aux_name_idx = self.command_aux_name_idx;
+        self.quotation.install(e.module);
+        for (c, (export, check)) in self.overlay.replay_ref(&mut e.m.st).into_iter().zip(self.overlay_flags) {
+            e.m.aux.push_checked(c, export, check);
+        }
+        for d in self.queued {
+            e.aux_decls.push(d.replay(&mut e.m.st).0);
         }
         for record in crate::record_bin::decode(&mut e.m.st.names, &self.pending_records)? {
             if matches!(record, Record::GrindEmatch { .. } | Record::Simproc { .. }) {
