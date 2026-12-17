@@ -305,8 +305,8 @@ theorem check_block_closed_ok {input : parse.Input} {inds : Slice inductive.Ind}
     exact absurd rfl (check_block_closed_loop0_err input _ _ hsv)
   | inl _ =>
   have hrows := check_block_closed_loop0_ok input _ _ hsv rfl
-  refine ⟨fun ind hi => check_closed_ok hok (hrows ind.d (by simp [chainRows, sliceRest]; exact .inl ⟨ind, hi, rfl⟩)),
-    fun c hc => check_closed_ok hok (hrows c.d (by simp [chainRows, sliceRest]; exact .inr ⟨c, hc, rfl⟩)), ?_⟩
+  refine ⟨fun ind hi => (check_closed_ok hok (hrows ind.d (by simp [chainRows, sliceRest]; exact .inl ⟨ind, hi, rfl⟩))).toTermClosed,
+    fun c hc => (check_closed_ok hok (hrows c.d (by simp [chainRows, sliceRest]; exact .inr ⟨c, hc, rfl⟩))).toTermClosed, ?_⟩
   intro rs hrs rc hrc
   subst hrs
   dsimp only at h
@@ -321,7 +321,7 @@ theorem check_block_closed_ok {input : parse.Input} {inds : Slice inductive.Ind}
   | inl _ =>
     obtain ⟨hty, hrules⟩ := check_block_closed_recs_ok input rs _ _ hs1 rfl rc
       (by simp only [sliceRest, List.drop_zero]; exact hrc)
-    exact ⟨check_closed_ok hok hty, fun np ni nm nmin rules k ind hk rule hrule =>
-      check_closed_ok hok (hrules np ni nm nmin rules k ind hk rule hrule)⟩
+    exact ⟨(check_closed_ok hok hty).toTermClosed, fun np ni nm nmin rules k ind hk rule hrule =>
+      (check_closed_ok hok (hrules np ni nm nmin rules k ind hk rule hrule)).toTermClosed⟩
 
 end Layered.Check

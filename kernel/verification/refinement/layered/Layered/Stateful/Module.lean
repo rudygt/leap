@@ -726,7 +726,7 @@ while the view stays open (`views.rs:246-256`). -/
 structure MaskedDeclOK (t : term.Terms) (ev : env.Environment) (rows : U32 → Option env.Decl) (d : env.Decl) : Prop where
   plain : plainKind d.kind
   tyClosed : TermClosed t d.ty
-  valueClosed : ∀ val hints, d.kind = .Definition val hints → TermClosed t val
+  valueClosed : ∀ val hints, d.kind = .Definition val hints → ValueClosed t val
   consts : ∀ root ∈ declRoots d, ∀ n,
     ConstReach (termCell t.scope) root n → (rows n).isSome
   nat : ∀ root ∈ declRoots d, ∀ e k,
@@ -812,7 +812,7 @@ theorem MaskedDeclOK.mono_lits {s s' : parse.Input} {rows rows' : U32 → Option
         rw [hk] at htail
         simp only [List.mem_singleton] at htail
         subst htail
-        exact h.valueClosed root hints hk
+        exact (h.valueClosed root hints hk).toTermClosed
       | Axiom => rw [hk] at htail; cases htail
       | Opaque => rw [hk] at htail; cases htail
       | Quot _ => rw [hk] at htail; cases htail
@@ -825,8 +825,8 @@ theorem MaskedDeclOK.mono_lits {s s' : parse.Input} {rows rows' : U32 → Option
       obtain ⟨raw, hr, hf⟩ := h.tyClosed
       exact ⟨raw, rawTermDenotes_mono_cells hsub hr, hf⟩
     valueClosed := fun val hints hk => by
-      obtain ⟨raw, hr, hf⟩ := h.valueClosed val hints hk
-      exact ⟨raw, rawTermDenotes_mono_cells hsub hr, hf⟩
+      obtain ⟨raw, hr, hf, hm⟩ := h.valueClosed val hints hk
+      exact ⟨raw, rawTermDenotes_mono_cells hsub hr, hf, hm⟩
     consts := fun root hmem n hreach => by
       obtain ⟨raw, hr, _⟩ := hrootClosed root hmem
       exact hrows n (h.consts root hmem n (constReach_back_cells hsub hr hreach))
@@ -23939,10 +23939,10 @@ theorem flagged_declaration_inner_success_repM {blake3 : List UInt8 → Model.Di
     obtain ⟨_, reservedShape⟩ := reserved_shape_reserved reserved
     cases Result.ok_injective (shape.symm.trans reservedShape)
   have terms := rep.packed.terms.phys
-  have bodyClosed : ∀ v hints, rawRow.kind = .Definition v hints → TermClosed s.t v :=
+  have bodyClosed : ∀ v hints, rawRow.kind = .Definition v hints → ValueClosed s.t v :=
     fun v h found => check_closed_ok terms.store (valueClosed v (defValue v h found))
   obtain ⟨namesOK, handlesOK, rowOK⟩ := plain_row_admissible_of_arenas rep.packed.keys.keys terms
-    rowDen kindPlain (check_closed_ok terms.store typeClosed) bodyClosed safe
+    rowDen kindPlain (check_closed_ok terms.store typeClosed).toTermClosed bodyClosed safe
   have roots : ∀ e ∈ declRoots rawRow, RootOK s rawRow.name e := by
     intro e mem
     cases kind : rawRow.kind <;> simp only [kind, plainKind] at kindPlain
@@ -35588,7 +35588,7 @@ private theorem liveEnvOfReads {t t' : term.Terms} {ev ev' : env.Environment} {r
     table
     tyClosed := fun n d h => by unfold TermClosed; rw [nodes]; exact old.tyClosed n d h
     valueClosed := fun n d v hs hd hk => by
-      unfold TermClosed; rw [nodes]; exact old.valueClosed n d v hs hd hk
+      unfold ValueClosed; rw [nodes]; exact old.valueClosed n d v hs hd hk
     rhsClosed := fun n d np ni nm nmin rules k ind r hd hk hr => by
       unfold TermClosed; rw [nodes]; exact old.rhsClosed n d np ni nm nmin rules k ind r hd hk hr
     resLevel := fun n d np ni ctors rec refl nst all res idx hd hk => by

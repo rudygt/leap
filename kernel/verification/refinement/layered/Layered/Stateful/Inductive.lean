@@ -23022,7 +23022,7 @@ private theorem block_walk_scope {N : U32 → SessionHead} {L : U32 → ULevel}
     simpa [List.map_map, Function.comp_def, block_binder] using nd
   · apply block_tele_scoped
     refine (walk.scoped (fun n d v hints V row kind raw => ?_) (F := (· ∈ qs.map fun q => q.1.val)) ?_).1
-    · obtain ⟨u, h, cl⟩ := envOK.valueClosed n d v hints row kind
+    · obtain ⟨u, h, cl, -⟩ := envOK.valueClosed n d v hints row kind
       cases h.functional raw
       exact freeBound_eq_zero_iff.mp cl
     · intro i hi
@@ -44126,7 +44126,7 @@ private theorem block_flat_coneWorld {s₁ cur before3 out : parse.Input}
       obtain ⟨d, hr3, rfl⟩ := hWDeclSome hdi
       dsimp only [declInfo] at hk
       simp only [declInfo, Layered.Nbe.DeclInfo.Safe] at hSafe
-      have hClosedVal : TermClosed ck4.en.t val := ho7.env.valueClosed n d val hints hr3 hk
+      have hClosedVal : TermClosed ck4.en.t val := (ho7.env.valueClosed n d val hints hr3 hk).toTermClosed
       exact ⟨fun c hc => hSafeDefOld n d hr3 hSafe.1 hSafe.2 hKn val hints hk c (cTermConsts_to_names hc),
         fun i hi => cTermFrees_false_of_closed hClosedVal (by simpa [hWNode, hck4T] using hi),
         fun _ => trivial, fun _ => trivial⟩
@@ -64948,7 +64948,7 @@ private theorem block_finish_env_ok
           · exact termClosed_mono (hclosedGen d hdG).1 harenasCurS'.2.2.1
       valueClosed := fun n d val hints hd hk => by
         rcases (htableIff n d).mp hd with hg | ⟨hdMem, -⟩
-        · exact termClosed_mono (hin.live.valueClosed n d val hints hg hk) harenasS1S'.2.2.1
+        · exact (hin.live.valueClosed n d val hints hg hk).mono harenasS1S'.2.2.1.cells
         · simp only [FinalRows, List.mem_append] at hdMem
           rcases hdMem with (hdF | hdC) | hdG
           · obtain ⟨⟨i, lv⟩, -, rfl⟩ := List.mem_map.mp hdF; cases hk
@@ -66842,7 +66842,7 @@ private theorem block_no_str_coneWorld
           · obtain ⟨_, _, _, _, -, hdEq⟩ := List.Forall₂.mem_right hdsInd d hd'
             rw [hdEq] at hkind; cases hkind
         · simp [ctorRow] at hkind
-      have hClosedVal : TermClosed ck4.en.t val := ho7.env.valueClosed n d val hints hr3 hkind
+      have hClosedVal : TermClosed ck4.en.t val := (ho7.env.valueClosed n d val hints hr3 hkind).toTermClosed
       refine ⟨fun _ _ _ => trivial,
         fun i hi => cTermFrees_false_of_closed hClosedVal (by simpa [hWNode, hck7t] using hi),
         fun _ => trivial, fun hs => ?_⟩

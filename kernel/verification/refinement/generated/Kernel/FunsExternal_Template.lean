@@ -5849,7 +5849,7 @@ axiom parse.artifact.io.section_hash
   : Slice Std.U8 → Result (Array Std.U8 32#usize)
 
 /-- [leap_kernel::parse::catch_worker]:
-    Source: 'src/parse.rs', lines 3524:0-3526:1 -/
+    Source: 'src/parse.rs', lines 3523:0-3525:1 -/
 axiom parse.catch_worker
   {S : Type _} {O : Type _} {R : Type _} {F : Type _}
   (coreopsfunctionFnOnceFPairSMut0ORInst : core.ops.function.FnOnce F (S × O)

@@ -107,7 +107,7 @@ structure EnvOK (t : term.Terms) (ev : env.Environment) (ctx : synthetic.Context
     (rows : U32 → Option env.Decl) : Prop where
   table : EnvRows ev rows
   tyClosed : ∀ n d, rows n = some d → TermClosed t d.ty
-  valueClosed : ∀ n d val hints, rows n = some d → d.kind = .Definition val hints → TermClosed t val
+  valueClosed : ∀ n d val hints, rows n = some d → d.kind = .Definition val hints → ValueClosed t val
   rhsClosed : ∀ n d np ni nm nmin rules k ind r, rows n = some d →
     d.kind = .Recursor np ni nm nmin rules k ind → r ∈ rules.val → TermClosed t r.rhs
   resLevel : ∀ n d np ni ctors rec refl nst all res idx, rows n = some d →

@@ -81,7 +81,7 @@ theorem input_install_safe_calls
         | Err _ => cases (Prod.mk.inj (Result.ok_injective h)).1
         | Ok u1 =>
           cases u1
-          have hTyClosed : TermClosed inp.t d.ty := check_closed_ok hok hr1
+          have hTyClosed : TermClosed inp.t d.ty := (check_closed_ok hok hr1).toTermClosed
           obtain ⟨sVal, hsVal, hM⟩ := bind_eq_ok h
           cases sVal with
           | inr p =>
@@ -109,7 +109,7 @@ theorem input_install_safe_calls
                 | Ok u2 =>
                   cases u2
                   cases Sum.inl.inj (Result.ok_injective hsVal)
-                  exact ⟨rfl, fun v' hv' => by cases Option.some.inj hv'; exact check_closed_ok hok hr2⟩
+                  exact ⟨rfl, fun v' hv' => by cases Option.some.inj hv'; exact (check_closed_ok hok hr2).toTermClosed⟩
             have hValClosed := hValSpec.2
             have hveq1 : value1 = value := hValSpec.1.symm
             subst value1

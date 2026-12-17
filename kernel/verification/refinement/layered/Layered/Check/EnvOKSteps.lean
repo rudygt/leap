@@ -94,9 +94,7 @@ theorem EnvOK.grow {t' : term.Terms} (hE : EnvOK t ev ctx rows)
   tyClosed n d hd := by
     obtain ⟨raw, hr, h0⟩ := hE.tyClosed n d hd
     exact ⟨raw, hr.mono hn.cells, h0⟩
-  valueClosed n d val hints hd hk := by
-    obtain ⟨raw, hr, h0⟩ := hE.valueClosed n d val hints hd hk
-    exact ⟨raw, hr.mono hn.cells, h0⟩
+  valueClosed n d val hints hd hk := (hE.valueClosed n d val hints hd hk).mono hn.cells
   rhsClosed n d np ni nm nmin rules k ind r hd hk hm := by
     obtain ⟨raw, hr, h0⟩ := hE.rhsClosed n d np ni nm nmin rules k ind r hd hk hm
     exact ⟨raw, hr.mono hn.cells, h0⟩
@@ -117,7 +115,7 @@ its terms are closed, its result level and field count are in range, it is safe 
 reserved, and its name is in the arena. -/
 def RowOK (t : term.Terms) (ev : env.Environment) (d : env.Decl) : Prop :=
   TermClosed t d.ty ∧
-  (∀ val hints, d.kind = .Definition val hints → TermClosed t val) ∧
+  (∀ val hints, d.kind = .Definition val hints → ValueClosed t val) ∧
   (∀ np ni nm nmin rules k ind r, d.kind = .Recursor np ni nm nmin rules k ind →
     r ∈ rules.val → TermClosed t r.rhs) ∧
   (∀ np ni ctors rec refl nst all res idx,

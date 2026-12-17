@@ -856,7 +856,7 @@ theorem RowOK.scope_grow {t t' : term.Terms} {ev : env.Environment} {d : env.Dec
   obtain ⟨-, hx, hs⟩ := hg
   have hu : t'.u = t.u := by rw [hs]
   obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8⟩ := h
-  exact ⟨termClosed_mono h1 hx, fun val hints hk => termClosed_mono (h2 val hints hk) hx,
+  exact ⟨termClosed_mono h1 hx, fun val hints hk => (h2 val hints hk).mono hx.cells,
     fun np ni nm nmin rules k ind r hk hm => termClosed_mono (h3 np ni nm nmin rules k ind r hk hm) hx,
     fun np ni ctors rec refl nst all res idx hk => by rw [hu]; exact h4 np ni ctors rec refl nst all res idx hk,
     h5, h6, h7, h8⟩

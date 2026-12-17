@@ -1053,7 +1053,7 @@ private theorem declHandlesIn_of_maskedDeclOK {t : term.Terms} {ev : env.Environ
     DeclHandlesIn t d := by
   refine ⟨termClosed_lt_termLen hphys hmd.tyClosed, ?_⟩
   cases hk : d.kind with
-  | Definition vh hints => exact termClosed_lt_termLen hphys (hmd.valueClosed vh hints hk)
+  | Definition vh hints => exact termClosed_lt_termLen hphys (hmd.valueClosed vh hints hk).toTermClosed
   | Axiom => trivial
   | Opaque => trivial
   | Inductive _ _ _ _ _ _ _ _ _ => have := hmd.plain; rw [hk] at this; exact this.elim

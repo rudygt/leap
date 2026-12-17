@@ -426,6 +426,21 @@ class MilestoneMatchedPairTest(unittest.TestCase):
         same = {'.': REF_FIRST | {'revision': REV_B}, 'reference': REF_FIRST, 'reference-2': REF_FIRST, 'repeat': REF_FIRST | {'revision': REV_B}}
         self.assertEqual(self.night(tempfile.mkdtemp(), same)[0], [])
 
+    def test_instructions_rising_over_one_percent_in_both_orders_fail(self):
+        def ins(r, count):
+            return r | {'window': {'counters': {'instructions:u': {'count': count}}}}
+        ref = ins(REF_FIRST, 10 ** 13)
+        up = {'.': ins(REF_FIRST | {'revision': REV_B}, 1.02 * 10 ** 13), 'reference': ref, 'reference-2': ref,
+              'repeat': ins(REF_FIRST | {'revision': REV_B}, 1.02 * 10 ** 13)}
+        failures, rep = self.night(tempfile.mkdtemp(), up)
+        self.assertEqual([i for i, _ in failures], ['instructions'])
+        self.assertIn('+2.00%', failures[0][1])
+        self.assertTrue(rep['metrics']['instructions']['regression'])
+        # Under 1%: not a regression.
+        flat = up | {'.': ins(REF_FIRST | {'revision': REV_B}, 1.005 * 10 ** 13),
+                     'repeat': ins(REF_FIRST | {'revision': REV_B}, 1.005 * 10 ** 13)}
+        self.assertEqual(self.night(tempfile.mkdtemp(), flat)[0], [])
+
     def test_missing_or_failed_measurements_are_incomplete_never_passed(self):
         full = {'.': HEAD_FIRST, 'reference': REF_FIRST, 'reference-2': REF_FIRST, 'repeat': HEAD_FIRST}
         cases = {

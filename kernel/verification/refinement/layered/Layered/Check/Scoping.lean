@@ -441,7 +441,7 @@ theorem worldSubClosed_engine {en : nbe.Engine} {ctx : synthetic.Context} {rows 
     exact cleanTerm_none_iff.mpr fun i hi => (noFrees_of_closed (hE.tyClosed n d' hr) i hi).elim
   decl_def_clean := fun n d val hints hd _ hk => by
     obtain ⟨d', hr, rfl⟩ := engineWorld_decl_some hE.table hd
-    exact cleanTerm_none_iff.mpr fun i hi => (noFrees_of_closed (hE.valueClosed n d' val hints hr hk) i hi).elim
+    exact cleanTerm_none_iff.mpr fun i hi => (noFrees_of_closed (hE.valueClosed n d' val hints hr hk).toTermClosed i hi).elim
   decl_rec_clean := fun n d np ni nm nmin rules k ind r hd hk hm => by
     obtain ⟨d', hr, rfl⟩ := engineWorld_decl_some hE.table hd
     exact cleanTerm_none_iff.mpr fun i hi =>

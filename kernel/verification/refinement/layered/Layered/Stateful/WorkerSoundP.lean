@@ -1634,7 +1634,7 @@ start_proof worker_declDerivesCert_sound_proof
     intro h _ d _ _ hd
     obtain ⟨raw, hraw, rfl⟩ := staticWorld_decl_some hsnapE.1 hd
     exact ⟨Layered.Check.TermClosed.noFree (hEnvOK.tyClosed h raw hraw),
-      fun v hs hk => Layered.Check.TermClosed.noFree (hEnvOK.valueClosed h raw v hs hraw hk),
+      fun v hs hk => Layered.Check.TermClosed.noFree (hEnvOK.valueClosed h raw v hs hraw hk).toTermClosed,
       fun np ni nm nmin rules k ind rl hk hr =>
         Layered.Check.TermClosed.noFree (hEnvOK.rhsClosed h raw np ni nm nmin rules k ind rl hraw hk hr)⟩
   have hConeRow : ∀ h r, r ∈ C → decodeName h = some r.name →

@@ -1,3 +1,4 @@
+import Layered.Terms.ScopeContract
 import Layered.Check.SpellingSearch
 import Layered.Check.WorldMatches
 import Layered.Check.CheckEq
@@ -17,10 +18,10 @@ open Leap.Refinement.Terms Leap.Refinement.Levels Layered.Terms Layered.Nbe Laye
 
 namespace Layered.Check
 
-/-- `Input::check_closed` (`parse.rs`): an accepted root is a closed term of the store. -/
+/-- `Input::check_closed` (`parse.rs`): an accepted root is a value-closed term of the store. -/
 theorem check_closed_ok {inp : parse.Input} {n root : U32}
     (hok : StoreOK inp.t.u.levels inp.t.scope)
-    (h : parse.Input.check_closed inp n root = Result.ok (.Ok ())) : TermClosed inp.t root := by
+    (h : parse.Input.check_closed inp n root = Result.ok (.Ok ())) : ValueClosed inp.t root := by
   unfold parse.Input.check_closed at h
   obtain ⟨s, hs, h⟩ := bind_eq_ok h
   have hs' : s = inp.t.scope := by
@@ -44,7 +45,30 @@ theorem check_closed_ok {inp : parse.Input} {n root : U32}
     have hlt : inlineFree p < scope_backend.FREE_SAT := by rw [hz, free_sat_val]; decide
     have hfb := hm.freeInline hlt
     rw [hz] at hfb
-    exact ⟨raw, hraw, by simpa using hfb.symm⟩
+    simp only [Bool.false_eq_true, ↓reduceIte] at h
+    obtain ⟨s1, hs1, h⟩ := bind_eq_ok h
+    have hs1' : s1 = inp.t.scope := by
+      unfold term.Terms.Insts.CoreOpsDerefDerefStorage.deref at hs1
+      exact (Result.ok_injective hs1).symm
+    subst hs1'
+    obtain ⟨i, hi, h⟩ := bind_eq_ok h
+    unfold scope_backend.Storage.short_bound_at at hi
+    simp only [lift, bind_ok] at hi
+    obtain ⟨p1, hp1, hi⟩ := bind_eq_ok hi
+    have hc1 : arenaCell inp.t.scope.packed root.val = some p1 := by
+      have := arenaCell_of_index (α := scope_backend.PackedNode) hp1
+      rwa [cast_usize_val] at this
+    cases Option.some.inj (hc1.symm.trans hc)
+    cases Result.ok_injective hi
+    split at h
+    · obtain ⟨_, _, h⟩ := bind_eq_ok h
+      cases Result.ok_injective h
+    · rename_i hne
+      have hrng0 : p.rng.val = 0 := by simpa using hne
+      have hshort : p.rng ≠ core.num.U16.MAX := by
+        intro heq; rw [heq] at hrng0; exact absurd hrng0 (by decide)
+      have hlb : raw.looseBound = 0 := (hm.short hshort).symm.trans hrng0
+      exact ⟨raw, hraw, by simpa using hfb.symm, by rw [RawTerm.maxBound_eq_looseBound raw, hlb]⟩
   | true =>
     simp only [↓reduceIte] at h
     iterate 8 obtain ⟨_, _, h⟩ := bind_eq_ok h

@@ -587,35 +587,31 @@ theorem uninterp_ok {self self' : parse.Input} {root : U32} {params : Slice U32}
   simp only [term.Terms.Insts.CoreOpsDerefDerefStorage.deref] at hs
   cases Result.ok_injective hs
   obtain ⟨mt, -, h⟩ := bind_eq_ok h
-  obtain ⟨i, -, h⟩ := bind_eq_ok h
   split at h
   · obtain ⟨e, -, h⟩ := bind_eq_ok h
     cases (Prod.mk.inj (Result.ok_injective h)).1
-  · split at h
-    · obtain ⟨e, -, h⟩ := bind_eq_ok h
-      cases (Prod.mk.inj (Result.ok_injective h)).1
-    · obtain ⟨seen, hseen, h⟩ := bind_eq_ok h
-      obtain ⟨y, hy, h⟩ := bind_eq_ok h
-      obtain ⟨res, hres, h⟩ := bind_eq_ok h
-      obtain ⟨s0, hs0, hemp⟩ := hashSet_default_spec (T := U32) rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
-        (by unfold rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault.default; rfl)
-      rw [hs0] at hseen
-      have hss := Result.ok_injective hseen
-      subst hss
-      simp only [lift] at hy
-      cases Result.ok_injective hy
-      have hroot : root ∈ (alloc.slice.Slice.into_vec (Std.Array.to_slice (Array.make 1#usize ([root])))).val := by
-        exact List.mem_singleton_self root
-      cases res with
-      | inr p =>
-        obtain ⟨e, he⟩ := uninterp_loop_inr params scope root rej mt _ _ _ _ hres p rfl
-        cases Result.ok_injective h
-        cases he
-      | inl self1 =>
-        cases Result.ok_injective h
-        obtain ⟨hsp, hc', seen', hcl, hm⟩ := uninterp_loop_ok self params scope root rej mt hnt _ self s0 _ hres _ rfl
-          (SPOnly.refl self) hc (fun u hu => absurd hu (hemp u)) (.inr hroot)
-        exact ⟨hsp, hc', fun n hr => hcl.reach hr hm, fun nm hl => hcl.literal hm hl⟩
+  · obtain ⟨seen, hseen, h⟩ := bind_eq_ok h
+    obtain ⟨y, hy, h⟩ := bind_eq_ok h
+    obtain ⟨res, hres, h⟩ := bind_eq_ok h
+    obtain ⟨s0, hs0, hemp⟩ := hashSet_default_spec (T := U32) rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
+      (by unfold rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault.default; rfl)
+    rw [hs0] at hseen
+    have hss := Result.ok_injective hseen
+    subst hss
+    simp only [lift] at hy
+    cases Result.ok_injective hy
+    have hroot : root ∈ (alloc.slice.Slice.into_vec (Std.Array.to_slice (Array.make 1#usize ([root])))).val := by
+      exact List.mem_singleton_self root
+    cases res with
+    | inr p =>
+      obtain ⟨e, he⟩ := uninterp_loop_inr params scope root rej mt _ _ _ _ hres p rfl
+      cases Result.ok_injective h
+      cases he
+    | inl self1 =>
+      cases Result.ok_injective h
+      obtain ⟨hsp, hc', seen', hcl, hm⟩ := uninterp_loop_ok self params scope root rej mt hnt _ self s0 _ hres _ rfl
+        (SPOnly.refl self) hc (fun u hu => absurd hu (hemp u)) (.inr hroot)
+      exact ⟨hsp, hc', fun n hr => hcl.reach hr hm, fun nm hl => hcl.literal hm hl⟩
 
 /-! ### The checks of `install` -/
 

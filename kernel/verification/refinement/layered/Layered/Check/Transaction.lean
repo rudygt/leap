@@ -787,7 +787,7 @@ theorem EnvOK.agree {t t' : term.Terms} {ev ev' : env.Environment} {ctx : synthe
     (hwN' : ArenaWF ev'.names) : EnvOK t' ev' ctx rows where
   table := h.table.agree hE hc
   tyClosed n d hd := by unfold TermClosed; rw [hcN]; exact h.tyClosed n d hd
-  valueClosed n d v hs hd hk := by unfold TermClosed; rw [hcN]; exact h.valueClosed n d v hs hd hk
+  valueClosed n d v hs hd hk := by unfold ValueClosed; rw [hcN]; exact h.valueClosed n d v hs hd hk
   rhsClosed n d np ni nm nmin rules k ind r hd hk hr := by
     unfold TermClosed; rw [hcN]; exact h.rhsClosed n d np ni nm nmin rules k ind r hd hk hr
   resLevel n d np ni ctors rec refl nst all res idx hd hk := by

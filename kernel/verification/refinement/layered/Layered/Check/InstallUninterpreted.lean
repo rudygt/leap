@@ -465,7 +465,7 @@ theorem mutual_check_loop_ok {t0 : term.Terms} {env0 : env.Environment}
       subst ht'
       have hsok : StoreOK self.t.u.levels self.t.scope := by rw [ht]; exact hok
       have row : RowOK t0 env0 d := by
-        refine ⟨ht ▸ check_closed_ok hsok hc1, fun val hints' hk' => ?_, fun _ _ _ _ _ _ _ _ hk' => ?_,
+        refine ⟨ht ▸ (check_closed_ok hsok hc1).toTermClosed, fun val hints' hk' => ?_, fun _ _ _ _ _ _ _ _ hk' => ?_,
           fun _ _ _ _ _ _ _ _ _ hk' => ?_, fun _ _ _ hk' => ?_,
           fun text hc' hr => validate_reserved_row hv text (by rw [he]; exact hc') hr, hname, fun _ hk' => ?_⟩
         · rw [hk] at hk'

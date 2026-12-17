@@ -4135,7 +4135,15 @@ private theorem quietEval_check_closed_sort_D {p : Nat} {tls : ThreadLocal p}
       simp only [lift, bind_ok, h0]; rfl)
   · split
     · rename_i hno; exact absurd hno Bool.false_ne_true
-    · exact QuietEval.lift rfl
+    · apply QuietEval.bind (QuietEval.lift (v := inp.t.scope) (by simp [term.Terms.Insts.CoreOpsDerefDerefStorage.deref]))
+      apply QuietEval.bind (a := 0#u16)
+      · unfold Body.Kernel.scope_backend.Storage.short_bound_at
+        apply QuietEval.bind (QuietEval.lift (v := UScalar.cast UScalarTy.Usize e) rfl)
+        apply QuietEval.bind (quietEval_packed_idx_sort_L000_8 inp e u hpbase he)
+        exact QuietEval.lift (by unfold packedSort; rfl)
+      · split
+        · rename_i hno; exact absurd hno (by decide)
+        · exact QuietEval.lift rfl
 
 private theorem quietEval_parse_declaration_D {p : Nat} {tls : ThreadLocal p}
     (hinit : tls.limits = ScopedLimits.initial p)

@@ -1079,7 +1079,7 @@ theorem quotient_declare_sound {inp inp' : parse.Input} {d : env.Decl} {kind : S
   have outFields := (insert_decl_frame installRun).1
   have package : inp'.package_verdicts = inp.package_verdicts := by rw [outFields, keepsFields]
   have termsOut : inp'.t = checked.t := by rw [outFields]; exact validTerms
-  have closed := check_closed_ok hok closedRun
+  have closed := (check_closed_ok hok closedRun).toTermClosed
   have hEOut := hE3.insert_quot envInsert hk closed safe (hE3.namesWF.some_lt (kept _ _ nameCell)) hks
   clear validated installed outFields
   exact quotient_declare_primitive_tail hok hlw hinst family nameMk nameEq primitive qname startEnv

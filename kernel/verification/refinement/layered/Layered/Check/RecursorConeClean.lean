@@ -1112,7 +1112,7 @@ private theorem ConeWorld.of_quotePost {rows : U32 → Option env.Decl} {G G' : 
   · intro n d val hints hd hs hKn hk
     rw [hdeclEq] at hd
     obtain ⟨d', hr, rfl⟩ := engineWorld_decl_some ho.env.table hd
-    exact hCA val (ho.env.valueClosed n d' val hints hr hk) (hCW.defVal n _ val hints hd hs hKn hk)
+    exact hCA val (ho.env.valueClosed n d' val hints hr hk).toTermClosed (hCW.defVal n _ val hints hd hs hKn hk)
   · intro n d np ni nm nmin rules k ind r hd hs hKn hk hrMem
     rw [hdeclEq] at hd
     obtain ⟨d', hr, rfl⟩ := engineWorld_decl_some ho.env.table hd

@@ -13514,8 +13514,8 @@ theorem import_replay_env_invariants
     quotKind := fun h d q read kind => ?_
   }, ?_⟩
   · rcases fromInput h d read with old | new
-    · exact closed_at_growing_nodes (rep.live.valueClosed h d val hints old kind) growth.2.2.1.cells
-    · exact ((decodedRows d new).value val hints kind).toTermClosed
+    · exact (rep.live.valueClosed h d val hints old kind).mono growth.2.2.1.cells
+    · exact (decodedRows d new).value val hints kind
   · rcases fromInput h d read with old | new
     · exact closed_at_growing_nodes
         (rep.live.rhsClosed h d np ni nm nmin rules kindFlag ind rule old kind mem) growth.2.2.1.cells

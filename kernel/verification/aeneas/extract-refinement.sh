@@ -16,7 +16,7 @@ repo=$(cd "$here/../../.." && pwd)
 refinement="$here/../refinement"
 gen_dir="$refinement/generated/Kernel"
 
-commit=7a76d29e008cb5172a7dcca59bd6e641e6b9a7d9
+commit=2b47e6351d2e1f9e96cd180055bf497a4a991adc
 (( $# == 0 )) || { echo "usage: CHARON=<charon> AENEAS=<aeneas> extract-refinement.sh" >&2; exit 2; }
 
 : "${CHARON:?}" "${AENEAS:?}"
