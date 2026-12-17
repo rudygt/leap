@@ -878,7 +878,8 @@ def BlockLayoutPos (rows₀ : List Row) (b : BlockDecl) (syn : BlockSyn b) (rs :
   -- 4. Member arities, formers, roots, opened constructors, field walks, and return spines
   (∀ s : Fin b.types.length,
     syn.arity s.val = (b.types[s]).indices ∧
-    syn.former (Fin.castAdd syn.registry.length s) = (b.types[s]).sig.type.toOpen) ∧
+    syn.former (Fin.castAdd syn.registry.length s) = (b.types[s]).sig.type.toOpen ∧
+    (b.types[s]).sig.type.toOpen.ClosedAt 0) ∧
   (∀ a : Fin syn.registry.length,
     ∃ r ∈ rows₀, r.name = syn.registry[a].key.containerOcc ∧
       ∃ np ni cs rec refl nst all res idx,
@@ -908,7 +909,8 @@ def BlockLayoutPos (rows₀ : List Row) (b : BlockDecl) (syn : BlockSyn b) (rs :
     (syn.P.map Prod.fst ++ (syn.pubFields s c).map Prod.fst).Nodup ∧
     (∀ p ∈ syn.pubParams s c, p.2.ClosedAt 0) ∧
     (∀ f ∈ syn.pubFields s c, f.2.ClosedAt 0) ∧
-    (syn.pubRet s c).ClosedAt 0) ∧
+    (syn.pubRet s c).ClosedAt 0 ∧
+    ∃ hd us, (syn.pubRet s c).spine.1 = .const hd us) ∧
   (∀ j c, OpenedCtorT syn.unaryGadgets syn.binaryGadgets (syn.expandedRoot j c)
     syn.P (syn.ctorParams j c) (syn.fields j c) (syn.unannotated j c) (syn.ret j c)) ∧
   (∀ j c g,
@@ -995,6 +997,10 @@ def BlockRows (rows₀ : List Row) (flagged : List Name) (b : BlockDecl) (rs : L
 ```
 
 (For an unsafe block, `ReservedOK rows₀ r` rejects every reserved name because `r.unsafeFlag = true`; for a safe block, it enforces the canonical shapes of all 7 reserved inductives and 8 constructors and refuses the 4 reserved axioms and 4 quotient names.)
+
+**Scope of primary former types.** Clause 4 of `BlockLayoutPos` requires each primary former type to be closed at depth zero. Every bound variable must have a binder in the type itself. The `SigEq` in clause 2 transfers this fact to the installed row. A later block can therefore specialize the row during nested discovery even when pending definitions prevent us from constructing a host for the dependency cone. Renaming changes heads and preserves binder depths, so `openTerm_rename_toOpen` and `openTermH_closedAt_mapHead` carry the proof through `blockLayoutPos_rows_rename`. The condition concerns only safe blocks.
+
+**Where the public fields end.** In clause 4 the return term `syn.pubRet s c` has a constant at the head of its application spine. The constructor type therefore has exactly the products for `syn.pubParams s c` and `syn.pubFields s c`. Closure alone would let us count a field as part of the return term. For example, we could record zero fields for a constructor with one field by leaving its product in the return term. The condition on `syn.ret` concerns the expanded constructor. We need the condition on the public one when a later block specializes the installed type. Renaming maps the head to another constant by `openTermH_mapHead_spine`.
 
 **What `Model.Inductive` exports about a block's rows.** `BlockRows` is a `public def` without `@[expose]`, so that replacing `Model/Inductive.lean` leaves `Model/Step.lean` untouched; a module that imports it cannot unfold it. The facts other modules need about the rows a block installs are therefore exported lemmas, stated here and proved in that file. `BlockFresh` is exposed (it speaks of lists only), and `Model/Inductive.lean` imports `Model.Host` for `cone` and `RecStable`.
 
@@ -2076,7 +2082,7 @@ The last three rows are not in the signed plan. They are part of `BlockLayoutPos
 |---|---|---|---|
 | The auxiliary former is the container member's type, at the occurrence's levels and parameters, bound over the block's parameters | `BlockLayoutPos`, `Layout.lean:384-395` | `Nested::add_auxiliary` (`inductive.rs:3036`): `copy_levels` of the member's type (`:42`, refusing a level count that differs at `:73`), `instantiate_params`, which strips a syntactic `Pi` per parameter and refuses anything else (`:2882-2890`), then `bind` over the block's parameters (`:2867`); the index count is the member's | the term `add_auxiliary` returns reads as `syn.former (Fin.natAdd b.types.length a)`, and the three `DExpr` operations describe those three calls |
 | The ids of an opened constructor's parameters and fields are distinct | `OpenedCtorT`, `Layout.lean:184` | `Checker::local` (`check.rs:247-248`) takes the index `Engine::push_local` returns, the length of the local context before the push (`nbe.rs:1997-2002`) | the ids the kernel opens one constructor with are pairwise distinct |
-| Opened domains and return terms have no loose bound variable | `OpenedCtorT`, `Layout.lean:185`; the public constructors, `:411-413` | `check_ctor` (`inductive.rs:1542`, `ck.infer_sort(c.d.ty, true)?`, called for expanded/auxiliary constructors via `check_ctors` at `:1264` and for original/public constructors via `check_original_ctors` at `:2860`; formers likewise at `check_type_formers`, `:1400`), which reaches `infer` (`nbe.rs:5308-5310`) → `Engine::lookup` (`nbe.rs:2080-2085`) → `View::lookup` (`nbe.rs:1505-1510`) and refuses any loose bound variable; opening substitutes a local (`ClosedAt 0`) for each bound variable | an accepted constructor type is closed, and so is each piece of its opening. The clause is needed in the layout because `root = bindRaw params (bindRaw fields ret)` alone also holds of pieces that refer to each other by raw bound variables |
+| Primary former types, opened constructor domains and return terms have no loose bound variables | Clause 4 of `BlockLayoutPos` for primary formers and public constructors, and `OpenedCtorT` for expanded constructors | `check_ctor` (`inductive.rs:1542`, `ck.infer_sort(c.d.ty, true)?`, called for expanded/auxiliary constructors via `check_ctors` at `:1264` and for public constructors via `check_original_ctors` at `:2860`) and `check_type_formers` (`:1400`) both use `infer` (`nbe.rs:5308-5310`). A loose index fails the lookup through `Engine::lookup` (`nbe.rs:2080-2085`) and `View::lookup` (`nbe.rs:1505-1510`). Opening a binder substitutes a local with `ClosedAt 0` | S2 gives `ClosedAt 0` for each primary former type. Opening an accepted constructor type preserves `ClosedAt 0` for each domain and the return term. The constructor clause is needed because `root = bindRaw params (bindRaw fields ret)` alone also holds of pieces that refer to each other by raw bound variables |
 | An installed recursor's type and rule right-hand sides mention only the row's universe parameters | `InstalledPackageT`, `Generate.lean:313, 317` | `verify_rec` (`inductive.rs:2178`): when the supplied parameter names differ from the generated ones, `params_within` on the type and every rule (`:2199-2204`); when they are the same, `instantiate_levels` returns its argument for the identity substitution (`term.rs:406-410`) and `same_term` (`:329`) compares sorts and constants by level handle, so the supplied tree is the generated one. The typed entry installs the generated rows | `LevelsIn` of the installed rows, in the first case from the check, in the other two from the generated package, whose levels are the block's and the eliminator's (a lemma about `GenerateViewsT` and `RestoreViewsT`, on the theory side) |
 
 `blockLayoutPos_hosts` carries the first clause to a host: it is a strictly positive lookup in `rows₀`, and the `DExpr` operations commute with the renaming.
