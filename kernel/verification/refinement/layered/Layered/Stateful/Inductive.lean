@@ -18869,8 +18869,8 @@ private theorem reserved_nat_bool_block {rows₀ : List Model.Row} {b : Model.Bl
         rw [hb0] at hctors
         have hpair0 : (b0, c0) ∈ ([b0].flatMap fun i => i.ctors.map (i, ·)) := by simp [hcs]
         have hpair1 : (b0, c1) ∈ ([b0].flatMap fun i => i.ctors.map (i, ·)) := by simp [hcs]
-        obtain ⟨rc0, hrc0Take, hrc0Sig, hrc0Kind⟩ := Layered.Check.List.Forall₂.mem_left hctors hpair0
-        obtain ⟨rc1, hrc1Take, hrc1Sig, hrc1Kind⟩ := Layered.Check.List.Forall₂.mem_left hctors hpair1
+        obtain ⟨rc0, hrc0Take, hrc0Sig, hrc0Kind⟩ := List.Forall₂.mem_left hctors hpair0
+        obtain ⟨rc1, hrc1Take, hrc1Sig, hrc1Kind⟩ := List.Forall₂.mem_left hctors hpair1
         have hrc0Mem : rc0 ∈ rs := List.mem_of_mem_drop (List.mem_of_mem_take hrc0Take)
         have hrc1Mem : rc1 ∈ rs := List.mem_of_mem_drop (List.mem_of_mem_take hrc1Take)
         have hrc0Core := hcoreAll rc0 hrc0Mem
@@ -18967,7 +18967,7 @@ private theorem block_reserved_former_shape {rows₀ : List Model.Row} {b : Mode
     obtain ⟨c, hcMem, hseedEq⟩ := List.Forall₂.mem_right hss seed hseedMem
     have hcPair : (b0, c) ∈ ([b0].flatMap fun i => i.ctors.map (i, ·)) := by
       simpa [List.mem_map] using hcMem
-    obtain ⟨rc, hrcMemTake, hrcSig, _⟩ := Layered.Check.List.Forall₂.mem_left hctors0 hcPair
+    obtain ⟨rc, hrcMemTake, hrcSig, _⟩ := List.Forall₂.mem_left hctors0 hcPair
     have hrcMem : rc ∈ rs := List.mem_of_mem_drop (List.mem_of_mem_take hrcMemTake)
     have hcNameMem : rc.name = `True.intro ∨ rc.name = `Eq.refl ∨ rc.name = `Nat.zero ∨
         rc.name = `Nat.succ ∨ rc.name = `Bool.false ∨ rc.name = `Bool.true ∨
@@ -22278,7 +22278,7 @@ private theorem block_gadget_members {cur : parse.Input} {N : U32 → SessionHea
   have mem : i ∈ gs.filterMap id ↔ some i ∈ gs := by simp
   constructor
   · intro hi
-    obtain ⟨n, hn, den⟩ := Layered.Check.List.Forall₂.mem_left rel (mem.mpr hi)
+    obtain ⟨n, hn, den⟩ := List.Forall₂.mem_left rel (mem.mpr hi)
     exact ⟨n, hn, publicG i n hn den⟩
   · rintro ⟨n, hn, hit⟩
     obtain ⟨j, hj, den⟩ := List.Forall₂.mem_right rel _ hn
@@ -31809,7 +31809,7 @@ private theorem block_elim_pick {N : U32 → SessionHead} {U : U32 → ULevel}
   have var := opened.1.get hv hq
   rcases tests vs[x.val] (List.getElem_mem ..) with ⟨args, -, den, mem⟩ | prop
   · obtain ⟨_, _, cell, _⟩ := var
-    obtain ⟨a, ha, raw⟩ := Layered.Check.List.Forall₂.mem_left den mem
+    obtain ⟨a, ha, raw⟩ := List.Forall₂.mem_left den mem
     cases RawTermDenotes.functional raw (.free cell)
     refine .inl (block_elim_fixed spine nd closed eq len opened.2 hq ?_ ha)
     intro hit
@@ -40063,7 +40063,7 @@ private theorem block_discovery_flags {cur : parse.Input} {inds : List inductive
   simp only [blockSafeB, List.all_eq_true, Bool.and_eq_true, Bool.not_eq_true'] at safe
   constructor
   · intro i hi
-    obtain ⟨t, ht, rel⟩ := Layered.Check.List.Forall₂.mem_left sigs hi
+    obtain ⟨t, ht, rel⟩ := List.Forall₂.mem_left sigs hi
     exact ⟨rel.2.2.2.2.2.2.2.1.trans (safe t ht).1, rel.2.2.1⟩
   · intro c hc
     obtain ⟨t, ht, cd, hcd, _, part, flag⟩ := front_ctor_sig den hc
@@ -59405,7 +59405,7 @@ private theorem nodup_names_of_forall₂_denotes {s : parse.Input} {ds : List en
     refine ⟨?_, ih hnd.2⟩
     intro hmem
     obtain ⟨d', hd'Mem, hd'Eq⟩ := List.mem_map.mp hmem
-    obtain ⟨r', hr'Mem, hr'Den⟩ := Layered.Check.List.Forall₂.mem_left htl hd'Mem
+    obtain ⟨r', hr'Mem, hr'Den⟩ := List.Forall₂.mem_left htl hd'Mem
     have hsame := DenotesName.functional hd.name (hd'Eq.symm ▸ hr'Den.name)
     exact hnd.1 (hsame ▸ List.mem_map_of_mem hr'Mem)
 
@@ -61045,7 +61045,7 @@ private theorem block_finish_mentions
       · obtain ⟨c, hc, rfl⟩ := List.mem_map.mp hdC
         exact (hfront.inputs.2.2.2 c hc).1
     rw [hSafeEq, ← hfirstEq, hdu]; rfl
-  obtain ⟨rRow, _, hrRowDen⟩ := Layered.Check.List.Forall₂.mem_left hdenCur hd
+  obtain ⟨rRow, _, hrRowDen⟩ := List.Forall₂.mem_left hdenCur hd
   have hmentCur : MentionsName cur.t d.ty m :=
     (MentionsName.iff_of_denotes_mono harenasCurS' hrRowDen.type).mp hmentS'
   obtain ⟨d0, hd0, hu0, hp0⟩ := hsafeMentions hsafe d hdFC m hmentCur
@@ -61118,7 +61118,7 @@ private theorem block_finish_safe_refs
         exact ⟨r', List.mem_append_left _ hr'Log,
           DenotesName.functional (hin.store.envRows.names m d' hg ▸ hr'DenS'.name) hmnm,
           hr'Safe.1, hr'Safe.2⟩
-      · obtain ⟨r', hr'Rs, hr'Den⟩ := Layered.Check.List.Forall₂.mem_left hdenS' hd'Mem
+      · obtain ⟨r', hr'Rs, hr'Den⟩ := List.Forall₂.mem_left hdenS' hd'Mem
         have hr'Safe : r'.unsafeFlag = false ∧ r'.partialFlag = false :=
           ⟨by rw [← hr'Den.unsafeEq]; exact hu', by rw [← hr'Den.partialEq]; exact hp'⟩
         exact ⟨r', List.mem_append_right _ (List.mem_filter.mpr ⟨hr'Rs, by simp [Model.Row.safe, hr'Safe.1, hr'Safe.2]⟩),
@@ -61432,7 +61432,7 @@ private theorem block_finish_decls_closed
     rcases hdMem with (hdF | hdC) | hdG
     · obtain ⟨⟨i, lv⟩, hpair, rfl⟩ := List.mem_map.mp hdF
       have hi : i ∈ inds.val := (List.of_mem_zip hpair).1
-      obtain ⟨t, _, hrel⟩ := Layered.Check.List.Forall₂.mem_left hfront.denotes.2.2.2.2.2.2.2.2 hi
+      obtain ⟨t, _, hrel⟩ := List.Forall₂.mem_left hfront.denotes.2.2.2.2.2.2.2.2 hi
       simp only [declMeta, blockFinalFormerRow] at hm
       rcases List.mem_append.mp hm with hmc | hma
       · rw [hrel.2.2.2.2.1] at hmc
@@ -62011,7 +62011,7 @@ private theorem block_stage_finish {s₁ taken cur cur' out s' : parse.Input} {k
         rw [hS7.s'Eq]; dsimp only; rw [hS7.outEnv, hS7.cur'Env.1]
       have hallUnsafe : ∀ d ∈ allFinal, d.unsafe_ = true := by
         intro d hd
-        obtain ⟨r, hrMem, hrDen⟩ := Layered.Check.List.Forall₂.mem_left hS7.denotesS' hd
+        obtain ⟨r, hrMem, hrDen⟩ := List.Forall₂.mem_left hS7.denotesS' hd
         exact hrDen.unsafeEq.trans (hunsafeAll hs r hrMem)
       refine (hunsafeR hs).2 ?_ ?_
       · intro i hi text hcell hres
