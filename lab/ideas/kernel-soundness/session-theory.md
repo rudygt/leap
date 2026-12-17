@@ -206,9 +206,11 @@ Every arm takes `¬ D.inDom (h.snoc q)`: an arm builds the world of a cut the di
 
 **T21 (`seed`).** `seedT` is the diagram with domain the fresh cuts and world `freshT` (`punitEnv`, both prefixes `refl`, `coord` and `indDecor` constantly `none`). `CutOKT index fullInd seedT (.fresh i) _`: `RealizesT` by `rfl`; `EnvWF` is `punitEnv_wf`; `CatOK.dom` both sides empty; `CatOK.roles`: the only head of `punitSigs` is the `PUnit` block at the seed position with no decoration (the proof of `cutOK_fresh`, `src/LeapRefinement/Session/Fresh.lean:33ff`, ported); `LedgerT`: no axiom rows and no axiom head. `CutSem index (.fresh i) freshT`: no rows; `quotOne` and `quotEq` vacuous (`punitSigs` has no quotient head); every `Reserved` clause vacuous because `support` is `none` on the empty row list; `propProj` is `propProjStable_punit`.
 
-**T22 (`query`).** `QueryEvidence index h obs` applied to `D.world h hh` with `EnvWF`, `CatOK` from `CutOKT` and `CutSem` gives `QueryPostT index h (D.world h hh) obs`. One line.
+**T22 (`query`).** In this paper specification, `QueryEvidence index h obs` applied to `D.world h hh` with `EnvWF`, `CatOK` from `CutOKT`, and `CutSem` gives `QueryPostT index h (D.world h hh) obs`. One line.
 
 ### 4.8 The theorem the refinement composes with
+
+The theorem `session_arms` and its auxiliary predicates (`CutOKT`, `CutSem`, `RecordEvidence`, `QueryEvidence`, `QueryPostT`) are paper specifications with no live Lean declarations in `SessionTheory/` (the live stateful-layer query proofs use `query_simP`, `whnf_under_simP`, `infer_under_simP`, and `is_def_eq_under_simP` in `Layered/Stateful/FlushP.lean` and `PureSim.lean`).
 
 ```lean
 theorem session_arms (fullInd : Bool) :
