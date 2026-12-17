@@ -33,7 +33,7 @@ pub type Hash = [u8; 32];
 /// section. Each encoding's test (`build::format_fixtures`'s, and the kernel section's beside the kernel worker) writes its
 /// fixtures and fails until its hash here is the bytes'; the fixtures cover every case of their encoding. The hashes
 /// are the artifacts' format: a change that keeps the bytes keeps it, one that changes them makes every dependency set
-/// of the old format unreadable (`bench/remote/artifact-format.py`).
+/// of the old format unreadable (`bench/artifact-format.py`).
 pub const FORMAT: [(&str, &str); 6] = [
     ("container", "39fb361f5229a83c46460a241725a789a618c34f17795687e78b0d750f6c1728"),
     ("entries", "00778030c8f12cc250dce4f23ba9e33ad61487d35c75132ee057ee85d5bcb682"),
@@ -56,8 +56,8 @@ fn format_digest() -> blake3::Hash {
     h.finalize()
 }
 
-/// The format's digest ([`format_digest`], which a test checks): what tools without BLAKE3 read of a revision's format
-/// (`bench/remote/artifact-format.py`).
+/// `bench/artifact-format.py` reads this digest to compare revisions without running BLAKE3.
+/// A test checks it against [`format_digest`].
 pub const FORMAT_DIGEST: &str = "15da0b45a949e5f571237dadcec806a36c96ea82e41d2ee9adba8e0944b0ac9a";
 
 /// The toolchain identity every kernel section of the build names and every dependency set records: its format's

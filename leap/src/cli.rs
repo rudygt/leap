@@ -866,7 +866,7 @@ pub fn configure_release_env() {
     }
 }
 
-fn exe_root() -> Option<PathBuf> {
+pub(crate) fn exe_root() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let bin = exe.parent()?;
     bin.parent().map(Path::to_path_buf)
@@ -1370,7 +1370,9 @@ fn dependencies_label(modules: &[&crate::build::plan::Module]) -> String {
     }
 }
 
-const DEFAULT_RELEASE_URL: &str = "https://leap.mitscha-baude.at";
+/// The repository's files that find releases (`install.sh`, `release/tags.txt`,
+/// `release/versions.txt`), on its main branch; the releases themselves are its GitHub Releases.
+const DEFAULT_RELEASE_URL: &str = "https://raw.githubusercontent.com/zksecurity/leap/main";
 const UPDATE_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 
 fn leap_home() -> PathBuf {
@@ -1537,7 +1539,7 @@ fn parse_lean_version(arg: &str) -> Result<String, String> {
     }
 }
 
-/// A line of the release site's `versions.txt`: a Lean version leap has releases for, its newest release, and its
+/// A line of `release/versions.txt`: a Lean version leap has releases for, its newest release, and its
 /// status (`active` for the latest release's Lean version, `maintenance` for the others).
 #[derive(Debug, PartialEq, Eq)]
 struct SiteLine {
@@ -1553,20 +1555,39 @@ fn parse_versions(text: &str) -> Result<Vec<SiteLine>, String> {
             [lean, tag, status] if parse_lean_version(lean).as_deref() == Ok(lean) && is_valid_release_tag(tag) => {
                 out.push(SiteLine { lean: lean.to_owned(), tag: tag.to_owned(), status: status.to_owned() });
             }
-            _ => return Err(format!("unexpected line in the release site's versions.txt: `{line}`")),
+            _ => return Err(format!("unexpected line in release/versions.txt: `{line}`")),
         }
     }
     Ok(out)
 }
 
-/// The release site's file `name`.
+/// `curl ARGS URL`, its output captured, with `LEAP_GITHUB_TOKEN`'s authorization when it is set (a token that can read
+/// zksecurity/leap, which a private repository needs): the header goes through curl's stdin, not its command line.
+fn curl(args: &[&str], url: &str) -> Result<std::process::Output, String> {
+    use std::io::Write;
+    let mut child = Command::new("curl")
+        .args(args)
+        .args(["-H", "@-", url])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to run `curl`: {e}"))?;
+    let mut stdin = child.stdin.take().expect("curl's stdin is piped");
+    if let Ok(token) = std::env::var("LEAP_GITHUB_TOKEN")
+        && !token.is_empty()
+    {
+        // A curl that ended before reading it reports its own failure.
+        let _ = stdin.write_all(format!("Authorization: Bearer {token}\n").as_bytes());
+    }
+    drop(stdin);
+    child.wait_with_output().map_err(|e| format!("failed to run `curl`: {e}"))
+}
+
+/// The repository's file `name`.
 fn fetch_site_file(url: &str, name: &str) -> Result<String, String> {
     let file_url = format!("{url}/{name}");
-    let out = Command::new("curl")
-        .args(["-fsSL", "--max-time", "15", &file_url])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("failed to run `curl`: {e}"))?;
+    let out = curl(&["-fsSL", "--max-time", "15"], &file_url)?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         return Err(if err.is_empty() {
@@ -1578,9 +1599,9 @@ fn fetch_site_file(url: &str, name: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// The Lean versions leap has releases for, from the release site; the active one's tag is the latest release.
+/// The Lean versions leap has releases for, from `release/versions.txt`; the active one's tag is the latest release.
 fn fetch_versions(url: &str) -> Result<Vec<SiteLine>, String> {
-    let lines = parse_versions(&fetch_site_file(url, "versions.txt")?)?;
+    let lines = parse_versions(&fetch_site_file(url, "release/versions.txt")?)?;
     if let Some(active) = lines.iter().find(|l| l.status == "active") {
         write_latest_check(&active.tag);
     }
@@ -1616,28 +1637,16 @@ fn installed_toolchains(home: &Path) -> Vec<(String, Vec<String>)> {
     out
 }
 
-/// Install the release `tag` with `install.sh` (hosted on GitHub for the default release server, or beside a custom
-/// `LEAP_RELEASE_URL` in tests), which keeps download, SHA256 check, layout, `current`, the toolchain link, the front
-/// and the elan link in one place.
-const DEFAULT_INSTALL_URL: &str = "https://raw.githubusercontent.com/zksecurity/leap/main/install.sh";
-
+/// Install the release `tag` with the repository's `install.sh`, which keeps download, SHA256 check, layout,
+/// `current`, the toolchain link, the front and the elan link in one place.
 fn run_installer(url: &str, home: &Path, tag: &str) -> Result<(), String> {
     let tmp = TempDir::new("leap-update");
     let script = tmp.path().join("install.sh");
-    let install_url = if url == DEFAULT_RELEASE_URL {
-        DEFAULT_INSTALL_URL.to_string()
-    } else {
-        format!("{url}/install.sh")
-    };
-    let dl = Command::new("curl")
-        .args(["-fsSL", "--max-time", "30", "-o"])
-        .arg(&script)
-        .arg(&install_url)
-        .stdin(Stdio::null())
-        .status()
-        .map_err(|e| format!("failed to run `curl`: {e}"))?;
-    if !dl.success() {
-        return Err(format!("failed to download {install_url} ({dl})"));
+    let install_url = format!("{url}/install.sh");
+    let script_path = script.to_string_lossy();
+    let dl = curl(&["-fsSL", "--max-time", "30", "-o", &script_path], &install_url)?;
+    if !dl.status.success() {
+        return Err(format!("failed to download {install_url}: {}", String::from_utf8_lossy(&dl.stderr).trim()));
     }
     let status = Command::new("sh")
         .arg(&script)
@@ -1896,7 +1905,7 @@ fn run_self_update(args: &[String], leading: &CliOptions) -> i32 {
     for (lean, tags) in &installed {
         if !site.iter().any(|l| l.lean == *lean) {
             let tag = tags.last().expect("installed_toolchains lists Lean versions with releases");
-            println!("Lean {lean}: leap {tag} (the release site has no releases for Lean {lean}).");
+            println!("Lean {lean}: leap {tag} (no releases are published for Lean {lean}).");
         }
     }
     let targets = site.iter().filter(|l| l.status == "active" || newest_installed(&l.lean).is_some());
@@ -1975,13 +1984,13 @@ fn maybe_hint_update(as_lake: bool, quiet: bool, offline: bool) {
     if needs_refresh {
         let Some(parent) = path.parent() else { return };
         let _ = std::fs::create_dir_all(parent);
-        let url = format!("{}/latest", release_url());
+        let url = format!("{}/release/versions.txt", release_url());
         let tmp = path.with_extension(format!("json.bg.{}", std::process::id()));
         // Detached best-effort refresh: never blocks the current command.
         let _ = Command::new("sh")
             .args([
                 "-c",
-                "tag=$(curl -fsSL --max-time 3 \"$1\" 2>/dev/null | tr -d '\\r\\n') && case \"$tag\" in v[0-9]*|[0-9]*.*-[0-9]*.*) printf '{\"checked_at\":%s,\"latest\":\"%s\"}\\n' \"$(date +%s)\" \"$tag\" > \"$2\" && mv -f \"$2\" \"$3\" ;; esac",
+                "tag=$({ [ -z \"$LEAP_GITHUB_TOKEN\" ] || printf 'Authorization: Bearer %s\\n' \"$LEAP_GITHUB_TOKEN\"; } | curl -fsSL --max-time 3 -H @- \"$1\" 2>/dev/null | awk '$3 == \"active\" {print $2}') && case \"$tag\" in v[0-9]*|[0-9]*.*-[0-9]*.*) printf '{\"checked_at\":%s,\"latest\":\"%s\"}\\n' \"$(date +%s)\" \"$tag\" > \"$2\" && mv -f \"$2\" \"$3\" ;; esac",
                 "sh",
             ])
             .arg(&url)
@@ -3110,9 +3119,10 @@ impl Workspace {
         announced_resolving: &mut bool,
     ) -> Option<Result<Plan, PlanError>> {
         let githash = resolver_githash(resolver);
+        let tc_key = crate::artifact::hex(&load_set(&self.base).key());
         let frontend = load_frontend_options(resolver);
         let crate::build::toml_workspace::NativeTomlResult::Resolved { catalog, observed: catalog_obs, mutated } =
-            crate::build::toml_workspace::resolve_workspace(&self.dir, &self.prefix, &githash, frontend.as_ref())
+            crate::build::toml_workspace::resolve_workspace(&self.dir, &self.prefix, &githash, &tc_key, frontend.as_ref())
         else {
             return None;
         };
@@ -3257,17 +3267,19 @@ impl Workspace {
         {
             return res;
         }
-        if let Some(res) = self.try_plan_from_native_toml(
-            &resolver,
-            &leap,
-            &given,
-            targets,
-            &entry,
-            &diag_plan_path,
-            is_no_targets,
-            cfg,
-            announced_resolving,
-        ) {
+        if !cfg.reconfigure
+            && let Some(res) = self.try_plan_from_native_toml(
+                &resolver,
+                &leap,
+                &given,
+                targets,
+                &entry,
+                &diag_plan_path,
+                is_no_targets,
+                cfg,
+                announced_resolving,
+            )
+        {
             return res;
         }
         let resolver = self.prepared_resolver(cfg);
@@ -3356,7 +3368,7 @@ impl Workspace {
                 let _ = std::fs::remove_file(after_obs);
             }
             let mut meta_handled = false;
-            let mut resolved: Option<Result<(Plan, Vec<u8>, Vec<PathBuf>, crate::build::plan::WorkspaceCatalog), String>> = None;
+            let mut resolved: Option<Result<(Plan, Vec<u8>, Vec<PathBuf>, crate::build::plan::WorkspaceCatalog, Vec<crate::build::toml_workspace::ExtractedPkgConfig>), String>> = None;
             let mut inline_natives_sent = false;
             let mut inline_stock_sent = false;
             let (code, observed, output) = run_resolver_interactive(
@@ -3376,16 +3388,17 @@ impl Workspace {
                             serde_json::from_slice::<crate::build::plan::WorkspaceMeta>(&bytes)
                                 .map_err(|e| format!("{}: {e}", meta_out.display()))
                         })
-                        .and_then(|meta| {
+                        .and_then(|mut meta| {
                             let catalog = meta.to_catalog();
+                            let pkg_configs = std::mem::take(&mut meta.pkg_configs);
                             crate::build::plan::resolve_from_meta(meta, &self.kept(), &self.dir)
                                 .map(|(plan, scanned)| {
                                     let json = serde_json::to_vec(&plan).expect("serialize build plan");
-                                    (plan, json, scanned, catalog)
+                                    (plan, json, scanned, catalog, pkg_configs)
                                 })
                         });
                     let _ = std::fs::remove_file(&meta_out);
-                    if let Ok((ref plan, ref json, _, _)) = res {
+                    if let Ok((ref plan, ref json, _, _, _)) = res {
                         if !is_no_targets {
                             let _ = write_atomic(&diag_plan_path, json);
                         }
@@ -3463,7 +3476,7 @@ impl Workspace {
                     LogStream::Other => std::io::Write::write_all(&mut std::io::stderr(), &output).expect("print the resolver's output"),
                 }
             }
-            let (plan, plan_bytes, scanned_files, catalog) = match resolved {
+            let (plan, plan_bytes, scanned_files, catalog, pkg_configs) = match resolved {
                 Some(Ok(r)) => r,
                 Some(Err(msg)) => return Err(PlanError::Failed(format!("{msg}\n").into_bytes())),
                 None => return Err(PlanError::Failed(b"resolver produced no workspace metadata\n".to_vec())),
@@ -3562,6 +3575,14 @@ impl Workspace {
                 self.flush_plan_store();
                 let entry_bg = entry.clone();
                 let ctx_bg = plan_cache::context_key(&resolver, &leap, &self.dir, &self.prefix);
+                if !pkg_configs.is_empty()
+                    && output.is_empty()
+                    && !self.lake_config_dir().join("has-messages").exists()
+                    && plan_cache::can_cache(&catalog_obs)
+                {
+                    let tc_key = crate::artifact::hex(&load_set(&self.base).key());
+                    crate::build::toml_workspace::store_lean_pkg_configs(&tc_key, &pkg_configs, &catalog_obs);
+                }
                 let catalog_entry_bg = self.workspace_catalog_entry(&resolver, &leap);
                 let catalog_bytes = serde_json::to_vec(&catalog).ok();
                 let mut sources: Vec<PathBuf> = plan.modules.iter().map(|m| m.file.clone()).collect();
@@ -6889,6 +6910,8 @@ const LAKE_OPTIONS: &str = include_str!("../lean-meta/LakeOptions.lean");
 
 /// The source of `LeapServer`, the LSP request adapter (leap/lean-meta/LeapServer.lean).
 const LEAP_SERVER: &str = include_str!("../lean-meta/LeapServer.lean");
+const BUNDLED_MATHLIB_LAKEFILE: &[u8] = include_bytes!("../../release/cache-workspaces/mathlib/lakefiles/mathlib.lean");
+const BUNDLED_PROOFWIDGETS_LAKEFILE: &[u8] = include_bytes!("../../release/cache-workspaces/mathlib/lakefiles/proofwidgets.lean");
 
 /// The reference index's entries of `plan`'s modules.
 fn workspace_module_infos(plan: &Plan) -> Vec<crate::lsp::refs::WorkspaceModuleInfo> {
@@ -7023,8 +7046,9 @@ pub(crate) fn lake_options(dir: &Path, modules: &[&str]) -> serde_json::Map<Stri
     let missing: Vec<&str> = modules.iter().copied().filter(|m| !rows.contains_key(*m)).collect();
     if !missing.is_empty() {
         let githash = resolver_githash(&resolver_path);
+        let tc_key = crate::artifact::hex(&load_set(&toolchain).key());
         let frontend = load_frontend_options(&resolver_path);
-        let native = match crate::build::toml_workspace::resolve_workspace(dir, &prefix, &githash, frontend.as_ref()) {
+        let native = match crate::build::toml_workspace::resolve_workspace(dir, &prefix, &githash, &tc_key, frontend.as_ref()) {
             crate::build::toml_workspace::NativeTomlResult::Resolved { catalog, observed: obs, mutated } => {
                 crate::build::plan::lake_options_from_catalog(&catalog, &missing).map(|res| (res, obs, mutated))
             }
@@ -7129,9 +7153,173 @@ pub fn bundle_programs_command(args: &[String]) -> i32 {
             let fe_path = out.join("frontend-options.json");
             std::fs::write(&fe_path, &output)
                 .unwrap_or_else(|e| fail(&format!("{}: {e}", fe_path.display())));
+            bundle_prebuilt_pkg_configs(&set_dir, &base_set, &out, &on);
         }
     }
+    bundle_toolchain_startup_snapshots(&base, &out);
     0
+}
+
+/// Pre-evaluate the pinned `mathlib` and `proofwidgets` `lakefile.lean` configurations using the
+/// freshly built `LakeOptions` resolver and ship them in `out/package-configs/<key>.json` so
+/// Mathlib-dependent `lakefile.toml` workspaces resolve natively without starting `LakeOptions`.
+fn bundle_prebuilt_pkg_configs(
+    resolver_set: &Path,
+    base_set: &crate::build::deps::DependencySet,
+    out: &Path,
+    toolchain_env: &(&str, String),
+) {
+    let leap = std::env::current_exe().expect("this executable");
+    let tc_key = crate::artifact::hex(&base_set.key());
+    let githash = resolver_githash(resolver_set);
+    let temp = TempDir::new("leap-bundle-pkgcfg");
+    let work = temp.path();
+    let install_path = try_toolchain_prefix()
+        .unwrap_or_else(|_| work.to_path_buf())
+        .display()
+        .to_string();
+    let dest_dir = out.join("package-configs");
+    let env = [toolchain_env.clone(), ("LEAN_GITHASH", githash)];
+
+    let eval_one = |name: &str, source_bytes: &[u8], opts: &[(String, String)], tag: &str| {
+        let pkg_dir = work.join(format!("{name}-{tag}"));
+        std::fs::create_dir_all(&pkg_dir).expect("create bundled pkg-config dir");
+        let lakefile = pkg_dir.join("lakefile.lean");
+        std::fs::write(&lakefile, source_bytes).expect("write bundled lakefile.lean");
+        let out_json = work.join(format!("{name}-{tag}.json"));
+        let opts_json = serde_json::to_string(opts).expect("serialize lakeOpts");
+        let args = [
+            String::from("pkg-config"),
+            out_json.display().to_string(),
+            install_path.clone(),
+            lakefile.display().to_string(),
+            opts_json,
+        ];
+        let (code, _, output) = run_resolver(resolver_set, &args, &leap, &pkg_dir, &env);
+        if code != 0 {
+            fail(&format!(
+                "bundle-programs: LakeOptions pkg-config failed for {name} ({tag}): {}",
+                String::from_utf8_lossy(&output)
+            ));
+        }
+        let bytes = std::fs::read(&out_json)
+            .unwrap_or_else(|e| fail(&format!("bundle-programs: read {}: {e}", out_json.display())));
+        let extracted: crate::build::toml_workspace::ExtractedPkgConfig = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|e| fail(&format!("bundle-programs: invalid pkg-config JSON for {name}: {e}")));
+        crate::build::toml_workspace::write_bundled_pkg_config(&dest_dir, &tc_key, source_bytes, &extracted)
+            .unwrap_or_else(|e| fail(&format!("bundle-programs: write package-config for {name}: {e}")));
+        extracted
+    };
+
+    let mathlib = eval_one("mathlib", BUNDLED_MATHLIB_LAKEFILE, &[], "default");
+    eval_one("proofwidgets", BUNDLED_PROOFWIDGETS_LAKEFILE, &[], "default");
+    let mut seen_pw_opts: Vec<Vec<(String, String)>> = vec![Vec::new()];
+    for dep in &mathlib.pkg.deps {
+        if dep.name == "proofwidgets" && !seen_pw_opts.contains(&dep.opts) {
+            let tag = format!("opt{}", seen_pw_opts.len());
+            eval_one("proofwidgets", BUNDLED_PROOFWIDGETS_LAKEFILE, &dep.opts, &tag);
+            seen_pw_opts.push(dep.opts.clone());
+        }
+    }
+}
+
+/// Recursively copy directory `src` into `dst`, skipping lock/temporary files and `module-visibility.bin`
+/// (which hashes `dev`/`ino` and is rebuilt cheaply per install).
+fn copy_bundled_dir(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap_or_else(|e| fail(&format!("{}: {e}", dst.display())));
+    for entry in std::fs::read_dir(src).unwrap_or_else(|e| fail(&format!("{}: {e}", src.display()))) {
+        let entry = entry.unwrap_or_else(|e| fail(&format!("{}: {e}", src.display())));
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue };
+        if name_str.starts_with('.') || name_str.ends_with(".lease") || name_str.ends_with(".build")
+            || name_str.ends_with(".tmp") || name_str == "module-visibility.bin"
+        {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+        if from.is_dir() {
+            copy_bundled_dir(&from, &to);
+        } else if from.is_file() {
+            std::fs::copy(&from, &to).unwrap_or_else(|e| fail(&format!("{}: {e}", to.display())));
+        }
+    }
+}
+
+/// Pre-build the toolchain's startup snapshot (`deps_snapshot`, `kernel.image`, and `startup/` indices)
+/// into `out/snapshots` and `out/startup` at release-build time so first-run builds and `LakeOptions`
+/// fallback runs on a fresh `HOME` map them directly without replaying Lean core.
+fn bundle_toolchain_startup_snapshots(base: &Path, out: &Path) {
+    let temp = TempDir::new("leap-bundle-snap");
+    let work = temp.path();
+    let fake_home = work.join("home");
+    std::fs::create_dir_all(&fake_home).expect("create temp home");
+    let seed_file = work.join("StartupSeed.lean");
+    std::fs::write(&seed_file, "import Init
+").expect("write startup seed");
+    let imp = |m: &str, meta: bool| serde_json::json!({"module": m, "importAll": false, "isExported": true, "isMeta": meta});
+    let plan = serde_json::json!({
+        "targets": [],
+        "env": [],
+        "natives": [],
+        "modules": [{
+            "name": "Leap.StartupSeed",
+            "file": seed_file,
+            "package": null,
+            "module": false,
+            "imports": [imp("Init", false), imp("Init", true)],
+            "settings": [],
+            "precompile": false
+        }]
+    });
+    let plan_path = work.join("plan.json");
+    std::fs::write(&plan_path, plan.to_string()).expect("write startup seed plan");
+    let build_out = work.join("build");
+    let mut build = Command::new(std::env::current_exe().expect("this executable"));
+    own_build(&mut build);
+    build
+        .arg("build")
+        .arg("--plan")
+        .arg(&plan_path)
+        .arg(base)
+        .arg(&build_out)
+        .arg("--startup-only")
+        .arg("Leap.StartupSeed")
+        .env("HOME", &fake_home)
+        .env("LEAP_TOOLCHAIN", base)
+        .env_remove("LEAP_BUILD_CACHE")
+        .env_remove("LEAP_LEAN_PATH");
+    let log_path = work.join("startup.log");
+    let log_file = std::fs::File::create(&log_path).unwrap_or_else(|e| fail(&format!("{}: {e}", log_path.display())));
+    let status = build
+        .stdin(Stdio::null())
+        .stdout(log_file.try_clone().expect("startup log"))
+        .stderr(log_file)
+        .env("LEAP_BUILD_LANES", "1")
+        .status()
+        .expect("run startup-only snapshot build");
+    if !status.success() {
+        fail_with_log(&format!("bundle-programs: startup snapshot build ended with {status}"), &log_path);
+    }
+    let snap_src = fake_home.join(".cache/leap/snapshots");
+    if snap_src.is_dir() {
+        let snap_dst = out.join("snapshots");
+        for entry in std::fs::read_dir(&snap_src).unwrap_or_else(|e| fail(&format!("{}: {e}", snap_src.display()))) {
+            let entry = entry.unwrap_or_else(|e| fail(&format!("{}: {e}", snap_src.display())));
+            let from = entry.path();
+            let name = entry.file_name();
+            if let Some(key) = name.to_str()
+                && from.is_dir()
+                && crate::build::cache::snapshot_complete(&from, key)
+            {
+                copy_bundled_dir(&from, &snap_dst.join(key));
+            }
+        }
+    }
+    let startup_src = fake_home.join(".cache/leap/startup");
+    if startup_src.is_dir() {
+        copy_bundled_dir(&startup_src, &out.join("startup"));
+    }
 }
 
 /// The source of stock's elaboration-data exporter (bench/term-elab/TermElab.lean), whose `meta` mode writes what each
@@ -8063,9 +8251,10 @@ fn try_workspace_plan_with_progress(
         return Ok(plan);
     }
     crate::build::lsp_env::lsp_phase("plan: cache miss");
+    let tc_key = crate::artifact::hex(&load_set(&ws.base).key());
     let frontend = load_frontend_options(&resolver_path);
     if let crate::build::toml_workspace::NativeTomlResult::Resolved { catalog, observed: mut obs, mutated } =
-        crate::build::toml_workspace::resolve_workspace(&ws.dir, &ws.prefix, &githash, frontend.as_ref())
+        crate::build::toml_workspace::resolve_workspace(&ws.dir, &ws.prefix, &githash, &tc_key, frontend.as_ref())
         && let crate::build::plan::CatalogResolve::Resolved {
             plan,
             plan_bytes,
@@ -8141,11 +8330,15 @@ fn try_workspace_plan_with_progress(
         ));
     }
     let meta_bytes = std::fs::read(&meta_out).map_err(|e| format!("{}: {e}", meta_out.display()))?;
-    let meta: crate::build::plan::WorkspaceMeta = serde_json::from_slice(&meta_bytes)
+    let mut meta: crate::build::plan::WorkspaceMeta = serde_json::from_slice(&meta_bytes)
         .map_err(|e| format!("{}: {e}", meta_out.display()))?;
+    let pkg_configs = std::mem::take(&mut meta.pkg_configs);
     let (plan, scanned_files) = crate::build::plan::resolve_from_meta(meta, &ws.kept(), &ws.dir)?;
     let json = serde_json::to_vec(&plan).expect("serialize build plan");
     if let Some(ref mut obs) = observed {
+        if output.is_empty() && !ws.lake_config_dir().join("has-messages").exists() {
+            crate::build::toml_workspace::store_lean_pkg_configs(&tc_key, &pkg_configs, obs);
+        }
         for file in scanned_files {
             obs.read.insert(file.clone());
             obs.real.insert(file);

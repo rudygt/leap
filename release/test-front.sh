@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# release/test-front.sh LEAP_ELAB: tests install.sh, the version-free front (leap-launch) and leap's `update` and `toolchain` commands
-# (LEAP_ELAB, a built leap-elab with leap-launch beside it) against a release site of stub releases at a file:// URL, in a scratch HOME: an
-# install of the layout before the Lean version was in it moving over, each project running its Lean version's newest
-# release, a missing one installed on first use, an unsupported one refused, `leap update` and `--prune` across Lean
-# versions, and `leap toolchain remove` moving `current`.
+# release/test-front.sh LEAP_ELAB: tests install.sh, the version-free front (leap-launch) and leap's `update` and
+# `toolchain` commands (LEAP_ELAB, a built leap-elab with leap-launch beside it) against stub releases at file:// URLs,
+# laid out as the repository's files and GitHub's release downloads, in a scratch HOME: an install of the layout before
+# the Lean version was in it moving over, each project running its Lean version's newest release, a missing one
+# installed on first use, an unsupported one refused, `leap update` and `--prune` across Lean versions, and
+# `leap toolchain remove` moving `current`.
 set -euo pipefail
 elab=$(realpath "$1")
 launch=$(dirname "$elab")/leap-launch
@@ -12,19 +13,20 @@ here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 site=$tmp/site
-export HOME=$tmp/home LEAP_RELEASE_URL=file://$site LEAP_TEST_ELAB=$elab PATH=/usr/local/bin:/usr/bin:/bin
-unset LEAP_HOME ELAN_HOME
-mkdir -p "$site" "$HOME"
+export HOME=$tmp/home LEAP_RELEASE_URL=file://$site LEAP_DOWNLOAD_URL=file://$site/download LEAP_TEST_ELAB=$elab
+export PATH=/usr/local/bin:/usr/bin:/bin
+unset LEAP_HOME ELAN_HOME LEAP_GITHUB_TOKEN
+mkdir -p "$site/release" "$site/download" "$HOME"
 cp "$here/../install.sh" "$site/"
 
 fail() { echo "release/test-front.sh: $*" >&2; exit 1; }
 expect() { [ "$1" = "$2" ] || fail "$3: got '$1', expected '$2'"; }
 
-# A stub release: its commands print their name, their release's tag and their arguments; `leap`'s `update` and
-# `toolchain` run LEAP_ELAB.
+# A stub release, published and listed: its commands print their name, their release's tag and their arguments;
+# `leap`'s `update` and `toolchain` run LEAP_ELAB.
 stub() {
   local tag=$1 lean=$2 name=leap-$1-linux-x86_64
-  local root=$tmp/build/$name dir=$site/releases/$lean/$tag
+  local root=$tmp/build/$name dir=$site/download/$tag
   mkdir -p "$root/bin" "$root/toolchain" "$dir"
   cat > "$root/bin/leap" <<'STUB'
 #!/usr/bin/env bash
@@ -47,37 +49,20 @@ STUB
   cp "$launch" "$root/bin/leap-launch"
   tar -C "$tmp/build" -czf "$dir/$name.tar.gz" "$name"
   (cd "$dir" && sha256sum "$name.tar.gz" > SHA256SUMS)
-}
-# The site's index, as release/publish.sh writes it.
-index() {
-  (cd "$site/releases" && for d in */*/; do
-    [ -d "$d" ] || continue
-    d=${d%/}; tag=${d#*/}; lean=${d%%/*}
-    case $tag in
-      *.tmp) ;;
-      v[0-9]*) echo "0 $tag $lean" ;;
-      [0-9]*.*-[0-9]*.*) echo "1 $tag $lean" ;;
-    esac
-  done) | sort -V | cut -d' ' -f2- > "$site/tags.txt"
-  tail -1 "$site/tags.txt" | cut -d' ' -f1 > "$site/latest"
-  local active
-  active=$(tail -1 "$site/tags.txt" | cut -d' ' -f2)
-  awk '{newest[$2] = $1} END {for (v in newest) print v, newest[v]}' "$site/tags.txt" | sort -V |
-    awk -v active="$active" '{print $1, $2, ($1 == active ? "active" : "maintenance")}' > "$site/versions.txt"
+  bash "$here/index.sh" "$site/release" "$tag" "$lean"
 }
 project() { mkdir -p "$tmp/$1/sub" && echo "leanprover/lean4:v$2" > "$tmp/$1/lean-toolchain"; }
 
 stub v0.1.5 4.35.0
 stub 4.35-0.6 4.35.0
 stub 4.36-0.6 4.36.0
-index
 project p35 4.35.0
 project p36 4.36.0
 project p30 4.30.0
 
 # An install of the layout before the Lean version was in it: releases/TAG, bin/leap a link into current.
 mkdir -p "$HOME/.leap/releases" "$HOME/.leap/bin" "$HOME/.cache/leap/toolchains"
-tar -C "$HOME/.leap/releases" -xzf "$site/releases/4.35.0/v0.1.5/leap-v0.1.5-linux-x86_64.tar.gz"
+tar -C "$HOME/.leap/releases" -xzf "$site/download/v0.1.5/leap-v0.1.5-linux-x86_64.tar.gz"
 mv "$HOME/.leap/releases/leap-v0.1.5-linux-x86_64" "$HOME/.leap/releases/v0.1.5"
 ln -s releases/v0.1.5 "$HOME/.leap/current"
 ln -s ../current/bin/leap "$HOME/.leap/bin/leap"
@@ -112,7 +97,6 @@ case $out in *"leap has no release for Lean 4.30.0: it supports Lean 4.35.0, 4.3
 
 # `leap update` updates each installed Lean version; `--prune` keeps the newest of each and current.
 stub 4.35-0.7 4.35.0
-index
 out=$(cd "$tmp/p35" && "$leap" update)
 case $out in *"Lean 4.35.0: updated leap from 4.35-0.6 to 4.35-0.7."*"Lean 4.36.0: leap is up to date (4.36-0.6)."*) ;; *) fail "update: $out" ;; esac
 expect "$(readlink "$HOME/.leap/current")" toolchains/4.36.0/4.36-0.6 "current after the update of Lean 4.35.0"

@@ -34,7 +34,7 @@ source "$repo/bench/lean-version.sh"
 S=$HOME/code/leap-scratch
 BIN=$repo/leap/target/release/leap-elab
 TC=$HOME/.elan/toolchains/$LEAN_ELAN/bin
-set=$S/deps/leap/$(python3 -B bench/remote/leapmeta-key.py dir HEAD)
+set=$S/deps/leap/$(python3 -B bench/leapmeta-key.py dir HEAD)
 w=/tmp/gate-stock-olean
 rm -rf "$out" "$w"; mkdir -p "$out" "$w"
 trap 'rm -rf "$w"' EXIT
@@ -264,7 +264,7 @@ n=$(converted "$w/mathlib"); all=$(rows "$w/mathlib")
 grep -h "its stock .olean is not used" "$w/mathlib"/.lake/leap/*.log > "$out/mathlib-refused.txt" 2>/dev/null
 nrefused=$(grep -h "its stock .olean is not used" "$w/mathlib"/.lake/leap/*.log 2>/dev/null | cut -d: -f1 | sort -u | wc -l)
 renamed=$(grep -h "names apart" "$w/mathlib"/.lake/leap/*.log 2>/dev/null | wc -l)
-if [ "$(cat "$set/core-key" 2>/dev/null)" = "$(python3 -B bench/remote/leapmeta-key.py core HEAD)" ]; then
+if [ "$(cat "$set/core-key" 2>/dev/null)" = "$(python3 -B bench/leapmeta-key.py core HEAD)" ]; then
   [ $code = 0 ] && [ "$n" = "$all" ]
 else
   [ $code = 0 ] && [ "$n" -ge 870 ] && [ $(( n + nrefused )) = "$all" ]
@@ -5342,3 +5342,50 @@ LEAN
 adn_rc=$?
 row aux-decl-ngen-parity $(( adn_rc == 0 )) "$adn_detail"
 rm -rf "$adn_dir" "$adn_home"
+
+# Two concurrent `lake-options` processes on a fresh `frontend-options.json` must both succeed via unique temp files.
+foc_dir=$(mktemp -d "${TMPDIR:-/tmp}/leap-foc-XXXXXX")
+foc_detail=$(
+  set -euo pipefail
+  mkdir -p "$foc_dir/ws" "$foc_dir/out"
+  cat > "$foc_dir/ws/lakefile.lean" <<'LEAN'
+import Lake
+open Lake DSL
+package foc where
+@[default_target]
+lean_lib Foc where
+LEAN
+  printf 'def x := 1\n' > "$foc_dir/ws/Foc.lean"
+  # Warm the resolver set once, then remove frontend-options.json and race two concurrent lake-options writers.
+  "$LEAP_ELAB" lake-options "$foc_dir/ws" Foc > "$foc_dir/out/warm.json"
+  for rdir in "$HOME/.cache/leap/resolver"/*; do
+    rm -f "$rdir/frontend-options.json" "$rdir"/frontend-options.json.tmp*
+  done
+  rm -rf "$HOME/.cache/leap/options"
+  "$LEAP_ELAB" lake-options "$foc_dir/ws" Foc > "$foc_dir/out/p1.json" 2> "$foc_dir/out/p1.err" &
+  pid1=$!
+  "$LEAP_ELAB" lake-options "$foc_dir/ws" Foc > "$foc_dir/out/p2.json" 2> "$foc_dir/out/p2.err" &
+  pid2=$!
+  rc1=0; rc2=0
+  wait "$pid1" || rc1=$?
+  wait "$pid2" || rc2=$?
+  if [ "$rc1" -ne 0 ] || [ "$rc2" -ne 0 ]; then
+    echo "concurrent lake-options failed: rc1=$rc1 rc2=$rc2"
+    cat "$foc_dir/out/p1.err" "$foc_dir/out/p2.err"
+    exit 1
+  fi
+  cmp -s "$foc_dir/out/p1.json" "$foc_dir/out/p2.json" || { echo "mismatched outputs"; exit 1; }
+  found_fe=0
+  for rdir in "$HOME/.cache/leap/resolver"/*; do
+    [ -f "$rdir/frontend-options.json" ] && found_fe=1
+    if compgen -G "$rdir/frontend-options.json.tmp*" >/dev/null; then
+      echo "leftover temp files in $rdir"
+      exit 1
+    fi
+  done
+  [ "$found_fe" -eq 1 ] || { echo "frontend-options.json not written"; exit 1; }
+  echo "ok"
+) 2>&1
+foc_rc=$?
+row frontend-options-concurrent-write $(( foc_rc == 0 )) "$foc_detail"
+rm -rf "$foc_dir"
