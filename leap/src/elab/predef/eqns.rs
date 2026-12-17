@@ -646,12 +646,15 @@ impl<C: Core> Elab<C> {
         // caller's under `withEqnOptions`; each equation's proof in its `realizeConst`, under `c`'s declaration options
         // and in the realization's environment: for a public declaration of the module its exported view, whatever
         // scope asks, where `tryURefl` does not see what the module imports privately.
+        // On Lean 4.35, `mkEqns` realizes nested helpers (`eq_def`, `congr_simp`) while building the statements before
+        // the per-equation loop; capture `eq_1`'s realization start beforehand so replaying `eq_1` restores them too.
+        let mut eq1_start = self.realizes(eq1).then(|| self.realization_start());
         let types = self.without_tactic_hygiene(|me| me.eqn_realization_value(|me| me.eqn_statements_core(c)))?;
         let mut names = Vec::new();
         for (i, ty) in types.into_iter().enumerate() {
             self.check_realization_owner(c)?;
             let n = self.eq_like_name(c, &format!("eq_{}", i + 1));
-            let start = self.realizes(n).then(|| self.realization_start());
+            let start = if i == 0 { eq1_start.take() } else { self.realizes(n).then(|| self.realization_start()) };
             let exporting = self.realization_exporting(c, n);
             let saved_branch = std::mem::take(&mut self.branch_realized);
             let r = self.with_equation_options(c, |me| me.with_exporting(exporting, |me| me.without_tactic_hygiene(|me| {

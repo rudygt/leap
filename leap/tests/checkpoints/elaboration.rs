@@ -693,6 +693,7 @@ fn read_select_preserves_uncommitted_aux_registrations() {
 /// Re-selecting a layer that modifies reducibility after a read of an earlier environment hid it rebuilds the
 /// instance cache from the outer answers instead of discarding them.
 #[test]
+#[ignore = "Lean 4.36-only: tests cross-command persistent Meta.synthInstance.cache (stock Lean 4.35 emits `new: Foo β`, not `cached: Foo β`)"]
 fn read_select_rebuilds_synth_cache_from_outer() {
     check_project(&[("Aeneas", include_str!("../fixtures/read_select_synth_cache.lean"))]);
 }
