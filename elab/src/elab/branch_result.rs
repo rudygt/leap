@@ -248,6 +248,7 @@ pub(super) struct BranchModuleDelta {
     wf_eqns: Vec<BranchWfEqn>,
     structural_eqns: Vec<BranchStructuralEqn>,
     aux_matchers: Vec<(u32, u32, u32, Vec<u32>, Vec<crate::info::AltInfo>, Option<u32>, Vec<Option<u32>>, Vec<(u32, Vec<u32>)>)>,
+    aux_sparse: Vec<(u32, u32, u32, u32, Vec<u32>)>,
     aux_reds: Vec<(u32, crate::info::Red)>,
 }
 
@@ -1246,7 +1247,9 @@ impl BranchTransientHeader {
         let mut roots = TermRoots { names: Vec::new(), levels: Vec::new(), exprs: Vec::new() };
         let mut add_name = |n: Name| { let i = roots.names.len() as u32; roots.names.push(n); i };
         let mut aux_matchers = Vec::new();
+        let mut aux_sparse = Vec::new();
         let mut aux_reds = Vec::new();
+        let mut seen_sparse = rustc_hash::FxHashSet::default();
         for (c, _) in &aux {
             if let Some(mi) = m.info.matchers.get(&c.name).map(|r| r.to_owned()) {
                 let discr_hnames = mi.discr_hnames.iter().map(|h| h.map(&mut add_name)).collect();
@@ -1261,12 +1264,26 @@ impl BranchTransientHeader {
                     mi.overlaps.clone(),
                 ));
             }
+            if let Some(si) = m.info.sparse_cases_on.get(&c.name).map(|r| r.to_owned()) {
+                seen_sparse.insert(c.name);
+                let ctors = si.ctors.iter().copied().map(&mut add_name).collect();
+                aux_sparse.push((add_name(c.name), add_name(si.ind), si.major_pos, si.arity, ctors));
+            }
             if let Some(&r) = m.info.red.get(&c.name) {
                 aux_reds.push((add_name(c.name), r));
             }
         }
+        for reg in &e.aux_restore {
+            if let super::decl::AuxRestore::Sparse(name, _) = reg.restore
+                && seen_sparse.insert(name)
+                && let Some(si) = m.info.sparse_cases_on.get(&name).map(|r| r.to_owned())
+            {
+                let ctors = si.ctors.iter().copied().map(&mut add_name).collect();
+                aux_sparse.push((add_name(name), add_name(si.ind), si.major_pos, si.arity, ctors));
+            }
+        }
         let terms = BranchTerms::capture(&m.st, &roots);
-        Self { aux_bytes, aux_exports, pending_records, terms, aux_matchers, aux_reds }
+        Self { aux_bytes, aux_exports, pending_records, terms, aux_matchers, aux_sparse, aux_reds }
     }
 
     pub(super) fn install_transient(self, e: &mut Elab<crate::meta::Meta>) -> Result<(), String> {
@@ -1279,7 +1296,7 @@ impl BranchTransientHeader {
                 e.m.aux.push(c, export);
             }
         }
-        if !self.aux_matchers.is_empty() || !self.aux_reds.is_empty() {
+        if !self.aux_matchers.is_empty() || !self.aux_sparse.is_empty() || !self.aux_reds.is_empty() {
             let roots = self.terms.replay(&mut e.m.st);
             let nm = |i: u32| roots.names[i as usize];
             for (name_i, num_params, num_discrs, alt_num_params, alt_infos, uelim_pos, discr_hnames, overlaps) in self.aux_matchers {
@@ -1291,6 +1308,14 @@ impl BranchTransientHeader {
                     uelim_pos,
                     discr_hnames: discr_hnames.into_iter().map(|h| h.map(nm)).collect(),
                     overlaps,
+                });
+            }
+            for (name_i, ind_i, major_pos, arity, ctors) in self.aux_sparse {
+                e.m.info.sparse_cases_on.insert(nm(name_i), crate::info::SparseCasesOnInfo {
+                    ind: nm(ind_i),
+                    major_pos,
+                    arity,
+                    ctors: ctors.into_iter().map(nm).collect(),
                 });
             }
             for (name_i, r) in self.aux_reds {
