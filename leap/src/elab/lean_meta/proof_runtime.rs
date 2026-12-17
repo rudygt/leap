@@ -1,6 +1,6 @@
 //! A proof worker's Lean runtime, linked to the command thread's initialized imports.
 #![forbid(unsafe_code)]
-use super::{BUILD_MODULES, DEPENDENCY_IMAGES, DependencyImage, IMPORTS, Meta, MetaHost, TERM_ELAB_KIND_CACHE, TERM_ELAB_KINDS, env, lend};
+use super::{Meta, MetaHost, env, lend};
 use crate::elab::Elab;
 use crate::meta::Meta as NativeMeta;
 use lean_rt::images::Images;
@@ -16,12 +16,8 @@ pub(in crate::elab) struct ProofRuntime {
     imports_directory: SharedImports<MetaHost<NativeMeta>>,
     local_registry: SharedLocalRegistry,
     bootstrap: std::sync::Arc<super::WorkerBootstrap>,
-    imports: Option<std::sync::Arc<[String]>>,
-    dependency_images: std::sync::Arc<FxHashMap<String, DependencyImage>>,
-    build_modules: std::sync::Arc<rustc_hash::FxHashSet<String>>,
     build_entries: std::sync::Arc<[env::BuildEntrySource]>,
     env_seed: env::WorkerEnvSeed,
-    term_elab_kinds: std::sync::Arc<rustc_hash::FxHashSet<String>>,
     precompiled: std::sync::Arc<super::precompiled::ProofPrecompiled>,
 }
 
@@ -53,12 +49,8 @@ impl ProofRuntime {
             imports_directory: rt.shared_imports(),
             local_registry: rt.shared_local_registry(),
             bootstrap: std::sync::Arc::new(super::WorkerBootstrap::capture(rt)),
-            imports: IMPORTS.with(|imports| imports.borrow().as_ref().map(|v| v.clone().into())),
-            dependency_images: std::sync::Arc::new(DEPENDENCY_IMAGES.with(|images| images.borrow().clone())),
-            build_modules: std::sync::Arc::new(BUILD_MODULES.with(|modules| modules.borrow().clone())),
             build_entries: env::visible_build_entry_sources(rt),
             env_seed: env::capture_worker_env_seed(rt),
-            term_elab_kinds: std::sync::Arc::new(TERM_ELAB_KINDS.with(|kinds| kinds.borrow().clone())),
             precompiled: std::sync::Arc::new(super::precompiled::ProofPrecompiled::capture()),
         })
     }
@@ -71,11 +63,6 @@ impl ProofRuntime {
     /// Install one runtime on the proof thread before constructing its elaborator.
     pub(in crate::elab) fn install(self) -> Result<lend::WorkerRuntimeLifetime, String> {
         env::mark_proof_worker_thread();
-        IMPORTS.with(|value| value.replace(self.imports.as_deref().map(|s| s.to_vec())));
-        DEPENDENCY_IMAGES.with(|images| *images.borrow_mut() = (*self.dependency_images).clone());
-        BUILD_MODULES.with(|value| value.replace((*self.build_modules).clone()));
-        TERM_ELAB_KINDS.with(|value| value.replace((*self.term_elab_kinds).clone()));
-        TERM_ELAB_KIND_CACHE.with(|cache| cache.borrow_mut().clear());
         self.precompiled.install_tls();
         let mut meta = Meta::<NativeMeta>::from_initialized_images(
             &self.path,
@@ -150,7 +137,13 @@ mod tests {
                     ))
                 };
                 let mut main = fresh();
+                use super::super::{BUILD_MODULES, DEPENDENCY_IMAGES, add_build_module, is_build_module};
+                use std::sync::Arc;
+                add_build_module("AtCapture");
                 let runtime = ProofRuntime::capture(&mut main).unwrap();
+                let dependencies = DEPENDENCY_IMAGES.with_borrow(Arc::clone);
+                let modules = BUILD_MODULES.with_borrow(Arc::clone);
+                add_build_module("LaterOnMain");
                 let imports = {
                     let layer = super::super::Meta::<NativeMeta>::enter(&mut main).unwrap();
                     layer.rt.host.im.modules().as_ptr() as usize
@@ -160,10 +153,16 @@ mod tests {
                     .submit(move |e| {
                         let mut layer = super::super::Meta::<NativeMeta>::enter(e).unwrap();
                         assert_eq!(layer.rt.host.im.modules().as_ptr() as usize, imports);
+                        DEPENDENCY_IMAGES.with_borrow(|d| assert!(Arc::ptr_eq(d, &dependencies)));
+                        BUILD_MODULES.with_borrow(|m| assert!(Arc::ptr_eq(m, &modules)));
+                        assert!(is_build_module("AtCapture"));
+                        assert!(!is_build_module("LaterOnMain"));
+                        add_build_module("OnWorker");
                         super::env::extension_names(&mut layer.rt).unwrap().len()
                     })
                     .unwrap();
                 assert_ne!(result.recv().unwrap(), 0);
+                assert!(!is_build_module("OnWorker"));
             })
             .unwrap()
             .join()

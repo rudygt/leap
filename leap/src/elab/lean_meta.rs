@@ -40,6 +40,7 @@ mod lazy_value;
 mod library_search;
 mod lend;
 use lend::Lend;
+use std::sync::Arc;
 mod lsp_server;
 pub(in crate::elab) use kernel_exception::log_refusal as log_kernel_refusal;
 mod meters;
@@ -920,7 +921,7 @@ pub(in crate::elab) fn restore_environment<C: Core>(saved: &EnvironmentCheckpoin
 
 thread_local! {
     /// The modules a file build's meta layer imports (its dependencies' roots), given before the meta layer loads.
-    static IMPORTS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+    static IMPORTS: std::cell::RefCell<Option<Arc<[String]>>> = const { std::cell::RefCell::new(None) };
     /// The modules whose import closure's images run their initializers when a file build's runtime starts, with the
     /// meta layer's own (`LeapMeta`'s import closure): stock `lean`'s ([`STOCK_STARTUP_ROOTS`]), with `LeapServer` in
     /// the language server, or a running program's static imports. The other images' regular initializers wait for an
@@ -930,15 +931,10 @@ thread_local! {
     /// Whether this process runs a program (`--run-main`).
     static RUNNING_PROGRAM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The file build's own modules, excluded from stock image extension entries even when loaded by `LeapMeta`.
-    static BUILD_MODULES: std::cell::RefCell<rustc_hash::FxHashSet<String>> = std::cell::RefCell::new(Default::default());
-    /// The toolchain our stack built ([`toolchain_set`]), once read.
-    static TOOLCHAIN: std::cell::OnceCell<Option<std::rc::Rc<FxHashMap<String, DependencyImage>>>> = const { std::cell::OnceCell::new() };
-    /// Its modules' renames of stock's auxiliary declarations to their own ([`toolchain_set`]): the module, stock's
-    /// name and ours.
-    static TOOLCHAIN_RENAMES: std::cell::RefCell<Vec<(String, serde_json::Value, serde_json::Value)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static BUILD_MODULES: std::cell::RefCell<Arc<rustc_hash::FxHashSet<String>>> = std::cell::RefCell::new(Default::default());
     /// The modules the build's dependency set built, by module, whose images are made from their artifacts
     /// ([`artifact_image`]).
-    static DEPENDENCY_IMAGES: std::cell::RefCell<rustc_hash::FxHashMap<String, DependencyImage>> = std::cell::RefCell::new(Default::default());
+    static DEPENDENCY_IMAGES: std::cell::RefCell<Arc<rustc_hash::FxHashMap<String, DependencyImage>>> = std::cell::RefCell::new(Default::default());
     /// The records of a file build's own modules whose entries the module states of extensions take (simp sets,
     /// `grind`, `ext`, …), by module, in the order the modules added them.
     static RECORD_REVISION: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -947,7 +943,7 @@ thread_local! {
     static RECORDS: std::cell::RefCell<Records> = std::cell::RefCell::new(Records::default());
     /// The syntax kinds with a `[term_elab]` of a dependency outside Lean's core or of a module of the build: those
     /// whose elaborators run before the builtin one (`elabUsingElabFns`, the latest first).
-    static TERM_ELAB_KINDS: std::cell::RefCell<rustc_hash::FxHashSet<String>> = std::cell::RefCell::new(Default::default());
+    static TERM_ELAB_KINDS: std::cell::RefCell<Arc<rustc_hash::FxHashSet<String>>> = std::cell::RefCell::new(Default::default());
     /// `TERM_ELAB_KINDS`'s answers by kind, until the set changes.
     static TERM_ELAB_KIND_CACHE: std::cell::RefCell<rustc_hash::FxHashMap<crate::name::Name, bool>> = std::cell::RefCell::new(Default::default());
 }
@@ -958,7 +954,7 @@ pub fn note_record(names: &crate::name::Names, r: &crate::record::Record) {
     if let crate::record::Record::TermElab { name, .. } = r {
         let k = crate::record::name_json(names, *name);
         let kind = k.as_array().expect("a name").iter().map(|c| c.as_str().map_or_else(|| c.to_string(), |s| s.to_string())).collect::<Vec<_>>().join(".");
-        if TERM_ELAB_KINDS.with(|t| t.borrow_mut().insert(kind)) {
+        if TERM_ELAB_KINDS.with(|t| Arc::make_mut(&mut *t.borrow_mut()).insert(kind)) {
             TERM_ELAB_KIND_CACHE.with(|c| c.borrow_mut().clear());
         }
     }
@@ -1635,7 +1631,7 @@ fn save_region_headers() {
 fn prefault_artifact_headers(roots: &[String]) {
     use std::os::unix::fs::FileExt;
     let toolchain = toolchain_set();
-    let complete = toolchain.as_ref().is_some_and(|t| t.contains_key("LeapMeta"));
+    let complete = toolchain.is_some_and(|t| t.contains_key("LeapMeta"));
     let items: Vec<(std::path::PathBuf, Option<(u64, usize)>, Option<(u64, usize)>)> = DEPENDENCY_IMAGES.with(|deps| {
         let deps = deps.borrow();
         let mut seen = rustc_hash::FxHashSet::default();
@@ -1645,9 +1641,9 @@ fn prefault_artifact_headers(roots: &[String]) {
             if !seen.insert(name.clone()) { continue; }
             let is_leap_meta = name == "LeapMeta" || name.starts_with("LeapMeta.");
             let d = if is_leap_meta {
-                toolchain.as_ref().and_then(|t| t.get(&name)).or_else(|| deps.get(&name))
+                toolchain.and_then(|t| t.get(&name)).or_else(|| deps.get(&name))
             } else {
-                deps.get(&name).or_else(|| toolchain.as_ref().and_then(|t| t.get(&name)))
+                deps.get(&name).or_else(|| toolchain.and_then(|t| t.get(&name)))
             };
             let Some(d) = d else { continue };
             for imp in &d.header.direct {
@@ -1659,7 +1655,7 @@ fn prefault_artifact_headers(roots: &[String]) {
                 let hit = cached_region_header(&h).is_some_and(|c| c.parts_rel[0] != 0 && c.parts_rel[1] != 0 && c.parts_rel[2] != 0);
                 (!hit).then_some((o as u64, l))
             });
-            let want_ir = complete || toolchain.as_ref().is_some_and(|t| t.contains_key(&name)) || !toolchain_module(&name);
+            let want_ir = complete || toolchain.is_some_and(|t| t.contains_key(&name)) || !toolchain_module(&name);
             let ir = (want_ir && d.directory.has_section(crate::artifact::Section::Ir))
                 .then(|| d.directory.place(crate::artifact::Section::Ir).ok().and_then(|(o, l, h)| {
                     cached_region_header(&h).is_none().then_some((o as u64, l))
@@ -1924,7 +1920,7 @@ fn prepare_startup_pack(roots: &[String]) -> bool {
     // or when building over a cached workspace-prefix set shared across incremental edits.
     let allow_create = is_multi_module_build() || ALLOW_STARTUP_PACK_CREATE.with(std::cell::Cell::get);
     let toolchain = toolchain_set();
-    let complete = toolchain.as_ref().is_some_and(|t| t.contains_key("LeapMeta"));
+    let complete = toolchain.is_some_and(|t| t.contains_key("LeapMeta"));
     let mut raw: Vec<([u8; 32], std::path::PathBuf, usize, usize)> = Vec::new();
     let mut seen_hashes = rustc_hash::FxHashSet::default();
     let mut mod_count = 0usize;
@@ -1932,7 +1928,7 @@ fn prepare_startup_pack(roots: &[String]) -> bool {
         for sec in [crate::artifact::Section::Entries, crate::artifact::Section::ColdEntries, crate::artifact::Section::Ir] {
             if sec == crate::artifact::Section::ColdEntries && !d.directory.has_section(sec) { continue; }
             if sec == crate::artifact::Section::Ir {
-                let want_ir = complete || toolchain.as_ref().is_some_and(|t| t.contains_key(name)) || !toolchain_module(name);
+                let want_ir = complete || toolchain.is_some_and(|t| t.contains_key(name)) || !toolchain_module(name);
                 if !want_ir || !d.directory.has_section(sec) { continue; }
             }
             if !d.directory.has_section(sec) { continue; }
@@ -1946,11 +1942,11 @@ fn prepare_startup_pack(roots: &[String]) -> bool {
     };
     // When every root is in the complete toolchain set, pack the whole toolchain set so every project on this
     // Lean version shares one pack and hits `prewarm_startup_pack_from_set` directly.
-    let use_full_toolchain = toolchain.as_ref().is_some_and(|t| {
+    let use_full_toolchain = toolchain.is_some_and(|t| {
         complete && t.len() >= 32 && roots.iter().all(|r| t.contains_key(r))
     });
     if use_full_toolchain {
-        let t = toolchain.as_ref().expect("complete toolchain set");
+        let t = toolchain.expect("complete toolchain set");
         mod_count = t.len();
         for (name, d) in t.iter() {
             push_sections(name, d, &mut raw, &mut seen_hashes);
@@ -1961,7 +1957,7 @@ fn prepare_startup_pack(roots: &[String]) -> bool {
         let use_full_deps = DEPENDENCY_IMAGES.with(|deps| {
             let deps = deps.borrow();
             deps.len() >= 32
-                && roots.iter().all(|r| deps.contains_key(r) || toolchain.as_ref().is_some_and(|t| t.contains_key(r)))
+                && roots.iter().all(|r| deps.contains_key(r) || toolchain.is_some_and(|t| t.contains_key(r)))
         });
         DEPENDENCY_IMAGES.with(|deps| {
             let deps = deps.borrow();
@@ -1970,7 +1966,7 @@ fn prepare_startup_pack(roots: &[String]) -> bool {
                     mod_count += 1;
                     push_sections(name, d, &mut raw, &mut seen_hashes);
                 }
-                if complete && let Some(t) = toolchain.as_ref() {
+                if complete && let Some(t) = toolchain {
                     for (name, d) in t.iter() {
                         if !deps.contains_key(name) {
                             mod_count += 1;
@@ -1983,7 +1979,7 @@ fn prepare_startup_pack(roots: &[String]) -> bool {
                 let mut stack: Vec<String> = roots.to_vec();
                 while let Some(name) = stack.pop() {
                     if !seen.insert(name.clone()) { continue; }
-                    let d = deps.get(&name).or_else(|| toolchain.as_ref().and_then(|t| t.get(&name)));
+                    let d = deps.get(&name).or_else(|| toolchain.and_then(|t| t.get(&name)));
                     let Some(d) = d else { continue };
                     mod_count += 1;
                     for imp in &d.header.direct {
@@ -2053,7 +2049,7 @@ fn load_images(path: &str, names: Vec<String>) -> Images {
     save_region_headers();
     if file_build() {
         DEPENDENCY_IMAGES.with(|deps| {
-            for d in deps.borrow_mut().values_mut() {
+            for d in Arc::make_mut(&mut *deps.borrow_mut()).values_mut() {
                 d.header.direct = Vec::new();
                 d.header.direct.shrink_to_fit();
                 d.header.module = String::new();
@@ -2228,6 +2224,12 @@ fn load_rt<C: Core>(images: Images, shared: Option<lean_rt::interp::SharedImport
 
 #[derive(Clone)]
 pub(super) struct WorkerBootstrap {
+    // All consumers of initialized images inherit the same import closure.
+    // Later module and syntax registrations detach only the affected set.
+    imports: Option<Arc<[String]>>,
+    dependency_images: Arc<FxHashMap<String, DependencyImage>>,
+    build_modules: Arc<rustc_hash::FxHashSet<String>>,
+    term_elab_kinds: Arc<rustc_hash::FxHashSet<String>>,
     native_lib: Option<std::path::PathBuf>,
     native_stale: Vec<String>,
     prepared: Option<Vec<lean_rt::prepared::PreparedImage>>,
@@ -2263,6 +2265,10 @@ impl WorkerBootstrap {
 
     pub(super) fn capture<C: Core>(rt: &Rt<MetaHost<C>>) -> Self {
         Self {
+            imports: IMPORTS.with_borrow(Clone::clone),
+            dependency_images: DEPENDENCY_IMAGES.with_borrow(Arc::clone),
+            build_modules: BUILD_MODULES.with_borrow(Arc::clone),
+            term_elab_kinds: TERM_ELAB_KINDS.with_borrow(Arc::clone),
             native_lib: rt.host.native_lib.clone(),
             native_stale: rt.host.native_stale.clone(),
             prepared: rt.prepared_images(),
@@ -2293,8 +2299,8 @@ impl<C: Core> Meta<C> {
     fn load() -> Option<Box<Meta<C>>> {
         let path = runtime_search_path()?;
         let given = IMPORTS.with(|i| i.borrow().clone());
-        let names: Vec<String> = match &given {
-            Some(ns) => ns.clone(),
+        let names: Vec<String> = match given {
+            Some(ns) => ns.to_vec(),
             None => {
                 let imports = std::env::var("LEAP_LEAN_IMPORTS").ok()?;
                 std::fs::read_to_string(&imports).unwrap_or_else(|e| panic!("{imports}: {e}")).lines().filter(|l| !l.is_empty()).map(String::from).collect()
@@ -2316,6 +2322,11 @@ impl<C: Core> Meta<C> {
         shared: lean_rt::interp::SharedImports<MetaHost<C>>,
         local_registry: lean_rt::interp::SharedLocalRegistry,
         bootstrap: WorkerBootstrap) -> Box<Self> {
+        IMPORTS.replace(bootstrap.imports.clone());
+        DEPENDENCY_IMAGES.replace(bootstrap.dependency_images.clone());
+        BUILD_MODULES.replace(bootstrap.build_modules.clone());
+        TERM_ELAB_KINDS.replace(bootstrap.term_elab_kinds.clone());
+        TERM_ELAB_KIND_CACHE.with_borrow_mut(FxHashMap::clear);
         Self::from_images_with_initialization(path, images, RuntimeInitialization::Reuse(initialized, shared, local_registry, bootstrap))
     }
 
@@ -2443,7 +2454,7 @@ impl<C: Core> Meta<C> {
                 .collect();
             TERM_ELAB_KINDS.with(|t| {
                 let core = &rt.host.core_modules;
-                t.borrow_mut().extend(rt.host.terms.iter().filter(|(_, es)| es.iter().any(|e| e.2 != usize::MAX && !core.contains(&e.2))).map(|(k, _)| name_string(k.name())));
+                Arc::make_mut(&mut *t.borrow_mut()).extend(rt.host.terms.iter().filter(|(_, es)| es.iter().any(|e| e.2 != usize::MAX && !core.contains(&e.2))).map(|(k, _)| name_string(k.name())));
             });
             TERM_ELAB_KIND_CACHE.with(|c| c.borrow_mut().clear());
         }
@@ -4968,10 +4979,10 @@ fn initialized_at_start(im: &lean_rt::images::Images, roots: Option<&[String]>) 
 }
 
 pub fn set_build_imports(names: &[String], startup: Vec<String>, build_modules: &[String], dependencies: Vec<(String, DependencyImage)>) {
-    IMPORTS.with(|i| *i.borrow_mut() = Some(names.to_vec()));
+    IMPORTS.with(|i| *i.borrow_mut() = Some(names.into()));
     STARTUP_ROOTS.with(|r| *r.borrow_mut() = Some(startup));
-    BUILD_MODULES.with(|b| *b.borrow_mut() = build_modules.iter().cloned().collect());
-    DEPENDENCY_IMAGES.with(|d| *d.borrow_mut() = dependencies.into_iter().collect());
+    BUILD_MODULES.with(|b| *b.borrow_mut() = Arc::new(build_modules.iter().cloned().collect()));
+    DEPENDENCY_IMAGES.with(|d| *d.borrow_mut() = Arc::new(dependencies.into_iter().collect()));
 }
 
 /// The image of `module`, a module the build's dependency set built, made from its artifact: each `.olean` part a
@@ -4981,8 +4992,8 @@ pub fn set_build_imports(names: &[String], startup: Vec<String>, build_modules: 
 /// is its artifacts' images, IR included.
 fn artifact_image(module: &str) -> Option<lean_rt::images::Provided> {
     let toolchain = toolchain_set();
-    let built = toolchain.as_ref().and_then(|t| t.get(module).cloned());
-    let complete = toolchain.as_ref().is_some_and(|t| t.contains_key("LeapMeta"));
+    let built = toolchain.and_then(|t| t.get(module).cloned());
+    let complete = toolchain.is_some_and(|t| t.contains_key("LeapMeta"));
     let is_leap_meta = module == "LeapMeta" || module.starts_with("LeapMeta.");
     let d = match (DEPENDENCY_IMAGES.with(|d| d.borrow().get(module).cloned()), built) {
         (_, Some(t)) if is_leap_meta => t,
@@ -5088,12 +5099,24 @@ fn artifact_image(module: &str) -> Option<lean_rt::images::Provided> {
     Some(lean_rt::images::Provided { ir, olean, cold_olean, path: d.path })
 }
 
+/// The toolchain's image directory and alias list form one immutable index
+/// for all runtimes loading code from the process's LEAP_TOOLCHAIN.
+struct ToolchainIndex {
+    images: FxHashMap<String, DependencyImage>,
+    renames: Vec<(String, serde_json::Value, serde_json::Value)>,
+}
+
+fn toolchain_set() -> Option<&'static FxHashMap<String, DependencyImage>> {
+    toolchain_index().map(|t| &t.images)
+}
+
 /// The toolchain our stack built, by module: `LEAP_TOOLCHAIN` names a dependency set of Lean core's modules, whose
 /// images, IR included, are made from their artifacts ([`artifact_image`]), and the native library is compiled from
 /// that IR (`native_env`), so the code run and the entries read are one build's. `None`: stock's toolchain, on
 /// `LEAP_LEAN_PATH`.
-fn toolchain_set() -> Option<std::rc::Rc<FxHashMap<String, DependencyImage>>> {
-    TOOLCHAIN.with(|t| t.get_or_init(|| {
+fn toolchain_index() -> Option<&'static ToolchainIndex> {
+    static INDEX: std::sync::OnceLock<Option<ToolchainIndex>> = std::sync::OnceLock::new();
+    INDEX.get_or_init(|| {
         let dir = std::env::var_os("LEAP_TOOLCHAIN")?;
         let dir = std::path::Path::new(&dir);
         let set = crate::build::deps::DependencySet::load(dir);
@@ -5110,6 +5133,7 @@ fn toolchain_set() -> Option<std::rc::Rc<FxHashMap<String, DependencyImage>>> {
                 std::process::exit(1);
             }
         }
+        let mut renames = Vec::new();
         let is_modules: Vec<bool> = if complete {
             let key = set.key();
             let cache_path = cache_dir()
@@ -5146,16 +5170,16 @@ fn toolchain_set() -> Option<std::rc::Rc<FxHashMap<String, DependencyImage>>> {
             }
         } else {
             let data = set.module_data();
-            TOOLCHAIN_RENAMES.with(|r| *r.borrow_mut() = set.modules.iter().zip(&data)
-                .flat_map(|(m, d)| d.renames.iter().map(|(s, o)| (m.header.module.clone(), s.clone(), o.clone()))).collect());
+            renames = set.modules.iter().zip(&data)
+                .flat_map(|(m, d)| d.renames.iter().map(|(s, o)| (m.header.module.clone(), s.clone(), o.clone()))).collect();
             data.into_iter().map(|d| d.is_module()).collect()
         };
         let images = set.modules.iter().zip(is_modules).map(|(m, is_module)| (m.header.module.clone(), DependencyImage {
             path: m.path.clone(), hash: m.hash, header: m.header.clone(), directory: m.directory.clone(),
             is_module,
         })).collect();
-        Some(std::rc::Rc::new(images))
-    }).clone())
+        Some(ToolchainIndex { images, renames })
+    }).as_ref()
 }
 
 /// A complete artifact toolchain needs a search path only for optional stock comparisons.
@@ -5170,8 +5194,8 @@ fn runtime_search_path() -> Option<String> {
 /// `.ir` of stock's toolchain on `path`) and ours take the same parameter types, borrowed alike, and return the same
 /// type. A pair that differs stays unaliased (a call of the stock name is a missing function), and the load says so.
 fn alias_stock_names<C: Core>(rt: &mut Rt<MetaHost<C>>, path: &str) {
-    if toolchain_set().is_none_or(|set| set.contains_key("LeapMeta")) { return; }
-    let pairs = TOOLCHAIN_RENAMES.with(|r| r.borrow().clone());
+    let Some(index) = toolchain_index() else { return };
+    let pairs = &index.renames;
     if pairs.is_empty() { return; }
     let stock = path.split(':').find(|d| std::path::Path::new(d).join("Init.olean").exists())
         .unwrap_or_else(|| panic!("LEAP_LEAN_PATH {path} has no stock toolchain, whose IR checks the renamed names' calling conventions"));
@@ -5195,7 +5219,7 @@ fn alias_stock_names<C: Core>(rt: &mut Rt<MetaHost<C>>, path: &str) {
             c => lean_rt::name::mk_num(n, c.as_u64().expect("a name component")),
         })
     }
-    for (_, stock, ours) in &pairs {
+    for (_, stock, ours) in pairs {
         let (s, o) = (name(stock), name(ours));
         let Some(theirs) = heads.get(&name_string(s.borrow())) else { continue };
         let (f, g) = (rt.fun_id_of(s.borrow()), rt.fun_id_of(o.borrow()));
@@ -5217,7 +5241,7 @@ fn alias_stock_names<C: Core>(rt: &mut Rt<MetaHost<C>>, path: &str) {
 /// have been loaded and no child lanes will fork. Keeps module membership and hashes.
 pub(crate) fn trim_dependency_images_after_load() {
     DEPENDENCY_IMAGES.with(|d| {
-        for img in d.borrow_mut().values_mut() {
+        for img in Arc::make_mut(&mut *d.borrow_mut()).values_mut() {
             img.path = std::path::PathBuf::new();
             img.header.module = String::new();
             img.header.direct = Vec::new();
@@ -5243,7 +5267,7 @@ fn artifact_ir_hash(module: &str) -> Option<[u8; 32]> {
 
 /// Count `name` among the build's modules ([`set_build_imports`]).
 pub fn add_build_module(name: &str) {
-    BUILD_MODULES.with(|b| b.borrow_mut().insert(name.to_owned()));
+    BUILD_MODULES.with(|b| Arc::make_mut(&mut *b.borrow_mut()).insert(name.to_owned()));
 }
 
 pub(self) fn is_build_module(name: &str) -> bool {
@@ -5252,7 +5276,7 @@ pub(self) fn is_build_module(name: &str) -> bool {
 
 #[cfg(test)]
 pub fn set_imports(names: &[String]) {
-    IMPORTS.with(|i| *i.borrow_mut() = Some(names.to_vec()));
+    IMPORTS.with(|i| *i.borrow_mut() = Some(names.into()));
 }
 /// Compiler instructions, with native callbacks and interpreted/runtime instructions metered separately.
 #[derive(Clone, Copy, Default)]

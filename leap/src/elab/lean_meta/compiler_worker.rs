@@ -24,10 +24,8 @@ impl<C: Core> CompilerWorker<C> {
         let imports_directory = rt.shared_imports();
         let local_registry = rt.shared_local_registry();
         let bootstrap = super::WorkerBootstrap::capture(rt);
-        let imports = super::IMPORTS.with(|imports| imports.borrow().clone());
         let (jobs, requests) = channel::<Job<C>>();
         let thread = Builder::new().name("Lean compiler".into()).stack_size(crate::stack::STACK_BYTES).spawn(move || {
-            super::IMPORTS.with(|value| value.replace(imports));
             let mut meta = Meta::<C>::from_initialized_images(&path, images, initialized, imports_directory, local_registry, bootstrap);
             let initialization = env::extension_names(&mut meta.rt).and_then(|actual| {
                 if actual == expected { Ok(()) } else { Err(Trap("compiler runtime's extension indices differ".into())) }
