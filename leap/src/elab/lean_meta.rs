@@ -5854,12 +5854,14 @@ impl<C: Core> Elab<C> {
         Ok(())
     }
 
-    /// Run stock's command linters on the info trees collected by the file frontend.
-
-    /// Next command info epoch on the command thread, so proof workers share the header's FVarId namespace.
-    pub(crate) fn lean_meta_next_info_epoch(&mut self) -> u64 {
-        let Some(meta) = Meta::enter(self) else { return 1 };
-        (meta.rt.host.info_epoch + 1) as u64
+    /// A declaration attribute can convert other trees before the command's
+    /// header freezes. Reserve the shared FVarId range at dispatch.
+    pub(crate) fn reserve_header_epoch(&mut self, limit: u32) -> u64 {
+        let mut meta = Meta::enter(self).expect("a proof worker has a command runtime");
+        meta.rt.host.info_epoch += 1;
+        let epoch = meta.rt.host.info_epoch as u64;
+        meta.rt.elab().info.header_epoch = Some((limit, epoch));
+        epoch
     }
 
 

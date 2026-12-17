@@ -1820,7 +1820,12 @@ pub(super) fn snapshot_command_context<C: Core>(rt: &mut Rt<H<C>>) -> R<LeanCont
 /// filled in by the trees `holes` assigns. Lean's trees are the objects its elaborator made; making them anew is the
 /// boundary's work, which counts no heartbeats, the engine's terms it makes neither.
 pub(super) fn convert<C: Core>(rt: &mut Rt<H<C>>, ts: &[Tree], holes: &InfoAssignment) -> R<Vec<LeanTree>> {
-    convert_with_header_epoch(rt, ts, holes, None, None)
+    let header = rt.elab().info.header_epoch.map(|(limit, epoch)| (limit, header_base(epoch)));
+    convert_with_header_epoch(rt, ts, holes, header, None)
+}
+
+fn header_base(epoch: u64) -> u64 {
+    (1u64 << 62) | ((epoch & ((1 << 28) - 1)) << 32)
 }
 
 /// Convert proof-worker info trees, keeping header free-variable IDs aligned with the command's epoch
@@ -1833,7 +1838,7 @@ pub(super) fn convert_for_proof_worker<C: Core>(
     cmd_info_epoch: u64,
     worker_epoch: usize,
 ) -> R<Vec<LeanTree>> {
-    let hdr_base = (1u64 << 62) | ((cmd_info_epoch as u64 & ((1 << 28) - 1)) << 32);
+    let hdr_base = header_base(cmd_info_epoch);
     convert_with_header_epoch(rt, ts, holes, Some((header_fvar_limit, hdr_base)), Some(worker_epoch))
 }
 

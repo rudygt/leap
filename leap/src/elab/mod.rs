@@ -1245,6 +1245,7 @@ impl<C: Core> Elab<C> {
         let large_scratch = self.in_file && self.m.st_ref().ex.local_len() >= 1 << 20;
         // The info trees recorded so far outlive the declaration's terms as Lean's.
         self.freeze_info_trees();
+        self.info.header_epoch = None;
         let forwarded = lean_meta::in_forwarded_command::<C>();
         if !forwarded { self.freeze_diagnostics(); }
         for entry in self.take_aux_registrations().into_iter().rev() {

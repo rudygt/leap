@@ -62,7 +62,6 @@ struct PendingProof {
     check_limit: crate::kernel::worker::CheckLimit,
     cmd_id: usize,
     receiver: Receiver<Result<ProofCommitPacket, String>>,
-    fallback_info_rx: Option<Receiver<Result<Option<BranchInfoTrees>, String>>>,
 }
 
 struct LintJobPacket {
@@ -127,6 +126,9 @@ pub(crate) struct ProofPoolSession {
     captured_runtime: Option<ProofRuntime>,
     step_log_pruned: usize,
     pending_proofs: VecDeque<PendingProof>,
+    /// Owned by this command's linter, even when an attribute has already
+    /// demanded its proof and joined the proof result.
+    command_infos: Vec<Receiver<Result<Option<BranchInfoTrees>, String>>>,
     pending_lints: VecDeque<PendingLint>,
     pool: Option<ProofPool>,
     buckets: Vec<CommandBucket>,
@@ -179,6 +181,7 @@ impl ProofPoolSession {
             step_log_pruned: 0,
             pool: None,
             pending_proofs: VecDeque::new(),
+            command_infos: Vec::new(),
             pending_lints: VecDeque::new(),
             buckets: Vec::new(),
             deferred_driver_patches: Vec::new(),
@@ -302,12 +305,12 @@ pub(super) fn try_dispatch_eligible_body(
         }
     };
 
+    let header_fvar_limit = e.m.fvars.len() as u32;
     let cmd_info_epoch = if commit.info_enabled {
-        e.lean_meta_next_info_epoch()
+        e.reserve_header_epoch(header_fvar_limit)
     } else {
         0
     };
-    let header_fvar_limit = e.m.fvars.len() as u32;
     let worker_epoch = session.next_worker_epoch;
     session.next_worker_epoch = session.next_worker_epoch.wrapping_add(1);
     let info_enabled = commit.info_enabled;
@@ -385,8 +388,8 @@ pub(super) fn try_dispatch_eligible_body(
         check_limit: crate::kernel::worker::Limits::from_options(e.m.opts()).check_limit(),
         cmd_id,
         receiver: proof_rx,
-        fallback_info_rx: Some(info_rx),
     });
+    session.command_infos.push(info_rx);
     e.proof_pool = Some(session);
     Ok(Some(stub))
 }
@@ -451,10 +454,7 @@ pub(crate) fn try_offload_command_linters(
     // Queue the linter before any later command can advance a worker past
     // this environment. Its info producers precede it in the FIFO, so even
     // with one worker they can all finish before it waits for their results.
-    let proof_infos = session.pending_proofs.iter_mut()
-        .filter(|p| p.cmd_id == cmd_id)
-        .filter_map(|p| p.fallback_info_rx.take())
-        .collect();
+    let proof_infos = std::mem::take(&mut session.command_infos);
     let packet = LintJobPacket {
         target_step,
         step_log: Arc::clone(&session.step_log),
@@ -799,22 +799,28 @@ pub(crate) fn drain_pending_proofs(
             let r = front.receiver.recv().map_err(|_| "proof worker exited unexpectedly".to_string())?;
             let packet = r?;
             session.worker_proofs += 1;
-            let mut pending = session.pending_proofs.pop_front().expect("checked front");
+            let pending = session.pending_proofs.pop_front().expect("checked front");
             e.pending_proof_names.remove(&pending.decl_name);
 
-            let fallback_info = pending.fallback_info_rx.take()
-                .map(|rx| rx.recv().map_err(|_| "proof worker info exited".to_string())?)
-                .transpose()?.flatten();
             commit_one_proof(
                 e,
                 pending,
                 packet,
-                fallback_info,
                 driver_consts.as_deref_mut(),
                 &mut session.deferred_driver_patches,
                 &mut session.buckets,
                 &mut errors,
             )?;
+        }
+        // A synchronous linter takes completed trees at the file boundary.
+        // Never replay them inside a nested Lean callback or reset.
+        if driver_consts.is_some() && keep_at_most == 0 {
+            for info in session.command_infos.drain(..) {
+                if let Some(pf) = info.recv().map_err(|_| "proof worker info exited".to_string())?? {
+                    let trees = e.lean_meta_replay_branch_info(&pf)?;
+                    e.info.trees.extend(trees.into_iter().map(Tree::Frozen));
+                }
+            }
         }
         // Bound outstanding lints even across long stretches without theorems.
         while let Some(front) = session.pending_lints.front() {
@@ -897,7 +903,6 @@ fn commit_one_proof(
     e: &mut Elab<NativeMeta>,
     pending: PendingProof,
     packet: ProofCommitPacket,
-    fallback_info: Option<BranchInfoTrees>,
     mut driver_consts: Option<&mut Vec<Const>>,
     deferred_driver_patches: &mut Vec<(Name, Const, Vec<Name>, Vec<Const>, Vec<Const>)>,
     buckets: &mut [CommandBucket],
@@ -914,13 +919,6 @@ fn commit_one_proof(
         }
     }
     errors.extend(packet.rendered_errors);
-
-    if let Some(branch_info) = fallback_info && e.info.enabled {
-        let lean_trees = e.lean_meta_replay_branch_info(&branch_info)?;
-        for t in lean_trees {
-            e.info.trees.push(Tree::Lean(t));
-        }
-    }
 
     match packet.result {
         Ok(branch_el) => {
