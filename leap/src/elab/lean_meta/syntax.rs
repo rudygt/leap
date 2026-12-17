@@ -192,43 +192,18 @@ pub(super) fn synthetic_info(pos: u32, end: u32, canonical: bool) -> Obj {
     synthetic_info_typed(pos, end, canonical).erase()
 }
 
-/// Synthetic positions larger than a source offset are Lean naturals
-/// (the delaborator's SubExpr.Pos). Native syntax, including syntax in
-/// term metadata, can pass between threads. Intern the numbers themselves
-/// so a worker can read an index without borrowing another runtime's heap.
-const LARGE_POSITIONS: u32 = 0xF000_0000;
-
-#[derive(Default)]
-struct LargePositions {
-    values: Vec<std::sync::Arc<num_bigint::BigInt>>,
-    indices: rustc_hash::FxHashMap<std::sync::Arc<num_bigint::BigInt>, u32>,
-}
-
-static LARGE: std::sync::LazyLock<std::sync::Mutex<LargePositions>> = std::sync::LazyLock::new(Default::default);
-
 pub(super) fn synth_pos_of_lean(p: Ref<'_>) -> R<u32> {
-    if p.is_scalar() && p.unbox() < LARGE_POSITIONS as usize {
+    if p.is_scalar() && p.unbox() < crate::syntax::LARGE_POSITIONS as usize {
         return Ok(p.unbox() as u32);
     }
-    let value = lean_rt::prims::num::big(p);
-    let mut large = LARGE.lock().unwrap();
-    if let Some(&pos) = large.indices.get(&value) {
-        return Ok(pos);
-    }
-    let i = u32::try_from(large.values.len()).ok().filter(|&i| i < u32::MAX - LARGE_POSITIONS)
-        .ok_or_else(|| lean_rt::interp::Trap("syntax position table full".into()))?;
-    let value = std::sync::Arc::new(value);
-    large.values.push(value.clone());
-    large.indices.insert(value, LARGE_POSITIONS + i);
-    Ok(LARGE_POSITIONS + i)
+    crate::syntax::intern_position(lean_rt::prims::num::big(p).into()).map_err(Trap)
 }
 
 pub(super) fn synth_pos_to_lean(p: u32) -> Obj {
-    if p < LARGE_POSITIONS {
+    if p < crate::syntax::LARGE_POSITIONS {
         return Obj::scalar(p as usize);
     }
-    let value = LARGE.lock().unwrap().values[(p - LARGE_POSITIONS) as usize].clone();
-    Obj::<Nat>::of_big((*value).clone()).erase()
+    Obj::<Nat>::of_big((*crate::syntax::position_value(p)).clone()).erase()
 }
 
 #[test]

@@ -57,9 +57,9 @@ pub(in crate::elab::lean_meta) fn metadata_syntax<C: Core>(
                 span(x.trailing().erase(), indexes, sources, current)?,
                 at(x.end_pos().erase())?,
             ),
-            SourceInfoView::Synthetic(x) => Source::Synthetic(
-                super::synth_pos_of_lean(x.pos().erase())? as usize,
-                super::synth_pos_of_lean(x.end_pos().erase())? as usize,
+            SourceInfoView::Synthetic(x) => Source::synthetic(
+                super::synth_pos_of_lean(x.pos().erase())?,
+                super::synth_pos_of_lean(x.end_pos().erase())?,
                 x.canonical() != 0,
             ),
         })
@@ -120,6 +120,9 @@ pub(in crate::elab::lean_meta) fn lean_metadata_syntax<C: Core>(
                 Obj::ctor(0, [span(lead, strings), Obj::scalar(*pos), span(trail, strings), Obj::scalar(*end)], 0)
             }
             Source::Synthetic(pos, end, canonical) => super::synthetic_info(*pos as u32, *end as u32, *canonical),
+            Source::LargeSynthetic(pos, end, canonical) => Obj::<lean::SourceInfo>::synthetic(
+                Obj::<Nat>::of_big((**pos).clone()), Obj::<Nat>::of_big((**end).clone()), *canonical as u8,
+            ).erase(),
         }
     }
     fn list(xs: Vec<Obj>) -> Obj {

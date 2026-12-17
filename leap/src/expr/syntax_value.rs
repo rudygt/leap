@@ -1,6 +1,6 @@
 //! Lean syntax in expression metadata. Its source substrings and names outlive the parser and module that made it.
 use crate::name::{Name, Names, Part};
-use crate::syntax::{Info, Node, Pre, Syntax};
+use crate::syntax::{Info, Node, Pre, Syntax, LARGE_POSITIONS, intern_position, position_value};
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -63,6 +63,17 @@ pub(crate) enum Source {
     None,
     Synthetic(usize, usize, bool),
     Original(Substring, usize, Substring, usize),
+    LargeSynthetic(Arc<num_bigint::BigInt>, Arc<num_bigint::BigInt>, bool),
+}
+
+impl Source {
+    pub(crate) fn synthetic(pos: u32, end: u32, canonical: bool) -> Self {
+        if pos.max(end) < LARGE_POSITIONS {
+            Self::Synthetic(pos as usize, end as usize, canonical)
+        } else {
+            Self::LargeSynthetic(position_value(pos), position_value(end), canonical)
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
@@ -132,7 +143,7 @@ impl Tree {
                 pos,
                 end,
                 canonical,
-            } => Source::Synthetic(pos as usize, end as usize, canonical),
+            } => Source::synthetic(pos, end, canonical),
             Info::Orig {
                 lead,
                 pos,
@@ -207,6 +218,11 @@ impl Tree {
                 end: *end as u32,
                 canonical: *canonical,
             },
+            Source::LargeSynthetic(pos, end, canonical) => Info::Synth {
+                pos: intern_position(pos.clone()).expect("synthetic position"),
+                end: intern_position(end.clone()).expect("synthetic position"),
+                canonical: *canonical,
+            },
             Source::Original(lead, pos, trail, end) => Info::Orig {
                 lead: lead.start as u32,
                 pos: *pos as u32,
@@ -269,5 +285,18 @@ mod tests {
             bincode::deserialize::<SyntaxValue>(&bytes).unwrap(),
             shifted
         );
+    }
+
+    #[test]
+    fn large_synthetic_metadata_stores_the_position_value() {
+        let n = Arc::new(num_bigint::BigInt::from(1u128 << 104));
+        let info = Info::Synth { pos: 17, end: intern_position(n.clone()).unwrap(), canonical: true };
+        let atom = Syntax::with_info(Node::Atom("a".into()), info);
+        let mut names = Names::new();
+        let value = SyntaxValue::capture(&atom, &names, &"".into());
+        let bytes = bincode::serialize(&value).unwrap();
+        let decoded: SyntaxValue = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(decoded.tree, Tree::Atom(Source::LargeSynthetic(Arc::new(17.into()), n, true), "a".into()));
+        assert_eq!(decoded.to_syntax(&mut names).1, info);
     }
 }
