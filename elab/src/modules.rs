@@ -1683,8 +1683,11 @@ impl Modules {
     pub fn name(&self, m: u32) -> Name {
         self.names[m as usize]
     }
-    /// Set module `m`'s export view of the environment's `i`-th constant, `c`. Realization replay updates that
-    /// owner's view; independently realizing modules retain their own views, which import merges.
+    pub(crate) fn adoption_version(&self) -> AdoptionVersion {
+        AdoptionVersion(crate::shared::Shared::identity(&self.adopted))
+    }
+
+    /// Imported constants taken up by this module, in environment order.
     pub(crate) fn adopted_by(&self, m: u32) -> Vec<(usize, Exported)> {
         let mut out: Vec<(usize, Exported)> = self.adopted.iter()
             .filter_map(|(&i, owners)| owners.iter().find(|(owner, _)| *owner == m).map(|&(_, form)| (i as usize, form)))
@@ -1692,6 +1695,9 @@ impl Modules {
         out.sort_unstable_by_key(|&(i, _)| i);
         out
     }
+
+    /// Set module `m`'s export view of the environment's `i`-th constant, `c`. Realization replay updates that
+    /// owner's view; independently realizing modules retain their own views, which import merges.
     pub fn adopt(&mut self, m: u32, i: usize, _c: &Const, export: Exported) {
         if self.of_const[i] == m {
             self.form[i] = export;
@@ -2422,5 +2428,14 @@ impl ProofModulesBase {
             adopted_bits: self.adopted_bits.clone(),
             state_gen: self.state_gen,
         }
+    }
+}
+
+/// A weak identity lets proof capture skip the adoption map while it is unchanged.
+pub(crate) struct AdoptionVersion(crate::shared::Identity<FxHashMap<u32, Vec<(u32, Exported)>>>);
+
+impl AdoptionVersion {
+    pub(crate) fn matches(&self, modules: &Modules) -> bool {
+        self.0.is(&modules.adopted)
     }
 }

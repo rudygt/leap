@@ -247,9 +247,6 @@ pub(super) struct BranchModuleDelta {
     eqn_terms: BranchTerms,
     wf_eqns: Vec<BranchWfEqn>,
     structural_eqns: Vec<BranchStructuralEqn>,
-    aux_matchers: Vec<(u32, u32, u32, Vec<u32>, Vec<crate::info::AltInfo>, Option<u32>, Vec<Option<u32>>, Vec<(u32, Vec<u32>)>)>,
-    aux_sparse: Vec<(u32, u32, u32, u32, Vec<u32>)>,
-    aux_reds: Vec<(u32, crate::info::Red)>,
 }
 
 /// Module-local entries that Lean extension records do not reconstruct in the native elaborator.
@@ -342,8 +339,7 @@ impl BranchModuleDelta {
             .collect::<Vec<_>>();
         let records = e.module_records.iter()
             .map(|record| (crate::record::MODULE_LAYER, record.clone()))
-            .chain(e.effects.entries.visible_tagged().map(|(layer, record)| (layer, record.clone())))
-            .chain(e.new_entries.visible_tagged().map(|(layer, record)| (layer, record.clone())))
+            .chain(header_records(e))
             .collect::<Vec<_>>();
         let aux = m.aux.entries().map(|(c, export)| (c.clone(), export)).collect::<Vec<_>>();
         let mut delta = Self::capture_with_aux(&m.st, &constants, &aux, &records,
@@ -386,31 +382,9 @@ impl BranchModuleDelta {
                 });
             }
         }
-        let mut aux_matchers = Vec::new();
-        let mut aux_reds = Vec::new();
-        for (c, _) in &aux {
-            if let Some(mi) = m.info.matchers.get(&c.name).map(|r| r.to_owned()) {
-                let discr_hnames = mi.discr_hnames.iter().map(|h| h.map(&mut add_name)).collect();
-                aux_matchers.push((
-                    add_name(c.name),
-                    mi.num_params,
-                    mi.num_discrs,
-                    mi.alt_num_params.clone(),
-                    mi.alt_infos.clone(),
-                    mi.uelim_pos,
-                    discr_hnames,
-                    mi.overlaps.clone(),
-                ));
-            }
-            if let Some(&r) = m.info.red.get(&c.name) {
-                aux_reds.push((add_name(c.name), r));
-            }
-        }
         delta.eqn_terms = BranchTerms::capture(&m.st, &eqn_roots);
         delta.wf_eqns = wf_eqns;
         delta.structural_eqns = structural_eqns;
-        delta.aux_matchers = aux_matchers;
-        delta.aux_reds = aux_reds;
         delta
     }
 
@@ -423,8 +397,6 @@ impl BranchModuleDelta {
         let eqn_terms = std::mem::replace(&mut self.eqn_terms, BranchTerms::capture(&e.m.st, &TermRoots { names: Vec::new(), levels: Vec::new(), exprs: Vec::new() }));
         let wf_eqns = std::mem::take(&mut self.wf_eqns);
         let structural_eqns = std::mem::take(&mut self.structural_eqns);
-        let aux_matchers = std::mem::take(&mut self.aux_matchers);
-        let aux_reds = std::mem::take(&mut self.aux_reds);
         let (constants, records, native_lists, recursion) = self.replay(&mut e.m.st)?;
         for (i, (constant, export)) in constants.into_iter().enumerate() {
             if i < module_count {
@@ -433,7 +405,7 @@ impl BranchModuleDelta {
                 e.m.aux.push(constant, export);
             }
         }
-        if !wf_eqns.is_empty() || !structural_eqns.is_empty() || !aux_matchers.is_empty() || !aux_reds.is_empty() {
+        if !wf_eqns.is_empty() || !structural_eqns.is_empty() {
             let eq = eqn_terms.replay(&mut e.m.st);
             let nm = |i: u32| eq.names[i as usize];
             let ex = |i: u32| eq.exprs[i as usize];
@@ -468,20 +440,6 @@ impl BranchModuleDelta {
                         module: s_eq.module,
                     });
                 }
-            }
-            for (name_i, num_params, num_discrs, alt_num_params, alt_infos, uelim_pos, discr_hnames, overlaps) in aux_matchers {
-                e.m.info.matchers.insert(nm(name_i), crate::info::MatcherInfo {
-                    num_params,
-                    num_discrs,
-                    alt_num_params,
-                    alt_infos,
-                    uelim_pos,
-                    discr_hnames: discr_hnames.into_iter().map(|h| h.map(nm)).collect(),
-                    overlaps,
-                });
-            }
-            for (name_i, r) in aux_reds {
-                e.m.info.red.insert(nm(name_i), r);
             }
         }
         // The worker starts at this environment. Its preceding layers cannot be selected by the proof, so their
@@ -533,8 +491,6 @@ impl BranchModuleDelta {
             eqn_terms: BranchTerms::capture(st, &TermRoots { names: Vec::new(), levels: Vec::new(), exprs: Vec::new() }),
             wf_eqns: Vec::new(),
             structural_eqns: Vec::new(),
-            aux_matchers: Vec::new(),
-            aux_reds: Vec::new(),
         }
     }
 
@@ -715,6 +671,8 @@ pub(super) struct BranchModuleWatermark {
     module_records: usize,
     module_matchers: usize,
     module_aux_lemmas: usize,
+    adoption_version: Option<crate::modules::AdoptionVersion>,
+    adoptions: rustc_hash::FxHashMap<usize, Exported>,
     seen_eqn_owners: rustc_hash::FxHashSet<Name>,
     seen_wf: rustc_hash::FxHashSet<Name>,
     seen_structural: rustc_hash::FxHashSet<Name>,
@@ -731,6 +689,8 @@ pub(super) struct BranchModuleWatermarkUpdate {
     module_records: usize,
     module_matchers: usize,
     module_aux_lemmas: usize,
+    adoption_version: crate::modules::AdoptionVersion,
+    adoptions: Vec<(usize, Exported)>,
     new_eqn_owners: Vec<Name>,
     new_wf: Vec<Name>,
     new_structural: Vec<Name>,
@@ -747,6 +707,8 @@ impl BranchModuleWatermark {
         self.module_records = u.module_records;
         self.module_matchers = u.module_matchers;
         self.module_aux_lemmas = u.module_aux_lemmas;
+        self.adoption_version = Some(u.adoption_version);
+        self.adoptions.extend(u.adoptions);
         self.seen_eqn_owners.extend(u.new_eqn_owners);
         self.seen_wf.extend(u.new_wf);
         self.seen_structural.extend(u.new_structural);
@@ -937,6 +899,7 @@ impl BranchConsts {
 
 /// Strictly monotonic permanent module additions between two checkpoints.
 pub(super) struct BranchModuleStep {
+    adoptions: Vec<(usize, Exported)>,
     constants: BranchConsts,
     exports: Vec<Exported>,
     records: Vec<serde_json::Value>,
@@ -971,6 +934,15 @@ impl BranchModuleStep {
         }
         let mut consts = Vec::new();
         let mut exports = Vec::new();
+        // Adopting a realization changes visibility without appending a constant.
+        // Its index is in the shared module-entry snapshot on every worker.
+        let adoptions = if wm.adoption_version.as_ref().is_some_and(|v| v.matches(modules)) {
+            Vec::new()
+        } else {
+            modules.adopted_by(current).into_iter()
+                .filter(|(i, exp)| wm.adoptions.get(i) != Some(exp))
+                .collect()
+        };
         let mut new_thms = Vec::new();
         for i in modules.constants(current) {
             if i >= start_idx && i < env_len {
@@ -1095,6 +1067,8 @@ impl BranchModuleStep {
         }
         let eqn_terms = BranchTerms::capture(&m.st, &eqn_roots);
         let update = BranchModuleWatermarkUpdate {
+            adoption_version: modules.adoption_version(),
+            adoptions: adoptions.clone(),
             next_env_idx: env_len,
             module_records: e.module_records.len(),
             module_matchers: e.module_matchers.len(),
@@ -1109,6 +1083,7 @@ impl BranchModuleStep {
             new_recursion: rec_now.clone(),
         };
         Ok((Self {
+            adoptions,
             constants,
             exports,
             records,
@@ -1124,6 +1099,15 @@ impl BranchModuleStep {
     }
 
     pub(super) fn install_permanent(&self, e: &mut Elab<crate::meta::Meta>) -> Result<(), String> {
+        if !self.adoptions.is_empty() {
+            let modules = e.m.modules.as_mut().expect("proof worker module");
+            let current = modules.current.expect("proof worker current module");
+            for &(i, export) in &self.adoptions {
+                modules.adopt_lazy(current, i, export);
+                e.m.env.point(i);
+                e.m.environment_generation += 1;
+            }
+        }
         if !self.constants.is_empty() {
             let constants = self.constants.replay_ref(&mut e.m.st);
             assert_eq!(constants.len(), self.exports.len(), "module step constant exports");
@@ -1214,14 +1198,23 @@ impl BranchModuleStep {
     }
 }
 
+/// Auxiliary registrations are logged as soon as the header creates them, before
+/// commit_aux_info moves them to new_entries. A worker needs both sets of records.
+fn header_records(e: &Elab<crate::meta::Meta>) -> impl Iterator<Item = (crate::record::RecordLayer, Record)> + '_ {
+    e.effects.entries.visible_tagged()
+        .chain(e.new_entries.visible_tagged())
+        .map(|(layer, record)| (layer, record.clone()))
+        .chain(e.aux_restore.iter().filter(|reg| reg.suspended.is_none())
+            .filter_map(|reg| e.aux_record(&reg.restore).map(|record| (reg.layer, record))))
+}
+
 /// Intra-command unmerged header additions installed transiently inside `with_discarded_environment`.
 pub(super) struct BranchTransientHeader {
+    command_pos: u32,
+    command_scope: u64,
     aux_bytes: Vec<u8>,
     aux_exports: Vec<Exported>,
-    pending_records: Vec<serde_json::Value>,
-    terms: BranchTerms,
-    aux_matchers: Vec<(u32, u32, u32, Vec<u32>, Vec<crate::info::AltInfo>, Option<u32>, Vec<Option<u32>>, Vec<(u32, Vec<u32>)>)>,
-    aux_reds: Vec<(u32, crate::info::Red)>,
+    pending_records: Vec<u8>,
 }
 
 impl BranchTransientHeader {
@@ -1240,53 +1233,14 @@ impl BranchTransientHeader {
             let exports: Vec<Exported> = ordered.iter().map(|c| by_name[&c.name]).collect();
             (bytes, exports)
         };
-        let pending_records: Vec<serde_json::Value> = e.effects.entries.visible_tagged()
-            .chain(e.new_entries.visible_tagged())
-            .map(|(_, record)| record.to_json(&m.st.names))
-            .collect();
-        let mut roots = TermRoots { names: Vec::new(), levels: Vec::new(), exprs: Vec::new() };
-        let mut add_name = |n: Name| { let i = roots.names.len() as u32; roots.names.push(n); i };
-        let mut aux_matchers = Vec::new();
-        let mut aux_sparse = Vec::new();
-        let mut aux_reds = Vec::new();
-        let mut seen_sparse = rustc_hash::FxHashSet::default();
-        for (c, _) in &aux {
-            if let Some(mi) = m.info.matchers.get(&c.name).map(|r| r.to_owned()) {
-                let discr_hnames = mi.discr_hnames.iter().map(|h| h.map(&mut add_name)).collect();
-                aux_matchers.push((
-                    add_name(c.name),
-                    mi.num_params,
-                    mi.num_discrs,
-                    mi.alt_num_params.clone(),
-                    mi.alt_infos.clone(),
-                    mi.uelim_pos,
-                    discr_hnames,
-                    mi.overlaps.clone(),
-                ));
-            }
-            if let Some(si) = m.info.sparse_cases_on.get(&c.name).map(|r| r.to_owned()) {
-                seen_sparse.insert(c.name);
-                let ctors = si.ctors.iter().copied().map(&mut add_name).collect();
-                aux_sparse.push((add_name(c.name), add_name(si.ind), si.major_pos, si.arity, ctors));
-            }
-            if let Some(&r) = m.info.red.get(&c.name) {
-                aux_reds.push((add_name(c.name), r));
-            }
-        }
-        for reg in &e.aux_restore {
-            if let super::decl::AuxRestore::Sparse(name, _) = reg.restore
-                && seen_sparse.insert(name)
-                && let Some(si) = m.info.sparse_cases_on.get(&name).map(|r| r.to_owned())
-            {
-                let ctors = si.ctors.iter().copied().map(&mut add_name).collect();
-                aux_sparse.push((add_name(name), add_name(si.ind), si.major_pos, si.arity, ctors));
-            }
-        }
-        let terms = BranchTerms::capture(&m.st, &roots);
-        Self { aux_bytes, aux_exports, pending_records, terms, aux_matchers, aux_sparse, aux_reds }
+        let records = header_records(e).map(|(_, record)| record).collect::<Vec<_>>();
+        let pending_records = crate::record_bin::encode(&m.st.names, &records);
+        Self { command_pos: e.command_pos, command_scope: e.command_scope, aux_bytes, aux_exports, pending_records }
     }
 
     pub(super) fn install_transient(self, e: &mut Elab<crate::meta::Meta>) -> Result<(), String> {
+        e.command_pos = self.command_pos;
+        e.command_scope = self.command_scope;
         if !self.aux_bytes.is_empty() {
             let current = std::mem::replace(&mut e.m.st, Store::empty());
             let (next, constants) = crate::ingest::read_module(current, &self.aux_bytes);
@@ -1296,34 +1250,7 @@ impl BranchTransientHeader {
                 e.m.aux.push(c, export);
             }
         }
-        if !self.aux_matchers.is_empty() || !self.aux_sparse.is_empty() || !self.aux_reds.is_empty() {
-            let roots = self.terms.replay(&mut e.m.st);
-            let nm = |i: u32| roots.names[i as usize];
-            for (name_i, num_params, num_discrs, alt_num_params, alt_infos, uelim_pos, discr_hnames, overlaps) in self.aux_matchers {
-                e.m.info.matchers.insert(nm(name_i), crate::info::MatcherInfo {
-                    num_params,
-                    num_discrs,
-                    alt_num_params,
-                    alt_infos,
-                    uelim_pos,
-                    discr_hnames: discr_hnames.into_iter().map(|h| h.map(nm)).collect(),
-                    overlaps,
-                });
-            }
-            for (name_i, ind_i, major_pos, arity, ctors) in self.aux_sparse {
-                e.m.info.sparse_cases_on.insert(nm(name_i), crate::info::SparseCasesOnInfo {
-                    ind: nm(ind_i),
-                    major_pos,
-                    arity,
-                    ctors: ctors.into_iter().map(nm).collect(),
-                });
-            }
-            for (name_i, r) in self.aux_reds {
-                e.m.info.red.insert(nm(name_i), r);
-            }
-        }
-        for value in self.pending_records {
-            let record = Record::from_value(&mut e.m.st.names, &value)?;
+        for record in crate::record_bin::decode(&mut e.m.st.names, &self.pending_records)? {
             if matches!(record, Record::GrindEmatch { .. } | Record::Simproc { .. }) {
                 e.m.add_held_entry(&record);
             } else {
@@ -1437,5 +1364,52 @@ impl BranchElaborated {
     pub(super) fn replay_thm_value(self, st: &mut Store) -> (crate::expr::Expr, usize) {
         let roots = self.terms.replay(st);
         (roots.exprs[1], self.aux_before)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::env::{Const, Env, Kind};
+    use crate::meta::Meta;
+    use crate::modules::Modules;
+
+    #[test]
+    fn worker_sees_adoptions_but_not_unimported_siblings() {
+        let mut m = Meta::new(Store::empty(), Env::new(Vec::new()), Default::default());
+        let origin = m.st.names.of("Origin");
+        let sibling = m.st.names.of("Sibling");
+        let here = m.st.names.of("Here");
+        let mut modules = Modules::empty();
+        let base = modules.add_module(origin, &[], true);
+        modules.add_module(sibling, &[], true);
+        modules.add_module(here, &[(base, true, false, false)], true);
+        m.modules = Some(modules);
+        let name = m.st.names.of("Origin.f.eq_1");
+        let other = m.st.names.of("Sibling.g.eq_1");
+        let decl = Const { name, lparams: vec![], ty: m.st.prop(), kind: Kind::Axiom, unsafe_: false };
+        m.enter_module(origin);
+        m.add_const(decl.clone(), Exported::Absent);
+        m.enter_module(sibling);
+        m.add_const(Const { name: other, ..decl.clone() }, Exported::AsIs);
+        m.enter_module(here);
+        let mut worker = Elab::new(m.snapshot_for_proof_worker().install());
+        let mut owner = Elab::new(m);
+        let mut watermark = BranchModuleWatermark::default();
+        let mut advance = |owner: &mut Elab<Meta>, worker: &mut Elab<Meta>| {
+            let (step, update) = BranchModuleStep::capture_incremental(owner, &watermark).unwrap();
+            watermark.apply(update);
+            step.install_permanent(worker).unwrap();
+        };
+        advance(&mut owner, &mut worker);
+        assert!(worker.m.find(name).is_none());
+        assert!(worker.m.env.index_of(other).is_some());
+        assert!(!worker.m.contains_kernel(other));
+        let len = owner.m.env.len();
+        assert!(owner.m.adopt_const(&decl, Exported::AsIs));
+        assert_eq!(owner.m.env.len(), len);
+        advance(&mut owner, &mut worker);
+        assert!(worker.m.find(name).is_some());
+        assert!(!worker.m.contains_kernel(other));
     }
 }
