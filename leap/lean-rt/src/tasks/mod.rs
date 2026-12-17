@@ -83,11 +83,18 @@ struct Context {
     beats: u64,
     streams: [Option<Obj>; 3],
     host: HostState,
+    // A native call can yield to an older call which then returns before it.
+    // The callbacks must resume with the innermost call of their own fiber.
+    native_rt: *mut (),
+    native_cell_context: *const usize,
 }
 
 impl Context {
     fn new(stack: crate::interp::Stack) -> Context {
-        Context { stack, frames: Vec::new(), beats: 0, streams: [None, None, None], host: HostState::default() }
+        Context {
+            stack, frames: Vec::new(), beats: 0, streams: [None, None, None], host: HostState::default(),
+            native_rt: std::ptr::null_mut(), native_cell_context: &ESCAPED_CONTEXT,
+        }
     }
 }
 
@@ -221,6 +228,10 @@ fn current<H: Host>(rt: &mut Rt<H>) -> usize {
 fn swap_context<H: Host>(rt: &mut Rt<H>, ctx: &mut Context) {
     std::mem::swap(&mut rt.stack, &mut ctx.stack);
     std::mem::swap(&mut rt.frames, &mut ctx.frames);
+    if let Some(state) = &rt.native {
+        ctx.native_rt = state.ctx.rt.replace(ctx.native_rt);
+        ctx.native_cell_context = state.ctx.cell_context.replace(ctx.native_cell_context);
+    }
     let beats = H::heartbeats(rt);
     H::set_heartbeats(rt, ctx.beats);
     ctx.beats = beats;
@@ -355,23 +366,7 @@ pub(crate) fn block<H: Host>(rt: &mut Rt<H>) -> R<()> {
                 switch_to(rt, next);
             } else if !run_ready(rt)? {
                 if !rt.tasks.sched.fibers[cur].as_ref().unwrap().blocked { continue; }
-                // Publication replaces OBSERVED_PENDING_TASK with the result
-                // before notifying other schedulers. Check for remote work
-                // first, then acquire its result even if the notification
-                // generation has not changed yet.
-                let pending = shared_pending(rt);
-                if process_shared_completions(rt, true)? { continue; }
-                if pending {
-                    let before = COMPLETION_GENERATION.load(Ordering::Acquire);
-                    crate::prims::uv::poll_nowait(rt)?;
-                    if !rt.tasks.sched.fibers[cur].as_ref().unwrap().blocked { continue; }
-                    if process_shared_completions(rt, true)? { continue; }
-                    let (waiting, changed) = &*COMPLETION_WAIT;
-                    let guard = waiting.lock().unwrap();
-                    if COMPLETION_GENERATION.load(Ordering::Acquire) == before {
-                        drop(changed.wait_timeout(guard, std::time::Duration::from_millis(10)).unwrap());
-                    }
-                } else if !crate::prims::uv::run_once(rt)? {
+                if !wait_for_event(rt)? {
                     return trap("waiting on something no running task or event can bring about");
                 }
             }
@@ -380,6 +375,26 @@ pub(crate) fn block<H: Host>(rt: &mut Rt<H>) -> R<()> {
     })();
     rt.tasks.sched.fibers[cur].as_mut().unwrap().blocked = false;
     result
+}
+
+/// Poll local events and shared completions after the ready queue drains.
+/// The drain can wake a fiber without starting a task. Publication can also
+/// replace OBSERVED_PENDING_TASK before the owner sends its notification, so
+/// inspect the pending flag before scanning for completed tasks.
+fn wait_for_event<H: Host>(rt: &mut Rt<H>) -> R<bool> {
+    if !rt.tasks.sched.runnable.is_empty() { return Ok(true); }
+    let pending = shared_pending(rt);
+    if process_shared_completions(rt, true)? { return Ok(true); }
+    if !pending { return crate::prims::uv::run_once(rt); }
+    let before = COMPLETION_GENERATION.load(Ordering::Acquire);
+    crate::prims::uv::poll_nowait(rt)?;
+    if !rt.tasks.sched.runnable.is_empty() || process_shared_completions(rt, true)? { return Ok(true); }
+    let (waiting, changed) = &*COMPLETION_WAIT;
+    let guard = waiting.lock().unwrap();
+    if COMPLETION_GENERATION.load(Ordering::Acquire) == before {
+        drop(changed.wait_timeout(guard, std::time::Duration::from_millis(10)).unwrap());
+    }
+    Ok(true)
 }
 
 /// The tasks still running or queued when a program's `main` returns, run to their end, as stock's task manager
@@ -397,7 +412,7 @@ pub fn finish<H: Host>(rt: &mut Rt<H>) -> R<()> {
         s.queue(cur, false);
         if let Some(next) = s.next() {
             switch_to(rt, next);
-        } else if !run_ready(rt)? && !crate::prims::uv::run_once(rt)? {
+        } else if !run_ready(rt)? && !wait_for_event(rt)? {
             return Ok(());
         }
     }
@@ -1076,6 +1091,57 @@ mod tests {
         fn ext_tag(_: &mut Rt<Self>, _: Ref<'_>) -> R<usize> { unreachable!() }
         fn ext_proj<'a>(_: &mut Rt<Self>, _: Ref<'a>, _: usize) -> R<Ref<'a>> { unreachable!() }
         fn ext_sproj(_: &mut Rt<Self>, _: Ref<'_>, _: usize, _: usize) -> R<u64> { unreachable!() }
+    }
+
+    #[test]
+    fn native_callbacks_follow_the_suspended_fiber() {
+        static PARENT: usize = 7;
+        static CHILD: usize = 9;
+        let mut rt = Rt::new(NoHost);
+        rt.native = Some(crate::native::State::new::<NoHost>());
+        let native = rt.native.as_ref().unwrap().ctx.clone();
+        let pointer = std::ptr::from_mut(&mut rt).cast();
+        native.rt.set(pointer);
+        native.cell_context.set(&PARENT);
+        let task = pending_task(&mut rt, Obj::scalar(0));
+        let child = task.clone();
+        spawn(&mut rt, task.clone(), HostState::default(), move |rt| {
+            let native = rt.native.as_ref().unwrap().ctx.clone();
+            assert!(native.rt.get().is_null());
+            native.rt.set(pointer);
+            native.cell_context.set(&CHILD);
+            let me = current(rt);
+            rt.tasks.sched.queue(me, false);
+            let parent = rt.tasks.sched.next().unwrap();
+            switch_to(rt, parent);
+            assert_eq!(native.rt.get(), pointer);
+            assert_eq!(native.cell_context.get(), std::ptr::from_ref(&CHILD));
+            complete(rt, child.borrow(), Obj::scalar(1))
+        });
+        assert_eq!(native.cell_context.get(), std::ptr::from_ref(&PARENT));
+        native.rt.set(std::ptr::null_mut());
+        finish(&mut rt).unwrap();
+        assert!(native.rt.get().is_null());
+        assert_eq!(task.borrow().task_result().unwrap().unbox(), 1);
+    }
+
+    #[test]
+    fn a_ready_queue_drain_can_wake_a_suspended_fiber() {
+        let mut rt = Rt::new(NoHost);
+        let mut other = Rt::new(NoHost);
+        let source = pending_task(&mut other, Obj::scalar(0));
+        let task = pending_task(&mut rt, Obj::scalar(0));
+        let child = task.clone();
+        let input = source.clone();
+        spawn(&mut rt, task.clone(), HostState::default(), move |rt| {
+            let result = task_value(rt, input)?;
+            complete(rt, child.borrow(), result)
+        });
+        complete(&mut other, source.borrow(), Obj::scalar(42)).unwrap();
+        assert!(!run_ready(&mut rt).unwrap());
+        assert!(wait_for_event(&mut rt).unwrap());
+        finish(&mut rt).unwrap();
+        assert_eq!(task.borrow().task_result().unwrap().unbox(), 42);
     }
 
     /// A lane forked from the zygote waits on a task of a runtime whose thread the fork did not copy; a runtime that
