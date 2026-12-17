@@ -575,7 +575,12 @@ fn run_pool_job(
         let aux_restore_before = e.aux_restore.len();
 
         let out = inherited.with(|| {
-            e.in_task_log(|me| {
+            // The file driver owns the command on the submitting thread.
+            // Here its proof still runs in a snapshot task, including its
+            // isolated streams, trace log and any nested snapshot tasks.
+            let tasks = e.task_logs.len();
+            e.commands_running += 1;
+            let result = e.in_task_log(|me| {
                 me.elaborate_decl_body(body).and_then(|proof| {
                     me.commit_async_decl_body(proof, commit)
                 }).or_else(|ex| {
@@ -584,7 +589,10 @@ fn run_pool_job(
                     me.log_command_exception(ex)?;
                     Err(Ex::abort())
                 })
-            })
+            });
+            e.commands_running -= 1;
+            e.report_task_logs(tasks)?;
+            result
         });
 
         // A recursive proof also uses temporary function declarations in
@@ -805,7 +813,8 @@ fn run_lint_job(
             }
         }
         let mut errors = Vec::new();
-        let linted = inherited.with(|| e.lean_meta_run_preconverted_linters(&stx, trees));
+        e.start_output(e.command_pos);
+        let linted = inherited.with(|| e.with_command_aux_names(|me| me.lean_meta_run_preconverted_linters(&stx, trees)));
         lean_meta::finish_worker_tasks(e).map_err(Ex::error)?;
         match linted {
             Ok(()) => {
@@ -829,6 +838,9 @@ fn run_lint_job(
 }
 
 fn clear_branch_state(e: &mut Elab<NativeMeta>) {
+    e.replace_ref(Syntax::missing());
+    e.suppress_elab_errors = false;
+    e.term_reader = Default::default();
     e.realized_by.clear();
     e.realized_consts.clear();
     e.realizations_enabled.clear();

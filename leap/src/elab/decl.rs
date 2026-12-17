@@ -84,9 +84,9 @@ pub struct Elaborated {
 #[derive(Clone)]
 pub(super) struct DeclBodyInputs {
     kind: DeclKind,
-    decl: Syntax,
+    pub(super) decl: Syntax,
     pub(super) val: Syntax,
-    decl_id: Syntax,
+    pub(super) decl_id: Syntax,
     decl_name: Name,
     unsafe_: bool,
     header: Expr,

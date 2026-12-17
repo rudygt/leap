@@ -901,3 +901,39 @@ theorem poolLoop_nonneg (n acc : Nat) : 0 ≤ funIndFixtureLoop n acc := by
     ]);
     check_pool_output(&project, "CompPoly");
 }
+
+/// A proof's snapshot task collects stdout and stderr together and reports
+/// them after the messages logged by the tactic, at the command reference.
+#[test]
+fn proof_pool_preserves_the_snapshot_output_and_macro_context() {
+    let mut source = proof_pool_module("public meta import Lean.Elab.Tactic.BuiltinTactic");
+    source.push_str(r#"
+open Lean Elab Tactic
+
+elab "pool_write" : tactic => do
+  IO.print "first"
+  dbg_trace " second"
+  logInfo "logged"
+
+theorem poolWrite : True := by pool_write; trivial
+
+macro (name := poolWrapped) "pool_wrapped " n:ident t:term : command =>
+  `(theorem $n : True := $t)
+elab "pool_stack" : tactic => do
+  let stack := (← readThe Term.Context).macroStack
+  unless stack.any (fun e => e.before.getKind == ``poolWrapped) do
+    throwError "missing command macro"
+
+pool_wrapped poolNested (by pool_stack; trivial)
+theorem poolAfter : True := by pool_write; trivial
+"#);
+    let project = check_project(&[("CompPoly", &source)]);
+    let out = project.0.join("out");
+    let row = rows(&out).into_iter().find(|r| r["module"] == "CompPoly").unwrap();
+    assert_eq!(row["workerProofs"], 63, "{row}");
+    let messages = std::fs::read_to_string(out.join("CompPoly.messages")).unwrap();
+    assert_eq!(messages, concat!(
+        "76:31-76:41: info: logged\n76:0: info: first second\n\n",
+        "86:31-86:41: info: logged\n86:0: info: first second\n\n",
+    ));
+}

@@ -21,15 +21,13 @@ use std::sync::{Arc, Mutex};
 struct BranchCommitInputs {
     terms: BranchTerms,
     lparam_count: usize,
-    decl: BranchSyntax,
-    decl_id: BranchSyntax,
     fun_local: Option<u32>,
     fun_lctx: crate::meta::Ctx,
     info_enabled: bool,
 }
 
 impl BranchCommitInputs {
-    fn capture(commit: &AsyncProofCommit, m: &NativeMeta, source: &std::sync::Arc<str>) -> Self {
+    fn capture(commit: &AsyncProofCommit, m: &NativeMeta) -> Self {
         let mut names = commit.lparams.clone();
         let lparam_count = names.len();
         names.push(commit.decl_name);
@@ -37,15 +35,13 @@ impl BranchCommitInputs {
         Self {
             terms: BranchTerms::capture(&m.st, &roots),
             lparam_count,
-            decl: BranchSyntax::capture(&commit.decl, &m.st, source),
-            decl_id: BranchSyntax::capture(&commit.decl_id, &m.st, source),
             fun_local: commit.fun_local,
             fun_lctx: commit.fun_lctx,
             info_enabled: commit.info_enabled,
         }
     }
 
-    fn replay(self, m: &mut NativeMeta) -> AsyncProofCommit {
+    fn replay(self, m: &mut NativeMeta, body: &DeclBodyInputs) -> AsyncProofCommit {
         let roots = self.terms.replay(&mut m.st);
         let lparams = roots.names[..self.lparam_count].to_vec();
         let decl_name = roots.names[self.lparam_count];
@@ -54,8 +50,8 @@ impl BranchCommitInputs {
             lparams,
             ty,
             decl_name,
-            decl: self.decl.replay(&mut m.st),
-            decl_id: self.decl_id.replay(&mut m.st),
+            decl: body.decl.clone(),
+            decl_id: body.decl_id.clone(),
             fun_local: self.fun_local,
             fun_lctx: self.fun_lctx,
             info_enabled: self.info_enabled,
@@ -105,6 +101,9 @@ pub(super) struct BranchProofSignature {
     options: BranchScopeOptions,
     body: BranchBodyInputs,
     commit: BranchCommitInputs,
+    reference: BranchSyntax,
+    expansions: Vec<(BranchSyntax, BranchSyntax)>,
+    suppress_elab_errors: bool,
     decl_terms: BranchTerms,
     scope_level_count: usize,
     level_count: usize,
@@ -202,7 +201,9 @@ impl BranchProofSignature {
         extra_exprs.extend(e.section_fvars.iter().map(|&(_, ex)| ex));
         extra_exprs.extend(e.expr_stx.iter().copied());
         let body_pkt = BranchBodyInputs::capture_pruned(body, &e.m, &e.file_text, &extra_ctxs, &extra_fvars, &extra_exprs);
-        let commit_pkt = BranchCommitInputs::capture(commit, &e.m, &e.file_text);
+        let commit_pkt = BranchCommitInputs::capture(commit, &e.m);
+        let syntax = |s| BranchSyntax::capture(s, &e.m.st, &e.file_text);
+        let expansions = e.term_reader.expansions.iter().map(|(a, b)| (syntax(a), syntax(b))).collect();
         let mut names = vec![e.decl_name, e.decl_short];
         let scope_level_count = e.scope_level_names.len();
         names.extend(e.scope_level_names.iter().copied());
@@ -232,6 +233,9 @@ impl BranchProofSignature {
             options,
             body: body_pkt,
             commit: commit_pkt,
+            reference: syntax(e.get_ref()),
+            expansions,
+            suppress_elab_errors: e.suppress_elab_errors,
             decl_terms,
             scope_level_count,
             level_count,
@@ -276,7 +280,12 @@ impl BranchProofSignature {
         e.scope.sync(&mut e.m);
         e.m.clear_branch_arena();
         let body = self.body.replay(&mut e.m);
-        let commit = self.commit.replay(&mut e.m);
+        let commit = self.commit.replay(&mut e.m, &body);
+        let reference = self.reference.replay(&mut e.m.st);
+        e.replace_ref(reference);
+        e.suppress_elab_errors = self.suppress_elab_errors;
+        e.term_reader.expansions = self.expansions.into_iter()
+            .map(|(a, b)| (a.replay(&mut e.m.st), b.replay(&mut e.m.st))).collect();
         let roots = self.decl_terms.replay(&mut e.m.st);
         let mut ni = roots.names.into_iter();
         let mut ei = roots.exprs.into_iter();
