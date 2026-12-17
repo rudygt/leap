@@ -182,7 +182,13 @@ impl ProofPool {
                     let large_scratch = elab.m.st.ex.local_len() >= (1 << 15);
                     elab.reset();
                     crate::elab::lean_meta::trim_worker_caches(&mut elab);
-                    let released_objects = lean_rt::obj::reclaim_unused_small_objects_now() != 0;
+                    // A busy worker reuses the same scratch for consecutive proofs.
+                    // Scan at growth boundaries, and trim fully before going idle.
+                    let released_objects = if lock.lock().expect("proof pool lock").jobs.is_empty() {
+                        lean_rt::obj::reclaim_unused_small_objects_now()
+                    } else {
+                        lean_rt::obj::release_unused_small_objects()
+                    } != 0;
                     if large_scratch {
                         elab.m.st.ex.release_unused_pages();
                     }
