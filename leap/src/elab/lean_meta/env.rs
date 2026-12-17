@@ -6849,7 +6849,6 @@ fn kernel_check_in<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, lctx: Ref<'_, lean:
         let e = super::handles::to_expr(&mut rt.host, term)?;
         // The term's free variable names, as the local context's declarations (`boundary::in_context`).
         let e = super::boundary::in_context(rt, e);
-        let xs = rt.elab().m.ctx_fvars(ctx);
         let mut roots = vec![e];
         let mut seen = rustc_hash::FxHashSet::default();
         while let Some(x) = roots.pop() {
@@ -6862,7 +6861,8 @@ fn kernel_check_in<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, lctx: Ref<'_, lean:
                 E::Lam(_, _, t, b) | E::Pi(_, _, t, b) => roots.extend([t, b]),
                 E::Let(_, t, v, b, _) => roots.extend([t, v, b]),
                 E::Proj(_, _, x) | E::MData(_, x) => roots.push(x),
-                E::FVar(i) if xs.contains(&i) => {
+                E::FVar(i) => {
+                    let Some(i) = rt.elab().m.local_fvar(ctx, i) else { continue };
                     let d = rt.elab().m.fdecl(i).clone();
                     roots.push(d.ty);
                     roots.extend(d.val);
