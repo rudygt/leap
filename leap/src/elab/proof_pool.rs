@@ -59,6 +59,7 @@ struct PendingProof {
     decl_name: Name,
     ty: Expr,
     private_proof: bool,
+    check_limit: crate::kernel::worker::CheckLimit,
     cmd_id: usize,
     receiver: Receiver<Result<ProofCommitPacket, String>>,
     fallback_info_rx: Option<Receiver<Result<Option<BranchInfoTrees>, String>>>,
@@ -380,6 +381,7 @@ pub(super) fn try_dispatch_eligible_body(
         decl_name,
         ty: commit.ty,
         private_proof,
+        check_limit: crate::kernel::worker::Limits::from_options(e.m.opts()).check_limit(),
         cmd_id,
         receiver: proof_rx,
         fallback_info_rx: Some(info_rx),
@@ -838,7 +840,11 @@ pub(crate) fn drain_pending_proofs(
     })();
     e.proof_pool = Some(session);
     res?;
-    if !e.compile_queue.is_empty() || !e.inline_marks.is_empty() || !e.implemented_by.is_empty() {
+    // A kernel query can drain proofs inside a live tactic frame. Running a
+    // compilation command there would replace its metavariable context and
+    // consume the enclosing declaration's own compile queue. Only the file
+    // driver, at a command boundary, owns that queue.
+    if driver_consts.is_some() && (!e.compile_queue.is_empty() || !e.inline_marks.is_empty() || !e.implemented_by.is_empty()) {
         e.lean_meta_compile().map_err(|ex| format!("{ex:?}"))?;
     }
     Ok(errors)
@@ -921,7 +927,7 @@ fn commit_one_proof(
             let real_value = crate::env::strip_unexported_mdata(&mut e.m.st, raw_value);
             let real_value = e.m.st.persist(real_value).expect("the persistent segment is full");
 
-            let default_limit = crate::kernel::worker::Limits::from_options(e.m.opts()).check_limit();
+            let default_limit = pending.check_limit;
 
             // Collect ALL before-theorem dependencies (realized constants + aux_decls[..worker_aux_before])
             // and sort them topologically via `Writer::transport_ordered` so dependencies such as

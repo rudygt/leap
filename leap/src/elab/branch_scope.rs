@@ -101,6 +101,7 @@ pub(super) struct BranchNativeScope {
     terms: BranchTerms,
     /// Registration prefixes that the native scope events index into.
     registrations: (usize, usize, usize),
+    native_options: crate::meta::Opts,
     ns: u32,
     opens: Vec<BranchOpenDecl>,
     univs: Vec<u32>,
@@ -382,6 +383,7 @@ impl BranchNativeScope {
         Ok(Self {
             terms: BranchTerms::capture(st, &roots),
             registrations,
+            native_options: m.opts,
             ns,
             opens,
             univs,
@@ -428,6 +430,9 @@ impl BranchNativeScope {
         options: super::lean_meta::ScopeOptions,
         exact: bool,
     ) -> Scope {
+        // The worker resets between jobs before the new command scope is installed.
+        // Its native options must match the captured Lean reader for this command.
+        m.opts = self.native_options;
         let actual = (
             m.registered_instances_len(),
             m.info.unification_hints.entries.len(),
@@ -696,13 +701,15 @@ mod tests {
             },
             crate::record::MODULE_LAYER,
         );
-        let source_meta = crate::meta::Meta::new(source, crate::env::Env::new(Vec::new()), crate::info::Info::default());
+        let mut source_meta = crate::meta::Meta::new(source, crate::env::Env::new(Vec::new()), crate::info::Info::default());
+        source_meta.opts.simprocs = false;
         let packet =
             BranchNativeScope::capture(&scope, &source_meta, &std::sync::Arc::from("")).unwrap();
         let mut worker = Store::empty();
         worker.names.of("unrelated");
         let mut worker_meta = crate::meta::Meta::new(worker, crate::env::Env::new(Vec::new()), crate::info::Info::default());
         let replayed = packet.replay(&mut worker_meta, Default::default());
+        assert!(!worker_meta.opts.simprocs);
         assert_eq!(worker_meta.st.names.display(replayed.ns), "Proof.Scope");
         assert_eq!(worker_meta.st.names.display(replayed.univs[0]), "u");
         assert_eq!(worker_meta.st.names.display(replayed.vars[0].name), "x");
