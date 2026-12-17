@@ -466,6 +466,27 @@ impl BranchConsts {
     }
 }
 
+/// The entire clique shares its unfolding equation and fixed parameter permutation.
+struct BranchPartialFixpoint {
+    decl_names: Vec<u32>,
+    non_rec: u32,
+    perms: super::predef::fixed_params::FixedParamPerms,
+    types: Vec<super::predef::partial_fixpoint::FixpointType>,
+    fun_types: Vec<u32>,
+    values: Vec<u32>,
+    lparams: Vec<u32>,
+    fix_eq: Option<u32>,
+}
+
+/// Replay an environment extension whose roots outlive the next declaration reset.
+fn permanent_roots(terms: &BranchTerms, st: &mut Store) -> TermRoots {
+    let mut roots = terms.replay_ref(st);
+    for expr in &mut roots.exprs {
+        *expr = st.persist(*expr).expect("the persistent segment is full");
+    }
+    roots
+}
+
 /// Strictly monotonic permanent module additions between two checkpoints.
 pub(super) struct BranchModuleStep {
     adoptions: Vec<(usize, Exported)>,
@@ -480,6 +501,7 @@ pub(super) struct BranchModuleStep {
     eqn_terms: BranchTerms,
     wf_eqns: Vec<BranchWfEqn>,
     structural_eqns: Vec<BranchStructuralEqn>,
+    partial_eqns: Vec<BranchPartialFixpoint>,
 }
 
 impl BranchModuleStep {
@@ -634,6 +656,23 @@ impl BranchModuleStep {
                 }
             }
         }
+        let mut partial_eqns = Vec::new();
+        for c in &consts {
+            if let Some(info) = e.pf_eqn_infos.get(&c.name)
+                && info.decl_names.first() == Some(&c.name)
+            {
+                partial_eqns.push(BranchPartialFixpoint {
+                    decl_names: info.decl_names.iter().copied().map(&mut add_name).collect(),
+                    non_rec: add_name(info.non_rec),
+                    perms: info.perms.clone(),
+                    types: info.types.clone(),
+                    fun_types: info.fun_types.iter().copied().map(&mut add_expr).collect(),
+                    values: info.values.iter().copied().map(&mut add_expr).collect(),
+                    lparams: info.lparams.iter().copied().map(&mut add_name).collect(),
+                    fix_eq: info.fix_eq.map(&mut add_name),
+                });
+            }
+        }
         let eqn_terms = BranchTerms::capture(&m.st, &eqn_roots);
         let update = BranchModuleWatermarkUpdate {
             adoption_version: modules.adoption_version(),
@@ -664,6 +703,7 @@ impl BranchModuleStep {
             eqn_terms,
             wf_eqns,
             structural_eqns,
+            partial_eqns,
         }, update))
     }
 
@@ -684,8 +724,8 @@ impl BranchModuleStep {
                 e.m.add_const(c, export);
             }
         }
-        if !self.wf_eqns.is_empty() || !self.structural_eqns.is_empty() {
-            let eq = self.eqn_terms.replay_ref(&mut e.m.st);
+        if !self.wf_eqns.is_empty() || !self.structural_eqns.is_empty() || !self.partial_eqns.is_empty() {
+            let eq = permanent_roots(&self.eqn_terms, &mut e.m.st);
             let nm = |i: u32| eq.names[i as usize];
             let ex = |i: u32| eq.exprs[i as usize];
             if !self.wf_eqns.is_empty() {
@@ -720,6 +760,21 @@ impl BranchModuleStep {
                     });
                 }
             }
+            for pf in &self.partial_eqns {
+                let info = std::rc::Rc::new(super::predef::partial_fixpoint::EqnInfo {
+                    decl_names: pf.decl_names.iter().copied().map(nm).collect(),
+                    non_rec: nm(pf.non_rec),
+                    perms: pf.perms.clone(),
+                    types: pf.types.clone(),
+                    fun_types: pf.fun_types.iter().copied().map(ex).collect(),
+                    values: pf.values.iter().copied().map(ex).collect(),
+                    lparams: pf.lparams.iter().copied().map(nm).collect(),
+                    fix_eq: pf.fix_eq.map(nm),
+                });
+                for &name in &info.decl_names {
+                    e.pf_eqn_infos.insert(name, info.clone());
+                }
+            }
         }
         for value in &self.records {
             let record = Record::from_value(&mut e.m.st.names, value)?;
@@ -732,7 +787,7 @@ impl BranchModuleStep {
         }
         if !self.matcher_kinds.is_empty() || !self.aux_flags.is_empty() || self.eqn_owners > 0 {
             use super::matcher::ModuleMatcherKind;
-            let roots = self.native_terms.replay_ref(&mut e.m.st);
+            let roots = permanent_roots(&self.native_terms, &mut e.m.st);
             let mut names = roots.names.into_iter();
             let mut keys = roots.exprs.into_iter();
             for kind in &self.matcher_kinds {
