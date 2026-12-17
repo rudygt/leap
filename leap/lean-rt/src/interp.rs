@@ -1109,6 +1109,10 @@ pub trait Host: Sized {
     /// taken from it, which may since have been freed (a scalar when there is neither). A host reads `previous` only
     /// once it has certified it itself: its address alone vouches for nothing.
     fn retain_cell_value(_: &mut Rt<Self>, value: Ref<'_>, _previous: usize) -> R<Obj> { Ok(value.to_owned()) }
+    /// A value about to enter a cell another runtime can read.
+    fn retain_shared_value(rt: &mut Rt<Self>, value: Ref<'_>, previous: usize) -> R<Obj> {
+        Self::retain_cell_value(rt, value, previous)
+    }
     /// Whether an already-persistent global constant is pure-immutable (no Promise, unstable Task, or host version handle).
     fn check_global_constant(_: &mut Rt<Self>, _value: Ref<'_>) -> bool { true }
     fn ext_tag(rt: &mut Rt<Self>, o: Ref<'_>) -> R<usize>;

@@ -79,7 +79,7 @@ pub(super) mod compiler;
 mod epochs;
 pub(super) mod lifetimes;
 mod maps;
-pub(super) use realize::{K_MODULES, cell_context, check_global_constant, owned as retain_value, published as publish_value, retain_cell_value};
+pub(super) use realize::{K_MODULES, cell_context, check_global_constant, owned as retain_value, published as publish_value, retain_cell_value, retain_shared_value};
 
 pub(super) use async_consts::{K_ASYNC_CONSTS, view_field as async_consts_field};
 
