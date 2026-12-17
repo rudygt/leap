@@ -525,7 +525,9 @@ fn run_pool_job(
                 me.elaborate_decl_body(body).and_then(|proof| {
                     me.commit_async_decl_body(proof, commit)
                 }).or_else(|ex| {
-                    me.log_exception(ex)?;
+                    // The worker ends the command's async body here. A
+                    // resource limit is reported in this body's task log.
+                    me.log_command_exception(ex)?;
                     Err(Ex::abort())
                 })
             })
@@ -657,7 +659,7 @@ fn run_pool_job(
                 el.aux_before -= header_len;
                 Ok(BranchTheorem::capture(el, &e.m.st))
             }
-            Err(ex) => Err(format!("{ex:?}")),
+            Err(ex) => Err(e.failure_text(ex)),
         };
 
         // A task reachable from a shared reference must finish before this
@@ -744,7 +746,7 @@ fn run_lint_job(
                 errors = e.command_logged_errors();
             }
             Err(ex) => {
-                errors.push(format!("{ex:?}"));
+                errors.push(e.failure_text(ex));
             }
         }
         let messages = e.take_module_messages();
@@ -757,7 +759,7 @@ fn run_lint_job(
     e.module_records.truncate(perm_records_len);
     e.eqn_thm_owner = saved_eqn_owner;
     clear_branch_state(e);
-    res.map_err(|ex| format!("{ex:?}"))
+    res.map_err(|ex| e.failure_text(ex))
 }
 
 fn clear_branch_state(e: &mut Elab<NativeMeta>) {
@@ -861,7 +863,7 @@ pub(crate) fn drain_pending_proofs(
     // consume the enclosing declaration's own compile queue. Only the file
     // driver, at a command boundary, owns that queue.
     if driver_consts.is_some() && (!e.compile_queue.is_empty() || !e.inline_marks.is_empty() || !e.implemented_by.is_empty()) {
-        e.lean_meta_compile().map_err(|ex| format!("{ex:?}"))?;
+        e.lean_meta_compile().map_err(|ex| e.failure_text(ex))?;
     }
     Ok(errors)
 }
@@ -927,6 +929,7 @@ fn commit_one_proof(
             e.module_messages.push(msg);
         }
     }
+    let reported = !packet.rendered_errors.is_empty();
     errors.extend(packet.rendered_errors);
 
     match packet.result {
@@ -1058,7 +1061,7 @@ fn commit_one_proof(
                     && (e.m.adopt_const(&st.c, st.export) || e.m.adopt_stand_in_realization(&st.c, st.export));
                 if !adopted {
                     let kp_len_before = e.m.kernel_pending.len();
-                    e.install_const_with_limit(st.c, st.export, st.limit).map_err(|ex| format!("{ex:?}"))?;
+                    e.install_const_with_limit(st.c, st.export, st.limit).map_err(|ex| e.failure_text(ex))?;
                     if e.m.kernel_pending.len() > kp_len_before && e.m.kernel_pending.last() == Some(&cname) {
                         e.m.kernel_pending.pop();
                     }
@@ -1091,7 +1094,7 @@ fn commit_one_proof(
                     && (e.m.adopt_const(&st.c, st.export) || e.m.adopt_stand_in_realization(&st.c, st.export));
                 if !adopted {
                     let kp_len_before = e.m.kernel_pending.len();
-                    e.install_const_with_limit(st.c, st.export, st.limit).map_err(|ex| format!("{ex:?}"))?;
+                    e.install_const_with_limit(st.c, st.export, st.limit).map_err(|ex| e.failure_text(ex))?;
                     if e.m.kernel_pending.len() > kp_len_before && e.m.kernel_pending.last() == Some(&cname) {
                         e.m.kernel_pending.pop();
                     }
@@ -1176,7 +1179,7 @@ fn commit_one_proof(
             // bypassing the command's ordinary add_no_index_records pass.
             for c in before_consts.iter().chain(&after_consts) {
                 if matches!(c.kind, crate::env::Kind::Thm { .. }) && crate::meta::discr::contains_noindex(&e.m.st, c.ty) {
-                    let records = e.no_index_records(c.name).map_err(|ex| format!("{ex:?}"))?;
+                    let records = e.no_index_records(c.name).map_err(|ex| e.failure_text(ex))?;
                     e.module_records.extend(records);
                 }
             }
@@ -1246,13 +1249,14 @@ fn commit_one_proof(
             }
         }
         Err(err_msg) => {
-            if errors.is_empty() {
+            if !reported {
                 errors.push(err_msg.clone());
                 if let Some(b) = buckets.get_mut(cmd_id) {
                     b.errors.push(err_msg);
                 }
             }
-            if let Ok(sorry) = e.mk_sorry(pending.ty, false) {
+            {
+                let sorry = e.mk_sorry(pending.ty, false).map_err(|ex| e.failure_text(ex))?;
                 let sorry = e.m.st.persist(sorry).expect("the persistent segment is full");
                 e.m.env.set_thm_value(decl_name, sorry);
                 if let Some(updated) = e.m.env_get(decl_name).cloned() {

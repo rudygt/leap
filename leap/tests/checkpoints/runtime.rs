@@ -798,3 +798,26 @@ initialize addModuleLinter poolModuleLinter
 fn native_evaluation_can_retry_after_state_restore() {
     check_project(&[("Aeneas", include_str!("../fixtures/retry_native_evaluation.lean"))]);
 }
+
+/// A limit belongs to the failing proof, even when the same worker
+/// immediately goes on to prove the remaining declarations.
+#[test]
+fn proof_pool_reports_a_runtime_limit_once() {
+    let mut source = proof_pool_module("public meta import Lean.Elab.Tactic.BuiltinTactic");
+    source.push_str("\nopen Lean\ntheorem poolLimit : True := by trivial\n");
+    for i in 0..8 {
+        source.push_str(&format!("theorem afterLimit{i} : True := by trivial\n"));
+    }
+    let project = fixture(&[("CompPoly", &source)]);
+    let failing = source.replace("poolLimit : True := by trivial", "poolLimit : True := by run_tac (throwMaxRecDepthAt (← getRef) : Elab.Tactic.TacticM Unit)");
+    std::fs::write(project.0.join("CompPoly.lean"), failing).unwrap();
+    let out = project.0.join("out");
+    let result = build(&project, &out, "CompPoly", &[]);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    let row = rows(&out).into_iter().find(|r| r["module"] == "CompPoly").unwrap_or_else(|| panic!("{stderr}"));
+    assert_eq!(row["status"], "failed", "{row}\n{stderr}");
+    assert!(row["workerProofs"].as_u64().unwrap_or_default() >= 69, "{row}");
+    assert_eq!(row["runtimeSwallowed"], 0, "{row}");
+    let reason = row["reason"].as_str().unwrap();
+    assert_eq!(reason.matches("maximum recursion depth has been reached").count(), 1, "{row}");
+}
