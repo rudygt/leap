@@ -35327,7 +35327,7 @@ private theorem expr_cast_roundtrip {ζ : Sigs} {ℓ a b : Nat} (h : a = b) (e :
 private theorem piPeel_sound_cons_reassemble
     {ck : check.Checker} {G : Ghost} {Δ : Layered.Nbe.Ctx} {L : LogicalWorld}
     {S : U32 → Bool}
-    {e eEnd ty0 : U32} {q : U32 × RawTerm} {qs : List (U32 × RawTerm)}
+    {eEnd ty0 : U32} {q : U32 × RawTerm} {qs : List (U32 × RawTerm)}
     {n : Nat} {Γ : Metalean.Ctx L.ζ L.ps.length 0 n}
     {ρ : VarMap L.ζ L.ps.length n} {φ : U32 → Option (Var n)}
     {e' A A_slot : Expr L.ζ L.ps.length n} {B : Expr L.ζ L.ps.length (n + 1)}
@@ -39211,6 +39211,20 @@ private theorem block_gen_minor_walk {out : parse.Input} {ps unary binary recUni
           (∀ q ∈ p.1.2.2.2, ∀ cn, ConstIn cn q.2 → ∃ idx rsh n rb, shsRem[idx]? = some (some (rsh, n)) ∧ PeelRaw rsh (pqs.length + (k + idx)) rb ∧ ConstIn cn rb) ∧
           (∀ rt ∈ p.1.2.2.1, ∀ cn, ConstIn cn rt → ∃ idx rsh n rb, shsRem[idx]? = some (some (rsh, n)) ∧ PeelRaw rsh (pqs.length + (k + idx)) rb ∧ ConstIn cn rb))
           ihs w := by
+  change ∀ {k : Nat}, k ≤ fqsAll.length →
+    oqs = pqs ++ fqsAll.take k →
+    fqsRem = fqsAll.drop k →
+    List.Forall₂ (ShapeDen out.t.scope) (shape.val.drop k) shsRem →
+    ((pqs ++ fqsAll ++ recOpened w).map (·.1.val)).Nodup →
+    ∃ ihs : List (GenIHT (memberCountT b reg) fqsAll.length),
+      ihs.map (fun ih => ih.field.val) = (List.range' k (fqsAll.length - k)).filter (fun g =>
+        match (List.ofFn (trees.exits j c))[g]? with | some (.recursive _ _) => true | _ => false) ∧
+      ihs.flatMap (fun ih => ih.args.map Prod.fst ++ [ih.ihId]) = (recOpened w).map (·.1.val) ∧
+      (∀ ih ∈ ihs, MinorWalkIHProp (out := out) (ps := ps) (priv := priv) (P := P) (L := L)
+        (pqs := pqs) (fqsAll := fqsAll) (j := j) (c := c) hFqsLen ih) ∧
+      List.Forall₂ (MinorWalkRel (out := out) (recUniverses := recUniverses) (priv := priv) (resolve := resolve)
+        (b := b) (reg := reg) (L := L) (self := self) (pqs := pqs) (mqs := mqs) (fqsAll := fqsAll)
+        (preRaw := preRaw) (preGen := preGen) k shsRem) ihs w
   induction hw with
   | nil =>
     intro k _ _ hfqsRem _ _
@@ -43520,7 +43534,7 @@ private theorem block_gen_ctor_prop_at {cur out : parse.Input} {ck' : check.Chec
     fun preGen' hFst hBind => hGC17 preGen' (by rw [hFst]; simp only [preGen0, List.map_map]; rfl) hBind _ _ _ rfl,
     hGC18, hGC19, hGC20⟩
 
-private theorem block_gen_input_nodup {out : parse.Input} {b : BlockDecl} {reg : Registry}
+private theorem block_gen_input_nodup {cur out : parse.Input} {b : BlockDecl} {reg : Registry}
     {roots : BlockExpandedRoots b reg} {inds : Slice inductive.Ind} {ctors : Slice inductive.Ctor}
     {shapes : alloc.vec.Vec (alloc.vec.Vec (Option (U32 × Usize)))}
     {ps unary binary recUniverses : List Model.Name}
