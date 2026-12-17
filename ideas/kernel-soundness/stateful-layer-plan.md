@@ -205,18 +205,17 @@ The end statement is `kernel_sound` in [kernel-end-statement-leap.md](kernel-end
 
 ## 4. State per milestone
 
-Both exported soundness theorems (`kernel_sound` and `kernel_sound_dag`) reach the same four admitted (unfinished) proofs in [M3](stateful-layer-m3-inductive.md#open-proofs-behind-the-checked-block), all in `L/Stateful/Inductive.lean`. Paths in this section are relative to `kernel/verification/refinement/`, with `L/` standing for `layered/Layered/`.
+Both exported soundness theorems (`kernel_sound` and `kernel_sound_dag`) reach the same three admitted (unfinished) proofs in [M3](stateful-layer-m3-inductive.md#open-proofs-behind-the-checked-block), all in `L/Stateful/Inductive.lean`. Paths in this section are relative to `kernel/verification/refinement/`, with `L/` standing for `layered/Layered/`.
 
 The table groups the remaining work by proof argument. The numbers identify the same tasks across landings. Dependencies describe the facts needed to finish each row. Proofs can proceed against the [stage statements](stateful-layer-m3-inductive.md#22-stage-by-stage) before their suppliers land.
 
 | Milestone | Owner | Work | Depends on |
 |---|---|---|---|
-| 5. Check elimination | Evaluator | Prove `block_stage_elimination`, including the elimination flags and allowed result universe. Reuse the expanded world. | `block_stage_ctors` |
-| 7. Justify generated recursors | HostRef | Apply `block_stage_generate_phys` in `block_stage_generate`. Match generated types and rules to the package and supply the evidence at each host. | `former_evidence`, `block_stage_ctors` and 5 |
+| 7. Justify generated recursors | HostRef | Apply `block_stage_generate_phys` in `block_stage_generate`. Match generated types and rules to the package and supply the evidence at each host. | `former_evidence` and `block_stage_ctors_elimination` |
 | 10. Identify nested containers | Transfer lead | Prove `block_discovery_guarded` under `BlockSeedRefs`. Relate replacement to the catalogue, queue, group starts and constructor slots on the same registry. | Entry invariant, front checks and a fresh kernel extraction with structural equality in level copying |
 | 17. Join the nested routes | Transfer lead | Supply the restored rows to `block_stage_install_restored` and compose the input frames with `generate_nested_reply_frame`. For `block_route_nested` and `block_route_nested_unsafe` combine layout and references, with ordered starts and host evidence on the safe route. Prove closure of the restored types and rule bodies on the unsafe route. | 7, 10, `block_stage_auxiliary`, `block_stage_public` and `generate_nested_accepted_replay` |
 | 21. Finish the library cleanup | 3b | Check the remaining declarations against the block proofs and audit contracts. Remove unused proofs, combine duplicate lemmas and align the session documentation with its callers. | Caller checks on the active proof branches |
-| 23. Audit the release | Wave 1 | Separate the DAG statement, retire the two conditional session claims, check both statements, [replay on stock Lean 4.36](#milestone-and-release-audits) and compare manifests and per-export axioms. Require zero `sorryAx` dependencies across the library. Compare the [reviewed sources](production-applicability.md#1-which-sources-and-calls-the-check-covers) with the release and renew the four verdicts. | Prepare against the pin, finish after 5–21 |
+| 23. Audit the release | Wave 1 | Separate the DAG statement, retire the two conditional session claims, check both statements, [replay on stock Lean 4.36](#milestone-and-release-audits) and compare manifests and per-export axioms. Require zero `sorryAx` dependencies across the library. Compare the [reviewed sources](production-applicability.md#1-which-sources-and-calls-the-check-covers) with the release and renew the four verdicts. | Prepare against the pin, finish after 7–21 |
 
 **What the walks miss.** `scripts/end_walk.lean` reports one admission outside both export proofs (`UNREACHED_SORRIES`). In `L/Stateful/Inductive.lean`, `block_discovery_guarded` supplies the replay that `block_stage_discover` uses when the seed references resolve (Transfer lead, row 10). An admission hides the calls its proof will make. Check the full library as well, since the walk counts only declarations in its direct and indirect imports.
 
