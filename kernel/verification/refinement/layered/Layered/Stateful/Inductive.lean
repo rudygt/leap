@@ -55538,12 +55538,6 @@ private theorem result_ite_eq_ok_false {α : Type} {c : Bool} {a b : Result α} 
     (hc : c = false) (h : (if c = true then a else b) = .ok r) : b = .ok r := by
   cases hc; exact h
 
-private theorem result_dite_prop_ok {α : Type} {P : Prop} [Decidable P] {a b : Result α} {r : α}
-    (h : (if P then a else b) = .ok r) : (P ∧ a = .ok r) ∨ (¬ P ∧ b = .ok r) := by
-  by_cases hp : P
-  · exact Or.inl ⟨hp, by simpa [hp] using h⟩
-  · exact Or.inr ⟨hp, by simpa [hp] using h⟩
-
 private theorem result_bind5_inr_err {α₁ α₂ α₃ α₄ α₅ σ : Type}
     {m₁ : Result α₁} {m₂ : α₁ → Result α₂} {m₃ : α₂ → Result α₃}
     {m₄ : α₃ → Result α₄} {m₅ : α₄ → Result α₅}
@@ -56227,7 +56221,7 @@ private theorem nested_restore_denotes_restoreExprT
                 subst hs3Eq
                 have hs1d := result_ite_eq_ok_true (bne_iff_ne.mpr hauxNe0) hs1; clear hs1
                 obtain ⟨s4, hs4, hs1e⟩ := bind_eq_ok hs1d; clear hs1d
-                rcases result_dite_prop_ok hs1e with ⟨hltNp, hs1f⟩ | ⟨hltNp, hs1f⟩
+                rcases Layered.Terms.ite_ok hs1e with ⟨hltNp, hs1f⟩ | ⟨hltNp, hs1f⟩
                 · clear hs1e
                   obtain ⟨_, -, hs1g⟩ := bind_eq_ok hs1f; clear hs1f
                   obtain ⟨⟨b0, _⟩, -, hs1h⟩ := bind_eq_ok hs1g; clear hs1g
