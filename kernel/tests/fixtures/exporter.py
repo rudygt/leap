@@ -4,7 +4,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-TOOLCHAIN = "leanprover/lean4:v4.35.0"
+PIN = Path(__file__).resolve().parents[2] / "verification/refinement/lean-toolchain"
+TOOLCHAIN = PIN.read_text().strip()
 
 
 def invoke(tool, args, cwd):

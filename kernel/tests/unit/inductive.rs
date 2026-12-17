@@ -5,7 +5,7 @@ mod tests {
     use std::num::NonZeroUsize;
 
     /// Check a fixture of `tests/nested/`, made by its `Nest.lean`, which also
-    /// prints Lean 4.35.0's kernel verdict on each.
+    /// prints the pinned Lean's kernel verdict on each.
     fn check(source: &str) -> Result<()> {
         Input::new(NonZeroUsize::MIN).read(source.as_bytes(), None)
     }
@@ -1602,7 +1602,7 @@ mod group_order_tests {
         input.t.app(c, arg)
     }
 
-    /// The nested-copy cases measured against Lean 4.35.0's kernel (`numNested`): a container specialized at the levels
+    /// The nested-copy cases measured against the pinned Lean's kernel (`numNested`): a container specialized at the levels
     /// of a nested occurrence is copied with stock's level instantiation, so the auxiliaries are stock's.
     #[test]
     fn nested_copies_instantiate_levels_as_stock_does() {

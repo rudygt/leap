@@ -840,7 +840,7 @@ mod tests {
     #[test]
     fn a_thaw_starts_with_the_bases_native_verdicts() {
         let mut input = Input::new(NonZeroUsize::MIN);
-        input.read(crate::fixtures::text!("tests/nat-init-4.35.0").as_bytes(), None).unwrap();
+        input.read(crate::fixtures::text!("tests/nat-init").as_bytes(), None).unwrap();
         let frozen = freeze(input).unwrap_or_else(|(e, _)| panic!("{e}"));
         let thawed = thaw(&frozen, NonZeroUsize::new(2).unwrap());
         let known = frozen.verdicts.0;
@@ -856,7 +856,7 @@ mod tests {
     /// the base checks it once it is declared.
     #[test]
     fn a_freeze_records_no_verdict_for_an_undeclared_spelling() {
-        let text = crate::fixtures::text!("tests/nat-init-4.35.0");
+        let text = crate::fixtures::text!("tests/nat-init");
         let modulo = crate::fixtures::name_id(text, "Nat.mod");
         let cut = text.find(&format!(r#"{{"def":{{"all":[{modulo}],"#)).unwrap();
         let mut input = Input::new(NonZeroUsize::MIN);

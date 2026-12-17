@@ -6,7 +6,7 @@
   con-leche's own expectations from `tests/e2e-expected.txt`. Where con-leche gives no
   verdict (it declines, times out or crashes) we must decline or run out of time or memory too.
   A fixture in `tests/conleche/` stands in for con-leche's of the same name: the same input exported
-  by Lean 4.35, whose Nat definitions the checker's native arithmetic recognizes.
+  by the pinned Lean, whose Nat definitions the checker's native arithmetic recognizes.
 - `catalog/`: langbench-eval's soundness-bug witnesses. Safe False proofs must be rejected; `catalog-acceptances.tsv` identifies accepted inputs whose False claims are unsafe or partial.
 - `official-findings/`: inputs the official kernel wrongly accepts, which must be rejected.
 - `unsafe-inductive/`: reduced unsafe inductive blocks exported from Lean.

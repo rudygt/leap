@@ -21,10 +21,10 @@ mod tests {
         "add", "sub", "mul", "pow", "div", "mod", "gcd", "beq", "ble", "land", "lor", "xor", "shiftLeft", "shiftRight",
     ];
 
-    /// The definitions of the binary `Nat` operations in Lean 4.35's `Init`, with all they reach.
+    /// The definitions of the binary `Nat` operations in the pinned Lean's `Init`, with all they reach.
     fn init() -> Input {
         let mut input = Input::new(NonZeroUsize::MIN);
-        input.read(crate::fixtures::text!("tests/nat-init-4.35.0").as_bytes(), None).unwrap();
+        input.read(crate::fixtures::text!("tests/nat-init").as_bytes(), None).unwrap();
         input
     }
 

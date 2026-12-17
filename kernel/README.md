@@ -4,7 +4,7 @@ A fast Lean 4 kernel in Rust. It type-checks declarations in parallel and checks
 
 The command-line checker reads a [lean4export](https://github.com/leanprover/lean4export) NDJSON stream on standard input and exits 0 to accept, 1 to reject and 2 to decline. Unsafe and partial definition records whose `all` list names several constants form one mutual block, declared like a typed `Declaration::MutualDefinitions`; their records follow each other among the declaration records, in `all` order. Safe definition records sharing an `all` list are separate declarations, as in Lean.
 
-The tests require Python 3.10+ and the stock Lean toolchain installed by `elan toolchain install leanprover/lean4:v4.35.0`. The bundled `leanexport` writes declaration closures for the Lean sources under `tests/`. Python builds malformed records and mutations. Both `cargo test` and the regression oracle generate their inputs under `target/fixtures/`, keyed by the generator and source contents. The PGO build uses the same toolchain to export `Init.Prelude`. An ordinary `cargo build` needs only Rust.
+The tests require Python 3.10+ and the stock Lean toolchain installed by `elan toolchain install "$(cat verification/refinement/lean-toolchain)"`. The bundled `leanexport` writes declaration closures for the Lean sources under `tests/`. Python builds malformed records and mutations. Both `cargo test` and the regression oracle generate their inputs under `target/fixtures/`, keyed by the generator and source contents. The PGO build uses the same toolchain to export `Init.Prelude`. An ordinary `cargo build` needs only Rust.
 
 ```sh
 ./build.sh                                          # profile-guided release build

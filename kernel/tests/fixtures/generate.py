@@ -3,7 +3,7 @@ import hashlib
 from pathlib import Path
 import tempfile
 
-from exporter import export
+from exporter import PIN, export
 
 KERNEL = Path(__file__).resolve().parents[2]
 CACHE = KERNEL / "target" / "fixtures"
@@ -17,7 +17,7 @@ def generate(root: Path):
     operations = "add sub mul pow div mod gcd beq ble land lor xor shiftLeft shiftRight"
     tests = root / "tests"
     tests.mkdir()
-    (tests / "nat-init-4.35.0.ndjson").write_bytes(
+    (tests / "nat-init.ndjson").write_bytes(
         export("Init", ["Nat." + op for op in operations.split()])
     )
     slices = tests / "slices"
@@ -34,7 +34,7 @@ def generate(root: Path):
 
 def cache():
     digest = hashlib.sha256()
-    inputs = [*(KERNEL / "tests").rglob("*.lean"), *(KERNEL / "tests/fixtures").glob("*.py")]
+    inputs = [PIN, *(KERNEL / "tests").rglob("*.lean"), *(KERNEL / "tests/fixtures").glob("*.py")]
     for path in sorted(inputs):
         digest.update(str(path.relative_to(KERNEL)).encode() + b"\0")
         digest.update(hashlib.sha256(path.read_bytes()).digest())

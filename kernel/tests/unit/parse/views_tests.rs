@@ -552,7 +552,7 @@ fn a_copied_native_package_reduces_to_its_own_constructors() {
     use crate::declaration::Safety;
     let mut input = Input::new(NonZeroUsize::MIN);
     module(&mut input, 0, &[], bool_type).unwrap();
-    let reference = crate::fixtures::text!("tests/nat-init-4.35.0");
+    let reference = crate::fixtures::text!("tests/nat-init");
     let renamed = copy_name(reference, "Bool");
     let (names, rest): (Vec<&str>, Vec<&str>) = renamed.lines().skip(1).partition(|l| l.starts_with(r#"{"in":"#));
     let header = renamed.lines().next().unwrap();
@@ -603,7 +603,7 @@ fn a_copied_native_package_reduces_to_its_own_constructors() {
 #[test]
 fn an_operation_over_a_copied_helper_is_native() {
     let mut input = Input::new(NonZeroUsize::MIN);
-    let reference = crate::fixtures::text!("tests/nat-init-4.35.0");
+    let reference = crate::fixtures::text!("tests/nat-init");
     let renamed = copy_name(reference, "Nat.add");
     let (names, rest): (Vec<&str>, Vec<&str>) = renamed.lines().skip(1).partition(|l| l.starts_with(r#"{"in":"#));
     let header = renamed.lines().next().unwrap();
@@ -853,7 +853,7 @@ fn a_native_result_does_not_depend_on_what_the_view_names() {
     static NEVER: AtomicBool = AtomicBool::new(false);
     for order in [[2, 3], [3, 2]] {
         let mut input = Input::new(NonZeroUsize::MIN);
-        input.read(crate::fixtures::text!("tests/nat-init-4.35.0").as_bytes(), None).unwrap();
+        input.read(crate::fixtures::text!("tests/nat-init").as_bytes(), None).unwrap();
         input.base_modules(&[("Base0".into(), vec![]), ("Base1".into(), vec![])]).unwrap();
         let rec = input.env.name_map()["PProd.rec"];
         input.base_owner(rec, 0).unwrap();

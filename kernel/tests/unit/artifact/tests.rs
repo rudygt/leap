@@ -1528,7 +1528,7 @@ fn declare_pinned_add(input: &mut Input) {
     use crate::parse::{flag, uint};
 
     let mut doc = crate::json::Document::default();
-    for line in crate::fixtures::text!("tests/nat-init-4.35.0").lines().skip(1) {
+    for line in crate::fixtures::text!("tests/nat-init").lines().skip(1) {
         let record = decode(&mut doc, line).unwrap();
         let Some(v) = input.commit_term(record).unwrap() else { continue };
         if let Some(block) = v.get("inductive") {

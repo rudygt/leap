@@ -318,7 +318,7 @@ mod tests {
         input.flush().unwrap();
     }
 
-    /// The pinned `v4.35.0` arithmetic package, after the axiom `A : Type` and the definition `d : Type := A`.
+    /// The pinned Lean arithmetic package, after the axiom `A : Type` and the definition `d : Type := A`.
     fn arithmetic_after_definition() -> (Input, Name, Name) {
         use crate::declaration::{Declaration, Safety, Signature};
         use crate::env::Hints;
@@ -339,7 +339,7 @@ mod tests {
         let (mut input, a, d) = arithmetic_after_definition();
         let five = input.t.node(Node::Nat(std::sync::Arc::new(5u32.into())));
         let early = variant(queued(&input, d), Some(five));
-        input.read(crate::fixtures::text!("tests/nat-init-4.35.0").as_bytes(), None).unwrap();
+        input.read(crate::fixtures::text!("tests/nat-init").as_bytes(), None).unwrap();
         let at = input.t.constant(a, &[]);
         let later = axiom_named(&mut input, "later", at);
         let late = variant(&early, Some(five));
@@ -367,7 +367,7 @@ mod tests {
         use crate::env::Hints;
         let (mut input, _, d) = arithmetic_after_definition();
         let early = variant(queued(&input, d), queued(&input, d).value);
-        input.read(crate::fixtures::text!("tests/nat-init-4.35.0").as_bytes(), None).unwrap();
+        input.read(crate::fixtures::text!("tests/nat-init").as_bytes(), None).unwrap();
         let nat = input.env.name_map()["Nat"];
         let natt = input.t.constant(nat, &[]);
         let five = input.t.node(Node::Nat(std::sync::Arc::new(5u32.into())));
@@ -476,7 +476,7 @@ mod tests {
     fn a_store_serves_one_context_generation() {
         use crate::declaration::{Declaration, Signature};
         let (mut input, a, _) = arithmetic_after_definition();
-        input.read(crate::fixtures::text!("tests/nat-init-4.35.0").as_bytes(), None).unwrap();
+        input.read(crate::fixtures::text!("tests/nat-init").as_bytes(), None).unwrap();
         let names = |s: &str| input.env.name_map()[s];
         let (nat, div, eq, refl) = (names("Nat"), names("Nat.div"), names("Eq"), names("Eq.refl"));
         let one = input.t.succ(0);
@@ -1031,7 +1031,7 @@ mod tests {
         use crate::declaration::{Declaration, Safety, Signature};
         use crate::env::Hints;
         let mut input = input_with(1);
-        input.read(crate::fixtures::text!("tests/nat-init-4.35.0").as_bytes(), None).unwrap();
+        input.read(crate::fixtures::text!("tests/nat-init").as_bytes(), None).unwrap();
         let names = |s: &str| input.env.name_map()[s];
         let (nat, div, eq, refl) = (names("Nat"), names("Nat.div"), names("Eq"), names("Eq.refl"));
         let one = input.t.succ(0);
@@ -1696,7 +1696,7 @@ mod tests {
 
         // End-to-end one-shot `read_and_check` matches `read` on real fixtures with literals and reserved builtins.
         for fixture in [
-            crate::fixtures::text!("tests/nat-init-4.35.0").as_bytes(),
+            crate::fixtures::text!("tests/nat-init").as_bytes(),
             crate::fixtures::text!("tests/reserved/prelude").as_bytes(),
         ] {
             let mut a = input_with(1);
@@ -2330,7 +2330,7 @@ mod tests {
 
         // Exit code preservation: earlier exit-code-1 type error beats a later exit-code-2 decline.
         // An inductive whose type reduces `Nat.pow 2 (2^32)` declines with exit code 2 on its own.
-        let nat_ref = crate::fixtures::text!("tests/nat-init-4.35.0");
+        let nat_ref = crate::fixtures::text!("tests/nat-init");
         let decline_inductive = concat!(
             "{\"il\":1000001,\"succ\":0}\n",
             "{\"il\":1000002,\"succ\":1000001}\n",
