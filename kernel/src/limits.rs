@@ -3,7 +3,8 @@
 //! two terms, the engine takes a heartbeat at each type inference, head reduction step and conversion step, from the
 //! [`Budget`] it checks the declaration with. Once the budget is spent or the check is cancelled, every heartbeat fails,
 //! and the limit overrides the verdict. The engine also checks the live size of its store on its first
-//! heartbeat and every 4096 heartbeats thereafter. Exceeding five GiB declines the check.
+//! successful heartbeat and every 4096 heartbeats thereafter. Exceeding five GiB stops the engine.
+//! The first limit reached determines the diagnostic.
 use crate::error::{Diagnostic, Error, KernelException};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,7 +82,7 @@ pub(crate) struct Budget {
 }
 
 impl Budget {
-    /// No limit: what an engine checks with outside a declaration's check.
+    /// Unlimited heartbeats and no cancellation. The store limit still applies.
     pub(crate) const fn unlimited() -> Self {
         Budget { left: u64::MAX, cancel: CancelToken::never(), reached: None, until_sample: 0 }
     }
@@ -106,7 +107,7 @@ impl Budget {
         Budget { left: limits.heartbeats, cancel: limits.cancel, reached: None, until_sample: 0 }
     }
 
-    /// Poll on engine entry and every 4096 steps, including checks without a heartbeat limit.
+    /// Poll on the first successful heartbeat and every 4096 thereafter, even with unlimited heartbeats.
     #[inline]
     pub(crate) fn sample_due(&mut self) -> bool {
         if self.until_sample == 0 {
@@ -128,6 +129,9 @@ impl Budget {
     }
 
     pub(crate) fn exhaust_memory(&mut self) -> Error {
+        if let Some(reached) = self.reached {
+            return exceeded(reached);
+        }
         self.reached = Some(Exceeded::Memory);
         exceeded(Exceeded::Memory)
     }

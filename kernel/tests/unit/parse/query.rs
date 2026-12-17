@@ -17,9 +17,13 @@ mod tests {
             name, params: vec![], ty, kind: Kind::Definition { value, hints: Hints::Abbrev },
             unsafe_: false, partial: false, identity: None,
         }).unwrap();
-        let err = input.whnf_under(vec![], value, 0).unwrap_err();
-        assert_eq!(err.exit_code(), 2);
-        assert!(matches!(err.exception(), crate::error::KernelException::ExcessiveMemory));
+        for err in [
+            input.whnf_under(vec![], value, 0).unwrap_err(),
+            input.is_def_eq_under(vec![], value, ty, 0).unwrap_err(),
+        ] {
+            assert_eq!(err.exit_code(), 2);
+            assert!(matches!(err.exception(), crate::error::KernelException::ExcessiveMemory));
+        }
     }
 
     #[test]

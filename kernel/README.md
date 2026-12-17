@@ -26,7 +26,7 @@ python3 tests/threads.py                            # same output with one check
 
 The kernel does not have to match Lean's kernel exactly: the goal is a kernel that is sound, complete and practically as powerful as Lean's. Being stricter than Lean on inputs no elaborator produces is fine; rejecting anything real code needs is not.
 
-Each evaluator store has a fixed limit of 5 GiB of live table entries. The checker samples the store on the first heartbeat and every 4096 heartbeats thereafter. If the sample exceeds the limit, the checker declines with `KernelException::ExcessiveMemory` (exit 2). The limit excludes spare capacity, heap payloads such as large numerals and other stores. Walks following cached reductions are bounded by the current slot count.
+Each evaluator store has a fixed limit of 5 GiB of live table entries, sampled on the first successful heartbeat and every 4096 successful heartbeats thereafter. Exceeding it during a declaration check or direct query causes a decline (`KernelException::ExcessiveMemory`, exit 2). In the native arithmetic schema checker, exceeding it disables native evaluation for that operation. Ordinary reduction can still succeed. The limit excludes spare capacity, heap payloads such as large numerals and other stores. Several heavy checks together can still exhaust process memory. The checker also bounds weak head reduction trails, pending increments, numeral predecessor walks and conversion trails by the current number of value slots, allowing twice that count for conversion pairs. These bounds trigger the same `ExcessiveMemory` failure where stock Lean may time out.
 
 ## Bootstrap images and frozen bases
 

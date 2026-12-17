@@ -2614,12 +2614,10 @@ impl Input {
         pages::trim_decoded_pages(self);
         Ok(())
     }
-    /// A pooled checking store, or a new one with the base's native verdicts.
+    /// Reuse a pool slot. A group's first job starts fresh. The last group's verdicts
+    /// return to the pool for snapshot construction.
     fn pooled_store(&mut self) -> Store {
-        match self.stores.pop() {
-            Some(store) => store,
-            None => Store::with_verdicts(self.base_verdicts.0, self.base_verdicts.1.clone()),
-        }
+        self.stores.pop().unwrap_or_default()
     }
     /// The native verdicts the input knows for the engine-known names `known`: the base's and its pooled stores'.
     pub(crate) fn pooled_verdicts(&self, known: crate::nbe::Known) -> rustc_hash::FxHashMap<Name, bool> {
@@ -2759,13 +2757,12 @@ impl Input {
             // worker, so each worker walks a single coherent dependency cluster
             // without jumping across other workers' ranges. Idle workers steal
             // from the back of the largest remaining range for load balance.
+            let groups = total.div_ceil(group_width(total));
             let queues: std::sync::Arc<Vec<std::sync::Mutex<(usize, usize)>>> = std::sync::Arc::new(
                 (0..workers)
                     .map(|w| {
-                        let width = group_width(total);
-                        let groups = total.div_ceil(width);
-                        let s = (w * groups / workers * width).min(total);
-                        let e = ((w + 1) * groups / workers * width).min(total);
+                        let s = w * groups / workers;
+                        let e = (w + 1) * groups / workers;
                         std::sync::Mutex::new((s, e))
                     })
                     .collect(),
@@ -2883,8 +2880,7 @@ const REORDER_MIN_JOBS: usize = 256;
 /// A worker takes a whole group even when stealing, so its cache history depends only on the batch.
 const LOCAL_CHUNK: usize = 1024;
 
-/// Divide small batches into enough groups for parallel checking. A group width divides
-/// the queue stride, so neither a front claim nor a tail steal splits a group.
+/// Divide small batches into groups for parallel checking, independently of the worker count.
 fn group_width(total: usize) -> usize {
     let mut width = 1;
     while width < LOCAL_CHUNK && width * 16 < total {
@@ -3368,7 +3364,7 @@ impl Ranges for Cursor {
             return None;
         }
         let start = self.next;
-        self.next += (self.end - start).min(LOCAL_CHUNK);
+        self.next += (self.end - start).min(group_width(self.end));
         Some((start, self.next))
     }
 }
@@ -3377,16 +3373,19 @@ impl Ranges for Cursor {
 struct Shared<'q> {
     queues: &'q [std::sync::Mutex<(usize, usize)>],
     worker_id: usize,
+    total: usize,
 }
 
 impl Ranges for Shared<'_> {
     fn next_range(&mut self) -> Option<(usize, usize)> {
-        claim_range(self.queues, self.worker_id)
+        let (start, end) = claim_range(self.queues, self.worker_id)?;
+        let width = group_width(self.total);
+        Some((start * width, (end * width).min(self.total)))
     }
 }
 
-/// The next range of schedule positions worker `worker_id` checks: a chunk from the front of its own queue, else the
-/// last chunk of the fullest other queue, the first of equals; `None` once every queue is empty.
+/// Claim one group index from the front of this worker's queue, else from the back of the fullest
+/// other queue. Stop if none has work or the chosen queue drains before the claim.
 /// Each queue's guard is released through `page_cache::unlock` as soon as it is read or written back, so no two are held
 /// at once.
 fn claim_range(
@@ -3397,11 +3396,10 @@ fn claim_range(
     use std::sync::PoisonError;
     let mut own = queues[worker_id].lock().unwrap_or_else(PoisonError::into_inner);
     if own.0 < own.1 {
-        let take = (own.1 - own.0).min(LOCAL_CHUNK);
         let s = own.0;
-        own.0 += take;
+        own.0 += 1;
         unlock(own);
-        return Some((s, s + take));
+        return Some((s, s + 1));
     }
     unlock(own);
     let (best_idx, best_rem) = fullest(queues, worker_id, 0, 0, 0);
@@ -3414,11 +3412,10 @@ fn claim_range(
         unlock(q);
         return None;
     }
-    let steal = (1 + (q.1 - 1) % LOCAL_CHUNK).min(rem);
     let e = q.1;
-    q.1 -= steal;
+    q.1 -= 1;
     unlock(q);
-    Some((e - steal, e))
+    Some((e - 1, e))
 }
 
 /// The first of the fullest queues from `idx` on other than `worker_id`'s, against the fullest `(best_idx, best_rem)`
@@ -3545,7 +3542,8 @@ impl Work {
         match share {
             Share::Whole => worker_entry(terms, &env, store, &jobs, &order, Cursor { next: 0, end: order.len() }, budget),
             Share::Queues(queues, worker_id) => {
-                worker_entry(terms, &env, store, &jobs, &order, Shared { queues: &queues, worker_id }, budget)
+                let shared = Shared { queues: &queues, worker_id, total: order.len() };
+                worker_entry(terms, &env, store, &jobs, &order, shared, budget)
             }
         }
     }
@@ -3587,13 +3585,12 @@ fn check_positions(
     base: crate::term::TermsCheckpoint,
     budget: &mut CheckingBudget,
 ) -> (Terms, Store, std::result::Result<(), (usize, crate::error::Error)>) {
-    let width = group_width(order.len());
     let mut position = start;
+    if start < end {
+        store = Store::default();
+        budget.restart();
+    }
     while position < end {
-        if position % width == 0 {
-            store = Store::default();
-            budget.restart();
-        }
         let orig_idx = order[position];
         let r;
         (t, store, r) = check_one(t, env, store, &jobs[orig_idx], base, budget);
@@ -3686,18 +3683,23 @@ fn recheck_run(mut state: RecheckState<'_>, progress: &mut Progress) -> (Option<
     while start < order.len() {
         let end = (start + width).min(order.len());
         let mut stop = end;
-        while stop > start && (order[stop - 1] >= state.before || state.seen[order[stop - 1]]) {
-            stop -= 1;
-        }
         let mut pos = start;
-        while pos < stop && state.seen[order[pos]] {
+        while pos < end && state.seen[order[pos]] {
             pos += 1;
         }
-        if pos < stop {
-            state.store = Store::default();
-            progress.budget.restart();
-        }
+        let first = pos;
         while pos < stop {
+            // A new failure can shorten the required prefix even within this group.
+            while stop > pos && order[stop - 1] >= state.before {
+                stop -= 1;
+            }
+            if pos == stop {
+                break;
+            }
+            if pos == first {
+                state.store = Store::default();
+                progress.budget.restart();
+            }
             let idx = order[pos];
             progress.at = idx;
             let job = &state.batch.jobs[idx];

@@ -461,7 +461,7 @@ mod tests {
         assert_eq!(input.pooled_verdicts(old).get(&add), Some(&true));
         input.stores.clear();
         assert!(input.pooled_store().for_context(&with_string).recorded_verdicts().is_empty());
-        assert_eq!(input.pooled_store().for_context(&without_string).recorded_verdicts().get(&add), Some(&true));
+        assert!(input.pooled_store().for_context(&without_string).recorded_verdicts().is_empty());
         // The store of inductive checks, under the view's context (here resolving none of the names).
         let mut checks = recorded(&without_string);
         let context = input.context();
@@ -811,8 +811,8 @@ mod tests {
     fn a_single_workers_cursor_gives_the_ranges_of_a_single_queue() {
         for total in [0, 1, LOCAL_CHUNK - 1, LOCAL_CHUNK, LOCAL_CHUNK + 1, 5 * LOCAL_CHUNK + 3] {
             let mut cursor = Cursor { next: 0, end: total };
-            let queues = [std::sync::Mutex::new((0, total))];
-            let mut shared = Shared { queues: &queues, worker_id: 0 };
+            let queues = [std::sync::Mutex::new((0, total.div_ceil(group_width(total))))];
+            let mut shared = Shared { queues: &queues, worker_id: 0, total };
             let ranges = |r: &mut dyn FnMut() -> Option<(usize, usize)>| std::iter::from_fn(r).collect::<Vec<_>>();
             assert_eq!(ranges(&mut || cursor.next_range()), ranges(&mut || shared.next_range()), "{total}");
         }
@@ -864,6 +864,27 @@ mod tests {
         assert_eq!(store_of("replay7"), (None, 0));
     }
 
+
+    #[test]
+    fn recheck_skips_the_suffix_after_the_first_submission_fails() {
+        let mut input = input_with(1);
+        let names: Vec<_> = (0..64).map(|i| format!("suffix{i}")).collect();
+        queue_identities(&mut input, &names.iter().map(String::as_str).collect::<Vec<_>>());
+        input.jobs[0].value = Some(input.t.node(Node::Sort(0)));
+        let mut order = vec![0, 8, 7, 1];
+        order.extend((0..64).filter(|i| ![0, 8, 7, 1].contains(i)));
+        input.t.freeze();
+        let jobs = std::sync::Arc::new(std::mem::take(&mut input.jobs));
+        let (env, snapshot) = input.env.snapshot_for_checking();
+        let batch = Batch { jobs, order: std::sync::Arc::new(order), env, snapshot, reordered: true,
+            store_base: STORE_BASE_BYTES, store_max: STORE_BYTES };
+        let error = input.recheck(&batch, &[false; 64], 6).unwrap();
+        input.release_batch(batch);
+        assert!(error.to_string().contains("suffix0"), "{error}");
+        for name in &names[1..] {
+            assert_eq!(checks_of(name), 0);
+        }
+    }
 
     /// Coverage records each position once, as intervals that grow while positions follow on.
     #[test]
@@ -1029,18 +1050,33 @@ mod tests {
         let queues = [std::sync::Mutex::new((0, 0)), std::sync::Mutex::new((0, 10))];
         let (base, lease) = input.t.fork_leased();
         let ((r, _, _, panicked, covered), _) = worker_entry(
-            base.fork(), &env, Store::default(), &input.jobs, &order, Shared { queues: &queues, worker_id: 0 }, (STORE_BYTES, STORE_BYTES),
+            base.fork(), &env, Store::default(), &input.jobs, &order, Shared { queues: &queues, worker_id: 0, total: order.len() }, (STORE_BYTES, STORE_BYTES),
         );
+        assert!(r.is_ok() && !panicked);
+        assert_eq!(covered, (0..10).rev().map(|i| (i, i + 1)).collect::<Vec<_>>());
+
+        input.jobs[8].value = Some(prop);
+        for workers in [1, 4] {
+            let queues: Vec<_> = (0..workers).map(|_| std::sync::Mutex::new((0, 0))).collect();
+            *queues[workers - 1].lock().unwrap() = (0, 10);
+            let ranges = Shared { queues: &queues, worker_id: 0, total: order.len() };
+            let ((result, _, _, panicked, checked), _) = worker_entry(
+                base.fork(), &env, Store::default(), &input.jobs, &order, ranges, (STORE_BYTES, STORE_BYTES),
+            );
+            assert!(!panicked);
+            assert!(matches!(result, Err((8, crate::error::Error::Invalid(_)))));
+            if workers == 4 {
+                assert_eq!(checked, vec![(9, 10)]);
+            }
+        }
         drop(env);
         input.env.retire_snapshot(env_lease);
         drop(base);
         input.t.retire(lease);
-        assert!(r.is_ok() && !panicked);
-        assert_eq!(covered, [(0, 10)]);
     }
 
-    /// The cold re-check after a reordered batch fails checks again only the earlier declarations no worker covered:
-    /// the schedule checks `cov_first` and `cov_a`, fails on `cov_late`, which uses `cov_a`, and so never reaches
+    /// The re-check skips the covered prefix of a failed group.
+    /// The schedule checks `cov_first` and `cov_a`, fails on `cov_late`, which uses `cov_a`, and so never reaches
     /// `cov_wrong`, which the re-check checks once and reports.
     #[test]
     fn the_cold_recheck_skips_what_the_workers_covered() {
@@ -2336,7 +2372,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(first.starts_with("D1000: "), "{first}");
-        for threads in [2, 16, 256] {
+        for threads in [2, 4, 16, 256] {
             for _ in 0..4 {
                 let error = input_with(threads).read(text.as_bytes(), None).unwrap_err();
                 assert_eq!(error.to_string(), first);

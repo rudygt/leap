@@ -850,6 +850,24 @@ mod tests {
         assert!(verdicts.values().all(|&v| v));
         let refrozen = freeze(thawed).unwrap_or_else(|(e, _)| panic!("{e}"));
         assert_eq!(refrozen.verdicts, frozen.verdicts);
+        let mut parallel = Input::new(NonZeroUsize::new(4).unwrap());
+        parallel.read(crate::fixtures::text!("tests/nat-init").as_bytes(), None).unwrap();
+        let other = freeze(parallel).unwrap_or_else(|(e, _)| panic!("{e}"));
+        assert_eq!(other.verdicts, frozen.verdicts);
+        let mut input = thaw(&other, NonZeroUsize::MIN);
+        let name = input.env.name_map()["Nat.mod"];
+        let f = input.t.constant(name, &[]);
+        let a = input.t.node(Node::Nat(Arc::new(10001u32.into())));
+        let b = input.t.node(Node::Nat(Arc::new(100u32.into())));
+        let x = input.t.apps(f, &[a, b]);
+        crate::native::VERIFICATIONS.with(|checks| {
+            checks.set(0);
+            input.whnf_under(vec![], x, 0).unwrap();
+            assert_eq!(checks.get(), 0);
+            input.base_verdicts.0 = crate::nbe::Known::NONE;
+            input.whnf_under(vec![], x, 0).unwrap();
+            assert!(checks.get() > 0);
+        });
     }
 
     /// A base frozen while `Nat.mod` is named but not yet declared records no verdict for it, so an input thawed from

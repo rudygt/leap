@@ -52,6 +52,7 @@ mod tests {
     fn a_reached_limit_overrides_the_verdict() {
         let mut budget = Budget::from(Limits::spent());
         assert!(budget.beat().is_err());
+        assert!(matches!(budget.exhaust_memory().exception(), KernelException::DeterministicTimeout));
         let ignored = budget.finish(Ok(()));
         assert!(matches!(ignored.unwrap_err().exception(), KernelException::DeterministicTimeout));
         let mut budget = Budget::from(Limits::none());

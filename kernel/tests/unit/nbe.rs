@@ -66,6 +66,19 @@ mod tests {
     }
 
     #[test]
+    fn a_stamped_successor_predecessor_cannot_loop() {
+        let env = Environment::new();
+        let mut en = engine(&env);
+        en.known.nat_succ = Some(1);
+        let pred = en.push(Val::Neutral(Head::Const(2, List(0), Class::Definition), 0));
+        let succ = en.push(Val::Neutral(Head::Const(1, List(0), Class::Constructor), 0));
+        let value = en.neutral_apply(succ, pred);
+        en.s.vals[pred.0 as usize].whnf_or_domain = value.0;
+        assert!(en.nat_from_whnf(value).is_err());
+        assert!(en.budget.memory_exceeded());
+    }
+
+    #[test]
     fn exhaustion_suppresses_a_native_retry() {
         let env = Environment::new();
         let mut en = engine(&env);
@@ -73,6 +86,10 @@ mod tests {
         en.budget.stop();
         assert!(en.heartbeat().is_err());
         assert_eq!(en.wanted(), Some(1));
+
+        let mut en = engine(&env);
+        en.wanted = Some(1);
+        en.budget.stop();
         en.budget.exhaust_memory();
         assert!(en.heartbeat().is_err());
         assert!(en.wanted().is_none());

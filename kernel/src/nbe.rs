@@ -3936,7 +3936,11 @@ impl<'a> Engine<'a> {
                 return Ok(Some(BigUint::from(succs)));
             }
             if Some(c) == self.known.nat_succ && self.view().spine_len(sp) == 1 {
-                succs = succs.checked_add(1).expect("nat successor count overflow");
+                // A stamped predecessor can lead straight back here without a heartbeat.
+                if succs >= self.s.vals.len() as u64 {
+                    return Err(self.fail_walk_limit());
+                }
+                succs += 1;
                 let pred = self.view().args(sp)[0];
                 if !self.closed(pred) {
                     return Ok(None);
@@ -5755,6 +5759,11 @@ impl<'a> Engine<'a> {
             }
             if self.s.unequal[eager].get(key).is_some() {
                 break false;
+            }
+            // The pending cache writes live outside the store. Allow one entry per
+            // value on either side as a space bound, without assuming the pairs repeat.
+            if visited.len() / 2 >= self.s.vals.len() {
+                return Err(self.fail_walk_limit());
             }
             visited.push(key);
             match self.guarded(|en| en.conv_step(x, y))? {

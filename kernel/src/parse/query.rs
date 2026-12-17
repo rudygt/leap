@@ -82,7 +82,8 @@ impl Input {
                 self.check_string_literals(b)?;
             }
         }
-        let mut store = Store::default();
+        // Engine::new checks the frozen names against the live resolution before reuse.
+        let mut store = Store::with_verdicts(self.base_verdicts.0, self.base_verdicts.1.clone());
         loop {
             let mut ck = Checker::new(std::mem::take(&mut self.t), &self.env, &crate::synthetic::Context::LIVE, store, params.clone());
             ck.en.native_on_demand();

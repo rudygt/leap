@@ -60,6 +60,17 @@ pub(super) fn freeze_within(mut input: Input, budget: usize) -> Result<Arc<Froze
     let mut verdicts = input.pooled_verdicts(known);
     let operations = input.visible_operations();
     crate::native::record(&mut input.t, &input.env, &context, &mut verdicts, &operations);
+    // A worker may have checked hidden operations. Only the complete set visible
+    // in this view can seed a query independently of which workers finished last.
+    let mut visible = rustc_hash::FxHashMap::default();
+    let mut i = 0;
+    while i < operations.len() {
+        let name = operations[i];
+        if let Some(&verdict) = verdicts.get(&name) {
+            visible.insert(name, verdict);
+        }
+        i += 1;
+    }
     let Some(storage) = input.t.scope.seal_shared() else { return Err((held(), input)) };
     let Some(levels) = input.t.u.levels.seal_shared() else { return Err((held(), input)) };
     let Some(level_map) = input.t.u.map.frozen_map() else { return Err((held(), input)) };
@@ -78,7 +89,7 @@ pub(super) fn freeze_within(mut input: Input, budget: usize) -> Result<Arc<Froze
         decls,
         views,
         count: input.count,
-        verdicts: (known, verdicts),
+        verdicts: (known, visible),
     };
     // The input's own handles are gone before the caches are weighed: only other inputs' readers count.
     drop(input);
