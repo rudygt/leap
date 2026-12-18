@@ -9200,17 +9200,6 @@ private theorem query_forall_denotesName {s : parse.Input} :
     obtain ⟨ps, hps⟩ := query_forall_denotesName xs (fun y hy => h y (by simp [hy]))
     exact ⟨nm :: ps, .cons hnm hps⟩
 
-private theorem query_params_nodup_denotes {s : parse.Input} (keys : NameKeysOK s.env) :
-    ∀ {xs : List U32} {ps : List Model.Name},
-      List.Forall₂ (DenotesName s) xs ps → xs.Nodup → ps.Nodup
-  | [], [], .nil, _ => .nil
-  | x :: xs, p :: ps, .cons hp htail, hnd => by
-    obtain ⟨hx, hnd'⟩ := List.nodup_cons.mp hnd
-    refine List.nodup_cons.mpr ⟨?_, query_params_nodup_denotes keys htail hnd'⟩
-    intro hmem
-    obtain ⟨x', hx', hp'⟩ := List.Forall₂.mem_right htail p hmem
-    exact hx ((DenotesName.inj keys hp hp') ▸ hx')
-
 private theorem flushPhysical_denotationArenas {s : parse.Input} {rows : U32 → Option env.Decl}
     (hp : FlushPhysical s rows) : DenotationArenasOK s :=
   ⟨hp.keys, hp.terms, hp.termNames⟩
@@ -9711,7 +9700,7 @@ start_proof query_simP_proof {o : Option InputId} {used rest : Cursor pureSignat
               have hndU : params.val.Nodup := by
                 have h := has_duplicates_false (hbF ▸ hb)
                 simpa only [vec_deref_val] using h
-              exact ⟨(fun _ h => by cases h; exact ⟨rfl, query_params_nodup_denotes hrep1.phys.keys hps1 hndU⟩),
+              exact ⟨(fun _ h => by cases h; exact ⟨rfl, DenotesName.nodup hrep1.phys.keys hps1 hndU⟩),
                 (fun _ _ h => by cases h)⟩
           · replace s2Run := (evalWith_dite_neg hlen).symm.trans s2Run
             obtain ⟨done, _⟩ := MBody.evalWith_lift_ok s2Run
@@ -9726,7 +9715,7 @@ start_proof query_simP_proof {o : Option InputId} {used rest : Cursor pureSignat
                 cases tl with
                 | nil => exact List.nodup_singleton a
                 | cons b tl' => rw [hlst] at hle; simp at hle
-            exact ⟨(fun _ h => by cases h; exact ⟨rfl, query_params_nodup_denotes hrep1.phys.keys hps1 hndU⟩),
+            exact ⟨(fun _ h => by cases h; exact ⟨rfl, DenotesName.nodup hrep1.phys.keys hps1 hndU⟩),
               (fun _ _ h => by cases h)⟩
         cases s2
         case inr p =>

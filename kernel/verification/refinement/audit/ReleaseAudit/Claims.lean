@@ -73,13 +73,6 @@ open scoped ReleaseAudit
 
 open Metalean CategoryTheory
 
-#audit_conditional kernel_sound_of_obligations :
-  ∀ {b : BuildIdentity} {A : Call → Prop}, auditArg% obl (OpenObligations true b A) → KernelSound b A
-
-#audit_conditional positional_sound_of_obligations :
-  ∀ {b : BuildIdentity} {A : Call → Prop}, auditArg% obl (OpenObligations false b A) →
-    PositionalInductiveOnlySound b A
-
 #audit_export Layered.Check.kernel_consistent :
   ∀ {p : RustPrefix} {J : Selection p} {D : WorldFamily p J}
     (_hD : FamilyOK D)

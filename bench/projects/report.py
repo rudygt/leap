@@ -24,7 +24,7 @@ def metrics(rows):
         return ["—"] * 5
     if [r["arm"] for r in rows] != ["stock", "leap", "leap", "stock"]:
         raise ValueError(f"Incomplete ABBA sequence for {rows[0]['project']}")
-    if any(r["exit"] != "0" or r["cpu"] != "EPYC 26/68/0" for r in rows):
+    if any(r["exit"] != "0" for r in rows) or len({r["cpu"] for r in rows}) != 1:
         raise ValueError("Check build exits and machine type before comparing results")
     pair = (rows[::3], rows[1:3])
     stock, leap = [mean(float(r["wall_s"]) for r in group) for group in pair]
@@ -36,6 +36,13 @@ def metrics(rows):
 
 
 def render(projects):
+    machines = {row["cpu"] for rows in projects.values() for row in rows if row["kind"] == "cold"}
+    if len(machines) != 1:
+        raise ValueError("Expected one CPU model across all timed builds")
+    cpu = re.fullmatch(r"EPYC (\d+)/(\d+)/(\d+)", machines.pop())
+    if not cpu:
+        raise ValueError("Missing or invalid EPYC CPU identification")
+    family, model, stepping = cpu.groups()
     lines = [
         "# Project builds",
         "",
@@ -75,7 +82,7 @@ def render(projects):
         "",
         "## Method",
         "",
-        "We ran each timed comparison on the same Linux VM with 16 virtual CPUs and 31 GiB RAM (AMD EPYC family 26, model 68, stepping 0). We used the default parallelism of each build tool. The order was stock, Leap, Leap, stock (ABBA). Times are the arithmetic mean of two runs per tool. Each memory figure is the higher peak across those runs.",
+        f"We ran each timed comparison on the same Linux VM with 16 virtual CPUs and 31 GiB RAM (AMD EPYC family {family}, model {model}, stepping {stepping}). We used the default parallelism of each build tool. The order was stock, Leap, Leap, stock (ABBA). Times are the arithmetic mean of two runs per tool. Each memory figure is the higher peak across those runs.",
         "",
         "Before each timed run we removed the project’s build outputs and workspace configuration cache, used a fresh home directory and dropped the OS page cache. We built the project and its dependencies from source except for the pinned Mathlib dependency closure. Both tools used the same cached Mathlib revision. Downloading and preparing those artifacts was outside the timed interval. We preloaded the corresponding dependency cache into each home directory for projects that use Mathlib. The standalone library rows build those libraries from source.",
         "",

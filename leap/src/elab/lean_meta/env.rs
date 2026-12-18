@@ -5426,6 +5426,75 @@ pub(super) fn induct_num_params_in_env<C: Core>(
     }
 }
 
+/// Number of constructors of inductive `name` in `env`.
+/// `Some(None)` if not an inductive; `None` for non-engine environments.
+pub(super) fn induct_num_ctors_in_env<C: Core>(
+    rt: &mut Rt<H<C>>,
+    env: Ref<'_>,
+    name: Ref<'_, lean::Name>,
+) -> R<Option<Option<usize>>> {
+    let checked_env = match rt.host.exts.checked_env.as_ref().and_then(|c| Env::of_checked(env, c)) {
+        Some(checked) if !has_lean_async(checked) => checked,
+        _ => {
+            let checked = Env::of(env)?;
+            if !checked.engine() || has_lean_async(checked) {
+                return Ok(None);
+            }
+            checked
+        }
+    };
+    let name_any = name.erase();
+    if checked_env.engine() && checked_env.full() && !name_any.is_scalar() {
+        let id = checked_env.scope();
+        let consts = checked_env.constants();
+        if (id == 0 || rt.host.exts.realizations.active() == id) && constants_ref(consts).extra.is_none() {
+            let public = checked_env.exporting();
+            let generation = memo_generation(&mut rt.host);
+            let bindings = &constants_ref(consts).bindings;
+            if let Some(i) = rt.host.exts.find_memo.get(name_any, bindings, public, generation) {
+                let entry = &rt.host.exts.find_memo.entries[i];
+                let v = entry.value.ref_handle();
+                if v.is_scalar() {
+                    return Ok(Some(None));
+                }
+                if let Ok(ci) = v.downcast::<lean_rt::views::ConstantInfo>() {
+                    return match ci.view() {
+                        lean_rt::views::ConstantInfoView::InductInfo(ind) => {
+                            let mut n = 0usize;
+                            let mut cs = ind.val().ctors();
+                            while let Some((_, tail)) = cs.uncons() {
+                                n += 1;
+                                cs = tail;
+                            }
+                            Ok(Some(Some(n)))
+                        }
+                        _ => Ok(Some(None)),
+                    };
+                }
+            }
+        }
+    }
+    let res = find_constant(rt, checked_env, name_any)?;
+    let Ok(opt) = res.borrow().downcast::<lean_rt::view::Opt<lean_rt::views::ConstantInfo>>() else {
+        return Ok(None);
+    };
+    match opt.get() {
+        Some(ci) => match ci.view() {
+            lean_rt::views::ConstantInfoView::InductInfo(ind) => {
+                let mut n = 0usize;
+                let mut cs = ind.val().ctors();
+                while let Some((_, tail)) = cs.uncons() {
+                    n += 1;
+                    cs = tail;
+                }
+                Ok(Some(Some(n)))
+            }
+            _ => Ok(Some(None)),
+        },
+        None => Ok(Some(None)),
+    }
+}
+
 /// The constant `name` of `env` (both borrowed), an `Option ConstantInfo`.
 fn find_constant<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, name: Ref<'_>) -> R<Obj> {
     find_form(rt, env, name, Form::Info)
@@ -12802,9 +12871,9 @@ fn run_init_in<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, decl: Ref<'_, lean::Nam
 
 /// `addDecl` of an `inductDecl lparams nparams types isUnsafe` (`a` as `add_decl` takes them) from a command
 /// elaborator: the kernel declares the block, whose types, constructors and recursors are the module's constants.
-/// An `inductDecl` (borrowed): its universe parameters, parameter count, types with their constructors, and whether
-/// it is unsafe; `None` when the parameter count is outside the kernel index range.
-type InductDecl = (Vec<Name>, u32, Vec<(Name, crate::expr::Expr, Vec<(Name, crate::expr::Expr)>)>, bool);
+/// An `inductDecl` (borrowed): its universe parameters, parameter count (`None` when it is outside the kernel index
+/// range), types with their constructors, and whether it is unsafe.
+type InductDecl = (Vec<Name>, Option<u32>, Vec<(Name, crate::expr::Expr, Vec<(Name, crate::expr::Expr)>)>, bool);
 
 /// The elements of the `List` `l`.
 fn list_elems(mut l: Ref<'_>) -> Vec<Ref<'_>> {
@@ -12816,11 +12885,9 @@ fn list_elems(mut l: Ref<'_>) -> Vec<Ref<'_>> {
     v
 }
 
-fn decode_inductive<C: Core>(rt: &mut Rt<H<C>>, d: Ref<'_>) -> R<Option<InductDecl>> {
+fn decode_inductive<C: Core>(rt: &mut Rt<H<C>>, d: Ref<'_>) -> R<InductDecl> {
     let lparams: Vec<Name> = list_elems(d.field(0)).into_iter().map(|n| super::syntax::native_name_ref(&mut rt.host, n)).collect();
-    let Some(nparams) = d.field(1).downcast::<lean_rt::view::Nat>().ok().and_then(|n| n.to_machine()) else {
-        return Ok(None);
-    };
+    let nparams = d.field(1).downcast::<lean_rt::view::Nat>().map_err(lean_rt::interp::Trap)?.to_machine();
     let unsafe_ = d.scalar_field::<u8>(3, 0) != 0;
     let mut types = Vec::new();
     for t in list_elems(d.field(2)) {
@@ -12833,7 +12900,7 @@ fn decode_inductive<C: Core>(rt: &mut Rt<H<C>>, d: Ref<'_>) -> R<Option<InductDe
         }
         types.push((name, ty, ctors));
     }
-    Ok(Some((lparams, nparams, types, unsafe_)))
+    Ok((lparams, nparams, types, unsafe_))
 }
 
 /// `IO.CancelToken` is an optional token whose `setRef` Lean's `checkInterrupted` reads.
@@ -12938,10 +13005,20 @@ fn add_decl_here<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, d: Ref<'_>, check: bo
                 Ok(names)
             })()
         }
-        6 => match decode_inductive(rt, d)? {
-            Some((lparams, nparams, types, unsafe_)) => rt.elab().add_lean_inductive(lparams, nparams, types, unsafe_),
-            None => Err(crate::meta::Ex::error("invalid inductive datatype, number of parameters is too big")),
-        },
+        6 => {
+            let (lparams, nparams, types, unsafe_) = decode_inductive(rt, d)?;
+            if let Some(refusal) = rt.elab().inductive_term_refusal(&types) {
+                let ex = match refusal {
+                    super::InductRefusal::Term(kind, name, e) => super::kernel_exception::decl_term_exception(rt, kind, name, e)?,
+                    super::InductRefusal::Other(text) => super::kernel_exception::exception_object(rt, None, &text)?,
+                };
+                return Ok(Obj::ctor(0, [ex], 0));
+            }
+            match nparams {
+                Some(nparams) => rt.elab().add_lean_inductive(lparams, nparams, types, unsafe_),
+                None => Err(crate::meta::Ex::error("invalid inductive datatype, number of parameters is too big")),
+            }
+        }
         _ => Err(crate::meta::Ex::error("addDecl: an unknown kind of declaration")),
     };
     match added {
@@ -12971,7 +13048,15 @@ fn add_inductive_decl<C: Core>(rt: &mut Rt<H<C>>, call: AddDecl<'_>, nested_fron
     if !(rt.host.command && rt.host.realizing.is_empty() || nested_frontend) {
         return super::boundary::meta_error(rt, "addDecl from Lean code: an inductive type outside a command elaborator");
     }
-    let Some((lparams, nparams, types, unsafe_)) = decode_inductive(rt, call.decl)? else {
+    let (lparams, nparams, types, unsafe_) = decode_inductive(rt, call.decl)?;
+    if let Some(refusal) = rt.elab().inductive_term_refusal(&types) {
+        let opts = lean_rt::calls::core_options(rt, call.ctx)?;
+        return match refusal {
+            super::InductRefusal::Term(kind, name, e) => super::kernel_exception::decl_term_error(rt, kind, name, e, opts.borrow()),
+            super::InductRefusal::Other(text) => super::kernel_exception::kernel_error(rt, None, &text, opts.borrow()),
+        };
+    }
+    let Some(nparams) = nparams else {
         return super::boundary::meta_error(rt, "invalid inductive datatype, number of parameters is too big");
     };
     if let Err(e) = super::boundary::commit_command_aux(rt, call.ctx, call.state)? {

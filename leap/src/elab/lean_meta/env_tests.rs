@@ -35,7 +35,8 @@ fn wide_inductive_parameter_counts_cannot_wrap() {
         for count in [1u128 << 32, 1u128 << 64] {
             let count = Obj::of_big(num_bigint::BigInt::from(count)).erase();
             let declaration = Obj::ctor(6, [Obj::scalar(0), count, Obj::scalar(0)], 1);
-            assert!(decode_inductive(&mut layer.rt, declaration.borrow()).unwrap().is_none());
+            let (_, nparams, _, _) = decode_inductive(&mut layer.rt, declaration.borrow()).unwrap();
+            assert!(nparams.is_none());
         }
     }).unwrap().join().unwrap();
 }

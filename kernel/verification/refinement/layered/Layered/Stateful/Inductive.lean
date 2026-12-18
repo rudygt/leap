@@ -52919,88 +52919,6 @@ private theorem DiscoveryExpr.mono {s s' : parse.Input} {e : U32} {d : DExpr Ses
   let ⟨_, den, eq⟩ := h
   ⟨_, den.mono ext, eq⟩
 
-private def DiscoveryMemoValid (s : parse.Input) (ps : List Model.Name) (ls : List RawUniv)
-    (memo : DiscoveryMemo) : Prop :=
-  ∀ i j, (i,j) ∈ memo.contents.entries → ∃ d d', DiscoveryExpr s i d ∧ DiscoveryExpr s j d' ∧
-    d.copyLevels ps ls = some d'
-
-private def DiscoveryCopied (s : parse.Input) (ps : List Model.Name) (ls : List RawUniv)
-    (d : DExpr SessionHead) (out : DiscoveryOut) : Prop :=
-  let s' := {s with t := out.2.1}
-  TermsPhysOK s'.t ∧ ArenasExtend s s' ∧ DiscoveryLevels s' ps ls out.2.2.1 ∧
-  DiscoveryMemoValid s' ps ls out.2.2.2 ∧ ∃ d', DiscoveryExpr s' out.1 d' ∧ d.copyLevels ps ls = some d'
-
-section DiscoveryExpr
-variable {ps : List Model.Name} {ls : List RawUniv} {s : parse.Input} {memo : DiscoveryMemo}
-
-private theorem DiscoveryMemoValid.mono {s' : parse.Input} (h : DiscoveryMemoValid s ps ls memo)
-    (ext : ArenasExtend s s') : DiscoveryMemoValid s' ps ls memo := by
-  intro i j mem
-  obtain ⟨d,d',di,dj,eq⟩ := h i j mem
-  exact ⟨d,d',di.mono ext,dj.mono ext,eq⟩
-
-private theorem DiscoveryMemoValid.insert {i j : U32} {d d' : DExpr SessionHead} {old next}
-    (h : DiscoveryMemoValid s ps ls memo) (di : DiscoveryExpr s i d) (dj : DiscoveryExpr s j d')
-    (spec : d.copyLevels ps ls = some d')
-    (ins : std.collections.hash.map.HashMap.insert core.cmp.EqU32 U32.Insts.CoreHashHash
-      rustc_hash.FxBuildHasher.Insts.CoreHashBuildHasherFxHasher memo i j = .ok (old,next)) :
-    DiscoveryMemoValid s ps ls next := by
-  intro k a mem
-  rcases hashmap_insert_mem_u32 ins _ _ mem with ⟨rfl,rfl⟩ | prior
-  · exact ⟨_,_,di,dj,spec⟩
-  · exact h _ _ prior
-
-private theorem discovery_finish {s₀ : parse.Input} {e : U32} {d d' : DExpr SessionHead}
-    {n : expr_ast.Node} {c : inductive.LevelCopy} {out : DiscoveryOut}
-    (phys : TermsPhysOK s.t) (grow : ArenasExtend s₀ s)
-    (state : ∀ t, {s with t := t} = {s₀ with t := t})
-    (valid : DiscoveryLevels s ps ls c) (cached : DiscoveryMemoValid s ps ls memo)
-    (input : DiscoveryExpr s₀ e d) (spec : d.copyLevels ps ls = some d')
-    (built : ∀ (t : term.Terms) (r : U32), ArenasExtend s {s with t := t} →
-      Found t.scope n r → DiscoveryExpr {s with t := t} r d')
-    (run : (do
-      let b ← scope_backend.Storage.same_node s.t.scope e n
-      if b then
-        let (_, updated) ← std.collections.hash.map.HashMap.insert core.cmp.EqU32 U32.Insts.CoreHashHash
-          rustc_hash.FxBuildHasher.Insts.CoreHashBuildHasherFxHasher memo e e
-        Result.ok (e, s.t, c, updated)
-      else
-        let (r, t1) ← term.Terms.node s.t n
-        let (_, updated) ← std.collections.hash.map.HashMap.insert core.cmp.EqU32 U32.Insts.CoreHashHash
-          rustc_hash.FxBuildHasher.Insts.CoreHashBuildHasherFxHasher memo e r
-        Result.ok (r, t1, c, updated)) = .ok out) :
-    DiscoveryCopied s₀ ps ls d out := by
-  obtain ⟨same, test, run⟩ := bind_eq_ok run
-  split at run
-  · rename_i yes
-    have found : Found s.t.scope n e := by
-      unfold scope_backend.Storage.same_node at test
-      simp only [lift, bind_ok] at test
-      obtain ⟨p, hp, test⟩ := bind_eq_ok test
-      have cell := arenaCell_of_index (α := scope_backend.PackedNode) hp
-      rw [cast_usize_val] at cell
-      obtain ⟨old, packed, eq⟩ := same_packed_true phys.store.terms.store (yes ▸ test)
-      exact ⟨old, by rw [termCell_eq, cell, Option.bind_some]; exact packed, eq⟩
-    obtain ⟨⟨_, _⟩, ins, run⟩ := bind_eq_ok run
-    cases Result.ok_injective run
-    have outDen := built _ _ (ArenasExtend.refl _) found
-    unfold DiscoveryCopied
-    dsimp only
-    rw [← state]
-    exact ⟨phys, grow, valid, cached.insert (input.mono grow) outDen spec ins, _, outDen, spec⟩
-  · obtain ⟨⟨r, t⟩, write, run⟩ := bind_eq_ok run
-    obtain ⟨⟨_, _⟩, ins, run⟩ := bind_eq_ok run
-    cases Result.ok_injective run
-    obtain ⟨post, pre, _⟩ := terms_node_terms_frame phys write
-    have ext := arenasExtend_terms_of_prefix (s := s) phys post pre
-    have found := (terms_node_store_ok phys.store write).2.2.2
-    have outDen := built _ _ ext found
-    unfold DiscoveryCopied
-    dsimp only
-    rw [← state]
-    exact ⟨post, grow.trans ext, valid.mono ext, (cached.mono ext).insert
-      (input.mono (grow.trans ext)) outDen spec ins, _, outDen, spec⟩
-end DiscoveryExpr
 
 private theorem discovery_args_new {v : alloc.vec.Vec U32} {ua : expr_ast.universe_args.UniverseArgs}
     (call : expr_ast.universe_args.UniverseArgs.new v = .ok ua) : UniverseArgs.toList ua = v.val := by
@@ -53064,174 +52982,280 @@ private theorem discovery_const {ps : List Model.Name} {ls : List RawUniv}
     cases Result.ok_injective h
     exact ⟨steps, kept, vs, by dsimp only; rw [discovery_args_new new]; exact dv, spec⟩
 
-private theorem discovery_leaf {s : parse.Input} {e : U32} {d : DExpr SessionHead}
+private def termCopyLevels (ps : List Model.Name) (ls : List RawUniv) : Model.Term → Option Model.Term
+  | .bound i => some (.bound i)
+  | .free x => some (.free x)
+  | .sort u => (Leap.SessionTheory.univCopy ps ls u.toRaw).map fun p => .sort (ULevel.ofRaw p.1)
+  | .const h us =>
+    (us.mapM fun u => (Leap.SessionTheory.univCopy ps ls u.toRaw).map fun p => ULevel.ofRaw p.1).map (.const h)
+  | .app f a => do return .app (← termCopyLevels ps ls f) (← termCopyLevels ps ls a)
+  | .lam t b => do return .lam (← termCopyLevels ps ls t) (← termCopyLevels ps ls b)
+  | .pi t b => do return .pi (← termCopyLevels ps ls t) (← termCopyLevels ps ls b)
+  | .letE t v b => do return .letE (← termCopyLevels ps ls t) (← termCopyLevels ps ls v) (← termCopyLevels ps ls b)
+  | .proj s i e => do return .proj s i (← termCopyLevels ps ls e)
+  | .natLit n => some (.natLit n)
+  | .strLit s => some (.strLit s)
+
+private theorem termCopyLevels_nil (ls : List RawUniv) (tm : Model.Term) :
+    termCopyLevels [] ls tm = some tm := by
+  have hlv : ∀ u : RawUniv, Leap.SessionTheory.univCopy [] ls u = some (u, false) := by
+    intro u; induction u <;> simp_all [Leap.SessionTheory.univCopy]
+  induction tm with
+  | sort u => simp [termCopyLevels, hlv, ULevel.ofRaw_toRaw]
+  | const h us =>
+    have hm : us.mapM (fun u => (Leap.SessionTheory.univCopy [] ls u.toRaw).map fun p => ULevel.ofRaw p.1) = some us := by
+      induction us with
+      | nil => rfl
+      | cons u rest ih =>
+        rw [List.mapM_cons, ih]
+        simp only [hlv, Option.map_some, ULevel.ofRaw_toRaw, Bind.bind, Option.bind_some, pure]
+    simp [termCopyLevels, hm]
+  | _ => simp_all [termCopyLevels]
+
+private def TermCopyMemoValid (s : parse.Input) (ps : List Model.Name) (ls : List RawUniv)
+    (memo : DiscoveryMemo) : Prop :=
+  ∀ i j, (i, j) ∈ memo.contents.entries →
+    ∃ tm tm', DenotesTerm s i tm ∧ DenotesTerm s j tm' ∧ termCopyLevels ps ls tm = some tm'
+
+private def TermCopied (s : parse.Input) (ps : List Model.Name) (ls : List RawUniv)
+    (tm : Model.Term) (out : DiscoveryOut) : Prop :=
+  let s' := { s with t := out.2.1 }
+  TermsPhysOK s'.t ∧ ArenasExtend s s' ∧ DiscoveryLevels s' ps ls out.2.2.1 ∧
+  TermCopyMemoValid s' ps ls out.2.2.2 ∧
+  ∃ tm', DenotesTerm s' out.1 tm' ∧ termCopyLevels ps ls tm = some tm'
+
+private def TermCopyOutcome (s : parse.Input) (ps : List Model.Name) (ls : List RawUniv)
+    (tm : Model.Term) :
+    (term.Terms × inductive.LevelCopy × DiscoveryMemo × expr_ast.Node) ⊕ DiscoveryOut → Prop
+  | .inr out => TermCopied s ps ls tm out
+  | .inl (t, c, memo, node) =>
+    let s' := { s with t := t }
+    TermsPhysOK t ∧ ArenasExtend s s' ∧ DiscoveryLevels s' ps ls c ∧ TermCopyMemoValid s' ps ls memo ∧
+    ∃ tm', termCopyLevels ps ls tm = some tm' ∧
+      ∀ (t' : term.Terms) (r : U32), ArenasExtend s' { s with t := t' } →
+        Found t'.scope node r → DenotesTerm { s with t := t' } r tm'
+
+private theorem TermCopyMemoValid.mono {s s' : parse.Input} {ps : List Model.Name} {ls : List RawUniv}
+    {memo : DiscoveryMemo} (h : TermCopyMemoValid s ps ls memo) (ext : ArenasExtend s s') :
+    TermCopyMemoValid s' ps ls memo := by
+  intro i j mem
+  obtain ⟨tm, tm', di, dj, eq⟩ := h i j mem
+  exact ⟨tm, tm', di.mono ext, dj.mono ext, eq⟩
+
+private theorem TermCopyMemoValid.insert {s : parse.Input} {ps : List Model.Name} {ls : List RawUniv}
+    {memo next : DiscoveryMemo} {i j : U32} {tm tm' : Model.Term} {old}
+    (h : TermCopyMemoValid s ps ls memo) (di : DenotesTerm s i tm) (dj : DenotesTerm s j tm')
+    (spec : termCopyLevels ps ls tm = some tm')
+    (ins : std.collections.hash.map.HashMap.insert core.cmp.EqU32 U32.Insts.CoreHashHash
+      rustc_hash.FxBuildHasher.Insts.CoreHashBuildHasherFxHasher memo i j = .ok (old, next)) :
+    TermCopyMemoValid s ps ls next := by
+  intro k a mem
+  rcases Layered.Nbe.Physical.hashmap_insert_mem_u32 ins _ _ mem with ⟨rfl, rfl⟩ | prior
+  · exact ⟨_, _, di, dj, spec⟩
+  · exact h _ _ prior
+
+private theorem zeroRank_copy_finish {s₀ s : parse.Input} {ps : List Model.Name} {ls : List RawUniv}
+    {memo : DiscoveryMemo} {e : U32} {tm tm' : Model.Term}
+    {n : expr_ast.Node} {c : inductive.LevelCopy} {out : DiscoveryOut}
+    (phys : TermsPhysOK s.t) (grow : ArenasExtend s₀ s)
+    (state : ∀ t, { s with t := t } = { s₀ with t := t })
+    (valid : DiscoveryLevels s ps ls c) (cached : TermCopyMemoValid s ps ls memo)
+    (input : DenotesTerm s₀ e tm) (spec : termCopyLevels ps ls tm = some tm')
+    (built : ∀ (t : term.Terms) (r : U32), ArenasExtend s { s with t := t } →
+      Found t.scope n r → DenotesTerm { s with t := t } r tm')
+    (run : (do
+      let b ← scope_backend.Storage.same_node s.t.scope e n
+      if b then
+        let (_, updated) ← std.collections.hash.map.HashMap.insert core.cmp.EqU32 U32.Insts.CoreHashHash
+          rustc_hash.FxBuildHasher.Insts.CoreHashBuildHasherFxHasher memo e e
+        Result.ok (e, s.t, c, updated)
+      else
+        let (r, t1) ← term.Terms.node s.t n
+        let (_, updated) ← std.collections.hash.map.HashMap.insert core.cmp.EqU32 U32.Insts.CoreHashHash
+          rustc_hash.FxBuildHasher.Insts.CoreHashBuildHasherFxHasher memo e r
+        Result.ok (r, t1, c, updated)) = .ok out) :
+    TermCopied s₀ ps ls tm out := by
+  obtain ⟨same, test, run⟩ := bind_eq_ok run
+  split at run
+  · rename_i yes
+    have found : Found s.t.scope n e := by
+      unfold scope_backend.Storage.same_node at test
+      simp only [lift, bind_ok] at test
+      obtain ⟨p, hp, test⟩ := bind_eq_ok test
+      have cell := arenaCell_of_index (α := scope_backend.PackedNode) hp
+      rw [cast_usize_val] at cell
+      obtain ⟨old, packed, eq⟩ := same_packed_true phys.store.terms.store (yes ▸ test)
+      exact ⟨old, by rw [termCell_eq, cell, Option.bind_some]; exact packed, eq⟩
+    obtain ⟨⟨_, _⟩, ins, run⟩ := bind_eq_ok run
+    cases Result.ok_injective run
+    have outDen := built _ _ (ArenasExtend.refl _) found
+    unfold TermCopied; dsimp only; rw [← state]
+    exact ⟨phys, grow, valid, cached.insert (input.mono grow) outDen spec ins, _, outDen, spec⟩
+  · obtain ⟨⟨r, t⟩, write, run⟩ := bind_eq_ok run
+    obtain ⟨⟨_, _⟩, ins, run⟩ := bind_eq_ok run
+    cases Result.ok_injective run
+    obtain ⟨post, pre, _⟩ := terms_node_terms_frame phys write
+    have ext := arenasExtend_terms_of_prefix (s := s) phys post pre
+    have found := (terms_node_store_ok phys.store write).2.2.2
+    have outDen := built _ _ ext found
+    unfold TermCopied; dsimp only; rw [← state]
+    exact ⟨post, grow.trans ext, valid.mono ext, (cached.mono ext).insert
+      (input.mono (grow.trans ext)) outDen spec ins, _, outDen, spec⟩
+
+private theorem zeroRank_copy_leaf {s : parse.Input} {e : U32} {tm : Model.Term}
     {v : scope_backend.NodeView} {ps : List Model.Name} {ls : List RawUniv}
-    (input : DiscoveryExpr s e d) (read : scope_backend.Storage.view_node s.t.scope e = .ok v)
+    (input : DenotesTerm s e tm) (read : scope_backend.Storage.view_node s.t.scope e = .ok v)
     (leaf : match v with | .Bound _ | .Free _ | .Nat | .Str => True | _ => False) :
-    d.copyLevels ps ls = some d := by
-  obtain ⟨tm, den, eq⟩ := input
-  cases den with
+    termCopyLevels ps ls tm = some tm := by
+  cases input with
   | bound hc | free hc | sort hc | const hc | app hc | lam hc | pi hc | letE hc | proj hc | natLit hc | strLit hc =>
-    obtain ⟨p, hp, info⟩ := denotes_packed_view_of_cell hc
+    obtain ⟨_, _, info⟩ := denotes_packed_view_of_cell hc
     simp only at info
-    repeat' obtain ⟨left, info⟩ := info
+    repeat' obtain ⟨_, info⟩ := info
     rw [info] at read
     cases Result.ok_injective read
-    first | cases leaf; done | simp only [Model.Term.toOpen, OpenTerm.toClosedDExpr] at eq; first | (cases eq; done) | (cases eq; rfl)
+    first | cases leaf; done | rfl
 
-private def DiscoveryOutcome (s : parse.Input) (ps : List Model.Name) (ls : List RawUniv)
-    (d : DExpr SessionHead) :
-    (term.Terms × inductive.LevelCopy × DiscoveryMemo × expr_ast.Node) ⊕ DiscoveryOut → Prop
-  | .inr out => DiscoveryCopied s ps ls d out
-  | .inl (t,c,memo,node) =>
-    let s' := {s with t := t}
-    TermsPhysOK t ∧ ArenasExtend s s' ∧ DiscoveryLevels s' ps ls c ∧ DiscoveryMemoValid s' ps ls memo ∧
-    ∃ d', d.copyLevels ps ls = some d' ∧ ∀ (t' : term.Terms) (r : U32), ArenasExtend s' {s with t := t'} →
-      Found t'.scope node r → DiscoveryExpr {s with t := t'} r d'
-
-private theorem discovery_copy_go {ps : List Model.Name} {ls : List RawUniv} :
+private theorem zeroRank_copy_go {ps : List Model.Name} {ls : List RawUniv} :
     ∀ (t : term.Terms) (e : U32) (c : inductive.LevelCopy) (memo : DiscoveryMemo) (out : DiscoveryOut),
       inductive.copy_levels.go t e c memo = .ok out →
-      ∀ (s : parse.Input) (d : DExpr SessionHead), s.t = t → NameKeysOK s.env → TermsPhysOK t →
-        DiscoveryLevels s ps ls c → DiscoveryMemoValid s ps ls memo → DiscoveryExpr s e d →
-        DiscoveryCopied s ps ls d out := by
+      ∀ (s : parse.Input) (tm : Model.Term), s.t = t → NameKeysOK s.env → TermsPhysOK t →
+        DiscoveryLevels s ps ls c → TermCopyMemoValid s ps ls memo → DenotesTerm s e tm →
+        TermCopied s ps ls tm out := by
   partial_induct inductive.copy_levels.go
-  intro loop ih t e c memo out run s d eq keys phys valid cached input
+  intro loop ih t e c memo out run s tm eq keys phys valid cached input
   subst t
   obtain ⟨hit, get, run⟩ := bind_eq_ok run
   cases hit with
   | some value =>
     cases Result.ok_injective run
-    obtain ⟨_, d', ⟨_, den, dec⟩, post, spec⟩ := cached _ _ (hashmap_get_mem_u32 get)
-    obtain ⟨_, di, dd⟩ := input
-    rw [den.functional di, dd] at dec
-    cases Option.some.inj dec
-    exact ⟨phys, ArenasExtend.refl _, valid, cached, d', post, spec⟩
+    obtain ⟨_, tm', di, post, spec⟩ := cached _ _ (Layered.Nbe.Physical.hashmap_get_mem_u32 get)
+    cases di.functional input
+    exact ⟨phys, ArenasExtend.refl _, valid, cached, tm', post, spec⟩
   | none =>
     simp only [term.Terms.Insts.CoreOpsDerefDerefStorage.deref, bind_ok] at run
     obtain ⟨view, read, run⟩ := bind_eq_ok run
     obtain ⟨stage, select, run⟩ := bind_eq_ok run
-    have result : DiscoveryOutcome s ps ls d stage := by
-      obtain ⟨tm, den, dec⟩ := input
-      have info := key_view den read
+    have result : TermCopyOutcome s ps ls tm stage := by
+      have info := key_view input read
       cases view with
       | «Sort» l =>
         obtain ⟨u, rfl, du⟩ := info
-        cases Option.some.inj dec
         obtain ⟨⟨⟨j, flag⟩, c', t'⟩, call, select⟩ := bind_eq_ok select
         cases Result.ok_injective select
         obtain ⟨steps, kept, v, dv, spec⟩ := discovery_copy_level _ _ _ _ call s _ rfl keys phys valid du
         obtain ⟨post, ext⟩ := discovery_level_grow phys steps
-        refine ⟨post, ext, kept, cached.mono ext, .sort v.toRaw, ?_, ?_⟩
-        · simp [DExpr.copyLevels, spec]
+        refine ⟨post, ext, kept, cached.mono ext, .sort v, ?_, ?_⟩
+        · simp [termCopyLevels, spec, ULevel.ofRaw_toRaw]
         · intro t r grow found
-          exact ⟨_, .sort (Found.sort found) (dv.mono grow), rfl⟩
+          exact .sort (Found.sort found) (dv.mono grow)
       | Const n empty =>
         obtain ⟨m, levels, p, us, rfl, named, packed, args, levelsDen, nil⟩ := info
-        cases Option.some.inj dec
-        obtain ⟨⟨t',c',ua⟩, call, select⟩ := bind_eq_ok select
+        obtain ⟨⟨t', c', ua⟩, call, select⟩ := bind_eq_ok select
         cases Result.ok_injective select
         obtain ⟨steps, kept, vs, dv, spec⟩ := discovery_const (e := e) (c := n) (empty := empty)
           (memo := memo) keys phys valid packed args levelsDen nil call
         obtain ⟨post, ext⟩ := discovery_level_grow phys steps
-        refine ⟨post, ext, kept, cached.mono ext, .const (.name m) (vs.map ULevel.toRaw), ?_, ?_⟩
-        · simp only [DExpr.copyLevels, spec, Option.map_some]
+        refine ⟨post, ext, kept, cached.mono ext, .const m vs, ?_, ?_⟩
+        · have hmap : levels.mapM (fun u => (Leap.SessionTheory.univCopy ps ls u.toRaw).map fun p => ULevel.ofRaw p.1) = some vs := by
+            have h1 : ∀ (xs : List ULevel) (ys : List RawUniv),
+                (xs.map ULevel.toRaw).mapM (fun u => (Leap.SessionTheory.univCopy ps ls u).map Prod.fst) = some ys →
+                xs.mapM (fun u => (Leap.SessionTheory.univCopy ps ls u.toRaw).map fun p => ULevel.ofRaw p.1) =
+                  some (ys.map ULevel.ofRaw) := by
+              intro xs
+              induction xs with
+              | nil => intro ys h; cases Option.some.inj h; rfl
+              | cons x xs ihx =>
+                intro ys h
+                simp only [List.map_cons, List.mapM_cons, Bind.bind, Option.bind_eq_some_iff,
+                  Option.map_eq_some_iff, pure, Option.some.injEq] at h ⊢
+                obtain ⟨r, ⟨p, hp, rfl⟩, rs, hrs, rfl⟩ := h
+                exact ⟨ULevel.ofRaw p.1, ⟨p, hp, rfl⟩, rs.map ULevel.ofRaw, ihx rs hrs, rfl⟩
+            have h2 := h1 levels (vs.map ULevel.toRaw) spec
+            rw [List.map_map, show ULevel.ofRaw ∘ ULevel.toRaw = id from funext ULevel.ofRaw_toRaw, List.map_id] at h2
+            exact h2
+          simp [termCopyLevels, hmap]
         · rintro t r grow ⟨old, cell, same⟩
           cases old <;> simp [NodeSame] at same
           obtain ⟨rfl, usEq⟩ := same
-          refine ⟨_, .const cell (named.mono (ext.trans grow)) ?_, rfl⟩
+          refine .const cell (named.mono (ext.trans grow)) ?_
           rw [usEq]
           exact dv.imp fun _ _ dl => dl.mono grow
-      | App x y | Lam x y | Pi x y =>
-        obtain ⟨a,b,rfl,da,db⟩ := info
-        simp only [Model.Term.toOpen, OpenTerm.toClosedDExpr, Bind.bind, Option.bind_eq_some_iff,
-          pure, Option.some.injEq] at dec
-        obtain ⟨dx,hx,dy,hy,rfl⟩ := dec
-        obtain ⟨⟨i,t₁,c₁,m₁⟩, call, select⟩ := bind_eq_ok select
-        obtain ⟨p₁,g₁,v₁,k₁,dx',⟨a',da',ha⟩,cx⟩ := ih _ _ _ _ _ call s dx rfl keys phys valid cached ⟨a,da,hx⟩
-        obtain ⟨⟨j,t₂,c₂,m₂⟩, call', select⟩ := bind_eq_ok select
-        obtain ⟨p₂,g₂,v₂,k₂,dy',⟨b',db',hb⟩,cy⟩ := ih _ _ _ _ _ call' {s with t := t₁} dy rfl keys p₁ v₁ k₁
-          ⟨b,db.mono g₁,hy⟩
+      | App x y =>
+        obtain ⟨a, b, rfl, da, db⟩ := info
+        obtain ⟨⟨i, t₁, c₁, m₁⟩, call, select⟩ := bind_eq_ok select
+        obtain ⟨p₁, g₁, v₁, k₁, a', da', ca⟩ := ih _ _ _ _ _ call s a rfl keys phys valid cached da
+        obtain ⟨⟨j, t₂, c₂, m₂⟩, call', select⟩ := bind_eq_ok select
+        obtain ⟨p₂, g₂, v₂, k₂, b', db', cb⟩ := ih _ _ _ _ _ call' { s with t := t₁ } b rfl keys p₁ v₁ k₁ (db.mono g₁)
         cases Result.ok_injective select
-        first
-        | refine ⟨p₂, g₁.trans g₂, v₂, k₂, .app dx' dy', ?_, ?_⟩; focus simp [DExpr.copyLevels, cx, cy]; done
-        | refine ⟨p₂, g₁.trans g₂, v₂, k₂, .lam dx' dy', ?_, ?_⟩; focus simp [DExpr.copyLevels, cx, cy]; done
-        | refine ⟨p₂, g₁.trans g₂, v₂, k₂, .pi dx' dy', ?_, ?_⟩; focus simp [DExpr.copyLevels, cx, cy]
-        · intro t r grow found
-          have left := da'.mono (g₂.trans grow)
-          have right := db'.mono grow
-          first
-          | refine ⟨_, .app (Found.app found) left right, ?_⟩
-          | refine ⟨_, .lam (Found.lam found) left right, ?_⟩
-          | refine ⟨_, .pi (Found.pi found) left right, ?_⟩
-          simp only [Model.Term.toOpen, OpenTerm.toClosedDExpr, ha, hb, Bind.bind, Option.bind_some, pure]
+        refine ⟨p₂, g₁.trans g₂, v₂, k₂, .app a' b', by unfold termCopyLevels; rw [ca, cb]; rfl, ?_⟩
+        intro t r grow found
+        exact .app (Found.app found) (da'.mono (g₂.trans grow)) (db'.mono grow)
+      | Lam x y =>
+        obtain ⟨a, b, rfl, da, db⟩ := info
+        obtain ⟨⟨i, t₁, c₁, m₁⟩, call, select⟩ := bind_eq_ok select
+        obtain ⟨p₁, g₁, v₁, k₁, a', da', ca⟩ := ih _ _ _ _ _ call s a rfl keys phys valid cached da
+        obtain ⟨⟨j, t₂, c₂, m₂⟩, call', select⟩ := bind_eq_ok select
+        obtain ⟨p₂, g₂, v₂, k₂, b', db', cb⟩ := ih _ _ _ _ _ call' { s with t := t₁ } b rfl keys p₁ v₁ k₁ (db.mono g₁)
+        cases Result.ok_injective select
+        refine ⟨p₂, g₁.trans g₂, v₂, k₂, .lam a' b', by unfold termCopyLevels; rw [ca, cb]; rfl, ?_⟩
+        intro t r grow found
+        exact .lam (Found.lam found) (da'.mono (g₂.trans grow)) (db'.mono grow)
+      | Pi x y =>
+        obtain ⟨a, b, rfl, da, db⟩ := info
+        obtain ⟨⟨i, t₁, c₁, m₁⟩, call, select⟩ := bind_eq_ok select
+        obtain ⟨p₁, g₁, v₁, k₁, a', da', ca⟩ := ih _ _ _ _ _ call s a rfl keys phys valid cached da
+        obtain ⟨⟨j, t₂, c₂, m₂⟩, call', select⟩ := bind_eq_ok select
+        obtain ⟨p₂, g₂, v₂, k₂, b', db', cb⟩ := ih _ _ _ _ _ call' { s with t := t₁ } b rfl keys p₁ v₁ k₁ (db.mono g₁)
+        cases Result.ok_injective select
+        refine ⟨p₂, g₁.trans g₂, v₂, k₂, .pi a' b', by unfold termCopyLevels; rw [ca, cb]; rfl, ?_⟩
+        intro t r grow found
+        exact .pi (Found.pi found) (da'.mono (g₂.trans grow)) (db'.mono grow)
       | Proj n i x =>
         obtain ⟨m, a, rfl, named, da⟩ := info
-        simp only [Model.Term.toOpen, OpenTerm.toClosedDExpr, Bind.bind, Option.bind_eq_some_iff,
-          pure, Option.some.injEq] at dec
-        obtain ⟨dx,hx,rfl⟩ := dec
-        obtain ⟨⟨j,t₁,c₁,m₁⟩, call, select⟩ := bind_eq_ok select
+        obtain ⟨⟨j, t₁, c₁, m₁⟩, call, select⟩ := bind_eq_ok select
         cases Result.ok_injective select
-        obtain ⟨p₁,g₁,v₁,k₁,dx',⟨a',da',ha⟩,cx⟩ := ih _ _ _ _ _ call s dx rfl keys phys valid cached ⟨a,da,hx⟩
-        refine ⟨p₁,g₁,v₁,k₁,.proj (.name m) i.val dx', ?_, ?_⟩
-        · simp [DExpr.copyLevels, cx]
+        obtain ⟨p₁, g₁, v₁, k₁, a', da', ca⟩ := ih _ _ _ _ _ call s a rfl keys phys valid cached da
+        refine ⟨p₁, g₁, v₁, k₁, .proj m i.val a', ?_, ?_⟩
+        · unfold termCopyLevels; rw [ca]; rfl
         · intro t r grow found
-          refine ⟨_, .proj (Found.proj found) (named.mono (g₁.trans grow)) (da'.mono grow), ?_⟩
-          simp [Model.Term.toOpen, OpenTerm.toClosedDExpr, ha]
+          exact .proj (Found.proj found) (named.mono (g₁.trans grow)) (da'.mono grow)
       | Let x y z =>
-        obtain ⟨a,b,f,rfl,da,db,df⟩ := info
-        simp only [Model.Term.toOpen, OpenTerm.toClosedDExpr, Bind.bind, Option.bind_eq_some_iff,
-          pure, Option.some.injEq] at dec
-        obtain ⟨dx,hx,dy,hy,dz,hz,rfl⟩ := dec
-        obtain ⟨⟨i,t₁,c₁,m₁⟩, call, select⟩ := bind_eq_ok select
-        obtain ⟨p₁,g₁,v₁,k₁,dx',⟨a',da',ha⟩,cx⟩ := ih _ _ _ _ _ call s dx rfl keys phys valid cached ⟨a,da,hx⟩
-        obtain ⟨⟨j,t₂,c₂,m₂⟩, call', select⟩ := bind_eq_ok select
-        obtain ⟨p₂,g₂,v₂,k₂,dy',⟨b',db',hb⟩,cy⟩ := ih _ _ _ _ _ call' {s with t := t₁} dy rfl keys p₁ v₁ k₁ ⟨b,db.mono g₁,hy⟩
-        obtain ⟨⟨k,t₃,c₃,m₃⟩, call'', select⟩ := bind_eq_ok select
-        obtain ⟨p₃,g₃,v₃,k₃,dz',⟨f',df',hf⟩,cz⟩ := ih _ _ _ _ _ call'' {s with t := t₂} dz rfl keys p₂ v₂ k₂
-          ⟨f,df.mono (g₁.trans g₂),hz⟩
+        obtain ⟨a, b, f, rfl, da, db, df⟩ := info
+        obtain ⟨⟨i, t₁, c₁, m₁⟩, call, select⟩ := bind_eq_ok select
+        obtain ⟨p₁, g₁, v₁, k₁, a', da', ca⟩ := ih _ _ _ _ _ call s a rfl keys phys valid cached da
+        obtain ⟨⟨j, t₂, c₂, m₂⟩, call', select⟩ := bind_eq_ok select
+        obtain ⟨p₂, g₂, v₂, k₂, b', db', cb⟩ := ih _ _ _ _ _ call' { s with t := t₁ } b rfl keys p₁ v₁ k₁ (db.mono g₁)
+        obtain ⟨⟨k, t₃, c₃, m₃⟩, call'', select⟩ := bind_eq_ok select
+        obtain ⟨p₃, g₃, v₃, k₃, f', df', cf⟩ := ih _ _ _ _ _ call'' { s with t := t₂ } f rfl keys p₂ v₂ k₂ (df.mono (g₁.trans g₂))
         cases Result.ok_injective select
-        refine ⟨p₃, (g₁.trans g₂).trans g₃, v₃, k₃, .letE dx' dy' dz', ?_, ?_⟩
-        · simp [DExpr.copyLevels, cx, cy, cz]
+        refine ⟨p₃, (g₁.trans g₂).trans g₃, v₃, k₃, .letE a' b' f', ?_, ?_⟩
+        · unfold termCopyLevels; rw [ca, cb, cf]; rfl
         · rintro t r grow ⟨old, cell, same⟩
           cases old <;> simp [NodeSame] at same
-          obtain ⟨rfl,rfl,rfl⟩ := same
-          refine ⟨_, .letE cell (da'.mono ((g₂.trans g₃).trans grow)) (db'.mono (g₃.trans grow))
-            (df'.mono grow), ?_⟩
-          simp [Model.Term.toOpen, OpenTerm.toClosedDExpr, ha,hb,hf]
+          obtain ⟨rfl, rfl, rfl⟩ := same
+          exact .letE cell (da'.mono ((g₂.trans g₃).trans grow)) (db'.mono (g₃.trans grow)) (df'.mono grow)
       | _ =>
         cases Result.ok_injective select
-        exact ⟨phys, ArenasExtend.refl _, valid, cached, d, ⟨tm,den,dec⟩, discovery_leaf ⟨tm,den,dec⟩ read trivial⟩
+        exact ⟨phys, ArenasExtend.refl _, valid, cached, tm, input, zeroRank_copy_leaf input read trivial⟩
     cases stage with
     | inr out' =>
       cases Result.ok_injective run
       exact result
     | inl built =>
-      obtain ⟨t',c',m',n⟩ := built
-      obtain ⟨post,ext,kept,cache',d',spec,node⟩ := result
-      exact discovery_finish (s := {s with t := t'}) (n := n) post ext (fun _ => rfl) kept cache' input spec node run
+      obtain ⟨t', c', m', n⟩ := built
+      obtain ⟨post, ext, kept, cache', tm', spec, node⟩ := result
+      exact zeroRank_copy_finish (s := { s with t := t' }) (n := n) post ext (fun _ => rfl) kept cache' input spec node run
 
-private theorem discovery_copy_nil (ls : List RawUniv) (d : DExpr SessionHead) :
-    d.copyLevels [] ls = some d := by
-  have level : ∀ u, univCopy [] ls u = some (u, false) := by
-    intro u
-    induction u <;> simp_all [univCopy]
-  induction d with
-  | const h us =>
-    have many : us.mapM (fun u => (univCopy [] ls u).map Prod.fst) = some us := by
-      induction us <;> simp_all [List.mapM_cons]
-    simp [DExpr.copyLevels, many]
-  | _ => simp_all [DExpr.copyLevels]
-
-private theorem discovery_copy_levels {s : parse.Input} {e r : U32} {t : term.Terms}
-    {params levels : Slice U32} {ps : List Model.Name} {ls : List RawUniv} {d : DExpr SessionHead}
+private theorem zeroRank_copy_levels {s : parse.Input} {e r : U32} {t : term.Terms}
+    {params levels : Slice U32} {ps : List Model.Name} {ls : List RawUniv} {tm : Model.Term}
     (keys : NameKeysOK s.env) (phys : TermsPhysOK s.t)
     (names : List.Forall₂ (DenotesName s) params.val ps)
     (den : List.Forall₂ (fun i l => ∃ u, DenotesLevel s i u ∧ u.toRaw = l) levels.val ls)
-    (input : DiscoveryExpr s e d)
-    (run : inductive.copy_levels s.t e params levels = .ok (.Ok r,t)) :
-    ps.length = ls.length ∧ TermsPhysOK t ∧ ArenasExtend s {s with t := t} ∧
-    ∃ d', DiscoveryExpr {s with t := t} r d' ∧ d.copyLevels ps ls = some d' := by
+    (input : DenotesTerm s e tm)
+    (run : inductive.copy_levels s.t e params levels = .ok (.Ok r, t)) :
+    ps.length = ls.length ∧ TermsPhysOK t ∧ ArenasExtend s { s with t := t } ∧
+    ∃ tm', DenotesTerm { s with t := t } r tm' ∧ termCopyLevels ps ls tm = some tm' := by
   unfold inductive.copy_levels at run
   dsimp only at run
   split at run
@@ -53249,7 +53273,7 @@ private theorem discovery_copy_levels {s : parse.Input} {e r : U32} {t : term.Te
       cases h : params.val <;> simp [h, yes] at test ⊢
     rw [nil] at names
     cases names
-    exact ⟨phys, ArenasExtend.refl _, d, input, discovery_copy_nil ls d⟩
+    exact ⟨phys, ArenasExtend.refl _, tm, input, termCopyLevels_nil ls tm⟩
   obtain ⟨c, created, run⟩ := bind_eq_ok run
   obtain ⟨memo, init, run⟩ := bind_eq_ok run
   have valid : DiscoveryLevels s ps ls c := by
@@ -53260,13 +53284,134 @@ private theorem discovery_copy_levels {s : parse.Input} {e r : U32} {t : term.Te
     refine ⟨names, den, fun _ _ mem => ?_, fun _ _ _ mem => ?_⟩
     · simp [newHashEmpty nz] at mem
     · simp [newHashEmpty cp] at mem
-  have cached : DiscoveryMemoValid s ps ls memo := by
+  have cached : TermCopyMemoValid s ps ls memo := by
     intro i j mem
     simp [newHashEmpty init] at mem
   obtain ⟨⟨_, _, _, _⟩, step, run⟩ := bind_eq_ok run
   cases Result.ok_injective run
-  obtain ⟨post, ext, _, _, result⟩ := discovery_copy_go _ _ _ _ _ step s d rfl keys phys valid cached input
+  obtain ⟨post, ext, _, _, result⟩ := zeroRank_copy_go _ _ _ _ _ step s tm rfl keys phys valid cached input
   exact ⟨post, ext, result⟩
+
+private theorem termCopyLevels_toClosedDExpr {ps : List Model.Name} {ls : List RawUniv} :
+    ∀ {tm tm' : Model.Term} {d : DExpr SessionHead},
+      termCopyLevels ps ls tm = some tm' →
+      tm.toOpen.toClosedDExpr = some d →
+      ∃ d', tm'.toOpen.toClosedDExpr = some d' ∧ d.copyLevels ps ls = some d' := by
+  intro tm
+  induction tm with
+  | bound i =>
+    intro tm' d hcopy hdec
+    simp only [termCopyLevels, Option.some.injEq] at hcopy; subst hcopy
+    simp only [Model.Term.toOpen, OpenTerm.toClosedDExpr, Option.some.injEq] at hdec; subst hdec
+    exact ⟨.bound i, rfl, rfl⟩
+  | free x =>
+    intro tm' d _ hdec
+    simp only [Model.Term.toOpen, OpenTerm.toClosedDExpr] at hdec
+    cases hdec
+  | sort u =>
+    intro tm' d hcopy hdec
+    simp only [termCopyLevels, Option.map_eq_some_iff] at hcopy
+    obtain ⟨p, hp, rfl⟩ := hcopy
+    simp only [Model.Term.toOpen, OpenTerm.toClosedDExpr, Option.some.injEq] at hdec; subst hdec
+    refine ⟨.sort p.1, ?_, ?_⟩
+    · simp only [Model.Term.toOpen, OpenTerm.toClosedDExpr, ULevel.toRaw_ofRaw]
+    · simp only [DExpr.copyLevels, hp, Option.map_some]
+  | const h us =>
+    intro tm' d hcopy hdec
+    simp only [termCopyLevels, Option.map_eq_some_iff] at hcopy
+    obtain ⟨vs, hvs, rfl⟩ := hcopy
+    simp only [Model.Term.toOpen, OpenTerm.toClosedDExpr, Option.some.injEq] at hdec; subst hdec
+    have hmap : (us.map ULevel.toRaw).mapM (fun u => (Leap.SessionTheory.univCopy ps ls u).map Prod.fst) =
+        some (vs.map ULevel.toRaw) := by
+      induction us generalizing vs with
+      | nil => cases Option.some.inj hvs; rfl
+      | cons u rest ih =>
+        simp only [List.mapM_cons, Bind.bind, Option.bind_eq_some_iff, Option.map_eq_some_iff,
+          pure, Option.some.injEq] at hvs
+        obtain ⟨v, ⟨p, hp, rfl⟩, vs', hvs', rfl⟩ := hvs
+        simp only [List.map_cons, List.mapM_cons, hp, Option.map_some, ih vs' hvs',
+          Bind.bind, Option.bind_some, pure, ULevel.toRaw_ofRaw]
+    refine ⟨.const (.name h) (vs.map ULevel.toRaw), rfl, ?_⟩
+    simp only [DExpr.copyLevels, hmap, Option.map_some]
+  | app f a ihf iha =>
+    intro tm' d hcopy hdec
+    simp only [termCopyLevels, Bind.bind, Option.bind_eq_some_iff, pure, Option.some.injEq] at hcopy
+    obtain ⟨f', hf', a', ha', rfl⟩ := hcopy
+    simp only [Model.Term.toOpen, OpenTerm.toClosedDExpr, Bind.bind, Option.bind_eq_some_iff, pure, Option.some.injEq] at hdec
+    obtain ⟨df, hdf, da, hda, rfl⟩ := hdec
+    obtain ⟨df', hdf', hcf⟩ := ihf hf' hdf
+    obtain ⟨da', hda', hca⟩ := iha ha' hda
+    refine ⟨.app df' da', ?_, ?_⟩
+    · simp only [Model.Term.toOpen, OpenTerm.toClosedDExpr, hdf', hda', Bind.bind, Option.bind_some, pure]
+    · simp only [DExpr.copyLevels, hcf, hca, Bind.bind, Option.bind_some]
+  | lam t b iht ihb =>
+    intro tm' d hcopy hdec
+    simp only [termCopyLevels, Bind.bind, Option.bind_eq_some_iff, pure, Option.some.injEq] at hcopy
+    obtain ⟨t', ht', b', hb', rfl⟩ := hcopy
+    simp only [Model.Term.toOpen, OpenTerm.toClosedDExpr, Bind.bind, Option.bind_eq_some_iff, pure, Option.some.injEq] at hdec
+    obtain ⟨dt, hdt, db, hdb, rfl⟩ := hdec
+    obtain ⟨dt', hdt', hct⟩ := iht ht' hdt
+    obtain ⟨db', hdb', hcb⟩ := ihb hb' hdb
+    refine ⟨.lam dt' db', ?_, ?_⟩
+    · simp only [Model.Term.toOpen, OpenTerm.toClosedDExpr, hdt', hdb', Bind.bind, Option.bind_some, pure]
+    · simp only [DExpr.copyLevels, hct, hcb, Bind.bind, Option.bind_some]
+  | pi t b iht ihb =>
+    intro tm' d hcopy hdec
+    simp only [termCopyLevels, Bind.bind, Option.bind_eq_some_iff, pure, Option.some.injEq] at hcopy
+    obtain ⟨t', ht', b', hb', rfl⟩ := hcopy
+    simp only [Model.Term.toOpen, OpenTerm.toClosedDExpr, Bind.bind, Option.bind_eq_some_iff, pure, Option.some.injEq] at hdec
+    obtain ⟨dt, hdt, db, hdb, rfl⟩ := hdec
+    obtain ⟨dt', hdt', hct⟩ := iht ht' hdt
+    obtain ⟨db', hdb', hcb⟩ := ihb hb' hdb
+    refine ⟨.pi dt' db', ?_, ?_⟩
+    · simp only [Model.Term.toOpen, OpenTerm.toClosedDExpr, hdt', hdb', Bind.bind, Option.bind_some, pure]
+    · simp only [DExpr.copyLevels, hct, hcb, Bind.bind, Option.bind_some]
+  | letE t v b iht ihv ihb =>
+    intro tm' d hcopy hdec
+    simp only [termCopyLevels, Bind.bind, Option.bind_eq_some_iff, pure, Option.some.injEq] at hcopy
+    obtain ⟨t', ht', v', hv', b', hb', rfl⟩ := hcopy
+    simp only [Model.Term.toOpen, OpenTerm.toClosedDExpr, Bind.bind, Option.bind_eq_some_iff, pure, Option.some.injEq] at hdec
+    obtain ⟨dt, hdt, dv, hdv, db, hdb, rfl⟩ := hdec
+    obtain ⟨dt', hdt', hct⟩ := iht ht' hdt
+    obtain ⟨dv', hdv', hcv⟩ := ihv hv' hdv
+    obtain ⟨db', hdb', hcb⟩ := ihb hb' hdb
+    refine ⟨.letE dt' dv' db', ?_, ?_⟩
+    · simp only [Model.Term.toOpen, OpenTerm.toClosedDExpr, hdt', hdv', hdb', Bind.bind, Option.bind_some, pure]
+    · simp only [DExpr.copyLevels, hct, hcv, hcb, Bind.bind, Option.bind_some]
+  | proj s i e ihe =>
+    intro tm' d hcopy hdec
+    simp only [termCopyLevels, Bind.bind, Option.bind_eq_some_iff, pure, Option.some.injEq] at hcopy
+    obtain ⟨e', he', rfl⟩ := hcopy
+    simp only [Model.Term.toOpen, OpenTerm.toClosedDExpr, Bind.bind, Option.bind_eq_some_iff, pure, Option.some.injEq] at hdec
+    obtain ⟨de, hde, rfl⟩ := hdec
+    obtain ⟨de', hde', hce⟩ := ihe he' hde
+    refine ⟨.proj (.name s) i de', ?_, ?_⟩
+    · simp only [Model.Term.toOpen, OpenTerm.toClosedDExpr, hde', Bind.bind, Option.bind_some, pure]
+    · simp only [DExpr.copyLevels, hce, Option.map_some]
+  | natLit n =>
+    intro tm' d hcopy hdec
+    simp only [termCopyLevels, Option.some.injEq] at hcopy; subst hcopy
+    simp only [Model.Term.toOpen, OpenTerm.toClosedDExpr, Option.some.injEq] at hdec; subst hdec
+    exact ⟨.natLit n, rfl, rfl⟩
+  | strLit s =>
+    intro tm' d hcopy hdec
+    simp only [termCopyLevels, Option.some.injEq] at hcopy; subst hcopy
+    simp only [Model.Term.toOpen, OpenTerm.toClosedDExpr, Option.some.injEq] at hdec; subst hdec
+    exact ⟨.strLit s, rfl, rfl⟩
+
+private theorem discovery_copy_levels {s : parse.Input} {e r : U32} {t : term.Terms}
+    {params levels : Slice U32} {ps : List Model.Name} {ls : List RawUniv} {d : DExpr SessionHead}
+    (keys : NameKeysOK s.env) (phys : TermsPhysOK s.t)
+    (names : List.Forall₂ (DenotesName s) params.val ps)
+    (den : List.Forall₂ (fun i l => ∃ u, DenotesLevel s i u ∧ u.toRaw = l) levels.val ls)
+    (input : DiscoveryExpr s e d)
+    (run : inductive.copy_levels s.t e params levels = .ok (.Ok r,t)) :
+    ps.length = ls.length ∧ TermsPhysOK t ∧ ArenasExtend s {s with t := t} ∧
+    ∃ d', DiscoveryExpr {s with t := t} r d' ∧ d.copyLevels ps ls = some d' := by
+  obtain ⟨tm, htm, hdec⟩ := input
+  obtain ⟨hlen, hphys, hext, tm', htm', hcopy⟩ := zeroRank_copy_levels keys phys names den htm run
+  obtain ⟨d', hdec', hcopyD⟩ := termCopyLevels_toClosedDExpr hcopy hdec
+  exact ⟨hlen, hphys, hext, d', ⟨tm', htm', hdec'⟩, hcopyD⟩
 
 private theorem discovery_lift_free {np amount depth : Nat} {e : OpenTerm} {d : DExpr SessionHead}
     (closed : e.ClosedAt depth) (eq : closeFreeAt np depth e = some d) :
@@ -61121,44 +61266,53 @@ private structure BlockFlatRowsPost (out : parse.Input) (raw : List env.Decl)
     (((blockFlatRows out raw).drop b.types.length).take (totalCtorsT b))
   package : InstalledPackageT (blockFlatRows out raw) b.types.length (totalCtorsT b) pkg
 
-/-- S6's installed rows must be read back in layout order. S3 describes the provisional former
-kinds before S7's metadata update, S4 checks constructor shapes, and S6 relates the concrete
-recursor vector to the generated member views. The installed formers, constructors and recursors
-have unique denotations by `denotesRow_functional_of_nonquot`, so `blockFlatRows` reads each row
-independently of the choice of its denotation witness. -/
-private theorem block_flat_installed_rows {s₁ cur out : parse.Input} {checks outStore : nbe.Store}
+/-- Shared safe front-row reading for both flat (`nested = 0`) and nested (`nested = reg.length`) blocks:
+denotes the final former and constructor rows, relates their raw and model name lists, proves their flags are
+clear, and establishes the former and constructor layout clauses for any recursor tail `tail`. -/
+private theorem block_safe_front_rows_core {s₁ cur out : parse.Input} {checks : nbe.Store}
     {k : Model.K} {g : RepGhost} {rows : List Model.Row}
     {b : BlockDecl} {inds : alloc.vec.Vec inductive.Ind} {ctors : alloc.vec.Vec inductive.Ctor}
     {header : inductive.BlockHeader} {first : inductive.Ind} {ps : List Model.Name}
-    {recnames : alloc.vec.Vec U32} {used : NameSet} {generated : alloc.vec.Vec env.Decl}
-    {recursive reflexive : Bool} {res : U32} {idx : alloc.vec.Vec U32}
-    {result : ULevel} {indexLevels : List ULevel} {views : List GeneratedMemberG} {pkg : GeneratedPackageT}
+    {recnames : alloc.vec.Vec U32} {used : NameSet}
+    {recursive reflexive : Bool} {nested : Usize} {nestedCount : Nat}
+    {res : U32} {idx : alloc.vec.Vec U32} {result : ULevel} {indexLevels : List ULevel}
     (hfront : BlockFrontOut s₁ k g rows inds ctors header b first ps recnames used cur checks)
-    (hsafe : blockSafeB b = true)
-    (hpost : BlockStageNeutral s₁ g rows (blockFlatStageRaw first inds ctors header.names generated recursive res idx)
-      out outStore)
-    (hext : ArenasExtend cur out)
-    (hcount : idx.val.length = inds.val.length)
-    (hres : DenotesLevel out res result) (hidx : List.Forall₂ (DenotesLevel out) idx.val indexLevels)
-    (hnames : generated.val.map (·.name) = recnames.val)
-    (hgenerated : List.Forall₂ (DenotesGeneratedMember out (GenHead.close (fun _ => .anonymous)))
-      generated.val views)
-    (hpkg : views.mapM GeneratedMemberG.toMemberT? = some pkg) (hlevels : BlockPackageLevels pkg) :
-    BlockFlatRowsPost out (blockFlatFinalRaw first inds ctors generated recursive reflexive res idx)
-      b recursive reflexive result indexLevels pkg := by
+    (hsafe : blockSafeB b = true) (hext : ArenasExtend cur out)
+    (hcount : idx.val.length = inds.val.length) (hnested : nested.val = nestedCount)
+    (hres : DenotesLevel out res result) (hidx : List.Forall₂ (DenotesLevel out) idx.val indexLevels) :
+    let former (pair : Model.IndDecl × ULevel) : Model.Row :=
+      ⟨pair.1.sig.name, pair.1.sig.params, pair.1.sig.type,
+        .former b.params pair.1.indices (pair.1.ctors.map (·.sig.name)) recursive reflexive nestedCount
+          (b.types.map (·.sig.name)) result pair.2, false, false⟩
+    let ctor (pair : Model.IndDecl × Model.CtorDecl) : Model.Row :=
+      ⟨pair.2.sig.name, pair.2.sig.params, pair.2.sig.type,
+        .ctor pair.1.sig.name b.params pair.2.fields, false, false⟩
+    let fs := (b.types.zip indexLevels).map former
+    let cs := (b.types.flatMap fun i => i.ctors.map (i, ·)).map ctor
+    indexLevels.length = b.types.length ∧
+    fs.length = b.types.length ∧
+    cs.length = totalCtorsT b ∧
+    List.Forall₂ (DenotesRow out) (blockFinalFormerRows inds.val recursive reflexive nested res idx.val) fs ∧
+    List.Forall₂ (DenotesRow out) (blockCtorRows first (alloc.vec.Vec.deref ctors)) cs ∧
+    (blockFinalFormerRows inds.val recursive reflexive nested res idx.val ++
+      blockCtorRows first (alloc.vec.Vec.deref ctors)).map (·.name) =
+      inds.val.map (·.d.name) ++ ctors.val.map (·.d.name) ∧
+    fs.map (·.name) = b.types.map (·.sig.name) ∧
+    cs.map (·.name) = b.types.flatMap (fun i => i.ctors.map (·.sig.name)) ∧
+    (∀ r ∈ fs ++ cs, r.unsafeFlag = false ∧ r.partialFlag = false) ∧
+    (∀ (tail : List Model.Row) (j : Fin b.types.length),
+      ∃ r, (fs ++ cs ++ tail)[j.val]? = some r ∧ SigEq (b.types[j.val]'j.isLt).sig r ∧
+        ∃ idxL, indexLevels[j.val]? = some idxL ∧
+          r.kind = .former b.params (b.types[j.val]'j.isLt).indices
+            ((b.types[j.val]'j.isLt).ctors.map (·.sig.name)) recursive reflexive nestedCount
+            (b.types.map (·.sig.name)) result idxL) ∧
+    (∀ (tail : List Model.Row),
+      List.Forall₂ (fun pair r => SigEq pair.2.sig r ∧ r.kind = .ctor pair.1.sig.name b.params pair.2.fields)
+        (b.types.flatMap fun i => i.ctors.map (i, ·))
+        (((fs ++ cs ++ tail).drop b.types.length).take (totalCtorsT b))) := by
+  intro former ctor fs cs
   have hin := hfront.safeInputs hsafe
-  let former (pair : Model.IndDecl × ULevel) : Model.Row :=
-    let (i, l) := pair
-    ⟨i.sig.name, i.sig.params, i.sig.type,
-      .former b.params i.indices (i.ctors.map (·.sig.name)) recursive reflexive 0
-        (b.types.map (·.sig.name)) result l, false, false⟩
-  let ctor (pair : Model.IndDecl × Model.CtorDecl) : Model.Row :=
-    ⟨pair.2.sig.name, pair.2.sig.params, pair.2.sig.type,
-      .ctor pair.1.sig.name b.params pair.2.fields, false, false⟩
-  let fs := (b.types.zip indexLevels).map former
   let ctorSigs := b.types.flatMap fun i => i.ctors.map (i, ·)
-  let cs := ctorSigs.map ctor
-  let gs := pkg.map flatGeneratedRow
   have families := hfront.denotes.2.2.2.2.2.2.2.2
   have levelsLen : indexLevels.length = b.types.length :=
     hidx.length_eq.symm.trans (hcount.trans hfront.primaryCount)
@@ -61175,17 +61329,12 @@ private theorem block_flat_installed_rows {s₁ cur out : parse.Input} {checks o
         simp only [List.foldl_cons, ih, List.flatMap_cons, List.length_append, List.length_map]
         omega
     simpa [ctorSigs, totalCtorsT] using (lengths b.types 0).symm
-  have cLen : cs.length = totalCtorsT b := by simp [cs, ctorSigsLen]
-  have gLen : pkg.length = b.types.length := by
-    have h := List.forall₂_map_right_iff.mp (denotes_flat_generated_rows hgenerated hpkg)
-    have hnamesLen := congrArg List.length hnames
-    simp only [List.length_map] at hnamesLen
-    exact h.length_eq.symm.trans (hnamesLen.trans hfront.recnames.1)
+  have cLen : cs.length = totalCtorsT b := (List.length_map _).trans ctorSigsLen
   have familyNames : List.Forall₂ (DenotesName out) (inds.val.map (·.d.name)) (b.types.map (·.sig.name)) := by
     simpa only [List.forall₂_map_left_iff, List.forall₂_map_right_iff] using
       families.imp (fun _ _ h => h.1.1.mono hext)
   have readFormers : List.Forall₂ (DenotesRow out)
-      (blockFinalFormerRows inds.val recursive reflexive 0#usize res idx.val) fs := by
+      (blockFinalFormerRows inds.val recursive reflexive nested res idx.val) fs := by
     apply List.forall₂_iff_get.mpr
     refine ⟨by simp [blockFinalFormerRows, hcount, hfront.primaryCount, fLen], ?_⟩
     intro j hj hj'
@@ -61196,23 +61345,24 @@ private theorem block_flat_installed_rows {s₁ cur out : parse.Input} {checks o
     have hi := List.Forall₂.getElem families j hji hjb
     have hl := List.Forall₂.getElem hidx j hjl hjl'
     have ct := hi.2.2.2.2.2.2.2.2
-    have ctorNames : List.Forall₂ (DenotesName out) inds.val[j].ctors.val (b.types[j].ctors.map (·.sig.name)) := by
-      rw [hi.2.2.2.2.1, ← List.zipIdx_map_fst (l := ctors.val.filter (fun c => c.induct == inds.val[j].d.name))]
+    have ctorNames : List.Forall₂ (DenotesName out) (inds.val[j]'hji).ctors.val
+        ((b.types[j]'hjb).ctors.map (·.sig.name)) := by
+      rw [hi.2.2.2.2.1, ← List.zipIdx_map_fst (l := ctors.val.filter (fun c => c.induct == (inds.val[j]'hji).d.name))]
       simpa only [List.map_map, List.forall₂_map_left_iff, List.forall₂_map_right_iff, Function.comp_def] using
         ct.imp (fun _ _ h => h.1.1.mono hext)
-    have allNames : List.Forall₂ (DenotesName out) inds.val[j].all.val (b.types.map (·.sig.name)) := by
+    have allNames : List.Forall₂ (DenotesName out) (inds.val[j]'hji).all.val (b.types.map (·.sig.name)) := by
       rw [hi.2.2.2.1, hfront.denotes.2.2.1]
       exact familyNames
-    have unsafeEq := (hin.2.2.1 inds.val[j] (by
+    have unsafeEq := (hin.2.2.1 (inds.val[j]'hji) (by
       simp only [vec_deref_val]
       exact List.getElem_mem hji)).1
     have sign := hi.1.mono hext
     simpa only [List.get_eq_getElem, blockFinalFormerRows, fs, List.getElem_map, List.getElem_zip,
       former, blockFinalFormerRow] using
-      (show DenotesRow out (blockFinalFormerRow inds.val[j] recursive reflexive 0#usize res idx.val[j])
-        (former (b.types[j], indexLevels[j])) from
+      (show DenotesRow out (blockFinalFormerRow (inds.val[j]'hji) recursive reflexive nested res (idx.val[j]'hjl))
+        (former (b.types[j]'hjb, indexLevels[j]'hjl')) from
         ⟨sign.1, sign.2.1, sign.2.2,
-          ⟨hi.2.2.2.2.2.1, hi.2.2.2.2.2.2.1, ctorNames, rfl, rfl, rfl, allNames, hres, hl⟩,
+          ⟨hi.2.2.2.2.2.1, hi.2.2.2.2.2.2.1, ctorNames, rfl, rfl, hnested, allNames, hres, hl⟩,
           unsafeEq, hi.2.2.1⟩)
   let FamilyRel (i : inductive.Ind) (d : Model.IndDecl) : Prop :=
     DenotesSig cur i.d d.sig ∧
@@ -61249,6 +61399,101 @@ private theorem block_flat_installed_rows {s₁ cur out : parse.Input} {checks o
     rw [vec_deref_val, List.forall₂_map_left_iff, List.forall₂_map_right_iff]
     nth_rw 1 [show ctors.val = _ from hfront.order]
     exact readCtorFamilies ctorFamilies
+  have rawFrontNames : (blockFinalFormerRows inds.val recursive reflexive nested res idx.val ++
+      blockCtorRows first (alloc.vec.Vec.deref ctors)).map (·.name) =
+      inds.val.map (·.d.name) ++ ctors.val.map (·.d.name) := by
+    simp only [blockFinalFormerRows, blockFinalFormerRow, blockCtorRows, blockCtorRow, vec_deref_val,
+      List.map_append, List.map_map, Function.comp_def]
+    have zipped := List.map_fst_zip (l₁ := inds.val) (l₂ := idx.val)
+      (by omega : inds.val.length ≤ idx.val.length)
+    have names := congrArg (List.map (fun (i : inductive.Ind) => i.d.name)) zipped
+    simp only [List.map_map, Function.comp_def] at names
+    rw [names]
+  have fNames : fs.map (·.name) = b.types.map (·.sig.name) := by
+    simp only [fs, List.map_map, Function.comp_def, former]
+    change ((b.types.zip indexLevels).map fun p => p.1.sig.name) = _
+    have zipped := List.map_fst_zip (l₁ := b.types) (l₂ := indexLevels)
+      (by omega : b.types.length ≤ indexLevels.length)
+    simpa only [List.map_map, Function.comp_def] using
+      congrArg (List.map (fun (i : Model.IndDecl) => i.sig.name)) zipped
+  have cNames : cs.map (·.name) = b.types.flatMap (fun i => i.ctors.map (·.sig.name)) := by
+    simp [cs, ctor, List.map_flatMap, List.map_map, Function.comp_def]
+  refine ⟨levelsLen, fLen, cLen, readFormers, readCtors, rawFrontNames, fNames, cNames, ?_, ?_, ?_⟩
+  · intro r hr
+    simp only [List.mem_append] at hr
+    rcases hr with hr | hr
+    · obtain ⟨⟨_, _⟩, _, rfl⟩ := List.mem_map.mp hr
+      exact ⟨rfl, rfl⟩
+    · obtain ⟨⟨_, _⟩, _, rfl⟩ := List.mem_map.mp hr
+      exact ⟨rfl, rfl⟩
+  · intro tail j
+    have hb : j.val < b.types.length := j.isLt
+    have hl : j.val < indexLevels.length := levelsLen.symm ▸ hb
+    have hf : j.val < fs.length := fLen.symm ▸ hb
+    refine ⟨former (b.types[j.val]'hb, indexLevels[j.val]'hl), ?_, ⟨rfl, rfl, rfl⟩, _, ?_, rfl⟩
+    · rw [List.getElem?_append_left (by simp only [List.length_append, fLen]; omega),
+        List.getElem?_append_left hf]
+      have hzip : j.val < (b.types.zip indexLevels).length := by
+        simp only [List.length_zip, levelsLen, Nat.min_self]
+        exact hb
+      simp only [fs, List.getElem?_map, List.getElem?_eq_getElem hzip, List.getElem_zip,
+        Option.map_some]
+    · exact List.getElem?_eq_getElem hl
+  · intro tail
+    have take : (((fs ++ cs ++ tail).drop b.types.length).take (totalCtorsT b)) = cs := by
+      rw [List.append_assoc, ← fLen, List.drop_left, ← cLen, List.take_left]
+    rw [take, List.forall₂_map_right_iff]
+    apply List.forall₂_iff_get.mpr
+    exact ⟨rfl, fun _ _ _ => ⟨⟨rfl, rfl, rfl⟩, rfl⟩⟩
+
+/-- S6's installed rows must be read back in layout order. S3 describes the provisional former
+kinds before S7's metadata update, S4 checks constructor shapes, and S6 relates the concrete
+recursor vector to the generated member views. The installed formers, constructors and recursors
+have unique denotations by `denotesRow_functional_of_nonquot`, so `blockFlatRows` reads each row
+independently of the choice of its denotation witness. -/
+private theorem block_flat_installed_rows {s₁ cur out : parse.Input} {checks outStore : nbe.Store}
+    {k : Model.K} {g : RepGhost} {rows : List Model.Row}
+    {b : BlockDecl} {inds : alloc.vec.Vec inductive.Ind} {ctors : alloc.vec.Vec inductive.Ctor}
+    {header : inductive.BlockHeader} {first : inductive.Ind} {ps : List Model.Name}
+    {recnames : alloc.vec.Vec U32} {used : NameSet} {generated : alloc.vec.Vec env.Decl}
+    {recursive reflexive : Bool} {res : U32} {idx : alloc.vec.Vec U32}
+    {result : ULevel} {indexLevels : List ULevel} {views : List GeneratedMemberG} {pkg : GeneratedPackageT}
+    (hfront : BlockFrontOut s₁ k g rows inds ctors header b first ps recnames used cur checks)
+    (hsafe : blockSafeB b = true)
+    (hpost : BlockStageNeutral s₁ g rows (blockFlatStageRaw first inds ctors header.names generated recursive res idx)
+      out outStore)
+    (hext : ArenasExtend cur out)
+    (hcount : idx.val.length = inds.val.length)
+    (hres : DenotesLevel out res result) (hidx : List.Forall₂ (DenotesLevel out) idx.val indexLevels)
+    (hnames : generated.val.map (·.name) = recnames.val)
+    (hgenerated : List.Forall₂ (DenotesGeneratedMember out (GenHead.close (fun _ => .anonymous)))
+      generated.val views)
+    (hpkg : views.mapM GeneratedMemberG.toMemberT? = some pkg) (hlevels : BlockPackageLevels pkg) :
+    BlockFlatRowsPost out (blockFlatFinalRaw first inds ctors generated recursive reflexive res idx)
+      b recursive reflexive result indexLevels pkg := by
+  let former (pair : Model.IndDecl × ULevel) : Model.Row :=
+    let (i, l) := pair
+    ⟨i.sig.name, i.sig.params, i.sig.type,
+      .former b.params i.indices (i.ctors.map (·.sig.name)) recursive reflexive 0
+        (b.types.map (·.sig.name)) result l, false, false⟩
+  let ctor (pair : Model.IndDecl × Model.CtorDecl) : Model.Row :=
+    ⟨pair.2.sig.name, pair.2.sig.params, pair.2.sig.type,
+      .ctor pair.1.sig.name b.params pair.2.fields, false, false⟩
+  let fs := (b.types.zip indexLevels).map former
+  let cs := (b.types.flatMap fun i => i.ctors.map (i, ·)).map ctor
+  let gs := pkg.map flatGeneratedRow
+  obtain ⟨_, fLen, cLen, readFormers, readCtors, rawFrontNames, fNames, cNames,
+      frontFlags, formersClause, ctorsClause⟩ :=
+    block_safe_front_rows_core hfront hsafe hext hcount (nested := 0#usize) (nestedCount := 0) rfl hres hidx
+  change fs.length = b.types.length at fLen
+  change cs.length = totalCtorsT b at cLen
+  change fs.map (·.name) = b.types.map (·.sig.name) at fNames
+  change cs.map (·.name) = b.types.flatMap (fun i => i.ctors.map (·.sig.name)) at cNames
+  have gLen : pkg.length = b.types.length := by
+    have h := List.forall₂_map_right_iff.mp (denotes_flat_generated_rows hgenerated hpkg)
+    have hnamesLen := congrArg List.length hnames
+    simp only [List.length_map] at hnamesLen
+    exact h.length_eq.symm.trans (hnamesLen.trans hfront.recnames.1)
   have readGenerated : List.Forall₂ (DenotesRow out) generated.val gs :=
     denotes_flat_generated_rows hgenerated hpkg
   have rawDen : List.Forall₂ (DenotesRow out) (blockFlatFinalRaw first inds ctors generated recursive reflexive res idx)
@@ -61288,16 +61533,7 @@ private theorem block_flat_installed_rows {s₁ cur out : parse.Input} {checks o
       cases h)
   constructor <;> rw [chosen]
   · exact rawDen
-  · have fNames : fs.map (·.name) = b.types.map (·.sig.name) := by
-      simp only [fs, List.map_map, Function.comp_def, former]
-      change ((b.types.zip indexLevels).map fun p => p.1.sig.name) = _
-      have zipped := List.map_fst_zip (l₁ := b.types) (l₂ := indexLevels)
-        (by omega : b.types.length ≤ indexLevels.length)
-      simpa only [List.map_map, Function.comp_def] using
-        congrArg (List.map (fun (i : Model.IndDecl) => i.sig.name)) zipped
-    have cNames : cs.map (·.name) = b.types.flatMap (fun i => i.ctors.map (·.sig.name)) := by
-      simp [cs, ctorSigs, ctor, List.map_flatMap, List.map_map, Function.comp_def]
-    have reserve : List.Forall₂ (DenotesName out) recnames.val
+  · have reserve : List.Forall₂ (DenotesName out) recnames.val
         (b.types.map fun i => Lean.Name.str i.sig.name "rec") := by
       apply List.forall₂_iff_get.mpr
       refine ⟨by simp [hfront.recnames.1], ?_⟩
@@ -61316,13 +61552,7 @@ private theorem block_flat_installed_rows {s₁ cur out : parse.Input} {checks o
     simp only [List.map_append, fNames, cNames, gNames]
   · have names : (blockFlatFinalRaw first inds ctors generated recursive reflexive res idx).map (·.name) =
         inds.val.map (·.d.name) ++ ctors.val.map (·.d.name) ++ recnames.val := by
-      simp only [blockFlatFinalRaw, blockFinalFormerRows, blockFinalFormerRow, blockCtorRows,
-        blockCtorRow, vec_deref_val, List.map_append, List.map_map, Function.comp_def, hnames]
-      have zipped := List.map_fst_zip (l₁ := inds.val) (l₂ := idx.val)
-        (by omega : inds.val.length ≤ idx.val.length)
-      have names := congrArg (List.map (fun (i : inductive.Ind) => i.d.name)) zipped
-      simp only [List.map_map, Function.comp_def] at names
-      rw [names]
+      simpa only [blockFlatFinalRaw, List.map_append, hnames] using congrArg (· ++ generated.val.map (·.name)) rawFrontNames
     have rel : List.Forall₂ (DenotesName out)
         (inds.val.map (·.d.name) ++ ctors.val.map (·.d.name) ++ recnames.val)
         ((fs ++ cs ++ gs).map (·.name)) := by
@@ -61330,60 +61560,26 @@ private theorem block_flat_installed_rows {s₁ cur out : parse.Input} {checks o
       exact rawDen.imp fun _ _ h => h.name
     have nd : (inds.val.map (·.d.name) ++ ctors.val.map (·.d.name) ++ recnames.val).Nodup := by
       simpa only [vec_deref_val] using hfront.fresh.1
-    have distinct : ∀ {xs ys}, List.Forall₂ (DenotesName out) xs ys → xs.Nodup → ys.Nodup := by
-      intro xs ys paired
-      induction paired with
-      | nil => simp
-      | @cons x y xs ys hy ht ih =>
-        intro nodup
-        refine List.nodup_cons.mpr ⟨?_, ih (List.nodup_cons.mp nodup).2⟩
-        intro hyMem
-        obtain ⟨x', hx', den⟩ := List.Forall₂.mem_right ht y hyMem
-        have same := DenotesName.inj hpost.store.keys hy den
-        apply (List.nodup_cons.mp nodup).1
-        rw [same]
-        exact hx'
-    exact distinct rel nd
+    exact DenotesName.nodup hpost.store.keys rel nd
   · intro r hr
-    simp only [List.mem_append] at hr
-    rcases hr with (hr | hr) | hr
-    · obtain ⟨⟨_, _⟩, _, rfl⟩ := List.mem_map.mp hr
-      exact ⟨rfl, rfl⟩
-    · obtain ⟨⟨_, _⟩, _, rfl⟩ := List.mem_map.mp hr
-      exact ⟨rfl, rfl⟩
+    rcases List.mem_append.mp hr with hr | hr
+    · exact frontFlags r hr
     · obtain ⟨_, _, rfl⟩ := List.mem_map.mp hr
       exact ⟨rfl, rfl⟩
   · simp [fLen, cLen, gs, gLen, memberCountT, Nat.add_assoc]
-  · intro j
-    have hb : j.val < b.types.length := j.isLt
-    have hl : j.val < indexLevels.length := levelsLen.symm ▸ hb
-    have hf : j.val < fs.length := fLen.symm ▸ hb
-    refine ⟨former (b.types[j], indexLevels[j.val]'hl), ?_, ⟨rfl, rfl, rfl⟩, _, ?_, rfl⟩
-    · rw [List.getElem?_append_left (by simp [fLen]; omega), List.getElem?_append_left hf]
-      have hzip : j.val < (b.types.zip indexLevels).length := by
-        simp only [List.length_zip, levelsLen, Nat.min_self]
-        exact hb
-      simp only [fs, List.getElem?_map, List.getElem?_eq_getElem hzip, List.getElem_zip,
-        Option.map_some]
-      rfl
-    · exact List.getElem?_eq_getElem hl
-  · have take : (((fs ++ cs ++ gs).drop b.types.length).take (totalCtorsT b)) = cs := by
-      rw [List.append_assoc, ← fLen, List.drop_left, ← cLen, List.take_left]
-    rw [take, List.forall₂_map_right_iff]
-    apply List.forall₂_iff_get.mpr
-    exact ⟨rfl, fun _ _ _ => ⟨⟨rfl, rfl, rfl⟩, rfl⟩⟩
+  · exact formersClause gs
+  · exact ctorsClause gs
   · refine ⟨by simp [fLen, cLen, gs, Nat.add_assoc], ?_⟩
     intro j
-    let m := pkg[j]
+    let m := pkg[j.val]'j.isLt
     have lev := hlevels m (List.getElem_mem j.isLt)
     refine ⟨flatGeneratedRow m, ?_, rfl, rfl, rfl, rfl, openTermH_lvlMapEq_refl _, lev.1, m.rules, rfl, ?_⟩
     · have hprefix : (fs ++ cs).length = b.types.length + totalCtorsT b := by simp [fLen, cLen]
       rw [List.getElem?_append_right (by omega : (fs ++ cs).length ≤ b.types.length + totalCtorsT b + j.val),
         hprefix, Nat.add_sub_cancel_left, List.getElem?_map, List.getElem?_eq_getElem j.isLt, Option.map_some]
-      rfl
     · apply List.forall₂_iff_get.mpr
       refine ⟨rfl, fun i h₁ h₂ => ?_⟩
-      have h := lev.2 m.rules[i] (List.getElem_mem h₁)
+      have h := lev.2 (m.rules[i]'h₁) (List.getElem_mem h₁)
       exact ⟨rfl, rfl, openTermH_lvlMapEq_refl _, h.1, h.2⟩
 
 /-- Flag-independent row denotation for `blockFlatRows`: every non-Quot raw declaration with in-range
@@ -80733,99 +80929,18 @@ private theorem block_nested_installed_rows {s₁ cur out : parse.Input} {checks
       b reg true reflexive result indexLevels pkg
       ((b.types.zip indexLevels).map former ++ (b.types.flatMap fun i => i.ctors.map (i, ·)).map ctor ++ rsRec) := by
   intro former ctor
-  have hin := hfront.safeInputs hsafe
   let fs := (b.types.zip indexLevels).map former
-  let ctorSigs := b.types.flatMap fun i => i.ctors.map (i, ·)
-  let cs := ctorSigs.map ctor
-  have families := hfront.denotes.2.2.2.2.2.2.2.2
-  have levelsLen : indexLevels.length = b.types.length :=
-    hidx.length_eq.symm.trans (hcount.trans hfront.primaryCount)
-  have fLen : fs.length = b.types.length := by simp [fs, levelsLen]
-  have ctorSigsLen : ctorSigs.length = totalCtorsT b := by
-    have lengths : ∀ (types : List Model.IndDecl) (n : Nat),
-        types.foldl (fun acc t => acc + t.ctors.length) n =
-          n + (types.flatMap fun i => i.ctors.map (i, ·)).length := by
-      intro types
-      induction types with
-      | nil => simp
-      | cons hd tl ih =>
-        intro n
-        simp only [List.foldl_cons, ih, List.flatMap_cons, List.length_append, List.length_map]
-        omega
-    simpa [ctorSigs, totalCtorsT] using (lengths b.types 0).symm
-  have cLen : cs.length = totalCtorsT b := by simp [cs, ctorSigsLen]
+  let cs := (b.types.flatMap fun i => i.ctors.map (i, ·)).map ctor
+  obtain ⟨_, fLen, cLen, readFormers, readCtors, rawFrontNames, fNames, _,
+      frontFlags, formersClause, ctorsClause⟩ :=
+    block_safe_front_rows_core hfront hsafe hext hcount hnested hres hidx
+  change fs.length = b.types.length at fLen
+  change cs.length = totalCtorsT b at cLen
+  change fs.map (·.name) = b.types.map (·.sig.name) at fNames
   have frontLen : (fs ++ cs).length = b.types.length + totalCtorsT b := by simp [fLen, cLen]
   have hpkg : InstalledPackageT (fs ++ cs ++ rsRec) b.types.length (totalCtorsT b) pkg :=
     installedPackageT_front hfrontLen frontLen hinst
   have recLen : rsRec.length = memberCountT b reg := hrec.length_eq.symm.trans hrecLen
-  have familyNames : List.Forall₂ (DenotesName out) (inds.val.map (·.d.name)) (b.types.map (·.sig.name)) := by
-    simpa only [List.forall₂_map_left_iff, List.forall₂_map_right_iff] using
-      families.imp (fun _ _ h => h.1.1.mono hext)
-  have readFormers : List.Forall₂ (DenotesRow out)
-      (blockFinalFormerRows inds.val true reflexive nested res idx.val) fs := by
-    apply List.forall₂_iff_get.mpr
-    refine ⟨by simp [blockFinalFormerRows, hcount, hfront.primaryCount, fLen], ?_⟩
-    intro j hj hj'
-    have hji : j < inds.val.length := by simpa [blockFinalFormerRows, hcount] using hj
-    have hjb : j < b.types.length := fLen ▸ hj'
-    have hjl : j < idx.val.length := hcount.symm ▸ hji
-    have hjl' : j < indexLevels.length := levelsLen.symm ▸ hjb
-    have hi := List.Forall₂.getElem families j hji hjb
-    have hl := List.Forall₂.getElem hidx j hjl hjl'
-    have ct := hi.2.2.2.2.2.2.2.2
-    have ctorNames : List.Forall₂ (DenotesName out) inds.val[j].ctors.val (b.types[j].ctors.map (·.sig.name)) := by
-      rw [hi.2.2.2.2.1, ← List.zipIdx_map_fst (l := ctors.val.filter (fun c => c.induct == inds.val[j].d.name))]
-      simpa only [List.map_map, List.forall₂_map_left_iff, List.forall₂_map_right_iff, Function.comp_def] using
-        ct.imp (fun _ _ h => h.1.1.mono hext)
-    have allNames : List.Forall₂ (DenotesName out) inds.val[j].all.val (b.types.map (·.sig.name)) := by
-      rw [hi.2.2.2.1, hfront.denotes.2.2.1]
-      exact familyNames
-    have unsafeEq := (hin.2.2.1 inds.val[j] (by
-      simp only [vec_deref_val]
-      exact List.getElem_mem hji)).1
-    have sign := hi.1.mono hext
-    simpa only [List.get_eq_getElem, blockFinalFormerRows, fs, List.getElem_map, List.getElem_zip,
-      former, blockFinalFormerRow] using
-      (show DenotesRow out (blockFinalFormerRow inds.val[j] true reflexive nested res idx.val[j])
-        (former (b.types[j], indexLevels[j])) from
-        ⟨sign.1, sign.2.1, sign.2.2,
-          ⟨hi.2.2.2.2.2.1, hi.2.2.2.2.2.2.1, ctorNames, rfl, rfl, hnested, allNames, hres, hl⟩,
-          unsafeEq, hi.2.2.1⟩)
-  let FamilyRel (i : inductive.Ind) (d : Model.IndDecl) : Prop :=
-    DenotesSig cur i.d d.sig ∧
-    List.Forall₂ (fun (p : inductive.Ctor × Nat) (cd : Model.CtorDecl) =>
-      DenotesSig cur p.1.d cd.sig ∧ p.1.d.params.val.Nodup ∧ p.1.d.«partial» = false ∧
-      p.1.induct = i.d.name ∧ p.1.index.val = p.2 ∧ p.1.params.val = b.params ∧
-      p.1.fields.val = cd.fields ∧ p.1.d.unsafe_ = cd.unsafeFlag)
-      ((ctors.val.filter (fun c => c.induct == i.d.name)).zipIdx) d.ctors
-  have ctorFamilies : List.Forall₂ FamilyRel inds.val b.types :=
-    families.imp fun _ _ h => ⟨h.1, h.2.2.2.2.2.2.2.2⟩
-  have readCtorFamilies : ∀ {is ds}, List.Forall₂ FamilyRel is ds →
-      List.Forall₂ (fun c pair => DenotesRow out (blockCtorRow first.params c) (ctor pair))
-        (is.flatMap fun i => ctors.val.filter (·.induct == i.d.name)) (ds.flatMap fun d => d.ctors.map (d, ·)) := by
-    intro is ds rel
-    induction rel with
-    | nil => exact .nil
-    | @cons i d is ds hi tail ih =>
-      simp only [List.flatMap_cons]
-      apply forall₂_append' ?_ ih
-      rw [← List.zipIdx_map_fst (l := ctors.val.filter (·.induct == i.d.name)),
-        List.forall₂_map_left_iff, List.forall₂_map_right_iff]
-      refine forall₂_imp_left_mem hi.2 ?_
-      intro c hc cd h
-      have cMem : c.1 ∈ ctors.val := by
-        have hAll := mem_zipIdx_get hc
-        exact (List.mem_filter.mp (List.mem_of_getElem? hAll.2)).1
-      have safe := (hin.2.2.2 c.1 (by simpa only [vec_deref_val] using cMem)).1
-      have n := hi.1.1.mono hext
-      have sig := h.1.mono hext
-      exact ⟨sig.1, sig.2.1, sig.2.2,
-        ⟨h.2.2.2.1.symm ▸ n, hfront.params.1, h.2.2.2.2.2.2.1⟩, safe, h.2.2.1⟩
-  have readCtors : List.Forall₂ (DenotesRow out) (blockCtorRows first (alloc.vec.Vec.deref ctors)) cs := by
-    unfold blockCtorRows cs
-    rw [vec_deref_val, List.forall₂_map_left_iff, List.forall₂_map_right_iff]
-    nth_rw 1 [show ctors.val = _ from hfront.order]
-    exact readCtorFamilies ctorFamilies
   have rawDen : List.Forall₂ (DenotesRow out)
       (blockFinalFormerRows inds.val true reflexive nested res idx.val ++
         blockCtorRows first (alloc.vec.Vec.deref ctors) ++ restoredRaw.val) (fs ++ cs ++ rsRec) :=
@@ -80834,50 +80949,20 @@ private theorem block_nested_installed_rows {s₁ cur out : parse.Input} {checks
     have names : (blockFinalFormerRows inds.val true reflexive nested res idx.val ++
         blockCtorRows first (alloc.vec.Vec.deref ctors) ++ restoredRaw.val).map (·.name) =
         inds.val.map (·.d.name) ++ ctors.val.map (·.d.name) ++ restoredRaw.val.map (·.name) := by
-      simp only [blockFinalFormerRows, blockFinalFormerRow, blockCtorRows, blockCtorRow, vec_deref_val,
-        List.map_append, List.map_map, Function.comp_def]
-      have zipped := List.map_fst_zip (l₁ := inds.val) (l₂ := idx.val)
-        (by omega : inds.val.length ≤ idx.val.length)
-      have names := congrArg (List.map (fun (i : inductive.Ind) => i.d.name)) zipped
-      simp only [List.map_map, Function.comp_def] at names
-      rw [names]
+      simpa only [List.map_append] using congrArg (· ++ restoredRaw.val.map (·.name)) rawFrontNames
     have rel : List.Forall₂ (DenotesName out)
         (inds.val.map (·.d.name) ++ ctors.val.map (·.d.name) ++ restoredRaw.val.map (·.name))
         ((fs ++ cs ++ rsRec).map (·.name)) := by
       rw [← names, List.forall₂_map_left_iff, List.forall₂_map_right_iff]
       exact rawDen.imp fun _ _ h => h.name
-    have transfer : ∀ {xs ys}, List.Forall₂ (DenotesName out) xs ys → xs.Nodup → ys.Nodup := by
-      intro xs ys paired
-      induction paired with
-      | nil => simp
-      | @cons x y xs ys hy ht ih =>
-        intro nodup
-        refine List.nodup_cons.mpr ⟨?_, ih (List.nodup_cons.mp nodup).2⟩
-        intro hyMem
-        obtain ⟨x', hx', den⟩ := ht.mem_right y hyMem
-        have same := DenotesName.inj hkeys hy den
-        apply (List.nodup_cons.mp nodup).1
-        rw [same]
-        exact hx'
-    exact transfer rel hnodup
-  have fNames : fs.map (·.name) = b.types.map (·.sig.name) := by
-    simp only [fs, List.map_map, Function.comp_def, former]
-    change ((b.types.zip indexLevels).map fun p => p.1.sig.name) = _
-    have zipped := List.map_fst_zip (l₁ := b.types) (l₂ := indexLevels)
-      (by omega : b.types.length ≤ indexLevels.length)
-    simpa only [List.map_map, Function.comp_def] using
-      congrArg (List.map (fun (i : Model.IndDecl) => i.sig.name)) zipped
-  refine ⟨rawDen, distinct, ?_, ?_, ?_, ?_, ?_, hpkg⟩
+    exact DenotesName.nodup hkeys rel hnodup
+  refine ⟨rawDen, distinct, ?_, ?_, ?_, formersClause rsRec, ctorsClause rsRec, hpkg⟩
   · have h := distinct
     simp only [List.map_append, fNames] at h
     exact (List.nodup_append.mp (List.nodup_append.mp h).1).1
   · intro r hr
-    simp only [List.mem_append] at hr
-    rcases hr with (hr | hr) | hr
-    · obtain ⟨⟨_, _⟩, _, rfl⟩ := List.mem_map.mp hr
-      exact ⟨rfl, rfl⟩
-    · obtain ⟨⟨_, _⟩, _, rfl⟩ := List.mem_map.mp hr
-      exact ⟨rfl, rfl⟩
+    rcases List.mem_append.mp hr with hr | hr
+    · exact frontFlags r hr
     · obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem hr
       obtain ⟨hcnt, hrows⟩ := hpkg
       have hpl : rsRec.length = pkg.length := by
@@ -80890,24 +80975,6 @@ private theorem block_nested_installed_rows {s₁ cur out : parse.Input} {checks
       exact ⟨hu, hp⟩
   · change (fs ++ cs ++ rsRec).length = _
     simp only [List.length_append, fLen, cLen, recLen, Nat.add_assoc]
-  · intro j
-    have hb : j.val < b.types.length := j.isLt
-    have hl : j.val < indexLevels.length := levelsLen.symm ▸ hb
-    have hf : j.val < fs.length := fLen.symm ▸ hb
-    refine ⟨former (b.types[j], indexLevels[j.val]'hl), ?_, ⟨rfl, rfl, rfl⟩, _, ?_, rfl⟩
-    · rw [List.getElem?_append_left (by simp; omega), List.getElem?_append_left hf]
-      have hzip : j.val < (b.types.zip indexLevels).length := by
-        simp only [List.length_zip, levelsLen, Nat.min_self]
-        exact hb
-      simp only [fs, List.getElem?_map, List.getElem?_eq_getElem hzip, List.getElem_zip,
-        Option.map_some]
-      rfl
-    · exact List.getElem?_eq_getElem hl
-  · have take : (((fs ++ cs ++ rsRec).drop b.types.length).take (totalCtorsT b)) = cs := by
-      rw [List.append_assoc, ← fLen, List.drop_left, ← cLen, List.take_left]
-    rw [take, List.forall₂_map_right_iff]
-    apply List.forall₂_iff_get.mpr
-    exact ⟨rfl, fun _ _ _ => ⟨⟨rfl, rfl, rfl⟩, rfl⟩⟩
 
 /-- Each name handle a denoted term mentions denotes a name its model term mentions. -/
 private theorem denotesTerm_mentionsName {s : parse.Input} {e : U32} {tm : Model.Term} (hden : DenotesTerm s e tm)
@@ -85478,313 +85545,6 @@ private theorem openTerm_close_toOpen_key {priv : Nat → Model.Name} {np : Nat}
       rw [ha']
   exact hgo tk.abstractedParams habs
 
-private def termCopyLevels (ps : List Model.Name) (ls : List RawUniv) : Model.Term → Option Model.Term
-  | .bound i => some (.bound i)
-  | .free x => some (.free x)
-  | .sort u => (Leap.SessionTheory.univCopy ps ls u.toRaw).map fun p => .sort (ULevel.ofRaw p.1)
-  | .const h us =>
-    (us.mapM fun u => (Leap.SessionTheory.univCopy ps ls u.toRaw).map fun p => ULevel.ofRaw p.1).map (.const h)
-  | .app f a => do return .app (← termCopyLevels ps ls f) (← termCopyLevels ps ls a)
-  | .lam t b => do return .lam (← termCopyLevels ps ls t) (← termCopyLevels ps ls b)
-  | .pi t b => do return .pi (← termCopyLevels ps ls t) (← termCopyLevels ps ls b)
-  | .letE t v b => do return .letE (← termCopyLevels ps ls t) (← termCopyLevels ps ls v) (← termCopyLevels ps ls b)
-  | .proj s i e => do return .proj s i (← termCopyLevels ps ls e)
-  | .natLit n => some (.natLit n)
-  | .strLit s => some (.strLit s)
-
-private theorem termCopyLevels_nil (ls : List RawUniv) (tm : Model.Term) :
-    termCopyLevels [] ls tm = some tm := by
-  have hlv : ∀ u : RawUniv, Leap.SessionTheory.univCopy [] ls u = some (u, false) := by
-    intro u; induction u <;> simp_all [Leap.SessionTheory.univCopy]
-  induction tm with
-  | sort u => simp [termCopyLevels, hlv, ULevel.ofRaw_toRaw]
-  | const h us =>
-    have hm : us.mapM (fun u => (Leap.SessionTheory.univCopy [] ls u.toRaw).map fun p => ULevel.ofRaw p.1) = some us := by
-      induction us with
-      | nil => rfl
-      | cons u rest ih =>
-        rw [List.mapM_cons, ih]
-        simp only [hlv, Option.map_some, ULevel.ofRaw_toRaw, Bind.bind, Option.bind_some, pure]
-    simp [termCopyLevels, hm]
-  | _ => simp_all [termCopyLevels]
-
-private def TermCopyMemoValid (s : parse.Input) (ps : List Model.Name) (ls : List RawUniv)
-    (memo : DiscoveryMemo) : Prop :=
-  ∀ i j, (i, j) ∈ memo.contents.entries →
-    ∃ tm tm', DenotesTerm s i tm ∧ DenotesTerm s j tm' ∧ termCopyLevels ps ls tm = some tm'
-
-private def TermCopied (s : parse.Input) (ps : List Model.Name) (ls : List RawUniv)
-    (tm : Model.Term) (out : DiscoveryOut) : Prop :=
-  let s' := { s with t := out.2.1 }
-  TermsPhysOK s'.t ∧ ArenasExtend s s' ∧ DiscoveryLevels s' ps ls out.2.2.1 ∧
-  TermCopyMemoValid s' ps ls out.2.2.2 ∧
-  ∃ tm', DenotesTerm s' out.1 tm' ∧ termCopyLevels ps ls tm = some tm'
-
-private def TermCopyOutcome (s : parse.Input) (ps : List Model.Name) (ls : List RawUniv)
-    (tm : Model.Term) :
-    (term.Terms × inductive.LevelCopy × DiscoveryMemo × expr_ast.Node) ⊕ DiscoveryOut → Prop
-  | .inr out => TermCopied s ps ls tm out
-  | .inl (t, c, memo, node) =>
-    let s' := { s with t := t }
-    TermsPhysOK t ∧ ArenasExtend s s' ∧ DiscoveryLevels s' ps ls c ∧ TermCopyMemoValid s' ps ls memo ∧
-    ∃ tm', termCopyLevels ps ls tm = some tm' ∧
-      ∀ (t' : term.Terms) (r : U32), ArenasExtend s' { s with t := t' } →
-        Found t'.scope node r → DenotesTerm { s with t := t' } r tm'
-
-private theorem TermCopyMemoValid.mono {s s' : parse.Input} {ps : List Model.Name} {ls : List RawUniv}
-    {memo : DiscoveryMemo} (h : TermCopyMemoValid s ps ls memo) (ext : ArenasExtend s s') :
-    TermCopyMemoValid s' ps ls memo := by
-  intro i j mem
-  obtain ⟨tm, tm', di, dj, eq⟩ := h i j mem
-  exact ⟨tm, tm', di.mono ext, dj.mono ext, eq⟩
-
-private theorem TermCopyMemoValid.insert {s : parse.Input} {ps : List Model.Name} {ls : List RawUniv}
-    {memo next : DiscoveryMemo} {i j : U32} {tm tm' : Model.Term} {old}
-    (h : TermCopyMemoValid s ps ls memo) (di : DenotesTerm s i tm) (dj : DenotesTerm s j tm')
-    (spec : termCopyLevels ps ls tm = some tm')
-    (ins : std.collections.hash.map.HashMap.insert core.cmp.EqU32 U32.Insts.CoreHashHash
-      rustc_hash.FxBuildHasher.Insts.CoreHashBuildHasherFxHasher memo i j = .ok (old, next)) :
-    TermCopyMemoValid s ps ls next := by
-  intro k a mem
-  rcases Layered.Nbe.Physical.hashmap_insert_mem_u32 ins _ _ mem with ⟨rfl, rfl⟩ | prior
-  · exact ⟨_, _, di, dj, spec⟩
-  · exact h _ _ prior
-
-private theorem zeroRank_copy_finish {s₀ s : parse.Input} {ps : List Model.Name} {ls : List RawUniv}
-    {memo : DiscoveryMemo} {e : U32} {tm tm' : Model.Term}
-    {n : expr_ast.Node} {c : inductive.LevelCopy} {out : DiscoveryOut}
-    (phys : TermsPhysOK s.t) (grow : ArenasExtend s₀ s)
-    (state : ∀ t, { s with t := t } = { s₀ with t := t })
-    (valid : DiscoveryLevels s ps ls c) (cached : TermCopyMemoValid s ps ls memo)
-    (input : DenotesTerm s₀ e tm) (spec : termCopyLevels ps ls tm = some tm')
-    (built : ∀ (t : term.Terms) (r : U32), ArenasExtend s { s with t := t } →
-      Found t.scope n r → DenotesTerm { s with t := t } r tm')
-    (run : (do
-      let b ← scope_backend.Storage.same_node s.t.scope e n
-      if b then
-        let (_, updated) ← std.collections.hash.map.HashMap.insert core.cmp.EqU32 U32.Insts.CoreHashHash
-          rustc_hash.FxBuildHasher.Insts.CoreHashBuildHasherFxHasher memo e e
-        Result.ok (e, s.t, c, updated)
-      else
-        let (r, t1) ← term.Terms.node s.t n
-        let (_, updated) ← std.collections.hash.map.HashMap.insert core.cmp.EqU32 U32.Insts.CoreHashHash
-          rustc_hash.FxBuildHasher.Insts.CoreHashBuildHasherFxHasher memo e r
-        Result.ok (r, t1, c, updated)) = .ok out) :
-    TermCopied s₀ ps ls tm out := by
-  obtain ⟨same, test, run⟩ := bind_eq_ok run
-  split at run
-  · rename_i yes
-    have found : Found s.t.scope n e := by
-      unfold scope_backend.Storage.same_node at test
-      simp only [lift, bind_ok] at test
-      obtain ⟨p, hp, test⟩ := bind_eq_ok test
-      have cell := arenaCell_of_index (α := scope_backend.PackedNode) hp
-      rw [cast_usize_val] at cell
-      obtain ⟨old, packed, eq⟩ := same_packed_true phys.store.terms.store (yes ▸ test)
-      exact ⟨old, by rw [termCell_eq, cell, Option.bind_some]; exact packed, eq⟩
-    obtain ⟨⟨_, _⟩, ins, run⟩ := bind_eq_ok run
-    cases Result.ok_injective run
-    have outDen := built _ _ (ArenasExtend.refl _) found
-    unfold TermCopied; dsimp only; rw [← state]
-    exact ⟨phys, grow, valid, cached.insert (input.mono grow) outDen spec ins, _, outDen, spec⟩
-  · obtain ⟨⟨r, t⟩, write, run⟩ := bind_eq_ok run
-    obtain ⟨⟨_, _⟩, ins, run⟩ := bind_eq_ok run
-    cases Result.ok_injective run
-    obtain ⟨post, pre, _⟩ := terms_node_terms_frame phys write
-    have ext := arenasExtend_terms_of_prefix (s := s) phys post pre
-    have found := (terms_node_store_ok phys.store write).2.2.2
-    have outDen := built _ _ ext found
-    unfold TermCopied; dsimp only; rw [← state]
-    exact ⟨post, grow.trans ext, valid.mono ext, (cached.mono ext).insert
-      (input.mono (grow.trans ext)) outDen spec ins, _, outDen, spec⟩
-
-private theorem zeroRank_copy_leaf {s : parse.Input} {e : U32} {tm : Model.Term}
-    {v : scope_backend.NodeView} {ps : List Model.Name} {ls : List RawUniv}
-    (input : DenotesTerm s e tm) (read : scope_backend.Storage.view_node s.t.scope e = .ok v)
-    (leaf : match v with | .Bound _ | .Free _ | .Nat | .Str => True | _ => False) :
-    termCopyLevels ps ls tm = some tm := by
-  cases input with
-  | bound hc | free hc | sort hc | const hc | app hc | lam hc | pi hc | letE hc | proj hc | natLit hc | strLit hc =>
-    obtain ⟨_, _, info⟩ := denotes_packed_view_of_cell hc
-    simp only at info
-    repeat' obtain ⟨_, info⟩ := info
-    rw [info] at read
-    cases Result.ok_injective read
-    first | cases leaf; done | rfl
-
-private theorem zeroRank_copy_go {ps : List Model.Name} {ls : List RawUniv} :
-    ∀ (t : term.Terms) (e : U32) (c : inductive.LevelCopy) (memo : DiscoveryMemo) (out : DiscoveryOut),
-      inductive.copy_levels.go t e c memo = .ok out →
-      ∀ (s : parse.Input) (tm : Model.Term), s.t = t → NameKeysOK s.env → TermsPhysOK t →
-        DiscoveryLevels s ps ls c → TermCopyMemoValid s ps ls memo → DenotesTerm s e tm →
-        TermCopied s ps ls tm out := by
-  partial_induct inductive.copy_levels.go
-  intro loop ih t e c memo out run s tm eq keys phys valid cached input
-  subst t
-  obtain ⟨hit, get, run⟩ := bind_eq_ok run
-  cases hit with
-  | some value =>
-    cases Result.ok_injective run
-    obtain ⟨_, tm', di, post, spec⟩ := cached _ _ (Layered.Nbe.Physical.hashmap_get_mem_u32 get)
-    cases di.functional input
-    exact ⟨phys, ArenasExtend.refl _, valid, cached, tm', post, spec⟩
-  | none =>
-    simp only [term.Terms.Insts.CoreOpsDerefDerefStorage.deref, bind_ok] at run
-    obtain ⟨view, read, run⟩ := bind_eq_ok run
-    obtain ⟨stage, select, run⟩ := bind_eq_ok run
-    have result : TermCopyOutcome s ps ls tm stage := by
-      have info := key_view input read
-      cases view with
-      | «Sort» l =>
-        obtain ⟨u, rfl, du⟩ := info
-        obtain ⟨⟨⟨j, flag⟩, c', t'⟩, call, select⟩ := bind_eq_ok select
-        cases Result.ok_injective select
-        obtain ⟨steps, kept, v, dv, spec⟩ := discovery_copy_level _ _ _ _ call s _ rfl keys phys valid du
-        obtain ⟨post, ext⟩ := discovery_level_grow phys steps
-        refine ⟨post, ext, kept, cached.mono ext, .sort v, ?_, ?_⟩
-        · simp [termCopyLevels, spec, ULevel.ofRaw_toRaw]
-        · intro t r grow found
-          exact .sort (Found.sort found) (dv.mono grow)
-      | Const n empty =>
-        obtain ⟨m, levels, p, us, rfl, named, packed, args, levelsDen, nil⟩ := info
-        obtain ⟨⟨t', c', ua⟩, call, select⟩ := bind_eq_ok select
-        cases Result.ok_injective select
-        obtain ⟨steps, kept, vs, dv, spec⟩ := discovery_const (e := e) (c := n) (empty := empty)
-          (memo := memo) keys phys valid packed args levelsDen nil call
-        obtain ⟨post, ext⟩ := discovery_level_grow phys steps
-        refine ⟨post, ext, kept, cached.mono ext, .const m vs, ?_, ?_⟩
-        · have hmap : levels.mapM (fun u => (Leap.SessionTheory.univCopy ps ls u.toRaw).map fun p => ULevel.ofRaw p.1) = some vs := by
-            have h1 : ∀ (xs : List ULevel) (ys : List RawUniv),
-                (xs.map ULevel.toRaw).mapM (fun u => (Leap.SessionTheory.univCopy ps ls u).map Prod.fst) = some ys →
-                xs.mapM (fun u => (Leap.SessionTheory.univCopy ps ls u.toRaw).map fun p => ULevel.ofRaw p.1) =
-                  some (ys.map ULevel.ofRaw) := by
-              intro xs
-              induction xs with
-              | nil => intro ys h; cases Option.some.inj h; rfl
-              | cons x xs ihx =>
-                intro ys h
-                simp only [List.map_cons, List.mapM_cons, Bind.bind, Option.bind_eq_some_iff,
-                  Option.map_eq_some_iff, pure, Option.some.injEq] at h ⊢
-                obtain ⟨r, ⟨p, hp, rfl⟩, rs, hrs, rfl⟩ := h
-                exact ⟨ULevel.ofRaw p.1, ⟨p, hp, rfl⟩, rs.map ULevel.ofRaw, ihx rs hrs, rfl⟩
-            have h2 := h1 levels (vs.map ULevel.toRaw) spec
-            rw [List.map_map, show ULevel.ofRaw ∘ ULevel.toRaw = id from funext ULevel.ofRaw_toRaw, List.map_id] at h2
-            exact h2
-          simp [termCopyLevels, hmap]
-        · rintro t r grow ⟨old, cell, same⟩
-          cases old <;> simp [NodeSame] at same
-          obtain ⟨rfl, usEq⟩ := same
-          refine .const cell (named.mono (ext.trans grow)) ?_
-          rw [usEq]
-          exact dv.imp fun _ _ dl => dl.mono grow
-      | App x y =>
-        obtain ⟨a, b, rfl, da, db⟩ := info
-        obtain ⟨⟨i, t₁, c₁, m₁⟩, call, select⟩ := bind_eq_ok select
-        obtain ⟨p₁, g₁, v₁, k₁, a', da', ca⟩ := ih _ _ _ _ _ call s a rfl keys phys valid cached da
-        obtain ⟨⟨j, t₂, c₂, m₂⟩, call', select⟩ := bind_eq_ok select
-        obtain ⟨p₂, g₂, v₂, k₂, b', db', cb⟩ := ih _ _ _ _ _ call' { s with t := t₁ } b rfl keys p₁ v₁ k₁ (db.mono g₁)
-        cases Result.ok_injective select
-        refine ⟨p₂, g₁.trans g₂, v₂, k₂, .app a' b', by unfold termCopyLevels; rw [ca, cb]; rfl, ?_⟩
-        intro t r grow found
-        exact .app (Found.app found) (da'.mono (g₂.trans grow)) (db'.mono grow)
-      | Lam x y =>
-        obtain ⟨a, b, rfl, da, db⟩ := info
-        obtain ⟨⟨i, t₁, c₁, m₁⟩, call, select⟩ := bind_eq_ok select
-        obtain ⟨p₁, g₁, v₁, k₁, a', da', ca⟩ := ih _ _ _ _ _ call s a rfl keys phys valid cached da
-        obtain ⟨⟨j, t₂, c₂, m₂⟩, call', select⟩ := bind_eq_ok select
-        obtain ⟨p₂, g₂, v₂, k₂, b', db', cb⟩ := ih _ _ _ _ _ call' { s with t := t₁ } b rfl keys p₁ v₁ k₁ (db.mono g₁)
-        cases Result.ok_injective select
-        refine ⟨p₂, g₁.trans g₂, v₂, k₂, .lam a' b', by unfold termCopyLevels; rw [ca, cb]; rfl, ?_⟩
-        intro t r grow found
-        exact .lam (Found.lam found) (da'.mono (g₂.trans grow)) (db'.mono grow)
-      | Pi x y =>
-        obtain ⟨a, b, rfl, da, db⟩ := info
-        obtain ⟨⟨i, t₁, c₁, m₁⟩, call, select⟩ := bind_eq_ok select
-        obtain ⟨p₁, g₁, v₁, k₁, a', da', ca⟩ := ih _ _ _ _ _ call s a rfl keys phys valid cached da
-        obtain ⟨⟨j, t₂, c₂, m₂⟩, call', select⟩ := bind_eq_ok select
-        obtain ⟨p₂, g₂, v₂, k₂, b', db', cb⟩ := ih _ _ _ _ _ call' { s with t := t₁ } b rfl keys p₁ v₁ k₁ (db.mono g₁)
-        cases Result.ok_injective select
-        refine ⟨p₂, g₁.trans g₂, v₂, k₂, .pi a' b', by unfold termCopyLevels; rw [ca, cb]; rfl, ?_⟩
-        intro t r grow found
-        exact .pi (Found.pi found) (da'.mono (g₂.trans grow)) (db'.mono grow)
-      | Proj n i x =>
-        obtain ⟨m, a, rfl, named, da⟩ := info
-        obtain ⟨⟨j, t₁, c₁, m₁⟩, call, select⟩ := bind_eq_ok select
-        cases Result.ok_injective select
-        obtain ⟨p₁, g₁, v₁, k₁, a', da', ca⟩ := ih _ _ _ _ _ call s a rfl keys phys valid cached da
-        refine ⟨p₁, g₁, v₁, k₁, .proj m i.val a', ?_, ?_⟩
-        · unfold termCopyLevels; rw [ca]; rfl
-        · intro t r grow found
-          exact .proj (Found.proj found) (named.mono (g₁.trans grow)) (da'.mono grow)
-      | Let x y z =>
-        obtain ⟨a, b, f, rfl, da, db, df⟩ := info
-        obtain ⟨⟨i, t₁, c₁, m₁⟩, call, select⟩ := bind_eq_ok select
-        obtain ⟨p₁, g₁, v₁, k₁, a', da', ca⟩ := ih _ _ _ _ _ call s a rfl keys phys valid cached da
-        obtain ⟨⟨j, t₂, c₂, m₂⟩, call', select⟩ := bind_eq_ok select
-        obtain ⟨p₂, g₂, v₂, k₂, b', db', cb⟩ := ih _ _ _ _ _ call' { s with t := t₁ } b rfl keys p₁ v₁ k₁ (db.mono g₁)
-        obtain ⟨⟨k, t₃, c₃, m₃⟩, call'', select⟩ := bind_eq_ok select
-        obtain ⟨p₃, g₃, v₃, k₃, f', df', cf⟩ := ih _ _ _ _ _ call'' { s with t := t₂ } f rfl keys p₂ v₂ k₂ (df.mono (g₁.trans g₂))
-        cases Result.ok_injective select
-        refine ⟨p₃, (g₁.trans g₂).trans g₃, v₃, k₃, .letE a' b' f', ?_, ?_⟩
-        · unfold termCopyLevels; rw [ca, cb, cf]; rfl
-        · rintro t r grow ⟨old, cell, same⟩
-          cases old <;> simp [NodeSame] at same
-          obtain ⟨rfl, rfl, rfl⟩ := same
-          exact .letE cell (da'.mono ((g₂.trans g₃).trans grow)) (db'.mono (g₃.trans grow)) (df'.mono grow)
-      | _ =>
-        cases Result.ok_injective select
-        exact ⟨phys, ArenasExtend.refl _, valid, cached, tm, input, zeroRank_copy_leaf input read trivial⟩
-    cases stage with
-    | inr out' =>
-      cases Result.ok_injective run
-      exact result
-    | inl built =>
-      obtain ⟨t', c', m', n⟩ := built
-      obtain ⟨post, ext, kept, cache', tm', spec, node⟩ := result
-      exact zeroRank_copy_finish (s := { s with t := t' }) (n := n) post ext (fun _ => rfl) kept cache' input spec node run
-
-private theorem zeroRank_copy_levels {s : parse.Input} {e r : U32} {t : term.Terms}
-    {params levels : Slice U32} {ps : List Model.Name} {ls : List RawUniv} {tm : Model.Term}
-    (keys : NameKeysOK s.env) (phys : TermsPhysOK s.t)
-    (names : List.Forall₂ (DenotesName s) params.val ps)
-    (den : List.Forall₂ (fun i l => ∃ u, DenotesLevel s i u ∧ u.toRaw = l) levels.val ls)
-    (input : DenotesTerm s e tm)
-    (run : inductive.copy_levels s.t e params levels = .ok (.Ok r, t)) :
-    TermsPhysOK t ∧ ArenasExtend s { s with t := t } ∧
-    ∃ tm', DenotesTerm { s with t := t } r tm' ∧ termCopyLevels ps ls tm = some tm' := by
-  unfold inductive.copy_levels at run
-  dsimp only at run
-  split at run
-  · obtain ⟨_, _, run⟩ := bind_eq_ok run
-    cases (Prod.mk.inj (Result.ok_injective run)).1
-  obtain ⟨empty, test, run⟩ := bind_eq_ok run
-  split at run
-  · rename_i yes
-    cases Result.ok_injective run
-    have nil : params.val = [] := by
-      unfold core.slice.Slice.is_empty at test
-      cases h : params.val <;> simp [h, yes] at test ⊢
-    rw [nil] at names
-    cases names
-    exact ⟨phys, ArenasExtend.refl _, tm, input, termCopyLevels_nil ls tm⟩
-  obtain ⟨c, created, run⟩ := bind_eq_ok run
-  obtain ⟨memo, init, run⟩ := bind_eq_ok run
-  have valid : DiscoveryLevels s ps ls c := by
-    unfold inductive.LevelCopy.new at created
-    obtain ⟨_, cp, created⟩ := bind_eq_ok created
-    obtain ⟨_, nz, created⟩ := bind_eq_ok created
-    cases Result.ok_injective created
-    refine ⟨names, den, fun _ _ mem => ?_, fun _ _ _ mem => ?_⟩
-    · simp [newHashEmpty nz] at mem
-    · simp [newHashEmpty cp] at mem
-  have cached : TermCopyMemoValid s ps ls memo := by
-    intro i j mem
-    simp [newHashEmpty init] at mem
-  obtain ⟨⟨_, _, _, _⟩, step, run⟩ := bind_eq_ok run
-  cases Result.ok_injective run
-  obtain ⟨post, ext, _, _, result⟩ := zeroRank_copy_go _ _ _ _ _ step s tm rfl keys phys valid cached input
-  exact ⟨post, ext, result⟩
-
 private theorem termCopyLevels_openAt_ofDExpr {ps : List Model.Name} {ls : List RawUniv}
     {priv : Nat → Model.Name} {xs : List Nat} :
     ∀ {d : DExpr SessionHead} {cb : Nat} {tm' : Model.Term},
@@ -86566,7 +86326,7 @@ private theorem zeroRank_r2Match_key_eq
     have h := husDen.imp fun _ _ dl => dl.mono hExtCurT0
     rw [List.forall₂_map_right_iff] at h
     exact h.imp fun _ _ dl => ⟨_, dl, ULevel.toRaw_ofRaw _⟩
-  obtain ⟨ht1_r2, hExtT0T1, tmInst, hInstDenT1, hCopyEq⟩ :=
+  obtain ⟨_, ht1_r2, hExtT0T1, tmInst, hInstDenT1, hCopyEq⟩ :=
     zeroRank_copy_levels (s := { cur with t := t0 }) hstage.store.keys ht0
       (by simpa only [vec_deref_val] using hTmplPsDen.imp fun _ _ dn => dn.mono hExtCurT0)
       husDenT0 hTOccDenT0 hcopy
