@@ -1143,9 +1143,7 @@ impl BuildKernel {
         const MAX_IN_FLIGHT_IMPORTS: usize = 256;
         match self {
             Self::Background(w) => {
-                if w.pending.is_some() || w.deferred_failure.is_some() || w.import_failure.is_some() {
-                    w.finish()?;
-                }
+                w.settle_before_pipelined()?;
                 w.drain_ready()?;
                 if w.pending_imports >= MAX_IN_FLIGHT_IMPORTS {
                     w.drain_one_import()?;
@@ -1185,9 +1183,7 @@ impl BuildKernel {
         const MAX_IN_FLIGHT_IMPORTS: usize = 16;
         match self {
             Self::Background(w) => {
-                if w.pending.is_some() || w.deferred_failure.is_some() || w.import_failure.is_some() {
-                    w.finish()?;
-                }
+                w.settle_before_pipelined()?;
                 if w.pending_imports >= MAX_IN_FLIGHT_IMPORTS {
                     w.drain_one_import()?;
                 }
@@ -1534,9 +1530,7 @@ impl BuildKernel {
     pub fn begin_module_async(&mut self, module: NativeModule) -> Result<(), String> {
         match self {
             Self::Background(w) => {
-                if w.pending.is_some() || w.deferred_failure.is_some() || w.import_failure.is_some() {
-                    w.finish()?;
-                }
+                w.settle_before_pipelined()?;
                 w.drain_ready()?;
                 let idx = module.index;
                 w.request(&Request::BeginModule(module));
@@ -2190,6 +2184,14 @@ impl Worker {
         }
         if let Some(error) = &self.import_failure {
             return Err(error.clone());
+        }
+        Ok(())
+    }
+    /// Settle what a pipelined request must follow before it is sent: an in-flight bootstrap load, whose reply would
+    /// otherwise be read as the request's, a submitted batch, and a recorded failure.
+    fn settle_before_pipelined(&mut self) -> Result<(), String> {
+        if self.pending_bootstrap.is_some() || self.pending.is_some() || self.deferred_failure.is_some() || self.import_failure.is_some() {
+            self.finish()?;
         }
         Ok(())
     }
@@ -6594,6 +6596,98 @@ mod tests {
         assert!(bk.declared(&st, d_pend.name));
 
         drop(bk);
+        for h in servers { h.join().unwrap(); }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pipelined_requests_settle_a_pending_bootstrap_load_first() {
+        use std::os::fd::AsRawFd;
+        use std::sync::{Arc, Mutex};
+        let dir = std::env::temp_dir().join(format!("leap-pipelined-bootstrap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut st = Store::empty();
+        let decl = |st: &mut Store, sym: &str| {
+            let n = st.names.of(sym);
+            let ty = st.prop();
+            Const { name: n, lparams: vec![], ty, kind: Kind::Axiom, unsafe_: false }
+        };
+        let d_dep = decl(&mut st, "PbDep");
+        let d_next = decl(&mut st, "PbNext");
+        let make_section = |index: u32, mod_name: &str, c: &Const, fname: &str| {
+            let mut reqs = Vec::new();
+            for r in [
+                Request::RegisterModule { index, name: mod_name.into() },
+                Request::BeginModule(NativeModule { index, name: mod_name.into(), imports: Vec::new(), partial_axioms: Vec::new() }),
+                Request::Check(Writer::transport(&st, &[c]), Vec::new()),
+                Request::CommitModule(Provenance::Source),
+                Request::Quit,
+            ] {
+                send(&mut reqs, &r).unwrap();
+            }
+            let mut out = Vec::new();
+            requests(&mut test_kernel(), &mut reqs.as_slice(), &mut out, &mut Endpoint::local(), &mut None, &Mutex::new(TrustState::new())).unwrap();
+            let mut cur = out.as_slice();
+            for _ in 0..3 { receive::<Response>(&mut cur).unwrap().result.unwrap(); }
+            let bytes = receive::<Response>(&mut cur).unwrap().result.unwrap();
+            let hash: crate::artifact::Hash = bytes[..32].try_into().unwrap();
+            let path = dir.join(fname);
+            std::fs::write(&path, &bytes[32..]).unwrap();
+            (
+                NativeModule { index, name: mod_name.into(), imports: Vec::new(), partial_axioms: Vec::new() },
+                SectionAt { path, offset: 0, len: (bytes.len() - 32) as u64, hash },
+            )
+        };
+        let (m_dep, at_dep) = make_section(0, "Dep", &d_dep, "dep.sec");
+        let (_, at_next) = make_section(1, "Next", &d_next, "next.sec");
+        let m_next = NativeModule { index: 1, name: "Next".into(), imports: Vec::new(), partial_axioms: Vec::new() };
+        let dep_img = dir.join("dep.image");
+        write_bootstrap_image(&dep_img, &BootstrapSections { partial_axioms: Vec::new(), sections: vec![(m_dep, at_dep.clone())] }, None).unwrap();
+
+        let trust = Arc::new(Mutex::new(TrustState::new()));
+        let mut servers = Vec::new();
+        let mut start_worker = || -> BuildKernel {
+            let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+            let client_rw = client.try_clone().unwrap();
+            let client_fd = client.as_raw_fd();
+            let server_rw = server.try_clone().unwrap();
+            let t = trust.clone();
+            servers.push(std::thread::spawn(move || {
+                let mut ep = Endpoint::local();
+                let mut out = BufWriter::new(server_rw);
+                let mut inp = BufReader::new(server);
+                send(&mut out, &ep.response(Ok(ep.id.bytes().to_vec()), None, false)).unwrap();
+                let _ = requests(&mut test_kernel(), &mut inp, &mut out, &mut ep, &mut None, &t);
+            }));
+            Worker::ready(None, Box::new(client_rw), Box::new(client), client_fd).unwrap()
+        };
+
+        // Each pipelined sender, issued while the image load is in flight, takes the load's reply first: the load's
+        // sections become the installed ones before the request's own entry, and the request's reply is its own. The
+        // image does not name module 1, so the kernel refuses the request and that refusal reaches `flush_imports`.
+        let senders: [(&str, fn(&mut BuildKernel, NativeModule, SectionAt) -> Result<(), String>); 3] = [
+            ("import_section_async", |bk, m, at| bk.import_section_async(m, at)),
+            ("import_cached_section_async", |bk, m, at| bk.import_cached_section_async(m, at)),
+            ("begin_module_async", |bk, m, _| bk.begin_module_async(m)),
+        ];
+        for (label, sender) in senders {
+            let mut bk = start_worker();
+            bk.load_bootstrap_image_async(&dep_img, vec![(0, at_dep.hash)]).unwrap();
+            assert!(bk.has_pending_bootstrap());
+            sender(&mut bk, m_next.clone(), at_next.clone()).unwrap();
+            assert!(!bk.has_pending_bootstrap(), "{label} must settle the bootstrap load before sending");
+            let mut expected = vec![(0, at_dep.hash)];
+            if label != "begin_module_async" {
+                expected.push((1, at_next.hash));
+            }
+            assert_eq!(bk.installed_sections(), expected.as_slice(), "{label}");
+            assert!(bk.flush_imports().is_err(), "{label}: the kernel refuses a module the image does not name");
+            assert_eq!(bk.installed_sections()[0], (0, at_dep.hash), "{label}");
+            drop(bk);
+        }
+
         for h in servers { h.join().unwrap(); }
         let _ = std::fs::remove_dir_all(&dir);
     }
