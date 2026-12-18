@@ -4102,9 +4102,11 @@ fn verify_command_file_name_non_interference<C: Core>(
     run: &mut impl FnMut(&mut Rt<MetaHost<C>>, Obj<lean_rt::views::FrameSpec>) -> lean_rt::interp::R<Obj<lean_rt::view::IoResult<CommandOut>>>,
 ) -> bool {
     let Some((env1_ref, next1, scopes1_none)) = extract_command_out(r1) else {
+        { let __m = { let e = rt.elab(); e.m.st_ref().names.display(e.module) }; eprintln!("FNPROBE {} early-1", __m); }
         return false;
     };
     let Ok(snap1_opt) = snap1_raw else {
+        { let __m = { let e = rt.elab(); e.m.st_ref().names.display(e.module) }; eprintln!("FNPROBE {} early-2", __m); }
         return false;
     };
     let env1_obj = env1_ref.to_owned();
@@ -4113,7 +4115,7 @@ fn verify_command_file_name_non_interference<C: Core>(
     match forget_unseen(rt, epoch0, env1_obj.borrow()) {
         Ok(true) => rt.elab().m.engine().xcache_keep_stored_by(xcache_stored0),
         Ok(false) => {}
-        Err(_) => return false,
+        Err(_) => { let __m = { let e = rt.elab(); e.m.st_ref().names.display(e.module) }; eprintln!("FNPROBE {} early-forget1", __m); return false }
     }
     let frontend_ref_addrs: Vec<usize> = frontend_ckpt_before
         .map(|c| c.refs.iter().map(|(r, _)| r.borrow().addr()).collect())
@@ -4130,9 +4132,11 @@ fn verify_command_file_name_non_interference<C: Core>(
         || env::forwarded_mark(rt) != forwarded0
         || rt.elab().realized_undo.len() != mark0
     {
+        { let __m = { let e = rt.elab(); e.m.st_ref().names.display(e.module) }; eprintln!("FNPROBE {} early-3", __m); }
         return false;
     }
     let Some(real_file_obj) = rt.host.file_name_obj.clone() else {
+        { let __m = { let e = rt.elab(); e.m.st_ref().names.display(e.module) }; eprintln!("FNPROBE {} early-4", __m); }
         return false;
     };
     let aux_name_after_1 = {
@@ -4143,6 +4147,7 @@ fn verify_command_file_name_non_interference<C: Core>(
     let msgs_after_1 = rt.elab().messages.clone();
     let sync_msgs1 = render_sync_msgs_since(rt, msg_count_before);
     let Ok(snap_msgs1) = render_snapshot_msgs(rt, snap1_opt.as_ref()) else {
+        { let __m = { let e = rt.elab(); e.m.st_ref().names.display(e.module) }; eprintln!("FNPROBE {} early-5", __m); }
         return false;
     };
     let console_diff1 = rt.elab().module_messages.diff_since(mod_msgs_mark);
@@ -4155,6 +4160,7 @@ fn verify_command_file_name_non_interference<C: Core>(
 
     // Roll back Pass 1 state so Pass 2 starts with zero information about the real checkout prefix.
     if rt.rollback_ref_undo(undo1).is_err() {
+        { let __m = { let e = rt.elab(); e.m.st_ref().names.display(e.module) }; eprintln!("FNPROBE {} early-6", __m); }
         return false;
     }
     if let Some(ckpt) = frontend_ckpt_before {
@@ -4275,15 +4281,25 @@ fn verify_command_file_name_non_interference<C: Core>(
             && console_diff1 == console_diff2
             && snap_msgs2.as_ref() == Some(&snap_msgs1);
 
+        {
+            let e = rt.elab();
+            let __m = e.m.st_ref().names.display(e.module);
+            eprintln!("FNPROBE {} pass2 refs={} aux={} quot={} frame={} gen={} envlen={} auxdecls={} parser={} applied={} fwd={} realized={} sync={} console={} snap={} out2={}",
+                __m, refs_match, aux_name_after_1 == aux_name_after_2, quot_next_after_1 == quot_next_after_2, scope_frame2.is_unchanged(),
+                e.reset_generation == generation, e.m.env().len() == env_len_before, e.aux_decls.len() == queued, e.effects.parser.len() == parser_before,
+                rt.host.applied_parser_effects.len() == applied_before, env::forwarded_mark(rt) == forwarded0, rt.elab().realized_undo.len() == mark0,
+                sync_msgs1 == sync_msgs2, console_diff1 == console_diff2, snap_msgs2.as_ref() == Some(&snap_msgs1), out2.is_some());
+        }
         if pass2_clean
             && let Some((env2_obj, next2, scopes2_none)) = out2.as_ref()
             && *scopes2_none
             && next1 == *next2
             && let (Ok(e1), Ok(e2)) = (env::Env::of(env1_obj.borrow()), env::Env::of(env2_obj.borrow()))
-            && env::environments_equivalent(rt, env0_root.ref_handle(), e1, e2).unwrap_or(false)
-            && normalize_and_promote_reads(cmd_obs1, &cmd_obs2, &target.pkg_root, &target.probe_root)
+            && { let ok = env::environments_equivalent(rt, env0_root.ref_handle(), e1, e2).unwrap_or(false); if !ok { eprintln!("FNPROBE env-not-equivalent"); } ok }
+            && { let ok = normalize_and_promote_reads(cmd_obs1, &cmd_obs2, &target.pkg_root, &target.probe_root); if !ok { eprintln!("FNPROBE reads-differ obs1={:?} obs2={:?}", cmd_obs1.read_details.iter().map(|r| r.raw.display().to_string()).collect::<Vec<_>>(), cmd_obs2.read_details.iter().map(|r| r.raw.display().to_string()).collect::<Vec<_>>()); } ok }
         {
             verified = true;
+            { let e = rt.elab(); eprintln!("FNPROBE {} verified", e.m.st_ref().names.display(e.module)); }
         }
 
         // Unconditionally restore Pass 1's state regardless of whether Pass 2 matched.

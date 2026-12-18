@@ -2246,9 +2246,12 @@ fn classify_path_dependence(
 ) -> Option<bool> {
     let observed = observed?;
     if observed {
+        eprintln!("FNCLASS {module_name} observed");
         return Some(true);
     }
-    embeds_source_path(store, hash, messages, file, workspace, module_name).ok()
+    let r = embeds_source_path(store, hash, messages, file, workspace, module_name).ok();
+    if r == Some(true) { eprintln!("FNCLASS {module_name} embeds"); }
+    r
 }
 
 /// Whether `messages` or the artifact `hash` in `store` embeds the module's source path, package root, or workspace
