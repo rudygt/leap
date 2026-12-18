@@ -466,6 +466,8 @@ pub fn abstract_<C: Core>(rt: &mut Rt<H<C>>, e: E, xs: &[E]) -> R<Obj<lean::Expr
     Ok(res?.unwrap_or_else(|| e.to_owned()))
 }
 
+/// Prune closed children before entering the recursive traversal and allocating its spine buffer.
+#[inline(always)]
 fn abstract_go<C: Core>(
     rt: &mut Rt<H<C>>,
     ctx: &mut AbstractCtx<'_, '_>,
@@ -474,11 +476,21 @@ fn abstract_go<C: Core>(
     root: bool,
 ) -> R<Option<Obj<lean::Expr>>> {
     let er = e.erase();
+    if !er.is_external() && er.scalar_field::<u64>(er.num_objs(), 0) & ctx.need_mask == 0 {
+        return Ok(None);
+    }
+    abstract_visit(rt, ctx, e, off, root)
+}
+
+fn abstract_visit<C: Core>(
+    rt: &mut Rt<H<C>>,
+    ctx: &mut AbstractCtx<'_, '_>,
+    e: E,
+    off: u32,
+    root: bool,
+) -> R<Option<Obj<lean::Expr>>> {
+    let er = e.erase();
     if !er.is_external() {
-        let data = er.scalar_field::<u64>(er.num_objs(), 0);
-        if data & ctx.need_mask == 0 {
-            return Ok(None);
-        }
         let tag = er.tag();
         if tag == 5 {
             let shared = !root && e.is_shared();
@@ -507,7 +519,7 @@ fn abstract_go<C: Core>(
                 }
             }
             let mut acc = if head_pruned { None } else { abstract_go(rt, ctx, cur, off, false)? };
-            for (f, a) in spine.into_iter().rev() {
+            for &(f, a) in spine.iter().rev() {
                 let b = abstract_go(rt, ctx, a, off, false)?;
                 acc = match (acc, b) {
                     (None, None) => None,
