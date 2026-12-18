@@ -3973,10 +3973,11 @@ fn render_snapshot_msgs<C: Core>(
     Ok(out)
 }
 
-/// Extract `(env, next_macro_scope, scopes_opt_is_none)` from a successful `IoResult<CommandOut>` without consuming it.
+/// Extract `(env, next_macro_scope, scopes_opt_is_none, info_trees)` from a successful `IoResult<CommandOut>` without
+/// consuming it.
 fn extract_command_out<'a>(
     r: &'a lean_rt::interp::R<Obj<lean_rt::view::IoResult<CommandOut>>>,
-) -> Option<(Ref<'a>, usize, bool)> {
+) -> Option<(Ref<'a>, usize, bool, Ref<'a>)> {
     let Ok(io_out) = r else { return None };
     let io_ref = io_out.borrow();
     if io_ref.is_scalar() || io_ref.obj_tag() != 0 {
@@ -3990,8 +3991,116 @@ fn extract_command_out<'a>(
     let env = tup.field(0);
     let tail = tup.field(1);
     let next = tail.field(0).downcast::<lean_rt::view::Nat>().ok()?.small()?;
+    let trees = tail.field(1).field(0);
     let scopes_opt = tail.field(1).field(1);
-    Some((env, next, scopes_opt.is_scalar()))
+    Some((env, next, scopes_opt.is_scalar(), trees))
+}
+
+/// Whether two arrays of info trees, a command's under the real prefix and under the probe's, are equal: structurally,
+/// except that the environments a command context saved (`CommandContextInfo.env` and `cmdEnv?`), whose extension
+/// versions and constant tables are each run's own, compare as environments (`environments_equivalent` over `env0`).
+/// `same` memoizes the environment pairs found equivalent.
+fn info_trees_equal<C: Core>(
+    rt: &mut Rt<MetaHost<C>>, env0: Ref<'_>, a: Ref<'_>, b: Ref<'_>, same: &mut rustc_hash::FxHashSet<(usize, usize)>,
+) -> bool {
+    fn objs_equal<C: Core>(
+        rt: &mut Rt<MetaHost<C>>, env0: Ref<'_>, a: Ref<'_>, b: Ref<'_>, same: &mut rustc_hash::FxHashSet<(usize, usize)>,
+        each: fn(&mut Rt<MetaHost<C>>, Ref<'_>, Ref<'_>, Ref<'_>, &mut rustc_hash::FxHashSet<(usize, usize)>) -> bool,
+    ) -> bool {
+        let (Ok(xs), Ok(ys)) = (a.downcast::<lean_rt::view::Array<Any>>(), b.downcast::<lean_rt::view::Array<Any>>()) else {
+            return false;
+        };
+        xs.len() == ys.len() && (0..xs.len()).all(|i| each(rt, env0, xs.get(i).unwrap(), ys.get(i).unwrap(), same))
+    }
+    // `Lean.Environment`, which a command context saves after the command's own changes.
+    fn env_equal<C: Core>(
+        rt: &mut Rt<MetaHost<C>>, env0: Ref<'_>, a: Ref<'_>, b: Ref<'_>, same: &mut rustc_hash::FxHashSet<(usize, usize)>,
+    ) -> bool {
+        if a.same(b) || same.contains(&(a.addr(), b.addr())) {
+            return true;
+        }
+        let (Ok(e0), Ok(e1), Ok(e2)) = (env::Env::of(env0), env::Env::of(a), env::Env::of(b)) else { return false };
+        // A context's environment with constants of its own (a `withoutModifyingEnv`) has bindings the probe forgot.
+        if !e1.constants().same(e0.constants()) || !e2.constants().same(e0.constants()) {
+            return false;
+        }
+        let equal = env::environments_equivalent(rt, env0, e1, e2).unwrap_or(false);
+        if equal {
+            same.insert((a.addr(), b.addr()));
+        }
+        equal
+    }
+    // `Lean.Elab.InfoTree`: `context`, `node`, `hole`.
+    fn tree<C: Core>(
+        rt: &mut Rt<MetaHost<C>>, env0: Ref<'_>, a: Ref<'_>, b: Ref<'_>, same: &mut rustc_hash::FxHashSet<(usize, usize)>,
+    ) -> bool {
+        if a.same(b) {
+            return true;
+        }
+        if a.is_scalar() || b.is_scalar() || a.tag() != b.tag() {
+            return false;
+        }
+        match a.tag() {
+            0 => context(rt, env0, a.field(0), b.field(0), same) && tree(rt, env0, a.field(1), b.field(1), same),
+            1 => a.field(0).structurally_equal(b.field(0)) && persistent_array(rt, env0, a.field(1), b.field(1), same),
+            _ => a.structurally_equal(b),
+        }
+    }
+    // `Lean.Elab.PartialContextInfo`: a `commandCtx`'s `CommandContextInfo` compares its environments as environments.
+    fn context<C: Core>(
+        rt: &mut Rt<MetaHost<C>>, env0: Ref<'_>, a: Ref<'_>, b: Ref<'_>, same: &mut rustc_hash::FxHashSet<(usize, usize)>,
+    ) -> bool {
+        if a.same(b) {
+            return true;
+        }
+        if a.is_scalar() || b.is_scalar() || a.tag() != b.tag() {
+            return false;
+        }
+        if a.tag() != 0 {
+            return a.structurally_equal(b);
+        }
+        let (ca, cb) = (a.field(0), b.field(0));
+        if ca.num_objs() != 8 || cb.num_objs() != 8 {
+            return false;
+        }
+        let cmd_env = match (ca.field(1), cb.field(1)) {
+            (x, y) if x.is_scalar() && y.is_scalar() => true,
+            (x, y) if !x.is_scalar() && !y.is_scalar() => env_equal(rt, env0, x.field(0), y.field(0), same),
+            _ => false,
+        };
+        cmd_env
+            && (2..8).all(|i| ca.field(i).structurally_equal(cb.field(i)))
+            && env_equal(rt, env0, ca.field(0), cb.field(0), same)
+    }
+    // `Lean.PersistentArray InfoTree`: `root`, `tail`, `size`, `shift`, `tailOff`.
+    fn persistent_array<C: Core>(
+        rt: &mut Rt<MetaHost<C>>, env0: Ref<'_>, a: Ref<'_>, b: Ref<'_>, same: &mut rustc_hash::FxHashSet<(usize, usize)>,
+    ) -> bool {
+        if a.same(b) {
+            return true;
+        }
+        if a.is_scalar() || b.is_scalar() || a.num_objs() != 4 || b.num_objs() != 4 {
+            return false;
+        }
+        a.field(2).structurally_equal(b.field(2))
+            && a.field(3).structurally_equal(b.field(3))
+            && node(rt, env0, a.field(0), b.field(0), same)
+            && objs_equal(rt, env0, a.field(1), b.field(1), same, tree)
+    }
+    // `Lean.PersistentArrayNode InfoTree`: `node` of nodes, `leaf` of trees.
+    fn node<C: Core>(
+        rt: &mut Rt<MetaHost<C>>, env0: Ref<'_>, a: Ref<'_>, b: Ref<'_>, same: &mut rustc_hash::FxHashSet<(usize, usize)>,
+    ) -> bool {
+        if a.same(b) {
+            return true;
+        }
+        if a.is_scalar() || b.is_scalar() || a.tag() != b.tag() {
+            return false;
+        }
+        let each = if a.tag() == 0 { node::<C> } else { tree::<C> };
+        objs_equal(rt, env0, a.field(0), b.field(0), same, each)
+    }
+    objs_equal(rt, env0, a, b, same, tree)
 }
 
 fn observed_is_probe_clean(obs: &lean_rt::prims::io::Observed) -> bool {
@@ -4122,7 +4231,7 @@ fn verify_command_file_name_non_interference<C: Core>(
     scope_frame1: &scopes::CommandFrame,
     run: &mut impl FnMut(&mut Rt<MetaHost<C>>, Obj<lean_rt::views::FrameSpec>) -> lean_rt::interp::R<Obj<lean_rt::view::IoResult<CommandOut>>>,
 ) -> bool {
-    let Some((env1_ref, next1, scopes1_none)) = extract_command_out(r1) else {
+    let Some((env1_ref, next1, scopes1_none, trees1)) = extract_command_out(r1) else {
         return false;
     };
     let Ok(snap1_opt) = snap1_raw else {
@@ -4215,8 +4324,15 @@ fn verify_command_file_name_non_interference<C: Core>(
         let parent2 = rt.host.scope_frame.replace(scopes::CommandFrame::default());
         let probing = std::mem::replace(&mut rt.host.in_file_name_probe, true);
         rt.host.lean_commands += 1;
-        let r2 = run(rt, spec.clone());
-        let snap2_raw = if r2.is_ok() { force_new_snapshot_tasks(rt, snap_before) } else { Ok(None) };
+        // Pass 2 runs with a metavariable state of its own (`state::isolated_metavariables`): Pass 1's universe
+        // metavariables, which the engine keeps, do not reach the context Pass 2's Lean code sees, and Pass 1's
+        // numbering and handles are as Pass 1 left them after.
+        let (r2, snap2_raw) = state::isolated_metavariables(rt, |rt| {
+            let r2 = run(rt, spec.clone());
+            let snap2_raw = if r2.is_ok() { force_new_snapshot_tasks(rt, snap_before) } else { Ok(None) };
+            Ok((r2, snap2_raw))
+        })
+        .unwrap_or_else(|lean_rt::interp::Trap(t)| (Err(lean_rt::interp::Trap(t.clone())), Err(lean_rt::interp::Trap(t))));
         let read_kept_file_name = rt.file_name_observed();
         rt.host.lean_commands -= 1;
         rt.host.in_file_name_probe = probing;
@@ -4230,8 +4346,8 @@ fn verify_command_file_name_non_interference<C: Core>(
         rt.io.clear_path_redirect();
         let cmd_obs2 = rt.io.swap_observed(saved_obs2).unwrap_or_default();
 
-        let out2 = extract_command_out(&r2).map(|(e2, n2, s2)| (e2.to_owned(), n2, s2));
-        let forget2_ok = if let Some((env2_obj, _, _)) = out2.as_ref() {
+        let out2 = extract_command_out(&r2).map(|(e2, n2, s2, t2)| (e2.to_owned(), n2, s2, t2.to_owned()));
+        let forget2_ok = if let Some((env2_obj, _, _, _)) = out2.as_ref() {
             match forget_unseen(rt, epoch0, env2_obj.borrow()) {
                 Ok(true) => {
                     rt.elab().m.engine().xcache_keep_stored_by(xcache_stored0);
@@ -4307,9 +4423,11 @@ fn verify_command_file_name_non_interference<C: Core>(
             && snap_msgs2.as_ref() == Some(&snap_msgs1);
 
         if pass2_clean
-            && let Some((env2_obj, next2, scopes2_none)) = out2.as_ref()
+            && let Some((env2_obj, next2, scopes2_none, trees2)) = out2.as_ref()
             && *scopes2_none
             && next1 == *next2
+            // The info trees, which the module's later linters read.
+            && info_trees_equal(rt, env0_root.ref_handle(), trees1, trees2.borrow(), &mut rustc_hash::FxHashSet::default())
             && let (Ok(e1), Ok(e2)) = (env::Env::of(env1_obj.borrow()), env::Env::of(env2_obj.borrow()))
             && env::environments_equivalent(rt, env0_root.ref_handle(), e1, e2).unwrap_or(false)
             && normalize_and_promote_reads(cmd_obs1, &cmd_obs2, &target.pkg_root, &target.probe_root)
