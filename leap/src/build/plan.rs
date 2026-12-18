@@ -972,8 +972,10 @@ const HEADER_EOI: &str = "unexpected end of input";
 pub(crate) fn parse_header<'a, I>(
     input: &'a str, import: impl FnMut(&[&'a str], bool, bool, bool) -> I,
 ) -> Result<(bool, Vec<I>), (usize, &'static str)> {
-    let mut s = HeaderState { input, import, pos: 0, imports: Vec::new(), bad_modifier: false, error: None, is_module: false, is_meta: false,
-        is_exported: false, import_all: false };
+    let mut s = HeaderState {
+        input, import, pos: 0, imports: Vec::new(), prefix: "", parts: smallvec::SmallVec::new(),
+        bad_modifier: false, error: None, is_module: false, is_meta: false, is_exported: false, import_all: false,
+    };
     s.whitespace();
     if s.error.is_none() { s.header(); }
     match s.error {
@@ -988,6 +990,9 @@ struct HeaderState<'a, F, I> {
     input: &'a str,
     pos: usize,
     imports: Vec<I>,
+    // The preceding import's namespace (including the trailing dot) and its decoded components.
+    prefix: &'a str,
+    parts: smallvec::SmallVec<[&'a str; 8]>,
     bad_modifier: bool,
     error: Option<&'static str>,
     is_module: bool,
@@ -1079,17 +1084,26 @@ impl<'a, F: FnMut(&[&'a str], bool, bool, bool) -> I, I> HeaderState<'a, F, I> {
         true
     }
 
-    /// `isIdCont`.
-    fn id_cont(&self) -> bool {
-        if self.at(self.pos) != '.' { return false; }
-        let i = self.next_pos(self.pos);
-        !self.at_end(i) && (crate::parse::chars::is_id_first(self.at(i)) || self.at(i) == crate::parse::chars::ID_BEGIN_ESCAPE)
+    /// The character following a dot in `isIdCont`.
+    fn starts_component(&self, i: usize) -> bool {
+        if self.at_end(i) { return false; }
+        let c = self.at(i);
+        crate::parse::chars::is_id_first(c) || c == crate::parse::chars::ID_BEGIN_ESCAPE
     }
 
     /// `moduleIdent`: a module name, the import of it with the modifiers read, and the whitespace after it.
     fn module_ident(&mut self) {
         use crate::parse::chars::{ID_BEGIN_ESCAPE, ID_END_ESCAPE, is_id_first, is_id_rest};
-        let mut parts = smallvec::SmallVec::<[&str; 8]>::new();
+        // A byte-identical namespace has the same components, even with escapes. The last dot
+        // belongs to the name only if another identifier follows it.
+        let start = self.pos;
+        if !self.prefix.is_empty() && self.input[start..].starts_with(self.prefix)
+            && self.starts_component(start + self.prefix.len())
+        {
+            self.pos += self.prefix.len();
+        } else {
+            self.parts.clear();
+        }
         loop {
             let i = self.pos;
             if self.at_end(i) { return self.fail(HEADER_EOI); }
@@ -1100,7 +1114,7 @@ impl<'a, F: FnMut(&[&'a str], bool, bool, bool) -> I, I> HeaderState<'a, F, I> {
                     self.pos = self.input.len();
                     return self.fail("unterminated identifier escape");
                 };
-                parts.push(&self.input[start..start + len]);
+                self.parts.push(&self.input[start..start + len]);
                 self.pos = self.next_pos(start + len);
             } else if is_id_first(c) {
                 let mut j = i + c.len_utf8();
@@ -1115,15 +1129,19 @@ impl<'a, F: FnMut(&[&'a str], bool, bool, bool) -> I, I> HeaderState<'a, F, I> {
                         j += c.len_utf8();
                     }
                 }
-                parts.push(&self.input[i..j]);
+                self.parts.push(&self.input[i..j]);
                 self.pos = j;
             } else {
                 return self.fail("expected identifier");
             }
-            if !self.id_cont() { break; }
-            self.pos = self.next_pos(self.pos);
+            if self.input.as_bytes().get(self.pos) != Some(&b'.') || !self.starts_component(self.pos + 1) {
+                self.prefix = &self.input[start..i];
+                break;
+            }
+            self.pos += 1;
         }
-        self.imports.push((self.import)(&parts, self.import_all, self.is_exported, self.is_meta));
+        self.imports.push((self.import)(&self.parts, self.import_all, self.is_exported, self.is_meta));
+        self.parts.pop();
         self.whitespace();
         (self.is_meta, self.import_all, self.is_exported) = (false, false, !self.is_module);
     }
@@ -2402,6 +2420,8 @@ mod tests {
         assert_eq!(imports("module\n\npublic import A\nmeta import B.«c d»\nimport all C\npublic meta import «D»"),
             (true, with(&[("A", "p"), ("B.«c d»", "m"), ("C", "a"), ("D", "pm")])));
         assert_eq!(imports("/- a /- nested -/ comment -/ -- line\nimport A /-- doc -/ def f := 1"), (false, with(&[("A", "p")])));
+        assert_eq!(imports("import A.«B.C».D\nimport A.«B.C».α\nimport A.«B.C».3"),
+            (false, with(&[("A.«B.C».D", "p"), ("A.«B.C».α", "p"), ("A.«B.C»", "p")])));
         assert_eq!(imports("/-/-/ import A"), (false, with(&[("A", "p")])));
         assert_eq!(imports("/-! A module doc. -/\nimport A"), (false, init()));
         // A tab after `import` fails inside `atomic`, back where the import began: no import, the header ends there.
