@@ -398,27 +398,35 @@ lean_rt::prim! {
     }
 }
 
+fn live_parser_aliases<C: Core>(rt: &mut Rt<H<C>>) -> R<Obj<TreeImpl<Name, Any>>> {
+    let aliases_fn = rt.find_str("Lean.Parser.parserAliasesRef")
+        .ok_or_else(|| Trap("Lean.Parser.parserAliasesRef not found".into()))?;
+    let aliases_ref = rt.call_objs(aliases_fn, Vec::new())?;
+    Ok(aliases_ref.borrow()
+        .downcast::<lean_rt::view::StRef<TreeImpl<Name, Any>>>()
+        .map_err(Trap)?
+        .get_owned())
+}
+
 lean_rt::prim! {
     /// `Lean.Parser.mkParserOfConstantCore`: when `env` is the zygote-warming sentinel (`Obj::scalar(0)`),
     /// substitute the live module's `Environment`, import `Options`, `parserAliasesRef`, and visible
-    /// `ParserCategories` before delegating to Lean IR. This keeps Lean 4.37's `mkLazyImportedParser` thunks
-    /// fork-safe and warmable in the zygote without capturing the zygote's `Environment` handle or stale
-    /// pre-initializer/cross-image parser state.
+    /// `ParserCategories` before delegating to Lean IR. When `run_initializers` updated `parserAliasesRef`
+    /// while keeping warmed `parserExtension` prefixes, also substitute live `parserAliasesRef` for
+    /// non-sentinel thunks decoded from those prefixes.
     fn mk_parser_of_constant_core[C: Core](rt: H<C>) for lean_rt::overrides::MkParserOfConstantCore => (env, opts, aliases, categories, const_name) -> Obj<lean::Except<Str, Prod<Any, Any>>> {
         if env.borrow().is_scalar() {
             rt.host.exts.forced_sentinel_parser = true;
             let module = rt.elab().module;
             let live_env = super::env::environment(rt, module)?;
             let live_opts = super::options::header(rt)?;
-            let aliases_fn = rt.find_str("Lean.Parser.parserAliasesRef")
-                .ok_or_else(|| Trap("Lean.Parser.parserAliasesRef not found".into()))?;
-            let aliases_ref = rt.call_objs(aliases_fn, Vec::new())?;
-            let live_aliases = aliases_ref.borrow()
-                .downcast::<lean_rt::view::StRef<TreeImpl<Name, Any>>>()
-                .map_err(Trap)?
-                .get_owned();
+            let live_aliases = live_parser_aliases(rt)?;
             let live_categories = super::env::live_parser_categories(rt, live_env.ref_handle())?;
             return rt.fallback_fn((live_env.into_obj(), live_opts, live_aliases, live_categories, const_name));
+        }
+        if rt.host.exts.parser_aliases_updated {
+            let live_aliases = live_parser_aliases(rt)?;
+            return rt.fallback_fn((env, opts, live_aliases, categories, const_name));
         }
         rt.fallback_fn((env, opts, aliases, categories, const_name))
     }

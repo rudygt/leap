@@ -776,3 +776,28 @@ fn constants_extra_overlay_is_persistent_and_retires_on_drop() {
     drop(base);
     drop(exts);
 }
+
+#[test]
+fn invalidate_warmed_parser_state_clears_checked_view_import_states() {
+    let mut exts = Exts::default();
+    let pi = 7;
+    let other = 9;
+    exts.parser_ext_idx = Some(pi);
+    exts.cached_parser_decodes.insert(0x1000, State::from(Obj::scalar(1)));
+    exts.import_states.insert(pi, State::from(Obj::scalar(2)));
+    exts.import_states.insert(other, State::from(Obj::scalar(3)));
+    exts.imported_states.insert((0, pi), State::from(Obj::scalar(4)));
+    exts.imported_states.insert((0, other), State::from(Obj::scalar(5)));
+    exts.dependency_states.insert((0, pi), State::from(Obj::scalar(6)));
+    exts.dependency_states.insert((0, other), State::from(Obj::scalar(7)));
+
+    invalidate_warmed_parser_state_exts(&mut exts);
+
+    assert!(exts.cached_parser_decodes.is_empty());
+    assert!(!exts.import_states.contains_key(&pi));
+    assert!(exts.import_states.contains_key(&other));
+    assert!(!exts.imported_states.contains_key(&(0, pi)));
+    assert!(exts.imported_states.contains_key(&(0, other)));
+    assert!(!exts.dependency_states.contains_key(&(0, pi)));
+    assert!(exts.dependency_states.contains_key(&(0, other)));
+}

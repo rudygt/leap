@@ -1281,6 +1281,9 @@ pub struct Exts {
     /// When set, `enter_module_resolved` invalidates warmed parser states before the next module in the same
     /// process so a forced persistent thunk (`.ok` or `.error`) cannot leak across modules.
     pub(super) forced_sentinel_parser: bool,
+    /// Whether `run_initializers` updated `Lean.Parser.parserAliasesRef` without invalidating warmed
+    /// `Lean.Parser.parserExtension` states, so `mk_parser_of_constant_core` substitutes live aliases.
+    pub(super) parser_aliases_updated: bool,
     ir_decl_map_ext_idx: Option<usize>,
     regular_init_ext_idx: Option<usize>,
     not_regular_init_key: Option<Option<State>>,
@@ -12820,6 +12823,9 @@ pub fn run_initializers<C: Core>(rt: &mut Rt<H<C>>, module: Name) -> R<Result<()
     let opts = opts.borrow();
     let modules = header.ref_handle().downcast::<lean::EnvironmentHeader>().map_err(Trap)?.modules();
     let registered = registered_extensions(rt)?;
+    // Snapshot the 4 refs read by `ParserExtension.mkInitial`. Holding owned references across initializer
+    // execution keeps RC >= 2 so Lean cannot mutate their roots in place (FBIP), making pointer equality exact.
+    let parser_refs_before = parser_init_refs(rt);
     rt.initializing += 1;
     let r = (|| {
         for (k, (src, _)) in srcs.iter().enumerate() {
@@ -12861,10 +12867,32 @@ pub fn run_initializers<C: Core>(rt: &mut Rt<H<C>>, module: Name) -> R<Result<()
     // `addImportedFn` takes from `attributeMapRef`.
     let p = lean_rt::calls::attribute_extension(rt)?;
     let i = ext_idx(p.borrow().erase().field(0));
-    // Lean 4.37: `ParserExtension.mkInitial` captures `parserAliasesRef` and `builtinParserCategoriesRef`,
-    // which imported initializers may populate; drop any pre-initializer `parserExtension` setup, warmed states,
-    // and pre-decoded persistent thunks so the post-init rebuild creates fresh thunks.
-    invalidate_warmed_parser_state(rt);
+    // Lean 4.37: `ParserExtension.mkInitial` reads `builtinTokenTable`, `builtinSyntaxNodeKindSetRef`,
+    // `builtinParserCategoriesRef`, and `parserAliasesRef`. Keep warmed `parserExtension` prefixes and
+    // `cached_parser_decodes` intact when initializers only register non-parser state or parser aliases
+    // (handled live in `mk_parser_of_constant_core`) and no sentinel parser was forced beforehand; otherwise
+    // drop all warmed parser state (including checked/frozen-view `import_states`).
+    let parser_refs_after = parser_init_refs(rt);
+    let same_ref = |a: &Option<Obj>, b: &Option<Obj>| matches!((a, b), (Some(x), Some(y)) if x.borrow().same(y.borrow()));
+    let parser_builtins_changed = parser_refs_before[..3].iter().zip(&parser_refs_after[..3]).any(|(a, b)| !same_ref(a, b));
+    let parser_aliases_changed = !same_ref(&parser_refs_before[3], &parser_refs_after[3]);
+    if parser_aliases_changed {
+        rt.host.exts.parser_aliases_updated = true;
+        if let Some(f) = rt.find_str("Lean.Parser.aliasExtension") && let Ok(ext) = rt.call_objs(f, Vec::new()) {
+            let ai = ext_idx(ext.borrow());
+            rt.host.exts.import_states.remove(&ai);
+            rt.host.exts.imported_states.retain(|&(_, j), _| j != ai);
+            rt.host.exts.dependency_states.retain(|&(_, j), _| j != ai);
+            rt.host.exts.lane_dependency_states.retain(|&(_, j), _| j != ai);
+            if rt.host.exts.lane_mode {
+                rt.host.exts.lane_invalidated_deps.insert(ai);
+            }
+        }
+    }
+    if parser_builtins_changed || rt.host.exts.forced_sentinel_parser {
+        invalidate_warmed_parser_state(rt);
+        rt.host.exts.forced_sentinel_parser = false;
+    }
     if rt.host.exts.lane_mode {
         rt.host.exts.lane_invalidated_deps.insert(i);
         rt.host.exts.lane_dependency_states.retain(|&(_, j), _| j != i);
@@ -12877,22 +12905,43 @@ pub fn run_initializers<C: Core>(rt: &mut Rt<H<C>>, module: Name) -> R<Result<()
     r
 }
 
-/// Drop all zygote-warmed `Lean.Parser.parserExtension` prefixes, lane caches, and pre-decoded persistent thunks
-/// so subsequent `parserExtension` materialization rebuilds fresh non-persistent thunks against the live context.
+fn parser_init_refs<C: Core>(rt: &mut Rt<H<C>>) -> [Option<Obj>; 4] {
+    const NAMES: [&str; 4] = [
+        "Lean.Parser.builtinTokenTable",
+        "Lean.Parser.builtinSyntaxNodeKindSetRef",
+        "Lean.Parser.builtinParserCategoriesRef",
+        "Lean.Parser.parserAliasesRef",
+    ];
+    NAMES.map(|name| {
+        let f = rt.find_str(name)?;
+        let r = rt.call_objs(f, Vec::new()).ok()?;
+        let sr = r.borrow().downcast::<lean_rt::view::StRef<Any>>().ok()?;
+        Some(sr.get_owned())
+    })
+}
+
+/// Drop all zygote-warmed `Lean.Parser.parserExtension` prefixes, lane caches, checked-view `import_states`,
+/// and pre-decoded persistent thunks so subsequent `parserExtension` materialization rebuilds fresh
+/// non-persistent thunks against the live context.
 fn invalidate_warmed_parser_state<C: Core>(rt: &mut Rt<H<C>>) {
-    rt.host.exts.cached_parser_decodes.clear();
-    if let Some(pi) = rt.host.exts.parser_ext_idx {
-        rt.host.exts.scoped_imports.remove(&pi);
-        rt.host.exts.lane_scoped_states.retain(|&(j, _), _| j != pi);
-        rt.host.exts.lane_scoped_finalized.retain(|&(j, _), _| j != pi);
-        rt.host.exts.lane_published_layer.remove(&pi);
-        if rt.host.exts.lane_mode {
-            rt.host.exts.lane_dependency_states.retain(|&(_, j), _| j != pi);
-            rt.host.exts.lane_invalidated_deps.insert(pi);
+    invalidate_warmed_parser_state_exts(&mut rt.host.exts);
+}
+
+fn invalidate_warmed_parser_state_exts(exts: &mut Exts) {
+    exts.cached_parser_decodes.clear();
+    if let Some(pi) = exts.parser_ext_idx {
+        exts.scoped_imports.remove(&pi);
+        exts.lane_scoped_states.retain(|&(j, _), _| j != pi);
+        exts.lane_scoped_finalized.retain(|&(j, _), _| j != pi);
+        exts.lane_published_layer.remove(&pi);
+        if exts.lane_mode {
+            exts.lane_dependency_states.retain(|&(_, j), _| j != pi);
+            exts.lane_invalidated_deps.insert(pi);
         } else {
-            rt.host.exts.dependency_states.retain(|&(_, j), _| j != pi);
+            exts.dependency_states.retain(|&(_, j), _| j != pi);
         }
-        rt.host.exts.imported_states.retain(|&(_, j), _| j != pi);
+        exts.imported_states.retain(|&(_, j), _| j != pi);
+        exts.import_states.remove(&pi);
     }
 }
 
