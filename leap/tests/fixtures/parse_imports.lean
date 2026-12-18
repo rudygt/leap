@@ -1,0 +1,23 @@
+import Lean.Elab.ParseImportsFast
+
+open Lean in
+#eval show IO Unit from do
+  for input in ["", "prelude\nimport Init.Core", "import\tA", "import A.B /-! import C -/",
+      "module\npublic meta import all A.«B.C».D\nimport «»\nmeta import α₂",
+      "/- nested /- comment -/ -/\nimport A.B\npublic def foo := 0",
+      "import A\npublic import B", "import A.«β", "import 1", "import", "/-"] do
+    let s := ParseImports.main input (ParseImports.whitespace input {})
+    match s.error? with
+    | none =>
+      let h ← parseImports' input "Sample.lean"
+      unless h.imports == s.imports && h.isModule == s.isModule do
+        throw <| IO.userError s!"unexpected imports for {input}"
+    | some msg =>
+      let pos := input.toFileMap.toPosition s.pos
+      let expected := s!"Sample.lean:{pos.line}:{pos.column}: {msg}"
+      let error? ← try
+        discard <| parseImports' input "Sample.lean"
+        pure none
+      catch e => pure (some e.toString)
+      unless error? == some expected do
+        throw <| IO.userError s!"unexpected diagnostic for {input}"

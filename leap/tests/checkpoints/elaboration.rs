@@ -435,6 +435,12 @@ fn instantiate_mvars_sharing() {
     check_project(&[("CompPoly", include_str!("../fixtures/instantiate_mvars_sharing.lean"))]);
 }
 
+/// The fast import parser and the state parser agree on names, flags and diagnostic positions.
+#[test]
+fn parse_imports() {
+    check_project(&[("CompPoly", include_str!("../fixtures/parse_imports.lean"))]);
+}
+
 /// Sorry classifiers select the first matching expression, including overapplications.
 #[test]
 fn find_sorry() {
