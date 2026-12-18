@@ -105,6 +105,7 @@ struct PendingProof {
     ty: Expr,
     private_proof: bool,
     check_limit: crate::kernel::worker::CheckLimit,
+    record_revision: usize,
     cmd_id: usize,
     receiver: Receiver<Result<ProofCommitPacket, String>>,
 }
@@ -169,9 +170,6 @@ pub(crate) struct ProofPoolSession {
     captured_runtime: Option<ProofRuntime>,
     step_log_pruned: usize,
     pending_proofs: VecDeque<PendingProof>,
-    /// Each proof records dependencies against its own local environment. A
-    /// join publishes them for export, without seeding later local lookups.
-    proof_mod_uses: Vec<(Name, bool, bool)>,
     /// Owned by this command's linter, even when an attribute has already
     /// demanded its proof and joined the proof result.
     producers: ProofGroup,
@@ -232,7 +230,6 @@ impl ProofPoolSession {
             step_log_pruned: 0,
             pool: None,
             pending_proofs: VecDeque::new(),
-            proof_mod_uses: Vec::new(),
             producers: ProofGroup::default(),
             command_infos: Vec::new(),
             pending_lints: VecDeque::new(),
@@ -361,6 +358,7 @@ pub(super) fn try_dispatch_eligible_body(
         }
     };
 
+    let record_revision = lean_meta::record_revision();
     let header_fvar_limit = e.m.fvars.len() as u32;
     let cmd_info_epoch = if commit.info_enabled {
         e.reserve_header_epoch(header_fvar_limit)
@@ -444,6 +442,7 @@ pub(super) fn try_dispatch_eligible_body(
         private_proof,
         check_limit: crate::kernel::worker::Limits::from_options(e.m.opts()).check_limit(),
         cmd_id,
+        record_revision,
         receiver: proof_rx,
     });
     session.command_infos.push(info_rx);
@@ -991,13 +990,6 @@ pub(crate) fn drain_all_and_flush_messages(
         if let Some(pool) = session.pool.take() {
             pool.finish(e)?;
         }
-        // extraModUses has asyncMode .sync, but recordExtraModUse checks
-        // membership in .local. Merge the proof entries only after the last
-        // command has finished recording its own dependencies.
-        for (module, exported, meta) in session.proof_mod_uses.drain(..) {
-            e.m.log_entry(&crate::record::Record::ExtraModUse { module, exported, meta });
-            e.m.meta_env_modified();
-        }
         let mut first_err: Option<DeferredCommandError> = None;
         for b in session.buckets.drain(..) {
             for m in b.main_messages { e.module_messages.push(m); }
@@ -1238,13 +1230,19 @@ fn commit_one_proof(
                 }
                 if !fx.records_bytes.is_empty() {
                     let recs = crate::record_bin::decode(&mut e.m.st.names, &fx.records_bytes)?;
+                    let mut uses = Vec::new();
                     for rec in recs {
-                        if let crate::record::Record::ExtraModUse { module, exported, meta } = rec {
-                            session.proof_mod_uses.push((module, exported, meta));
+                        if matches!(rec, crate::record::Record::ExtraModUse { .. }) {
+                            uses.push(rec);
                         } else if !e.module_records.contains(&rec) {
                             e.m.add_entry(&rec);
                             e.module_records.push(rec);
                         }
+                    }
+                    if !uses.is_empty() {
+                        lean_meta::with_proof_runtime(e, |rt| {
+                            lean_meta::join_proof_uses(rt, pending.record_revision, &uses)
+                        }).ok_or("proof commit has no Lean runtime")?.map_err(|lean_rt::interp::Trap(t)| t)?;
                     }
                 }
             }

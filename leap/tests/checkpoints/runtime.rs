@@ -1107,3 +1107,46 @@ theorem useAfter (n : Nat) (h : n < 1) : n = 0 := by omega
     let messages = std::fs::read_to_string(project.0.join("out/CompPoly.messages")).unwrap();
     assert!(messages.contains("private Init.Omega uses 3"), "{messages}");
 }
+
+/// A command can wait for preceding proof entries without inheriting them in
+/// its branch. The importer sees all three writes in declaration order.
+#[test]
+fn proof_pool_checked_module_uses_follow_declaration_order() {
+    let mut source = proof_pool_module("public meta import Lean.Elab.Tactic.BuiltinTactic\nimport all Lean.ExtraModUses");
+    source.push_str(r#"
+theorem firstRead : True := by
+  run_tac Lean.recordExtraModUse `First false
+  trivial
+
+open Lean in
+run_meta do
+  let env ← getEnv
+  let localUses := extraModUses.getEntries (asyncMode := .local) env
+  let syncUses := extraModUses.getEntries (asyncMode := .sync) env
+  if localUses.any (·.module == `First) then throwError "unexpected local dependency"
+  unless (syncUses.filter (·.module == `First)).length == 1 do throwError "missing checked dependency"
+  recordExtraModUse `Middle false
+
+theorem lastRead : True := by
+  run_tac Lean.recordExtraModUse `Last false
+  trivial
+"#);
+    let module = "CompPoly.Data.Bytes.Bias";
+    let project = check_project(&[
+        (module, &source),
+        ("CompPoly", r#"module
+import all CompPoly.Data.Bytes.Bias
+public meta import Lean.Elab.Command
+public meta import Lean.ExtraModUses
+
+open Lean in
+run_meta do
+  let env ← getEnv
+  let some i := env.getModuleIdx? `CompPoly.Data.Bytes.Bias | throwError "no module"
+  let uses := getExtraModUses env i
+  let modules := uses.filterMap fun u => if [`First, `Middle, `Last].contains u.module then some u.module else none
+  unless modules == #[`First, `Middle, `Last] do throwError m!"unexpected dependency order {modules}"
+"#),
+    ]);
+    check_pool_output(&project, module);
+}

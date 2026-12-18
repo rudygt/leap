@@ -1044,6 +1044,16 @@ fn constants_data(o: Ref<'_>) -> usize {
     o.external::<Constants>().map_or(0, |c| c.get().epoch_scope)
 }
 
+/// The immutable prefix ends at the last joined proof's fork. The checked
+/// version also takes later command entries on demand via `sync_version`.
+struct ProofUses {
+    index: usize,
+    descriptor: State,
+    through: usize,
+    prefix: State,
+    checked: State,
+}
+
 /// Extension states: those of the environment (built once, shared), and the versions Lean code made by
 /// modifying them in this declaration (persistent maps from extension index to state).
 #[derive(Default)]
@@ -1146,6 +1156,8 @@ pub struct Exts {
     forwarded_exts: Option<State>,
     /// Persistent checked-kernel extension states retained across incremental worker step advances.
     worker_checked_exts: Option<State>,
+    /// A module's joined proof dependencies, absent from its local branch.
+    proof_uses: Option<ProofUses>,
     /// The epoch at which Lean code, or a command it elaborated natively, added each constant.
     added_at: BoundConstants,
     /// The highest constants epoch the environments of the Lean frames that finished during the running native call
@@ -1751,6 +1763,18 @@ pub fn environment<C: Core>(rt: &mut Rt<H<C>>, module: Name) -> R<State> {
     rt.host.exts.envs.insert(module.0, initial.clone());
     let env = State::from(realize::initialize(rt, module, initial.ref_handle())?);
     let env = sync_const_gen(rt, env);
+    // Rebuilding an environment for a new constants epoch preserves the
+    // checked extension version, including one received by a worker.
+    let checked = rt.host.exts.worker_checked_exts.as_ref().or_else(||
+        rt.host.exts.proof_uses.as_ref().map(|uses| &uses.checked));
+    let env = if let Some(checked) = checked
+        && rt.host.exts.realizations.active() == 0
+    {
+        let kernel = env.ref_handle().field(2).task_result()
+            .ok_or_else(|| Trap("pending checked kernel in command environment".into()))?;
+        let checked = replace_field(kernel, 3, checked.clone().into_obj());
+        State::from(replace_field(env.ref_handle(), 2, Obj::completed_task(checked, rt.tasks.owner_id())))
+    } else { env };
     rt.host.exts.envs.insert(module.0, env.clone());
     Ok(env)
 }
@@ -2225,16 +2249,7 @@ impl BranchExtensionStatesDelta {
         }
         rt.host.exts.envs.clear();
         let module = rt.elab().module;
-        let env = environment(rt, module).map_err(|Trap(message)| message)?;
-        let Some(kernel) = env.ref_handle().field(2).task_result() else {
-            return Err("proof runtime has a pending checked environment".into());
-        };
-        if let Some(checked) = rt.host.exts.worker_checked_exts.clone() {
-            let checked_kernel = replace_field(kernel, 3, checked.into_obj());
-            let checked_task = Obj::completed_task(checked_kernel, rt.tasks.owner_id());
-            let bound = State::from(replace_field(env.ref_handle(), 2, checked_task));
-            rt.host.exts.envs.insert(module.0, bound);
-        }
+        environment(rt, module).map_err(|Trap(message)| message)?;
         Ok(())
     }
 }
@@ -3200,6 +3215,48 @@ impl<'a> Env<'a> {
     }
 }
 
+/// Join in declaration order. The command thread can be many commands
+/// ahead, so only entries through the fork belong before this proof. A
+/// local read continues to see the module's ordinary record log.
+pub(in crate::elab) fn join_proof_uses<C: Core>(
+    rt: &mut Rt<H<C>>, through: usize, uses: &[crate::record::Record],
+) -> R<()> {
+    let module = rt.elab().module;
+    let env = environment(rt, module)?;
+    let (index, descriptor, since, prefix) = match &rt.host.exts.proof_uses {
+        Some(prev) => (prev.index, prev.descriptor.clone(), prev.through, prev.prefix.clone()),
+        None => {
+            let name = super::extra_mod_uses_name(rt)?;
+            let index = extension_names(rt)?.into_iter().find(|(_, n)| *n == name)
+                .ok_or_else(|| Trap("missing extraModUses extension".into()))?.0;
+            let descriptor = persistent_ext(rt, index)?.ok_or_else(|| Trap("missing extraModUses descriptor".into()))?;
+            let initial = import_state(rt, descriptor.ref_handle().field(0))?;
+            (index, descriptor, 0, initial)
+        }
+    };
+    let module_name = rt.elab().m.st_ref().names.display(module).to_string();
+    let records = super::records_after(&module_name, since);
+    let earlier = records.iter().take_while(|r| r.id as usize <= through)
+        .filter(|r| matches!(r.record, crate::record::Record::ExtraModUse { .. }));
+    let mut payload = add_record_entries(rt, &descriptor, prefix.ref_handle().field(1).to_owned(),
+        env.ref_handle(), earlier, None)?;
+    let p = descriptor.ref_handle();
+    for rec in uses {
+        let (entries, _) = super::records::native(rt, env.ref_handle(), rec)?;
+        for entry in entries_of(entries.borrow().erase(), p.field(1)) {
+            payload = rt.apply_obj(p.field(3).to_owned(), [payload, entry.to_owned()])?;
+        }
+    }
+    let prefix = State::from(replace_field(prefix.ref_handle(), 1, payload));
+    let mut states = ExtensionStates::default();
+    states.insert(index, prefix.clone());
+    let checked = State::from(rt.host.exts.push_marked_version(states, 0, Marks::through(through)));
+    rt.host.exts.checked_extensions.insert(index);
+    rt.host.exts.proof_uses = Some(ProofUses { index, descriptor, through, prefix, checked });
+    rt.host.exts.envs.remove(&module.0);
+    Ok(())
+}
+
 /// The extension states of the checked kernel environment of `env` (borrowed), waiting for it.
 fn checked_exts<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>) -> R<Obj> {
     let task = env.field(2);
@@ -3232,6 +3289,10 @@ pub(super) fn completed_environment<C: Core>(rt: &mut Rt<H<C>>, env0: Ref<'_>, e
     let mut states = realize::version_states(rt, v);
     let mut changed = false;
     for (i, s) in realize::version_states(rt, cv) {
+        // modifyCheckedAsync has already applied the command to its
+        // local state. Substituting the checked state here would also
+        // copy dependencies from sibling proofs into the main branch.
+        if rt.host.exts.proof_uses.as_ref().is_some_and(|uses| uses.index == i) { continue; }
         if rt.host.exts.checked_extensions.contains(&i) && states.get(&i) != Some(&s)
             && realize::version_state(rt, cv0, i).as_ref() != Some(&s) {
             states.insert(i, s);
@@ -9224,6 +9285,7 @@ pub(super) fn forget_import_option_states<C: Core>(rt: &mut Rt<H<C>>) {
 }
 
 fn forget_states<C: Core>(rt: &mut Rt<H<C>>) {
+    rt.host.exts.proof_uses = None;
     rt.host.exts.import_built = None;
     rt.host.exts.decl_entries_mod = None;
     rt.host.exts.decl_entries_cache.clear();
@@ -9470,6 +9532,7 @@ pub fn module_export<C: Core>(rt: &mut Rt<H<C>>, is_module: bool, consts: &[Name
             [out.field(0).to_owned(), out.field(1).to_owned(), out.field(2).to_owned()]
         } else {
             let unmodified = !carried
+                && !rt.host.exts.proof_uses.as_ref().is_some_and(|uses| uses.index == i)
                 && !by_extension.contains_key(name_str)
                 && exts_ver.is_some_and(|v| !may_have_modified_ext_state(rt, ext, v).unwrap_or(true));
             if unmodified && rt.host.exts.unmodified_export_empty.contains(&i) {
