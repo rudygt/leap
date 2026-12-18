@@ -1304,9 +1304,9 @@ impl Conv {
         // Cache per-fvar and per-lctx instantiated mvar dependencies so shared local contexts across
         // hundreds of metavariables are instantiated once rather than O(N_mvars * N_fvars) times.
         let declared: rustc_hash::FxHashSet<u32> = decls.iter().map(|(x, _)| *x).collect();
-        let mut deps: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
         let mut fvar_mvars: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-        let mut lctx_mvars: FxHashMap<_, Vec<u32>> = FxHashMap::default();
+        let mut ctx_mvars: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        let mut deps: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
         for &(x, _) in &decls {
             let (ty, lctx) = {
                 let d = rt.elab().m.mdecl(x);
@@ -1314,52 +1314,38 @@ impl Conv {
             };
             let mut ds = Vec::new();
             let ty_inst = rt.elab().m.instantiate_mvars_batched(ty, &mut inst_pass1_cache, &mut inst_already_norm);
-            for y in rt.elab().m.collect_mvars(ty_inst) {
-                if y != x && declared.contains(&y) {
-                    ds.push(y);
-                }
-            }
-            let ctx_deps = if let Some(cached) = lctx_mvars.get(&lctx) {
+            ds.extend(rt.elab().m.collect_mvars(ty_inst).into_iter().filter(|y| *y != x && declared.contains(y)));
+            let ctx_ds = if let Some(cached) = ctx_mvars.get(&lctx.0) {
                 cached
             } else {
                 let fvs = rt.elab().m.ctx_fvars(lctx);
                 let mut acc = Vec::new();
                 for y in fvs {
-                    let fv_deps = if let Some(c) = fvar_mvars.get(&y) {
-                        c
+                    let fds = if let Some(cached_fv) = fvar_mvars.get(&y) {
+                        cached_fv
                     } else {
                         let (fty, fval) = {
                             let fd = rt.elab().m.fdecl(y);
                             (fd.ty, fd.val)
                         };
-                        let mut fds = Vec::new();
-                        let t1 = rt.elab().m.instantiate_mvars_batched(fty, &mut inst_pass1_cache, &mut inst_already_norm);
-                        for m in rt.elab().m.collect_mvars(t1) {
-                            if declared.contains(&m) {
-                                fds.push(m);
-                            }
-                        }
+                        let mut one = Vec::new();
+                        let t_inst = rt.elab().m.instantiate_mvars_batched(fty, &mut inst_pass1_cache, &mut inst_already_norm);
+                        one.extend(rt.elab().m.collect_mvars(t_inst).into_iter().filter(|m| declared.contains(m)));
                         if let Some(v) = fval {
-                            let t2 = rt.elab().m.instantiate_mvars_batched(v, &mut inst_pass1_cache, &mut inst_already_norm);
-                            for m in rt.elab().m.collect_mvars(t2) {
-                                if declared.contains(&m) {
-                                    fds.push(m);
-                                }
-                            }
+                            let v_inst = rt.elab().m.instantiate_mvars_batched(v, &mut inst_pass1_cache, &mut inst_already_norm);
+                            one.extend(rt.elab().m.collect_mvars(v_inst).into_iter().filter(|m| declared.contains(m)));
                         }
-                        fvar_mvars.entry(y).or_insert(fds)
+                        one.sort_unstable();
+                        one.dedup();
+                        fvar_mvars.entry(y).or_insert(one)
                     };
-                    acc.extend_from_slice(fv_deps);
+                    acc.extend_from_slice(fds);
                 }
                 acc.sort_unstable();
                 acc.dedup();
-                lctx_mvars.entry(lctx).or_insert(acc)
+                ctx_mvars.entry(lctx.0).or_insert(acc)
             };
-            for &y in ctx_deps {
-                if y != x {
-                    ds.push(y);
-                }
-            }
+            ds.extend(ctx_ds.iter().copied().filter(|&y| y != x));
             deps.insert(x, ds);
         }
         rt.elab().m.st().pool.give(inst_pass1_cache);
@@ -1486,6 +1472,13 @@ impl Conv {
     /// terms rebuilt around the engine terms and variables they contain.
     fn lean_expr<C: Core>(&mut self, rt: &mut Rt<H<C>>, o: Ref<'_, lean::Expr>) -> R<Obj<lean::Expr>> {
         if o.is_scalar() {
+            return Ok(o.to_owned());
+        }
+        if !o.is_external()
+            && o.is_persistent()
+            && rt.host.hs.immutable_image_contains(&rt.host.im, o.addr())
+            && (o.erase().scalar_field::<u64>(o.erase().num_objs(), 0) & (0b111u64 << 40)) == 0
+        {
             return Ok(o.to_owned());
         }
         if let Some((_, r)) = self.lean_exprs.get(&o.addr()) {
