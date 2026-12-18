@@ -4635,6 +4635,23 @@ impl Signature for ParserExtensionAddEntryImpl {
     fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), ) }
 }
 
+/// `Lean.Parser.mkParserOfConstantCore : Lean.Environment → Lean.Options → Lean.Parser.AliasTable Lean.Parser.Parser → Lean.Parser.ParserCategories → Lean.Name → Except String (Prod Bool Lean.Parser.Parser)`
+pub enum MkParserOfConstantCore {}
+
+impl ParamAt<0> for MkParserOfConstantCore { type T = Any; }
+impl ParamAt<1> for MkParserOfConstantCore { type T = Options; }
+impl ParamAt<2> for MkParserOfConstantCore { type T = TreeImpl<Name, Any>; }
+impl ParamAt<3> for MkParserOfConstantCore { type T = PhmNode<Name, ParserCategory>; }
+impl ParamAt<4> for MkParserOfConstantCore { type T = Name; }
+impl Signature for MkParserOfConstantCore {
+    const NAME: &'static str = "Lean.Parser.mkParserOfConstantCore";
+    const SIG: &'static Sig = &Sig { params: &[<Obj<Any> as Param>::PASS, <Obj<Options> as Param>::PASS, <Obj<TreeImpl<Name, Any>> as Param>::PASS, <Obj<PhmNode<Name, ParserCategory>> as Param>::PASS, <Obj<Name> as Param>::PASS], result: <Obj<Except<Str, Prod<Any, Any>>> as Give>::PASS };
+    type Params<'a> = (Obj<Any>, Obj<Options>, Obj<TreeImpl<Name, Any>>, Obj<PhmNode<Name, ParserCategory>>, Obj<Name>, );
+    type Result = Obj<Except<Str, Prod<Any, Any>>>;
+    #[inline(always)]
+    fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), args.get(2), args.get(3), args.get(4), ) }
+}
+
 /// `Lean.SMap.insert._at_.Lean.ClassState.addEntry.spec_0._redArg`, of `Lean.SMap.insert : {α : Type u} → {β : Type v} → [inst : BEq α] → [inst_1 : Hashable α] → Lean.SMap α β → α → β → Lean.SMap α β`
 pub enum SMapInsertClassStateRedArg {}
 

@@ -125,9 +125,7 @@ const WARMED_SOURCE_MAP_EXTENSIONS: &[&str] = &[
 ];
 
 pub(in crate::elab::lean_meta) const WARMED_SCOPED_EXTENSIONS: &[&str] = &[
-    // `Lean.Parser.parserExtension` is excluded in Lean 4.37+: `OLeanEntry.toEntry` is already O(1) lazy
-    // (`mkLazyImportedParser`), and its thunks capture `ImportM.Context.env` (which holds unconverted tasks and
-    // must not be pinned as persistent state across forks).
+    "Lean.Parser.parserExtension",
     "Lean.Meta.simpExtension",
     "Lean.Meta.instanceExtension",
     "Lean.Elab.macroAttribute",
@@ -278,10 +276,17 @@ pub(in crate::elab::lean_meta) fn warm_scoped_prefix<C: Core>(rt: &mut Rt<H<C>>,
     let Some(p) = persistent_ext(rt, i)? else { return Ok(()) };
     let Some(descr) = scoped_descr(rt, i)? else { return Ok(()) };
     ensure_import_layers(rt);
-    let module = rt.elab().module;
-    let env = environment(rt, module)?;
     let opts = super::super::options::header(rt)?;
-    let ctx = State::from(Obj::ctor(0, [env.into_obj(), opts.erase()], 0));
+    // For `Lean.Parser.parserExtension`, pass `Obj::scalar(0)` as the `ImportM.Context.env` sentinel so Lean 4.37's
+    // `mkLazyImportedParser` thunks capture no zygote `Environment` handle or tasks; `mk_parser_of_constant_core`
+    // substitutes the live lane's `Environment`, `Options`, and `parserAliasesRef` on first force.
+    let env_arg = if ext_name == "Lean.Parser.parserExtension" {
+        Obj::scalar(0)
+    } else {
+        let module = rt.elab().module;
+        environment(rt, module)?.into_obj()
+    };
+    let ctx = State::from(Obj::ctor(0, [env_arg, opts.erase()], 0));
     let table = image_entry_table(rt, ext_name)?;
     let before: FxHashSet<usize> = rt.host.exts.scoped_imports.get(&i)
         .map(|im| im.states.keys().copied().collect())
@@ -449,12 +454,84 @@ pub(in crate::elab::lean_meta) fn parser_decode_cover_targets<C: Core>(
     Ok(cover)
 }
 
-/// Pre-decode `Lean.KeyedDeclsAttribute` entries exported by dependency images visible in the current target view
-/// once in the zygote. (`Lean.Parser.parserExtension` `OLeanEntry.parser` is O(1) lazy via `mkLazyImportedParser`
-/// in Lean 4.37+ and captures `env`, so it is not pre-decoded across forks.)
+/// Pre-decode `Lean.Parser.parserExtension` `OLeanEntry.parser` entries and `Lean.KeyedDeclsAttribute` entries
+/// exported by dependency images visible in the current target view once in the zygote, avoiding per-lane decoding
+/// on images outside warmed prefixes. `parserExtension` uses the `Obj::scalar(0)` sentinel `env` so Lean 4.37's
+/// `mkLazyImportedParser` thunks stay fork-safe and lazy.
 pub(in crate::elab::lean_meta) fn warm_image_parser_decodes<C: Core>(rt: &mut Rt<H<C>>) -> R<()> {
+    const PARSER_EXT: &str = "Lean.Parser.parserExtension";
     if rt.host.exts.lane_mode || crate::build::recovery::in_lane() {
         return Ok(());
+    }
+    let table = image_entry_table(rt, PARSER_EXT)?;
+    let visible = rt.host.exts.visible.clone();
+    let mut todo: Vec<(usize, bool)> = Vec::new();
+    for &m in table.present() {
+        let Some(priv_vis) = visible.as_ref().and_then(|v| v.get(&m).copied()) else {
+            continue;
+        };
+        for &private in if priv_vis { &[false, true][..] } else { &[false][..] } {
+            if !rt.host.exts.warmed_parser_images.contains(&(m, private)) {
+                todo.push((m, private));
+            }
+        }
+    }
+    if !todo.is_empty() {
+        let opts = super::super::options::header(rt)?;
+        let ctx = State::from(Obj::ctor(0, [Obj::scalar(0), opts.erase()], 0));
+        ensure_zygote_parser_decode(rt, &ctx)?;
+        if let Some((_, mut pstate, decode_fn, add_fn)) = rt.host.exts.zygote_parser_decode.clone() {
+            for (m, private) in todo {
+                rt.host.exts.warmed_parser_images.insert((m, private));
+                let Some(arr) = table.get(m, private) else { continue };
+                let arr_ref = arr.get();
+                for k in 0..arr_ref.array_size() {
+                    let entry = arr_ref.array_get(k);
+                    let global = entry.obj_tag() == 0;
+                    let alpha = entry.field(if global { 0 } else { 1 });
+                    let alpha_tag = alpha.obj_tag();
+                    if alpha_tag == 3 {
+                        let key = alpha.addr();
+                        if rt.host.exts.cached_parser_decodes.contains_key(&key) {
+                            continue;
+                        }
+                        let out = rt.apply_obj(decode_fn.clone().into_obj(), [
+                            pstate.clone().into_obj(),
+                            alpha.to_owned(),
+                            ctx.clone().into_obj(),
+                            Obj::scalar(0),
+                        ]);
+                        let mut ok = false;
+                        if let Ok(out) = out && let Ok(beta) = est_value_obj(rt, out, "zygote image parser decode") {
+                            beta.borrow().lasting();
+                            if let Ok(published) = realize::imported_state(rt, beta.borrow(), Ref::scalar(0)) {
+                                published.borrow().lasting();
+                                rt.host.exts.cached_parser_decodes.insert(key, State::from(published));
+                                ok = true;
+                            }
+                        }
+                        if !ok {
+                            rt.host.exts.unwarmable_parser_images.insert(m);
+                        }
+                    } else if alpha_tag == 2 {
+                        let out = rt.apply_obj(decode_fn.clone().into_obj(), [
+                            pstate.clone().into_obj(),
+                            alpha.to_owned(),
+                            ctx.clone().into_obj(),
+                            Obj::scalar(0),
+                        ]);
+                        if let Ok(out) = out && let Ok(beta) = est_value_obj(rt, out, "zygote image parser category") {
+                            if let Ok(next) = rt.apply_obj::<Obj>(add_fn.clone().into_obj(), [pstate.clone().into_obj(), beta]) {
+                                pstate = State::from(next);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((_, ref mut saved, _, _)) = rt.host.exts.zygote_parser_decode {
+                *saved = pstate;
+            }
+        }
     }
     warm_image_keyed_decodes(rt)?;
     Ok(())
@@ -560,7 +637,7 @@ fn ensure_zygote_parser_decode<C: Core>(rt: &mut Rt<H<C>>, ctx: &State) -> R<()>
     };
     let Some(descr) = scoped_descr(rt, i)? else { return Ok(()) };
     let decode_fn = State::of(descr.ref_handle().field(2));
-    let add_fn = State::of(descr.ref_handle().field(4));
+    let add_fn = State::of(descr.ref_handle().field(5));
     let mut pstate = if let Some(imports) = rt.host.exts.scoped_imports.get(&i)
         && let Some((_, (s, _))) = imports.states.iter().max_by_key(|&(&k, _)| k)
     {
@@ -599,21 +676,116 @@ fn ensure_zygote_parser_decode<C: Core>(rt: &mut Rt<H<C>>, ctx: &State) -> R<()>
     Ok(())
 }
 
-/// Pre-decode `Lean.KeyedDeclsAttribute` entries exported by restored build module `module` once in the zygote.
-/// (`Lean.Parser.parserExtension` `OLeanEntry.parser` is O(1) lazy via `mkLazyImportedParser` in Lean 4.37+ and
-/// captures `env`, so it is not pre-decoded across forks.)
+/// Pre-decode `Lean.Parser.parserExtension` `OLeanEntry.parser` entries and `Lean.KeyedDeclsAttribute` entries
+/// exported by restored build module `module` once in the zygote. `parserExtension` uses the `Obj::scalar(0)`
+/// sentinel `env` so Lean 4.37's `mkLazyImportedParser` thunks stay fork-safe and lazy.
 pub(in crate::elab::lean_meta) fn warm_module_parser_decodes<C: Core>(
-    rt: &mut Rt<H<C>>, module: &str, _has_parser_entries: bool,
+    rt: &mut Rt<H<C>>, module: &str, has_parser_entries: bool,
 ) -> R<bool> {
+    const PARSER_EXT: &str = "Lean.Parser.parserExtension";
     if rt.host.exts.lane_mode || crate::build::recovery::in_lane() {
         return Ok(false);
     }
     let Some(&id) = rt.host.exts.module_names.ids.get(module) else {
         return Ok(false);
     };
-    if !warm_module_keyed_decodes(rt, id)? {
-        return Ok(false);
+    if rt.host.exts.module_entries.get(&id).is_none() {
+        if !has_parser_entries {
+            return Ok(false);
+        }
+        ensure_module_entries_by_id(rt, id);
     }
+    let Some(ext_id) = rt.host.exts.ext_names.get(PARSER_EXT) else {
+        return Ok(false);
+    };
+    let mut arrays: Vec<State> = Vec::new();
+    let mut any_needed = false;
+    if let Some(parts) = rt.host.exts.module_entries.get(&id) {
+        for level in [0usize, 2usize] {
+            if let Some(arr) = lookup_entry_part(&parts[level], ext_id) {
+                let s = State::of(arr);
+                let n = s.ref_handle().array_size();
+                if n > 0 && arrays.iter().all(|prev| !prev.ref_handle().same(s.ref_handle())) {
+                    if !any_needed {
+                        for k in 0..n {
+                            let entry = arr.array_get(k);
+                            let alpha = entry.field(if entry.obj_tag() == 0 { 0 } else { 1 });
+                            let tag = alpha.obj_tag();
+                            if tag == 2 || (tag == 3 && !rt.host.exts.cached_parser_decodes.contains_key(&alpha.addr())) {
+                                any_needed = true;
+                                break;
+                            }
+                        }
+                    }
+                    arrays.push(s);
+                }
+            }
+        }
+    }
+    if !any_needed {
+        if !warm_module_keyed_decodes(rt, id)? {
+            return Ok(false);
+        }
+        rt.host.exts.envs.clear();
+        rt.host.exts.headers.clear();
+        rt.host.exts.imported_states.clear();
+        rt.host.exts.ordered_entries.clear();
+        forget_states(rt);
+        rt.host.hs.collect_lasting();
+        return Ok(true);
+    }
+    let opts = super::super::options::header(rt)?;
+    let ctx = State::from(Obj::ctor(0, [Obj::scalar(0), opts.erase()], 0));
+    ensure_zygote_parser_decode(rt, &ctx)?;
+    let Some((_, mut pstate, decode_fn, add_fn)) = rt.host.exts.zygote_parser_decode.clone() else {
+        return Ok(false);
+    };
+    for arr_s in arrays {
+        let arr_ref = arr_s.ref_handle();
+        for k in 0..arr_ref.array_size() {
+            let entry = arr_ref.array_get(k);
+            let global = entry.obj_tag() == 0;
+            let alpha = entry.field(if global { 0 } else { 1 });
+            let alpha_tag = alpha.obj_tag();
+            if alpha_tag == 2 {
+                // `OLeanEntry.category`: update `pstate.categories` so subsequent parsers see this category.
+                let out = rt.apply_obj(decode_fn.clone().into_obj(), [
+                    pstate.clone().into_obj(),
+                    alpha.to_owned(),
+                    ctx.clone().into_obj(),
+                    Obj::scalar(0),
+                ]);
+                if let Ok(out) = out && let Ok(beta) = est_value_obj(rt, out, "zygote parser category") {
+                    if let Ok(next) = rt.apply_obj::<Obj>(add_fn.clone().into_obj(), [pstate.clone().into_obj(), beta]) {
+                        pstate = State::from(next);
+                    }
+                }
+            } else if alpha_tag == 3 {
+                // `OLeanEntry.parser`: decode once into a lazy sentinel-env thunk and cache persistent result.
+                let key = alpha.addr();
+                if rt.host.exts.cached_parser_decodes.contains_key(&key) {
+                    continue;
+                }
+                let out = rt.apply_obj(decode_fn.clone().into_obj(), [
+                    pstate.clone().into_obj(),
+                    alpha.to_owned(),
+                    ctx.clone().into_obj(),
+                    Obj::scalar(0),
+                ]);
+                if let Ok(out) = out && let Ok(beta) = est_value_obj(rt, out, "zygote parser decode") {
+                    beta.borrow().lasting();
+                    if let Ok(published) = realize::imported_state(rt, beta.borrow(), Ref::scalar(0)) {
+                        published.borrow().lasting();
+                        rt.host.exts.cached_parser_decodes.insert(key, State::from(published));
+                    }
+                }
+            }
+        }
+    }
+    if let Some((_, ref mut saved, _, _)) = rt.host.exts.zygote_parser_decode {
+        *saved = pstate;
+    }
+    let _ = warm_module_keyed_decodes(rt, id)?;
     // Leave no restored module's environment or header cached in the zygote across forks.
     rt.host.exts.envs.clear();
     rt.host.exts.headers.clear();

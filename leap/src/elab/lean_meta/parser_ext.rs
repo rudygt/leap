@@ -397,11 +397,32 @@ lean_rt::prim! {
     }
 }
 
+lean_rt::prim! {
+    /// `Lean.Parser.mkParserOfConstantCore`: when `env` is the zygote-warming sentinel (`Obj::scalar(0)`),
+    /// substitute the live lane's `Environment`, `Options`, and `parserAliasesRef` before delegating to Lean IR.
+    /// This keeps Lean 4.37's `mkLazyImportedParser` thunks fork-safe and warmable in the zygote without
+    /// capturing the zygote's `Environment` handle or forcing parsers eagerly.
+    fn mk_parser_of_constant_core[C: Core](rt: H<C>) for lean_rt::overrides::MkParserOfConstantCore => (env, opts, aliases, categories, const_name) -> Obj<lean::Except<Str, Prod<Any, Any>>> {
+        if env.borrow().is_scalar() {
+            let module = rt.elab().module;
+            let live_env = super::env::environment(rt, module)?.into_obj();
+            let live_opts = super::options::caller(rt)?;
+            let live_aliases = rt.find_str("Lean.Parser.parserAliasesRef")
+                .and_then(|f| rt.call_objs(f, Vec::new()).ok())
+                .and_then(|r| r.borrow().downcast::<lean_rt::view::StRef<TreeImpl<Name, Any>>>().ok().map(|sr| sr.get_owned()))
+                .unwrap_or(aliases);
+            return rt.fallback_fn((live_env, live_opts, live_aliases, categories, const_name));
+        }
+        rt.fallback_fn((env, opts, aliases, categories, const_name))
+    }
+}
+
 pub fn register<C: Core>(rt: &mut Rt<H<C>>) {
     rt.over_sig(parser_add_entry::<C>());
     rt.over_sig(syntax_node_kind_set_insert::<C>());
     rt.over_sig(token_map_insert::<C>());
     rt.over_sig(token_map_insert_red_arg::<C>());
+    rt.over_sig(mk_parser_of_constant_core::<C>());
 }
 
 

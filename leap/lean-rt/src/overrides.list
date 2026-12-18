@@ -297,6 +297,7 @@ Lean.Parser.SyntaxNodeKindSet.insert as SyntaxNodeKindSetInsert
 Lean.Parser.TokenMap.insert as TokenMapInsert
 Lean.Parser.TokenMap.insert._redArg as TokenMapInsertRedArg
 Lean.Parser.ParserExtension.addEntryImpl as ParserExtensionAddEntryImpl
+Lean.Parser.mkParserOfConstantCore as MkParserOfConstantCore
 Lean.SMap.insert._at_.Lean.ClassState.addEntry.spec_0._redArg as SMapInsertClassStateRedArg
 Lean.SMap.insert._at_.Lean.Meta.Match.Extension.State.addEntry.spec_0._redArg as SMapInsertMatchStateRedArg
 Lean.SMap.insert._at_.Lean.ScopedEnvExtension.ScopedEntries.insert.spec_1._redArg as SMapInsertScopedEntriesRedArg
