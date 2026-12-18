@@ -1281,9 +1281,6 @@ pub struct Exts {
     /// When set, `enter_module_resolved` invalidates warmed parser states before the next module in the same
     /// process so a forced persistent thunk (`.ok` or `.error`) cannot leak across modules.
     pub(super) forced_sentinel_parser: bool,
-    /// Whether `run_initializers` updated `Lean.Parser.parserAliasesRef` without invalidating warmed
-    /// `Lean.Parser.parserExtension` states, so `mk_parser_of_constant_core` substitutes live aliases.
-    pub(super) parser_aliases_updated: bool,
     ir_decl_map_ext_idx: Option<usize>,
     regular_init_ext_idx: Option<usize>,
     not_regular_init_key: Option<Option<State>>,
@@ -12869,15 +12866,13 @@ pub fn run_initializers<C: Core>(rt: &mut Rt<H<C>>, module: Name) -> R<Result<()
     let i = ext_idx(p.borrow().erase().field(0));
     // Lean 4.37: `ParserExtension.mkInitial` reads `builtinTokenTable`, `builtinSyntaxNodeKindSetRef`,
     // `builtinParserCategoriesRef`, and `parserAliasesRef`. Keep warmed `parserExtension` prefixes and
-    // `cached_parser_decodes` intact when initializers only register non-parser state or parser aliases
-    // (handled live in `mk_parser_of_constant_core`) and no sentinel parser was forced beforehand; otherwise
-    // drop all warmed parser state (including checked/frozen-view `import_states`).
+    // `cached_parser_decodes` intact when none of those 4 refs changed and no sentinel parser was forced
+    // beforehand; otherwise drop all warmed parser state (including checked/frozen-view `import_states`).
     let parser_refs_after = parser_init_refs(rt);
     let same_ref = |a: &Option<Obj>, b: &Option<Obj>| matches!((a, b), (Some(x), Some(y)) if x.borrow().same(y.borrow()));
-    let parser_builtins_changed = parser_refs_before[..3].iter().zip(&parser_refs_after[..3]).any(|(a, b)| !same_ref(a, b));
+    let parser_refs_changed = parser_refs_before.iter().zip(&parser_refs_after).any(|(a, b)| !same_ref(a, b));
     let parser_aliases_changed = !same_ref(&parser_refs_before[3], &parser_refs_after[3]);
     if parser_aliases_changed {
-        rt.host.exts.parser_aliases_updated = true;
         if let Some(f) = rt.find_str("Lean.Parser.aliasExtension") && let Ok(ext) = rt.call_objs(f, Vec::new()) {
             let ai = ext_idx(ext.borrow());
             rt.host.exts.import_states.remove(&ai);
@@ -12889,7 +12884,7 @@ pub fn run_initializers<C: Core>(rt: &mut Rt<H<C>>, module: Name) -> R<Result<()
             }
         }
     }
-    if parser_builtins_changed || rt.host.exts.forced_sentinel_parser {
+    if parser_refs_changed || rt.host.exts.forced_sentinel_parser {
         invalidate_warmed_parser_state(rt);
         rt.host.exts.forced_sentinel_parser = false;
     }
