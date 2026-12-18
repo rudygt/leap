@@ -1277,6 +1277,10 @@ pub struct Exts {
     empty_import_states: crate::shared::LaneMap<usize, State>,
     /// Cached extension index of `Lean.Parser.parserExtension` once seen.
     parser_ext_idx: Option<usize>,
+    /// Whether this process has forced any zygote-warmed sentinel-env `Lean.Parser.parserExtension` thunk.
+    /// When set, `enter_module_resolved` invalidates warmed parser states before the next module in the same
+    /// process so a forced persistent thunk (`.ok` or `.error`) cannot leak across modules.
+    pub(super) forced_sentinel_parser: bool,
     ir_decl_map_ext_idx: Option<usize>,
     regular_init_ext_idx: Option<usize>,
     not_regular_init_key: Option<Option<State>>,
@@ -9072,6 +9076,9 @@ pub fn on_zygote_restore<C: Core>(rt: &mut Rt<H<C>>, module: &str, warmed_parser
         return;
     }
     rt.host.hs.release_conversions();
+    if std::mem::take(&mut rt.host.exts.forced_sentinel_parser) {
+        invalidate_warmed_parser_state(rt);
+    }
     rt.host.exts.epochs.begin_module();
     rt.host.overlays = Default::default();
     rt.host.exts.added_at.retain_modules(|_| false);
@@ -9132,6 +9139,9 @@ fn enter_module_resolved<C: Core>(
     // Conversions start empty in each module: Lean terms an earlier module of the process converted would otherwise
     // reach the module's commands without the store work their first conversion counts (ideas/heartbeats.md, rule 6).
     rt.host.hs.release_conversions();
+    if std::mem::take(&mut rt.host.exts.forced_sentinel_parser) {
+        invalidate_warmed_parser_state(rt);
+    }
     rt.host.exts.epochs.begin_module();
     // The overlays retain the previous module's environment and its callers'.
     rt.host.overlays = Default::default();
@@ -12851,28 +12861,69 @@ pub fn run_initializers<C: Core>(rt: &mut Rt<H<C>>, module: Name) -> R<Result<()
     // `addImportedFn` takes from `attributeMapRef`.
     let p = lean_rt::calls::attribute_extension(rt)?;
     let i = ext_idx(p.borrow().erase().field(0));
-    // Lean 4.37: `ParserExtension.mkInitial` captures `parserAliasesRef`, which imported initializers
-    // may populate via `register_parser_alias`; drop any pre-initializer `parserExtension` setup/states.
-    let parser_i = rt.host.exts.parser_ext_idx;
-    if let Some(pi) = parser_i {
+    // Lean 4.37: `ParserExtension.mkInitial` captures `parserAliasesRef` and `builtinParserCategoriesRef`,
+    // which imported initializers may populate; drop any pre-initializer `parserExtension` setup, warmed states,
+    // and pre-decoded persistent thunks so the post-init rebuild creates fresh thunks.
+    invalidate_warmed_parser_state(rt);
+    if rt.host.exts.lane_mode {
+        rt.host.exts.lane_invalidated_deps.insert(i);
+        rt.host.exts.lane_dependency_states.retain(|&(_, j), _| j != i);
+    } else {
+        rt.host.exts.dependency_states.retain(|&(_, j), _| j != i);
+    }
+    rt.host.exts.imported_states.retain(|&(_, j), _| j != i);
+    forget_states(rt);
+    rt.host.exts.realizations.finish_initializers(module);
+    r
+}
+
+/// Drop all zygote-warmed `Lean.Parser.parserExtension` prefixes, lane caches, and pre-decoded persistent thunks
+/// so subsequent `parserExtension` materialization rebuilds fresh non-persistent thunks against the live context.
+fn invalidate_warmed_parser_state<C: Core>(rt: &mut Rt<H<C>>) {
+    rt.host.exts.cached_parser_decodes.clear();
+    if let Some(pi) = rt.host.exts.parser_ext_idx {
         rt.host.exts.scoped_imports.remove(&pi);
         rt.host.exts.lane_scoped_states.retain(|&(j, _), _| j != pi);
         rt.host.exts.lane_scoped_finalized.retain(|&(j, _), _| j != pi);
         rt.host.exts.lane_published_layer.remove(&pi);
-    }
-    if rt.host.exts.lane_mode {
-        rt.host.exts.lane_invalidated_deps.insert(i);
-        rt.host.exts.lane_dependency_states.retain(|&(_, j), _| j != i && Some(j) != parser_i);
-        if let Some(pi) = parser_i {
+        if rt.host.exts.lane_mode {
+            rt.host.exts.lane_dependency_states.retain(|&(_, j), _| j != pi);
             rt.host.exts.lane_invalidated_deps.insert(pi);
+        } else {
+            rt.host.exts.dependency_states.retain(|&(_, j), _| j != pi);
         }
-    } else {
-        rt.host.exts.dependency_states.retain(|&(_, j), _| j != i && Some(j) != parser_i);
+        rt.host.exts.imported_states.retain(|&(_, j), _| j != pi);
     }
-    rt.host.exts.imported_states.retain(|&(_, j), _| j != i && Some(j) != parser_i);
-    forget_states(rt);
-    rt.host.exts.realizations.finish_initializers(module);
-    r
+}
+
+/// Return the current module's live `Lean.Parser.ParserExtension.State.categories` from `live_env`.
+pub(super) fn live_parser_categories<C: Core>(
+    rt: &mut Rt<H<C>>,
+    live_env: Ref<'_>,
+) -> R<Obj<lean::PhmNode<lean::Name, lean::ParserCategory>>> {
+    let f = rt.find_str("Lean.Parser.parserExtension")
+        .ok_or_else(|| Trap("Lean.Parser.parserExtension not found".into()))?;
+    let scoped = rt.call_objs(f, Vec::new())?;
+    let env_ext = scoped.borrow().field(1).field(0);
+    let checked = Env::of(live_env)?;
+    let pext_state = if lean_states(checked.exts()) {
+        let idx = ext_idx(env_ext);
+        let exts = checked.exts();
+        if idx >= exts.array_size() {
+            return Err(Trap("Lean.Parser.parserExtension state missing from environment".into()));
+        }
+        State::of(exts.array_get(idx))
+    } else {
+        state_from_array(rt, env_ext, checked.exts())?
+    };
+    let state_stack = pext_state.ref_handle().field(1).field(0);
+    if state_stack.obj_tag() != 1 {
+        return Err(Trap("Lean.Parser.parserExtension stateStack is empty".into()));
+    }
+    let pstate = state_stack.field(0).field(0)
+        .downcast::<lean::ParserExtensionState>()
+        .map_err(Trap)?;
+    Ok(pstate.categories().to_owned())
 }
 
 /// If `decl` is an imported parser declaration with a `Lean.Parser.parserExtension` `OLeanEntry.parser`
