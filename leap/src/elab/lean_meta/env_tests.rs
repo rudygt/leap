@@ -784,6 +784,8 @@ fn invalidate_warmed_parser_state_clears_checked_view_import_states() {
     let other = 9;
     exts.parser_ext_idx = Some(pi);
     exts.cached_parser_decodes.insert(0x1000, State::from(Obj::scalar(1)));
+    exts.warmed_parser_images.insert((3, false));
+    exts.unwarmable_parser_images.insert(4);
     exts.import_states.insert(pi, State::from(Obj::scalar(2)));
     exts.import_states.insert(other, State::from(Obj::scalar(3)));
     exts.imported_states.insert((0, pi), State::from(Obj::scalar(4)));
@@ -794,10 +796,84 @@ fn invalidate_warmed_parser_state_clears_checked_view_import_states() {
     invalidate_warmed_parser_state_exts(&mut exts);
 
     assert!(exts.cached_parser_decodes.is_empty());
+    assert!(exts.warmed_parser_images.is_empty());
+    assert!(exts.unwarmable_parser_images.is_empty());
     assert!(!exts.import_states.contains_key(&pi));
     assert!(exts.import_states.contains_key(&other));
     assert!(!exts.imported_states.contains_key(&(0, pi)));
     assert!(exts.imported_states.contains_key(&(0, other)));
     assert!(!exts.dependency_states.contains_key(&(0, pi)));
     assert!(exts.dependency_states.contains_key(&(0, other)));
+}
+
+#[test]
+fn parser_state_with_aliases_updates_only_aliases_field() {
+    let tokens = Obj::ctor(0, [Obj::scalar(11)], 0);
+    let kinds = Obj::ctor(0, [Obj::scalar(12)], 0);
+    let categories = Obj::ctor(0, [Obj::scalar(13)], 0);
+    let aliases_old: Obj<lean::TreeImpl<lean::Name, Any>> = Obj::<lean::TreeImpl<lean::Name, Any>>::leaf();
+    let aliases_new: Obj<lean::TreeImpl<lean::Name, Any>> = Obj::<lean::TreeImpl<lean::Name, Any>>::inner(
+        Obj::<lean_rt::view::Nat>::small(1),
+        Obj::<lean::Name>::anonymous_impl(),
+        Obj::scalar(99),
+        Obj::<lean::TreeImpl<lean::Name, Any>>::leaf(),
+        Obj::<lean::TreeImpl<lean::Name, Any>>::leaf(),
+    );
+    let raw_pstate = Obj::ctor(
+        0,
+        [tokens.clone(), kinds.clone(), categories.clone(), aliases_old.clone().erase()],
+        0,
+    );
+
+    // Same aliases pointer: no allocation, returns patched = false.
+    let (same_out, same_patched) = parser_state_with_aliases(raw_pstate.clone(), &aliases_old).unwrap();
+    assert!(!same_patched);
+    assert!(same_out.borrow().same(raw_pstate.borrow()));
+
+    // Different aliases pointer: replaces only field 3 without mutating original shared state.
+    let (new_out, new_patched) = parser_state_with_aliases(raw_pstate.clone(), &aliases_new).unwrap();
+    assert!(new_patched);
+    let orig = raw_pstate.borrow().downcast::<lean::ParserExtensionState>().unwrap();
+    let upd = new_out.borrow().downcast::<lean::ParserExtensionState>().unwrap();
+    assert!(orig.aliases().same(aliases_old.borrow()));
+    assert!(upd.aliases().same(aliases_new.borrow()));
+    assert!(upd.tokens().erase().same(tokens.borrow()));
+    assert!(upd.kinds().erase().same(kinds.borrow()));
+    assert!(upd.categories().erase().same(categories.borrow()));
+
+    // Finalized ScopedStateStack: same-pointer no-op, and alias-only update preserving outer fields.
+    let active = Obj::<lean::TreeImpl<lean::Name, Any>>::leaf();
+    let scoped_head = Obj::<lean::ScopedState<Any>>::new(
+        raw_pstate.clone(),
+        active.clone(),
+        true,
+        false,
+        Obj::array_of(std::iter::empty()),
+    );
+    let scoped_entries = Obj::ctor(0, [Obj::scalar(17)], 0);
+    let stack = State::from(Obj::ctor(
+        0,
+        [Obj::list_of(std::iter::once(scoped_head)).erase(), scoped_entries.clone(), Obj::scalar(0)],
+        0,
+    ));
+
+    let (same_stack, stack_same_patched) = scoped_parser_state_with_aliases(stack.clone(), &aliases_old).unwrap();
+    assert!(!stack_same_patched);
+    assert!(same_stack.ref_handle().same(stack.ref_handle()));
+
+    let (upd_stack, stack_upd_patched) = scoped_parser_state_with_aliases(stack.clone(), &aliases_new).unwrap();
+    assert!(stack_upd_patched);
+    assert!(!upd_stack.ref_handle().same(stack.ref_handle()));
+    let s_orig = stack.ref_handle().downcast::<lean::ScopedStateStack<Any, Any, Any>>().unwrap();
+    let s_upd = upd_stack.ref_handle().downcast::<lean::ScopedStateStack<Any, Any, Any>>().unwrap();
+    assert!(s_upd.scoped_entries().erase().same(scoped_entries.borrow()));
+    let lean_rt::view::ListView::Cons(h_orig, _) = s_orig.state_stack().view() else { panic!("expected cons") };
+    let lean_rt::view::ListView::Cons(h_upd, _) = s_upd.state_stack().view() else { panic!("expected cons") };
+    let p_orig = h_orig.downcast::<lean::ScopedState<Any>>().unwrap().state().downcast::<lean::ParserExtensionState>().unwrap();
+    let p_upd = h_upd.downcast::<lean::ScopedState<Any>>().unwrap().state().downcast::<lean::ParserExtensionState>().unwrap();
+    assert!(p_orig.aliases().same(aliases_old.borrow()));
+    assert!(p_upd.aliases().same(aliases_new.borrow()));
+    assert!(p_upd.tokens().erase().same(tokens.borrow()));
+    assert!(p_upd.kinds().erase().same(kinds.borrow()));
+    assert!(p_upd.categories().erase().same(categories.borrow()));
 }

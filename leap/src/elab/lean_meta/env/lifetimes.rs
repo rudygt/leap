@@ -480,7 +480,7 @@ pub(in crate::elab::lean_meta) fn warm_image_parser_decodes<C: Core>(rt: &mut Rt
         let opts = super::super::options::header(rt)?;
         let ctx = State::from(Obj::ctor(0, [Obj::scalar(0), opts.erase()], 0));
         ensure_zygote_parser_decode(rt)?;
-        if let Some((_, pstate, decode_fn, _)) = rt.host.exts.zygote_parser_decode.clone() {
+        if let Some((pstate, decode_fn)) = rt.host.exts.zygote_parser_decode.clone() {
             for (m, private) in todo {
                 rt.host.exts.warmed_parser_images.insert((m, private));
                 let Some(arr) = table.get(m, private) else { continue };
@@ -619,16 +619,16 @@ fn ensure_zygote_parser_decode<C: Core>(rt: &mut Rt<H<C>>) -> R<()> {
     let Some(i) = extension_names(rt)?.into_iter().find_map(|(i, name)| (name == PARSER_EXT).then_some(i)) else {
         return Ok(());
     };
+    rt.host.exts.parser_ext_idx = Some(i);
     let Some(descr) = scoped_descr(rt, i)? else { return Ok(()) };
     let decode_fn = State::of(descr.ref_handle().field(2));
-    let add_fn = State::of(descr.ref_handle().field(5));
     // Only a placeholder `ParserExtension.State` is needed for `OLeanEntry.toEntry`: the sentinel-env
     // `mkLazyImportedParser` thunks replace `env`, `opts`, `aliases`, and `categories` with the live
     // module's own state on first force (`mk_parser_of_constant_core`).
     let out = lean_rt::calls::scoped_env_extension_mk_initial(rt, lean_rt::typed::Erased, lean_rt::typed::Erased, lean_rt::typed::Erased, descr.clone().into_obj(), lean_rt::typed::Erased)?;
     let template = State::from(est_value_obj(rt, out.erase(), "parser extension initial state")?);
     let pstate = State::of(template.ref_handle().field(0).field(0).field(0));
-    rt.host.exts.zygote_parser_decode = Some((i, pstate, decode_fn, add_fn));
+    rt.host.exts.zygote_parser_decode = Some((pstate, decode_fn));
     Ok(())
 }
 
@@ -692,7 +692,7 @@ pub(in crate::elab::lean_meta) fn warm_module_parser_decodes<C: Core>(
     let opts = super::super::options::header(rt)?;
     let ctx = State::from(Obj::ctor(0, [Obj::scalar(0), opts.erase()], 0));
     ensure_zygote_parser_decode(rt)?;
-    let Some((_, pstate, decode_fn, _)) = rt.host.exts.zygote_parser_decode.clone() else {
+    let Some((pstate, decode_fn)) = rt.host.exts.zygote_parser_decode.clone() else {
         return Ok(false);
     };
     for arr_s in arrays {
