@@ -113,13 +113,15 @@ impl<T> Base<T> {
         });
         // An imageless base's values come first: they are the sequence's prefix.
         if !self.values.is_empty() {
-            let values = std::mem::take(&mut self.values);
+            let mut values = std::mem::take(&mut self.values);
+            values.shrink_to_fit();
             let start = flat.sealed_len;
             flat.sealed_len += values.len();
             flat.chunks.push(Chunk { start, values: Arc::new(values) });
         }
         if !flat.tail.is_empty() {
-            let tail = std::mem::take(&mut flat.tail);
+            let mut tail = std::mem::take(&mut flat.tail);
+            tail.shrink_to_fit();
             let start = flat.sealed_len;
             flat.sealed_len += tail.len();
             flat.chunks.push(Chunk { start, values: Arc::new(tail) });
@@ -384,6 +386,8 @@ pub(crate) struct FlatMap<K, V> {
 }
 pub(crate) struct Map<K, V> {
     flat: Option<Arc<FlatMap<K, V>>>,
+    /// Immutable sealed post-image layers shared across frozen bases and thawed inputs (newest last).
+    sealed: Vec<Arc<FxHashMap<K, V>>>,
     local: FxHashMap<K, V>,
     removed: FxHashSet<K>,
     len: usize,
@@ -399,6 +403,7 @@ impl<K, V> Default for Map<K, V> {
     fn default() -> Self {
         Self {
             flat: None,
+            sealed: Vec::new(),
             local: FxHashMap::default(),
             removed: FxHashSet::default(),
             len: 0,
@@ -410,6 +415,7 @@ impl<K: Clone, V: Clone> Clone for Map<K, V> {
     fn clone(&self) -> Self {
         Self {
             flat: self.flat.clone(),
+            sealed: self.sealed.clone(),
             local: self.local.clone(),
             removed: self.removed.clone(),
             len: self.len,
@@ -500,7 +506,7 @@ where
 {
     #[inline]
     pub(crate) fn entry(&mut self, key: K) -> Entry<'_, K, V> {
-        if self.flat.is_none() && self.undo.is_none() {
+        if !self.has_base() && self.undo.is_none() {
             self.local_entry(key)
         } else {
             self.overlay_entry(key)
@@ -551,10 +557,44 @@ impl<K: Hash + Eq + StableHash, V> Map<K, V> {
     pub(crate) fn from_mapped_dense(entries: Base<(K, V)>, index: packed::DenseIndex) -> Self {
         Self::from_lookup(entries, Lookup::MappedDense(index))
     }
+    #[inline(always)]
+    fn has_base(&self) -> bool {
+        self.flat.is_some() || !self.sealed.is_empty()
+    }
+    /// Seal committed local entries into a shared immutable layer so clones from a frozen base share them by `Arc`.
+    pub(crate) fn seal(&mut self)
+    where
+        K: Clone,
+        V: Clone,
+    {
+        assert!(self.undo.is_none(), "seal map inside transaction");
+        if self.local.is_empty() || !self.removed.is_empty() {
+            return;
+        }
+        if !self.has_base() {
+            self.len = self.local.len();
+        }
+        let mut chunk = std::mem::take(&mut self.local);
+        chunk.shrink_to_fit();
+        self.sealed.push(Arc::new(chunk));
+        if self.sealed.len() > 4 {
+            let total: usize = self.sealed.iter().map(|m| m.len()).sum();
+            let mut merged = FxHashMap::with_capacity_and_hasher(total, Default::default());
+            for layer in &self.sealed {
+                for (k, v) in layer.iter() {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+            merged.shrink_to_fit();
+            self.sealed.clear();
+            self.sealed.push(Arc::new(merged));
+        }
+    }
     fn from_lookup(entries: Base<(K, V)>, lookup: Lookup) -> Self {
         let len = entries.len();
         Self {
             flat: Some(Arc::new(FlatMap { entries, lookup })),
+            sealed: Vec::new(),
             local: FxHashMap::default(),
             removed: FxHashSet::default(),
             len,
@@ -562,21 +602,22 @@ impl<K: Hash + Eq + StableHash, V> Map<K, V> {
         }
     }
     pub(crate) fn len(&self) -> usize {
-        if self.flat.is_none() { self.local.len() } else { self.len }
+        if !self.has_base() { self.local.len() } else { self.len }
     }
     pub(crate) fn reserve(&mut self, additional: usize) {
         self.local.reserve(additional);
     }
     pub(crate) fn is_local_only(&self) -> bool {
-        self.flat.is_none()
+        !self.has_base()
     }
-    /// The entries of a map without a flat base ([`Map::is_local_only`]).
+    /// The entries of a map without a flat or sealed base ([`Map::is_local_only`]).
     pub(crate) fn local_entries(&self) -> std::collections::hash_map::Iter<'_, K, V> {
-        assert!(self.flat.is_none(), "the local entries of a map with a flat base are not all of it");
+        assert!(!self.has_base(), "the local entries of a map with a flat or sealed base are not all of it");
         self.local.iter()
     }
     pub(crate) fn capacity(&self) -> usize {
         self.local.capacity()
+            + self.sealed.iter().map(|s| s.capacity()).sum::<usize>()
             + self.flat.as_ref().map_or(0, |f| match &f.lookup {
                 Lookup::MappedHash(s) => s.as_slice().len(),
                 Lookup::MappedDense(s) => s.as_slice().len(),
@@ -591,7 +632,7 @@ impl<K: Hash + Eq + StableHash, V> Map<K, V> {
         if let Some(value) = self.local.get(key) {
             return Some(value);
         }
-        if self.flat.is_none() || self.removed.contains(key) {
+        if !self.has_base() || self.removed.contains(key) {
             return None;
         }
         self.get_base(key)
@@ -602,6 +643,11 @@ impl<K: Hash + Eq + StableHash, V> Map<K, V> {
         K: Borrow<Q>,
         (K, V): PageRecord,
     {
+        for layer in self.sealed.iter().rev() {
+            if let Some(value) = layer.get(key) {
+                return Some(value);
+            }
+        }
         let flat = self.flat.as_ref()?;
         let slots = match &flat.lookup {
             Lookup::MappedHash(slots) => slots.as_slice(),
@@ -648,11 +694,11 @@ impl<K: Hash + Eq + StableHash, V> Map<K, V> {
         K: Clone,
         (K, V): PageRecord,
     {
-        if self.flat.is_none() && self.undo.is_none() {
+        if !self.has_base() && self.undo.is_none() {
             self.local.insert(key, value);
             return;
         }
-        if self.flat.is_some() && !self.contains_key(&key) {
+        if self.has_base() && !self.contains_key(&key) {
             self.len += 1;
         }
         let undo_key = self.undo.as_ref().map(|_| key.clone());
@@ -670,7 +716,7 @@ impl<K: Hash + Eq + StableHash, V> Map<K, V> {
         K: Clone,
         (K, V): PageRecord,
     {
-        if self.flat.is_none() && self.undo.is_none() {
+        if !self.has_base() && self.undo.is_none() {
             return match self.local.entry(key) {
                 std::collections::hash_map::Entry::Occupied(_) => false,
                 std::collections::hash_map::Entry::Vacant(e) => {
@@ -690,7 +736,7 @@ impl<K: Hash + Eq + StableHash, V> Map<K, V> {
         K: Clone,
         (K, V): PageRecord,
     {
-        if self.flat.is_none() && self.undo.is_none() {
+        if !self.has_base() && self.undo.is_none() {
             return self.local.remove(key).is_some();
         }
         if !self.contains_key(key) {
@@ -701,7 +747,7 @@ impl<K: Hash + Eq + StableHash, V> Map<K, V> {
             self.removed.insert(key.clone());
         }
         let old = self.local.remove(key);
-        if self.flat.is_some() { self.len -= 1; }
+        if self.has_base() { self.len -= 1; }
         if let Some(undo) = &mut self.undo {
             undo.entries.push((key.clone(), old, removed));
         }
@@ -766,7 +812,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[derive(Clone, Hash, PartialEq, Eq)]
+    #[derive(Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
     struct Key(u32);
     impl StableHash for Key {
         fn stable_hash(&self) -> u32 {
@@ -934,5 +980,52 @@ mod tests {
         imageless.append(&mut vec![10]);
         assert_eq!((copy.len(), copy[2], imageless[3]), (3, 9, 10));
         assert!(copy.contiguous().is_empty());
+    }
+
+    #[test]
+    fn sealed_maps_share_layers_preserve_shadowing_rollback_and_coalesce() {
+        let mut base = Base::new();
+        base.append(&mut vec![(Key(1), 10), (Key(2), 20), (Key(3), 30)]);
+        let mut map = Map::from_mapped_hash(base, packed::HashSlots::owned(table(&[7, 7, 7])));
+        map.insert(Key(2), 21);
+        map.insert(Key(4), 40);
+        map.seal();
+        let mut fork = map.clone();
+        assert_eq!(map.sealed.len(), 1);
+        assert!(Arc::ptr_eq(&map.sealed[0], &fork.sealed[0]));
+        assert!(fork.local.is_empty());
+
+        // Further seals and coalescing (> 4 layers) keep latest values and exact len.
+        for round in 0..5u32 {
+            map.insert(Key(10 + round), (100 + round) as i32);
+            map.insert(Key(2), (22 + round) as i32);
+            map.seal();
+        }
+        assert!(map.sealed.len() <= 4);
+        assert_eq!(map.get(&Key(2)), Some(&26));
+        assert_eq!(map.len(), 9);
+        assert_eq!(map.iter().count(), 9);
+        assert_eq!(map.entries_cloned().len(), 9);
+        let mut local_keys: Vec<_> = map.sorted_local_entries().into_iter().map(|(k, &v)| (k.0, v)).collect();
+        local_keys.sort();
+        assert_eq!(local_keys, vec![(2, 26), (4, 40), (10, 100), (11, 101), (12, 102), (13, 103), (14, 104)]);
+
+        // Fork is unaffected by later writes on map, and transactions roll back sealed mutations cleanly.
+        assert_eq!(fork.get(&Key(2)), Some(&21));
+        assert_eq!(fork.get(&Key(4)), Some(&40));
+        assert_eq!(fork.get(&Key(10)), None);
+        assert_eq!(fork.len(), 4);
+        fork.begin();
+        fork.remove(&Key(4));
+        fork.insert(Key(2), 999);
+        fork.insert(Key(5), 50);
+        assert_eq!(fork.get(&Key(4)), None);
+        assert_eq!(fork.get(&Key(2)), Some(&999));
+        assert_eq!(fork.len(), 4);
+        fork.rollback();
+        assert_eq!(fork.get(&Key(4)), Some(&40));
+        assert_eq!(fork.get(&Key(2)), Some(&21));
+        assert_eq!(fork.get(&Key(5)), None);
+        assert_eq!(fork.len(), 4);
     }
 }

@@ -84,10 +84,18 @@ pub(crate) struct ViewsMark {
 impl ModuleViews {
     /// Seal the module sequences, whose values `share` gives out from now on.
     pub(crate) fn seal(&mut self) {
+        self.modules.seal();
+        self.ordinals_by_name.seal();
         self.names.seal();
         self.parents.seal();
         self.closures.seal();
+        self.owners.seal();
+        self.native_modules.seal();
+        self.native_indices.seal();
+        self.artifacts.seal();
         self.identities.seal();
+        self.copies.seal();
+        self.copy_of.seal();
         self.repeated.seal();
     }
     /// The registry and ownership these views hold outside a module, as a loaded image restores them: the sealed

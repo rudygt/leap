@@ -2707,6 +2707,12 @@ fn run(input: Box<dyn Read>, output: Box<dyn Write>) -> Result<(), String> {
                 BASE_RETIRING.store(true, std::sync::atomic::Ordering::Release);
                 *LATEST_FROZEN.lock().unwrap() = None;
                 *ROOT_IMAGE_CACHE.lock().unwrap() = None;
+                {
+                    let host = HOST.lock().unwrap();
+                    for &slot in &host.slots {
+                        let _ = slot.queue.lock().unwrap().take();
+                    }
+                }
                 drop(frozen);
                 drop(kernel);
                 if let Some(map) = endpoint.image.as_deref() {
@@ -3124,8 +3130,10 @@ struct Slot {
     /// The serial of the session the slot serves, and the socket its thread waits at until the session's client
     /// connects.
     session: std::sync::Mutex<(u64, Option<String>)>,
-    /// The sessions the slot's thread is to serve; none for the base's.
-    queue: Option<std::sync::mpsc::Sender<Session>>,
+    /// Whether this slot serves sessions rather than the base.
+    is_session: bool,
+    /// The sessions the slot's thread is to serve; none for the base's or once retired.
+    queue: std::sync::Mutex<Option<std::sync::mpsc::Sender<Session>>>,
     /// The slot's own checking threads, which carry its name: the inputs it serves check on them.
     checkers: leap_kernel::parse::Checkers,
 }
@@ -3161,7 +3169,8 @@ fn new_slot(host: &mut Host, queue: Option<std::sync::mpsc::Sender<Session>>) ->
         index,
         cancel: std::sync::atomic::AtomicBool::new(false),
         session: std::sync::Mutex::new((0, None)),
-        queue,
+        is_session: queue.is_some(),
+        queue: std::sync::Mutex::new(queue),
         checkers: leap_kernel::parse::checker_pool(endpoint_name(index)),
     }));
     host.slots.push(slot);
@@ -3180,7 +3189,7 @@ fn cancel_flag() -> &'static std::sync::atomic::AtomicBool {
 
 /// Whether the calling thread serves a session, rather than the base.
 fn in_session() -> bool {
-    SLOT.get().is_some_and(|slot| slot.queue.is_some())
+    SLOT.get().is_some_and(|slot| slot.is_session)
 }
 
 /// Take cancellations ([`EndpointId::cancel`]) on a thread of their own.
@@ -3244,6 +3253,9 @@ fn open_session_slot(frozen: Option<std::sync::Arc<leap_kernel::snapshot::Frozen
     let address = std::os::unix::net::SocketAddr::from_abstract_name(name).map_err(|e| e.to_string())?;
     let listener = std::os::unix::net::UnixListener::bind_addr(&address).map_err(|e| format!("{name}: {e}"))?;
     let mut host = HOST.lock().unwrap();
+    if BASE_RETIRING.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("kernel worker is retiring".into());
+    }
     // Prefer the lowest-indexed idle slot so low-concurrency multi-threaded sessions concentrate on the
     // lowest slots instead of expanding per-slot checking thread pools across every slot.
     let slot = if let Some((pos, _)) = host.idle.iter().enumerate().min_by_key(|&(_, &idx)| idx) {
@@ -3259,7 +3271,9 @@ fn open_session_slot(frozen: Option<std::sync::Arc<leap_kernel::snapshot::Frozen
     host.live += 1;
     let threads = std::num::NonZeroUsize::new(threads.max(1)).unwrap();
     let session = Session { listener, frozen, id, threads };
-    slot.queue.as_ref().expect("a session slot").send(session).map_err(|_| "a kernel session thread ended".to_string())?;
+    let queue_guard = slot.queue.lock().unwrap();
+    let sender = queue_guard.as_ref().ok_or_else(|| "a kernel session thread ended".to_string())?;
+    sender.send(session).map_err(|_| "a kernel session thread ended".to_string())?;
     Ok(id)
 }
 
@@ -3621,7 +3635,8 @@ impl Endpoint {
     #[cfg(test)]
     fn local() -> Self {
         let slot: &'static Slot = Box::leak(Box::new(Slot {
-            index: u32::MAX, cancel: Default::default(), session: Default::default(), queue: None,
+            index: u32::MAX, cancel: Default::default(), session: Default::default(), is_session: false,
+            queue: std::sync::Mutex::new(None),
             checkers: leap_kernel::parse::checker_pool(endpoint_name(u32::MAX)),
         }));
         SLOT.set(Some(slot));
@@ -3752,6 +3767,8 @@ fn requests(
                             imports_since_trim = 0;
                             release_checking_memory(kernel)?;
                             publish_frozen(kernel, frozen, &mut endpoint.changed, endpoint.replayed_count)?;
+                        } else if imports_since_trim % 4 == 0 {
+                            publish_frozen(kernel, frozen, &mut endpoint.changed, endpoint.replayed_count)?;
                         }
                     }
                     Ok(Vec::new())
@@ -3797,6 +3814,8 @@ fn requests(
                         if imports_since_trim >= 32 {
                             imports_since_trim = 0;
                             release_checking_memory(kernel)?;
+                            publish_frozen(kernel, frozen, &mut endpoint.changed, endpoint.replayed_count)?;
+                        } else if imports_since_trim % 4 == 0 {
                             publish_frozen(kernel, frozen, &mut endpoint.changed, endpoint.replayed_count)?;
                         }
                     }
@@ -3870,6 +3889,8 @@ fn requests(
                         if imports_since_trim >= 32 {
                             imports_since_trim = 0;
                             release_checking_memory(kernel)?;
+                            publish_frozen(kernel, frozen, &mut endpoint.changed, endpoint.replayed_count)?;
+                        } else if imports_since_trim % 4 == 0 {
                             publish_frozen(kernel, frozen, &mut endpoint.changed, endpoint.replayed_count)?;
                         }
                     }

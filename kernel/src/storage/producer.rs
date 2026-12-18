@@ -23,6 +23,7 @@ impl<T> EntryRef<'_, T> {
 #[derive(Clone, Copy)]
 pub(crate) enum SortedSource {
     Flat(usize),
+    Sealed(usize),
     Local,
 }
 
@@ -79,17 +80,36 @@ impl<K: Hash + Eq + StableHash, V> Map<K, V> {
         flat.entries.image_prefix()
     }
 
-    /// Whether `key` is shadowed by a local insertion or marked removed relative to the flat base.
+    /// Whether `key` is shadowed by a sealed or local insertion, or marked removed relative to the flat base.
     pub(crate) fn is_overridden_or_removed(&self, key: &K) -> bool {
-        self.local.contains_key(key) || self.removed.contains(key)
+        self.local.contains_key(key)
+            || self.removed.contains(key)
+            || self.sealed.iter().any(|layer| layer.contains_key(key))
     }
 
-    /// Sorted local overlay keys (those inserted or updated since the flat base).
+    /// Whether key `k` in `self.sealed[idx]` is shadowed by a later sealed layer, `local`, or `removed`.
+    fn is_sealed_shadowed(&self, idx: usize, key: &K) -> bool {
+        self.local.contains_key(key)
+            || self.removed.contains(key)
+            || self.sealed[idx + 1..].iter().any(|layer| layer.contains_key(key))
+    }
+
+    /// Sorted post-image overlay keys (those inserted or updated since the flat base, sealed or local).
     pub(crate) fn sorted_local_entries(&self) -> Vec<(&K, &V)>
     where
         K: Ord,
     {
-        let mut entries: Vec<(&K, &V)> = self.local.iter().collect();
+        let mut entries: Vec<(&K, &V)> = Vec::new();
+        for (idx, layer) in self.sealed.iter().enumerate() {
+            for (k, v) in layer.iter() {
+                if !self.is_sealed_shadowed(idx, k) {
+                    entries.push((k, v));
+                }
+            }
+        }
+        for (k, v) in &self.local {
+            entries.push((k, v));
+        }
         entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
         entries
     }
@@ -105,10 +125,17 @@ impl<K: Hash + Eq + StableHash, V> Map<K, V> {
             let mut i = 0;
             while i < flat.entries.len() {
                 let (k, v) = &flat.entries[i];
-                if !self.local.contains_key(k) && !self.removed.contains(k) {
+                if !self.is_overridden_or_removed(k) {
                     entries.push((k, v));
                 }
                 i += 1;
+            }
+        }
+        for (idx, layer) in self.sealed.iter().enumerate() {
+            for (k, v) in layer.iter() {
+                if !self.is_sealed_shadowed(idx, k) {
+                    entries.push((k, v));
+                }
             }
         }
         for (k, v) in &self.local {
@@ -129,10 +156,17 @@ impl<K: Hash + Eq + StableHash, V> Map<K, V> {
             let mut i = 0;
             while i < flat.entries.len() {
                 let (k, v) = &flat.entries[i];
-                if !self.local.contains_key(k) && !self.removed.contains(k) {
+                if !self.is_overridden_or_removed(k) {
                     entries.push((k.clone(), v.clone()));
                 }
                 i += 1;
+            }
+        }
+        for (idx, layer) in self.sealed.iter().enumerate() {
+            for (k, v) in layer.iter() {
+                if !self.is_sealed_shadowed(idx, k) {
+                    entries.push((k.clone(), v.clone()));
+                }
             }
         }
         for (k, v) in &self.local {
@@ -153,10 +187,17 @@ impl<K: Hash + Eq + StableHash, V> Map<K, V> {
             while i < flat.entries.len() {
                 let entry = flat.entries.get_uncached(i);
                 let k = &entry.as_ref().0;
-                if !self.local.contains_key(k) && !self.removed.contains(k) {
+                if !self.is_overridden_or_removed(k) {
                     order.push((k.clone(), SortedSource::Flat(i)));
                 }
                 i += 1;
+            }
+        }
+        for (idx, layer) in self.sealed.iter().enumerate() {
+            for k in layer.keys() {
+                if !self.is_sealed_shadowed(idx, k) {
+                    order.push((k.clone(), SortedSource::Sealed(idx)));
+                }
             }
         }
         for k in self.local.keys() {
@@ -179,6 +220,7 @@ impl<K: Hash + Eq + StableHash, V> Map<K, V> {
                     EntryRef::Owned((_, v)) => EntryRef::Owned(v),
                 }
             }
+            SortedSource::Sealed(idx) => EntryRef::Borrowed(&self.sealed[idx][key]),
             SortedSource::Local => EntryRef::Borrowed(&self.local[key]),
         }
     }

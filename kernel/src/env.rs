@@ -379,6 +379,9 @@ impl Environment {
         }
         let names = self.names.seal_shared()?;
         let name_keys = self.name_keys.seal_shared()?;
+        self.name_map_mut().seal();
+        self.name_intern.seal();
+        self.decls_mut().seal();
         Some((names, name_keys, (*self.name_map).clone(), self.name_intern.clone(), (*self.decls).clone()))
     }
     /// An environment of tables loaded from a snapshot image: a fresh owner, which no family holds.

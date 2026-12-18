@@ -2708,7 +2708,17 @@ impl<'a> Zygote<'a> {
                     }
                     None => {}
                 }
-                if pending.swap_worker {
+                let active_lanes = self.lane_modules.iter().filter(|ms| !ms.is_empty()).count();
+                let replayed_now = self.cx.e.m.kernel.as_ref().map_or(0, |k| k.replayed_since_image());
+                if pending.swap_worker
+                    && std::env::var_os("LEAP_KERNEL_RESTAGE_BYTES").is_none()
+                    && active_lanes > 2
+                    && replayed_now < (128 << 20)
+                {
+                    let mut deferred = pending;
+                    deferred.cache_target = None;
+                    self.pending_kernel_restage = Some(deferred);
+                } else if pending.swap_worker {
                     let tail: Vec<_> = self.cx.e.m.kernel_replayed[pending.snapshot_replayed_len..].to_vec();
                     let res = self.cx.e.m.kernel.as_mut()
                         .expect("live kernel worker during restage")
@@ -2903,7 +2913,8 @@ impl<'a> Zygote<'a> {
         if self.any_restage_in_flight() { return; }
         if !self.cx.e.m.ws_kernel_preinstalled.is_empty() { return; }
         if self.defer_workspace_kernel() && self.all_deps_published() { return; }
-        let Some(threshold) = restage_threshold(remaining) else { return };
+        let active_lanes = self.lane_modules.iter().filter(|ms| !ms.is_empty()).count();
+        let Some(threshold) = restage_threshold(remaining, active_lanes) else { return };
         let Some(kernel) = self.cx.e.m.kernel.as_mut() else { return };
         if kernel.has_retired_alive() { return; }
         let replayed = kernel.replayed_since_image();
@@ -3318,7 +3329,8 @@ impl<'a> Zygote<'a> {
         // Stage on the same filesystem as `ws_root` so publication hard-links without copying gigabytes.
         let image = ws_root.join(format!("ws-staging-{}-{number}.image", std::process::id()));
         let start = (crate::instr::count_with_workers(), crate::instr::cycles_with_workers());
-        let swap_worker = restage_threshold(self.remaining_unpublished()).is_some_and(|t| replayed >= t);
+        let active_lanes = self.lane_modules.iter().filter(|ms| !ms.is_empty()).count();
+        let swap_worker = restage_threshold(self.remaining_unpublished(), active_lanes).is_some_and(|t| replayed >= t);
         let snapshot_replayed_len = self.cx.e.m.kernel_replayed.len();
         match self.cx.e.m.kernel.as_mut().unwrap().start_restage(&image) {
             Ok(snapshot_sections) => {
@@ -5808,11 +5820,13 @@ pub(super) fn save_parser_report(dir: &Path, module: &str, report: &str) {
 /// The bytes of kernel sections a zygote's kernel worker replays before it restages ([`Zygote::restage_kernel`]):
 /// `LEAP_KERNEL_RESTAGE_BYTES`, which `bench/restage-check.sh` and the fixture build tests set small to restage every few
 /// modules, or by default 128 MiB when more than one module remains unpublished.
-fn restage_threshold(remaining: usize) -> Option<u64> {
+fn restage_threshold(remaining: usize, active_lanes: usize) -> Option<u64> {
     if let Ok(v) = std::env::var("LEAP_KERNEL_RESTAGE_BYTES") {
         Some(v.parse().expect("LEAP_KERNEL_RESTAGE_BYTES is a number of bytes"))
     } else if remaining > 1 {
-        Some(32 << 20)
+        // Restage opportunistically at 32 MiB when few lanes are active (the retiring worker drains quickly);
+        // during wide parallel waves, wait until 128 MiB so two full kernel workers do not overlap at peak.
+        Some(if active_lanes <= 2 { 32 << 20 } else { 128 << 20 })
     } else {
         None
     }

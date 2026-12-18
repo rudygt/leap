@@ -2640,6 +2640,7 @@ impl Input {
             self.stores[i].release_values();
             i += 1;
         }
+        self.forget_fingerprints();
         pages::trim_decoded_pages(self);
         Ok(())
     }
@@ -4876,7 +4877,7 @@ mod tests {
     fn lease_operations_are_called_only_from_the_reviewed_owners() {
         const OPS: [&str; 9] = ["fork_leased", "retire", "retire_snapshot", "snapshot_for_checking", "save_decls",
             "restore_decls", "discard_decls", "shared_base", "arc_exclusive_mut"];
-        const REVIEWED: [(&str, &str, &str, usize); 31] = [
+        const REVIEWED: [(&str, &str, &str, usize); 32] = [
             ("env.rs", "begin_transaction", "arc_exclusive_mut", 2), ("env.rs", "commit_transaction", "arc_exclusive_mut", 2),
             ("env.rs", "replace_view_declaration", "arc_exclusive_mut", 1), ("env.rs", "retire_snapshot", "retire", 2),
             ("env.rs", "rollback_transaction", "arc_exclusive_mut", 2), ("env.rs", "snapshot_for_checking", "fork_leased", 2),
@@ -4894,7 +4895,8 @@ mod tests {
             ("verified_arena.rs", "freeze", "arc_exclusive_mut", 1), ("verified_arena.rs", "reserve", "arc_exclusive_mut", 1),
             // `snapshot::freeze` seals an unleased, unforked owner's base before sharing it: the sequence is unchanged.
             ("verified_arena.rs", "seal_shared", "arc_exclusive_mut", 1), ("verified_arena.rs", "truncate", "arc_exclusive_mut", 1),
-            ("verified_interner.rs", "freeze", "arc_exclusive_mut", 1), ("verified_interner.rs", "insert", "arc_exclusive_mut", 1),
+            ("verified_interner.rs", "freeze", "arc_exclusive_mut", 1),
+            ("verified_interner.rs", "frozen_map", "arc_exclusive_mut", 1), ("verified_interner.rs", "insert", "arc_exclusive_mut", 1),
             ("verified_interner.rs", "remove", "arc_exclusive_mut", 1), ("verified_interner.rs", "remove_exact", "arc_exclusive_mut", 1),
         ];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");

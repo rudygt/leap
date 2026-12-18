@@ -80,6 +80,7 @@ struct OwnerUndo {
 #[derive(Clone, Default)]
 pub(crate) struct OwnerMap {
     base: Option<Arc<MappedOwnerBase>>,
+    sealed: Vec<Arc<FxHashMap<u32, (u32, u32)>>>,
     local: FxHashMap<u32, (u32, u32)>,
     len: usize,
     undo: Option<OwnerUndo>,
@@ -97,6 +98,7 @@ impl OwnerMap {
         let _check: &[u32] = bytemuck::cast_slice(&owners.bytes()[range.clone()]);
         Self {
             base: Some(Arc::new(MappedOwnerBase { decl_index, owners, range, len })),
+            sealed: Vec::new(),
             local: FxHashMap::default(),
             len,
             undo: None,
@@ -104,14 +106,49 @@ impl OwnerMap {
     }
 
     #[inline]
+    fn has_base(&self) -> bool {
+        self.base.is_some() || !self.sealed.is_empty()
+    }
+
+    pub(crate) fn seal(&mut self) {
+        assert!(self.undo.is_none(), "seal owner map inside transaction");
+        if self.local.is_empty() {
+            return;
+        }
+        if !self.has_base() {
+            self.len = self.local.len();
+        }
+        let mut chunk = std::mem::take(&mut self.local);
+        chunk.shrink_to_fit();
+        self.sealed.push(Arc::new(chunk));
+        if self.sealed.len() > 4 {
+            let total: usize = self.sealed.iter().map(|m| m.len()).sum();
+            let mut merged = FxHashMap::with_capacity_and_hasher(total, Default::default());
+            for layer in &self.sealed {
+                for (&k, &v) in layer.iter() {
+                    merged.insert(k, v);
+                }
+            }
+            merged.shrink_to_fit();
+            self.sealed.clear();
+            self.sealed.push(Arc::new(merged));
+        }
+    }
+
+    #[inline]
     pub(crate) fn len(&self) -> usize {
-        if self.base.is_none() { self.local.len() } else { self.len }
+        if !self.has_base() { self.local.len() } else { self.len }
     }
 
     #[inline]
     pub(crate) fn lookup_entry(&self, name: u32) -> Option<(u32, u32)> {
         if let Some(&v) = self.local.get(&name) {
             return Some(v);
+        }
+        for layer in self.sealed.iter().rev() {
+            if let Some(&v) = layer.get(&name) {
+                return Some(v);
+            }
         }
         self.base.as_ref()?.get(name)
     }
@@ -133,12 +170,12 @@ impl OwnerMap {
 
     #[inline]
     pub(crate) fn insert(&mut self, name: u32, value: (u32, u32)) {
-        if self.base.is_none() && self.undo.is_none() {
+        if !self.has_base() && self.undo.is_none() {
             self.local.insert(name, value);
             return;
         }
         let existed = self.contains_key(name);
-        if self.base.is_some() && !existed {
+        if self.has_base() && !existed {
             self.len += 1;
         }
         let old = self.local.insert(name, value);
@@ -195,7 +232,16 @@ impl OwnerMap {
             (0..b.len).filter(|&i| words[i * 2 + 1] != NO_DECLARATION_ROW).count()
         });
         let mut count = base_rows;
-        for (&name, &(_, row)) in &self.local {
+        let mut overrides = FxHashMap::default();
+        for layer in &self.sealed {
+            for (&name, &entry) in layer.iter() {
+                overrides.insert(name, entry);
+            }
+        }
+        for (&name, &entry) in &self.local {
+            overrides.insert(name, entry);
+        }
+        for (name, (_, row)) in overrides {
             let had_row = self
                 .base
                 .as_ref()

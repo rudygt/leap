@@ -34,6 +34,7 @@ impl<K: Hash + Eq + StableHash, V> Interner<K, V> {
         if self.private || self.leases > 0 || !self.freeze() {
             return None;
         }
+        arc_exclusive_mut(&mut self.base).seal();
         Some((*self.base).clone())
     }
     pub(crate) fn entries(&self) -> Vec<(K, V)>
