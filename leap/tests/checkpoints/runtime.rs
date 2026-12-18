@@ -1051,3 +1051,14 @@ theorem bodyUse : True := by
     let project = check_project(&[("CompPoly", &source)]);
     check_pool_output(&project, "CompPoly");
 }
+
+#[test]
+fn proof_pool_keeps_helpers_across_temporary_declarations() {
+    let mut source = proof_pool_module("public meta import Lean.Elab.Tactic.BuiltinTactic");
+    source.push_str(r#"
+theorem smallNat (n : Nat) (h : n < 1) : n = 0 := by omega
+run_meta pure ()
+"#);
+    let project = check_project(&[("CompPoly", &source)]);
+    check_pool_output(&project, "CompPoly");
+}
