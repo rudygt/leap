@@ -127,10 +127,16 @@ impl FrozenContexts {
         self.frozen_trees.contains_key(&t.addr())
     }
 
+    // A packet may leave a sole reference with an atomic count of -1.
+    // The index can release it even though it cannot mutate it in place.
+    fn has_reader<T>(o: &Obj<T>) -> bool {
+        !matches!(o.borrow().ref_count(), 1 | -1)
+    }
+
     fn sweep_frozen_trees(&mut self) {
         loop {
             let before = self.frozen_trees.len();
-            self.frozen_trees.retain(|_, o| !o.is_exclusive());
+            self.frozen_trees.retain(|_, o| Self::has_reader(o));
             if self.frozen_trees.len() == before {
                 break;
             }
@@ -194,7 +200,7 @@ impl FrozenContexts {
         // contexts only this set holds once the set doubles (a persistent context is not exclusive).
         if self.owned.len() >= self.live_after_sweep.saturating_mul(2).max(64) {
             self.sweep_frozen_trees();
-            self.owned.retain(|_, (o, _)| !o.is_exclusive());
+            self.owned.retain(|_, (o, _)| Self::has_reader(o));
             self.live_after_sweep = self.owned.len();
             let owned = &self.owned;
             self.inst_caches.retain(|k, _| owned.contains_key(k));
@@ -218,7 +224,7 @@ impl FrozenContexts {
         // of the module's context count. Sweep frozen trees first so their dropped
         // references release any MetavarContexts only they held.
         self.sweep_frozen_trees();
-        self.owned.retain(|_, (m, storage)| matches!(storage, ContextStorage::Frozen) && !m.is_exclusive());
+        self.owned.retain(|_, (m, storage)| matches!(storage, ContextStorage::Frozen) && Self::has_reader(m));
         self.live_after_sweep = self.owned.len();
         self.inst_caches.clear();
         self.inst_entries = 0;
@@ -1607,12 +1613,16 @@ fn strip_info_tree_envs(t: Ref<'_, lean::InfoTree>) -> Obj<lean::InfoTree> {
                 _ => pci.to_owned(),
             };
             let new_t = strip_info_tree_envs(c.t());
-            Obj::<lean::InfoTree>::context(new_pci, new_t)
+            if new_pci.borrow().same(pci) && new_t.borrow().same(c.t()) {
+                t.to_owned()
+            } else {
+                Obj::<lean::InfoTree>::context(new_pci, new_t)
+            }
         }
         TV::Node(n) => {
             let new_cs = state::pa_map_ref(n.children(), &mut |ch| Ok::<_, ()>(strip_info_tree_envs(ch)))
                 .expect("infallible env strip");
-            Obj::<lean::InfoTree>::node(n.i().to_owned(), new_cs)
+            if new_cs.borrow().same(n.children()) { t.to_owned() } else { Obj::<lean::InfoTree>::node(n.i().to_owned(), new_cs) }
         }
         TV::Hole(_) => t.to_owned(),
     }
@@ -1638,7 +1648,11 @@ fn restore_info_tree_envs<C: Core>(
                 _ => pci.to_owned(),
             };
             let new_t = restore_info_tree_envs(rt, cur_env, c.t());
-            Obj::<lean::InfoTree>::context(new_pci, new_t)
+            if new_pci.borrow().same(pci) && new_t.borrow().same(c.t()) {
+                t.to_owned()
+            } else {
+                Obj::<lean::InfoTree>::context(new_pci, new_t)
+            }
         }
         TV::Node(n) => {
             if let IV::OfTacticInfo(ti) = n.i().view() {
@@ -1648,7 +1662,7 @@ fn restore_info_tree_envs<C: Core>(
             }
             let new_cs = state::pa_map_ref(n.children(), &mut |ch| Ok::<_, ()>(restore_info_tree_envs(rt, cur_env, ch)))
                 .expect("infallible env restore");
-            Obj::<lean::InfoTree>::node(n.i().to_owned(), new_cs)
+            if new_cs.borrow().same(n.children()) { t.to_owned() } else { Obj::<lean::InfoTree>::node(n.i().to_owned(), new_cs) }
         }
         TV::Hole(_) => t.to_owned(),
     }
@@ -2639,6 +2653,31 @@ mod tests {
         drop(saved);
         contexts.forget_tactics();
         assert!(contexts.owned.is_empty());
+    }
+
+    #[test]
+    fn frozen_indexes_release_shared_values_after_the_last_reader() {
+        use super::super::metam::testing::empty_map;
+        let mut contexts = FrozenContexts::default();
+        let m = Obj::<MetavarContext>::new(
+            Obj::small(0), Obj::small(0), Obj::small(0), Obj::small(0),
+            empty_map(), empty_map(), empty_map(), empty_map(), empty_map(), empty_map(), empty_map(), Obj::none(),
+        );
+        let child = Obj::<lean::InfoTree>::hole(Obj::<lean::Name>::of_str("goal"));
+        let info = Obj::<lean::Info>::of_field_redecl_info(Obj::<lean::Syntax>::missing());
+        let tree = Obj::<lean::InfoTree>::node(info, state::pa_from_vec(vec![child]));
+        assert!(strip_info_tree_envs(tree.borrow()).borrow().same(tree.borrow()));
+        contexts.insert(m.borrow(), ContextStorage::Frozen);
+        contexts.insert_frozen_tree(tree.borrow());
+        m.mark_mt();
+        tree.mark_mt();
+        contexts.forget_tactics();
+        assert!(contexts.is_frozen(m.borrow()));
+        assert!(contexts.is_frozen_tree(tree.borrow()));
+        drop((m, tree));
+        contexts.forget_tactics();
+        assert!(contexts.owned.is_empty());
+        assert!(contexts.frozen_trees.is_empty());
     }
 
     fn obj_eq(a: Ref, b: Ref) -> bool {
