@@ -75,7 +75,6 @@ impl Info {
         self.coes.clear();
         self.aliases.clear();
         self.namespaces.clear();
-        self.eqns.clear();
         for i in 0..self.added.len() {
             let (m, a) = self.added.get_owned(i);
             let private_name = match &a {
@@ -135,10 +134,6 @@ impl Info {
             }
             Added::Namespace(n) => {
                 self.namespaces.insert(n);
-            }
-            Added::Eqns(b) => {
-                let (n, thms) = *b;
-                self.eqns.insert(n, thms);
             }
         }
     }
@@ -475,7 +470,6 @@ impl Info {
                 let entry = UnificationHintEntry { name: *name, scope: *scope, keys, module };
                 self.added.push((module, Added::UnificationHint(Box::new(entry))));
             }
-            Record::Eqns { name, thms } => self.added.push((module, Added::Eqns(Box::new((*name, thms.clone()))))),
             Record::NoIndex { name, inv, keys: kss } => {
                 let keys = kss.iter().map(|ks| keys(names, &mut self.big_lits, ks)).collect();
                 self.no_index_keys.insert((*name, *inv), keys);
@@ -1221,7 +1215,6 @@ impl Clone for Info {
             no_index_keys: self.no_index_keys.clone(),
             defeq: self.defeq.clone(),
             backward_defeq: self.backward_defeq.clone(),
-            eqns: self.eqns.clone(),
             wf_rec: self.wf_rec.clone(),
             partial_fixpoint: self.partial_fixpoint.clone(),
             // The memo of module views belongs to the run, not to a saved environment.
@@ -1373,7 +1366,6 @@ pub(crate) struct ProofInfoBase {
     no_index_keys: NoIndexMap,
     defeq: InfoNameSet,
     backward_defeq: InfoNameSet,
-    eqns: SharedMap<Name, Vec<Name>>,
     wf_rec: InfoNameSet,
     partial_fixpoint: InfoNameSet,
 }
@@ -1434,7 +1426,6 @@ impl Info {
             no_index_keys: self.no_index_keys.clone(),
             defeq: self.defeq.clone(),
             backward_defeq: self.backward_defeq.clone(),
-            eqns: self.eqns.clone(),
             wf_rec: self.wf_rec.clone(),
             partial_fixpoint: self.partial_fixpoint.clone(),
         }
@@ -1501,7 +1492,6 @@ impl ProofInfoBase {
             no_index_keys: self.no_index_keys.clone(),
             defeq: self.defeq.clone(),
             backward_defeq: self.backward_defeq.clone(),
-            eqns: self.eqns.clone(),
             wf_rec: self.wf_rec.clone(),
             partial_fixpoint: self.partial_fixpoint.clone(),
             views: Default::default(),

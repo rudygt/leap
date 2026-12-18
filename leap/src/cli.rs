@@ -1,4 +1,4 @@
-//! `leap`, the command line that replaces Lake's (ideas/leap-build.md): this binary run under the name `leap`.
+//! `leap`, the command line that replaces Lake's: this binary run under the name `leap`.
 //!
 //! - `leap build [TARGET…]`: the targets (the root package's default targets when none is named) and the workspace
 //!   modules they import, as Lake resolves them (`LakeOptions`' `plan`, Lake's own code, run from leap's build of it
@@ -160,8 +160,7 @@ fn print_lake_update_help() {
 Usage: lake update [OPTIONS] [PACKAGE...]
 
 Update the root package's dependencies (all, or the PACKAGEs and what they require) as Lake does: resolve them, fetch
-them, write lake-manifest.json and run the packages' post-update hooks. When Mathlib is among them, get leap's cache of
-the dependencies instead of the stock .olean files Mathlib's hook gets."
+them, write lake-manifest.json and run the packages' post-update hooks."
     );
 }
 
@@ -1054,16 +1053,7 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
                 fail(&format!("unexpected arguments: {}", rest.join(" ")));
             }
             let ws = workspace_at(&opts.workspace_dir().0);
-            let code = ws.update(&packages, BuildCfg::new(LogStream::Build, &opts));
-            if code != 0 { return code; }
-            // Mathlib's post-update hook gets stock's .olean files (`lake exe cache get`), which leap does not read: the
-            // update runs without it (`MATHLIB_NO_CACHE_ON_UPDATE`), and leap gets its own cache of the dependencies, as
-            // `lake exe cache get` does here. Dependencies the leap cache has no build of are built from source by the
-            // first `leap build`, which `cache_get` says: the update has succeeded either way.
-            if ws.has_package("mathlib") && std::env::var("MATHLIB_NO_CACHE_ON_UPDATE").as_deref() != Ok("1") {
-                ws.cache_get(BuildCfg::new(LogStream::Build, &opts));
-            }
-            0
+            ws.update(&packages, BuildCfg::new(LogStream::Build, &opts))
         }
         "update" | "self-update" => run_self_update(&args[i..], &opts),
         "toolchain" => run_toolchain(&args[i..], &opts),
@@ -1083,19 +1073,6 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
             };
             let rest = &args[i + 1..];
             let (workspace, _) = opts.workspace_dir();
-            if name == "cache" {
-                // Mathlib's `cache` executable fetches stock's `.olean` files, which leap does not read: its `get` is leap's.
-                let cfg = BuildCfg::new(LogStream::Build, &opts);
-                return match rest.first().map(String::as_str) {
-                    Some("get" | "get!") => {
-                        if cfg.show_info() {
-                            println!("`lake exe cache get` fetches stock Lean's .olean files; getting leap's cache of the dependencies instead");
-                        }
-                        workspace_at(&workspace).cache_get(cfg)
-                    }
-                    _ => fail("`lake exe cache` manages stock Lean's .olean files, which leap does not read: `leap cache get` gets leap's"),
-                };
-            }
             run_exe(&workspace_at(&workspace), name, rest, BuildCfg::new(LogStream::Other, &opts))
         }
         "test" | "lint" | "check-test" | "check-lint" => {
@@ -5346,8 +5323,7 @@ impl Workspace {
     }
 
     /// `lake update PACKAGE…` (all of the root's dependencies when `packages` is empty), run by Lake in the resolver
-    /// (LakeOptions' `update`) without Mathlib's post-update hook (`MATHLIB_NO_CACHE_ON_UPDATE`): the exit status, Lake's
-    /// output printed as it runs.
+    /// (LakeOptions' `update`): the exit status, Lake's output printed as it runs.
     fn update(&self, packages: &[String], cfg: BuildCfg) -> i32 {
         log_progress(cfg, "Updating the workspace's dependencies...");
         let leap = std::env::current_exe().expect("this executable");
@@ -5357,14 +5333,7 @@ impl Workspace {
         let githash = resolver_githash(&resolver);
         clear_any_transient();
         run_resolver_live(&resolver, &args, &leap, &self.dir,
-            &[("LAKE_NO_CACHE", "1".into()), ("PATH", search), ("MATHLIB_NO_CACHE_ON_UPDATE", "1".into()), ("LEAN_GITHASH", githash)])
-    }
-
-    /// Whether the workspace's manifest has a package named `name`.
-    fn has_package(&self, name: &str) -> bool {
-        let manifest = std::fs::read_to_string(self.dir.join("lake-manifest.json")).ok()
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
-        manifest.is_some_and(|m| m["packages"].as_array().is_some_and(|ps| ps.iter().any(|p| p["name"] == name)))
+            &[("LAKE_NO_CACHE", "1".into()), ("PATH", search), ("LEAN_GITHASH", githash)])
     }
 
     /// `leap cache get`: the workspace's dependency packages from the release server's cache, unless the user's cache
@@ -7109,8 +7078,15 @@ pub fn bundle_programs_command(args: &[String]) -> i32 {
         ("resolver", "LakeOptions", LAKE_OPTIONS),
         ("lsp-server", "LeapServer", LEAP_SERVER),
     ];
+    // Let the helper builds read the same snapshots a fresh installation will map.
+    bundle_toolchain_startup_snapshots(&base, &out);
+    let work = TempDir::new("leap-bundle-ranges");
+    let mut captures = Vec::new();
     for (kind, module, source) in programs {
-        let set_dir = program_set(&base, kind, module, source, std::slice::from_ref(&on));
+        let capture = work.path().join(kind);
+        let env = [on.clone(), (crate::build::startup_files::CAPTURE, capture.display().to_string())];
+        let set_dir = program_set(&base, kind, module, source, &env);
+        captures.push(capture);
         let built_set = crate::build::deps::DependencySet::load(&set_dir);
         let key = program_set_key(&base_set, module, source);
         let dest = out.join(kind).join(key);
@@ -7156,7 +7132,7 @@ pub fn bundle_programs_command(args: &[String]) -> i32 {
             bundle_prebuilt_pkg_configs(&set_dir, &base_set, &out, &on);
         }
     }
-    bundle_toolchain_startup_snapshots(&base, &out);
+    crate::build::startup_files::bundle(&base, &out, base_set.key(), &captures);
     0
 }
 
