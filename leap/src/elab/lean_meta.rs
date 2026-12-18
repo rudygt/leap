@@ -5084,7 +5084,102 @@ pub(crate) fn toolchain_module(name: &str) -> bool {
 /// This machine's cache of what leap prepares from content: native libraries (`native/`), the interpreter's
 /// prepared code (`prepared/`) and image hashes.
 pub(crate) fn cache_dir() -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os(RUN_CACHE_DIR) {
+        return std::path::PathBuf::from(dir);
+    }
+    home_cache_dir()
+}
+
+/// The read-only home cache a run's cache mirrors ([`init_cache_dir`]), when it has one: what it links to is the
+/// user's cache as much as the run's own files are.
+pub(crate) fn cache_base_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os(RUN_CACHE_DIR).map(|_| home_cache_dir())
+}
+
+fn home_cache_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(std::env::var("HOME").expect("HOME")).join(".cache/leap")
+}
+
+/// Files of the home cache up to this size a run's mirror copies rather than links ([`init_cache_dir`]).
+const MIRROR_COPY_BYTES: u64 = 64 << 10;
+
+/// Names the cache of a run whose home cache is read-only ([`init_cache_dir`]) for the processes it starts.
+const RUN_CACHE_DIR: &str = "LEAP_CACHE_DIR";
+
+/// When `$HOME/.cache/leap` cannot be written (a verifier's sandbox, whose image warmed it read-only), this run caches
+/// in `.lake/leap/cache` of the working directory instead: its directories mirror the home cache's and its files are
+/// symbolic links into it, so a lookup finds what the image holds and what the run writes lands in its own directory.
+/// Runs once, before any thread starts.
+pub(crate) fn init_cache_dir() {
+    if std::env::var_os(RUN_CACHE_DIR).is_some() || std::env::var_os("HOME").is_none() {
+        return;
+    }
+    let home = home_cache_dir();
+    if writable(&home) {
+        return;
+    }
+    let Ok(cwd) = std::env::current_dir() else { return };
+    let run = cwd.join(".lake/leap/cache");
+    if let Err(e) = mirror_cache(&home, &run) {
+        eprintln!("error: {} is read-only and {} could not take its place: {e}", home.display(), run.display());
+        std::process::exit(1);
+    }
+    leap_sys::process::set_env_var(RUN_CACHE_DIR, &run);
+}
+
+fn writable(dir: &std::path::Path) -> bool {
+    let probe = dir.join(format!(".write-probe-{}", std::process::id()));
+    std::fs::create_dir_all(dir).is_ok() && std::fs::File::create(&probe).is_ok() && std::fs::remove_file(&probe).is_ok()
+}
+
+/// `run` made a mirror of `base` (directories made, files and links linked), once: concurrent runs in one workspace
+/// wait for the first under a lock, and `.mirrored` marks it done.
+fn mirror_cache(base: &std::path::Path, run: &std::path::Path) -> std::io::Result<()> {
+    // A later run reads the mirror the build made, and may have no write access at all (comparator's exporter).
+    if run.join(".mirrored").exists() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(run)?;
+    let lock = std::fs::File::create(run.join(".mirror.lock"))?;
+    lock.lock()?;
+    let done = run.join(".mirrored");
+    if done.exists() {
+        return Ok(());
+    }
+    fn walk(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+        let entries = match std::fs::read_dir(from) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let (source, target) = (entry.path(), to.join(entry.file_name()));
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                std::fs::create_dir_all(&target)?;
+                walk(&source, &target)?;
+            } else if target.symlink_metadata().is_err() {
+                // A link keeps its own target, which may be relative to its directory. A small file (a lock, a lease's
+                // timestamp, an index entry) is copied, since a run may open it to write; a large one is content
+                // written once, linked to.
+                if kind.is_symlink() {
+                    std::os::unix::fs::symlink(std::fs::read_link(&source)?, &target)?;
+                } else if entry.metadata()?.len() <= MIRROR_COPY_BYTES {
+                    // `copy` keeps the read-only base's permissions; the run's copy is its own to write.
+                    std::fs::copy(&source, &target)?;
+                    let mut perms = std::fs::metadata(&target)?.permissions();
+                    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o644);
+                    std::fs::set_permissions(&target, perms)?;
+                } else {
+                    std::os::unix::fs::symlink(&source, &target)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    walk(base, run)?;
+    std::fs::File::create(done).map(drop)
 }
 
 /// The startup cache directory of `key` (`startup/` in [`cache_dir`], named by the key's first 16 bytes), created and

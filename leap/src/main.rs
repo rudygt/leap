@@ -36,6 +36,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() {
     cli::configure_release_env();
+    elab::lean_meta::init_cache_dir();
     stack::run(command)
 }
 
