@@ -5,7 +5,7 @@ use super::branch_result::{BranchAuxDecl, BranchTheorem, BranchTransientHeader};
 use super::branch_scope::BranchNativeScope;
 use super::decl::{AsyncProofCommit, DeclBodyInputs, DeclKind, Elaborated, PreDefGroup, PreDefRealization};
 use super::info_tree::{Context, Info, Tree};
-use super::lean_meta::{self, BranchInfoTrees, BranchScopeOptions, ProofRuntime};
+use super::lean_meta::{self, BranchInfoTrees, BranchScopeOptions, ProofInfoAssignments, ProofRuntime};
 use super::proof_signature::{BranchProofSignature, ProofStepCapture, ProofStepLog};
 use super::proof_worker::{ProofGroup, ProofPool};
 use crate::branch_terms::{BranchSyntax, BranchTerms, TermRoots};
@@ -88,6 +88,7 @@ impl ProofDeclarations {
 }
 
 struct ProofInfo {
+    epoch: usize,
     trees: BranchInfoTrees,
     declarations: Arc<ProofDeclarations>,
 }
@@ -445,6 +446,9 @@ pub(super) fn try_dispatch_eligible_body(
         record_revision,
         receiver: proof_rx,
     });
+    if info_enabled {
+        e.info.trees.push(ProofInfoAssignments::hole(worker_epoch));
+    }
     session.command_infos.push(info_rx);
     e.proof_pool = Some(session);
     Ok(Some(stub))
@@ -586,6 +590,7 @@ fn run_pool_job(
             // isolated streams, trace log and any nested snapshot tasks.
             let tasks = e.task_logs.len();
             e.commands_running += 1;
+            e.info_readers += 1;
             let result = e.in_task_log(|me| {
                 me.elaborate_decl_body(body).and_then(|proof| {
                     me.commit_async_decl_body(proof, commit)
@@ -596,6 +601,7 @@ fn run_pool_job(
                     Err(Ex::abort())
                 })
             });
+            e.info_readers -= 1;
             e.commands_running -= 1;
             e.report_task_logs(tasks)?;
             result
@@ -778,7 +784,7 @@ fn run_pool_job(
         } else {
             Ok(None)
         };
-        let _ = info_tx.send(info.map(|trees| trees.map(|trees| ProofInfo { trees, declarations })));
+        let _ = info_tx.send(info.map(|trees| trees.map(|trees| ProofInfo { epoch: worker_epoch, trees, declarations })));
 
         e.info.enabled = false;
         e.info.trees.clear();
@@ -806,16 +812,20 @@ fn run_lint_job(
         e.scope.sync(&mut e.m);
         e.m.clear_branch_arena();
         let stx = packet.stx.replay(&mut e.m.st);
-        let mut trees = Vec::new();
-        if let Some(hdr) = &packet.header_info {
-            trees.extend(e.lean_meta_replay_branch_info(hdr).map_err(Ex::error)?);
-        }
+        e.replace_ref(stx.clone());
+        let mut proofs = ProofInfoAssignments::default();
         for info in packet.proof_infos {
             if let Some(pf) = info.try_recv().map_err(|err| Ex::error(format!("missing proof worker info: {err}")))?.map_err(Ex::error)? {
                 pf.declarations.install_for_lint(e);
-                trees.extend(e.lean_meta_replay_branch_info(&pf.trees).map_err(Ex::error)?);
+                let body = e.lean_meta_replay_branch_info(&pf.trees, &ProofInfoAssignments::default()).map_err(Ex::error)?;
+                proofs.insert(pf.epoch, body).map_err(Ex::error)?;
             }
         }
+        let trees = match &packet.header_info {
+            Some(hdr) => e.lean_meta_replay_branch_info(hdr, &proofs).map_err(Ex::error)?,
+            None => Vec::new(),
+        };
+        drop(proofs);
         let mut errors = Vec::new();
         e.start_output(e.command_pos);
         let linted = inherited.with(|| e.with_command_aux_names(|me| me.lean_meta_run_preconverted_linters(&stx, trees)));
@@ -909,12 +919,14 @@ pub(crate) fn drain_pending_proofs(
         // Never replay them inside a nested Lean callback or reset.
         if driver_consts.is_some() && keep_at_most == 0 {
             session.producers = ProofGroup::default();
+            let mut proofs = ProofInfoAssignments::default();
             for info in session.command_infos.drain(..) {
                 if let Some(pf) = info.recv().map_err(|_| "proof worker info exited".to_string())?? {
-                    let trees = e.lean_meta_replay_branch_info(&pf.trees)?;
-                    e.info.trees.extend(trees.into_iter().map(Tree::Frozen));
+                    let body = e.lean_meta_replay_branch_info(&pf.trees, &ProofInfoAssignments::default())?;
+                    proofs.insert(pf.epoch, body)?;
                 }
             }
+            proofs.fill(&mut e.info.trees);
         }
         // Bound outstanding lints even across long stretches without theorems.
         while let Some(front) = session.pending_lints.front() {

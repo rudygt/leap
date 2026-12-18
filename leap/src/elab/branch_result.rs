@@ -926,6 +926,10 @@ fn header_records(e: &Elab<crate::meta::Meta>) -> impl Iterator<Item = (crate::r
 
 /// Intra-command unmerged header additions installed transiently inside `with_discarded_environment`.
 pub(super) struct BranchTransientHeader {
+    exporting: bool,
+    command_exporting: bool,
+    in_example: bool,
+    suppress_elab_errors: bool,
     command_pos: u32,
     command_scope: u64,
     command_aux_name_idx: usize,
@@ -949,6 +953,8 @@ impl BranchTransientHeader {
         let records = header_records(e).map(|(_, record)| record).collect::<Vec<_>>();
         let pending_records = crate::record_bin::encode(&m.st.names, &records);
         Self {
+            exporting: e.exporting(), command_exporting: e.command_exporting,
+            in_example: e.in_example, suppress_elab_errors: e.suppress_elab_errors,
             command_pos: e.command_pos, command_scope: e.command_scope,
             command_aux_name_idx: e.command_aux_name_idx, quotation: super::hygiene::BranchQuotation::capture(),
             overlay, overlay_flags, queued, pending_records,
@@ -956,6 +962,12 @@ impl BranchTransientHeader {
     }
 
     pub(super) fn install_transient(self, e: &mut Elab<crate::meta::Meta>) -> Result<(), String> {
+        // A fresh realization has its own visibility. Both proofs and linters
+        // run with the view of the command at the point that forked them.
+        e.set_exporting(self.exporting);
+        e.command_exporting = self.command_exporting;
+        e.in_example = self.in_example;
+        e.suppress_elab_errors = self.suppress_elab_errors;
         e.command_pos = self.command_pos;
         e.command_scope = self.command_scope;
         e.command_aux_name_idx = self.command_aux_name_idx;

@@ -103,7 +103,6 @@ pub(super) struct BranchProofSignature {
     commit: BranchCommitInputs,
     reference: BranchSyntax,
     expansions: Vec<(BranchSyntax, BranchSyntax)>,
-    suppress_elab_errors: bool,
     decl_terms: BranchTerms,
     scope_level_count: usize,
     level_count: usize,
@@ -111,8 +110,6 @@ pub(super) struct BranchProofSignature {
     aux_rec_fvars: Vec<u32>,
     section_fvar_count: usize,
     next_param_idx: u32,
-    exporting: bool,
-    in_example: bool,
 }
 
 impl BranchProofSignature {
@@ -235,7 +232,6 @@ impl BranchProofSignature {
             commit: commit_pkt,
             reference: syntax(e.get_ref()),
             expansions,
-            suppress_elab_errors: e.suppress_elab_errors,
             decl_terms,
             scope_level_count,
             level_count,
@@ -243,8 +239,6 @@ impl BranchProofSignature {
             aux_rec_fvars,
             section_fvar_count,
             next_param_idx: e.next_param_idx,
-            exporting: e.exporting(),
-            in_example: e.in_example,
         })
     }
 
@@ -283,7 +277,6 @@ impl BranchProofSignature {
         let commit = self.commit.replay(&mut e.m, &body);
         let reference = self.reference.replay(&mut e.m.st);
         e.replace_ref(reference);
-        e.suppress_elab_errors = self.suppress_elab_errors;
         e.term_reader.expansions = self.expansions.into_iter()
             .map(|(a, b)| (a.replay(&mut e.m.st), b.replay(&mut e.m.st))).collect();
         let roots = self.decl_terms.replay(&mut e.m.st);
@@ -299,8 +292,6 @@ impl BranchProofSignature {
         e.section_fvars = (0..self.section_fvar_count).map(|_| (ni.next().unwrap(), ei.next().unwrap())).collect();
         e.expr_stx = ei.collect();
         e.next_param_idx = self.next_param_idx;
-        e.set_exporting(self.exporting);
-        e.in_example = self.in_example;
         Ok((body, commit, inherited))
     }
 }

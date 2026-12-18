@@ -776,6 +776,7 @@ theorem poolAfterAttr {M : Type} [AddMonoid M] (a : M) : a + 0 = a := by exact p
 fn proof_pool_runs_a_linter_registered_by_an_import_initializer() {
     let linter = r#"module
 public meta import Lean.Elab.Command
+public meta import Lean.Linter.Util
 public meta section
 open Lean Elab Command Linter
 initialize poolTask : IO.Ref (Task Nat) ← IO.mkRef (Task.pure 1)
@@ -787,6 +788,10 @@ def poolLinter : Linter where
     if stx.isOfKind ``Lean.Parser.Command.declaration then
       let name := stx[1][1][0].getId
       let env ← getEnv
+      if env.isExporting then throwError "expected the private command view"
+      let ts ← getInfoTrees
+      unless ts.size == 1 && ts.toList.flatMap getDeclsByBody == [name] do
+        throwError "expected the proof inside the declaration tree"
       unless env.contains name do throwError "missing declaration {name}"
       if name != `poolAdd63 && env.contains `poolAdd63 then throwError "saw a later declaration"
 def poolModuleLinter : ModuleLinter where
@@ -1162,4 +1167,21 @@ fn nat_shift_left_and_pow_fast_paths() {
 #[test]
 fn dynamic_extern_links_imported_export_symbol() {
     check_project(&[("Aeneas", include_str!("../fixtures/export_extern_link.lean"))]);
+}
+
+/// The defProp linter needs the private command view to see a private
+/// definition at all and to see a public definition as more than an axiom.
+#[test]
+fn proof_pool_linter_sees_the_command_definitions() {
+    let mut source = proof_pool_module("public import Init");
+    source.push_str("private def poolPrivate : True := by trivial\ndef poolPublic : True := by trivial\n");
+    let project = check_project(&[("CompPoly", &source)]);
+    let out = project.0.join("out");
+    assert_eq!(rows(&out)[0]["workerProofs"], 60);
+    let messages = std::fs::read_to_string(out.join("CompPoly.messages")).unwrap();
+    let expected = ["poolPrivate", "poolPublic"].map(|name| {
+        format!("Definition `{name}` is a proposition; use `theorem` instead of `def`")
+    });
+    let warnings: Vec<_> = messages.lines().filter_map(|line| line.split_once("warning: ").map(|(_, m)| m)).collect();
+    assert_eq!(warnings, expected, "{messages}");
 }

@@ -69,7 +69,7 @@ mod phm;
 mod proof_runtime;
 mod proof_graph;
 pub(in crate::elab) use proof_runtime::ProofRuntime;
-pub(in crate::elab) use info::BranchInfoTrees;
+pub(in crate::elab) use info::{BranchInfoTrees, ProofInfoAssignments};
 mod postponed;
 pub mod precompiled;
 mod records;
@@ -6798,15 +6798,17 @@ impl<C: Core> Elab<C> {
         }
     }
 
-    /// Replay a worker's `BranchInfoTrees` onto the command thread as `Tree::Lean` nodes.
+    /// Rebuild command contexts in this runtime and splice completed proof
+    /// tasks into the holes left by the header during the same traversal.
     pub(in crate::elab) fn lean_meta_replay_branch_info(
         &mut self,
         trees: &info::BranchInfoTrees,
+        proofs: &ProofInfoAssignments,
     ) -> Result<Vec<crate::elab::info_tree::LeanTree>, String> {
         let Some(mut meta) = Meta::enter(self) else {
             return Ok(Vec::new());
         };
-        trees.replay(&mut meta.rt)
+        trees.replay(&mut meta.rt, proofs)
     }
 
     pub(crate) fn lean_meta_frontend_linters(&mut self, stx: &crate::syntax::Syntax) -> R<()> {

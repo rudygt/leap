@@ -94,6 +94,7 @@ pub(super) struct DeclBodyInputs {
     ty_stx: Option<Syntax>,
     saved: crate::meta::Ctx,
     header_ids: Vec<u32>,
+    binder_ids: Vec<Syntax>,
     bfvars: Vec<Expr>,
     body_lctx: Option<crate::meta::Ctx>,
     used_for_thm: Option<Vec<u32>>,
@@ -116,6 +117,7 @@ pub(super) struct BranchBodyInputs {
     ty_stx: Option<BranchSyntax>,
     saved: crate::meta::Ctx,
     header_ids: Vec<u32>,
+    binder_ids: Vec<BranchSyntax>,
     bfvar_count: usize,
     body_lctx: Option<crate::meta::Ctx>,
     used_for_thm: Option<Vec<u32>>,
@@ -167,7 +169,7 @@ impl BranchBodyInputs {
         let inputs = inputs.clone();
         let DeclBodyInputs {
             kind, decl, val, decl_id, decl_name, unsafe_, header, ty, ty_stx, saved,
-            header_ids, bfvars, body_lctx, used_for_thm, var_ids, fun_local, termination,
+            header_ids, binder_ids, bfvars, body_lctx, used_for_thm, var_ids, fun_local, termination,
             user_univs, modifiers, fork,
         } = inputs;
         let syntax = |s: &Syntax| BranchSyntax::capture(s, &m.st, source);
@@ -207,6 +209,7 @@ impl BranchBodyInputs {
         Self {
             context, kind, decl: syntax(&decl), val: syntax(&val), decl_id: syntax(&decl_id),
             unsafe_, ty_stx: ty_stx.as_ref().map(syntax), saved, header_ids, bfvar_count,
+            binder_ids: binder_ids.iter().map(syntax).collect(),
             body_lctx, used_for_thm, var_ids, fun_local, termination, modifiers, fork,
         }
     }
@@ -242,6 +245,7 @@ impl BranchBodyInputs {
             kind: self.kind, decl: syntax(self.decl, m), val: syntax(self.val, m),
             decl_id: syntax(self.decl_id, m), decl_name, unsafe_: self.unsafe_, header, ty,
             ty_stx: self.ty_stx.map(|s| syntax(s, m)), saved: self.saved,
+            binder_ids: self.binder_ids.into_iter().map(|s| syntax(s, m)).collect(),
             header_ids: self.header_ids, bfvars: exprs.collect(), body_lctx: self.body_lctx,
             used_for_thm: self.used_for_thm, var_ids: self.var_ids, fun_local: self.fun_local,
             termination, user_univs: names.collect(), modifiers, fork: self.fork,
@@ -275,6 +279,7 @@ mod branch_body_tests {
             ty_stx: Some(Syntax::atom("Nat")),
             saved: crate::meta::Ctx(0),
             header_ids: Vec::new(),
+            binder_ids: Vec::new(),
             bfvars: Vec::new(),
             body_lctx: None,
             used_for_thm: None,
@@ -2036,11 +2041,6 @@ impl<C: Core> Elab<C> {
                 rest = b;
             }
             ty = self.m.st().instantiate_rev(rest, &xs);
-            // The parameters' info nodes again, for their new variables, after the auto-bound ones.
-            let skip = xs.len() - binder_ids.len();
-            for (id, &x) in binder_ids.iter().zip(&xs[skip..]) {
-                self.add_local_var_info(id, x);
-            }
             bfvars = xs;
             (f, body_lctx, (clean != body_lctx).then_some(body_lctx))
         };
@@ -2049,7 +2049,7 @@ impl<C: Core> Elab<C> {
         // them (`wrapAsyncAsSnapshot` logs it), and the declaration ends with it.
         let inputs = DeclBodyInputs {
             kind, decl: decl.clone(), val: val.clone(), decl_id: decl_id.clone(), decl_name, unsafe_,
-            header, ty, ty_stx, saved, header_ids, bfvars, body_lctx, used_for_thm, var_ids,
+            header, ty, ty_stx, saved, header_ids, binder_ids, bfvars, body_lctx, used_for_thm, var_ids,
             fun_local, termination, user_univs, modifiers, fork,
         };
         let mut dispatched_async = false;
@@ -2148,9 +2148,15 @@ impl<C: Core> Elab<C> {
     pub(super) fn elaborate_decl_body(&mut self, inputs: DeclBodyInputs) -> R<Elaborated> {
         let DeclBodyInputs {
             kind, decl, val, decl_id, decl_name, unsafe_, header, ty, ty_stx, saved,
-            header_ids, bfvars, body_lctx, used_for_thm, var_ids, fun_local, termination,
+            header_ids, binder_ids, bfvars, body_lctx, used_for_thm, var_ids, fun_local, termination,
             user_univs, modifiers, fork,
         } = inputs;
+        // The parameters' second set of info nodes belongs under AsyncBody,
+        // along with the proof using the freshly bound variables.
+        let skip = bfvars.len() - binder_ids.len();
+        for (id, &x) in binder_ids.iter().zip(&bfvars[skip..]) {
+            self.add_local_var_info(id, x);
+        }
         // The branch's additions to `auxLemmasExt` and `matcherExt` (`asyncMode := .local`) are discarded with the
         // branch.
         // The body under `withDeclName`: a fresh name generator, whose child the branch takes (`mkChild` of index 1).

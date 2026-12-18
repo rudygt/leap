@@ -1591,6 +1591,41 @@ pub(in crate::elab) enum BranchInfoTrees {
     Remap(Box<super::proof_graph::BranchLeanGraph>),
 }
 
+/// Lazy proof assignments in the command's info tree. A worker epoch is
+/// unique within a module and disjoint from the conversion's metavariables.
+#[derive(Default)]
+pub(in crate::elab) struct ProofInfoAssignments(NameMap<Obj<lean::InfoTree>>);
+
+impl ProofInfoAssignments {
+    fn name(epoch: usize) -> Obj<lean::Name> {
+        lean_rt::name::mk_num(Obj::<lean::Name>::of_str("_leap_proof_task"), epoch as u64)
+    }
+
+    pub(in crate::elab) fn hole(epoch: usize) -> Tree {
+        Tree::Frozen(LeanTree(Obj::<lean::InfoTree>::hole(Self::name(epoch))))
+    }
+
+    pub(in crate::elab) fn insert(&mut self, epoch: usize, trees: Vec<LeanTree>) -> Result<(), String> {
+        let [tree] = <[LeanTree; 1]>::try_from(trees).map_err(|_| "expected one async proof context")?;
+        self.0.insert(NameKey::from_owned(Self::name(epoch)), tree.0);
+        Ok(())
+    }
+
+    /// The synchronous linter reads a mixture of native command nodes
+    /// and trees frozen as each declaration left its metavariable context.
+    pub(in crate::elab) fn fill(&self, trees: &mut [Tree]) {
+        if self.0.is_empty() { return; }
+        for tree in trees {
+            match tree {
+                Tree::Context(_, t) => self.fill(std::slice::from_mut(t.as_mut())),
+                Tree::Node(_, children) => self.fill(children),
+                Tree::Frozen(t) => t.0 = substitute_info_tree(t.0.borrow(), &self.0),
+                Tree::Hole(_) | Tree::Lean(_) => {}
+            }
+        }
+    }
+}
+
 fn strip_info_tree_envs(t: Ref<'_, lean::InfoTree>) -> Obj<lean::InfoTree> {
     use lean::{InfoTreeView as TV, PartialContextInfoView as CV};
     match t.view() {
@@ -1625,6 +1660,7 @@ fn restore_info_tree_envs<C: Core>(
     rt: &mut Rt<H<C>>,
     cur_env: Ref<'_>,
     t: Ref<'_, lean::InfoTree>,
+    proofs: &ProofInfoAssignments,
 ) -> Obj<lean::InfoTree> {
     use lean::{InfoTreeView as TV, InfoView as IV, PartialContextInfoView as CV};
     match t.view() {
@@ -1640,7 +1676,7 @@ fn restore_info_tree_envs<C: Core>(
                 }
                 _ => pci.to_owned(),
             };
-            let new_t = restore_info_tree_envs(rt, cur_env, c.t());
+            let new_t = restore_info_tree_envs(rt, cur_env, c.t(), proofs);
             if new_pci.borrow().same(pci) && new_t.borrow().same(c.t()) {
                 t.to_owned()
             } else {
@@ -1653,11 +1689,11 @@ fn restore_info_tree_envs<C: Core>(
                 rt.host.frozen_mctxs.insert(info.mctx_before(), ContextStorage::Frozen);
                 rt.host.frozen_mctxs.insert(info.mctx_after(), ContextStorage::Frozen);
             }
-            let new_cs = state::pa_map_ref(n.children(), &mut |ch| Ok::<_, ()>(restore_info_tree_envs(rt, cur_env, ch)))
+            let new_cs = state::pa_map_ref(n.children(), &mut |ch| Ok::<_, ()>(restore_info_tree_envs(rt, cur_env, ch, proofs)))
                 .expect("infallible env restore");
             if new_cs.borrow().same(n.children()) { t.to_owned() } else { Obj::<lean::InfoTree>::node(n.i().to_owned(), new_cs) }
         }
-        TV::Hole(_) => t.to_owned(),
+        TV::Hole(h) => proofs.0.get(&NameRef(h.mvar_id())).cloned().unwrap_or_else(|| t.to_owned()),
     }
 }
 
@@ -1681,6 +1717,7 @@ impl BranchInfoTrees {
     pub(in crate::elab) fn replay<C: Core>(
         &self,
         rt: &mut Rt<H<C>>,
+        proofs: &ProofInfoAssignments,
     ) -> Result<Vec<LeanTree>, String> {
         let module = rt.elab().module;
         let cur_env = env::environment(rt, module).map_err(|Trap(t)| t)?;
@@ -1694,7 +1731,7 @@ impl BranchInfoTrees {
         let mut out = Vec::with_capacity(replayed.len());
         for obj in replayed {
             let tree = obj.downcast::<lean::InfoTree>().map_err(|e| format!("replayed info tree: {e}"))?;
-            let restored = restore_info_tree_envs(rt, cur_env.ref_handle(), tree.borrow());
+            let restored = restore_info_tree_envs(rt, cur_env.ref_handle(), tree.borrow(), proofs);
             out.push(LeanTree(restored));
         }
         Ok(out)
