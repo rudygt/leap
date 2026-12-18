@@ -2862,7 +2862,10 @@ impl<C: Core> Meta<C> {
         let parent_scope_frame = rt.host.scope_frame.replace(scopes::CommandFrame::default());
         // A command nested in another (a native command a Lean command elaborator forwards, which runs Lean code of
         // its own) is probed on its own, so the enclosing command observes `fileName` only through what it does itself.
-        let probe_target = if rt.io.is_observing_active() && !rt.file_name_observed() && !rt.host.in_file_name_probe {
+        let probe_target = if rt.io.is_observing_active()
+            && !rt.file_name_observed()
+            && !rt.host.in_file_name_probe
+        {
             rt.host.probe_target.clone()
         } else {
             None
@@ -3954,10 +3957,11 @@ fn render_snapshot_msgs<C: Core>(
     Ok(out)
 }
 
-/// Extract `(env, next_macro_scope, scopes_opt_is_none)` from a successful `IoResult<CommandOut>` without consuming it.
+/// Extract `(env, next_macro_scope, scopes_opt_is_none, info_trees)` from a successful `IoResult<CommandOut>` without
+/// consuming it.
 fn extract_command_out<'a>(
     r: &'a lean_rt::interp::R<Obj<lean_rt::view::IoResult<CommandOut>>>,
-) -> Option<(Ref<'a>, usize, bool)> {
+) -> Option<(Ref<'a>, usize, bool, Ref<'a>)> {
     let Ok(io_out) = r else { return None };
     let io_ref = io_out.borrow();
     if io_ref.is_scalar() || io_ref.obj_tag() != 0 {
@@ -3971,8 +3975,9 @@ fn extract_command_out<'a>(
     let env = tup.field(0);
     let tail = tup.field(1);
     let next = tail.field(0).downcast::<lean_rt::view::Nat>().ok()?.small()?;
+    let trees = tail.field(1).field(0);
     let scopes_opt = tail.field(1).field(1);
-    Some((env, next, scopes_opt.is_scalar()))
+    Some((env, next, scopes_opt.is_scalar(), trees))
 }
 
 fn observed_is_probe_clean(obs: &lean_rt::prims::io::Observed) -> bool {
@@ -3983,6 +3988,7 @@ fn observed_is_probe_clean(obs: &lean_rt::prims::io::Observed) -> bool {
         && obs.env.is_empty()
         && obs.spawned.is_empty()
         && !obs.wrote_non_temp
+        && !obs.cwd
 }
 
 /// Compare Pass 1 (`obs1`, real prefix `pkg_root`) and Pass 2 (`obs2`, perturbed prefix `probe_root` redirected to
@@ -4102,7 +4108,7 @@ fn verify_command_file_name_non_interference<C: Core>(
     scope_frame1: &scopes::CommandFrame,
     run: &mut impl FnMut(&mut Rt<MetaHost<C>>, Obj<lean_rt::views::FrameSpec>) -> lean_rt::interp::R<Obj<lean_rt::view::IoResult<CommandOut>>>,
 ) -> bool {
-    let Some((env1_ref, next1, scopes1_none)) = extract_command_out(r1) else {
+    let Some((env1_ref, next1, scopes1_none, trees1)) = extract_command_out(r1) else {
         return false;
     };
     let Ok(snap1_opt) = snap1_raw else {
@@ -4161,6 +4167,8 @@ fn verify_command_file_name_non_interference<C: Core>(
     if let Some(ckpt) = frontend_ckpt_before {
         rt.without_ref_undo(|rt| restore_frontend_linter_refs_rt(rt, ckpt));
     }
+    // The engine's cache keeps nothing Pass 1 stored: Pass 2 computes from what the command started with.
+    rt.elab().m.engine().xcache_keep_stored_by(xcache_stored0);
     crate::elab::hygiene::set_next_scope(quot_next_before);
     if rt.elab().reset_generation == generation {
         state::restore_base(rt);
@@ -4179,6 +4187,10 @@ fn verify_command_file_name_non_interference<C: Core>(
     let switched = switch_source_file_obj(rt, probe_file_obj, false).is_ok();
     let mut verified = false;
     if switched {
+        // Pass 2's context has the probe's file name, but Lean code may have kept the real one in its state before
+        // (a reference cell, an extension), which Pass 2 would then read as Pass 1 does: Pass 2 tracks the real object,
+        // and any inspection of it fails the probe.
+        rt.track_file_name(real_file_obj.borrow().addr());
         let saved_obs2 = rt.io.swap_observed(Some(Default::default()));
         rt.io.set_path_redirect(vec![target.probe_root.clone()], target.pkg_root.clone());
         let (saved_inv2, cmd_inv2) = env::enter_cell_invocation(rt);
@@ -4191,6 +4203,7 @@ fn verify_command_file_name_non_interference<C: Core>(
         rt.host.lean_commands += 1;
         let r2 = run(rt, spec.clone());
         let snap2_raw = if r2.is_ok() { force_new_snapshot_tasks(rt, snap_before) } else { Ok(None) };
+        let read_kept_file_name = rt.file_name_observed();
         rt.host.lean_commands -= 1;
         rt.host.in_file_name_probe = probing;
         let scope_frame2 = std::mem::replace(&mut rt.host.scope_frame, parent2).unwrap();
@@ -4203,8 +4216,8 @@ fn verify_command_file_name_non_interference<C: Core>(
         rt.io.clear_path_redirect();
         let cmd_obs2 = rt.io.swap_observed(saved_obs2).unwrap_or_default();
 
-        let out2 = extract_command_out(&r2).map(|(e2, n2, s2)| (e2.to_owned(), n2, s2));
-        let forget2_ok = if let Some((env2_obj, _, _)) = out2.as_ref() {
+        let out2 = extract_command_out(&r2).map(|(e2, n2, s2, t2)| (e2.to_owned(), n2, s2, t2.to_owned()));
+        let forget2_ok = if let Some((env2_obj, _, _, _)) = out2.as_ref() {
             match forget_unseen(rt, epoch0, env2_obj.borrow()) {
                 Ok(true) => {
                     rt.elab().m.engine().xcache_keep_stored_by(xcache_stored0);
@@ -4263,7 +4276,8 @@ fn verify_command_file_name_non_interference<C: Core>(
         };
         let console_diff2 = rt.elab().module_messages.diff_since(mod_msgs_mark);
 
-        let pass2_clean = refs_match
+        let pass2_clean = !read_kept_file_name
+            && refs_match
             && aux_name_after_1 == aux_name_after_2
             && quot_next_after_1 == quot_next_after_2
             && scope_frame2.is_unchanged()
@@ -4279,9 +4293,11 @@ fn verify_command_file_name_non_interference<C: Core>(
             && snap_msgs2.as_ref() == Some(&snap_msgs1);
 
         if pass2_clean
-            && let Some((env2_obj, next2, scopes2_none)) = out2.as_ref()
+            && let Some((env2_obj, next2, scopes2_none, trees2)) = out2.as_ref()
             && *scopes2_none
             && next1 == *next2
+            // The info trees, which the module's later linters read.
+            && trees1.structurally_equal(trees2.borrow())
             && let (Ok(e1), Ok(e2)) = (env::Env::of(env1_obj.borrow()), env::Env::of(env2_obj.borrow()))
             && env::environments_equivalent(rt, env0_root.ref_handle(), e1, e2).unwrap_or(false)
             && normalize_and_promote_reads(cmd_obs1, &cmd_obs2, &target.pkg_root, &target.probe_root)
@@ -4299,9 +4315,8 @@ fn verify_command_file_name_non_interference<C: Core>(
         if let Ok(e0) = env::Env::of(env0_root.ref_handle()) {
             env::end_forwarded(rt, forwarded0, e0);
         }
-        if let Ok(true) = forget_unseen(rt, epoch0, env0_root.ref_handle()) {
-            rt.elab().m.engine().xcache_keep_stored_by(xcache_stored0);
-        }
+        let _ = forget_unseen(rt, epoch0, env0_root.ref_handle());
+        rt.elab().m.engine().xcache_keep_stored_by(xcache_stored0);
     }
 
     rt.without_ref_undo(|rt| {
@@ -4516,12 +4531,17 @@ pub fn record_file_reads<C: Core>(e: &mut Elab<C>) {
 /// lexical paths and builtin static-relative `include_str` provenance, which ends the recording. Returns `None`
 /// (declining cache publication) if the meta runtime or observation state is unavailable, or if elaboration observed
 /// `symlinkMetadata` (`lstat`), `readDir` (`listed`), or a `metadata` (`stat`) call on a non-regular file (such as a
-/// directory) or non-`NotFound` error that `UserCache` cannot content-hash.
+/// directory) or non-`NotFound` error that `UserCache` cannot content-hash. A read of the current directory or a resolved
+/// path, which are the checkout's own path, marks `fileName` observed, so it precedes [`take_file_name_observed`].
 pub fn take_file_reads<C: Core>(e: &mut Elab<C>) -> Option<Vec<lean_rt::prims::io::ObservedRead>> {
     let mut meta = Meta::enter(e)?;
     let observed = meta.rt.io.take_observed()?;
     if !observed.lstat.is_empty() || !observed.listed.is_empty() || observed.stat_untracked {
         return None;
+    }
+    // The current directory and resolved paths are the checkout's own path, as `fileName` is.
+    if observed.cwd || !observed.real.is_empty() {
+        meta.rt.set_file_name_observed(true);
     }
     Some(
         observed
