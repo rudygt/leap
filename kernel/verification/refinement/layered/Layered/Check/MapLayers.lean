@@ -1,4 +1,6 @@
-import Layered.Check.MapJournal
+module
+
+public import KernelModel.Collections
 
 /-!
 # Sealed map layers
@@ -14,7 +16,11 @@ Listing the tables oldest first and keeping each binding that no newer table men
 key once, with the value a read returns (`emit_mem`, `emit_nodup`).
 -/
 
+@[expose] public section
+
 set_option autoImplicit false
+
+open KernelModel
 
 namespace Layered.Check
 
@@ -130,6 +136,49 @@ theorem over_privLook (loc : K → Option V) (rem : K → Bool) (below : LayerLo
 
 variable [DecidableEq K]
 
+/-- The value a finite map holds at a key. -/
+def fmLook (m : FiniteMap K V) (k : K) : Option V :=
+  (m.entries.find? (fun p => decide (p.1 = k))).map Prod.snd
+
+theorem fmLook_erase (m : FiniteMap K V) (k : K) : fmLook (m.erase k) = Function.update (fmLook m) k none := by
+  funext q
+  by_cases hq : q = k
+  · subst hq
+    simp only [fmLook, FiniteMap.erase, Function.update_self]
+    rw [List.find?_filter]
+    rw [List.find?_eq_none.mpr]
+    · rfl
+    · intro p _
+      simp only [decide_eq_true_eq, ne_eq, not_and]
+      intro h; exact h
+  · rw [Function.update_of_ne hq]
+    simp only [fmLook, FiniteMap.erase]
+    rw [List.find?_filter]
+    congr 2
+    funext p
+    by_cases hp : p.1 = q
+    · simp [hp, hq]
+    · simp [hp]
+
+theorem fmLook_put (m : FiniteMap K V) (k : K) (v : V) :
+    fmLook (m.put k v) = Function.update (fmLook m) k (some v) := by
+  funext q
+  simp only [fmLook, FiniteMap.put, List.find?_cons]
+  by_cases hq : q = k
+  · subst hq; simp
+  · have hkq : ¬ k = q := fun e => hq e.symm
+    simp only [hkq, decide_false, Function.update_of_ne hq]
+    have := congrFun (fmLook_erase m k) q
+    simp only [fmLook, Function.update_of_ne hq] at this
+    exact this
+
+theorem fmLook_eq_lookup (m : FiniteMap K V) : fmLook m = m.lookup := by
+  funext k
+  unfold fmLook FiniteMap.lookup
+  congr 2
+  funext p
+  by_cases h : p.1 = k <;> simp [h]
+
 /-- The read of an association list: its first binding of the key. -/
 def listLook (es : List (K × V)) (q : K) : Option V :=
   (es.find? (fun p => decide (p.1 = q))).map Prod.snd
@@ -184,15 +233,15 @@ theorem listLook_perm {l l' : List (K × V)} (hp : l.Perm l') (hu : (l.map Prod.
   rw [listLook_mem hu, listLook_mem hu']
   exact hp.mem_iff
 
-/-- A hash map's iteration order reads as the map. -/
-theorem listLook_mapOrder {S A : Type} (m : std.collections.hash.map.HashMap K V S A) :
-    listLook (KernelModel.mapOrder m) = fmLook m.contents :=
-  listLook_perm (KernelModel.mapOrder_perm m)
-    (((KernelModel.mapOrder_perm m).map Prod.fst).nodup_iff.mpr m.contents.unique)
-
+omit [DecidableEq K] in
 theorem mapOrder_nodup {S A : Type} (m : std.collections.hash.map.HashMap K V S A) :
     ((KernelModel.mapOrder m).map Prod.fst).Nodup :=
   ((KernelModel.mapOrder_perm m).map Prod.fst).nodup_iff.mpr m.contents.unique
+
+/-- A hash map's iteration order reads as the map. -/
+theorem listLook_mapOrder {S A : Type} (m : std.collections.hash.map.HashMap K V S A) :
+    listLook (KernelModel.mapOrder m) = fmLook m.contents :=
+  listLook_perm (KernelModel.mapOrder_perm m) (mapOrder_nodup m)
 
 /-- Writing every binding of a table with distinct keys into another, in any order, puts it over the
 other. -/
@@ -213,6 +262,45 @@ theorem putAll_over (es : List (K × Option V)) (hu : (es.map Prod.fst).Nodup)
       simp
     · rw [Function.update_of_ne (Ne.symm h)]
       simp [h]
+
+theorem listLook_map_value {W : Type} (f : W → V) (es : List (K × W)) (q : K) :
+    listLook (es.map (fun p => (p.1, f p.2))) q = (listLook es q).map f := by
+  induction es with
+  | nil => rfl
+  | cons p es ih =>
+    rw [List.map_cons, listLook_cons, listLook_cons, ih]
+    by_cases h : p.1 = q <;> simp [h]
+
+/-- Iterating a hash map into a layer transforms the values and leaves unmentioned keys alone. -/
+theorem putAll_mapOrder {S A W : Type} (m : std.collections.hash.map.HashMap K W S A)
+    (f : W → Option V) (acc : KernelModel.FiniteMap K (Option V)) :
+    fmLook ((KernelModel.mapOrder m).foldl (fun t p => t.put p.1 (f p.2)) acc) =
+      over (fun q => (fmLook m.contents q).map f) (fmLook acc) := by
+  have hu : (((KernelModel.mapOrder m).map (fun p => (p.1, f p.2))).map Prod.fst).Nodup := by
+    rw [List.map_map]
+    exact mapOrder_nodup m
+  have h := putAll_over _ hu acc
+  rw [List.foldl_map] at h
+  rw [h]
+  congr 1
+  funext q
+  rw [listLook_map_value, listLook_mapOrder]
+
+/-- The two passes of the private delta, removals first, then bindings. -/
+theorem putDelta_over {S A : Type} (loc : std.collections.hash.map.HashMap K V S A)
+    (rem : std.collections.hash.map.HashMap K Unit S A) (acc : KernelModel.FiniteMap K (Option V)) :
+    fmLook ((KernelModel.mapOrder loc).foldl (fun t p => t.put p.1 (some p.2))
+      ((KernelModel.mapOrder rem).foldl (fun t p => t.put p.1 none) acc)) =
+      over (privLook (fmLook loc.contents) (fun q => (fmLook rem.contents q).isSome)) (fmLook acc) := by
+  rw [putAll_mapOrder loc some, putAll_mapOrder rem (fun _ => none), ← privLook_over]
+  have hr : (fun q => (fmLook rem.contents q).map (fun _ => (none : Option V))) =
+      removalLayer (fun q => (fmLook rem.contents q).isSome) := by
+    funext q
+    unfold removalLayer
+    exact (show ∀ x : Option Unit, x.map (fun _ => (none : Option V)) =
+      (if x.isSome then some none else none) from fun x => by cases x <;> rfl) _
+  rw [hr]
+  rfl
 
 /-! ### Enumeration -/
 
