@@ -67,6 +67,14 @@ lean_rt::prim! {
     /// directly from the components, preserving escapes and import modifiers.
     fn parse_imports[C: Core](rt: H<C>) for lean_rt::overrides::ParseImports => (input, file, _w) -> Obj<IoResult<lean::ModuleHeader>> {
         rt.observe_str(input.borrow().addr());
+        // The file name participates only in diagnostics. Reuse an immutable header for equal
+        // text, including text from a fresh read, and construct errors with the current file.
+        if let Some((text, header)) = &rt.host.parsed_header
+            && text.borrow().bytes() == input.borrow().bytes()
+        {
+            return Ok(Obj::<IoResult<lean::ModuleHeader>>::ok(header.clone()));
+        }
+        rt.host.parsed_header = None;
         // Adjacent imports often share a namespace. Keep just the last path and extend its
         // common prefix, so each new import only allocates names for the differing suffix.
         let mut path = smallvec::SmallVec::<[(&str, Obj<lean::Name>); 8]>::new();
@@ -80,9 +88,13 @@ lean_rt::prim! {
             }
             Obj::<lean::Import>::new(name, all, exported, meta)
         });
+        drop(path);
         match parsed {
             Ok((is_module, imports)) => {
                 let header = Obj::<lean::ModuleHeader>::new(Obj::array_of(imports.into_iter()), is_module);
+                if rt.host.lean_commands != 0 {
+                    rt.host.parsed_header = Some((input, header.clone()));
+                }
                 Ok(Obj::<IoResult<lean::ModuleHeader>>::ok(header))
             }
             Err((pos, msg)) => {
