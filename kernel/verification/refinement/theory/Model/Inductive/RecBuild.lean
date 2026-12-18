@@ -8,7 +8,7 @@ public import Model.Inductive.RecRows
 meta import Model.ProofParts
 
 /-!
-# Recursor telescope builders (milestone 1c §3 / IT §9)
+# Recursor telescope builders
 
 The renaming and context-equivalence lemmas transport readings from a small telescope to the
 recursor prefix. The builders restore parameters, indices, the major premise, motives, constructor

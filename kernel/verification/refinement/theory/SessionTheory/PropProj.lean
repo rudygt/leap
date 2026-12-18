@@ -5,7 +5,7 @@ public import SessionTheory.Tables
 /-!
 # The projection-motive invariant across steps
 
-Theory paper T12: the decorated motive invariant holds at the seed (no decorated head), moves
+The decorated motive invariant holds at the seed (no decorated head), moves
 across a step that adds an undecorated head (`TWorld.snoc`), and is unchanged by a step that
 keeps the environment and decorations.
 -/

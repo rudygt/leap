@@ -1,0 +1,4 @@
+36:0-36:6: info: T.size.eq_1 : ∀ (n : Nat), (T.leaf n).size = n
+37:0-37:6: info: T.size.eq_2 : ∀ (f : Fin 2 → T), (T.node f).size = (f 0).size + (f 1).size
+66:0-66:6: info: log2'.eq_1 : log2' 0 = 0
+67:0-67:6: info: log2'.eq_3 : ∀ (k : Nat), log2' k.succ.succ = log2' ((k + 2) / 2) + 1

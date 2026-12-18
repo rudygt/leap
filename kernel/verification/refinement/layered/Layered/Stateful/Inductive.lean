@@ -22,34 +22,34 @@ import Layered.Check.RecursorRowBind
 import SessionTheory.ListLemmas
 
 /-!
-# Milestone 3 inductive block decomposition (`inductive.rs`, `stateful-layer-m3-inductive.md`)
+# Milestone 3 inductive block decomposition (`inductive.rs`)
 
-Complete stage-by-stage statement decomposition of `inductive.add_typed` (`Declare.lean`) against
-`fd7185ea7f`, matching `stateful-layer-m3-inductive.md` §§1.3–2.9 (`BlockRecords.Generated` only;
-Row N4 `check_zero_rank` / `check_zero_rank_inner` lives in `Layered.Stateful.InductiveZeroRank`):
-- §1.4: `finish_package_frame`, `stage_store_spec`, `return_package_verdicts_frame`;
-- §1.5 (body-level `save_decls` chain, `host-interface.md:225`): `DeclMapReply`, `saveDeclsReply`,
+Complete stage-by-stage statement decomposition of `inductive.add_typed` (`Declare.lean`)
+(`BlockRecords.Generated` only; Row N4 `check_zero_rank` / `check_zero_rank_inner` lives in
+`Layered.Stateful.InductiveZeroRank`):
+- Package staging: `finish_package_frame`, `stage_store_spec`, `return_package_verdicts_frame`;
+- Body-level `save_decls` chain: `DeclMapReply`, `saveDeclsReply`,
   `save_decls_reply_spec` (exercising both `Arc::get_mut` branches under `ArcReplyOK` with explicit
   empty-holders precondition), pure source `restore_decls_ok` / `discard_decls_err`, dual-path
   `SavedDeclsMode`/`EnvJournaledDuringSave`/`OuterMarksUntouched`/`RepPhysFailedDuringSave`/
   `IndFailCoreDuringSave`, `with_saved_decls_reply_err`;
-- §2.2 S0–S5: front checks, formers (`type_former_telescope`, `check_type_formers`,
+- S0–S5: front checks, formers (`type_former_telescope`, `check_type_formers`,
   `check_ctor_param_domains`), `declare_checked_inductives`, constructors (`unannotated`,
   `expose_head`, `positive`, `check_ctor`, `check_ctors`), and elimination
   (`eliminates_only_into_prop`);
-- §2.2 S6: recursor generation and computation rules (`binder_locals`, `motive_info`,
+- S6: recursor generation and computation rules (`binder_locals`, `motive_info`,
   `motive_infos`, `ctor_fields`, `minor_premise`, `minor_premises`, `Recursors.rule`/`rules`/
   `declarations`, `recursor_declarations`, `without_rules`, `RecursorApp.check_rule`,
   `recursor_rules_preserve_types`, `check_recursor_rules`, `check_computation_rules`,
   `install_rules`);
-- §2.2 N1–N3, N5–N6, S7: nested discovery, group order, auxiliary generation, restoration,
+- N1–N3, N5–N6, S7: nested discovery, group order, auxiliary generation, restoration,
   public constructors, occurrences, restored checks, metadata, validation;
-- §2.3: `may_have_nested_sound` (non-hitting characterization below `np` leading `Pi`s);
-- §1.4 S0 on the generated run: `PackageStoreSplit`, the split of the recorded prefix that the stage invariant and
+- `may_have_nested_sound` (non-hitting characterization below `np` leading `Pi`s);
+- S0 on the generated run: `PackageStoreSplit`, the split of the recorded prefix that the stage invariant and
   the frames take in place of a source equation for `take_package_store`;
-- §§2.4–2.6: `BlockStageInv`, body-level `save_decls`-chain frames (`generateNestedReply`,
+- `BlockStageInv`, body-level `save_decls`-chain frames (`generateNestedReply`,
   `checkBlockWithStoreReply`), and the split form `check_block_split_route`;
-- §2.9: `RefsInCone` through `BlockRouteOk`.
+- `RefsInCone` through `BlockRouteOk`.
 
 The run-form statements over the generated bodies are in `Layered.Stateful.InductiveRunP`. The Reply functions
 `declareReply`, `declareInnerReply`, `declareAndThenReply`, `checkBlockReply` and `addTypedReply` with their
@@ -588,7 +588,7 @@ theorem blockSafeB_of_uniform {s : parse.Input} {inds : List inductive.Ind} {cto
     simp only [Bool.not_true, List.all_eq_false]
     exact ⟨t, ht, by simp [(htype t ht).1]⟩
 
-/-! ### §1.4 Package store and verdict lifecycle -/
+/-! ### Package store and verdict lifecycle -/
 
 /-- Term-side physical well-formedness of an unpacked input (`TermsPhysOK`, `TermNamesIn`,
 `freshBase`, zero term leases, and unpacked term arenas, universe map, and hint bases). Shared between `RepPhysFailed`
@@ -648,7 +648,7 @@ private theorem block_stage_store_phys {cur : parse.Input} {checks store spare :
   rw [storeShape]
   exact ⟨⟨picked.termsIn.1, picked.termsIn.2⟩, ⟨picked.names.lvlNames, picked.names.valNames⟩⟩
 
-/-- `parse.Input.stage_store` (`stateful-layer-m3-inductive.md` §1.4): preserves `StorePhysOK`
+/-- `parse.Input.stage_store`: preserves `StorePhysOK`
 and `HolderOK` across every intra-block checker stage, resetting values/verdicts whenever
 `context.known()` changes and merging `base_verdicts` when `known` matches. -/
 theorem stage_store_spec {s : parse.Input} {st st' stRem : nbe.Store} {ctx : synthetic.Context}
@@ -703,7 +703,7 @@ theorem IndFailCore.of_packageVerdicts {s₀ s : parse.Input} {k : Model.K} {g :
   exact ⟨htf, hae, rows', RepPhysFailed.of_packageVerdicts hp, RepRowsForward.of_packageVerdicts hrw,
     RepMarks.of_packageVerdicts hrm, RepCachesFailed.of_packageVerdicts hrc⟩
 
-/-- m3-inductive §1.6: a represented input reached by arena growth from `s₀` satisfies the failed core relative
+/-- A represented input reached by arena growth from `s₀` satisfies the failed core relative
 to `s₀`. -/
 theorem IndFailCore.of_rep_extend {s₀ s : parse.Input} {k : Model.K} {g : RepGhost} {ctr : Nat}
     (hext : ArenasExtend s₀ s) (hrep : Rep s k g ctr) : IndFailCore s₀ k g ctr s := by
@@ -713,7 +713,7 @@ theorem IndFailCore.of_rep_extend {s₀ s : parse.Input} {k : Model.K} {g : RepG
     exact marks
   · exact ⟨caches.baseHolder, caches.constant⟩
 
-/-- m3-inductive §1.8: the failed core without the views. `rows` are the caller's model rows, whose witnesses are
+/-- The failed core without the views. `rows` are the caller's model rows, whose witnesses are
 kept. -/
 structure NeutralFailCore (s s' : parse.Input) (g : RepGhost) (rows : List Model.Row) : Prop where
   unpoisoned : s'.transaction_failed = false
@@ -771,7 +771,7 @@ theorem NeutralFailCore.insert_decl {s₀ s s' : parse.Input} {g : RepGhost} {ro
           show s'.dependency_undo = s.dependency_undo by rw [record]]; exact h.marks.depUndo m hm,
         by rw [record]; exact h.marks.outermost⟩
 
-/-- m3-inductive §1.4: the recording run of `check_block` leaves a backed package store and
+/-- The recording run of `check_block` leaves a backed package store and
 a neutral failed core at the recorded input. `modelRows` are the caller's tracked model rows
 and `rows` is the row table used by the native recording. -/
 structure PackageStoreSplit (g : RepGhost) (modelRows : List Model.Row)
@@ -814,7 +814,7 @@ theorem return_package_verdicts_frame {s₀ s s' : parse.Input} {k : Model.K} {g
   cases Result.ok_injective hcall
   exact ⟨rfl, IndFailCore.of_packageVerdicts hcore⟩
 
-/-! ### §1.5 Body-level `save_decls` chain (`host-interface.md:225`, `env.rs:869-911`)
+/-! ### Body-level `save_decls` chain (`env.rs:869-911`)
 
 Parameterizing `save_decls` by a reply oracle `reply : env.Environment → DeclMapReply` obeying
 `ArcReplyOK` exercises both the exclusive undo path (`reply.1 = some _`) and the shared-`Arc`
@@ -1010,7 +1010,7 @@ theorem RepPhysFailedDuringSave.termsOnly {s s₂ : parse.Input} {saved : env.Sa
     h.unpacked.2.2.2.2.2.2.2.1, h.unpacked.2.2.2.2.2.2.2.2.1⟩
   hintBasesUnpacked := h.hintBasesUnpacked
 
-/-- m3-inductive §1.8: the common storage core while `with_saved_decls` is active. It is `RepStoreCore` with the
+/-- The common storage core while `with_saved_decls` is active. It is `RepStoreCore` with the
 declaration lease and the undo counter given by the save mode instead of being clear; every other lease is clear and
 packed maps keep their backing. -/
 structure RepStoreCoreDuringSave (s : parse.Input) (saved : env.SavedDecls)
@@ -1104,7 +1104,7 @@ theorem RepPhysFailedDuringSave.storeCore {s s₂ : parse.Input} {saved : env.Sa
       nameIntern := fun fm flat => by rw [internFlat] at flat; cases flat
       levelMap := fun fm flat => by rw [levelMapFlat] at flat; cases flat }
 
-/-- m3-inductive §1.8: unpacked storage is kept by the packed-storage frame, so a session input's failed physical
+/-- Unpacked storage is kept by the packed-storage frame, so a session input's failed physical
 facts during a save follow from the during-save core at the output. -/
 theorem RepPhysFailedDuringSave.of_core_frame {s s₁ s₂ : parse.Input} {saved : env.SavedDecls}
     {rows₁ rows₂ : U32 → Option env.Decl} (h : RepPhysFailedDuringSave s saved s₁ rows₁)
@@ -1126,7 +1126,7 @@ theorem RepPhysFailedDuringSave.of_core_frame {s s₁ s₂ : parse.Input} {saved
       namesUnleased := core.namesUnleased, termsUnleased := core.termsUnleased,
       hintBasesUnpacked := core.hintBasesUnpacked }
 
-/-- m3-inductive §1.5, §1.8: the lease state of the checked block's input: ordinary, or inside `with_saved_decls`
+/-- The lease state of the checked block's input: ordinary, or inside `with_saved_decls`
 entered from the pre-save input `s` with the token `saved`. -/
 inductive LeaseMode where
   | ordinary
@@ -1156,7 +1156,7 @@ def LeaseMode.holds : LeaseMode → parse.Input → Prop
   | .ordinary, x => Unleased x
   | .saved s token, x => SavedDeclsMode s token x.env ∧ NamesUnleased x ∧ TermsUnleased x
 
-/-- m3-inductive §1.8: the common storage core in the lease mode `m`. It is the definition that survives the S2–S7
+/-- The common storage core in the lease mode `m`. It is the definition that survives the S2–S7
 port, where `RepStoreCore` and `RepStoreCoreDuringSave` become abbreviations of `RepStoreCoreIn .ordinary` and
 `RepStoreCoreIn (.saved s saved)` and the two bridges below are removed. A step that runs inside the save states its
 frame over `RepStoreCoreIn m` on the actual environment. `BlockPackedFrame.trans` composes the frames the steps supply;
@@ -1246,7 +1246,7 @@ def IndFailCoreDuringSave (s₀ s : parse.Input) (saved : env.SavedDecls)
     EnvJournaledDuringSave s saved g s₂.env ∧
     RepCachesFailed s₂
 
-/-- m3-inductive §1.5, §1.8: what a refusing callback inside `with_saved_decls` leaves, in either storage
+/-- What a refusing callback inside `with_saved_decls` leaves, in either storage
 representation: the during-save core of `BlockStageCoreDuringSave` at a temporary table, without the reads only a
 continuing stage needs. The caller's rows are recovered at their handles from the stage before the save. -/
 structure NeutralFailCoreDuringSave (s₀ s : parse.Input) (saved : env.SavedDecls) (g : RepGhost)
@@ -1726,7 +1726,7 @@ theorem with_saved_decls_gen_aux_eq_deviceReply
     core.mem.replace, saved_decls_uncurry, Std.bind_assoc, bind_ok]
   congr 1
 
-/-! ### §2.2 S0–S5: Front checks, formers, constructors, and elimination -/
+/-! ### S0–S5: Front checks, formers, constructors, and elimination -/
 
 /-! ### S0 literal check keeps the input up to its string-package flag
 
@@ -2105,7 +2105,7 @@ theorem rawDenotesCell {nodes : Nat → Option expr_ast.Node} {e : U32} {r : Raw
   cases h <;> first | exact ⟨_, by assumption⟩
 
 /-- S4 gadget stripping (`inductive.unannotated`): strips unary/binary gadgets only on application
-nodes (leaving `.pi`/`.sort`/`.free`/`.bound` terms unchanged, §2.7), preserving `EnginePhysOK`. -/
+nodes (leaving `.pi`/`.sort`/`.free`/`.bound` terms unchanged), preserving `EnginePhysOK`. -/
 theorem unannotated_phys_frame {ck ck' : check.Checker} {ty ty' : U32}
     {rows : U32 → Option env.Decl}
     (hp : EnginePhysOK rows ck.en) (hty : ty.val < termLen ck.en.t.scope)
@@ -2432,7 +2432,7 @@ private theorem typeFormerTelescopeWithBounds {ck ck' : check.Checker}
       exact ⟨total, bounds, fun n e l accepted => False.elim (exitSpec (n, e, l) accepted)⟩
 
 /-- S2 former telescope (`inductive.type_former_telescope`): opens a former into parameter and
-index locals via `Checker::whnf` + `unannotated` (`FormerOpensT`, §2.7), preserving
+index locals via `Checker::whnf` + `unannotated` (`FormerOpensT`), preserving
 `EnginePhysOK` and `TermsPrefix`. -/
 theorem type_former_telescope_frame {ck ck' : check.Checker}
     {ty : U32} {np : Usize} {first : Bool} {params params' : alloc.vec.Vec U32}
@@ -3686,7 +3686,7 @@ theorem check_ctors_phys_frame {ck ck' : check.Checker}
   obtain ⟨h1, h2, h3, h4⟩ := check_ctors_phys_core hp hh hctors hinds hps hls hres hcall
   exact ⟨h1, h2, h3, fun refl shapes hr => (h4 refl shapes hr).2⟩
 
-/-! ### §2.2 S6: Recursor generation and computation rules -/
+/-! ### S6: Recursor generation and computation rules -/
 
 section
 
@@ -4030,7 +4030,7 @@ private theorem binder_locals_struct_frame {ck ck' : check.Checker} {ty : U32} {
   exact ⟨by simpa [alloc.vec.Vec.new] using hlen, hin, qs, by simpa using hopen, hge⟩
 
 /-- S6.1 `binder_locals`: opens the first former's `n` parameters into the fresh generator local
-context (`genP` in `GenSortOfT`, §2.7), preserving `EnginePhysOK`. -/
+context (`genP` in `GenSortOfT`), preserving `EnginePhysOK`. -/
 theorem binder_locals_phys_frame {ck ck' : check.Checker} {ty : U32} {n : Usize}
     {r : core.result.Result (alloc.vec.Vec U32) (error_ast.Error error.Diagnostic)}
     {rows : U32 → Option env.Decl}
@@ -7449,7 +7449,7 @@ theorem install_rules_frame {m : LeaseMode} {s s' : parse.Input} {checks checks'
 
 end
 
-/-! ### §2.2 N1–N3: Nested discovery, group order, auxiliary generation, and restoration -/
+/-! ### N1–N3: Nested discovery, group order, auxiliary generation, and restoration -/
 
 /-- `copy_levels`: substitutes universe parameter handles `ps ↦ ls` in `e`, preserving
 `TermsPhysOK`, `TermsPrefix`, and the bound on a successful result handle. -/
@@ -7515,7 +7515,7 @@ private def NestedMappingOK (baseInds : List inductive.Ind) (baseCtorMeta : List
   (∀ i ∈ nst.inds.val.drop baseInds.length, i.d.unsafe_ = u ∧ i.d.«partial» = false) ∧
   (∀ c ∈ nst.ctors.val.drop baseCtorMeta.length, c.d.unsafe_ = u ∧ c.d.«partial» = false)
 
-/-- m3-inductive §2.2 N1: discovery starts with an empty auxiliary registry and the submitted
+/-- Discovery starts with an empty auxiliary registry and the submitted
 formers and constructors. -/
 private theorem nested_new_mapping {s s' : parse.Input} {checks checks' : nbe.Store}
     {inds : Slice inductive.Ind} {ctors : Slice inductive.Ctor} {nst : inductive.Nested}
@@ -7931,7 +7931,7 @@ private theorem nested_replace_ctors_loop_mapping (baseInds : List inductive.Ind
   · cases Result.ok_injective run
     exact previous
 
-/-- m3-inductive §2.2 N1: the successful constructor pass preserves distinct auxiliary keys,
+/-- The successful constructor pass preserves distinct auxiliary keys,
 primary prefix, mapping/auxiliary alignment, parameter handles/locals, and auxiliary safety flags. -/
 private theorem nested_replace_ctors_mapping {self out : inductive.Nested} {input inp' : parse.Input}
     {baseInds : List inductive.Ind} {baseCtorMeta : List (U32 × Bool)} {u : Bool}
@@ -7941,7 +7941,7 @@ private theorem nested_replace_ctors_mapping {self out : inductive.Nested} {inpu
     NestedMappingInvariant baseInds baseCtorMeta u startParams startLocals startNp out :=
   nested_replace_ctors_loop_mapping baseInds baseCtorMeta u startParams startLocals startNp _ _ _ _ _ h previous
 
-/-- m3-inductive §2.2 N1: a completed discovery run has distinct auxiliary mapping keys, preserves
+/-- A completed discovery run has distinct auxiliary mapping keys, preserves
 the primary formers and constructor-name prefix, aligns auxiliary formers with `mapping`, preserves
 parameter handles/locals/count, and preserves the block's safety/non-partiality flags on every
 appended auxiliary declaration. -/
@@ -7959,7 +7959,7 @@ private theorem nested_discovery_mapping_struct {s mid out : parse.Input}
       ⟨hnone, hok, rfl, rfl, rfl⟩ hreplace
   exact ⟨fun i0 hi0 => hres.2.2.2.2.2.1.trans (hu0 i0 hi0), hres, hpa, hlo, hnp⟩
 
-/-- m3-inductive §2.2 N1: a completed discovery run has distinct auxiliary mapping keys. -/
+/-- A completed discovery run has distinct auxiliary mapping keys. -/
 theorem nested_discovery_mapping_distinct {s mid out : parse.Input}
     {checks checks' : nbe.Store} {inds : Slice inductive.Ind} {ctors : Slice inductive.Ctor}
     {start nst : inductive.Nested}
@@ -11840,7 +11840,7 @@ private theorem checkOccurrencesLoopPhys (rows : U32 → Option env.Decl) :
 
 end PhysFramesOccurrences
 
-/-! ### §2.2 N5–N6 & S7: Public constructors, occurrences, restored checks, metadata, validation -/
+/-! ### N5–N6 & S7: Public constructors, occurrences, restored checks, metadata, validation -/
 
 /-- N5.1 `Nested.check_original_ctors`: checks the original submitted constructors under
 `Fields.Restored` (`PubCtorEv`), preserving `RepStoreCore` with the packed-storage frame, `ArenasExtend`, and `StorePhysOK`. -/
@@ -12725,7 +12725,7 @@ theorem builtins_validate_names {t t' : term.Terms} {ev : env.Environment} {ctx 
     | some p =>
       exact validate_someShape_names phys names envRows envNames keys context params h
 
-/-! ### §2.3 Fast-path routing (`may_have_nested`) -/
+/-! ### Fast-path routing (`may_have_nested`) -/
 
 /-- Block-head occurrence predicate matching `may_have_nested` (`inductive.rs:3675-3744`):
 a subterm reachable from `roots` mentions a name in `blockNames` as a `Const` head, a `Proj`
@@ -13931,7 +13931,7 @@ private theorem mayHave_pi_arity_loop (t : term.Terms) :
     have hn0 : n = 0 := by omega
     subst hn0; exact ⟨e, .zero⟩
 
-/-- §2.3 `inductive.may_have_nested` (`.Generated` route): pure read-only check. Returning `false`
+/-- `inductive.may_have_nested` (`.Generated` route): pure read-only check. Returning `false`
 guarantees that the first former and every constructor peel `np` leading `Pi`s and that no
 constructor body below those `np` binders contains a nested container hit mentioning the block
 (the exact premise needed for `ReplaceQueueAt ... [] syn.seeds syn.seeds []`). -/
@@ -13997,9 +13997,9 @@ theorem may_have_nested_sound {s : parse.Input} {rows : U32 → Option env.Decl}
 
 end MayHaveNested
 
-/-! ### The invariant between the stages of an accepted safe block check (`stateful-layer-m3-inductive.md` §2.4)
+/-! ### The invariant between the stages of an accepted safe block check
 
-Stated on the accepted path only: refusals go through the frames and `IndFailCore`. The witness of §2.1 stays
+Stated on the accepted path only: refusals go through the frames and `IndFailCore`. The witness stays
 outside the invariant; each stage lemma concludes its own clauses about the values it produces. -/
 
 /-- The former row `declare_checked_inductives` inserts for `i` (`inductive.rs:1436-1471`): `i.d` with the inductive
@@ -14017,7 +14017,7 @@ kind; its identity stays as lowered (`none`). -/
 def blockCtorRow (np : Usize) (c : inductive.Ctor) : env.Decl :=
   { c.d with kind := .Constructor c.induct np c.fields }
 
-/-- m3-inductive §2.4: after a stage of an accepted run on a safe block from `s`, the input `cur` has grown from `s`,
+/-- After a stage of an accepted run on a safe block from `s`, the input `cur` has grown from `s`,
 its rows are the ghost's rows with the fresh stage rows `ds` inserted (S0 freshness), every stage row is in range and
 closed (`DeclFacts`, the semantic handoff to the next stage), the failed-level core
 (physical part, forward rows, marks, caches) holds at those rows so that a refusing stage hands `IndFailCore` to the
@@ -14050,7 +14050,7 @@ structure BlockStageInv (s : parse.Input) (k : Model.K) (g : RepGhost) (ctr : Na
   progress : ContextProgress cur s
   unpoisoned : cur.transaction_failed = false
 
-/-- m3-inductive §2.4: the physical stage of a block started at `s₀`, in either storage representation. `cur`
+/-- The physical stage of a block started at `s₀`, in either storage representation. `cur`
 grew from `s₀`, keeps its packed storage, and carries the common core at the table with the stage rows `ds`
 inserted, where the caller's `rows` still denote. The marks, views, root and transaction are as the entry left them,
 and the lookups the checkers read stay total. -/
@@ -14071,7 +14071,7 @@ structure BlockStageCore (s₀ : parse.Input) (g : RepGhost) (rows : List Model.
   context : CachedContextOK cur
   checksPhys : StorePhysOK checks cur.t.scope cur.env.names
 
-/-- m3-inductive §2.4: a stage of an accepted safe block, in either storage representation: the physical stage
+/-- A stage of an accepted safe block, in either storage representation: the physical stage
 together with the semantic handoff of `BlockStageInv`. -/
 structure BlockStageNeutral (s₀ : parse.Input) (g : RepGhost) (rows : List Model.Row) (ds : List env.Decl)
     (cur : parse.Input) (checks : nbe.Store) : Prop extends BlockStageCore s₀ g rows ds cur checks where
@@ -14087,7 +14087,7 @@ structure BlockStageNeutral (s₀ : parse.Input) (g : RepGhost) (rows : List Mod
         Layered.Nbe.WorldExtends W (staticWorld cur.t cur.env cur.context kn))
   progress : ContextProgress cur s₀
 
-/-- m3-inductive §1.5–§1.6 and §2.4: the physical facts retained at a block stage outside a declaration save. -/
+/-- The physical facts retained at a block stage outside a declaration save. -/
 structure BlockStagePhys (s₀ : parse.Input) (k : Model.K) (g : RepGhost) (ctr : Nat)
     (ds : List env.Decl) (cur : parse.Input) (checks : nbe.Store) : Prop where
   unpoisoned : cur.transaction_failed = false
@@ -14185,7 +14185,7 @@ private theorem BlockStagePhys.of_terms_growth {s₀ s s' : parse.Input}
       (IndexExtends.refl _) (IndexExtends.refl _) (rowsKept_refl _), h.caches.constant⟩
   · exact h.context
 
-/-- m3-inductive §2.2 N1–N2 at the physical stage: a discovery step that grows the terms and interns only names that
+/-- N1–N2 at the physical stage: a discovery step that grows the terms and interns only names that
 are not fixed spellings keeps the physical stage, given the step's store core and packed frame. -/
 theorem BlockStageCore.of_input_names {s₀ s s' : parse.Input} {g : RepGhost} {rows : List Model.Row}
     {ds : List env.Decl} {checks : nbe.Store}
@@ -14227,7 +14227,7 @@ theorem BlockStageCore.of_input_names {s₀ s s' : parse.Input} {g : RepGhost} {
       checksPhys := ⟨h.checksPhys.termsIn.mono termsLe,
         store_names_grow_bound h.checksPhys.names pass.env.growth.1⟩ }
 
-/-- m3-inductive §2.2 at the physical stage: a step that changes only the terms keeps the physical stage, given the
+/-- At the physical stage: a step that changes only the terms keeps the physical stage, given the
 step's store core, packed frame and checker store. -/
 theorem BlockStageCore.of_terms_growth {s₀ s s' : parse.Input} {g : RepGhost} {rows : List Model.Row}
     {ds : List env.Decl} {checks checks' : nbe.Store}
@@ -14274,7 +14274,7 @@ private theorem insert_decl_cached {s s' : parse.Input} {rows : U32 → Option e
   obtain ⟨_, tracked, _⟩ := (CacheTrack.start cache route total table tables).insert_decl_arc arcCall
   exact tracked.cached
 
-/-- m3-inductive §2.2 at the physical stage: an accepted row insertion keeps the stage, with the row appended to the
+/-- At the physical stage: an accepted row insertion keeps the stage, with the row appended to the
 stage rows; its name was absent. -/
 private theorem BlockStageCore.insert_decl {s₀ s s' : parse.Input} {g : RepGhost} {rows : List Model.Row}
     {ds : List env.Decl} {checks : nbe.Store} {d : env.Decl}
@@ -14351,7 +14351,7 @@ private theorem rowsAfter_none_iff (r : U32 → Option env.Decl) (ds : List env.
     · subst hn; simp
     · simp [hn]
 
-/-- m3-inductive §1.5: the cached context used by a checker refers only to interned names. -/
+/-- The cached context used by a checker refers only to interned names. -/
 private theorem cached_context_names_in {s : parse.Input} {rows : U32 → Option env.Decl}
     (hc : CachedContextOK s) (hrows : EnvRows s.env rows) (hnt : NameTablesOK s.env)
     (hmap : NameMapTotal s.env) (hroute : SpellingRouteTotal s) :
@@ -14430,7 +14430,7 @@ private theorem nested_new_terms_only {s out : parse.Input} {checks checks' : nb
     cases Result.ok_injective h
     rfl
 
-/-- m3-inductive §2.2 N1.1: opening the block parameters preserves the physical stage on either verdict. -/
+/-- Opening the block parameters preserves the physical stage on either verdict. -/
 theorem nested_new_stage_phys {s₀ s s' : parse.Input} {k : Model.K} {g : RepGhost} {ctr : Nat}
     {ds : List env.Decl} {checks checks' : nbe.Store}
     {inds : Slice inductive.Ind} {ctors : Slice inductive.Ctor}
@@ -14448,7 +14448,7 @@ theorem nested_new_stage_phys {s₀ s s' : parse.Input} {k : Model.K} {g : RepGh
   have phys := hstage.phys.of_core_frame core frame
   exact ⟨grow, hstage.of_terms_growth phys (nested_new_terms_only hcall) grow store, nested⟩
 
-/-- m3-inductive §2.2 N1.1 at the physical stage: opening the block parameters keeps the physical stage on either
+/-- N1.1 at the physical stage: opening the block parameters keeps the physical stage on either
 verdict. -/
 theorem nested_new_stage_core {s₀ s s' : parse.Input} {g : RepGhost} {rows : List Model.Row}
     {ds : List env.Decl} {checks checks' : nbe.Store}
@@ -14467,7 +14467,7 @@ theorem nested_new_stage_core {s₀ s s' : parse.Input} {g : RepGhost} {rows : L
 
 end
 
-/-- m3-inductive §2.2 N1.3: constructor discovery preserves the physical stage on either verdict. -/
+/-- Constructor discovery preserves the physical stage on either verdict. -/
 theorem nested_replace_ctors_stage_phys {s₀ s s' : parse.Input} {k : Model.K} {g : RepGhost}
     {ctr : Nat} {ds : List env.Decl} {checks : nbe.Store} {nst nst' : inductive.Nested}
     {r : core.result.Result Unit (error_ast.Error error.Diagnostic)}
@@ -14479,7 +14479,7 @@ theorem nested_replace_ctors_stage_phys {s₀ s s' : parse.Input} {k : Model.K} 
   obtain ⟨pass, _⟩ := replaceCtorsNames hcall hnst.noLocalNames hstage.phys.keys.tables hstage.phys.compactNone
   exact ⟨grow, hstage.of_input_names phys pass grow, nested⟩
 
-/-- m3-inductive §2.2 N1.3 at the physical stage: constructor discovery keeps the physical stage on either
+/-- N1.3 at the physical stage: constructor discovery keeps the physical stage on either
 verdict. -/
 theorem nested_replace_ctors_stage_core {s₀ s s' : parse.Input} {g : RepGhost} {rows : List Model.Row}
     {ds : List env.Decl} {checks : nbe.Store} {nst nst' : inductive.Nested}
@@ -14491,7 +14491,7 @@ theorem nested_replace_ctors_stage_core {s₀ s s' : parse.Input} {g : RepGhost}
   obtain ⟨pass, _⟩ := replaceCtorsNames hcall hnst.noLocalNames hstage.store.keys.tables hstage.store.compactNone
   exact ⟨grow, hstage.of_input_names core frame pass grow, nested⟩
 
-/-- m3-inductive §1.8, §2.4: the marks of a session input carry to a later state that grew its arenas, kept the block
+/-- The marks of a session input carry to a later state that grew its arenas, kept the block
 frame and the marks' constants, and reads the marks. -/
 theorem RepMarks.of_block_frame {s s' : parse.Input} {k : Model.K} {g : RepGhost} {ctr : Nat}
     (marks : RepMarks s k g ctr) (grow : ArenasExtend s s') (frame : BlockFrame s s') (kept : BlockMarksKept s s')
@@ -14520,14 +14520,14 @@ theorem RepMarks.of_block_frame {s s' : parse.Input} {k : Model.K} {g : RepGhost
       model := ⟨marks.model.lenEq, marks.model.markBounds, marks.model.markDesc, marks.model.markRows,
         marks.model.markChecked⟩ }
 
-/-- m3-inductive §2.4: the marks of a session entry, carried to a physical stage. -/
+/-- The marks of a session entry, carried to a physical stage. -/
 theorem BlockStageCore.repMarks {s₀ cur : parse.Input} {k : Model.K} {g : RepGhost} {ctr : Nat}
     {rows : List Model.Row} {ds : List env.Decl} {checks : nbe.Store}
     (h : BlockStageCore s₀ g rows ds cur checks) (marks : RepMarks s₀ k g ctr) (rows' : U32 → Option env.Decl) :
     RepMarks cur k { g with rows := rows' } ctr :=
   marks.of_block_frame h.arenas h.frame h.kept h.marks rows'
 
-/-- m3-inductive §2.4: in the session specialization a physical stage gives the failed core a refusing stage hands to
+/-- In the session specialization a physical stage gives the failed core a refusing stage hands to
 the frames. -/
 theorem BlockStageCore.failCore {s₀ cur : parse.Input} {k : Model.K} {g : RepGhost} {ctr : Nat}
     {ds : List env.Decl} {checks : nbe.Store}
@@ -14536,7 +14536,7 @@ theorem BlockStageCore.failCore {s₀ cur : parse.Input} {k : Model.K} {g : RepG
   ⟨h.unpoisoned, h.arenas, rowsAfter g.rows ds, phys.of_core_frame h.store h.packed, h.forward,
     h.repMarks marks _, h.caches⟩
 
-/-- m3-inductive §1.8: a physical stage gives the neutral failed core every refusing step hands on. -/
+/-- A physical stage gives the neutral failed core every refusing step hands on. -/
 theorem BlockStageCore.neutralFailCore {s₀ cur : parse.Input} {g : RepGhost} {rows : List Model.Row}
     {ds : List env.Decl} {checks : nbe.Store} (h : BlockStageCore s₀ g rows ds cur checks) :
     NeutralFailCore s₀ cur g rows :=
@@ -14549,19 +14549,19 @@ theorem BlockStageNeutral.toPhys {s₀ cur : parse.Input} {k : Model.K} {g : Rep
   ⟨h.unpoisoned, h.arenas, phys.of_core_frame h.store h.packed, h.forward, h.repMarks marks _, h.caches, h.context,
     h.checksPhys⟩
 
-/-- m3-inductive §1.6 at a stage: the stage invariant gives the failed core every refusing stage hands to the
+/-- At a stage: the stage invariant gives the failed core every refusing stage hands to the
 frames. -/
 theorem BlockStageNeutral.failCore {s cur : parse.Input} {k : Model.K} {g : RepGhost} {ctr : Nat}
     {ds : List env.Decl} {checks : nbe.Store} (h : BlockStageNeutral s g (Model.allRows k.entries) ds cur checks)
     (phys : RepPhysFailed s g.rows) (marks : RepMarks s k g ctr) : IndFailCore s k g ctr cur :=
   h.toBlockStageCore.failCore phys marks
 
-/-- m3-inductive §2.4 with §1.5: inside `with_saved_decls` (N3), entered at `s₁` from a stage of the block started at
+/-- Inside `with_saved_decls` (N3), entered at `s₁` from a stage of the block started at
 `s₀`, the stage invariant of the expanded block's rows with the save held in the mode the declaration-map borrow chose
 (the during-save physical core carries `SavedDeclsMode`; `EnvJournaledDuringSave`), with the same semantic handoff as
 `BlockStageInv`; the physical core is the during-save one, since `Unleased` does not hold while the save is held. The
 cached context stays well formed; its progress from the block's entry and `transaction_failed` are left out
-deliberately: `guarded` sets the flag and a row inserted at a spelling may refresh the context inside the save (§1.5). -/
+deliberately: `guarded` sets the flag and a row inserted at a spelling may refresh the context inside the save. -/
 structure BlockStageInvDuringSave (s₀ s : parse.Input) (saved : env.SavedDecls) (k : Model.K) (g : RepGhost)
     (ctr : Nat) (s₁ : parse.Input) (ds : List env.Decl) (cur : parse.Input) (checks : nbe.Store) : Prop where
   arenas₀ : ArenasExtend s₀ cur
@@ -14585,14 +14585,14 @@ structure BlockStageInvDuringSave (s₀ s : parse.Input) (saved : env.SavedDecls
         Layered.Nbe.WorldExtends W (staticWorld cur.t cur.env cur.context kn))
   context : CachedContextOK cur
 
-/-- m3-inductive §1.5 at an N3 stage: the during-save invariant gives the during-save failed core. -/
+/-- At an N3 stage: the during-save invariant gives the during-save failed core. -/
 theorem BlockStageInvDuringSave.failCore {s₀ s s₁ cur : parse.Input} {saved : env.SavedDecls} {k : Model.K}
     {g : RepGhost} {ctr : Nat} {ds : List env.Decl} {checks : nbe.Store}
     (h : BlockStageInvDuringSave s₀ s saved k g ctr s₁ ds cur checks) :
     IndFailCoreDuringSave s₀ s saved k g s₁ cur :=
   ⟨h.arenas₀, h.arenas₁, h.outer, rowsAfter g.rows ds, h.phys, h.rowsForward, h.journal, h.caches⟩
 
-/-- m3-inductive §1.5, §2.4: the physical stage inside `with_saved_decls`, in either storage representation. The
+/-- The physical stage inside `with_saved_decls`, in either storage representation. The
 save was entered at `s₁` from the stage input `s` of the block started at `s₀`, with the token `saved`. The core is
 the one of the saved lease mode on the actual environment at the temporary table `rowsMid`, which the callback's
 auxiliary declarations change; the caller's rows are recovered from the stage before the save when the save ends.
@@ -14618,7 +14618,7 @@ structure BlockStageCoreDuringSave (s₀ s : parse.Input) (saved : env.SavedDecl
   contextNames : ContextNamesIn cur.context cur.env.names
   checksPhys : StorePhysOK checks cur.t.scope cur.env.names
 
-/-- m3-inductive §1.5, §2.4: a stage of the expanded block inside the save, in either storage representation: the
+/-- A stage of the expanded block inside the save, in either storage representation: the
 physical stage at the table with the stage rows `ds` inserted, together with the semantic handoff of
 `BlockStageInvDuringSave`. -/
 structure BlockStageNeutralDuringSave (s₀ s : parse.Input) (saved : env.SavedDecls) (g : RepGhost)
@@ -14740,7 +14740,7 @@ private theorem BlockStagePhys.open_save {s₀ s : parse.Input} {k : Model.K}
   · exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
   · simpa only [entry, hn] using h.store
 
-/-- m3-inductive §1.5, §1.8: saving the declarations keeps the packed storage; only the declaration map's journal and
+/-- Saving the declarations keeps the packed storage; only the declaration map's journal and
 lease bookkeeping change. -/
 private theorem BlockPackedFrame.of_save_decls {s : parse.Input} {ev : env.Environment} {reply : DeclMapReply}
     {saved : env.SavedDecls} (wf : TermStoreWF s.t.scope) (hreply : ArcReplyOK s.env.decls reply)
@@ -14754,7 +14754,7 @@ private theorem BlockPackedFrame.of_save_decls {s : parse.Input} {ev : env.Envir
   have hd : ev.decls.flat = s.env.decls.flat := by rw [heq]; rfl
   exact (BlockPackedFrame.of_decl_table (inp' := { s with env := ev, transaction_failed := true }) wf rfl hn hk hm hi hd).2
 
-/-- m3-inductive §1.5, §1.8: saving the declarations over the ordinary common core gives the core in the saved mode of
+/-- Saving the declarations over the ordinary common core gives the core in the saved mode of
 the pre-save input at the same rows, and the during-save declaration journal. -/
 private theorem RepStoreCore.open_save {s : parse.Input} {g : RepGhost} {rows : U32 → Option env.Decl}
     {reply : DeclMapReply} {saved : env.SavedDecls} {ev : env.Environment}
@@ -14804,7 +14804,7 @@ private theorem RepStoreCore.open_save {s : parse.Input} {g : RepGhost} {rows : 
   refine ⟨⟨rfl, mode, rfl, hn, hk, ?_⟩, ⟨reads, lease⟩, journal⟩
   exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
-/-- m3-inductive §1.5: opening the save at a physical stage gives the physical stage inside the save, entered at the
+/-- Opening the save at a physical stage gives the physical stage inside the save, entered at the
 save's entry, at the stage's own rows; the cached context and the checker store carry over. -/
 theorem BlockStageCore.open_save {s₀ s : parse.Input} {g : RepGhost} {rows : List Model.Row}
     {ds : List env.Decl} {checks : nbe.Store}
@@ -14877,7 +14877,7 @@ theorem BlockStageCore.open_save {s₀ s : parse.Input} {g : RepGhost} {rows : L
           cached_context_names_in h.context hp.envRows hp.keys.tables total h.spellingRoute
         checksPhys := by simpa only [entry, hn] using h.checksPhys }
 
-/-- m3-inductive §1.5: opening the save at a stage gives the stage inside the save, entered at the save's entry, at
+/-- Opening the save at a stage gives the stage inside the save, entered at the save's entry, at
 the stage's own rows; the cached context and the checker store carry over. -/
 private theorem BlockStageNeutral.open_save {s₀ s : parse.Input} {g : RepGhost} {rows : List Model.Row}
     {ds : List env.Decl} {checks : nbe.Store}
@@ -14999,7 +14999,7 @@ theorem discard_decls_name_arenas {ev ev' : env.Environment} {saved : env.SavedD
     cases Result.ok_injective h
     exact ⟨rfl, rfl⟩
 
-/-- m3-inductive §1.4 and §2.4: `stage_store` over a store that is a `StoreInv` at a world `W` which the target
+/-- `stage_store` over a store that is a `StoreInv` at a world `W` which the target
 world extends whenever the store's generation is kept, gives a `StoreInv` at the target world, keeping the ghost and
 local context at a kept generation and starting from `Ghost.init` at a new one. -/
 theorem storeInv_stage_store {W' : Layered.Nbe.World} {ev : env.Environment} {ctx : synthetic.Context}
@@ -15026,7 +15026,7 @@ theorem storeInv_stage_store {W' : Layered.Nbe.World} {ev : env.Environment} {ct
       obtain ⟨hinv, hzero⟩ := stage_store_inv_reset hg hne hsel native nativeOld
       exact ⟨W, G, _, hs, hinv, .inr ⟨rfl, hzero⟩⟩
 
-/-- m3-inductive §2.4: the handoff of the stage invariant's checker store to the next stage's `stage_store`, at the
+/-- The handoff of the stage invariant's checker store to the next stage's `stage_store`, at the
 static world of the current input. -/
 theorem BlockStageNeutral.stage_store_inv {s cur inp : parse.Input} {k : Model.K} {g : RepGhost}
     {ds : List env.Decl} {checks st' rest : nbe.Store} {kn : nbe.Known}
@@ -15044,7 +15044,7 @@ theorem BlockStageNeutral.stage_store_inv {s cur inp : parse.Input} {k : Model.K
   obtain ⟨W, G, hs, hX⟩ := h.storeInv
   exact storeInv_stage_store ⟨W, G, hs, fun kept => hX kept kn hkn⟩ hsel native nativeOld
 
-/-- m3-inductive §2.4 with §1.5: the same handoff inside `with_saved_decls`. -/
+/-- The same handoff inside `with_saved_decls`. -/
 theorem BlockStageInvDuringSave.stage_store_inv {s₀ s s₁ cur inp : parse.Input} {saved : env.SavedDecls}
     {k : Model.K} {g : RepGhost} {ctr : Nat} {ds : List env.Decl} {checks st' rest : nbe.Store} {kn : nbe.Known}
     (h : BlockStageInvDuringSave s₀ s saved k g ctr s₁ ds cur checks)
@@ -15061,7 +15061,7 @@ theorem BlockStageInvDuringSave.stage_store_inv {s₀ s s₁ cur inp : parse.Inp
   obtain ⟨W, G, hs, hX⟩ := h.storeInv
   exact storeInv_stage_store ⟨W, G, hs, fun kept => hX kept kn hkn⟩ hsel native nativeOld
 
-/-- m3-inductive §2.2 N4 and §2.4: rewinding the template terms restores the physical stage. -/
+/-- Rewinding the template terms restores the physical stage. -/
 theorem check_zero_rank_restores_stage_phys {s₀ s s' : parse.Input} {k : Model.K} {g : RepGhost}
     {ctr : Nat} {ds : List env.Decl} {checks : nbe.Store} {nst : inductive.Nested} {res : U32}
     {r : core.result.Result Unit (error_ast.Error error.Diagnostic)}
@@ -15081,7 +15081,7 @@ theorem check_zero_rank_restores_stage_phys {s₀ s s' : parse.Input} {k : Model
     exact ⟨hstage.store.termsIn.mono len, hstage.store.names⟩
   exact ⟨shape, grow, back, hstage.of_terms_growth phys shape grow store⟩
 
-/-- m3-inductive §2.2 N4 at the physical stage: rewinding the template terms restores the physical stage. -/
+/-- N4 at the physical stage: rewinding the template terms restores the physical stage. -/
 theorem check_zero_rank_restores_stage_core {s₀ s s' : parse.Input} {g : RepGhost} {rows : List Model.Row}
     {ds : List env.Decl} {checks : nbe.Store} {nst : inductive.Nested} {res : U32}
     {r : core.result.Result Unit (error_ast.Error error.Diagnostic)}
@@ -15100,7 +15100,7 @@ theorem check_zero_rank_restores_stage_core {s₀ s s' : parse.Input} {g : RepGh
   exact ⟨shape, grow, back, hstage.of_terms_growth core frame shape grow store⟩
 
 
-/-- m3-inductive §2.4, N4: `check_zero_rank` takes a checkpoint, runs the template groups in the name-blind window
+/-- `check_zero_rank` takes a checkpoint, runs the template groups in the name-blind window
 and rewinds the term store to the checkpoint on `Ok` and on `Err`: only the term store differs, its arenas are those
 of the input in both directions, and the stage invariant of the input holds again (its physical baseline is the
 stage's row map at N4 entry; the checker store's holder is restored against the rewound terms). The nested state's
@@ -15169,7 +15169,7 @@ theorem check_zero_rank_restores_stage {s cur cur' : parse.Input} {g : RepGhost}
   rw [staticWorld_of_cells arenas old.store.terms.store new.store.terms.store levelCells]
   exact worldExtends kept kn known
 
-/-! ### Flat/nested generation and the body-level `save_decls` chain (§§2.4–2.6) -/
+/-! ### Flat/nested generation and the body-level `save_decls` chain -/
 
 private theorem declareInductivesLoopCore {s₀ : parse.Input} {g : RepGhost} {rows : List Model.Row}
     (inds : Slice inductive.Ind) (recursive : Bool) (result : U32) (names : alloc.vec.Vec U32) :
@@ -15491,7 +15491,7 @@ theorem install_rules_lookup {inp out : parse.Input} {checks checks' : nbe.Store
   cases Result.ok_injective h
   exact install_rules_lookup_loop _ _ _ _ _ _ table present (rest.symm ▸ notWritten) call
 
-/-- m3-inductive §2.2 N2: the count update and recursor-name allocation preserve the physical
+/-- The count update and recursor-name allocation preserve the physical
 stage. A successful allocation yields the name bounds and freshness of the public restoration names. -/
 theorem nested_recursor_names_stage_phys {s₀ s s' : parse.Input} {k : Model.K} {g : RepGhost}
     {ctr : Nat} {ds : List env.Decl} {checks : nbe.Store} {nst nst' : inductive.Nested}
@@ -15544,7 +15544,7 @@ theorem nested_recursor_names_stage_phys {s₀ s s' : parse.Input} {k : Model.K}
   rw [← key, (mapFacts p mem).2.2] at present
   cases present
 
-/-- m3-inductive §2.2 N2 at the physical stage: the count update and recursor-name allocation keep the physical
+/-- N2 at the physical stage: the count update and recursor-name allocation keep the physical
 stage. A successful allocation yields the name bounds of the auxiliary names and the freshness of the public
 restoration names against the caller's rows. -/
 theorem nested_recursor_names_stage_core {s₀ s s' : parse.Input} {g : RepGhost} {rows : List Model.Row}
@@ -15758,7 +15758,7 @@ private theorem BlockStagePhys.restore_saved {s₀ s entry mid out : parse.Input
     exact ⟨n, raw, present, denotes.mono extend⟩
   · rwa [outTerms, outEnv, names]
 
-/-- m3-inductive §1.5: on a successful callback, restoring the declaration snapshot returns the row map of the stage
+/-- On a successful callback, restoring the declaration snapshot returns the row map of the stage
 before the save, whatever table the callback left, and the following refresh rebuilds the cached context: the physical
 stage holds again at the caller's rows. -/
 theorem BlockStageCore.restore_saved {s₀ s entry mid out : parse.Input} {g : RepGhost}
@@ -16723,7 +16723,7 @@ theorem generate_inner_verdicts_from_phys {inp out : parse.Input} {checks checks
       (rule.trans h4)
 
 
-/-- m3-inductive §1.5, §1.8: discarding the save after a refusing callback commits the inner journal and restores
+/-- Discarding the save after a refusing callback commits the inner journal and restores
 the outer failure flag. The table at the returned input is the callback's temporary one, which still holds every row
 of the stage at its handle, so the caller's rows denote there. -/
 theorem discard_decls_neutral {s₀ s s₁ s₂ : parse.Input} {saved : env.SavedDecls} {g : RepGhost}
@@ -17823,9 +17823,9 @@ theorem check_block_eq_deviceReply
   unfold checkBlockReply inductive.check_block
   simp only [check_block_with_store_eq_deviceReply]
 
-/-! ### §3 Top of the 11-function `save_decls` body-level chain (`add_typed` → `declare_inner` → `declare`)
+/-! ### Top of the 11-function `save_decls` body-level chain (`add_typed` → `declare_inner` → `declare`)
 
-Single body-level formulation of the entire `save_decls` chain (`host-interface.md:225`):
+Single body-level formulation of the entire `save_decls` chain:
 1. `saveDeclsReply` (`env.Environment.save_decls`)
 2. `withSavedDeclsGenAuxReply` (`parse.Input.with_saved_decls0Tuple...`)
 3. `generateNestedReply` (`inductive.generate_nested`)
@@ -17997,7 +17997,7 @@ theorem inductive_add_typed_eq_deviceReply
   unfold addTypedReply inductive.add_typed
   simp only [add_typed_loop0_eq_deviceReply]
 
-/-! ### Clauses of the accepted block stages (m3-inductive §2.2, §2.4–2.5) -/
+/-! ### Clauses of the accepted block stages -/
 
 section
 
@@ -18106,7 +18106,7 @@ def blockFormerRows (first : inductive.Ind) (inds : Slice inductive.Ind)
 def blockCtorRows (first : inductive.Ind) (ctors : Slice inductive.Ctor) : List env.Decl :=
   ctors.val.map (blockCtorRow first.params)
 
-/-- The host assumptions of §2.5, indexed by the final row list and the spells from S0. -/
+/-- The host assumptions, indexed by the final row list and the spells from S0. -/
 private def BlockAtHosts (k : Model.K) (b : BlockDecl) (sp : List Model.Name) (rs : List Model.Row)
     (Evidence : Pred → Renaming → Prop) : Prop :=
   let C := cone sp k.entries (.inductive b.params b.types) rs
@@ -19413,14 +19413,14 @@ private def BlockFlatCtorInputs (cur : parse.Input) {b : BlockDecl} {reg : Regis
       DenotesSig cur raw.d (b.types[j]).ctors[c].sig ∧
       raw.fields.val = (b.types[j]).ctors[c].fields ∧ raw.params.val = b.params
 
-/-- m3-inductive §2.1: the types of the safe formers and constructors of `rows` mention only safe rows of `rows`, the
+/-- The types of the safe formers and constructors of `rows` mention only safe rows of `rows`, the
 model form of `SafeBlockRefs`. -/
 def SafeRowRefs (rows : List Row) : Prop :=
   ∀ r ∈ rows, r.unsafeFlag = false → (r.kind.isFormer = true ∨ ∃ ind np nf, r.kind = .ctor ind np nf) →
     ∀ e, OpenTerm.toClosedDExpr r.type.toOpen = some e → ∀ n ∈ Leap.SessionTheory.DExpr.allNames e,
       ∃ r' ∈ rows, r'.name = n ∧ r'.unsafeFlag = false ∧ r'.partialFlag = false
 
-/-- m3-inductive §1.8: what the checked block reads, in either storage representation and any view state. `rows` is the
+/-- What the checked block reads, in either storage representation and any view state. `rows` is the
 list of model rows the caller tracks (`Model.allRows k.entries` under `Rep`, `k.effectiveRows` under `RepM`). -/
 structure BlockInputNeutral (s : parse.Input) (k : Model.K) (g : RepGhost) (rows : List Model.Row) : Prop where
   store : RepStoreCore s g.rows
@@ -21355,7 +21355,7 @@ private def BlockPrimaryLayoutFields {b : BlockDecl} {reg : Registry}
     roots.former (Fin.castAdd reg.length j) = (b.types[j.val]'j.isLt).sig.type.toOpen ∧
     (b.types[j.val]'j.isLt).sig.type.toOpen.ClosedAt 0
 
-/-- m3-inductive §2.2 S2. The checker returns its parameter handles and its actual locals
+/-- Stage S2: the checker returns its parameter handles and its actual locals
 for S4, together with the generation selected by `stage_store`. The telescope readings use
 the locals of this check, in the predecessor world. Normalize the extracted context reads
 in the checker stages with `blockStage_context`. -/
@@ -21633,7 +21633,7 @@ private theorem env_insert_decls_journaled {ev ev' : env.Environment} {d : env.D
       cases Result.ok_injective hi
       exact kept
 
-/-- m3-inductive §2.2 inside the save: an accepted row insertion keeps the during-save stage, with
+/-- Inside the save: an accepted row insertion keeps the during-save stage, with
 the row appended to the stage rows; its name was absent. -/
 private theorem BlockStageCoreDuringSave.insert_decl {s₀ s s₁ cur cur' : parse.Input}
     {saved : env.SavedDecls} {g : RepGhost} {ds : List env.Decl} {checks : nbe.Store}
@@ -21787,7 +21787,7 @@ private theorem BlockStageCoreAt.reads {mode : BlockStageMode} {s₀ s : parse.I
   | outer => exact ⟨h.store.envRows, h.store.keys.tables, h.nameMapTotal, h.spellingRoute⟩
   | saved => exact ⟨h.store.reads.envRows, h.store.reads.keys.tables, h.nameMapTotal, h.spellingRoute⟩
 
-/-- m3-inductive §2.2 at the physical stage, in either storage representation: an accepted row insertion keeps the
+/-- At the physical stage, in either storage representation: an accepted row insertion keeps the
 stage, with the row appended to the stage rows; its name was absent. -/
 private theorem BlockStageCoreAt.insert_decl {mode : BlockStageMode} {s₀ s s' : parse.Input} {g : RepGhost}
     {rows : List Model.Row} {ds : List env.Decl} {checks : nbe.Store} {d : env.Decl}
@@ -21956,7 +21956,7 @@ private theorem BlockStageCoreAt.declare_checked_inductives {mode : BlockStageMo
         (by simpa [sliceRest] using hwf.1) hnames hres (by simpa [sliceRest, alloc.vec.Vec.deref] using hidx)
       simpa [sliceRest, blockFormerRows, alloc.vec.Vec.deref] using loop
 
-/-- m3-inductive §2.4 on an accepted safe block, in either storage representation: an insertion of the rows `new`
+/-- On an accepted safe block, in either storage representation: an insertion of the rows `new`
 that keeps the physical stage keeps the stage, given the inserted rows' range, closedness and live invariant. The
 checker store keeps its world: when the insertion refreshed the context, its tagged generation is no longer current. -/
 private theorem BlockStageAt.append_rows {mode : BlockStageMode} {s₀ s s' : parse.Input} {g : RepGhost}
@@ -22468,7 +22468,7 @@ private theorem block_insert_retained {mode : BlockStageMode} {s cur cur' : pars
       rw [← eq] at lt
       omega
 
-/-- m3-inductive §2.2 S3. Only the former rows are installed. S4 consumes the recursive scan
+/-- Stage S3: only the former rows are installed. S4 consumes the recursive scan
 and closes the ordinary-exit part of the nonrecursive clause. The checker store keeps its tag
 from S2. A spelling insertion advances the generation past that tag, and an insertion at the
 same generation transports the store with `StoreInv.env_grow`. Successful insertion proves
@@ -36909,7 +36909,7 @@ private theorem instPis_sound
 
 
 
-/-! ### Row 7 Module 2: Decode bridges, IH scope, K0/cone worlds, gadgets, and level bounds -/
+/-! ### Decode bridges, IH scope, K0/cone worlds, gadgets, and level bounds -/
 
 private theorem openTerm_toGen_apps (t : OpenTerm) (xs : List OpenTerm) :
     OpenTerm.toGen (t.apps xs) = (OpenTerm.toGen t).apps (xs.map OpenTerm.toGen) :=
@@ -44632,10 +44632,10 @@ private theorem denotesTerm_closed_of_raw {s : parse.Input} {e : U32} {t : Model
     | bound h | free h | sort h | const h | app h _ _ | lam h _ _ | pi h _ _ | letE h _ _ _ | natLit h | strLit h =>
       rw [hc] at h; cases h
 
-/-- m3-inductive §2.2 S6. The generator starts with with_safety, which opens a fresh local context.
-The side checks install the generated package, and install_rules resets the checking store. The accepted
+/-- Stage S6: the generator starts with `with_safety`, which opens a fresh local context.
+The side checks install the generated package, and `install_rules` resets the checking store. The accepted
 `check_computation_rules` gives the safe-row references of the generated recursors' types and rule right-hand
-sides (§2.9). -/
+sides. -/
 private theorem block_stage_generate {mode : BlockStageMode} {Q : Prop} {s cur declared checked out : parse.Input}
     {k : Model.K} {g : RepGhost} {rows : List Model.Row}
     {checks store spare checkedStore outStore : nbe.Store} {ck ck' : check.Checker}
@@ -46935,7 +46935,7 @@ private theorem block_stage_group_order {s cur : parse.Input} {k : Model.K} {g :
     block_group_order_mentions hmid hreg hroots hprivLevels hordNd hgroupOrdEq hposAt
       (block_group_map_of_aux hreg hmappingNodup hgm hgrpSpec) hctorSpec⟩
 
-/-- m3-inductive §2.2 N2. Check the static group partition and reserve, in registry order,
+/-- Stage N2: check the static group partition and reserve, in registry order,
 both the recursor names used inside the save and the public restoration names.
 `Nested.recursor_names` checks each public name with `Environment.taken` (inductive.rs:2790).
 `taken` tests both the declaration map and existing recursor reservations (env.rs:754). -/
@@ -47877,7 +47877,7 @@ private theorem installedPackageT_refs_closed {C : Model.Name → Prop}
       · exact hriC.1
       · exact hriC.2 n hrhs
 
-/-- §2.9 item 5 (model-level generation, restoration, and installation footprint): every name referenced
+/-- Model-level generation, restoration, and installation footprint: every name referenced
 by an installed recursor row of `GenerateViewsT` + `RestoreViewsT` + `toMemberT?` + `InstalledPackageT`
 satisfies `C`; stated for any registry, and the nested route applies it. -/
 private theorem restore_package_refs_closed {C : Model.Name → Prop}
@@ -47928,7 +47928,7 @@ private def BlockEntryLevelAt (P : Pred) (ν : Renaming) (ps : List Model.Name)
       ULevel.Denotes ps (ULevel.ofRaw (reg[a].key.rawLevels[i.val]'(by rw [h]; exact i.isLt))) (us i)) →
     (P.E.get η).block.level{us} = fe.level
 
-/-- m3-inductive §2.4: levels and ordinary constants in every registry key are scoped to the
+/-- Levels and ordinary constants in every registry key are scoped to the
 block's universe parameters, primary formers, and logical predecessor rows. -/
 private def BlockRegistryChecked (k : Model.K) (b : BlockDecl) (ps : List Model.Name) (reg : Registry) : Prop :=
   (∀ a : Fin reg.length, ∀ l ∈ reg[a].key.rawLevels, (ULevel.ofRaw l).ParamsIn ps) ∧
@@ -47937,7 +47937,7 @@ private def BlockRegistryChecked (k : Model.K) (b : BlockDecl) (ps : List Model.
   (∀ a : Fin reg.length, ∀ d ∈ reg[a].key.abstractedParams, ∀ nm ∈ DExpr.constNames d,
     nm ∈ b.types.map (·.sig.name) ∨ ∃ r ∈ logical k.entries, r.name = nm)
 
-/-- m3-inductive §2.4: every name in a registry key's abstracted parameters, projection owners included, is a
+/-- Every name in a registry key's abstracted parameters, projection owners included, is a
 primary former or a row of `logical k.entries`. -/
 private def BlockRegistryNames (k : Model.K) (b : BlockDecl) (reg : Registry) : Prop :=
   ∀ a : Fin reg.length, ∀ d ∈ reg[a].key.abstractedParams, ∀ nm ∈ DExpr.allNames d,
@@ -48169,7 +48169,7 @@ private theorem n6_installed_package {out : parse.Input} {b : BlockDecl} {front 
     have h := lev.2 (m.rules[i]'h₁) (List.getElem_mem h₁)
     exact ⟨rfl, rfl, openTermH_lvlMapEq_refl _, h.1, h.2⟩
 
-/-- m3-inductive §2.2 N6. The restored checks can refuse. On success the installed rows denote
+/-- Stage N6: the restored checks can refuse. On success the installed rows denote
 the restored package, with the universe and parameter restrictions of InstalledPackageT. -/
 private theorem block_stage_install_restored {s cur declared restoredChecked rulesChecked out : parse.Input}
     {g : RepGhost} {rows : List Model.Row} {checks rStore cStore outStore : nbe.Store}
@@ -48589,9 +48589,9 @@ private theorem block_stage_install_restored {s cur declared restoredChecked rul
 
 end BlockStages
 
-/-! ### Front, routing and finish of an accepted safe block, and the witness assembly (m3-inductive §2.1–2.3, §2.5)
+/-! ### Front, routing and finish of an accepted safe block, and the witness assembly
 
-S0, S1 and S7 of §2.2 and the composition of the stages into the accepting conclusions of the check-block run. -/
+S0, S1 and S7 and the composition of the stages into the accepting conclusions of the check-block run. -/
 
 section BlockAssembly
 
@@ -48618,7 +48618,7 @@ def blockFinalFormerRows (inds : List inductive.Ind) (recursive reflexive : Bool
     (idx : List U32) : List env.Decl :=
   (inds.zip idx).map fun (i, index) => blockFinalFormerRow i recursive reflexive nested result index
 
-/-- m3-inductive §2.2 S0: what the front checks of an accepted block hand to the routes, at the input `cur`
+/-- What the front checks of an accepted block hand to the routes, at the input `cur`
 after `reserved_recursor_names`, with the package store `checks` taken from the represented input `s₁`. The physical
 stage and the inputs at the block's shared `unsafe_` flag hold on either block; the stage
 invariant `BlockStageNeutral` only on a safe block. -/
@@ -48626,7 +48626,7 @@ structure BlockFrontOut (s₁ : parse.Input) (k : Model.K) (g : RepGhost) (rows 
     (inds : alloc.vec.Vec inductive.Ind) (ctors : alloc.vec.Vec inductive.Ctor) (header : inductive.BlockHeader)
     (b : BlockDecl) (first : inductive.Ind) (ps : List Model.Name) (recnames : alloc.vec.Vec U32) (used : NameSet)
     (cur : parse.Input) (checks : nbe.Store) : Prop where
-  /-- §2.4 at the empty stage, anchored at the represented input. -/
+  /-- At the empty stage, anchored at the represented input. -/
   stage : BlockStageCore s₁ g rows List.nil cur checks
   safe : blockSafeB b = true → BlockStageNeutral s₁ g rows List.nil cur checks
   /-- Only the fields `BlockInputFrame` names have changed since `s₁`. -/
@@ -48792,7 +48792,7 @@ theorem check_block_with_store_reply_accepted {reply : env.Environment → DeclM
             have hn := check_block_with_store_loop_mem _ _ _ extend n
             simpa only [sliceRest, List.drop_zero, alloc.vec.Vec.val, List.mem_map] using hn
 
-/-- m3-inductive §2.2 S0: the recorded input of the package-store split is the block's entry stage, with no rows
+/-- The recorded input of the package-store split is the block's entry stage, with no rows
 declared yet. -/
 theorem BlockStageCore.of_split {s taken : parse.Input} {k : Model.K} {g : RepGhost} {rows : List Model.Row}
     {rowsFn : U32 → Option env.Decl} {checks : nbe.Store}
@@ -48824,7 +48824,7 @@ theorem BlockStageCore.of_split {s taken : parse.Input} {k : Model.K} {g : RepGh
       context := CachedContextOK.congr hin.caches.cached sameEnv (by rw [shape]) (by rw [shape]) sameViews
       checksPhys := hsplit.store }
 
-/-- m3-inductive §2.2 S0: the literal check flips only the string-package flag, so it keeps the stage on both
+/-- The literal check flips only the string-package flag, so it keeps the stage on both
 verdicts. -/
 theorem BlockStageCore.check_block_literals {s₀ s s' : parse.Input} {g : RepGhost} {rows : List Model.Row}
     {ds : List env.Decl} {checks : nbe.Store} {inds : Slice inductive.Ind} {ctors : Slice inductive.Ctor}
@@ -48886,7 +48886,7 @@ private theorem reservedRecursorNamesLoop {s₀ s : parse.Input} {g : RepGhost} 
     · exact (accBound m old).trans_le namesLe
     · exact made
 
-/-- m3-inductive §2.2 S0: interning the reserved recursor names grows only the name tables, keeping the stage and
+/-- Interning the reserved recursor names grows only the name tables, keeping the stage and
 bounding the returned names. -/
 theorem BlockStageCore.reserved_recursor_names {s₀ s s' : parse.Input} {g : RepGhost} {rows : List Model.Row}
     {ds : List env.Decl} {checks : nbe.Store} {names : Slice U32} {recnames : alloc.vec.Vec U32}
@@ -49577,7 +49577,7 @@ private theorem block_nested_denotes_mono {a z : parse.Input}
         hi.2.2.2.2.2.1, hi.2.2.2.2.2.2.1, hi.2.2.2.2.2.2.2.1,
         hi.2.2.2.2.2.2.2.2.imp (fun _ _ hc => ⟨hc.1.mono hx, hc.2⟩)⟩)⟩
 
-/-- m3-inductive §2.2 S0 (`inductive.rs:788-799`): the front checks of an accepted block, run on the package
+/-- S0 (`inductive.rs:788-799`): the front checks of an accepted block, run on the package
 store recorded from the represented input `s₁` (`PackageStoreSplit`), establish the empty-stage invariant and the front facts of
 `BlockFrontOut` (clause 1 header, freshness through `taken` with `blockFresh_of_freshName`, `UniformOccsOK`,
 closedness, the reserved `_nested` root, the primary recursor names). -/
@@ -50071,7 +50071,7 @@ private theorem route_flat_replace_queue {Hd Pl : Type}
     exact .step (hctors item (fun s hs => hall item List.mem_cons_self s hs rest))
       (ih (fun ss hss => hall ss (List.mem_cons_of_mem _ hss)))
 
-/-- m3-inductive §2.3 S1: when `may_have_nested` answers `false`, the discovery run of the nested route would create
+/-- When `may_have_nested` answers `false`, the discovery run of the nested route would create
 no auxiliary for any catalogue of rows of `rows.filter Model.Row.safe` (`ContainerCatalogueT`; its containers are rows
 the physical screen sees through the stage invariant's row denotation), so the flat run is the nested run with an empty
 registry. -/
@@ -50147,7 +50147,7 @@ private theorem block_stage_route_flat {s₁ cur : parse.Input} {g : RepGhost} {
 
 end RouteFlat
 
-/-- m3-inductive §2.1: `RepRows`' `SafeBlockRefs` read through the row denotation. -/
+/-- `RepRows`' `SafeBlockRefs` read through the row denotation. -/
 theorem rep_safe_row_refs {s : parse.Input} {k : Model.K} {g : RepGhost} {ctr : Nat}
     (hrep : Rep s k g ctr) : SafeRowRefs (logical k.entries) := by
   obtain ⟨-, -, -, rows, -⟩ := id hrep
@@ -50172,7 +50172,7 @@ theorem rep_safe_row_refs {s : parse.Input} {k : Model.K} {g : RepGhost} {ctr : 
   · rw [← den'.unsafeEq]; exact safe'
   · rw [← den'.partialEq]; exact part'
 
-/-- m3-inductive §1.8: a session input gives the neutral block input at its model rows. The views are idle, so the view
+/-- A session input gives the neutral block input at its model rows. The views are idle, so the view
 reads hold vacuously, the name map is unpacked and total, and the spelling route is the idle one. -/
 theorem BlockInputNeutral.of_rep {s : parse.Input} {k : Model.K} {g : RepGhost} {ctr : Nat}
     (hrep : Rep s k g ctr) : BlockInputNeutral s k g (Model.allRows k.entries) := by
@@ -50199,7 +50199,7 @@ theorem BlockInputNeutral.of_rep {s : parse.Input} {k : Model.K} {g : RepGhost} 
         { closures := fun current hc => by rw [idle.current] at hc; cases hc },
       nameMapTotal := total, spellingRoute := route }
 
-/-- m3-inductive §1.8: the resolutions and dependency witnesses of an accepted block at its output `out`, for the
+/-- The resolutions and dependency witnesses of an accepted block at its output `out`, for the
 module caller's view obligations. Rows at the entry `s` are told apart from the installed block rows. -/
 structure BlockResolutionWitness (s out : parse.Input) (rows : U32 → Option env.Decl) (b : Model.BlockDecl)
     (sp : List Model.Name) (rs : List Model.Row) : Prop where
@@ -50429,7 +50429,7 @@ private theorem block_logical_nodup {k : Model.K} (hinv : Model.Inv k) :
     ⟨hinv.rows, hinv.checks, hinv.spelled, hinv.refsInCone, ⟨List.Pairwise.nil, by simp⟩⟩
   exact (Model.Inv.allRows_names_nodup hInv0).sublist ((List.filter_sublist (l := allRows k.entries)).map _)
 
-/-- m3-inductive §2.1, the catalogue on either route: when every name the seeds mention is a block former or a safe
+/-- The catalogue on either route: when every name the seeds mention is a block former or a safe
 row of `logical k.entries` (the acceptance of the stage that checks the submitted constructors: S4 on the flat
 route), taking every safe former in `logical k.entries` with its siblings and constructor trees (`Model.Inv`'s rows)
 forms a `ContainerCatalogueT` (`ContainerCatalogueT` does not require minimality). -/
@@ -59660,7 +59660,7 @@ private theorem discovery_ordinary_run {s cur mid out : parse.Input} {k : Model.
     fun i nm h => (real i nm h).mono full, inv, queue, trail,
     records.imp (fun _ _ h => h.advance envGrow), updates, outputs⟩
 
-/-- M3 §2.1 N1. For the submitted seeds with resolved references, replacement gives the
+/-- For the submitted seeds with resolved references, replacement gives the
 catalogue and queue layout on the same registry as the expanded roots and constructor slots.
 The level-copy equations require structural comparison of levels, including distinct handles
 that denote the same parameter. -/
@@ -59773,7 +59773,7 @@ private theorem block_discovery_guarded {s cur mid out : parse.Input} {k : Model
 
 end DiscoverySimulation
 
-/-- m3-inductive §2.2 N1. Discovery produces the catalogue, the registry and the expanded trees.
+/-- Stage N1: discovery produces the catalogue, the registry and the expanded trees.
 Container coordinates and arities are read from the host before N3 builds its constructor evidence.
 The catalogue's queried names are justified after the submitted constructors are checked. -/
 private theorem block_stage_discover {s cur mid out : parse.Input} {k : Model.K} {g : RepGhost}
@@ -59895,7 +59895,7 @@ private theorem block_stage_discover {s cur mid out : parse.Input} {k : Model.K}
       ⟨qs, restore.2.1.1, tele⟩, fun p hp => publicP p hp priv, primary, fun h => (q h).elim, fun h => (q h).elim⟩
 
 /-- The wrapper adds diagnostics to refused runs. On acceptance its call equations are those
-of `generate_inner_calls` (m3-inductive §2.2, S2–S6). -/
+of `generate_inner_calls`. -/
 private theorem block_flat_generate_accepted {cur out : parse.Input} {checks outStore : nbe.Store}
     {inds : Slice inductive.Ind} {ctors : Slice inductive.Ctor} {recnames : Slice U32}
     {generated : alloc.vec.Vec env.Decl} {recursive reflexive : Bool} {result : U32}
@@ -60063,7 +60063,7 @@ private theorem saved_reply_blockInputFrame
     exact (((entryFrame.trans auxFrame).trans midFrame).trans envFrame).trans refreshFrame
 
 
-/-- m3-inductive §2.4: an accepted `generate_nested` (either route) changes only the fields `BlockInputFrame`
+/-- An accepted `generate_nested` (either route) changes only the fields `BlockInputFrame`
 names; the routes compose it with `BlockFrontOut.frame`. -/
 theorem generate_nested_reply_frame {reply : env.Environment → DeclMapReply} {input out : parse.Input}
     {checks outStore : nbe.Store} {inds : Slice inductive.Ind} {ctors : Slice inductive.Ctor}
@@ -60256,7 +60256,7 @@ literal names at `out`; and `RestoredHeadsOK` of the generated recursors. On a s
 additionally the stage invariant, the witness `syn` with the returned flags, the layout, the safe-row references of
 the new former and constructor types (`SafeBlockRefs`, from S2's and S4's acceptance) and of the generated recursors' types and rule right-hand sides (from
 the accepted `check_computation_rules` on either route), the `BlockEv` fields at every host of a reference-closed
-cone (§2.5), and the cone property of the rows (§2.9). On an unsafe block, the unsafe layout of `rs`. -/
+cone, and the cone property of the rows. On an unsafe block, the unsafe layout of `rs`. -/
 def BlockRouteOk (s₁ : parse.Input) (k : Model.K) (g : RepGhost) (rows : List Model.Row) (sp : List Model.Name)
     (inds : alloc.vec.Vec inductive.Ind) (ctors : alloc.vec.Vec inductive.Ctor) (header : inductive.BlockHeader)
     (b : BlockDecl) (first : inductive.Ind) (checksIn : nbe.Store)
@@ -63118,7 +63118,7 @@ private theorem block_unsafe_formers_ctors_layout {s₁ cur out : parse.Input} {
   · exact hFFlags r hr
   · exact hCFlags r hr
 
-/-- m3-inductive §2.1, §2.6: the flat-route unsafe layout at the actual installed rows, proved from the front data
+/-- The flat-route unsafe layout at the actual installed rows, proved from the front data
 transported over `hExtAll`, the output store core and the actual accepted `generate` run (`Recursors::rule` RHS
 shape and recursor ordering). -/
 private theorem block_flat_unsafe_layout {s₁ cur out : parse.Input} {k : Model.K} {g : RepGhost} {rows : List Model.Row}
@@ -63308,7 +63308,7 @@ private theorem block_flat_unsafe_layout {s₁ cur out : parse.Input} {k : Model
       Nat.add_sub_cancel_left]
     exact hrGet
 
-/-! ### §2.9 Flat-route reference cone helpers -/
+/-! ### Flat-route reference cone helpers -/
 
 private theorem checker_with_safety_unsafe {t : term.Terms} {ev : env.Environment} {ctx : synthetic.Context}
     {s : nbe.Store} {params : alloc.vec.Vec U32} {unsafe_ : Bool} {ck : check.Checker}
@@ -66904,7 +66904,7 @@ private theorem block_route_flat_safe {s₁ cur out : parse.Input}
     hPublic4 hShapeBounds (hExt3.trans hExt45) (hExt23.trans hExt45) hRecPs hElim hRecUnivs hKFlag
     (hosts5 trivial) hSel4 hStart4 hRun4 hWithout hDeclare4 hRules hInstall
 
-/-- m3-inductive §2.2 flat route (S1 `false`, then S2–S6 through `generate`) on both safe and unsafe blocks:
+/-- Flat route (S1 `false`, then S2–S6 through `generate`) on both safe and unsafe blocks:
 dispatches on `first.d.unsafe_` (linked to `blockSafeB b` by `blockSafeB_of_uniform`) through the shared-flag stage
 lemmas. -/
 private theorem block_route_flat {s₁ cur out : parse.Input}
@@ -69333,7 +69333,7 @@ private theorem rowsAfter_safe_append {r : U32 → Option env.Decl} {m : U32} {d
     · exact ih (r := Function.update r c.name (some c)) (by rw [Function.update_of_ne (Ne.symm hcm)]; exact hd)
         hsafe fun x hx => hcs x (List.mem_cons_of_mem _ hx)
 
-/-- m3-inductive §2.2 N5. Install the primary formers, then check the public constructors and
+/-- Stage N5: install the primary formers, then check the public constructors and
 the saved occurrences in the public family-axiom world before installing the public constructors.
 The former rows use the true recursive flag supplied by N3. The occurrence checker selects at
 the pre-insertion generation, which its returned store keeps. -/
@@ -79867,7 +79867,7 @@ private theorem block_stage_auxiliary_entry_prep {s cur : parse.Input} {g : RepG
     block_nested_entry_scope hrootScope hEntryKeys,
     hbPos, hFirstParamCount⟩
 
-/-- m3-inductive §2.2 N3 and §1.5. Run the expanded block while the declaration map is saved,
+/-- Stage N3 (under saved declaration map): run the expanded block while the declaration map is saved,
 check container levels, and restore the recursor package and the original declaration lookups.
 Discovery supplies a private family occurrence in an expanded constructor domain, so the
 recursive scan succeeds. Generation follows the auxiliary name list and restoration replaces
@@ -80600,7 +80600,7 @@ private theorem restoreViewsT_visibleHeads {b : BlockDecl} {reg : Registry} {gen
     obtain ⟨rhs, -, rfl⟩ := Option.map_eq_some_iff.mp hfr
     exact restoreBindersT_visibleHead (blockStageRestoreMaps_ctor (hrls r0 hr0)) (hvr r0 hr0) hty
 
-/-- m3-inductive §2.2 N6 (`BlockRouteOk`): every restored recursor names its inductive and each rule's constructor
+/-- N6 (`BlockRouteOk`): every restored recursor names its inductive and each rule's constructor
 by a constant its type reaches. The generated type of a member applies its family in the major premise and each
 constructor in its minor premise, and restoration replaces a private head by the container or constructor it
 restores to, the same name it writes into the recursor's owner and rule fields. -/
@@ -80699,7 +80699,7 @@ private theorem installedPackageT_front {front front' rs : List Model.Row} {p to
   rw [List.getElem?_append_right h2, hlen']
   exact hr
 
-/-- m3-inductive §2.2 N6 on a safe block: the installed rows read back in layout order. The former and
+/-- N6 on a safe block: the installed rows read back in layout order. The former and
 constructor rows are the submitted ones under the final metadata (S0's denotations); the recursor rows are the
 denotation `rsRec` of the installed restored package (`block_stage_install_restored`). -/
 private theorem block_nested_installed_rows {s₁ cur out : parse.Input} {checks : nbe.Store}
@@ -80975,7 +80975,7 @@ private theorem denotesTerm_mentionsName {s : parse.Input} {e : U32} {tm : Model
       exact ⟨nm, hn', List.mem_cons_of_mem _ hmem⟩
     | _ => simp_all
 
-/-- m3-inductive §2.2 on the safe nested route (`BlockRouteOk`): the names the final former and constructor types
+/-- On the safe nested route (`BlockRouteOk`): the names the final former and constructor types
 mention are rows with both flags clear once the stage rows are inserted. A former type's names are rows of
 `logical k.entries` (`block_stage_auxiliary`), read back through the entry `Rep`; the constructor types were checked
 by N5 (`block_stage_public`). -/
@@ -81231,7 +81231,7 @@ private theorem block_nested_ctor_refs {k : Model.K} {sp : List Model.Name} {b :
       List.mem_append_right _ (List.mem_flatMap.mpr ⟨c, hc, hsig.2.2 ▸ hn⟩)⟩))
   · exact Or.inl (hrows.former_name (List.mem_map_of_mem ht))
 
-/-- m3-inductive §2.9 on the safe nested route (`BlockRouteOk`): every name a final row refers to is a sibling row,
+/-- On the safe nested route (`BlockRouteOk`): every name a final row refers to is a sibling row,
 mentioned by the block, spelled, or a row of the cone (`block_nested_former_refs`, `block_nested_ctor_refs`, and the
 recursor slice through `restore_package_refs_closed`). -/
 private theorem block_nested_refs_in_cone {k : Model.K} {sp ps : List Model.Name} {b : BlockDecl} {reg : Registry}
@@ -88827,9 +88827,9 @@ private theorem block_nested_pack_route {s₁ cur input3 input4 input5 input9 ou
 end NestedSafeAssembly
 
 
-/-- m3-inductive §2.2 nested route (S1 `true`, then N1–N6): composes `block_stage_discover`,
+/-- Nested route (S1 `true`, then N1–N6): composes `block_stage_discover`,
 `block_stage_group_names`, `block_stage_auxiliary` under the during-save invariant, `check_zero_rank_restores_stage`
-(N4), `block_stage_public` and `block_stage_install_restored`, choosing the private names per host (§2.5). -/
+(N4), `block_stage_public` and `block_stage_install_restored`, choosing the private names per host. -/
 private theorem block_route_nested {reply : env.Environment → DeclMapReply}
     {s₁ cur out : parse.Input} {k : Model.K} {g : RepGhost} {rows : List Model.Row}
     {checks outStore : nbe.Store} {inds : alloc.vec.Vec inductive.Ind} {ctors : alloc.vec.Vec inductive.Ctor}
@@ -95207,7 +95207,7 @@ private theorem block_nested_unsafe_layout {s₁ cur input5 out : parse.Input} {
       (hrnEq ▸ hrnDen) hfam.1.1 hExtAll hNodupInds hSetInds hNstMapEq hTakeInds hDropInds
       hrsSplit fsLen csLen (hRec s.val (Nat.lt_of_lt_of_le s.isLt (Nat.le_add_right _ _)))
 
-/-- m3-inductive §2.2 nested route on an unsafe block (§3.4): the route of `block_route_nested`, which on an unsafe
+/-- Nested route on an unsafe block: the route of `block_route_nested`, which on an unsafe
 block owes the unsafe layout after restoration, `RestoredHeadsOK` of every restored recursor and the common part
 without the stage invariant. -/
 private theorem block_route_nested_unsafe {reply : env.Environment → DeclMapReply}
@@ -95423,7 +95423,7 @@ theorem generate_nested_reply_flat {reply : env.Environment → DeclMapReply} {i
   | Err e =>
     cases Result.ok_injective hrun
 
-/-- The routes (§2.2): an accepted `generate_nested` after S0 gives `BlockRouteOk`. Splits on `may_have_nested`. -/
+/-- The routes: an accepted `generate_nested` after S0 gives `BlockRouteOk`. Splits on `may_have_nested`. -/
 private theorem block_route_ok {reply : env.Environment → DeclMapReply}
     {s₁ cur out : parse.Input} {k : Model.K} {g : RepGhost} {rows : List Model.Row}
     {checks outStore : nbe.Store} {inds : alloc.vec.Vec inductive.Ind} {ctors : alloc.vec.Vec inductive.Ctor}
@@ -99884,7 +99884,7 @@ private theorem reservedOK_of_core_unsafe {rows : List Model.Row} {r : Model.Row
   simp only [h7, ↓reduceIte] at hc
   exact hc
 
-/-- m3-inductive §2.2 S7 (`inductive.rs:816-818`): `install_inductive_metadata` overwrites the provisional former
+/-- S7 (`inductive.rs:816-818`): `install_inductive_metadata` overwrites the provisional former
 rows by the final ones at the same names, `validate_all` accepts every row the block installed, and
 `return_package_verdicts` writes the returned package verdicts. Produces the neutral acceptance record at `s'`. -/
 private theorem block_stage_finish {s₁ taken cur cur' out s' : parse.Input} {k : Model.K} {g : RepGhost}
@@ -100145,7 +100145,7 @@ private theorem block_stage_finish {s₁ taken cur cur' out s' : parse.Input} {k
     fun hphys => ⟨hphys.core.of_core_frame hS7.storeS' (hcore.packed.trans hS7.packedCurS'), hpartial, hlive⟩⟩
 
 
-/-! ### Resolution witness (`block_resolution_witness_accepted`, M3 §2.9) -/
+/-! ### Resolution witness (`block_resolution_witness_accepted`) -/
 
 private theorem rawTermDenotes_of_denotesTerm {s : parse.Input} {e : U32} {tm : Model.Term}
     (hden : DenotesTerm s e tm) : ∃ r, RawTermDenotes (termCell s.t.scope) e r := by
@@ -102328,7 +102328,7 @@ private theorem block_route_row_kind_refs
             (p - (b.types.length + Model.totalCtorsT b + b.types.length)) = p := by omega
         exact ⟨r, hposEq ▸ hget, _, _, _, _, _, _, _, hk⟩
 
-/-- m3-inductive §1.8, §2.9: the accepted resolution witness from the front, the generation subrun, the route and S7.
+/-- The accepted resolution witness from the front, the generation subrun, the route and S7.
 Does not read the safe host-evidence (`BlockAtHosts` / `BlockEv`) conjunct of `BlockRouteOk`. -/
 private theorem block_resolution_witness_accepted {reply : env.Environment → DeclMapReply}
     {s₁ front cur cur' out s' : parse.Input} {k : Model.K} {g : RepGhost} {rows : List Model.Row}
@@ -102744,7 +102744,7 @@ private theorem block_accepted_decl_count {s₁ cur cur' out s' : parse.Input} {
   simpa only [blockFormerRows, blockFinalFormerRows, List.length_append, List.length_map, vec_deref_val,
     Nat.add_zero] using htotal
 
-/-- m3-inductive §2.5 with m1c (`BlockRows`, `BlockCheckEv`, `blockLayoutPos_hosts`): freshness, reserved-name
+/-- `BlockRows`, `BlockCheckEv`, `blockLayoutPos_hosts`: freshness, reserved-name
 admissibility and the layout of a safe block give `RowsOf`; the layout carried to each host and the `BlockEv` there
 give `Checks`. -/
 private theorem safe_block_rows_checks {k : Model.K} {b : Model.BlockDecl} {syn : Model.BlockSyn b}
@@ -102824,7 +102824,7 @@ private theorem block_predecessor_support {s out : parse.Input} {k : Model.K} {g
   have entry : DenotesName s h row.name := hin.store.envRows.names h raw hit ▸ denRow.name
   exact ⟨h, (grow h _ entry).functional den ▸ entry, dec⟩
 
-/-- m3-inductive §1.8, §2.1–2.6: neutral public composition of the front, route and finish stages for an accepted
+/-- Neutral public composition of the front, route and finish stages for an accepted
 inductive block (safe or unsafe) over caller rows `rows`, taking the written-out legal generation subrun. -/
 theorem check_block_split_route {reply : env.Environment → DeclMapReply} {o : Option InputId}
     {s taken checked s' : parse.Input} {checks checks' : nbe.Store} {k : Model.K} {g : RepGhost}
@@ -102975,7 +102975,7 @@ theorem check_block_split_route {reply : env.Environment → DeclMapReply} {o : 
 
 end BlockAssembly
 
-/-! ### `add_typed`, top down (`stateful-layer-m3-inductive.md` §1.1, §1.6, §2, paper-repin) -/
+/-! ### `add_typed`, top down -/
 
 private theorem param_levels_loop_phys :
     ∀ (iter : core.slice.iter.Iter U32) (u : term.Universes) (acc : alloc.vec.Vec U32)
@@ -103273,9 +103273,9 @@ theorem declare_eq_deviceReply (s : parse.Input) (d : declaration.Declaration) :
     Bool.decide_eq_true]
   rfl
 
-/-! ### `declare` entry, top down (`stateful-layer-m3-inductive.md` §1.1–1.2, paper-repin `d201d182c2`) -/
+/-! ### `declare` entry, top down -/
 
-/-- m3-inductive §1.2 step 3 after the inner run: an input that is represented, or that satisfies the failed core,
+/-- After the inner run: an input that is represented, or that satisfies the failed core,
 has idle views (`RepMarks.views`), so it is not in a module and `register_installed` is bypassed. -/
 theorem in_module_false {s₀ s₁ : parse.Input} {k : Model.K} {g : RepGhost} {ctr : Nat}
     (h : (∃ k' g', Rep s₁ k' g' ctr) ∨ IndFailCore s₀ k g ctr s₁) :
@@ -103287,12 +103287,12 @@ theorem in_module_false {s₀ s₁ : parse.Input} {k : Model.K} {g : RepGhost} {
       exact marks.views.current
   simp [parse.views.Input.in_module, idle, core.option.Option.is_some]
 
-/-- m3-inductive §1.2 step 4: an input that has not been mutated satisfies the failed core. -/
+/-- An input that has not been mutated satisfies the failed core. -/
 theorem IndFailCore.of_rep {s : parse.Input} {k : Model.K} {g : RepGhost} {ctr : Nat}
     (hrep : Rep s k g ctr) : IndFailCore s k g ctr s := by
   exact IndFailCore.of_rep_extend (ArenasExtend.refl s) hrep
 
-/-- m3-inductive §1.1 (`IndFailCore`): `transaction_result` on a refusal sets `transaction_failed`, which turns
+/-- `IndFailCore`: `transaction_result` on a refusal sets `transaction_failed`, which turns
 the failed core into `RepFailed` of the poisoned model state. -/
 theorem repFailed_of_indFailCore {s₀ s : parse.Input} {k : Model.K} {g : RepGhost} {ctr : Nat}
     (h : IndFailCore s₀ k g ctr s) :
@@ -103319,7 +103319,7 @@ theorem ArenasExtend.failOn {s s' : parse.Input} (h : ArenasExtend s s') :
     ArenasExtend s { s' with transaction_failed := true } := by
   exact h
 
-/-- m3-inductive §1.3, m1a §6.4: an identical redeclaration of a quotient repeats an earlier quotient row; by
+/-- An identical redeclaration of a quotient repeats an earlier quotient row; by
 `Inv.rows` that row belongs to an earlier quotient entry, whose name is canonical by the trace invariant. -/
 theorem identical_quotient_name {k : Model.K} {sig : Model.Signature} {qk : Model.QuotKind} (hinv : Model.Inv k)
     (hstdQuot : Leap.Statement.StandardQuots k.entries)

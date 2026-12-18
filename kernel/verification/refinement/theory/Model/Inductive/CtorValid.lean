@@ -9,17 +9,16 @@ meta import Model.ProofParts
 /-!
 # Container constructor validity (`Model.Inductive.CtorValid`, N4 and N5′)
 
-Milestone 1c §5 (`ctor-valid.md`):
-- §1: `wr`, `wrRec`, `auxIsChild`, `defAuxOrdCtx`, `defAuxOrdCtx_to_ctorOrdCtx`, `auxEntry_not_seed`,
+- `wr`, `wrRec`, `auxIsChild`, `defAuxOrdCtx`, `defAuxOrdCtx_to_ctorOrdCtx`, `auxEntry_not_seed`,
   `nonChildBefore`, `ordBefore_ordCut`, `ordToDefAuxRen`, `ordBefore_wrRec`,
   `ordToDefAuxRen_avoids`, `ordCtx_ren_wf`.
-- §2: `aux_ord_walk_setup`, Subcase A / Subcase B walk comparison, `pi_tele_levels_noRec`,
+- `aux_ord_walk_setup`, Subcase A / Subcase B walk comparison, `pi_tele_levels_noRec`,
   `aux_ordChild_teleSmall`, `evPos`, `aux_ordNonChild_defAux`, `aux_ordNonChild`, `aux_ordChild`,
   `aux_targetNoHere`.
-- §3: `SpecOrigin`, `abstractParam_copyLevels_instTerms`, `specOrigin_hitData`, `specOrigin_init`,
+- `SpecOrigin`, `abstractParam_copyLevels_instTerms`, `specOrigin_hitData`, `specOrigin_init`,
   `SpecOrigin.{substOne, step, peel, head_occ, head_priv}`, `auxRecTargetKeyMatch`,
   `aux_recField_isRec`, `aux_recField_valid`, `auxRecTargetIdx`, `auxRecTargetMatch`.
-- §4: `nestedCtorValid`, `cert_child_exit`, `cert_rec_exit`, `cert_rec_key_sibling`,
+- `nestedCtorValid`, `cert_child_exit`, `cert_rec_exit`, `cert_rec_key_sibling`,
   `cert_rec_key_aux_spec`.
 -/
 
@@ -2528,7 +2527,7 @@ theorem blockLayoutPos_regAllocInv {P : Pred} {b : BlockDecl} {syn : BlockSyn b}
   exact replaceQueueAt_catalogue_regAllocInv P.denotes.nodup
     hlay.2.2.2.2.2.2.2.2.2.2.2.2.2.1 hlay.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
 
-/-- Every registry entry of a `BlockLayoutPos` over `P` has a distinct key (`zero-graph.md` §2). -/
+/-- Every registry entry of a `BlockLayoutPos` over `P` has a distinct key. -/
 theorem registry_keys_nodup {P : Pred} {b : BlockDecl} {syn : BlockSyn b} {rs : List Row}
     (hlay : BlockLayoutPos P.rows b syn rs) :
     (syn.registry.map (·.key)).Nodup :=
@@ -2766,7 +2765,7 @@ theorem entry_installed_ctor_link {P : Pred} {b : BlockDecl} {syn : BlockSyn b}
           ((syn.registry[a.val]'a.isLt).specializedCtorBodies[c_K.val]'(Nat.lt_of_lt_of_eq c_K.isLt hspecLen.symm)) σ₁ out_b τ₁ :=
   entry_installed_ctor_link_aux hlay a (bev.entry a).sort (bev.reads.2.2.2.2.2.1 a).1 inst
 
-/-! ### 6. Canonical walks (`CanonWalk`), `partial-replacement.md` §4, and walk typing -/
+/-! ### 6. Canonical walks (`CanonWalk`) and walk typing -/
 
 /-- Canonicalized field walk: `ExposeStepCanon` + `UnannotatesT` on `.pi` domains. -/
 inductive CanonWalk (rows₀ : List Row) (unary binary : List Name) :
@@ -2835,7 +2834,7 @@ theorem canonWalk_mono_rows {rows₁ rows₂ : List Row} {unary binary : List Na
     · exact Or.inr (Or.inr ⟨n, us, rest, r, v, h, hsp, hsub r hr, rest2⟩)
   | peel hu _ ih => exact .peel hu ih
 
-/-- Backward `PartialRepl` pullback of a `CanonWalk` (`partial-replacement.md` §4):
+/-- Backward `PartialRepl` pullback of a `CanonWalk`:
 every canonical walk on a replaced body pulls back to a canonical walk on the public source
 with `PartialRepl`-related peeled domains and exit. -/
 theorem canonWalk_partialRepl_bwd {P : List OpenBinderT} {lsB : List ULevel} {reg : Registry}
@@ -3868,7 +3867,7 @@ private theorem abstractParam_copyLevels_instTerms_gen
 
 /-- `DExpr.abstractParam` commutes with `DExpr.copyLevels` and `DExpr.instTerms`:
 specializing an argument at depth `cb` then opening `P` at depth `cb` equals specializing the
-abstracted parameter at depth `0` then opening `P` at depth `0` (`ctor-valid.md` §3.1). -/
+abstracted parameter at depth `0` then opening `P` at depth `0`. -/
 theorem abstractParam_copyLevels_instTerms
     {kLevels : List Name} {ls : List RawUniv}
     {np_c cb : Nat} {absParams : List (DExpr SessionHead)} {P : List OpenBinderT}
@@ -5908,7 +5907,7 @@ private theorem specOrigin_init_unpacked
     SpecOriginInitField bev a sig_eq layoutK rows_subK head_eqK rolesK c g θ fl :=
   specOrigin_init_unpacked_parts hlay bev a sig_eq layoutK rows_subK head_eqK rolesK c g θ fl
 
-/-- Entry from `inst.syn` (`ctor-valid.md` §3.1): the opened field `g` of `inst.syn.outss[e.sort][c]`
+/-- Entry from `inst.syn`: the opened field `g` of `inst.syn.outss[e.sort][c]`
 is `SpecOrigin`-related to `s_0` (from `syn.registry[a].specializedCtorBodies[c]`), and `s_0` is
 `PartialRepl`-related to the written field `syn.fields (Fin.natAdd p a) c_aux [g]`. -/
 theorem specOrigin_init {P : Pred} {b : BlockDecl} {syn : BlockSyn b} {rs : List Row}
@@ -6258,7 +6257,7 @@ theorem specOrigin_init_ret {P : Pred} {b : BlockDecl} {syn : BlockSyn b} {rs : 
   exact specOrigin_init_ret_unpacked hlay bev a sig_eq layoutK rows_subK head_eqK rolesK c θ fl
     (fun q => hθP q.val q.isLt _) hθex (fun j => hflex j.val j.isLt _)
 
-/-! ### 7. `aux_recField_isRec` and unparameterized §1 prefix alignment -/
+/-! ### 7. `aux_recField_isRec` and unparameterized prefix alignment -/
 
 /-- No constant node `.const nm _` in `t` has `nm ∈ N` (weaker than `OpenTerm.mentions = false`
 because it does not restrict `.natLit`/`.strLit`). -/
@@ -9150,7 +9149,7 @@ finish_proof aux_recField_isRec_unpacked := by
       ⟨r_tk, hr_tk_mem, hnm_tk, by rw [hkind_tk]; rfl⟩
       hbmSp1 hprZ hmentZ hcwB2 htailB_lvl hexitAtB
 
-/-- Purely syntactic prerequisite (`ctor-valid.md` §1): every native recursive field `r_f` of
+/-- Purely syntactic prerequisite: every native recursive field `r_f` of
 container constructor `(a, c)` exits recursively in the block's expanded walk at `wrRec bev a c r_f`
 with a target entry `k'` satisfying `auxRecTargetKeyMatch`. -/
 theorem aux_recField_isRec {P : Pred} {b : BlockDecl} {syn : BlockSyn b} {rs : List Row}
@@ -9165,7 +9164,7 @@ theorem aux_recField_isRec {P : Pred} {b : BlockDecl} {syn : BlockSyn b} {rs : L
   rcases inst with ⟨P₀, bK, synK, rsK, bevK, extK, sig_eq, layoutK, rows_subK, head_eqK, rolesK⟩
   exact aux_recField_isRec_unpacked hlay bev hprov a c r_f sig_eq layoutK rows_subK head_eqK rolesK
 
-/-! #### Unparameterized §1 prefix alignment (`ordBefore_ordCut`, `ordToDefAuxRen`, `ordBefore_wrRec`, `ordToDefAuxRen_avoids`) -/
+/-! #### Unparameterized prefix alignment (`ordBefore_ordCut`, `ordToDefAuxRen`, `ordBefore_wrRec`, `ordToDefAuxRen_avoids`) -/
 
 private theorem aux_recField_exits_rec {P : Pred} {b : BlockDecl} {syn : BlockSyn b} {rs : List Row}
     (hlay : BlockLayoutPos P.rows b syn rs) (bev : BlockEv P b syn) (hprov : P.Provenance)
@@ -9178,7 +9177,7 @@ private theorem aux_recField_exits_rec {P : Pred} {b : BlockDecl} {syn : BlockSy
   exact ⟨k', idx_b, hex⟩
 
 /-- The ordinary-exit written fields before `ordCut k` are the non-child ordinary fields before `k`,
-in order (`ctor-valid.md` §1). -/
+in order. -/
 theorem ordBefore_ordCut {P : Pred} {b : BlockDecl} {syn : BlockSyn b} {rs : List Row}
     (hlay : BlockLayoutPos P.rows b syn rs) (bev : BlockEv P b syn) (hprov : P.Provenance)
     (a : Fin syn.registry.length) (c : Fin ((bev.entry a).J.nctors (bev.entry a).sort))
@@ -9189,7 +9188,7 @@ theorem ordBefore_ordCut {P : Pred} {b : BlockDecl} {syn : BlockSyn b} {rs : Lis
   obtain ⟨inst⟩ := hprov (bev.entry a).η (auxEntry_not_seed P b syn bev a)
   exact ordBefore_ordCut_of_rec bev a c inst (aux_recField_exits_rec hlay bev hprov a c) k hk
 
-/-- Monotone renaming `ordCtx P ev (ordCut k hk) _ ↪ defAuxOrdCtx a c k hk` (`ctor-valid.md` §1). -/
+/-- Monotone renaming `ordCtx P ev (ordCut k hk) _ ↪ defAuxOrdCtx a c k hk`. -/
 def ordToDefAuxRen {P : Pred} {b : BlockDecl} {syn : BlockSyn b} {rs : List Row}
     (hlay : BlockLayoutPos P.rows b syn rs) (bev : BlockEv P b syn) (hprov : P.Provenance)
     (a : Fin syn.registry.length) (c : Fin ((bev.entry a).J.nctors (bev.entry a).sort))
@@ -9205,7 +9204,7 @@ def ordToDefAuxRen {P : Pred} {b : BlockDecl} {syn : BlockSyn b} {rs : List Row}
     ⟨bev.fe.np + ((nonChildBefore bev a c k hk)[v.val - bev.fe.np]'(by omega)).val, by omega⟩
 
 /-- At the written position of a native recursive field, the ordinary-only context is the one at an
-ordinary cut (`ctor-valid.md` §1). -/
+ordinary cut. -/
 theorem ordBefore_wrRec {P : Pred} {b : BlockDecl} {syn : BlockSyn b} {rs : List Row}
     (hlay : BlockLayoutPos P.rows b syn rs) (bev : BlockEv P b syn) (hprov : P.Provenance)
     (a : Fin syn.registry.length) (c : Fin ((bev.entry a).J.nctors (bev.entry a).sort))
@@ -9218,7 +9217,7 @@ theorem ordBefore_wrRec {P : Pred} {b : BlockDecl} {syn : BlockSyn b} {rs : List
   obtain ⟨inst⟩ := hprov (bev.entry a).η (auxEntry_not_seed P b syn bev a)
   exact ordBefore_wrRec_of_rec bev a c inst (aux_recField_exits_rec hlay bev hprov a c) r_f
 
-/-- `ordToDefAuxRen` misses every position marked `true` by `childAvoidMask` (`ctor-valid.md` §1). -/
+/-- `ordToDefAuxRen` misses every position marked `true` by `childAvoidMask`. -/
 theorem ordToDefAuxRen_avoids {P : Pred} {b : BlockDecl} {syn : BlockSyn b} {rs : List Row}
     (hlay : BlockLayoutPos P.rows b syn rs) (bev : BlockEv P b syn) (hprov : P.Provenance)
     (a : Fin syn.registry.length) (c : Fin ((bev.entry a).J.nctors (bev.entry a).sort))

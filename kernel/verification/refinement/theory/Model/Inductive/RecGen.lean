@@ -3,7 +3,7 @@ module
 public import Model.Inductive.RecSpec
 
 /-!
-# Recursor generation and restoration soundness (milestone 1c §3 / IT §9, G1–G5)
+# Recursor generation and restoration soundness
 
 Reading and restoration lemmas for generated recursor rows (`GenerateViewsT` + `RestoreViewsT`):
 - Section 1: Recursor universe parameters (`recLs`, `recL`) and `Reads` lifting (`reads_instL_rec`).

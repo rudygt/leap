@@ -6,16 +6,16 @@ meta import Model.ProofParts
 /-!
 # Partial replacement (`PartialRepl`)
 
-Implements Milestone 1c, nested support: `partial-replacement.md`.
+Nested support via partial replacement (`PartialRepl`) on open terms.
 
-- §1: `PartialRepl` on `OpenTerm` (reusing `dexprToOpen`, `openAtDepth`, `dexprOpenAt` from
+- `PartialRepl` on `OpenTerm` (reusing `dexprToOpen`, `openAtDepth`, `dexprOpenAt` from
   `Model.Inductive.Exposure`).
-- §2: Structural closure (`refl`, `apps`, `shift`, `substOne`, `abstractOne`), entry from
+- Structural closure (`refl`, `apps`, `shift`, `substOne`, `abstractOne`), entry from
   `ReplaceBodyAt` (`openAtDepth_abstractParam`, `of_replaceBodyAt`), bidirectional simulation of
   `ExposeStepCanon` (`step_expose_fwd`, `step_expose_bwd`) and `UnannotatesT` (`unannotates_fwd`,
   `unannotates_bwd`), no-`.priv` collapse (`eq_of_no_priv`), and free-variable preservation
   (`scoped`).
-- §3: Existential reading and conversion in `defAuxEnv` (`PartialRepl.reads_exists`).
+- Existential reading and conversion in `defAuxEnv` (`PartialRepl.reads_exists`).
 -/
 
 @[expose] public section

@@ -6,7 +6,7 @@ public import Model.Inductive.FlatSupport
 public import Metalean.Builtin.Env
 
 /-!
-# Inductive block correspondence and `RowsDenote` (milestone 1c §3 / IT §11)
+# Inductive block correspondence and `RowsDenote`
 
 Assembles:
 1. Row-layout classification lemmas (`blockLayoutPos_rowNames`, `blockLayoutPos_ctorRow_at`,

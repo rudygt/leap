@@ -12,7 +12,6 @@ IN=export.ndjson KERNEL_THREADS=4 ./run.sh          # check an export
 cargo test --release                                # unit tests
 python3 tests/regress.py                            # regression oracle
 python3 tests/threads.py                            # same output with one checking thread and several
-(cd .. && REMOTE_VM=ID bench/remote/remote-run bench/kernel-arena/ab.sh OUT)   # speed A/B against main, on a VM
 ```
 
 | path | what |
@@ -21,8 +20,6 @@ python3 tests/threads.py                            # same output with one check
 | [`verification/`](verification) | in-progress formal soundness proof in Lean (`metalean/`, `refinement/`, `aeneas/`) |
 | [`verification/metalean/`](verification/metalean) | [metalean](https://github.com/intgrah/metalean) (Apache-2.0), copied at `8b370d94471efbf806ea2027ccc08d4e5271d47d` and developed here: Lean's idealised type theory formalised in Lean, with definitional inversion, unique typing and subject reduction proved, extended to nested inductives; see [`verification/README.md`](verification/README.md) |
 | [`tests/`](tests) | the regression oracle: Arena tests, con-leche fixtures and known soundness-bug witnesses, with deliberate deviations from con-leche listed in `deviations.tsv`, and the check that their verdicts and errors do not depend on the thread count |
-
-[REPORT.md](REPORT.md) has the measurements against the official kernel, the full design, and the soundness argument with its limits.
 
 The kernel does not have to match Lean's kernel exactly: the goal is a kernel that is sound, complete and practically as powerful as Lean's. Being stricter than Lean on inputs no elaborator produces is fine; rejecting anything real code needs is not.
 

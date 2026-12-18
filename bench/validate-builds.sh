@@ -17,12 +17,12 @@ declare -A checkout=([comppoly]=$s/projects/CompPoly [compstark]=$s/projects/Com
 # zygote, these count each page once and miss no short peak of a child.
 # The projects' dependency sets are built over our own Lean core: a file build runs on the complete artifact toolchain set
 # of this checkout's LeapMeta (deps/leap/DIR, LEAP_TOOLCHAIN), which carries that core, with BIN's native library for it.
-# The checkout is the source tree elab/lean-meta is in: the performance parts' tree holds only binaries and a link to it.
+# The checkout is the source tree leap/lean-meta is in: the performance parts' tree holds only binaries and a link to it.
 file_build() {
   local bin=$1 p=$2 d=$3 name src
   shift 3
-  src=$(readlink -f "$tree/elab/lean-meta/../..")
-  name=$(python3 -B "$src/bench/remote/leapmeta-key.py" dir "$(git -C "$src" rev-parse HEAD)")
+  src=$(readlink -f "$tree/leap/lean-meta/../..")
+  name=$(python3 -B "$src/bench/leapmeta-key.py" dir "$(git -C "$src" rev-parse HEAD)")
   [[ $name =~ ^[0-9a-f]{64}$ ]] && [ -s "$s/deps/leap/$name/format" ] ||
     { echo "build failed: no artifact toolchain set deps/leap/$name for this checkout" > "$d.log"; return 0; }
   # P's set over that toolchain set's Lean core (project-set.sh): a bisection's probe of an older commit runs on an
@@ -30,7 +30,7 @@ file_build() {
   local deps
   deps=$(SCRATCH=$s "$(dirname "${BASH_SOURCE[0]}")/project-set.sh" "$src" "$p" 2> "$d.log") ||
     { echo "build failed: no dependency set of $p over this checkout's Lean core" >> "$d.log"; return 0; }
-  LEAP_TOOLCHAIN=$s/deps/leap/$name "$src/elab/native.sh" "$bin" > "$d.native.log" 2>&1 ||
+  LEAP_TOOLCHAIN=$s/deps/leap/$name "$src/leap/native.sh" "$bin" > "$d.native.log" 2>&1 ||
     { { echo "build failed: the native library did not build from deps/leap/$name"; cat "$d.native.log"; } > "$d.log"; return 0; }
   # The modules Lake precompiles are compiled to native code in the build that first imports them, as stock's build
   # compiles their shared libraries; a library kept from an earlier build on this VM would spare the build that work.
@@ -39,14 +39,25 @@ file_build() {
   [ -n "${WARM:-}" ] || { sync && echo 3 | sudo -n tee /proc/sys/vm/drop_caches > /dev/null; } ||
     { echo "build failed: the page cache could not be dropped" > "$d.log"; return 0; }
   # The build's window alone ($d.window.json, bench/window.py: its wall time, counters, CPU time and disk reads): from
-  # here, as stock-wall.py's starts after its cache drop.
+  # here, as stock-wall.py's starts after its cache drop. BENCH_WIDTH selects 8 (default, CPUs 0-7) or 16 (CPUs 0-15).
+  local width=${BENCH_WIDTH:-8} cpus
+  case $width in 8|16) ;; *) echo "build failed: unsupported BENCH_WIDTH=$width" > "$d.log"; return 1 ;; esac
+  [ "$(nproc)" -ge "$width" ] || { echo "build failed: requested $width cores, VM has $(nproc)" > "$d.log"; return 1; }
+  cpus="0-$((width - 1))"
+  # Whether the build read a learned startup list or recorded one ($d.startup-list, bench/startup-lists.py): a
+  # first-use build's startup faults in what a learned one reads at once.
+  local lists=$HOME/.cache/leap/startup-files
+  python3 -B "$(dirname "$0")/startup-lists.py" snapshot "$lists" > "$d.lists-before"
   PEAK=$d.peak SAMPLER=$(dirname "$0")/cgroup-anon-peak.py XDG_RUNTIME_DIR=/run/user/$(id -u) \
-    LEAP_TOOLCHAIN=$s/deps/leap/$name LEAP_LEAN_PATH="$(cat "$s/verif-elab/$p-env/lean-path.txt"):$image" \
-    python3 -B "$(dirname "$0")/window.py" "$d.window.json" taskset -c 0-7 /usr/bin/systemd-run --user --scope -q --collect -p MemoryAccounting=yes bash -c \
+    BENCH_CPUS=$cpus LEAP_TOOLCHAIN=$s/deps/leap/$name LEAP_LEAN_PATH="$(cat "$s/verif-elab/$p-env/lean-path.txt"):$image" \
+    python3 -B "$(dirname "$0")/window.py" --cpus "$cpus" "$d.window.json" taskset -c "$cpus" /usr/bin/systemd-run --user --scope -q --collect -p MemoryAccounting=yes bash -c \
     'python3 -B "$SAMPLER" "/sys/fs/cgroup$(cut -d: -f3- /proc/self/cgroup)/memory.stat" "$PEAK" & sampler=$!
      "$@"; status=$?; kill $sampler; wait $sampler; exit $status' _ \
     "$bin" build "${checkout[$p]}" "$deps" "$s/verif-elab/$p-env/modules" "$s/verif-elab/$p-env/meta" "$s/parse/stock/$p/export.jsonl" \
     "$d" "$@" > "$d.log" 2>&1 || echo "build failed: $p" >> "$d.log"
+  python3 -B "$(dirname "$0")/startup-lists.py" snapshot "$lists" > "$d.lists-after"
+  python3 -B "$(dirname "$0")/startup-lists.py" use "$d.lists-before" "$d.lists-after" > "$d.startup-list"
+  rm -f "$d.lists-before" "$d.lists-after"
   if [ -s "$d.peak" ] && [ -s "$d/memory.json" ]; then
     python3 -c 'import json, sys; p = sys.argv[1]; m = json.load(open(p)); m["peakCgroup"], m["peakCgroupMillis"], m["peakMemory"], m["peakMemoryMillis"], m["peakMemoryAnon"], m["peakMemoryFile"], m["peakCgroupPrivate"], m["peakCgroupShmem"], m["peakCgroupMapped"] = map(int, open(sys.argv[2]).read().split()); json.dump(m, open(p, "w"))' \
       "$d/memory.json" "$d.peak"
@@ -74,17 +85,26 @@ files_part() {
   file_build "$bin" "$p" "$dest" "$@"
   WARM=1 file_build "$bin" "$p" "$warm/$p-warm" "$@"
   if [ -d "$dest" ]; then
+    local cold_lanes warm_lanes
+    cold_lanes=$(find "$dest/lanes" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' 2>/dev/null | wc -l)
+    [ "$cold_lanes" -gt 0 ] || [ ! -s "$dest/status.jsonl" ] || cold_lanes=1
+    warm_lanes=$(find "$warm/$p-warm/lanes" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' 2>/dev/null | wc -l)
+    [ "$warm_lanes" -gt 0 ] || [ ! -s "$warm/$p-warm/status.jsonl" ] || warm_lanes=1
     python3 - "$dest/wall.json" "$dest.window.json" "$warm/$p-warm.window.json" \
-      "$(find "$dest/lanes" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' 2>/dev/null | wc -l)" "$("$(dirname "$0")/cpu-id.sh")" <<'PY'
+      "$cold_lanes" "$warm_lanes" "$("$(dirname "$0")/cpu-id.sh")" "${BENCH_WIDTH:-8}" "${LEAP_BUILD_LANES:-}" \
+      "$(cat "$dest.startup-list")" "$(cat "$warm/$p-warm.startup-list" 2>/dev/null)" <<'PY'
 import json, os, sys
-path, cold, warm, lanes, cpu = sys.argv[1:]
+path, cold, warm, lanes, warm_lanes, cpu, width, forced, startup_list, warm_startup_list = sys.argv[1:]
+width = int(width)
 cold = json.load(open(cold))
 warm = json.load(open(warm)) if os.path.exists(warm) else None
-json.dump({'wall': cold['wallSeconds'], 'warm': warm and warm['wallSeconds'], 'lanes': int(lanes), 'cpu': cpu,
-           'window': cold, 'warmWindow': warm}, open(path, 'w'))
+json.dump({'wall': cold['wallSeconds'], 'warm': warm and warm['wallSeconds'], 'lanes': int(lanes),
+           'warmLanes': int(warm_lanes) if warm else None, 'forcedLanes': bool(forced),
+           'startupList': startup_list, 'warmStartupList': warm_startup_list if warm else None,
+           'width': width, 'cpus': f'0-{width - 1}', 'cpu': cpu, 'window': cold, 'warmWindow': warm}, open(path, 'w'))
 PY
   fi
-  rm -f "$dest.window.json"
+  rm -f "$dest.window.json" "$dest.startup-list"
   [ "${STOCK_WALL:-}" != 1 ] || python3 -B "$(dirname "$0")/stock-wall.py" "$p" "$out/files/$p.stock-wall.json" > "$out/files/$p.stock-wall.log" 2>&1 || true
 }
 

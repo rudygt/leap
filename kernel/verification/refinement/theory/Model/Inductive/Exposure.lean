@@ -9,16 +9,15 @@ meta import Model.ProofParts
 /-!
 # Canonical head exposure, `defAuxEnv`, and container specialization (`Model.Inductive.Exposure`)
 
-Milestone 1c §5 (`exposure.md`):
-- §0: `dexprToOpen`, `openAtDepth`, `dexprOpenAt`, and `OpenTermH.LvlMapEq` structural lemmas.
-- §1: `ExposeStepCanon`, `exposeStepCanon_det`, `exposeStepCanon_not_pi`, `exposeStepT_to_canon`,
+- `dexprToOpen`, `openAtDepth`, `dexprOpenAt`, and `OpenTermH.LvlMapEq` structural lemmas.
+- `ExposeStepCanon`, `exposeStepCanon_det`, `exposeStepCanon_not_pi`, `exposeStepT_to_canon`,
   `exposeStepCanon_lvlMapEq`, `lvlMapEq_peel`, `unannotatesT_lvlMapEq`.
-- §2: `DefRowsRead`, `reads_substOne`, `reads_substLevels`, `reads_exposeStepCanon`,
+- `DefRowsRead`, `reads_substOne`, `reads_substLevels`, `reads_exposeStepCanon`,
   `reads_unannotates`, `reads_lvlMapEq_defeq`, `reads_lvlMapEq_exists`, `reads_ctxEquiv`.
-- §3: `defAuxSigs`, `defAuxHead`, `defAuxEnv`, `defAuxRoles`, `unfoldDefAux`, `defAuxEnv_envWF`,
+- `defAuxSigs`, `defAuxHead`, `defAuxEnv`, `defAuxRoles`, `unfoldDefAux`, `defAuxEnv_envWF`,
   `defAuxEnv_defRowsRead`, `unfoldDefAux_pub`, `unfoldDefAux_defeq`, `defAux_to_noRec`,
   `defAux_reads_meet`, `Expr.avoidsVar_rename`.
-- §4: `specOpen`, commutation lemmas, `unannotatesT_total`, `univCopy_lvlEq`,
+- `specOpen`, commutation lemmas, `unannotatesT_total`, `univCopy_lvlEq`,
   `specOpen_lvlMapEq_copyLevels_instTerms`, `reads_openAtDepth_iff`, `specOpen_reads`.
 -/
 

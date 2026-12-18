@@ -5,7 +5,7 @@ public import Model.Const
 public import SessionTheory.Inductive.Evidence
 
 /-!
-# Typed evidence of an inductive block (milestone 1c §§1.3.1–1.3.3)
+# Typed evidence of an inductive block
 
 Closing open trees (`OpenTerm.close`, `GenTerm.close`, `exists_fresh_names`), roles over a
 family-axiom world (`axPre`, `axRoles`, `axRoles_coord_none`, `axRoles_coord_fam`,
@@ -588,7 +588,7 @@ def SupportReadsT
 
 end ReadingPreds
 
-/-- Typed check evidence of a safe inductive block over host `P` (milestone 1c §1.3.3). -/
+/-- Typed check evidence of a safe inductive block over host `P`. -/
 structure BlockEv (P : Pred) (b : BlockDecl) (syn : BlockSyn b) : Type where
   universes_nodup : syn.universes.Nodup
   primNames_nodup : (b.types.map (·.sig.name)).Nodup

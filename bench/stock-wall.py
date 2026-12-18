@@ -22,11 +22,21 @@ projects = {'comppoly': scratch / 'projects/CompPoly', 'compstark': scratch / 'p
             'aeneas': scratch / 'aeneas-lib/backends/lean',
             # Strata's and Veil's packages are built in this VM's stock copies (stock-deps.sh), not in the shared data.
             'strata': Path.home() / 'stock-builds/strata', 'veil': Path.home() / 'stock-builds/veil'}
-p, out = sys.argv[1], Path(sys.argv[2])
+args = sys.argv[1:]
+width = int(os.environ.get('BENCH_WIDTH', '8'))
+if len(args) >= 2 and args[0] == '--width':
+    width, args = int(args[1]), args[2:]
+if width not in (8, 16):
+    sys.exit(f'stock-wall.py: unsupported width {width} (expected 8 or 16)')
+avail = os.cpu_count() or 0
+if avail < width:
+    sys.exit(f'stock-wall.py: requested {width} cores, machine has only {avail}')
+cpus = f'0-{width - 1}'
+p, out = args[0], Path(args[1])
 project = projects[p]
 modules = [f'+{f.removesuffix(".lean").replace("/", ".")}' for f in (scratch / f'baseline-run/out/{p}/files.txt').read_text().split()]
 env = {k: v for k, v in os.environ.items() if k not in ('LEAN_PATH', 'LEAN_NUM_THREADS')}
-env.update(LAKE_ARTIFACT_CACHE='false', LAKE_RESTORE_ARTIFACTS='false', LAKE_NO_CACHE='true')
+env.update(LEAN_NUM_THREADS=str(width), BENCH_CPUS=cpus, LAKE_ARTIFACT_CACHE='false', LAKE_RESTORE_ARTIFACTS='false', LAKE_NO_CACHE='true')
 def build(cold):
     """One build of P's own modules from a fresh copy; the page cache dropped first when COLD."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -36,17 +46,18 @@ def build(cold):
         if cold:
             subprocess.run(['bash', '-c', 'sync && echo 3 | sudo -n tee /proc/sys/vm/drop_caches > /dev/null'], check=True)
         window = Path(tmp) / 'window.json'
-        subprocess.run(['python3', '-B', str(Path(__file__).parent / 'window.py'), str(window),
-                        'taskset', '-c', '0-7', str(Path.home() / '.elan/bin/lake'), '--old', '--no-cache', 'build', *modules],
+        subprocess.run(['python3', '-B', str(Path(__file__).parent / 'window.py'), '--cpus', cpus, str(window),
+                        'taskset', '-c', cpus, str(Path.home() / '.elan/bin/lake'), '--old', '--no-cache', 'build', *modules],
                        cwd=tmp, env=env, check=True)
         return json.loads(window.read_text())
 
 
 windows = [build(True)]
-print(f'stock {p} cold run: {windows[0]["wallSeconds"]:.1f} s', flush=True)
+print(f'stock {p} ({width}c) cold run: {windows[0]["wallSeconds"]:.1f} s', flush=True)
 warm = build(False)
-print(f'stock {p} warm run: {warm["wallSeconds"]:.1f} s', flush=True)
+print(f'stock {p} ({width}c) warm run: {warm["wallSeconds"]:.1f} s', flush=True)
 cpu = subprocess.run([Path(__file__).parent / 'cpu-id.sh'], capture_output=True, text=True, check=True).stdout.strip()
 walls = [w['wallSeconds'] for w in windows]
-out.write_text(json.dumps({'project': p, 'cpu': cpu, 'walls': walls, 'wall': statistics.median(walls), 'warm': warm['wallSeconds'],
+out.write_text(json.dumps({'project': p, 'width': width, 'cpus': cpus, 'cpu': cpu, 'walls': walls,
+                           'wall': statistics.median(walls), 'warm': warm['wallSeconds'],
                            'windows': windows, 'warmWindow': warm}) + '\n')

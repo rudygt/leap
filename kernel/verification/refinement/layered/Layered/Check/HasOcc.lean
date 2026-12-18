@@ -6,7 +6,7 @@ import Layered.Check.NativeMatches
 # Occurrences of a Block's Types
 
 `inductive::has_occ` walks a term for a constant or projection owner among
-`names`, or a literal whose support names meet them (ideas/inductive-admission.md §5). A
+`names`, or a literal whose support names meet them (lab/ideas/kernel-soundness/inductive-admission.md §5). A
 walk from an empty visited set reports an occurrence exactly when one of the decoded roots has one.
 -/
 

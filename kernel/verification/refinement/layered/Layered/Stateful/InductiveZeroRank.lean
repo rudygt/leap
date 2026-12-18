@@ -4,10 +4,10 @@ import Layered.Stateful.PackedRewind
 import Layered.Stateful.PackedNestedFrames
 
 /-!
-# Milestone 3 Row N4: `check_zero_rank` and `check_zero_rank_inner` helper split (`inductive.rs`, `fd7185ea7f`)
+# Milestone 3 Row N4: `check_zero_rank` and `check_zero_rank_inner` helper split (`inductive.rs`)
 
-Complete statement decomposition for Row N4 of `stateful-layer-m3-inductive.md` (§§2.2, 2.4) against
-the `fd7185ea7f` extraction (`inductive.rs:2376-2663, 3350-3567`):
+Complete statement decomposition for Row N4 (`check_zero_rank` and `check_zero_rank_inner` in
+`inductive.rs`):
 - Handle/name well-formedness bundles for `inductive.Ind`, `inductive.Ctor`, and `inductive.Nested`
   (`IndHandlesIn`, `IndNamesIn`, `CtorHandlesIn`, `CtorNamesIn`, name-blind `NestedTermsWF`, and
   full `NestedWF`);

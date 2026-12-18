@@ -7,7 +7,7 @@ public import SessionTheory.Rows
 /-!
 # Canonical quotient signatures
 
-Theory paper §4.5: readings of canonical raw trees are unique saturating a head term
+Readings of canonical raw trees are unique saturating a head term
 β-reduces to its body (Q2); the canonical quotient signatures read as the calculus's quotient
 types (Q3) and convert to them (Q4).
 -/

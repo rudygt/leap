@@ -6,6 +6,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+
 fixtures = Path(__file__).resolve().parent
 logs = Path(sys.argv[1])
 

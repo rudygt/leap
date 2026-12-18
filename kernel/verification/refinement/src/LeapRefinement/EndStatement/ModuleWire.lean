@@ -21,9 +21,8 @@ beyond what the reader checks:
   `bootstrapInductive → tag = .stockBootstrap` (`decls.rs:37,311-313`);
 - empty trailing bytes after the declaration payloads (`mod.rs:519`, `wire.rs:91-97`).
 
-This file defines the format that the end statement's external-bytes premise reads (`decode` of
-`ideas/kernel-soundness/kernel-end-statement.md` §4.1 for the section format). It is statement
-text: a change to it is an interface change and needs both reviewers' signatures. -/
+This file defines the section format that the end statement's external-bytes premise reads.
+It is statement text: a change to it is an interface change and needs both reviewers' signatures. -/
 
 set_option autoImplicit false
 

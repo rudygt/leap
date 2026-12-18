@@ -31,7 +31,7 @@ inductive RoleCoord {ζ : Sigs} : Type where
   | quotLift (η : Head ζ .quot)
   | quotInd (η : Head ζ .quot)
 
-/-- Entry position of the underlying logical head for every role constructor (§2.1). -/
+/-- Entry position of the underlying logical head for every role constructor. -/
 def RoleCoord.entryIndex {ζ : Sigs} : RoleCoord (ζ := ζ) → Nat
   | .const _ _ η => η.position
   | .ind η _ => η.position
@@ -69,7 +69,7 @@ def IndBlockDecor.map {ζ₁ ζ₂ : Sigs} {E₁ : Env ζ₁} {E₂ : Env ζ₂}
   srcFields := fun s c => (d.srcFields s c).map pre.sigs
   onlyProp := d.onlyProp
 
-/-! ### §2.3 Let-bearing local telescopes (`LocalTele`), `denoteCoord`, literals, `ExprDenotes` -/
+/-! ### Let-bearing local telescopes (`LocalTele`), `denoteCoord`, literals, `ExprDenotes` -/
 
 /-- Local telescope with genuine variables (`snocVar`) and local definitions (`snocLet`),
 mapping `n` source binders into a variable-only `Metalean` context `toCtx : Ctx ζ ℓ 0 m`
@@ -154,7 +154,7 @@ def publicCaseTele {ζ : Sigs} (E : Env ζ) {ι : IndSig} (η : Head ζ (.induct
     (allIhType E η ls ps ms t c (publicIhCoreIdx d t c k)).subst fieldPermSubst
   pubFields ++ Ctx.ofTypes pubBaseIh
 
-/-- Public minor type for constructor `(t, c)` using `publicCaseTele` (§2.3). -/
+/-- Public minor type for constructor `(t, c)` using `publicCaseTele`. -/
 def publicCaseType {ζ : Sigs} (E : Env ζ) {ι : IndSig} (η : Head ζ (.inductive ι))
     {ℓ n : Nat} (ls : Fin ι.nlevels → Level ℓ)
     (ps : Fin ι.nparams → Expr ζ ℓ n) (ms : ι.SortIdx → Expr ζ ℓ n)
@@ -211,7 +211,7 @@ def publicAuxCaseBinders {ζ : Sigs} (E : Env ζ) {ι : IndSig} (η : Head ζ (.
            | .inr b => .var ((b.natAdd (ι.nparams + ι.nsorts)).castAdd (Fin.sum ι.nctors)))
       d (.inr a) c
 
-/-- Build the public recursor telescope with permuted minor types (`recrHeadSpecWithPerm`, §2.3),
+/-- Build the public recursor telescope with permuted minor types (`recrHeadSpecWithPerm`),
 matching `Env.allRecrTele` component-for-component with zero fallbacks. -/
 def publicRecrTele {ζ : Sigs} (E : Env ζ) {ι : IndSig} (η : Head ζ (.inductive ι))
     {ℓ : Nat} (s : ι.SortIdx) (ls : Fin ι.nlevels → Level ℓ) (l : Level ℓ)
@@ -228,7 +228,7 @@ def publicRecrTele {ζ : Sigs} (E : Env ζ) {ι : IndSig} (η : Head ζ (.induct
     publicAuxCaseBinders E η ls d ++
     E.allIndexTele η ls s ps).snoc maj
 
-/-- Public-order recursor head specification (`ideas/kernel-end-statement.md` §2.3):
+/-- Public-order recursor head specification:
 λ over the public telescope (`publicRecrTele`), then the saturated `.recr η s ls l` at its
 parameters, motives, adapted minors, indices and major. Each core minor adapter is λ over
 positional fields and IHs followed by the public minor applied to those variables in public
@@ -285,7 +285,7 @@ def fixedSpellings : List Lean.Name :=
   -- 4 binder annotation gadgets (`inductive::Gadgets`):
     `outParam, `semiOutParam, `optParam, `autoParam ]
 
-/-- Public-order symbolic redex context `P, M, m, f` for recursor rule `(t, c)` (§3.2). -/
+/-- Public-order symbolic redex context `P, M, m, f` for recursor rule `(t, c)`. -/
 def publicRuleRedexCtx {ζ : Sigs} (E : Env ζ) {ι : IndSig} (η : Head ζ (.inductive ι))
     {ℓ : Nat} (ls : Fin ι.nlevels → Level ℓ) (l : Level ℓ)
     (d : IndBlockDecor E η) (t : ι.SortIdx) (c : Fin (ι.allNctors t)) :
@@ -302,7 +302,7 @@ def publicRuleRedexCtx {ζ : Sigs} (E : Env ζ) {ι : IndSig} (η : Head ζ (.in
     pubFields
 
 /-- Return type `M_t resultIndices (ctor P f)` of the symbolic redex for rule `(t, c)` in
-`publicRuleRedexCtx` (§3.2). -/
+`publicRuleRedexCtx`. -/
 def publicRuleRedexRet {ζ : Sigs} (E : Env ζ) {ι : IndSig} (η : Head ζ (.inductive ι))
     {ℓ : Nat} (ls : Fin ι.nlevels → Level ℓ)
     (d : IndBlockDecor E η) (t : ι.SortIdx) (c : Fin (ι.allNctors t)) :
@@ -335,13 +335,13 @@ def publicRuleRedexRet {ζ : Sigs} (E : Env ζ) {ι : IndSig} (η : Head ζ (.in
   (mVar.apps is).app ctorApp
 
 /-- Closed symbolic redex Π-type `Π P M m f, M_t resultIndices (ctor P f)` of recursor rule
-`(t, c)` in public order (§3.2). -/
+`(t, c)` in public order. -/
 def publicRuleRedexPiType {ζ : Sigs} (E : Env ζ) {ι : IndSig} (η : Head ζ (.inductive ι))
     {ℓ : Nat} (ls : Fin ι.nlevels → Level ℓ) (l : Level ℓ)
     (d : IndBlockDecor E η) (t : ι.SortIdx) (c : Fin (ι.allNctors t)) : Expr ζ ℓ 0 :=
   (publicRuleRedexCtx E η ls l d t c).pi (publicRuleRedexRet E η ls d t c)
 
-/-- Saturated recursor redex `r_t P M m resultIndices (ctor P f)` in `publicRuleRedexCtx` (§3.2). -/
+/-- Saturated recursor redex `r_t P M m resultIndices (ctor P f)` in `publicRuleRedexCtx`. -/
 def publicRuleSaturatedRedex {ζ : Sigs} (E : Env ζ) {ι : IndSig} (η : Head ζ (.inductive ι))
     {ℓ : Nat} (ls : Fin ι.nlevels → Level ℓ) (l : Level ℓ)
     (d : IndBlockDecor E η) (t : ι.SortIdx) (c : Fin (ι.allNctors t)) :
@@ -372,11 +372,11 @@ def publicRuleSaturatedRedex {ζ : Sigs} (E : Env ζ) {ι : IndSig} (η : Head �
   (((recrHeadSpecWithPerm E η t ls l d).term.wkClosed.apps prefixVars).apps is).app ctorApp
 
 /-- `StageOwnerOK K η` holds iff all head rules are permitted at `η` under `K`
-(automatic when `K = .all`; excludes the new head in private formation stages F/C/R₀, §2.3). -/
+(automatic when `K = .all`; excludes the new head in private formation stages F/C/R₀). -/
 def StageOwnerOK {ζ : Sigs} {ι : IndSig} (K : HeadRuleSet ζ) (η : Head ζ (.inductive ι)) : Prop :=
   ∀ k : HeadRuleKind, K.allow η k
 
-/-- Split a positional field index in `Fin (nfields + nrecFields)` at the ordinary-field count (§2.3). -/
+/-- Split a positional field index in `Fin (nfields + nrecFields)` at the ordinary-field count. -/
 def splitFields {a b : Nat} (i : Fin (a + b)) : Fin a ⊕ Fin b :=
   if h : i.val < a then
     .inl ⟨i.val, h⟩
@@ -392,7 +392,7 @@ def SrcFieldMentioned {ζ : Sigs} {ι : IndSig} {sSort : Fin ι.nsorts} {c : Fin
     (srcFields.entry (p := ι.nparams + k) (by omega) (by omega)).mentions
       ⟨ι.nparams + f, by omega⟩ = true
 
-/-- Telescope-wide projection admissibility (`ideas/kernel-soundness/kernel-end-statement.md` §2.3):
+/-- Telescope-wide projection admissibility:
 `GenericProjOK` for the target field `idx` and for every earlier public field `f < idx.val`
 syntactically mentioned anywhere in the remaining public constructor telescope `srcFields`. -/
 def TelescopeProjOK {ζ : Sigs} (E : Env ζ) {ι : IndSig} (η : Head ζ (.inductive ι))
@@ -420,9 +420,9 @@ theorem TelescopeProjOK.instL {ζ : Sigs} {E : Env ζ} {ι : IndSig} {η : Head 
     let ⟨vf, hgp⟩ := h.2 f hfi hft hm
     ⟨vf{ls'}, hgp.instL ls'⟩⟩
 
-/-! ### §3.2 Private formation stages (`F`, `C`, `R₀`) and inductive block correspondence -/
+/-! ### Private formation stages (`F`, `C`, `R₀`) and inductive block correspondence -/
 
-/-- Stage `F` head-rule set (`ideas/inductive-admission.md:30-38`): earlier heads unrestricted,
+/-- Stage `F` head-rule set (`lab/ideas/kernel-soundness/inductive-admission.md:30-38`): earlier heads unrestricted,
 new inductive head permits `.indDF` only (no constructors, no recursor, no ι/projections on `Head.here`). -/
 def stageFRules {ζ₀ : Sigs} {ι : IndSig} : HeadRuleSet (ζ₀.snoc (.inductive ι)) :=
   HeadRuleSet.noRec
@@ -442,7 +442,7 @@ def stageR0Rules {ζ₀ : Sigs} {ι : IndSig} : HeadRuleSet (ζ₀.snoc (.induct
     | .there _ => True
     | .here    => k = .indDF ∨ k = .ctorDF ∨ k = .recrDF
 
-/-- `TypedFieldExchange` (`ideas/kernel-end-statement.md` §3.2):
+/-- `TypedFieldExchange`:
 requires well-formed public and positional field contexts in `stageFRules`, well-typed inverse
 variable substitutions `toPubSubst` / `toPosSubst` induced by `ctorPerm`, explicit `TypeEqR`
 domain agreement for every ordinary and recursive field (carrying binder telescopes, target sorts,
@@ -531,7 +531,7 @@ inductive RawUniv where
   deriving DecidableEq
 
 /-- Structural raw expression tree decoded from `CapturedArenas` (for exact structural key
-comparison and FIFO nested discovery in `ideas/inductive-admission.md` §§6–7). -/
+comparison and FIFO nested discovery in `lab/ideas/kernel-soundness/inductive-admission.md` §§6–7). -/
 inductive RawExpr where
   | bound (idx : Nat)
   | sort (u : RawUniv)
@@ -586,7 +586,7 @@ def globalMinorIdx {ι : IndSig} (idx : ι.SortIdx) (c : Fin (ι.allNctors idx))
   | .inr a => Fin.sum ι.nctors + (Fin.encodeSigma ι.auxNctors ⟨a, c⟩).val
 
 /-- Well-formedness of a `LocalTele` under `E`: at each prefix `A[σ]` is a type and a `let`
-has `v[σ] : A[σ]`, with `σ = Ξ.letSubst` at that prefix (§4.1 line 378). -/
+has `v[σ] : A[σ]`, with `σ = Ξ.letSubst` at that prefix. -/
 inductive LocalTeleWF {ζ : Sigs} (E : Env ζ) {ℓ : Nat} :
     {n m : Nat} → LocalTele ζ ℓ n m → Prop where
   | nil : LocalTeleWF E .nil

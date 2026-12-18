@@ -3,7 +3,7 @@ module
 public import Model.Inductive.RecGen
 
 /-!
-# Generated recursor row correspondence (milestone 1c §4, IT §9 G1–G5)
+# Generated recursor row correspondence
 
 Builds on `RecGen` (`genCtor_reads_spec`, `restoreExpr_reads_conv`, `auxTemplate_instLamsT_reads`)
 and `RecSpec` (`recrHeadSpecWithPerm_wf`, `publicRule_beta_iota`) to establish:

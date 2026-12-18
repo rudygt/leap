@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Audit one checked-out commit on a Boat proof VM. Usage: run.sh OUT PREV
+# Audit one checked-out commit. Usage: run.sh OUT PREV
 set -uo pipefail
 
 [[ $# == 2 && -n $1 ]] || exit 2
@@ -65,9 +65,37 @@ grep -Eq 'Checked [1-9][0-9]* refinement theorems against the library axiom boun
 grep -Eq '^info: audit/ReleaseAudit/TransferImports\.lean:[0-9]+:[0-9]+: 0 refinement theorems reach sorryAx\.$' "$log" ||
   fail "Refinement theorems reach sorryAx" 1
 python3 ../audit/premises.py "$log" "$out" "$previous" || fail "Incomplete premise report" 2
-if grep -Eq '^warning: (audit|layered|models|src|generated)/' "$log"; then
+if grep -Eq '^warning: (audit|layered|models|src|generated|theory)/' "$log"; then
   fail "Refinement emitted a warning" 1
 fi
-lake env python3 ../audit/fixtures/check.py "$out/build/fixtures" >"$out/build/fixtures.log" 2>&1 ||
+lake env python3 -B ../audit/fixtures/check.py "$out/build/fixtures" >"$out/build/fixtures.log" 2>&1 ||
   fail "Release-audit fixture failed" 1
+replay_targets_out=$(
+  python3 -I -c "import tomllib; print('\n'.join(tomllib.load(open('lakefile.toml', 'rb'))['defaultTargets']))"
+) || fail "Could not read defaultTargets from lakefile.toml" 2
+mapfile -t replay_targets <<< "$replay_targets_out"
+[[ ${#replay_targets[@]} -gt 0 && -n ${replay_targets[0]} ]] || fail "No defaultTargets in lakefile.toml" 2
+replay_pids=()
+replay_names=()
+for tgt in "${replay_targets[@]}"; do
+  lake env leanchecker --fresh "$tgt" >"$out/build/leanchecker-$tgt.log" 2>&1 &
+  replay_pids+=("$!")
+  replay_names+=("$tgt")
+done
+(
+  cd "$root/kernel/verification/metalean" &&
+    lake build >"$out/build/metalean-build.log" 2>&1 &&
+    lake env leanchecker --fresh Metalean >"$out/build/leanchecker-Metalean.log" 2>&1
+) &
+replay_pids+=("$!")
+replay_names+=("Metalean")
+replay_failed=()
+for i in "${!replay_pids[@]}"; do
+  if ! wait "${replay_pids[$i]}"; then
+    replay_failed+=("${replay_names[$i]}")
+  fi
+done
+if [[ ${#replay_failed[@]} -gt 0 ]]; then
+  fail "Stock leanchecker replay failed (${replay_failed[*]}); see build/leanchecker-*.log and build/metalean-build.log" 1
+fi
 echo pass >"$out/verdict"

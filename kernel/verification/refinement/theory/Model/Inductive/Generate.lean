@@ -3,7 +3,7 @@ module
 public import Model.Inductive.Syntax
 
 /-!
-# Recursor generation and restoration (milestone 1c §1.3.4)
+# Recursor generation and restoration
 
 `ExposeStepT`, `OpenTermH.Simple`, `OpenTermH.isWhnfShape`, `FormerOpensT`, `memberHeadT`,
 `totalCtorsT`, `GenerateViewsT`, `ScopedG`, `BinderScopeG`, `genBinderIdsG`, `GenInputWFT`,
