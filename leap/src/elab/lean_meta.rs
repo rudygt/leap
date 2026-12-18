@@ -4132,7 +4132,18 @@ fn verify_command_file_name_non_interference<C: Core>(
         || env::forwarded_mark(rt) != forwarded0
         || rt.elab().realized_undo.len() != mark0
     {
-        { let __m = { let e = rt.elab(); e.m.st_ref().names.display(e.module) }; eprintln!("FNPROBE {} early-3", __m); }
+        {
+            let e = rt.elab();
+            let __m = e.m.st_ref().names.display(e.module);
+            eprintln!("FNPROBE {} early-3 scopes={} frame={} nonundo={} clean={} gen={} envlen={}->{} auxdecls={}->{} parser={}->{} applied={}->{} fwd={} realized={}->{}",
+                __m, scopes1_none, scope_frame1.is_unchanged(), undo1.non_undoable, observed_is_probe_clean(cmd_obs1),
+                e.reset_generation == generation, env_len_before, e.m.env().len(), queued, e.aux_decls.len(),
+                parser_before, e.effects.parser.len(), applied_before, rt.host.applied_parser_effects.len(),
+                env::forwarded_mark(rt) == forwarded0, mark0, rt.elab().realized_undo.len());
+            let e = rt.elab();
+            let names: Vec<String> = if e.m.env().len() > env_len_before { e.m.env().names_since(env_len_before).take(8).map(|n| e.m.st_ref().names.display(n).to_string()).collect() } else { Vec::new() };
+            eprintln!("FNPROBE {} early-3 recent consts {:?} obs_reads={:?}", __m, names, cmd_obs1.read_details.iter().map(|r| r.raw.display().to_string()).collect::<Vec<_>>());
+        }
         return false;
     }
     let Some(real_file_obj) = rt.host.file_name_obj.clone() else {
