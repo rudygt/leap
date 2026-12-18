@@ -1062,3 +1062,24 @@ run_meta pure ()
     let project = check_project(&[("CompPoly", &source)]);
     check_pool_output(&project, "CompPoly");
 }
+
+#[test]
+fn proof_pool_reserves_linter_names_on_the_command_thread() {
+    let mut source = proof_pool_module("public meta import Lean.Elab.Tactic.BuiltinTactic");
+    source.push_str(r#"
+run_meta do Lean.logInfo (toString (← Lean.mkAuxDeclName `match))
+set_option Elab.async false
+run_meta do Lean.logInfo (toString (← Lean.mkAuxDeclName `match))
+set_option Elab.async true
+run_meta do Lean.logInfo (toString (← Lean.mkAuxDeclName `match))
+"#);
+    let project = check_project(&[("CompPoly", &source)]);
+    let out = project.0.join("out");
+    assert_eq!(rows(&out)[0]["workerProofs"], 60);
+    let messages = std::fs::read_to_string(out.join("CompPoly.messages")).unwrap();
+    assert_eq!(messages, concat!(
+        "69:0-69:8: info: _private.CompPoly.0.match_66\n",
+        "71:0-71:8: info: _private.CompPoly.0.match_67\n",
+        "73:0-73:8: info: _private.CompPoly.0.match_68\n",
+    ));
+}

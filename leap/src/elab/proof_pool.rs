@@ -519,6 +519,11 @@ pub(crate) fn try_offload_command_linters(
     let receiver = session.ensure_worker_capacity(e, 1)?.submit_lint(producers, move |worker, cursor| {
         run_lint_job(packet, worker, cursor)
     })?;
+    // runLintersAsync uses wrapAsyncAsSnapshot once. The worker starts
+    // with the pre-fork generator, while the parent keeps the next index.
+    if e.scope_option("Elab.async").as_deref() != Some("false") {
+        e.with_command_aux_names(|me| me.aux_name_idx += 1);
+    }
     session.pending_lints.push_back(PendingLint { cmd_id, receiver });
     e.proof_pool = Some(session);
     Ok(true)
