@@ -63,6 +63,8 @@ pub(crate) struct Base<T> {
 struct Flat<T> {
     prefix_len: usize,
     chunks: Vec<Chunk<T>>,
+    /// Chunk containing the first record of each block after the image prefix.
+    block_chunks: Vec<usize>,
     sealed_len: usize,
     tail: Vec<T>,
     pages: Option<page_cache::Pages<T>>,
@@ -72,6 +74,21 @@ struct Chunk<T> {
     start: usize,
     values: Arc<Vec<T>>,
 }
+// One index word per 1024 sealed records. Most blocks lie entirely in one chunk.
+const BLOCK_RECORDS: usize = 1024;
+
+impl<T> Flat<T> {
+    fn seal_chunk(&mut self, mut values: Vec<T>) {
+        debug_assert!(!values.is_empty());
+        values.shrink_to_fit();
+        let start = self.sealed_len;
+        self.sealed_len += values.len();
+        let blocks = (self.sealed_len - self.prefix_len).div_ceil(BLOCK_RECORDS);
+        self.block_chunks.resize(blocks, self.chunks.len());
+        self.chunks.push(Chunk { start, values: Arc::new(values) });
+    }
+}
+
 impl<T> Default for Base<T> {
     fn default() -> Self {
         Self::new()
@@ -95,6 +112,7 @@ impl<T> Base<T> {
             flat: Some(Flat {
                 prefix_len: len,
                 chunks: Vec::new(),
+                block_chunks: Vec::new(),
                 sealed_len: len,
                 tail: Vec::new(),
                 pages: Some(pages),
@@ -107,24 +125,18 @@ impl<T> Base<T> {
         let flat = self.flat.get_or_insert_with(|| Flat {
             prefix_len: 0,
             chunks: Vec::new(),
+            block_chunks: Vec::new(),
             sealed_len: 0,
             tail: Vec::new(),
             pages: None,
         });
         // An imageless base's values come first: they are the sequence's prefix.
         if !self.values.is_empty() {
-            let mut values = std::mem::take(&mut self.values);
-            values.shrink_to_fit();
-            let start = flat.sealed_len;
-            flat.sealed_len += values.len();
-            flat.chunks.push(Chunk { start, values: Arc::new(values) });
+            flat.seal_chunk(std::mem::take(&mut self.values));
         }
         if !flat.tail.is_empty() {
-            let mut tail = std::mem::take(&mut flat.tail);
-            tail.shrink_to_fit();
-            let start = flat.sealed_len;
-            flat.sealed_len += tail.len();
-            flat.chunks.push(Chunk { start, values: Arc::new(tail) });
+            let tail = std::mem::take(&mut flat.tail);
+            flat.seal_chunk(tail);
         }
     }
     /// A base denoting the same sequence, sharing this one's image decode cache and sealed chunks, with a private
@@ -139,6 +151,7 @@ impl<T> Base<T> {
             flat: Some(Flat {
                 prefix_len: flat.prefix_len,
                 chunks: flat.chunks.iter().map(|c| Chunk { start: c.start, values: Arc::clone(&c.values) }).collect(),
+                block_chunks: flat.block_chunks.clone(),
                 sealed_len: flat.sealed_len,
                 tail: Vec::new(),
                 pages: flat.pages.as_ref().map(page_cache::Pages::share),
@@ -198,9 +211,15 @@ impl<T> Base<T> {
         let flat = self.flat.as_ref()?;
         if i >= flat.sealed_len { return flat.tail.get(i - flat.sealed_len); }
         if i < flat.prefix_len { return Some(flat.pages.as_ref()?.get(i)); }
-        // The last chunk starting at or before `i` holds it: chunks are contiguous from `prefix_len`.
-        let at = flat.chunks.partition_point(|c| c.start <= i).checked_sub(1)?;
-        let chunk = &flat.chunks[at];
+        let block = (i - flat.prefix_len) / BLOCK_RECORDS;
+        let first = flat.block_chunks[block];
+        let chunk = &flat.chunks[first];
+        if let Some(value) = chunk.values.get(i - chunk.start) { return Some(value); }
+        // A block straddling a seal can contain several more chunks, including singletons.
+        let end = flat.block_chunks.get(block + 1).copied().unwrap_or(flat.chunks.len() - 1);
+        let rest = &flat.chunks[first + 1..=end];
+        let at = rest.partition_point(|c| c.start <= i).checked_sub(1)?;
+        let chunk = &rest[at];
         chunk.values.get(i - chunk.start)
     }
     pub(crate) fn capacity(&self) -> usize {
@@ -301,7 +320,7 @@ impl<T: PageRecord> Index<usize> for Base<T> {
 }
 
 /// Stable, kernel-owned `leap-splitmix32-v1` hashing. Equal borrowed and owned
-/// keys have equal hashes. The on-disk algorithm is independent of crate Hash.
+/// keys have equal hashes and dense IDs. The on-disk algorithm is independent of crate Hash.
 pub(crate) trait StableHash {
     fn stable_hash(&self) -> u32;
     fn dense_id(&self) -> Option<usize> {
@@ -388,6 +407,8 @@ pub(crate) struct Map<K, V> {
     flat: Option<Arc<FlatMap<K, V>>>,
     /// Immutable sealed post-image layers shared across frozen bases and thawed inputs (newest last).
     sealed: Vec<Arc<FxHashMap<K, V>>>,
+    /// Dense IDs below this bound cannot shadow an image entry in any sealed layer.
+    sealed_min: usize,
     local: FxHashMap<K, V>,
     removed: FxHashSet<K>,
     len: usize,
@@ -404,6 +425,7 @@ impl<K, V> Default for Map<K, V> {
         Self {
             flat: None,
             sealed: Vec::new(),
+            sealed_min: usize::MAX,
             local: FxHashMap::default(),
             removed: FxHashSet::default(),
             len: 0,
@@ -416,6 +438,7 @@ impl<K: Clone, V: Clone> Clone for Map<K, V> {
         Self {
             flat: self.flat.clone(),
             sealed: self.sealed.clone(),
+            sealed_min: self.sealed_min,
             local: self.local.clone(),
             removed: self.removed.clone(),
             len: self.len,
@@ -576,6 +599,9 @@ impl<K: Hash + Eq + StableHash, V> Map<K, V> {
         }
         let mut chunk = std::mem::take(&mut self.local);
         chunk.shrink_to_fit();
+        if let Some(min) = chunk.keys().filter_map(StableHash::dense_id).min() {
+            self.sealed_min = self.sealed_min.min(min);
+        }
         self.sealed.push(Arc::new(chunk));
         if self.sealed.len() > 4 {
             let total: usize = self.sealed.iter().map(|m| m.len()).sum();
@@ -595,6 +621,7 @@ impl<K: Hash + Eq + StableHash, V> Map<K, V> {
         Self {
             flat: Some(Arc::new(FlatMap { entries, lookup })),
             sealed: Vec::new(),
+            sealed_min: usize::MAX,
             local: FxHashMap::default(),
             removed: FxHashSet::default(),
             len,
@@ -637,15 +664,17 @@ impl<K: Hash + Eq + StableHash, V> Map<K, V> {
         }
         self.get_base(key)
     }
-    #[cold]
+    #[inline]
     fn get_base<Q: Hash + Eq + StableHash + ?Sized>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
         (K, V): PageRecord,
     {
-        for layer in self.sealed.iter().rev() {
-            if let Some(value) = layer.get(key) {
-                return Some(value);
+        if key.dense_id().is_none_or(|id| id >= self.sealed_min) {
+            for layer in self.sealed.iter().rev() {
+                if let Some(value) = layer.get(key) {
+                    return Some(value);
+                }
             }
         }
         let flat = self.flat.as_ref()?;
@@ -848,6 +877,7 @@ mod tests {
             flat: Some(Flat {
                 prefix_len: usize::MAX,
                 chunks: Vec::new(),
+                block_chunks: Vec::new(),
                 sealed_len: usize::MAX,
                 tail: Vec::new(),
                 pages: None,
@@ -972,6 +1002,19 @@ mod tests {
         assert!(!shared.can_rewind(109) && shared.can_rewind(110));
         shared.truncate(111);
         assert_eq!((shared.len(), shared[110]), (111, Ordinal(555)));
+        shared.seal();
+        shared.reserve(32);
+        let capacity = shared.capacity();
+        shared.seal();
+        assert_eq!(shared.capacity(), capacity);
+        let end = 111 + BLOCK_RECORDS as u64;
+        shared.append(&mut (111..end).map(Ordinal).collect());
+        shared.seal();
+        let snapshot = shared.share();
+        assert_eq!(snapshot[110], Ordinal(555));
+        for i in 111..end {
+            assert_eq!(snapshot[i as usize], Ordinal(i));
+        }
 
         let mut imageless = Base::new();
         imageless.append(&mut vec![7u64, 8, 9]);
@@ -980,6 +1023,41 @@ mod tests {
         imageless.append(&mut vec![10]);
         assert_eq!((copy.len(), copy[2], imageless[3]), (3, 9, 10));
         assert!(copy.contiguous().is_empty());
+    }
+
+    #[test]
+    fn block_index_tracks_seals_within_and_across_blocks() {
+        let mut base = Base::new();
+        for n in [3, BLOCK_RECORDS - 4, 1, 1, 2 * BLOCK_RECORDS + 7, 1, 2] {
+            let start = base.len();
+            base.append(&mut (start..start + n).map(|i| i as u64).collect());
+            base.seal();
+            let copy = base.share();
+            for i in 0..copy.len() {
+                assert_eq!(copy[i], i as u64);
+            }
+            assert!(copy.get(copy.len()).is_none());
+        }
+    }
+
+    #[test]
+    fn dense_seals_track_lower_keys_and_preserve_image_overrides() {
+        let mut base = Base::new();
+        base.append(&mut vec![(3u32, 30u32), (7, 70)]);
+        let hashes = [3u32.stable_hash(), 7u32.stable_hash()];
+        let mut map = Map::from_mapped_hash(base, packed::HashSlots::owned(table(&hashes)));
+        map.insert(100, 1);
+        map.seal();
+        let copy = map.clone();
+        assert_eq!(copy.get(&7), Some(&70));
+        for key in [7, 99, 80, 55, 3] {
+            map.insert(key, key + 1);
+            map.seal();
+            assert_eq!(map.get(&key), Some(&(key + 1)));
+        }
+        assert_eq!(map.get(&7), Some(&8));
+        assert_eq!(copy.get(&3), Some(&30));
+        assert_eq!(copy.get(&100), Some(&1));
     }
 
     #[test]
