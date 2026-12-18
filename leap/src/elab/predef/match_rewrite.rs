@@ -205,7 +205,10 @@ impl<C: Core> Elab<C> {
         let heq = self.m.n("HEq");
         let (alpha, a, b, is_heq) = match self.m.st_ref().const_name(f) {
             Some(n) if n == heq && args.len() == 4 => {
+                let t0 = self.m.instantiate_mvars(t);
+                { use std::io::Write; if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/eqn.log") { let _ = writeln!(f, "reflfor: {}", format!("heq target now {}", self.show(t0))); } }
                 if !self.m.is_def_eq(args[0], args[2])? {
+                    { use std::io::Write; if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/eqn.log") { let _ = writeln!(f, "reflfor: {}", format!("types not defeq: {} vs {}", self.show(args[0]), self.show(args[2]))); } }
                     return Ok(false);
                 }
                 (args[0], args[1], args[3], true)
@@ -216,6 +219,7 @@ impl<C: Core> Elab<C> {
             },
         };
         if !self.m.is_def_eq(a, b)? {
+            { use std::io::Write; if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/eqn.log") { let _ = writeln!(f, "reflfor: {}", format!("sides not defeq: {} vs {}", self.show(a), self.show(b))); } }
             return Ok(false);
         }
         let u = self.m.get_level(alpha)?;
