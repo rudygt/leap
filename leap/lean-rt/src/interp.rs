@@ -1797,11 +1797,10 @@ impl<H: Host> Rt<H> {
     #[inline(always)]
     pub fn object_args<'a, const N: usize>(&self, args: &'a [u64], indices: [usize; N]) -> Option<[Ref<'a>; N]> {
         let h = self.fns[self.current() as usize].head.as_ref()?;
-        let params = &h.params;
         let mut out = [Ref::scalar(0); N];
         for (slot, i) in out.iter_mut().zip(indices) {
-            let (p, &a) = (params.get(i)?, args.get(i)?);
-            if !p.ty.is_obj() { return None; }
+            let &a = args.get(i)?;
+            if !h.param_type(i)?.is_obj() { return None; }
             // SAFETY: an object argument of the running call, alive while its arguments are.
             *slot = unsafe { <Ref<'a> as crate::typed::Param>::take(a) };
         }
@@ -2572,11 +2571,51 @@ impl<H: Host> Rt<H> {
                 }
             }
         }
-        self.call_applied(f, args)
+        self.call(f, args)
     }
 
     /// Call function `f` with arguments as its declaration takes them (owned or borrowed).
     pub fn call(&mut self, f: u32, args: &[u64]) -> R<u64> {
+        // A saturated closure and a direct call pass the same argument words with the same
+        // ownership. Dispatch both from the resolved entry, keeping frames for trap attribution.
+        #[cfg(not(feature = "rc-check"))]
+        if !self.trace && self.profile.is_none() {
+            match self.entry.get_copy(f as usize) {
+                Entry::Ir(code) => {
+                    let metered = self.meter_switch(1);
+                    let result = self.enter(f, code, args);
+                    self.meter_switch(metered);
+                    return result;
+                }
+                Entry::Prim(p, mut owned, host) => {
+                    let base = self.frames.len();
+                    self.frames.push(f);
+                    let metered = self.meter_switch(if host { 2 } else { 1 });
+                    let result = p(self, args);
+                    self.meter_switch(metered);
+                    self.unwind_frames(base, result.is_err());
+                    while owned != 0 {
+                        // SAFETY: owned argument bit from `resolve_primitive_entry` for an `Own::Borrow` primitive.
+                        drop(unsafe { Obj::from_word(args[owned.trailing_zeros() as usize]) });
+                        owned &= owned - 1;
+                    }
+                    return result;
+                }
+                Entry::Native(n) => {
+                    let base = self.frames.len();
+                    let metered = self.meter_switch(1);
+                    let result = self.call_native(n, args);
+                    self.unwind_frames(base, result.is_err());
+                    self.meter_switch(metered);
+                    return result;
+                }
+                _ => {}
+            }
+        }
+        self.call_slow(f, args)
+    }
+
+    fn call_slow(&mut self, f: u32, args: &[u64]) -> R<u64> {
         let metered = if let Some(meter) = &mut self.meter {
             let fun = &self.fns[f as usize];
             meter.switch(if fun.host && fun.kind.is_prim() { 2 } else { 1 })
@@ -2620,7 +2659,7 @@ impl<H: Host> Rt<H> {
         let fun = &self.fns[f as usize];
         let Some((p, own)) = fun.kind.as_prim() else { return };
         if !matches!(self.entry[f as usize], Entry::Slow) { return; }
-        let Some(h) = &fun.head else { return };
+        let Some(h) = fun.head.as_deref() else { return };
         if h.params.len() > 64 { return; }
         let mut owned = 0u64;
         if own == Own::Borrow {
@@ -2666,11 +2705,6 @@ impl<H: Host> Rt<H> {
 
     fn call_checked(&mut self, f: u32, args: &[u64]) -> R<u64> {
         if let Some(p) = &mut self.profile { p.call(&self.frames); }
-        // A resolved native entry has parameters and cannot be a constant or a host override.
-        // Replacing its declaration invalidates the entry along with the decoded IR.
-        if !self.trace && let Some(n) = self.entry_native(f) {
-            return self.call_native(n, args);
-        }
         let fun = &self.fns[f as usize];
         if let Some((p, own)) = fun.kind.as_prim() {
             let host = fun.host;
@@ -3381,7 +3415,7 @@ impl<H: Host> Rt<H> {
                                 obj_at!(c),
                                 // SAFETY: `dst.len() == n` and `sl!(a, n)` indices lie in `fp`.
                                 |dst| unsafe { copy_args(dst.as_mut_ptr(), fp, sl!(a, n)) },
-                                |values| self.call_applied(g, values),
+                                |values| self.call(g, values),
                             )?;
                             if tail { return_value!(result); } else { wr!(x, result); }
                             continue;
@@ -3747,39 +3781,6 @@ impl<H: Host> Rt<H> {
         }
     }
 
-    /// A saturated closure's arguments follow its declaration's ownership. Resolved primitives need no IR decoding
-    /// or ownership scan, but retain their frame for native re-entry and trap attribution.
-    fn call_applied(&mut self, f: u32, args: &[u64]) -> R<u64> {
-        #[cfg(not(feature = "rc-check"))]
-        if !self.trace && self.profile.is_none() {
-            match self.entry.get_copy(f as usize) {
-                Entry::Ir(code) => {
-                    let metered = self.meter_switch(1);
-                    let result = self.enter(f, code, args);
-                    self.meter_switch(metered);
-                    return result;
-                }
-                Entry::Prim(p, mut owned, host) => {
-                    let base = self.frames.len();
-                    self.frames.push(f);
-                    let metered = self.meter_switch(if host { 2 } else { 1 });
-                    let result = p(self, args);
-                    self.meter_switch(metered);
-                    self.unwind_frames(base, result.is_err());
-                    while owned != 0 {
-                        // SAFETY: owned argument bit from `resolve_primitive_entry` for an `Own::Borrow` primitive.
-                        drop(unsafe { Obj::from_word(args[owned.trailing_zeros() as usize]) });
-                        owned &= owned - 1;
-                    }
-                    return result;
-                }
-                Entry::Native(n) => return self.call_native(n, args),
-                _ => {}
-            }
-        }
-        self.call(f, args)
-    }
-
     /// Apply closure `c` (consumed) to owned arguments `args`.
     pub fn apply_objs(&mut self, c: Obj, args: impl IntoIterator<Item = Obj>) -> R<Obj> {
         let words: smallvec::SmallVec<[u64; 4]> = args.into_iter().map(|o| o.into_raw() as u64).collect();
@@ -3809,15 +3810,15 @@ impl<H: Host> Rt<H> {
         let take = arity - fixed;
         let result = if fixed == 0 {
             drop(c);
-            self.call_applied(fun, &args[..take])?
+            self.call(fun, &args[..take])?
         } else {
             with_closure_args(
                 c,
                 |dst| dst.copy_from_slice(&args[..take]),
-                |values| self.call_applied(fun, values),
+                |values| self.call(fun, values),
             )?
         };
-        // SAFETY: `call_applied` returns an owned Lean value.
+        // SAFETY: a saturated closure call returns an owned Lean value.
         let r = unsafe { Obj::from_word(result) };
         if take < n {
             // SAFETY: remaining `args[take..]` are owned Lean values from the caller.
@@ -5318,7 +5319,7 @@ mod tests {
             assert_eq!(CLOCK_READS.load(Ordering::Relaxed), reads, "native calls stay in the native span");
             let worker = named(rt, "meter_worker");
             let value = rt.call_ir(worker, &[0])?;
-            assert_eq!(rt.call_applied(worker, &[0])?, value);
+            assert_eq!(rt.call(worker, &[0])?, value);
             CLOCK.fetch_add(20, Ordering::Relaxed);
             let missing = named(rt, "meter_missing");
             assert!(rt.call(missing, &[]).is_err());
