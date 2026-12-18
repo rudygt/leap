@@ -4330,41 +4330,41 @@ impl<'a> Engine<'a> {
         let mut cur = root;
         let mut pending = Vec::new();
         let mut stamp_root = self.s.vals[root.0 as usize].whnf_or_domain == NONE;
+        let mut steps = 0;
         loop {
-            let mut steps = 0;
-            while let Val::Neutral(head, sp) = self.view().val(cur) {
+            if let Val::Neutral(head, sp) = self.view().val(cur) {
                 let slot = &self.s.vals[cur.0 as usize];
                 if slot.whnf_or_domain != NONE {
                     cur = V(slot.whnf_or_domain);
-                    break;
-                }
-                if steps >= self.s.vals.len() {
-                    return Err(self.fail_walk_limit());
-                }
-                steps += 1;
-                if slot.red == NONE
-                    && matches!(head, Head::Const(n, _, Class::Definition) if n == add)
-                    && self.view().spine_len(sp) == 2
-                {
-                    let args = self.view().args(sp);
-                    let (a0, a1) = (args[0], args[1]);
-                    // The same right operand has a completed numeral reduction.
-                    if a1 == one
-                        && matches!(self.view().val(a0), Val::Neutral(Head::Const(_, _, Class::Recursor), _))
+                } else {
+                    if steps >= self.s.vals.len() {
+                        return Err(self.fail_walk_limit());
+                    }
+                    steps += 1;
+                    if slot.red == NONE
+                        && matches!(head, Head::Const(n, _, Class::Definition) if n == add)
+                        && self.view().spine_len(sp) == 2
                     {
-                        if pending.len() >= self.s.vals.len() {
-                            return Err(self.fail_walk_limit());
+                        let args = self.view().args(sp);
+                        let (a0, a1) = (args[0], args[1]);
+                        // The same right operand has a completed numeral reduction.
+                        if a1 == one
+                            && matches!(self.view().val(a0), Val::Neutral(Head::Const(_, _, Class::Recursor), _))
+                        {
+                            if pending.len() >= self.s.vals.len() {
+                                return Err(self.fail_walk_limit());
+                            }
+                            pending.push((root, cur));
+                            root = a0;
+                            cur = root;
+                            stamp_root = self.s.vals[root.0 as usize].whnf_or_domain == NONE;
+                            continue;
                         }
-                        pending.push((root, cur));
-                        root = a0;
-                        cur = root;
-                        stamp_root = self.s.vals[root.0 as usize].whnf_or_domain == NONE;
+                    }
+                    if let Some(next) = self.step(cur, true)? {
+                        cur = next;
                         continue;
                     }
-                }
-                match self.step(cur, true)? {
-                    Some(next) => cur = next,
-                    None => break,
                 }
             }
             if stamp_root {
@@ -4385,6 +4385,7 @@ impl<'a> Engine<'a> {
             root = operand;
             stamp_root = true;
             cur = result.unwrap_or(application);
+            steps = 0;
         }
     }
 
