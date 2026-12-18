@@ -285,9 +285,10 @@ fn restore_artifact_with_trust(
     install_prefetched_artifact(cx, k, module, hash, prefetched, load_entries, from_user_cache, defer_kernel, warm_zygote, allow_repack)
 }
 
-fn flush_deferred_kernel_in(meta: &mut crate::meta::Meta) {
+fn flush_deferred_kernel_in(meta: &mut crate::meta::Meta, artifacts: &super::artifacts::Artifacts) {
     let deferred = std::mem::take(&mut meta.kernel_deferred);
-    for (native, at, from_cache) in deferred {
+    for (index, at, from_cache) in deferred {
+        let native = artifacts.native(index as usize, meta.modules.as_ref().expect("the build's modules"));
         let mapped = meta.root_kernels.sources.image_module(native.clone());
         if let Some(res) = meta.with_live_kernel(|kernel| {
             if from_cache {
@@ -297,7 +298,7 @@ fn flush_deferred_kernel_in(meta: &mut crate::meta::Meta) {
             }
         }) {
             res.unwrap_or_else(|e| panic!("{}: installing deferred kernel section: {e}", native.name));
-            meta.kernel_replayed.push((native, at, from_cache));
+            meta.kernel_replayed.push((index, at, from_cache));
         }
     }
 }
@@ -480,7 +481,7 @@ fn install_prefetched_artifact_timed(
     // updated imports to produce a fresh kernel section when `needs_repack` is set.
     if needs_repack {
         if is_zygote && !meta.kernel_deferred.is_empty() {
-            flush_deferred_kernel_in(meta);
+            flush_deferred_kernel_in(meta, &cx.artifacts);
         }
         if !super::recovery::in_lane() {
             let _ = meta.with_live_kernel(|_| Ok(()));
@@ -552,7 +553,7 @@ fn install_prefetched_artifact_timed(
         debug_assert_eq!(new_k_hash, new_kernel_hash);
         let at = crate::kernel::worker::SectionAt { path: new_artifact.path.clone(), offset: new_k_off as u64, len: new_k_len as u64, hash: new_k_hash };
         if is_zygote {
-            meta.kernel_replayed.push((native.clone(), at.clone(), false));
+            meta.kernel_replayed.push((native.index, at.clone(), false));
         }
         meta.root_kernels.sources.imported.push((crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..native }, at));
         if meta.root_kernels.sources.partial_axioms.len() == prev_partial_axioms {
@@ -584,7 +585,7 @@ fn install_prefetched_artifact_timed(
         let modules = meta.modules.as_ref().expect("the build's modules");
         let native = cx.artifacts.native(k, modules);
         if is_zygote && defer_kernel {
-            meta.kernel_deferred.push((native.clone(), at.clone(), from_user_cache));
+            meta.kernel_deferred.push((native.index, at.clone(), from_user_cache));
         } else {
             let mapped = meta.root_kernels.sources.image_module(native.clone());
             let import_res = meta.with_live_kernel(|kernel| {
@@ -611,7 +612,7 @@ fn install_prefetched_artifact_timed(
                 panic!("{module}: installing its kernel section: {err}");
             }
             if is_zygote {
-                cx.e.m.kernel_replayed.push((native.clone(), at.clone(), from_user_cache));
+                cx.e.m.kernel_replayed.push((native.index, at.clone(), from_user_cache));
             }
         }
         if defer_commit_side_effects {
@@ -1530,13 +1531,14 @@ impl<'a> Zygote<'a> {
                 }
             }).expect("fallback imports use the kernel")
                 .unwrap_or_else(|e| panic!("{m}: fallback kernel import: {e}"));
-            self.cx.e.m.kernel_replayed.push((native.clone(), at.clone(), from_user_cache));
+            self.cx.e.m.kernel_replayed.push((native.index, at.clone(), from_user_cache));
             self.cx.e.m.root_kernels.sources.imported.push((crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..native }, at));
             self.cx.artifacts.set_kernel(j, k_hash);
         }
         // Replay any non-prefix modules settled since startup (e.g. root modules built in round 0) after the
         // downward-closed settled prefix, preserving their exact replay order.
-        for (native, at, from_user_cache) in prior_replayed {
+        for (index, at, from_user_cache) in prior_replayed {
+            let native = self.cx.artifacts.native(index as usize, self.cx.e.m.modules.as_ref().expect("the build's modules"));
             let name = native.name.clone();
             self.cx.e.m.with_live_kernel(|kernel| {
                 if from_user_cache {
@@ -1546,7 +1548,7 @@ impl<'a> Zygote<'a> {
                 }
             }).expect("fallback non-prefix imports use the kernel")
                 .unwrap_or_else(|e| panic!("{name}: fallback non-prefix kernel import: {e}"));
-            self.cx.e.m.kernel_replayed.push((native.clone(), at.clone(), from_user_cache));
+            self.cx.e.m.kernel_replayed.push((native.index, at.clone(), from_user_cache));
             self.cx.e.m.root_kernels.sources.imported.push((crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..native }, at));
         }
     }
@@ -1976,7 +1978,8 @@ impl<'a> Zygote<'a> {
     }
 
     /// Collect transitive kernel imports of `modules` in `kernel_replayed[frozen_count..] ∪ kernel_deferred`,
-    /// preserving topological import order.
+    /// preserving topological import order. The frozen prefix is downward-closed under imports, so the
+    /// search only needs to visit modules outside that prefix, including deferred workspace sections.
     fn extra_imports_for(&self, modules: &[usize], frozen_count: usize) -> Vec<(crate::kernel::worker::NativeModule, crate::kernel::worker::SectionAt, bool)> {
         let tail = &self.cx.e.m.kernel_replayed[frozen_count.min(self.cx.e.m.kernel_replayed.len())..];
         let deferred = &self.cx.e.m.kernel_deferred;
@@ -1984,7 +1987,7 @@ impl<'a> Zygote<'a> {
             return Vec::new();
         }
         let extra_set: rustc_hash::FxHashSet<usize> = tail.iter().chain(deferred.iter())
-            .map(|(n, _, _)| n.index as usize)
+            .map(|&(index, _, _)| index as usize)
             .collect();
         let mut needed = rustc_hash::FxHashSet::default();
         let mut stack: Vec<usize> = modules.iter()
@@ -2003,13 +2006,8 @@ impl<'a> Zygote<'a> {
         if needed.is_empty() {
             return Vec::new();
         }
-        let mut out = Vec::with_capacity(needed.len());
-        for (native, at, from_cache) in tail.iter().chain(deferred.iter()) {
-            if needed.contains(&native.index) {
-                out.push((native.clone(), at.clone(), *from_cache));
-            }
-        }
-        out
+        tail.iter().chain(deferred).filter(|(index, _, _)| needed.contains(index))
+            .map(|section| self.cx.artifacts.replay_section(self.cx.e.m.modules.as_ref().expect("the build's modules"), section)).collect()
     }
 
     /// Launch a wave of independent `needs_repack` modules concurrently on forked kernel-worker sessions.
@@ -2018,9 +2016,7 @@ impl<'a> Zygote<'a> {
             return;
         }
         let t0 = std::time::Instant::now();
-        if !self.cx.e.m.kernel_deferred.is_empty() {
-            flush_deferred_kernel_in(&mut self.cx.e.m);
-        }
+        self.flush_deferred_workspace_kernel();
         let _ = self.cx.e.m.with_live_kernel(|_| Ok(()));
         // Amortize a single `publish_frozen` across multi-module waves when new imports were replayed since the last freeze.
         if wave.len() >= 2 && self.cx.e.m.kernel_replayed.len() != self.last_frozen_replayed {
@@ -2775,17 +2771,19 @@ impl<'a> Zygote<'a> {
                     None => {}
                 }
                 if pending.swap_worker {
-                    let tail: Vec<_> = self.cx.e.m.kernel_replayed[pending.snapshot_replayed_len..].to_vec();
-                    let mapped_tail: Vec<_> = tail
-                        .iter()
-                        .map(|(n, at, c)| (self.cx.e.m.root_kernels.sources.image_module(n.clone()), at.clone(), *c))
+                    let modules = self.cx.e.m.modules.as_ref().expect("the build's modules");
+                    let mapped_tail: Vec<_> = self.cx.e.m.kernel_replayed[pending.snapshot_replayed_len..].iter()
+                        .map(|section| {
+                            let (native, at, cached) = self.cx.artifacts.replay_section(modules, section);
+                            (self.cx.e.m.root_kernels.sources.image_module(native), at, cached)
+                        })
                         .collect();
                     let res = self.cx.e.m.kernel.as_mut()
                         .expect("live kernel worker during restage")
                         .restage(&pending.image, pending.snapshot_sections, &mapped_tail);
                     match res {
                         Ok(()) => {
-                            self.cx.e.m.kernel_replayed = tail;
+                            self.cx.e.m.kernel_replayed.drain(..pending.snapshot_replayed_len);
                             if let Some(trace) = &mut self.trace {
                                 let unit = serde_json::json!({"unit": format!("kernel-restage-{}", pending.number), "module": null, "stage": "restore",
                                     "instructions": crate::instr::count_with_workers() - pending.start.0, "cycles": crate::instr::cycles_with_workers() - pending.start.1,
@@ -3078,20 +3076,7 @@ impl<'a> Zygote<'a> {
     }
 
     fn flush_deferred_workspace_kernel(&mut self) {
-        let deferred = std::mem::take(&mut self.cx.e.m.kernel_deferred);
-        for (native, at, from_cache) in deferred {
-            let mapped = self.cx.e.m.root_kernels.sources.image_module(native.clone());
-            if let Some(res) = self.cx.e.m.with_live_kernel(|kernel| {
-                if from_cache {
-                    kernel.import_cached_section_async(mapped.clone(), at.clone())
-                } else {
-                    kernel.import_section_async(mapped.clone(), at.clone())
-                }
-            }) {
-                res.unwrap_or_else(|e| panic!("{}: installing deferred kernel section: {e}", native.name));
-                self.cx.e.m.kernel_replayed.push((native, at, from_cache));
-            }
-        }
+        flush_deferred_kernel_in(&mut self.cx.e.m, &self.cx.artifacts);
     }
 
     /// Install any dependency modules in `layout.deps..dep_end` not yet present in the zygote's kernel worker
@@ -3174,7 +3159,7 @@ impl<'a> Zygote<'a> {
             })
                 .expect("zygote kernel")
                 .map_err(|e| format!("{m}: {e}"))?;
-            self.cx.e.m.kernel_replayed.push((native.clone(), at.clone(), from_cache));
+            self.cx.e.m.kernel_replayed.push((native.index, at.clone(), from_cache));
             self.cx.e.m.root_kernels.sources.imported.push((crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..native }, at));
             if !self.settled[k] {
                 self.cx.e.m.kernel_preinstalled.insert(k as u32);
@@ -3885,40 +3870,7 @@ impl<'a> Zygote<'a> {
         let name = format!("leap-kernel-{}-{lane}-{}", std::process::id(), self.kernels);
         let Some(forked) = self.cx.e.m.with_live_kernel(|kernel| kernel.fork_async(&name, threads)) else { return Ok(None) };
         let (session, frozen_count) = forked.map_err(|e| format!("open a kernel session for lane {lane}: {e}"))?;
-        let tail = &self.cx.e.m.kernel_replayed[frozen_count.min(self.cx.e.m.kernel_replayed.len())..];
-        let deferred = &self.cx.e.m.kernel_deferred;
-        if (!tail.is_empty() || !deferred.is_empty())
-            && !self.lane_modules[lane].is_empty()
-        {
-            // `kernel_replayed[..frozen_count]` is downward-closed under imports (all `< dep_end` while `deferred`
-            // is non-empty), so every transitive import of the lane's batch outside the forked kernel lies in
-            // `tail ∪ deferred` and is reachable within `tail ∪ deferred` alone. Iterating `tail` before `deferred`
-            // preserves topological import order.
-            let extra_set: rustc_hash::FxHashSet<usize> = tail.iter().chain(deferred.iter())
-                .map(|(n, _, _)| n.index as usize)
-                .collect();
-            let mut needed = rustc_hash::FxHashSet::default();
-            let mut stack: Vec<usize> = self.lane_modules[lane].iter()
-                .flat_map(|&mk| self.lane.imports[mk].iter().copied())
-                .filter(|j| extra_set.contains(j))
-                .collect();
-            while let Some(j) = stack.pop() {
-                if needed.insert(j as u32) {
-                    for &dep in &self.lane.imports[j] {
-                        if extra_set.contains(&dep) && !needed.contains(&(dep as u32)) {
-                            stack.push(dep);
-                        }
-                    }
-                }
-            }
-            if !needed.is_empty() {
-                for (native, at, from_cache) in tail.iter().chain(deferred.iter()) {
-                    if needed.contains(&native.index) {
-                        self.cx.e.m.kernel_lane_extra.push((native.clone(), at.clone(), *from_cache));
-                    }
-                }
-            }
-        }
+        self.cx.e.m.kernel_lane_extra = self.extra_imports_for(&self.lane_modules[lane], frozen_count);
         Ok(Some((name, session)))
     }
 
@@ -5329,6 +5281,38 @@ fn publish_kernel_image_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn replay_keeps_import_digests_and_only_visible_partial_axioms() {
+        use crate::kernel::worker::{Component, SectionAt};
+        let layout = Layout {
+            deps: 0, dep_end: 0,
+            names: ["Public", "Private", "Client", "Other"].map(String::from).to_vec(),
+            imports: vec![vec![], vec![], vec![(1, "a".into()), (0, String::new())], vec![]],
+            stock: vec![0; 4], files: vec![PathBuf::new(); 4], module: vec![true; 4],
+            unbuildable: Default::default(), sourceless: vec![false; 4], oleans: vec![None; 4],
+        };
+        let set = super::super::deps::DependencySet { dir: PathBuf::new(), modules: vec![], layers: None, reader_lease: None };
+        let mut modules = crate::modules::Modules::empty();
+        let mut names = crate::name::Names::new();
+        for (k, name) in layout.names.iter().enumerate() {
+            let imports: Vec<_> = layout.imports[k].iter().map(|(i, flags)| (*i as u32, false, flags.contains('a'), false)).collect();
+            modules.add_module(names.of(name), &imports, true);
+        }
+        let axiom = |index| (index, vec![Component::Str(format!("ax{index}"))]);
+        let mut artifacts = super::super::artifacts::Artifacts::new(PathBuf::new(), &set, &layout, vec![axiom(0), axiom(1)]);
+        artifacts.set_kernel(0, [10; 32]);
+        artifacts.set_kernel(1, [11; 32]);
+        let original = artifacts.native(2, &modules);
+        let at = SectionAt { path: "client".into(), offset: 3, len: 7, hash: [12; 32] };
+        let saved = (original.index, at, true);
+        artifacts.record_partial_axioms_json(3, &mut names, &[serde_json::json!(["unrelated"])]);
+        let (replayed, at, cached) = artifacts.replay_section(&modules, &saved);
+        assert_eq!(replayed, original);
+        assert_eq!(replayed.partial_axioms, vec![axiom(0)]);
+        assert_eq!(replayed.imports, vec![(1, [11; 32]), (0, [10; 32])]);
+        assert_eq!((at.offset, at.len, at.hash, cached), (3, 7, [12; 32], true));
+    }
+
     #[test]
     fn lane_best_prefer_dep_end_respects_critical_path_when_zero_and_prefers_deps_when_set() {
         let dir = std::env::temp_dir().join(format!("leap-lane-prefer-{}", std::process::id()));

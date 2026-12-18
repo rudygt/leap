@@ -1,6 +1,6 @@
 # leap
 
-Leap is a Lean 4 toolchain written from scratch in Rust, with its own independent type-checking kernel ([`leap-kernel`](kernel/)). It runs directly on existing Lean 4 projects without changing `lean-toolchain` or replacing your Lean installation.
+Leap is a Lean 4 toolchain written from scratch in Rust, built around [`leap-kernel`](kernel/), an independent safe-Rust kernel whose typed checking engine has a [machine-checked proof of soundness and consistency](kernel/verification/README.md). It runs directly on existing Lean 4 projects without changing `lean-toolchain` or replacing your Lean installation.
 
 ## Usage
 
@@ -41,7 +41,7 @@ See the [project build comparison](bench/projects/README.md) for pinned revision
 | Path | Contents |
 | --- | --- |
 | [`leap/`](leap/) | Rust Lean 4 parser, elaborator, metaprogramming runtime, CLI, and language server |
-| [`kernel/`](kernel/) | `leap-kernel`, the independent Rust Lean 4 kernel, and its Lean soundness verification |
+| [`kernel/`](kernel/) | `leap-kernel`, the independent safe-Rust Lean 4 kernel, and the machine-checked soundness and consistency proof for its typed checking engine |
 | [`release/`](release/) | Release packaging and publishing scripts |
 | [`bench/`](bench/) | CI gates, validation lanes, benchmarks, and regressions |
 | [`lab/`](lab/) | Design notes, literature references, discussions, prototypes, and exploratory write-ups |

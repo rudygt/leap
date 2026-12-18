@@ -1,6 +1,6 @@
 # Agents
 
-`leap-kernel` is a safe-Rust Lean 4 kernel checker under `kernel/src/` (`unsafe_code = "forbid"` in [`Cargo.toml`](Cargo.toml)). Its Lean 4.36 soundness proof lives under `kernel/verification/`: `metalean/` contains Lean's typing rules, metatheory, and a value-based specification kernel, and `refinement/` contains the Aeneas extraction (translating the Rust kernel into Lean) and the refinement proofs. See [`README.md`](README.md), [`verification/README.md`](verification/README.md), and [`verification/ASSUMPTIONS.md`](verification/ASSUMPTIONS.md) for the architecture and trust assumptions.
+`leap-kernel` is a safe-Rust Lean 4 kernel checker under `kernel/src/` (`unsafe_code = "forbid"` in [`Cargo.toml`](Cargo.toml)). Its Lean 4.36 soundness and consistency proof lives under `kernel/verification/`: `metalean/` contains an idealized formalization of Lean's typing rules, its metatheory and set-theoretic consistency model, and a value-based specification kernel, and `refinement/` contains the Aeneas extraction (translating the Rust kernel into Lean) and the refinement proofs. See [`README.md`](README.md), [`verification/README.md`](verification/README.md), and [`verification/ASSUMPTIONS.md`](verification/ASSUMPTIONS.md) for the architecture and trust assumptions.
 
 ## Soundness boundary
 
