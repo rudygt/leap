@@ -576,6 +576,16 @@ impl SendObjs {
     /// A sendable external can still refer to a slot in the sender's handle table.
     /// Only graph transport, which remaps such slots, can accept those objects.
     pub fn try_portable(roots: Vec<Obj>, images: &crate::images::Images) -> Result<Self, &'static str> {
+        Self::try_portable_with(roots, images, |_| Ok(()))
+    }
+
+    /// Check every closure outside the shared images against the receiving function directory.
+    /// The caller can release its copy of the roots as soon as the packet is handed off.
+    pub fn try_portable_with(
+        roots: Vec<Obj>,
+        images: &crate::images::Images,
+        mut check_closure: impl FnMut(u32) -> Result<(), &'static str>,
+    ) -> Result<Self, &'static str> {
         let mut ranges = Vec::new();
         images.mapped_ranges(&mut ranges);
         ranges.sort_unstable();
@@ -598,6 +608,9 @@ impl SendObjs {
             }
             match o.object_kind() {
                 ObjKind::Ctor(_) | ObjKind::Array | ObjKind::Closure => {
+                    if let Some(closure) = o.closure() {
+                        check_closure(closure.fun_id())?;
+                    }
                     pending.extend(o.children());
                 }
                 ObjKind::External => return Err("runtime-specific external object"),
@@ -735,6 +748,26 @@ mod tests {
         let images = crate::images::Images::new(Vec::new());
         assert!(SendVerifier::new(&images).try_wrap(vec![root.clone()]).is_ok());
         assert!(SendObjs::try_portable(vec![root], &images).is_err());
+    }
+
+    #[test]
+    fn portable_packet_checks_nested_closures_and_owns_no_lasting_roots() {
+        let images = crate::images::Images::new(Vec::new());
+        let closure = Obj::closure(42, 1);
+        let root = Obj::ctor(0, [closure.clone(), closure.clone()], 0);
+        let refused = SendObjs::try_portable_with(vec![root.clone()], &images, |_| Err("local closure"));
+        assert!(matches!(refused, Err("local closure")));
+        assert!(root.is_exclusive());
+        let mut ids = Vec::new();
+        let packet = SendObjs::try_portable_with(vec![root.clone()], &images, |id| {
+            ids.push(id);
+            Ok(())
+        }).unwrap();
+        assert_eq!(ids, [42]);
+        drop(packet);
+        assert_eq!(root.borrow().ref_count(), -1);
+        drop(root);
+        assert_eq!(closure.borrow().ref_count(), -1);
     }
 
     struct Pending(std::cell::RefCell<Vec<u32>>);

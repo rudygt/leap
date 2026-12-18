@@ -5,7 +5,7 @@ use super::branch_result::{BranchAuxDecl, BranchTheorem, BranchTransientHeader};
 use super::branch_scope::BranchNativeScope;
 use super::decl::{AsyncProofCommit, DeclBodyInputs, DeclKind, Elaborated, PreDefGroup, PreDefRealization};
 use super::info_tree::{Context, Info, Tree};
-use super::lean_meta::{self, BranchInfoTrees, BranchScopeOptions, ProofRuntime, PureNodeCache};
+use super::lean_meta::{self, BranchInfoTrees, BranchScopeOptions, ProofRuntime};
 use super::proof_signature::{BranchProofSignature, ProofStepCapture, ProofStepLog};
 use super::proof_worker::ProofPool;
 use crate::branch_terms::{BranchSyntax, BranchTerms, TermRoots};
@@ -166,8 +166,6 @@ pub(crate) struct ProofPoolSession {
     max_workers: usize,
     step_log: ProofStepLog,
     capture: ProofStepCapture,
-    main_info_verifier: Option<lean_rt::containers::SendVerifier>,
-    main_info_pure_cache: PureNodeCache,
     captured_runtime: Option<ProofRuntime>,
     step_log_pruned: usize,
     pending_proofs: VecDeque<PendingProof>,
@@ -226,8 +224,6 @@ impl ProofPoolSession {
             max_workers,
             step_log: Arc::new(Mutex::new(Vec::new())),
             capture: ProofStepCapture::default(),
-            main_info_verifier: None,
-            main_info_pure_cache: PureNodeCache::default(),
             captured_runtime: None,
             step_log_pruned: 0,
             pool: None,
@@ -494,10 +490,7 @@ pub(crate) fn try_offload_command_linters(
     };
     // A nonportable command environment keeps its linter on this thread.
     // Only consume the command trees once the worker can take that environment.
-    let header_info = match e.lean_meta_capture_command_info(
-        &mut session.main_info_verifier,
-        &mut session.main_info_pure_cache,
-    ) {
+    let header_info = match e.lean_meta_capture_command_info() {
         Ok(h) => h,
         Err(_) => {
             e.proof_pool = Some(session);
@@ -768,8 +761,6 @@ fn run_pool_job(
                 header_fvar_limit,
                 cmd_info_epoch,
                 worker_epoch,
-                &mut cursor.info_verifier,
-                &mut cursor.info_pure_cache,
             )
         } else {
             Ok(None)

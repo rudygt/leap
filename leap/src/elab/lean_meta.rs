@@ -69,7 +69,6 @@ mod proof_runtime;
 mod proof_graph;
 pub(in crate::elab) use proof_runtime::ProofRuntime;
 pub(in crate::elab) use info::BranchInfoTrees;
-pub(in crate::elab) use proof_graph::PureNodeCache;
 mod postponed;
 pub mod precompiled;
 mod records;
@@ -5941,8 +5940,6 @@ impl<C: Core> Elab<C> {
         header_fvar_limit: u32,
         cmd_info_epoch: u64,
         worker_epoch: usize,
-        verifier: &mut Option<lean_rt::containers::SendVerifier>,
-        pure_cache: &mut proof_graph::PureNodeCache,
     ) -> Result<Option<info::BranchInfoTrees>, String> {
         if self.info.trees.is_empty() {
             return Ok(None);
@@ -5960,7 +5957,7 @@ impl<C: Core> Elab<C> {
                 cmd_info_epoch,
                 worker_epoch,
             ).map_err(|Trap(t)| format!("proof info convert: {t}"))?;
-            let cap = info::BranchInfoTrees::capture(&mut meta.rt, &converted, verifier, pure_cache)?;
+            let cap = info::BranchInfoTrees::capture(&mut meta.rt, &converted)?;
             Ok(Some(cap))
         })();
         drop(meta);
@@ -6035,11 +6032,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// Convert the main thread's command info trees and capture them as `BranchInfoTrees` for an async linter worker.
-    pub(in crate::elab) fn lean_meta_capture_command_info(
-        &mut self,
-        verifier: &mut Option<lean_rt::containers::SendVerifier>,
-        pure_cache: &mut proof_graph::PureNodeCache,
-    ) -> Result<Option<info::BranchInfoTrees>, String> {
+    pub(in crate::elab) fn lean_meta_capture_command_info(&mut self) -> Result<Option<info::BranchInfoTrees>, String> {
         if self.info.trees.is_empty() {
             return Ok(None);
         }
@@ -6051,7 +6044,7 @@ impl<C: Core> Elab<C> {
         let r = (|| {
             let converted = info::convert(&mut meta.rt, &trees, &holes)
                 .map_err(|Trap(t)| format!("command info convert: {t}"))?;
-            info::BranchInfoTrees::capture(&mut meta.rt, &converted, verifier, pure_cache).map(Some)
+            info::BranchInfoTrees::capture(&mut meta.rt, &converted).map(Some)
         })();
         let el = meta.rt.elab();
         if r.is_err() {

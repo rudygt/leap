@@ -11,22 +11,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Cross-step cache on the main thread for monotonic `BranchLeanGraph` captures.
 /// Every cached source address is kept alive by `kept_source_roots` so addresses are never reused.
-/// Thread-agnostic cache of verified pure subtrees (e.g. `FileMap`, `Options`, names) for `BranchInfoTrees`.
-/// Unlike `GraphCaptureCache`, this never emits cross-step impure node IDs, so packets can be replayed on any thread.
-#[derive(Default)]
-pub(in crate::elab) struct PureNodeCache {
-    pure_nodes: FxHashSet<usize>,
-    kept_roots: Vec<Obj>,
-}
-
-impl PureNodeCache {
-    pub(in crate::elab) fn len_roots(&self) -> usize { self.kept_roots.len() }
-    pub(in crate::elab) fn clear(&mut self) {
-        self.pure_nodes.clear();
-        self.kept_roots.clear();
-    }
-}
-
 #[derive(Default)]
 pub(super) struct GraphCaptureCache {
     pure_nodes: FxHashSet<usize>,
@@ -36,7 +20,7 @@ pub(super) struct GraphCaptureCache {
 }
 
 /// A source graph held alive while its native term handles are remapped into a worker store.
-pub(super) struct BranchLeanGraph {
+pub(in crate::elab) struct BranchLeanGraph {
     roots: SendObjs,
     image_roots: FxHashSet<usize>,
     shared_roots: FxHashSet<usize>,
@@ -52,20 +36,8 @@ impl BranchLeanGraph {
     #[cfg(test)]
     pub(super) fn reuses(&self, o: Ref<'_>) -> bool { self.shared_roots.contains(&o.addr()) }
 
-    #[cfg(test)]
     pub(super) fn capture<C: Core>(rt: &mut Rt<MetaHost<C>>, roots: &[Ref<'_>]) -> Result<Self, String> {
-        super::env::with_proof_objects(rt, |rt, objects| Self::capture_indexed(rt, objects, roots, None, None, None))
-    }
-
-    pub(super) fn capture_with_pure_cache<C: Core>(
-        rt: &mut Rt<MetaHost<C>>,
-        roots: &[Ref<'_>],
-        verifier: &mut SendVerifier,
-        pure_cache: &mut PureNodeCache,
-    ) -> Result<Self, String> {
-        super::env::with_proof_objects(rt, |rt, objects| {
-            Self::capture_indexed(rt, objects, roots, Some(verifier), None, Some(pure_cache))
-        })
+        super::env::with_proof_objects(rt, |rt, objects| Self::capture_indexed(rt, objects, roots, None, None))
     }
 
     pub(super) fn capture_with_cache<C: Core>(
@@ -74,7 +46,7 @@ impl BranchLeanGraph {
         verifier: &mut SendVerifier,
         cache: &mut GraphCaptureCache,
     ) -> Result<Self, String> {
-        super::env::with_proof_objects(rt, |rt, objects| Self::capture_indexed(rt, objects, roots, Some(verifier), Some(cache), None))
+        super::env::with_proof_objects(rt, |rt, objects| Self::capture_indexed(rt, objects, roots, Some(verifier), Some(cache)))
     }
 
     fn capture_indexed<'a, C: Core>(
@@ -83,7 +55,6 @@ impl BranchLeanGraph {
         roots: &[Ref<'a>],
         verifier: Option<&mut SendVerifier>,
         mut cache: Option<&mut GraphCaptureCache>,
-        mut pure_cache: Option<&mut PureNodeCache>,
     ) -> Result<Self, String> {
         let mut seen = FxHashSet::default();
         let mut impure = FxHashSet::default();
@@ -116,7 +87,7 @@ impl BranchLeanGraph {
                     }
                 } else {
                     objects.handoff_remember_pure(o);
-                    if cache.is_some() || pure_cache.is_some() {
+                    if cache.is_some() {
                         newly_pure.push(o.addr());
                     }
                 }
@@ -129,7 +100,7 @@ impl BranchLeanGraph {
                 image_roots.insert(o.addr());
                 continue;
             }
-            if cache.as_deref().is_some_and(|c| c.pure_nodes.contains(&o.addr())) || pure_cache.as_deref().is_some_and(|p| p.pure_nodes.contains(&o.addr())) || objects.handoff_is_pure(o) {
+            if cache.as_deref().is_some_and(|c| c.pure_nodes.contains(&o.addr())) || objects.handoff_is_pure(o) {
                 shared_roots.insert(o.addr());
                 continue;
             }
@@ -231,11 +202,6 @@ impl BranchLeanGraph {
             None => SendVerifier::new(&rt.host.im).try_wrap(owned),
         }.map_err(str::to_string)?;
 
-        // Commit pure-only cache if used (no impure node IDs!).
-        if let Some(p) = pure_cache.as_deref_mut() {
-            p.pure_nodes.extend(newly_pure.iter().copied());
-            p.kept_roots.extend(roots.iter().map(|&r| r.to_owned()));
-        }
         // Commit monotonic cache only after SendVerifier succeeded.
         let mut save_impure = FxHashMap::default();
         if let Some(c) = cache.as_deref_mut() {

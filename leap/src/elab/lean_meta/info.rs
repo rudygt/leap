@@ -1585,11 +1585,11 @@ pub(super) fn preliminary_terms<C: Core>(rt: &mut Rt<H<C>>, ty: Expr, value: Opt
     Ok((ty, value))
 }
 
-/// Lean code's term `o` as a frozen info tree holds it, through a conversion that is not live ([`Conv::lean_expr`]).
-
-/// Frozen Lean `InfoTree`s transported across threads with `CommandContextInfo.env` stripped and restored.
-pub(in crate::elab) struct BranchInfoTrees {
-    graph: super::proof_graph::BranchLeanGraph,
+/// A linter owns the frozen trees for one command. Trees made entirely of portable values
+/// need only an environment on replay. Native handles require translation into the receiver's store.
+pub(in crate::elab) enum BranchInfoTrees {
+    Portable(lean_rt::containers::SendObjs),
+    Remap(Box<super::proof_graph::BranchLeanGraph>),
 }
 
 fn strip_info_tree_envs(t: Ref<'_, lean::InfoTree>) -> Obj<lean::InfoTree> {
@@ -1658,18 +1658,17 @@ impl BranchInfoTrees {
     pub(in crate::elab) fn capture<C: Core>(
         rt: &mut Rt<H<C>>,
         trees: &[LeanTree],
-        verifier: &mut Option<lean_rt::containers::SendVerifier>,
-        pure_cache: &mut super::proof_graph::PureNodeCache,
     ) -> Result<Self, String> {
-        if pure_cache.len_roots() >= 16 {
-            pure_cache.clear();
-            *verifier = None;
-        }
         let stripped: Vec<Obj> = trees.iter().map(|t| strip_info_tree_envs(t.0.borrow()).erase()).collect();
-        let refs: Vec<Ref<'_>> = stripped.iter().map(Obj::borrow).collect();
-        let v = verifier.get_or_insert_with(|| lean_rt::containers::SendVerifier::new(&rt.host.im));
-        let graph = super::proof_graph::BranchLeanGraph::capture_with_pure_cache(rt, &refs, v, pure_cache)?;
-        Ok(Self { graph })
+        let images = rt.host.im.clone();
+        if let Ok(roots) = lean_rt::containers::SendObjs::try_portable_with(
+            stripped.clone(), &images, |id| rt.check_closure_transfer(id),
+        ) {
+            return Ok(Self::Portable(roots));
+        }
+        let refs: Vec<_> = stripped.iter().map(Obj::borrow).collect();
+        let graph = super::proof_graph::BranchLeanGraph::capture(rt, &refs)?;
+        Ok(Self::Remap(Box::new(graph)))
     }
 
     pub(in crate::elab) fn replay<C: Core>(
@@ -1678,8 +1677,13 @@ impl BranchInfoTrees {
     ) -> Result<Vec<LeanTree>, String> {
         let module = rt.elab().module;
         let cur_env = env::environment(rt, module).map_err(|Trap(t)| t)?;
-        let mut empty_cache = rustc_hash::FxHashMap::default();
-        let replayed = self.graph.replay(rt, &mut empty_cache);
+        let replayed = match self {
+            Self::Portable(roots) => {
+                rt.sync_local_registry();
+                roots.as_slice().to_vec()
+            }
+            Self::Remap(graph) => graph.replay(rt, &mut rustc_hash::FxHashMap::default()),
+        };
         let mut out = Vec::with_capacity(replayed.len());
         for obj in replayed {
             let tree = obj.downcast::<lean::InfoTree>().map_err(|e| format!("replayed info tree: {e}"))?;

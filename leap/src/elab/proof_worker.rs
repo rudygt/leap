@@ -11,8 +11,6 @@ use std::thread::{Builder, JoinHandle};
 pub(super) struct WorkerCursor {
     pub step: usize,
     pub remapped_nodes: rustc_hash::FxHashMap<u32, lean_rt::obj::Obj>,
-    pub info_verifier: Option<lean_rt::containers::SendVerifier>,
-    pub info_pure_cache: crate::elab::lean_meta::PureNodeCache,
 }
 
 type Job = Box<dyn FnOnce(&mut Elab<Meta>, &mut WorkerCursor) + Send>;
@@ -135,9 +133,6 @@ impl ProofPool {
                     let Some(job) = job else { break };
                     job(&mut elab, &mut cursor);
                     worker_step.store(cursor.step, std::sync::atomic::Ordering::Release);
-                    if cursor.info_pure_cache.len_roots() > 1024 {
-                        cursor.info_pure_cache.clear();
-                    }
                     let large_scratch = elab.m.st.ex.local_len() >= (1 << 15);
                     elab.reset();
                     crate::elab::lean_meta::trim_worker_caches(&mut elab);
