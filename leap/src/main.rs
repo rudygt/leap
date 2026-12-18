@@ -22,6 +22,7 @@ mod name;
 mod parse;
 mod core;
 mod pp;
+mod proof_serve;
 mod pretty;
 mod tactic_dump;
 mod record;
@@ -54,13 +55,15 @@ fn command() {
         std::process::exit(cli::lean_main(&args[1..]));
     }
     let command = args.get(1).map(String::as_str);
-    if matches!(command, Some("build" | "build-worker" | "kernel-worker" | "lsp-worker" | "lsp-template")) {
+    if matches!(command, Some("build" | "build-worker" | "kernel-worker" | "lsp-worker" | "lsp-template" | "proof-serve-template")) {
         leap_sys::allocator::configure_build_allocator();
     }
     match command {
         Some("serve") => std::process::exit(lsp::serve(&args[2..], false)),
         Some("lsp-worker") => std::process::exit(lsp::worker(&args[2..])),
         Some("lsp-template") => std::process::exit(lsp::template::serve()),
+        Some("proof-serve") => std::process::exit(proof_serve::front(&args[2..])),
+        Some("proof-serve-template") => std::process::exit(proof_serve::template()),
         Some("kernel-worker") => kernel::worker::serve(),
         Some("native-env") => elab::lean_meta::native_env(&args[2..]),
         Some("tactic-dump") => {
