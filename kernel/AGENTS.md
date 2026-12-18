@@ -27,7 +27,7 @@ Every change under `kernel/src/` must stay compatible with the soundness argumen
 **Lean proof** (from `kernel/verification/refinement/`):
 
 - `lake build` (or `leap build`) builds all default targets, including `ReleaseAudit`.
-- `lake env lean -DmaxHeartbeats=20000 scripts/end_walk.lean` walks `Layered.Stateful.kernel_sound_assembled` and `Leap.Statement.MultiProcess.kernel_sound` for axiom and `sorry` dependencies.
+- `lake env lean -DmaxHeartbeats=20000 scripts/end_walk.lean` walks the single-session roots (`Layered.Stateful.kernel_sound_assembled`, `Leap.Statement.kernel_consistent`) and multi-process roots (`Leap.Statement.MultiProcess.kernel_sound`, `Leap.Statement.MultiProcess.kernel_consistent`) for axiom and `sorry` dependencies.
 
 **Full audit** (from `kernel/verification/refinement/`):
 
