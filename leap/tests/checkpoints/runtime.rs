@@ -716,6 +716,19 @@ theorem poolMatch (c : Choice) :
     check_pool_output(&project, "CompPoly.Bivariate.Bytes");
 }
 
+/// The header tactic instantiates the section variable's type in its local
+/// context. The proof worker must bind every version of that variable.
+#[test]
+fn proof_pool_binds_section_variables_after_header_tactics() {
+    let mut source = proof_pool_module("public import Init");
+    source.push_str(r#"
+variable {x : Option Nat}
+theorem poolBind (n : Nat) (h : x = (by exact some n : Option Nat)) : x = some n := h
+"#);
+    let project = check_project(&[("CompPoly", &source)]);
+    check_pool_output(&project, "CompPoly");
+}
+
 /// Both the signature and the well-founded recursion tactic create an
 /// auxiliary theorem under the declaration's name.
 #[test]

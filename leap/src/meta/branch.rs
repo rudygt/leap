@@ -79,7 +79,6 @@ pub(crate) struct BranchContext {
     lmvars: Vec<Option<(u32, u32, u32)>>,
     lassign: Vec<Option<u32>>,
     fvar_alias: FxHashMap<u32, u32>,
-    aliased_roots: FxHashMap<u32, u32>,
 }
 
 impl BranchContext {
@@ -190,7 +189,6 @@ impl BranchContext {
             lmvars,
             lassign,
             fvar_alias: m.st.fvar_alias.clone(),
-            aliased_roots: m.st.aliased_roots.clone(),
         }
     }
 
@@ -484,13 +482,6 @@ impl BranchContext {
             .filter(|&(&id, _)| (id as usize) < live_fvar.len() && live_fvar[id as usize])
             .map(|(&k, &v)| (k, v))
             .collect();
-        let aliased_roots = m
-            .st
-            .aliased_roots
-            .iter()
-            .filter(|&(&id, _)| (id as usize) < live_fvar.len() && live_fvar[id as usize])
-            .map(|(&k, &v)| (k, v))
-            .collect();
         let terms = BranchTerms::capture(&m.st, &roots.values);
         Self {
             terms,
@@ -509,7 +500,6 @@ impl BranchContext {
             lmvars,
             lassign,
             fvar_alias,
-            aliased_roots,
         }
     }
 
@@ -559,11 +549,12 @@ impl BranchContext {
                     },
                 }),
         );
-        if m.st.fvar_alias != self.fvar_alias {
-            m.st.fvar_alias_ver = m.st.fvar_alias_ver.wrapping_add(1);
+        // FVar IDs survive transport, but the lower bounds used by abstraction are
+        // expression IDs in this store. Derive them from the replayed terms.
+        m.st.clear_fvar_aliases();
+        for (alias, root) in self.fvar_alias {
+            m.record_fvar_alias(alias, root);
         }
-        m.st.fvar_alias = self.fvar_alias;
-        m.st.aliased_roots = self.aliased_roots;
         let mut ctx_nodes: Vec<CtxNode> = Vec::with_capacity(self.ctx_nodes.len());
         for (i, node) in self.ctx_nodes.into_iter().enumerate() {
             match node {
@@ -695,6 +686,36 @@ mod tests {
 
     fn meta() -> Meta {
         Meta::new(Store::empty(), Env::new(Vec::new()), Info::default())
+    }
+
+    #[test]
+    fn replay_derives_alias_bounds_from_the_receiving_store() {
+        for locals in [0, 70] {
+            let mut source = meta();
+            let name = source.st.names.of("x");
+            let ty = source.st.prop();
+            // An unused local occupies a slot in the source expression arena only.
+            source.push_local(name, ty, None, BI::Default, false);
+            source.lctx = Ctx(0);
+            let x = source.push_local(name, ty, None, BI::Default, false);
+            let id = source.fvar_id(x);
+            let original = source.lctx;
+            source.lctx = Ctx(0);
+            let alias = source.push_local_alias(original, id, ty, None, false);
+            for _ in 0..locals {
+                source.push_local(name, ty, None, BI::Default, false);
+            }
+            let body = TermRoots { names: vec![], levels: vec![], exprs: vec![alias, x] };
+            let packet = BranchContext::capture_pruned(&source, body, &[original], &[], &[]);
+            let mut target = meta();
+            let copied = packet.replay(&mut target);
+            let [alias, x] = copied.exprs[..] else { unreachable!() };
+            assert!(alias.0 < source.st.fvar_lower_bound(id));
+            assert_eq!(target.fvars_in_context(original, alias), x);
+            let bound = target.st.bvar(0);
+            assert_eq!(target.abstract_fvars_newer(alias, &[id]), bound);
+            assert_eq!(target.abstract_fvars_newer(x, &[target.fvar_id(alias)]), bound);
+        }
     }
 
     #[test]
