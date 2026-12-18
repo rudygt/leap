@@ -2888,6 +2888,21 @@ impl<C: Core> Meta<C> {
         })
     }
 
+    /// Replaying a command to check whether the file path matters must
+    /// checkpoint the frontend's linter references in either runtime.
+    fn run_frontend_linters(
+        &mut self,
+        stx: Obj<lean_rt::views::Syntax>,
+        trees: Obj<lean_rt::view::Array<lean_rt::views::InfoTree>>,
+    ) -> Result<Option<Vec<LeanRecord>>, String> {
+        let outer = self.rt.elab().begin_lint_realized();
+        let result = self.run_lean_command_impl(stx.clone(), true, |rt, spec| {
+            lean_rt::calls::run_frontend_linters(rt, spec, stx.clone(), trees.clone(), lean_rt::typed::Erased)
+        });
+        self.rt.elab().end_lint_realized(outer);
+        result
+    }
+
     /// Run `LeapMeta.runCommand` or one like it (`run`) in the frame of the native elaborator's state, its arguments
     /// `lead` after the frame, on the syntax `ref_stx` (consumed): what `run_command` gives. The errors it logged stay
     /// in the command's messages, as Lean's command loop leaves them, and fail the command at its end.
@@ -2938,6 +2953,9 @@ impl<C: Core> Meta<C> {
             && !rt.file_name_observed()
             && rt.host.lean_commands == 0
             && rt.host.forward_depth == 0
+            // Without exclusive access, retain the file dependency instead
+            // of rolling back another runtime's changes during a probe.
+            && rt.can_replay_ref_writes()
         {
             rt.host.probe_target.clone()
         } else {
@@ -6701,12 +6719,7 @@ impl<C: Core> Elab<C> {
         let result = (|| {
             let array = info::tree_array(&trees);
             let stx = syntax::to_lean_owned(&mut meta.rt.host, stx);
-            let outer = meta.rt.elab().begin_lint_realized();
-            let r = meta.run_lean_command(stx.clone(), |rt, spec| {
-                lean_rt::calls::run_frontend_linters(rt, spec, stx, array, lean_rt::typed::Erased)
-            });
-            meta.rt.elab().end_lint_realized(outer);
-            r
+            meta.run_frontend_linters(stx, array)
         })();
         drop(meta);
         match result {
@@ -6776,11 +6789,7 @@ impl<C: Core> Elab<C> {
             let array = info::tree_array(&trees);
             kept_trees = trees;
             let stx = syntax::to_lean_cached(&mut meta.rt.host, stx);
-            let outer = meta.rt.elab().begin_lint_realized();
-            let r = meta.run_lean_command_impl(stx.clone(), true, |rt, spec| {
-                lean_rt::calls::run_frontend_linters(rt, spec, stx.clone(), array.clone(), lean_rt::typed::Erased)
-            });
-            meta.rt.elab().end_lint_realized(outer);
+            let r = meta.run_frontend_linters(stx, array);
             if let Some((converted_at, converted_time)) = converted_timing {
                 meta.rt.host.linter_instructions[1] += crate::instr::count() - converted_at;
                 meta.rt.host.linter_time[1] += converted_time.elapsed();

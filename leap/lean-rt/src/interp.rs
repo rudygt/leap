@@ -1462,6 +1462,13 @@ impl<H: Host> Rt<H> {
         }
     }
 
+    /// A replay swaps the contents of pre-existing references. Every runtime
+    /// that can use those cells, including a worker still starting, holds
+    /// the same local registry so it can resolve closures stored in them.
+    pub fn can_replay_ref_writes(&mut self) -> bool {
+        self.local_registry.as_mut().is_none_or(|reg| std::sync::Arc::get_mut(&mut reg.0).is_some())
+    }
+
     /// Begin recording pre-existing `ST.Ref` mutations and `IO.Promise` resolutions for rollback and
     /// non-interference comparison. When `local_context` is `Some((min, max))`, non-persistent,
     /// non-shared `ST.Ref`s whose `cell_context()` lies in `[min, max)` were allocated inside this
@@ -5010,6 +5017,22 @@ mod tests {
         assert_eq!(source(&worker, ids[&f]), local.borrow().addr());
         assert_eq!(decls.refused().iter().map(|&(id, _)| id).collect::<Vec<_>>(), [referenced]);
         assert!(!ids.contains_key(&referenced));
+    }
+
+    #[test]
+    fn ref_replay_requires_exclusive_access_through_worker_shutdown() {
+        let mut owner = Rt::new(TestHost);
+        owner.fns.finish_imports();
+        assert!(owner.can_replay_ref_writes());
+        let registry = owner.shared_local_registry();
+        assert!(!owner.can_replay_ref_writes());
+        let mut worker = Rt::new(TestHost);
+        worker.fns.finish_imports();
+        worker.install_shared_local_registry(registry);
+        assert!(!worker.can_replay_ref_writes());
+        assert!(!owner.can_replay_ref_writes());
+        drop(worker);
+        assert!(owner.can_replay_ref_writes());
     }
 
     #[test]

@@ -1366,7 +1366,6 @@ pub(crate) struct ProofInfoBase {
     no_index_keys: NoIndexMap,
     defeq: InfoNameSet,
     backward_defeq: InfoNameSet,
-    eqns: SharedMap<Name, Vec<Name>>,
     wf_rec: InfoNameSet,
     partial_fixpoint: InfoNameSet,
 }
@@ -1427,7 +1426,6 @@ impl Info {
             no_index_keys: self.no_index_keys.clone(),
             defeq: self.defeq.clone(),
             backward_defeq: self.backward_defeq.clone(),
-            eqns: self.eqns.clone(),
             wf_rec: self.wf_rec.clone(),
             partial_fixpoint: self.partial_fixpoint.clone(),
         }
@@ -1494,7 +1492,6 @@ impl ProofInfoBase {
             no_index_keys: self.no_index_keys.clone(),
             defeq: self.defeq.clone(),
             backward_defeq: self.backward_defeq.clone(),
-            eqns: self.eqns.clone(),
             wf_rec: self.wf_rec.clone(),
             partial_fixpoint: self.partial_fixpoint.clone(),
             views: Default::default(),
