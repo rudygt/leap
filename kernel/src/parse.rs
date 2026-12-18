@@ -2878,7 +2878,7 @@ const DECAY_STREAK: u32 = 4;
 const REORDER_MIN_JOBS: usize = 256;
 /// Workers share cached reductions only within one fixed group of schedule positions.
 /// A worker takes a whole group even when stealing, so its cache history depends only on the batch.
-const LOCAL_CHUNK: usize = 32768;
+const LOCAL_CHUNK: usize = 8192;
 
 /// Divide small batches into groups for parallel checking, independently of the worker count.
 fn group_width(total: usize) -> usize {
