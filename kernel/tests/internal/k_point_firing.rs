@@ -135,6 +135,7 @@ fn point_k_firing_as_the_major_of_a_non_k_recursor() {
     input.flush().unwrap();
 
     let mut checker = Checker::new(
+        crate::limits::DEFAULT_NAT_MAX_SIZE,
         std::mem::take(&mut input.t),
         &input.env,
         &crate::synthetic::Context::LIVE,

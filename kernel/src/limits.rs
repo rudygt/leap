@@ -8,11 +8,47 @@ use crate::error::{Diagnostic, Error, KernelException};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub(crate) const DEFAULT_NAT_MAX_SIZE: u64 = 128 * 1024 * 1024;
+
+/// Lean uses strtoull in base 10, checks the end pointer and ignores errno.
+/// A representable negative magnitude wraps, but either sign of overflow saturates.
+fn parse_nat_max_size(mut text: &[u8]) -> u64 {
+    while let [b' ' | b'\t'..=b'\r', rest @ ..] = text {
+        text = rest;
+    }
+    let negative = text.first() == Some(&b'-');
+    if negative || text.first() == Some(&b'+') {
+        text = &text[1..];
+    }
+    if text.is_empty() || !text.iter().all(u8::is_ascii_digit) {
+        return DEFAULT_NAT_MAX_SIZE;
+    }
+    let mut value = 0u64;
+    for &digit in text {
+        let Some(next) = value.checked_mul(10).and_then(|n| n.checked_add(u64::from(digit - b'0'))) else {
+            return u64::MAX;
+        };
+        value = next;
+    }
+    if negative { value.wrapping_neg() } else { value }
+}
+
+fn process_nat_max_size() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| match std::env::var_os("LEAN_NAT_MAX_SIZE") {
+        Some(text) => parse_nat_max_size(text.as_encoded_bytes()),
+        None => DEFAULT_NAT_MAX_SIZE,
+    })
+}
+
 static NEVER: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     /// The limits of the declarations this thread declares.
-    static DECLARING: Cell<Limits> = const { Cell::new(Limits::none()) };
+    static DECLARING: Cell<Limits> = Cell::new(Limits {
+        nat_max_size: process_nat_max_size(),
+        ..Limits::none()
+    });
 }
 
 #[derive(Clone, Copy)]
@@ -26,7 +62,12 @@ pub fn with_limits<T>(heartbeats: u64, max_rec_depth: u32, cancel: &'static Atom
     impl Drop for Restore {
         fn drop(&mut self) { DECLARING.set(self.0) }
     }
-    let limits = Limits { heartbeats: if heartbeats == 0 { u64::MAX } else { heartbeats }, max_rec_depth, cancel: CancelToken(cancel) };
+    let limits = Limits {
+        heartbeats: if heartbeats == 0 { u64::MAX } else { heartbeats },
+        max_rec_depth,
+        cancel: CancelToken(cancel),
+        nat_max_size: DECLARING.get().nat_max_size,
+    };
     let _restore = Restore(DECLARING.replace(limits));
     f()
 }
@@ -52,13 +93,14 @@ impl CancelToken {
 pub(crate) struct Limits {
     heartbeats: u64,
     max_rec_depth: u32,
+    pub(crate) nat_max_size: u64,
     cancel: CancelToken,
 }
 
 impl Limits {
     /// No limit and no cancellation.
     pub(crate) const fn none() -> Self {
-        Limits { heartbeats: u64::MAX, max_rec_depth: 0, cancel: CancelToken::never() }
+        Limits { heartbeats: u64::MAX, max_rec_depth: 0, nat_max_size: DEFAULT_NAT_MAX_SIZE, cancel: CancelToken::never() }
     }
 
     /// Those of the declarations this thread declares now.

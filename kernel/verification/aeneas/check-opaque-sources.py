@@ -33,7 +33,7 @@ PINNED = [
     ('fun', 'leap_kernel::limits::NEVER', False,
      'static NEVER : AtomicBool = AtomicBool :: new ( false );'),
     ('fun', 'leap_kernel::limits::DECLARING', True,
-     'thread_local ! { static DECLARING : Cell < Limits > = const { Cell :: new ( Limits :: none ()) }; }'),
+     'thread_local ! { static DECLARING : Cell < Limits > = Cell :: new ( Limits { nat_max_size : process_nat_max_size (), .. Limits :: none () }); }'),
     ('fun', 'leap_kernel::limits::{impl}::clone', False,
      'Clone'),
     ('fun', 'leap_kernel::limits::{impl}::never', False,

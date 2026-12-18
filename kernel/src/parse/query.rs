@@ -84,8 +84,9 @@ impl Input {
         }
         let known = self.live_known();
         let mut store = Store::with_verdicts(known, self.pooled_verdicts(known));
+        let nat_max_size = crate::limits::Limits::declaring().nat_max_size;
         loop {
-            let mut ck = Checker::new(std::mem::take(&mut self.t), &self.env, &crate::synthetic::Context::LIVE, store, params.clone());
+            let mut ck = Checker::new(nat_max_size, std::mem::take(&mut self.t), &self.env, &crate::synthetic::Context::LIVE, store, params.clone());
             ck.en.native_on_demand();
             let r = answer(&mut ck, query, n);
             let wanted = ck.en.wanted();

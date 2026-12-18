@@ -1286,12 +1286,9 @@ pub(crate) fn named_reduction(name: &str) -> bool {
     name == EAGER_REDUCE_NAME || Op::of(name).is_some()
 }
 
-/// Lean's default bound, in bytes, on the numerals its kernel computes by
-/// `Nat.pow` and `Nat.shiftLeft` (`LEAN_NAT_MAX_SIZE`).
-const NUMERAL_MAX_BYTES: u64 = 128 * 1024 * 1024;
-
+/// Stock charges one machine word for a scalar and whole 64-bit limbs otherwise.
 fn numeral_bytes(n: &BigUint) -> u64 {
-    n.bits().div_ceil(8)
+    n.bits().div_ceil(64).max(1) * 8
 }
 
 /// One step of conversion: a verdict, or an equivalent pair to compare next.
@@ -1329,6 +1326,7 @@ pub(crate) struct Engine<'a> {
     scope: u32,
     unsafe_: bool,
     known: Known,
+    nat_max_size: u64,
     /// The schema verdict for this engine's environment and terms.
     string_expansion_supported: Option<bool>,
     /// Conversion may compute Nat arithmetic on terms with variables
@@ -1861,6 +1859,7 @@ impl<'a> Engine<'a> {
     /// in `context` (in `env` without one). `packed` is the frozen
     /// prefix of `t`, read directly.
     pub(crate) fn new(
+        nat_max_size: u64,
         t: Terms,
         frozen: Option<&'a Frozen>,
         env: &'a Environment,
@@ -1915,6 +1914,7 @@ impl<'a> Engine<'a> {
             scope,
             unsafe_,
             known,
+            nat_max_size,
             string_expansion_supported: None,
             eager: false,
             native: Native::Recorded,
@@ -1942,7 +1942,7 @@ impl<'a> Engine<'a> {
         heartbeats: u64,
         depth: u32,
     ) -> Self {
-        let mut en = Self::new(t, None, env, context, Store::default(), Vec::new(), false, false);
+        let mut en = Self::new(crate::limits::DEFAULT_NAT_MAX_SIZE, t, None, env, context, Store::default(), Vec::new(), false, false);
         en.native = Native::Off;
         en.budget = crate::limits::Budget::fixed(heartbeats);
         en.depth_limit = depth;
@@ -2091,11 +2091,22 @@ impl<'a> Engine<'a> {
         Ok(n)
     }
 
+    pub(crate) fn is_nat_succ(&self, n: Name) -> bool {
+        Some(n) == self.known.nat_succ
+    }
+
+    #[cold]
+    fn oversized_nat(&mut self) -> Fail {
+        self.fail(Error::Unsupported(
+            "the kernel refused a `Nat` numeral because its size exceeds the maximum; increase the LEAN_NAT_MAX_SIZE environment variable to allow it".into(),
+        ))
+    }
+
     fn native_count(&mut self, n: &BigUint, op: &str) -> Result<u32> {
         match n.to_u32() {
             Some(v) => Ok(v),
             None => Err(self.fail(Error::Unsupported(
-                format!("`{op}` count does not fit in 32 bits").as_str().into(),
+                format!("the kernel refused to evaluate `{op}` because its second argument does not fit in a 32-bit unsigned integer").as_str().into(),
             ))),
         }
     }
@@ -3405,7 +3416,10 @@ impl<'a> Engine<'a> {
                 if Some(n) == self.known.nat_succ && self.view().nat_value(a).is_some() =>
             {
                 let n = self.view().nat_value(a).unwrap() + BigUint::one();
-                Ok(self.nat(n))
+                if numeral_bytes(&n) <= self.nat_max_size {
+                    return Ok(self.nat(n));
+                }
+                Ok(self.neutral_apply(f, a))
             }
             Val::Neutral(head, sp) => Ok(self.neutral_apply_slice(head, sp, &[a])),
             _ => Err(self.diagnostic(DiagnosticKind::FunExpected {
@@ -3453,7 +3467,9 @@ impl<'a> Engine<'a> {
                     && let Some(num) = self.view().nat_value(a)
                 {
                     let next = num + BigUint::one();
-                    return Ok(self.nat(next));
+                    if numeral_bytes(&next) <= self.nat_max_size {
+                        return Ok(self.nat(next));
+                    }
                 }
                 return Ok(self.neutral_apply_head(h, &[a]));
             }
@@ -3476,7 +3492,7 @@ impl<'a> Engine<'a> {
                 i -= 1;
                 let a = self.eval(env, args[i])?;
                 let next_num = self.view().nat_value(a).map(|num| num + BigUint::one());
-                if let Some(next_num) = next_num {
+                if let Some(next_num) = next_num && numeral_bytes(&next_num) <= self.nat_max_size {
                     let mut f = self.nat(next_num);
                     while i > 0 {
                         i -= 1;
@@ -3545,8 +3561,10 @@ impl<'a> Engine<'a> {
                         let a = self.eval(env, args[i])?;
                         if let Some(num) = self.view().nat_value(a) {
                             let n = num + BigUint::one();
-                            f = self.nat(n);
-                            continue;
+                            if numeral_bytes(&n) <= self.nat_max_size {
+                                f = self.nat(n);
+                                continue;
+                            }
                         }
                         let mut vals = SmallVec::<[V; SPINE]>::with_capacity(i + 1);
                         vals.push(a);
@@ -3669,9 +3687,11 @@ impl<'a> Engine<'a> {
                         && self.view().nat_value(args[i]).is_some()
                     {
                         let n = self.view().nat_value(args[i]).unwrap() + BigUint::one();
-                        f = self.nat(n);
-                        i += 1;
-                        continue;
+                        if numeral_bytes(&n) <= self.nat_max_size {
+                            f = self.nat(n);
+                            i += 1;
+                            continue;
+                        }
                     }
                     return Ok(self.neutral_apply_slice(head, sp, &args[i..]));
                 }
@@ -3927,12 +3947,19 @@ impl<'a> Engine<'a> {
         let mut succs = 0u64;
         loop {
             if let Some(n) = self.view().nat_value(v) {
-                return Ok(Some(n + succs));
+                let result = n + succs;
+                if succs != 0 && numeral_bytes(&result) > self.nat_max_size {
+                    return Err(self.oversized_nat());
+                }
+                return Ok(Some(result));
             }
             let Val::Neutral(Head::Const(c, _, Class::Constructor), sp) = self.view().val(v) else {
                 return Ok(None);
             };
             if Some(c) == self.known.nat_zero && sp == 0 {
+                if succs != 0 && self.nat_max_size < 8 {
+                    return Err(self.oversized_nat());
+                }
                 return Ok(Some(BigUint::from(succs)));
             }
             if Some(c) == self.known.nat_succ && self.view().spine_len(sp) == 1 {
@@ -4056,6 +4083,19 @@ impl<'a> Engine<'a> {
                 let r = en.apply_spine(p, sp)?;
                 Ok((r != v).then_some(r))
             }
+            // Eager evaluation leaves an oversized successor neutral. Its
+            // size matters only when reduction actually demands the term.
+            Head::Const(n, _, Class::Constructor)
+                if Some(n) == en.known.nat_succ && en.view().spine_len(sp) == 1 =>
+            {
+                let pred = en.view().args(sp)[0];
+                if en.closed(pred) && let Some(number) = en.as_nat(pred)?
+                    && numeral_bytes(&(number + 1u32)) > en.nat_max_size
+                {
+                    return Err(en.oversized_nat());
+                }
+                Ok(None)
+            }
             Head::Const(n, levels, Class::Definition) => en.unfold(n, levels, sp, whnf),
             Head::Const(n, levels, Class::Recursor) => en.iota(n, levels, sp),
             Head::Const(n, levels, Class::QuotLift | Class::QuotInd) => en.quot(n, levels, sp),
@@ -4174,21 +4214,18 @@ impl<'a> Engine<'a> {
 
     /// The numerals the arguments of a native operation denote (`native_arithmetic`).
     fn native_operands(&mut self, op: Op, n: Name, arg0: V, arg1: V, whnf: bool) -> Result<Option<(BigUint, BigUint)>> {
-        // The second argument first: it is the recursion argument of the
-        // structurally defined operations, whose unfolding needs its normal
-        // form anyway, and a stuck one fails fast without normalizing the
-        // first, which may be a long chain of the same operation.
-        let Some(b) = self.as_nat(arg1)? else {
-            return Ok(None);
-        };
-        let left = if op == Op::Add && b.is_one() && whnf && self.probe.is_none()
+        // A literal one needs no reduction. Only in that case can the
+        // increment shortcut inspect it before forcing the left operand.
+        let left = if op == Op::Add && whnf && self.probe.is_none()
             && matches!(self.view().val(arg0), Val::Neutral(Head::Const(_, _, Class::Recursor), _))
+            && matches!(self.view().nat_value(arg1), Some(b) if b.is_one())
         {
             self.increment_operand(arg0, n, arg1)?
         } else {
             self.as_nat(arg0)?
         };
-        Ok(left.map(|a| (a, b)))
+        let Some(a) = left else { return Ok(None) };
+        Ok(self.as_nat(arg1)?.map(|b| (a, b)))
     }
 
     /// Binary Nat operations on numerals, computed with big integers when the
@@ -4277,9 +4314,9 @@ impl<'a> Engine<'a> {
             Op::Pow => {
                 let e = self.native_count(&b, "Nat.pow")?;
                 // `a^e` has at most `bytes(a) * e` bytes; `a <= 1` gives 0 or 1.
-                if a > BigUint::one() && e != 0 && numeral_bytes(&a) > NUMERAL_MAX_BYTES / u64::from(e) {
+                if a > BigUint::one() && e != 0 && numeral_bytes(&a) > self.nat_max_size / u64::from(e) {
                     return Err(self.fail(Error::Unsupported(
-                        "`Nat.pow` result exceeds the maximum numeral size".into(),
+                        "the kernel refused to evaluate `Nat.pow` because the result would exceed the maximum numeral size; increase the LEAN_NAT_MAX_SIZE environment variable to allow it".into(),
                     )));
                 }
                 a.pow(e)
@@ -4289,16 +4326,17 @@ impl<'a> Engine<'a> {
                     a
                 } else {
                     let e = self.native_count(&b, "Nat.shiftLeft")?;
-                    if numeral_bytes(&a) + u64::from(e) / 8 + 1 > NUMERAL_MAX_BYTES {
-                        return Err(self.fail(Error::Unsupported(
-                            "`Nat.shiftLeft` result exceeds the maximum numeral size".into(),
-                        )));
+                    if numeral_bytes(&a) + u64::from(e) / 8 + 1 > self.nat_max_size {
+                        return Err(self.oversized_nat());
                     }
                     a << e
                 }
             }
             Op::ShiftRight => crate::native::shift_right(a, &b),
         };
+        if matches!(op, Op::Add | Op::Sub | Op::Mul) && numeral_bytes(&result) > self.nat_max_size {
+            return Err(self.oversized_nat());
+        }
         Ok(Some(self.nat(result)))
     }
 
@@ -4338,10 +4376,17 @@ impl<'a> Engine<'a> {
                     None => break,
                 }
             }
+            let number = self.nat_from_whnf(cur)?;
+            if let Some(ref n) = number
+                && !pending.is_empty()
+                && numeral_bytes(&(n + pending.len() as u64)) > self.nat_max_size
+            {
+                return Err(self.oversized_nat());
+            }
             if stamp_root {
                 self.s.vals[root.0 as usize].whnf_or_domain = cur.0;
             }
-            if let Some(number) = self.nat_from_whnf(cur)? {
+            if let Some(number) = number {
                 return Ok(Some(self.finish_increment_pending(number, &mut pending)));
             }
             let Some((operand, application)) = pending.pop() else { return Ok(None) };
@@ -4868,7 +4913,10 @@ impl<'a> Engine<'a> {
                 let l = self.s.u.succ(l);
                 Ok(self.sort(l))
             }
-            Val::Nat(_) => {
+            Val::Nat(i) => {
+                if numeral_bytes(&self.s.nats[i as usize]) > self.nat_max_size {
+                    return Err(self.oversized_nat());
+                }
                 let nat = self.known(self.known.nat, "Nat")?;
                 Ok(self.named(nat, &[]))
             }
@@ -5312,6 +5360,9 @@ impl<'a> Engine<'a> {
                 Ok(t)
             }
             PackedKind::Nat => {
+                if numeral_bytes(self.t.nat_literal_at(p.unary())) > self.nat_max_size {
+                    return Err(self.oversized_nat());
+                }
                 let nat = self.known(self.known.nat, "Nat")?;
                 Ok(self.named(nat, &[]))
             }
