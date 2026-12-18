@@ -114,6 +114,7 @@ impl<C: Core> Elab<C> {
             },
         };
         if !self.m.is_def_eq(e, lhs)? {
+            { use std::io::Write; if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/eqn.log") { let _ = writeln!(f, "rwm: {}", format!("lhs not defeq: e={} lhs={}", self.show(e), self.show(lhs))); } }
             return Ok(None);
         }
         for &h in &hyps {
@@ -132,6 +133,7 @@ impl<C: Core> Elab<C> {
                 true
             };
             if !ok {
+                { use std::io::Write; if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/eqn.log") { let _ = writeln!(f, "rwm: {}", format!("hyp failed: {}", self.show(ht))); } }
                 return Ok(None);
             }
         }
