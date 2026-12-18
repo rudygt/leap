@@ -1398,6 +1398,10 @@ impl<H: Host> Rt<H> {
     #[inline(always)]
     pub fn observe_str(&mut self, addr: usize) {
         if addr != 0 && addr == self.file_name_ptr {
+            if !self.file_name_observed {
+                let fs: Vec<String> = self.frames.iter().rev().take(14).map(|&f| self.name_of(f)).collect();
+                eprintln!("FNOBS {}", fs.join(" < "));
+            }
             self.file_name_observed = true;
         }
     }
