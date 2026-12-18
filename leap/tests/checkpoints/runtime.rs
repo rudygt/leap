@@ -996,3 +996,43 @@ private theorem optionDefault (n : Option Nat) : (match n with
         .collect();
     assert_eq!(matchers.len(), 1, "{matchers:?}");
 }
+
+#[test]
+fn proof_pool_reconstructs_lazy_extension_state() {
+    let extension = r#"module
+public meta import Lean.Elab.Command
+public meta import Lean.Elab.Tactic.BuiltinTactic
+public import Lean.EnvExtension
+public meta section
+open Lean Elab Command
+initialize lazyValues : SimplePersistentEnvExtension Nat (Array (Thunk Nat)) ←
+  registerSimplePersistentEnvExtension {
+    addEntryFn := fun xs n => xs.push (Thunk.mk fun _ => n + 1)
+    addImportedFn := fun _ => #[]
+  }
+elab "push_lazy " n:num : command => do
+  modifyEnv fun env => lazyValues.addEntry env n.getNat
+"#;
+    let mut source = proof_pool_module("public meta import CompPoly.Bivariate.Bytes");
+    let start = source.find("theorem").unwrap();
+    source.insert_str(start, "push_lazy 41\n");
+    source.push_str(r#"
+open Lean
+theorem forceInProof : True := by
+  run_tac
+    let values := lazyValues.getState (← getEnv)
+    unless values.map (·.get) == #[42] do throwError "wrong lazy state"
+  trivial
+run_meta do
+  let values := lazyValues.getState (← getEnv)
+  unless values.map (·.get) == #[42] do throwError "wrong command state"
+push_lazy 99
+theorem forceBoth : True := by
+  run_tac
+    let values := lazyValues.getState (← getEnv)
+    unless values.map (·.get) == #[42, 100] do throwError "wrong extended state"
+  trivial
+"#);
+    let project = check_project(&[("CompPoly.Bivariate.Bytes", extension), ("CompPoly", &source)]);
+    check_pool_output(&project, "CompPoly");
+}

@@ -19,13 +19,21 @@ pub(super) struct GraphCaptureCache {
     kept_source_roots: Vec<Obj>,
 }
 
+/// Immutable packets stand in for lazy computations. Each receiving
+/// runtime owns its own memoization cell and remapped captures.
+#[derive(Clone, Copy)]
+enum LazyNode {
+    Trie(usize),
+    Thunk,
+}
+
 /// A source graph held alive while its native term handles are remapped into a worker store.
 pub(in crate::elab) struct BranchLeanGraph {
     roots: SendObjs,
     image_roots: FxHashSet<usize>,
     shared_roots: FxHashSet<usize>,
     handles: Vec<(usize, bool)>,
-    lazy_tries: FxHashMap<usize, usize>,
+    lazy_nodes: FxHashMap<usize, LazyNode>,
     reused_impure: FxHashMap<usize, u32>,
     save_impure: FxHashMap<usize, u32>,
     terms: BranchTerms,
@@ -60,10 +68,11 @@ impl BranchLeanGraph {
         let mut impure = FxHashSet::default();
         let mut image_roots = FxHashSet::default();
         let mut shared_roots = FxHashSet::default();
-        let mut pending: Vec<(Ref<'a>, bool)> = roots.iter().map(|&o| (o, false)).collect();
+        let mut thunk_closures = lean_rt::obj::Holder::default();
+        let mut pending: Vec<(Ref<'_>, bool)> = roots.iter().map(|&o| (o, false)).collect();
         let mut handles = Vec::new();
         let mut send_replacements: FxHashMap<usize, Obj> = FxHashMap::default();
-        let mut lazy_tries: FxHashMap<usize, usize> = FxHashMap::default();
+        let mut lazy_nodes: FxHashMap<usize, LazyNode> = FxHashMap::default();
         let mut reused_impure: FxHashMap<usize, u32> = FxHashMap::default();
         let mut refusals = FxHashSet::default();
         let mut terms = TermRoots { names: Vec::new(), levels: Vec::new(), exprs: Vec::new() };
@@ -156,7 +165,7 @@ impl BranchLeanGraph {
                                 let arr = Obj::array(pairs.into_iter());
                                 let marker = Obj::ctor(0, [base_opt, arr], 0);
                                 let m_addr = marker.borrow().addr();
-                                lazy_tries.insert(m_addr, lkind);
+                                lazy_nodes.insert(m_addr, LazyNode::Trie(lkind));
                                 lazy_orig_to_marker.push((o.addr(), m_addr));
                                 send_replacements.insert(o.addr(), marker);
                             }
@@ -165,7 +174,26 @@ impl BranchLeanGraph {
                         refusals.insert(format!("host external {kind}"));
                     }
                 }
-                ObjKind::Ref | ObjKind::Thunk | ObjKind::Task | ObjKind::Promise => {
+                ObjKind::Thunk => {
+                    let marker = if let Some(value) = o.thunk_value_ref() {
+                        pending.push((value, false));
+                        Obj::ctor(1, [value.to_owned()], 0)
+                    } else if let Some((None, Some(fun))) = o.cell_contents()
+                        && fun.borrow().closure().is_some()
+                    {
+                        // Forcing the source later can release this closure. Pin it
+                        // for as long as the graph cache indexes its descendants.
+                        pending.push((thunk_closures.hold(fun.borrow()), false));
+                        Obj::ctor(0, [fun], 0)
+                    } else {
+                        return Err("unavailable thunk closure".into());
+                    };
+                    let addr = marker.borrow().addr();
+                    lazy_nodes.insert(addr, LazyNode::Thunk);
+                    lazy_orig_to_marker.push((o.addr(), addr));
+                    send_replacements.insert(o.addr(), marker);
+                }
+                ObjKind::Ref | ObjKind::Task | ObjKind::Promise => {
                     refusals.insert("mutable cell or task".to_string());
                 }
                 _ => {}
@@ -185,18 +213,10 @@ impl BranchLeanGraph {
                 remap(o, &image_roots, &shared_roots, &send_replacements, &mut send_memo)
             }).collect()
         };
-        // Remap lazy_tries keys if a lazy_marker was copied during send_remap (e.g. its entries hit reused_impure).
-        if !lazy_tries.is_empty() && !send_memo.is_empty() {
-            let orig_lazy: Vec<(usize, usize)> = lazy_tries.iter().map(|(&k, &v)| (k, v)).collect();
-            for (m_addr, lkind) in orig_lazy {
-                if let Some(copied) = send_memo.get(&m_addr) {
-                    let new_addr = copied.borrow().addr();
-                    if new_addr != m_addr {
-                        lazy_tries.insert(new_addr, lkind);
-                    }
-                }
-            }
-        }
+        // A nested replacement can copy its enclosing marker.
+        let lazy_nodes = lazy_nodes.into_iter().map(|(addr, kind)| {
+            (send_memo.get(&addr).map_or(addr, |o| o.borrow().addr()), kind)
+        }).collect();
         let roots_send = match verifier {
             Some(v) => v.try_wrap(owned),
             None => SendVerifier::new(&rt.host.im).try_wrap(owned),
@@ -207,6 +227,7 @@ impl BranchLeanGraph {
         if let Some(c) = cache.as_deref_mut() {
             c.pure_nodes.extend(newly_pure);
             c.kept_source_roots.extend(roots.iter().map(|&r| r.to_owned()));
+            c.kept_source_roots.extend(thunk_closures.drain_objects());
             let lazy_map: FxHashMap<usize, usize> = lazy_orig_to_marker.into_iter().collect();
             for orig_addr in newly_impure_addrs {
                 if c.impure_nodes.contains_key(&orig_addr) { continue; }
@@ -231,7 +252,7 @@ impl BranchLeanGraph {
             image_roots,
             shared_roots,
             handles,
-            lazy_tries,
+            lazy_nodes,
             reused_impure,
             save_impure,
             terms,
@@ -270,7 +291,7 @@ impl BranchLeanGraph {
                 &self.image_roots,
                 &self.shared_roots,
                 &replacements,
-                &self.lazy_tries,
+                &self.lazy_nodes,
                 &self.reused_impure,
                 &self.save_impure,
                 &mut memo,
@@ -287,7 +308,7 @@ fn remap_worker<C: Core>(
     image_roots: &FxHashSet<usize>,
     shared_roots: &FxHashSet<usize>,
     replacements: &FxHashMap<usize, Obj>,
-    lazy_tries: &FxHashMap<usize, usize>,
+    lazy_nodes: &FxHashMap<usize, LazyNode>,
     reused_impure: &FxHashMap<usize, u32>,
     save_impure: &FxHashMap<usize, u32>,
     memo: &mut FxHashMap<usize, Obj>,
@@ -316,20 +337,26 @@ fn remap_worker<C: Core>(
             pending.extend(o.children().rev().map(|child| (child, false)));
             continue;
         }
-        let result = if let Some(&lkind) = lazy_tries.get(&addr) {
+        let result = if let Some(&kind) = lazy_nodes.get(&addr) {
             let mapped = |old: Ref<'_>| -> Obj {
                 if old.is_scalar() || certified(old) { old.to_owned() }
                 else { memo.get(&old.addr()).expect("mapped lazy child").clone() }
             };
-            let base_opt = o.field(0);
-            let base = if base_opt.is_scalar() { None } else { Some(mapped(base_opt.field(0))) };
-            let arr = o.field(1);
-            let mut entries = Vec::with_capacity(arr.array_size());
-            for i in 0..arr.array_size() {
-                let pair = arr.array_get(i);
-                entries.push((mapped(pair.field(0)), mapped(pair.field(1))));
+            match kind {
+                LazyNode::Thunk if o.tag() == 0 => Obj::new_thunk_in(mapped(o.field(0)), lean_rt::obj::ESCAPED_CONTEXT),
+                LazyNode::Thunk => lean_rt::prims::sys::pure_thunk(mapped(o.field(0))),
+                LazyNode::Trie(lkind) => {
+                    let base_opt = o.field(0);
+                    let base = if base_opt.is_scalar() { None } else { Some(mapped(base_opt.field(0))) };
+                    let arr = o.field(1);
+                    let mut entries = Vec::with_capacity(arr.array_size());
+                    for i in 0..arr.array_size() {
+                        let pair = arr.array_get(i);
+                        entries.push((mapped(pair.field(0)), mapped(pair.field(1))));
+                    }
+                    super::simp::trie::lazy::rebuild_from_graph(rt, lkind, base, entries)
+                }
             }
-            super::simp::trie::lazy::rebuild_from_graph(rt, lkind, base, entries)
         } else {
             let needs_copy = o.children().any(|child| !child.is_scalar() && !certified(child)
                     && !memo.get(&child.addr()).expect("mapped child").borrow().same(child));
@@ -357,7 +384,17 @@ fn remap(root: Ref<'_>, image_roots: &FxHashSet<usize>, shared_roots: &FxHashSet
     while let Some((o, ready)) = pending.pop() {
         if o.is_scalar() || certified(o) || memo.contains_key(&o.addr()) { continue; }
         if let Some(new) = replacements.get(&o.addr()) {
-            memo.insert(o.addr(), new.clone());
+            // A marker can itself contain replaced nodes, including other
+            // lazy computations or cached subgraphs from earlier commands.
+            let marker = new.borrow();
+            if marker.is_scalar() || certified(marker) {
+                memo.insert(o.addr(), new.clone());
+            } else if let Some(mapped) = memo.get(&marker.addr()) {
+                memo.insert(o.addr(), mapped.clone());
+            } else {
+                pending.push((o, true));
+                pending.push((marker, false));
+            }
             continue;
         }
         if !ready {
