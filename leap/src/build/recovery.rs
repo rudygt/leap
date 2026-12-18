@@ -518,8 +518,17 @@ pub(super) enum Fork {
 /// Lower the calling thread's scheduling priority below the zygote's and its kernel zygote's, once forked as a lane or a
 /// lane's kernel worker, while single-threaded (the threads it starts inherit it): the zygote installs, releases and
 /// forks serially for every lane, and a lane that shares its CPU otherwise holds up every lane waiting to be forked.
+/// The lane takes ten niceness levels more than it inherited, at most Linux's lowest priority (19): a fixed value would
+/// ask a process started at a lower priority (`nice -n 19`, a batch job) to raise its own, which only a privileged
+/// process may do. At the lowest priority already, the lane stays there.
 pub(crate) fn yield_to_zygote() {
-    let err = leap_sys::uv::setpriority(0, 10);
+    let current = leap_sys::uv::getpriority(0)
+        .unwrap_or_else(|err| panic!("read a lane's priority: {}", std::io::Error::from_raw_os_error(-err)));
+    let lower = (current + 10).min(19);
+    if lower <= current {
+        return;
+    }
+    let err = leap_sys::uv::setpriority(0, lower);
     if err != 0 {
         panic!("lower a lane's priority: {}", std::io::Error::from_raw_os_error(-err));
     }
@@ -1758,6 +1767,21 @@ mod lanes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lane yields ten niceness levels below what it inherited, at most 19, and one started at the lowest priority
+    /// (`nice -n 19`) stays there instead of failing. Linux sets a thread's own priority, so each case has a thread.
+    #[test]
+    fn a_lane_yields_relative_to_its_inherited_priority() {
+        let yielded = |start: i32| std::thread::spawn(move || {
+            assert_eq!(leap_sys::uv::setpriority(0, start), 0, "lower the test thread to {start}");
+            yield_to_zygote();
+            leap_sys::uv::getpriority(0).expect("read the thread's priority")
+        }).join().expect("the lane's yield");
+        let inherited = leap_sys::uv::getpriority(0).expect("read the test's priority");
+        assert_eq!(yielded(inherited), (inherited + 10).min(19));
+        assert_eq!(yielded(15), 19);
+        assert_eq!(yielded(19), 19);
+    }
 
     /// A kernel process that cannot open a lane's session ends the build: every lane's process is killed and reaped, the
     /// module a running lane was in fails and its stripe is abandoned, and the build's code is nonzero.
