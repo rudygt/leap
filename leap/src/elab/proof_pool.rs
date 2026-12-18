@@ -554,6 +554,9 @@ fn run_pool_job(
         // The command thread owns the header queue. A rollback in the
         // body can remove entries, so follow its live prefix with a task mark.
         let header = e.mark_task_entries();
+        // Transient header records belong to the command. Only the body's
+        // additions travel back to the command thread for publication.
+        let body_records_start = e.module_records.len();
         e.m.clear_proof_caches();
         let val_stx = body.val.clone();
         e.info.enabled = info_enabled;
@@ -627,7 +630,7 @@ fn run_pool_job(
             let new_inlines = &e.inline_marks[inline_before..];
             let new_impls = &e.implemented_by[impl_before..];
             let new_compiles = &e.compile_queue[compile_before..];
-            let mut new_recs: Vec<crate::record::Record> = e.module_records[perm_records_len..].to_vec();
+            let mut new_recs: Vec<crate::record::Record> = e.module_records[body_records_start..].to_vec();
             // The signature cannot determine whether the body recurses.
             if let Ok(proof) = &out {
                 new_recs.extend(proof.groups.iter().flat_map(PreDefGroup::recursion_records));

@@ -978,3 +978,21 @@ def poolOrZero (x : Int) (b : Bool) : Int := if b then x else 0
     let (_, _, body) = decls.iter().find(|(n, _, _)| n == "poolOrZero").unwrap();
     assert!(body.contains(helper), "{body}");
 }
+
+#[test]
+fn proof_pool_publishes_header_records_once() {
+    let mut source = proof_pool_module("public import Init");
+    source.push_str(r#"
+private theorem optionDefault (n : Option Nat) : (match n with
+    | some m => m
+    | none => 0) = n.getD 0 := by cases n <;> rfl
+"#);
+    let project = check_project(&[("CompPoly", &source)]);
+    check_pool_output(&project, "CompPoly");
+    let records = std::fs::read_to_string(project.0.join("out/CompPoly.jsonl")).unwrap();
+    let matchers: Vec<_> = records.lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|row| row["matcher"].is_array())
+        .collect();
+    assert_eq!(matchers.len(), 1, "{matchers:?}");
+}
