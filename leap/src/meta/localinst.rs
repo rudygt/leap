@@ -160,6 +160,10 @@ impl Meta {
             self.rebuild_instance_view();
         } else {
             self.invalidate_instance_scope();
+            // A restore records the registrations in Info. Entering an elaboration view starts
+            // from that trie, so activating them in the inherited view would build a second
+            // tree that every forked lane has to walk and free on its first module.
+            if self.restore_view_only { return; }
             for index in first..self.info.instances.len() {
                 if self.info.instances.at(index).scope.is_none_or(|ns| self.active_ns.contains(&ns)) {
                     self.activate_instance(index as u32);
@@ -530,6 +534,44 @@ mod tests {
         assert_eq!(chosen(&mut m, ty), Some(plain));
         m.set_scope(&[elsewhere, scope_a], &[], &[]);
         assert_ne!(m.entries_version, records);
+        assert_eq!(chosen(&mut m, ty), Some(scoped));
+        m.set_scope(&[], &[], &[]);
+        assert_eq!(chosen(&mut m, ty), Some(plain));
+    }
+
+    #[test]
+    fn restored_instances_activate_when_entering_the_importing_module() {
+        use crate::modules::{Exported, Modules};
+        let mut m = Meta::new(Store::empty(), Env::new(Vec::new()), Info::default());
+        let provider = m.n("Provider");
+        let consumer = m.n("Consumer");
+        let mut modules = Modules::empty();
+        let base = modules.add_module(provider, &[], true);
+        modules.add_module(consumer, &[(base, true, false, false)], true);
+        m.modules = Some(modules);
+        m.enter_module_for_restore(provider, true);
+        let class = m.n("Class");
+        let prop = m.st.prop();
+        m.add_const(Const { name: class, lparams: vec![], ty: prop, kind: Kind::Axiom, unsafe_: false }, Exported::AsIs);
+        m.info.classes.insert(class, ClassInfo::default());
+        let ty = m.st.cnst(class, &[]);
+        let plain = m.n("plain");
+        let scoped = m.n("scoped");
+        let ns = m.n("Scope");
+        let before = m.inst_trie.node_count();
+        for (name, priority, scope) in [(plain, 1000, None), (scoped, 1100, Some(ns))] {
+            m.add_const(Const { name, lparams: vec![], ty, kind: Kind::Axiom, unsafe_: false }, Exported::AsIs);
+            m.install_entry(&crate::record::Record::Instance {
+                name, class: Some(class), priority, scope, synth_order: vec![], keys: vec!["const:Class:0".into()],
+            });
+        }
+        assert_eq!(m.inst_trie.node_count(), before);
+        assert!(m.info.inst_trie.node_count() > before);
+        m.info.prepare_for_fork(&m.st.names);
+        m.info.layer_for_lane();
+        m.enter_module(consumer);
+        assert_eq!(chosen(&mut m, ty), Some(plain));
+        m.set_scope(&[ns], &[], &[]);
         assert_eq!(chosen(&mut m, ty), Some(scoped));
         m.set_scope(&[], &[], &[]);
         assert_eq!(chosen(&mut m, ty), Some(plain));
