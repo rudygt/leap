@@ -164,16 +164,10 @@ impl ProofPool {
                         Job::Lint(run) => run(&mut elab, &mut cursor),
                     }
                     worker_step.store(cursor.step, std::sync::atomic::Ordering::Release);
-                    let large_scratch = elab.m.st.ex.local_len() >= (1 << 15);
+                    // reset releases scratch pages and sweeps the free lists
+                    // at geometric intervals as the small-object heap grows.
                     elab.reset();
                     crate::elab::lean_meta::trim_worker_caches(&mut elab);
-                    let released_objects = lean_rt::obj::reclaim_unused_small_objects_now() != 0;
-                    if large_scratch {
-                        elab.m.st.ex.release_unused_pages();
-                    }
-                    if large_scratch || released_objects {
-                        crate::elab::return_freed_memory();
-                    }
                 }
                 super::lean_meta::with_proof_runtime(&mut elab, |rt| {
                     rt.io.take_observed().map(|o| (o, rt.file_name_observed()))
