@@ -1,7 +1,7 @@
 module
 
-public meta import CompPoly.Bivariate.Basic
-public import CompPoly.Bivariate.Basic
+public meta import CompPoly.Data.Bytes.Bias
+public import CompPoly.Data.Bytes.Bias
 
 public section
 
