@@ -1277,6 +1277,12 @@ pub struct Exts {
     empty_import_states: crate::shared::LaneMap<usize, State>,
     /// Cached extension index of `Lean.Parser.parserExtension` once seen.
     parser_ext_idx: Option<usize>,
+    /// Cached extension index of `Lean.Parser.aliasExtension` once seen.
+    alias_ext_idx: Option<usize>,
+    /// Pre-`runInitAttrs` snapshot of `Lean.Parser.parserAliasesRef` (builtin aliases only).
+    /// Stock Lean initializes non-persistent `Lean.Parser.aliasExtension` before `runInitAttrs`,
+    /// whereas Leap builds non-persistent extensions lazily on first read.
+    pre_init_parser_aliases: Option<State>,
     /// Whether this process has forced any zygote-warmed sentinel-env `Lean.Parser.parserExtension` thunk.
     /// When set, `enter_module_resolved` invalidates warmed parser states before the next module in the same
     /// process so a forced persistent thunk (`.ok` or `.error`) cannot leak across modules.
@@ -8489,9 +8495,7 @@ fn scoped_state<C: Core>(rt: &mut Rt<H<C>>, p: Ref<'_>, descr: Ref<'_>, ctx: Ref
         }
     };
     let mut inv1_hashes: Option<rustc_hash::FxHashSet<u64>> = if matches!(fast_add, FastAdd::Simp) {
-        if parser_in_import_root {
-            // Never leak `importModules` parser states into shared/lane caches.
-        } else if in_lane {
+        if in_lane {
             rt.host.exts.lane_simp_inv1.get(&(i, prefix))
                 .or_else(|| rt.host.exts.scoped_imports[&i].simp_inv1.get(&prefix))
                 .cloned()
@@ -8513,6 +8517,7 @@ fn scoped_state<C: Core>(rt: &mut Rt<H<C>>, p: Ref<'_>, descr: Ref<'_>, ctx: Ref
             Some((fun_id, 2, 0)) if Some(fun_id) == rt.find_str("Lean.Parser.ParserExtension.addEntryImpl")
         );
     let mut seen_tokens = if fast_parser { Some(super::parser_ext::SeenTokens::default()) } else { None };
+    let mut parser_used_real_decode = false;
     for next in pending.into_iter().rev() {
         let (_, entries, depth) = rt.host.exts.entry_source(next);
         if pure && !realize::is_certified(rt, entries) {
@@ -8543,6 +8548,7 @@ fn scoped_state<C: Core>(rt: &mut Rt<H<C>>, p: Ref<'_>, descr: Ref<'_>, ctx: Ref
                         }
                     }
                 }
+                parser_used_real_decode = true;
                 let out = rt.apply_obj(decode.clone(), [state.clone(), alpha.to_owned(), ctx.to_owned(), Obj::scalar(0)])?;
                 let beta = est_value_obj(rt, out, "scoped imported entry")?;
                 state = super::parser_ext::add_parser_entry_direct(rt, &add, state, beta.borrow(), seen)?;
@@ -8583,6 +8589,10 @@ fn scoped_state<C: Core>(rt: &mut Rt<H<C>>, p: Ref<'_>, descr: Ref<'_>, ctx: Ref
                 }
                 cached.into_obj()
             } else {
+                if is_parser {
+                    parser_used_real_decode = true;
+                    pure = false;
+                }
                 let out = rt.apply_obj(decode.clone(), [state.clone(), alpha.to_owned(), ctx.to_owned(), Obj::scalar(0)])?;
                 let decoded = est_value_obj(rt, out, "scoped imported entry")?;
                 if !single_use && is_keyed_decode && realize::is_certified(rt, alpha) {
@@ -8633,8 +8643,9 @@ fn scoped_state<C: Core>(rt: &mut Rt<H<C>>, p: Ref<'_>, descr: Ref<'_>, ctx: Ref
         if pure && lean_rt::obj::impure_epoch() != epoch {
             pure = false;
         }
-        if parser_in_import_root {
-            // Never leak `importModules` parser states into shared/lane caches.
+        if parser_in_import_root || parser_used_real_decode {
+            // Never leak `importModules` or real-env decoded parser states into shared/lane caches:
+            // their thunks capture a specific module's `env`/`opts`/`aliases` and cached force result.
         } else if in_lane {
             if next == key && !do_finalize {
                 super::simp::trie::lazy::seal(rt)?;
@@ -8699,7 +8710,7 @@ fn scoped_state<C: Core>(rt: &mut Rt<H<C>>, p: Ref<'_>, descr: Ref<'_>, ctx: Ref
         realize::certify_pure_root(rt, state_stack.borrow());
         realize::certify_pure_root(rt, scoped.borrow());
     }
-    if !parser_in_import_root {
+    if !parser_in_import_root && !parser_used_real_decode {
         if in_lane {
             rt.host.exts.lane_scoped_finalized.insert((i, key), state.clone());
         } else {
@@ -8836,6 +8847,9 @@ fn build_state<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'_>) -> R<ImportState> {
     }
     let Some(p) = p else {
         rt.host.exts.initial.insert(i);
+        if let Some(payload) = pre_init_alias_extension_state(rt, i) {
+            return Ok(ImportState { entries: None, payload, scoped_layer: None, previous: None, pure: false });
+        }
         let out = rt.apply_obj(ext.field(1).to_owned(), [Obj::scalar(0)])?;
         let payload = State::from(est_value_obj(rt, out, "the initial state of an environment extension")?);
         return Ok(ImportState { entries: None, payload, scoped_layer: None, previous: None, pure: false });
@@ -8901,7 +8915,7 @@ fn build_state<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'_>) -> R<ImportState> {
     };
     let from_entries = exported && !module_arrays_empty;
     let use_summaries = scoped.is_some() && has_module_summary_ext(rt, &name)?;
-    let scoped_layer = (scoped.is_some() && !use_summaries).then(|| {
+    let mut scoped_layer = (scoped.is_some() && !use_summaries).then(|| {
         if from_entries { rt.host.exts.scoped_entries_layer } else { rt.host.exts.scoped_dependency_layer }
     });
     let mut previous_state: Option<State> = None;
@@ -8911,6 +8925,13 @@ fn build_state<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'_>) -> R<ImportState> {
         let (st, pure) = scoped_state(rt, p.ref_handle(), descr.ref_handle(), ctx.borrow(), target, true, |_, m, private| {
             Ok(image_table.get(m, private).map_or(empty, Persistent::get))
         })?;
+        // Isolated parser folds (`importModules` roots and real-env decode misses) intentionally skip
+        // `dependency_states`; keep `ImportState::publish` isolated from `published_layer` too.
+        if (rt.host.exts.parser_ext_idx == Some(i) && realize::in_import_root(rt, rt.host.exts.realizations.active()))
+            || rt.host.exts.dependency_state_get((target, i)).is_none()
+        {
+            scoped_layer = None;
+        }
         (st.into_obj(), pure)
     } else if !source_map {
         // An arbitrary extension can depend on order and on empty modules' indices. Its imported state
@@ -9124,6 +9145,7 @@ pub fn on_zygote_restore<C: Core>(rt: &mut Rt<H<C>>, module: &str, warmed_parser
         return;
     }
     rt.host.hs.release_conversions();
+    capture_pre_init_parser_aliases(rt);
     if std::mem::take(&mut rt.host.exts.forced_sentinel_parser) {
         invalidate_warmed_parser_state(rt);
     }
@@ -9187,6 +9209,7 @@ fn enter_module_resolved<C: Core>(
     // Conversions start empty in each module: Lean terms an earlier module of the process converted would otherwise
     // reach the module's commands without the store work their first conversion counts (ideas/heartbeats.md, rule 6).
     rt.host.hs.release_conversions();
+    capture_pre_init_parser_aliases(rt);
     if std::mem::take(&mut rt.host.exts.forced_sentinel_parser) {
         invalidate_warmed_parser_state(rt);
     }
@@ -12871,6 +12894,11 @@ pub fn run_initializers<C: Core>(rt: &mut Rt<H<C>>, module: Name) -> R<Result<()
     // Snapshot the 4 refs read by `ParserExtension.mkInitial`. Holding owned references across initializer
     // execution keeps RC >= 2 so Lean cannot mutate their roots in place (FBIP), making pointer equality exact.
     let parser_refs_before = parser_init_refs(rt);
+    if rt.host.exts.pre_init_parser_aliases.is_none()
+        && let Some(before) = &parser_refs_before[3]
+    {
+        rt.host.exts.pre_init_parser_aliases = Some(State::from(before.clone()));
+    }
     rt.initializing += 1;
     let r = (|| {
         for (k, (src, _)) in srcs.iter().enumerate() {
@@ -12945,6 +12973,36 @@ pub fn run_initializers<C: Core>(rt: &mut Rt<H<C>>, module: Name) -> R<Result<()
     r
 }
 
+pub(super) fn capture_pre_init_parser_aliases<C: Core>(rt: &mut Rt<H<C>>) {
+    if rt.host.exts.pre_init_parser_aliases.is_some() {
+        return;
+    }
+    if let Some(f) = rt.find_str("Lean.Parser.parserAliasesRef")
+        && let Ok(r) = rt.call_objs(f, Vec::new())
+        && let Ok(sr) = r.borrow().downcast::<lean_rt::view::StRef<Any>>()
+    {
+        rt.host.exts.pre_init_parser_aliases = Some(State::from(sr.get_owned()));
+    }
+}
+
+fn pre_init_alias_extension_state<C: Core>(rt: &mut Rt<H<C>>, i: usize) -> Option<State> {
+    if realize::in_import_root(rt, rt.host.exts.realizations.active()) {
+        return None;
+    }
+    let pre = rt.host.exts.pre_init_parser_aliases.clone()?;
+    let alias_i = match rt.host.exts.alias_ext_idx {
+        Some(ai) => ai,
+        None => {
+            let f = rt.find_str("Lean.Parser.aliasExtension")?;
+            let ext = rt.call_objs(f, Vec::new()).ok()?;
+            let ai = ext_idx(ext.borrow());
+            rt.host.exts.alias_ext_idx = Some(ai);
+            ai
+        }
+    };
+    (alias_i == i).then_some(pre)
+}
+
 fn parser_init_refs<C: Core>(rt: &mut Rt<H<C>>) -> [Option<Obj>; 4] {
     const NAMES: [&str; 4] = [
         "Lean.Parser.builtinTokenTable",
@@ -12997,7 +13055,7 @@ fn scoped_parser_state_with_aliases(
     inner_mut.set_aliases(live_aliases.clone());
     let mut head_mut = head_scoped.to_owned().into_mut();
     head_mut.set_state(inner_mut.into_obj().erase());
-    let new_list = Obj::cons(head_mut.into_obj(), tail_ref.to_owned());
+    let new_list = Obj::<lean_rt::view::List<lean::ScopedState<Any>>>::cons(head_mut.into_obj(), tail_ref.to_owned());
     let mut stack_mut = stack_obj.to_owned().into_mut();
     stack_mut.set_state_stack(new_list);
     Ok((State::from(stack_mut.into_obj().erase()), true))

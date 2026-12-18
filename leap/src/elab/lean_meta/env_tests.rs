@@ -877,3 +877,51 @@ fn parser_state_with_aliases_updates_only_aliases_field() {
     assert!(p_upd.kinds().erase().same(kinds.borrow()));
     assert!(p_upd.categories().erase().same(categories.borrow()));
 }
+
+#[test]
+#[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
+fn alias_extension_first_read_after_parser_alias_registration_keeps_pre_init_snapshot() {
+    std::thread::Builder::new().stack_size(crate::stack::STACK_BYTES).spawn(|| {
+        type Native = crate::meta::Meta;
+        super::super::set_imports(&["Lean".into()]);
+        let mut layer = super::super::Meta::<Native>::load().expect("meta image");
+        let mut e = crate::elab::Elab::new(Native::new(
+            crate::env::Store::empty(),
+            crate::env::Env::new(Vec::new()),
+            crate::info::Info::default(),
+        ));
+        layer.rt.with_test_elab(&mut e, |rt| {
+            enter_module(rt, &[], &[], |_| true);
+            let aliases_ref = lean_rt::calls::parser_aliases_ref(rt).expect("parserAliasesRef");
+            let before = aliases_ref.borrow().get_owned();
+            // Simulate an imported `initialize register_parser_alias` mutating `parserAliasesRef`
+            // before `Lean.Parser.aliasExtension` has ever been read.
+            let updated: Obj<lean::TreeImpl<lean::Name, Any>> = Obj::<lean::TreeImpl<lean::Name, Any>>::inner(
+                Obj::<lean_rt::view::Nat>::small(1),
+                Obj::<lean::Name>::anonymous_impl(),
+                Obj::scalar(77),
+                before.clone(),
+                Obj::<lean::TreeImpl<lean::Name, Any>>::leaf(),
+            );
+            aliases_ref.borrow().swap(rt, updated.clone()).expect("swap parserAliasesRef");
+            // First read of `Lean.Parser.aliasExtension` must return the pre-init snapshot (stock behavior).
+            let alias_fn = rt.find_str("Lean.Parser.aliasExtension").expect("aliasExtension");
+            let alias_ext = rt.call_objs(alias_fn, Vec::new()).expect("aliasExtension obj");
+            let built_alias = build_state(rt, alias_ext.borrow()).expect("build aliasExtension");
+            assert!(built_alias.payload.ref_handle().same(before.borrow().erase()));
+            assert!(!built_alias.payload.ref_handle().same(updated.borrow().erase()));
+            // Meanwhile `Lean.Parser.parserExtension`'s `State.aliases` reflects the updated ref.
+            let p_fn = rt.find_str("Lean.Parser.parserExtension").expect("parserExtension");
+            let p_ext = rt.call_objs(p_fn, Vec::new()).expect("parserExtension obj");
+            let p_env_ext = p_ext.borrow().field(1).field(0);
+            let p_state = state(rt, p_env_ext, 0).expect("parserExtension state");
+            let p_stack = p_state.ref_handle().field(1).downcast::<lean::ScopedStateStack<Any, Any, Any>>().expect("stack");
+            let lean_rt::view::ListView::Cons(head, _) = p_stack.state_stack().view() else { panic!("empty stack") };
+            let p_inner = head.downcast::<lean::ScopedState<Any>>().expect("scoped")
+                .state().downcast::<lean::ParserExtensionState>().expect("parser state");
+            assert!(p_inner.aliases().same(updated.borrow()));
+            // Restore ref so test process state stays clean.
+            aliases_ref.borrow().swap(rt, before).expect("restore parserAliasesRef");
+        });
+    }).unwrap().join().unwrap();
+}

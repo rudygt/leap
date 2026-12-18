@@ -620,6 +620,7 @@ fn ensure_zygote_parser_decode<C: Core>(rt: &mut Rt<H<C>>) -> R<()> {
         return Ok(());
     };
     rt.host.exts.parser_ext_idx = Some(i);
+    super::capture_pre_init_parser_aliases(rt);
     let Some(descr) = scoped_descr(rt, i)? else { return Ok(()) };
     let decode_fn = State::of(descr.ref_handle().field(2));
     // Only a placeholder `ParserExtension.State` is needed for `OLeanEntry.toEntry`: the sentinel-env
