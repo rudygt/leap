@@ -174,6 +174,26 @@ theorem listLook_mem {es : List (K × V)} (hu : (es.map Prod.fst).Nodup) {q : K}
         · exact absurd (congrArg Prod.fst e).symm h
         · exact hm
 
+/-- Reordering an association list with distinct keys keeps its read. -/
+theorem listLook_perm {l l' : List (K × V)} (hp : l.Perm l') (hu : (l.map Prod.fst).Nodup) :
+    listLook l = listLook l' := by
+  funext q
+  have hu' : (l'.map Prod.fst).Nodup := (hp.map Prod.fst).nodup_iff.mp hu
+  apply Option.ext
+  intro v
+  rw [listLook_mem hu, listLook_mem hu']
+  exact hp.mem_iff
+
+/-- A hash map's iteration order reads as the map. -/
+theorem listLook_mapOrder {S A : Type} (m : std.collections.hash.map.HashMap K V S A) :
+    listLook (KernelModel.mapOrder m) = fmLook m.contents :=
+  listLook_perm (KernelModel.mapOrder_perm m)
+    (((KernelModel.mapOrder_perm m).map Prod.fst).nodup_iff.mpr m.contents.unique)
+
+theorem mapOrder_nodup {S A : Type} (m : std.collections.hash.map.HashMap K V S A) :
+    ((KernelModel.mapOrder m).map Prod.fst).Nodup :=
+  ((KernelModel.mapOrder_perm m).map Prod.fst).nodup_iff.mpr m.contents.unique
+
 /-- Writing every binding of a table with distinct keys into another, in any order, puts it over the
 other. -/
 theorem putAll_over (es : List (K × Option V)) (hu : (es.map Prod.fst).Nodup)
