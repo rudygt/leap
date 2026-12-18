@@ -7,7 +7,7 @@ use super::decl::{AsyncProofCommit, DeclBodyInputs, DeclKind, Elaborated, PreDef
 use super::info_tree::{Context, Info, Tree};
 use super::lean_meta::{self, BranchInfoTrees, BranchScopeOptions, ProofRuntime};
 use super::proof_signature::{BranchProofSignature, ProofStepCapture, ProofStepLog};
-use super::proof_worker::ProofPool;
+use super::proof_worker::{ProofGroup, ProofPool};
 use crate::branch_terms::{BranchSyntax, BranchTerms, TermRoots};
 
 /// Fixed deterministic sliding window of pending proofs between barriers.
@@ -171,6 +171,7 @@ pub(crate) struct ProofPoolSession {
     pending_proofs: VecDeque<PendingProof>,
     /// Owned by this command's linter, even when an attribute has already
     /// demanded its proof and joined the proof result.
+    producers: ProofGroup,
     command_infos: Vec<Receiver<Result<Option<ProofInfo>, String>>>,
     pending_lints: VecDeque<PendingLint>,
     pool: Option<ProofPool>,
@@ -228,6 +229,7 @@ impl ProofPoolSession {
             step_log_pruned: 0,
             pool: None,
             pending_proofs: VecDeque::new(),
+            producers: ProofGroup::default(),
             command_infos: Vec::new(),
             pending_lints: VecDeque::new(),
             buckets: Vec::new(),
@@ -368,8 +370,9 @@ pub(super) fn try_dispatch_eligible_body(
     let cmd_id = session.current_cmd_id;
     let (proof_tx, proof_rx) = channel::<Result<ProofCommitPacket, String>>();
     let (info_tx, info_rx) = channel();
+    let producers = session.producers.clone();
     let submit_res = session.ensure_worker_capacity(e, 1).and_then(|pool| {
-        pool.submit_stateful(move |worker, cursor| {
+        pool.submit_proof(producers, move |worker, cursor| {
             run_pool_job(
                 sig,
                 worker,
@@ -500,9 +503,8 @@ pub(crate) fn try_offload_command_linters(
     let stx = BranchSyntax::capture(top_ref, &e.m.st, &e.file_text);
     session.buckets[cmd_id].lint_index = e.lean_meta_record_frontend_lint_cmd(top_ref)?;
 
-    // Queue the linter before any later command can advance a worker past
-    // this environment. Its info producers precede it in the FIFO, so even
-    // with one worker they can all finish before it waits for their results.
+    // Attach the linter before a later command advances the workers.
+    let producers = std::mem::take(&mut session.producers);
     let proof_infos = std::mem::take(&mut session.command_infos);
     let packet = LintJobPacket {
         target_step,
@@ -514,7 +516,7 @@ pub(crate) fn try_offload_command_linters(
         header_info,
         proof_infos,
     };
-    let receiver = session.ensure_worker_capacity(e, 1)?.submit_stateful(move |worker, cursor| {
+    let receiver = session.ensure_worker_capacity(e, 1)?.submit_lint(producers, move |worker, cursor| {
         run_lint_job(packet, worker, cursor)
     })?;
     session.pending_lints.push_back(PendingLint { cmd_id, receiver });
@@ -798,7 +800,7 @@ fn run_lint_job(
             trees.extend(e.lean_meta_replay_branch_info(hdr).map_err(Ex::error)?);
         }
         for info in packet.proof_infos {
-            if let Some(pf) = info.recv().map_err(|_| Ex::error("proof worker info exited".to_string()))?.map_err(Ex::error)? {
+            if let Some(pf) = info.try_recv().map_err(|err| Ex::error(format!("missing proof worker info: {err}")))?.map_err(Ex::error)? {
                 pf.declarations.install_for_lint(e);
                 trees.extend(e.lean_meta_replay_branch_info(&pf.trees).map_err(Ex::error)?);
             }
@@ -894,6 +896,7 @@ pub(crate) fn drain_pending_proofs(
         // A synchronous linter takes completed trees at the file boundary.
         // Never replay them inside a nested Lean callback or reset.
         if driver_consts.is_some() && keep_at_most == 0 {
+            session.producers = ProofGroup::default();
             for info in session.command_infos.drain(..) {
                 if let Some(pf) = info.recv().map_err(|_| "proof worker info exited".to_string())?? {
                     let trees = e.lean_meta_replay_branch_info(&pf.trees)?;

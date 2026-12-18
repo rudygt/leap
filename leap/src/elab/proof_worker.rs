@@ -13,7 +13,31 @@ pub(super) struct WorkerCursor {
     pub remapped_nodes: rustc_hash::FxHashMap<u32, lean_rt::obj::Obj>,
 }
 
-type Job = Box<dyn FnOnce(&mut Elab<Meta>, &mut WorkerCursor) + Send>;
+type Action = Box<dyn FnOnce(&mut Elab<Meta>, &mut WorkerCursor) + Send>;
+
+enum Job {
+    Proof(Action, ProofGroup),
+    Lint(Action),
+}
+
+/// A command's last proof can run its linter without blocking a second
+/// worker or moving a worker back to an earlier environment.
+#[derive(Clone, Default)]
+pub(super) struct ProofGroup(Arc<Mutex<Producers>>);
+
+#[derive(Default)]
+struct Producers {
+    pending: usize,
+    lint: Option<Action>,
+}
+
+impl ProofGroup {
+    fn complete(self) -> Option<Job> {
+        let mut group = self.0.lock().expect("proof group lock");
+        group.pending -= 1;
+        if group.pending == 0 { group.lint.take().map(Job::Lint) } else { None }
+    }
+}
 
 /// A single worker for tests of runtime bootstrap and graph transport.
 #[cfg(test)]
@@ -49,7 +73,7 @@ impl ProofWorker {
         &self,
         work: impl FnOnce(&mut Elab<Meta>) -> T + Send + 'static,
     ) -> Result<Receiver<T>, String> {
-        self.0.submit_stateful(move |elab, _| work(elab))
+        self.0.submit_lint(ProofGroup::default(), move |elab, _| work(elab))
     }
 }
 
@@ -117,8 +141,9 @@ impl ProofPool {
                 super::lean_meta::record_file_reads(&mut elab);
                 let mut cursor = WorkerCursor::default();
                 let (lock, cv) = &*queue;
+                let mut next = None;
                 loop {
-                    let job = {
+                    let job = next.take().or_else(|| {
                         let mut q = lock.lock().expect("proof pool lock");
                         loop {
                             if let Some(job) = q.jobs.pop_front() {
@@ -129,9 +154,15 @@ impl ProofPool {
                             }
                             q = cv.wait(q).expect("proof pool condvar");
                         }
-                    };
+                    });
                     let Some(job) = job else { break };
-                    job(&mut elab, &mut cursor);
+                    match job {
+                        Job::Proof(run, group) => {
+                            run(&mut elab, &mut cursor);
+                            next = group.complete();
+                        }
+                        Job::Lint(run) => run(&mut elab, &mut cursor),
+                    }
                     worker_step.store(cursor.step, std::sync::atomic::Ordering::Release);
                     let large_scratch = elab.m.st.ex.local_len() >= (1 << 15);
                     elab.reset();
@@ -154,20 +185,45 @@ impl ProofPool {
         Ok(())
     }
 
-    pub(super) fn submit_stateful<T: Send + 'static>(
+    pub(super) fn submit_proof(
         &self,
-        work: impl FnOnce(&mut Elab<Meta>, &mut WorkerCursor) -> T + Send + 'static,
-    ) -> Result<Receiver<T>, String> {
-        let (result, reply) = channel();
+        group: ProofGroup,
+        work: impl FnOnce(&mut Elab<Meta>, &mut WorkerCursor) + Send + 'static,
+    ) -> Result<(), String> {
         let (lock, cv) = &*self.queue;
         let mut q = lock.lock().expect("proof pool lock");
         if let Some(error) = &q.startup_error {
             return Err(error.clone());
         }
-        q.jobs.push_back(Box::new(move |elab, cursor| {
-            let _ = result.send(work(elab, cursor));
-        }));
+        group.0.lock().expect("proof group lock").pending += 1;
+        q.jobs.push_back(Job::Proof(Box::new(work), group));
         cv.notify_one();
+        Ok(())
+    }
+
+    pub(super) fn submit_lint<T: Send + 'static>(
+        &self,
+        group: ProofGroup,
+        work: impl FnOnce(&mut Elab<Meta>, &mut WorkerCursor) -> T + Send + 'static,
+    ) -> Result<Receiver<T>, String> {
+        let (result, reply) = channel();
+        let run: Action = Box::new(move |elab, cursor| {
+            let _ = result.send(work(elab, cursor));
+        });
+        let (lock, cv) = &*self.queue;
+        let mut q = lock.lock().expect("proof pool lock");
+        if let Some(error) = &q.startup_error {
+            return Err(error.clone());
+        }
+        let mut group = group.0.lock().expect("proof group lock");
+        if group.pending == 0 {
+            q.jobs.push_back(Job::Lint(run));
+            cv.notify_one();
+        } else {
+            // The producer still owns a cursor at or before the linter's
+            // step. It runs this continuation after its usual arena reset.
+            group.lint = Some(run);
+        }
         Ok(reply)
     }
 
@@ -221,6 +277,32 @@ mod tests {
     use crate::modules::Exported;
 
     #[test]
+    fn only_the_last_producer_runs_its_linter() {
+        let mut pool = ProofPool::new(2);
+        for _ in 0..2 {
+            pool.spawn_worker(|| {
+                Ok((Elab::new(Meta::new(Store::empty(), Env::new(Vec::new()), Info::default())), ()))
+            }).unwrap();
+        }
+        let group = ProofGroup::default();
+        let (release, wait) = channel();
+        pool.submit_proof(group.clone(), move |_, cursor| {
+            cursor.step = 1;
+            wait.recv().unwrap();
+        }).unwrap();
+        pool.submit_proof(group.clone(), |_, cursor| cursor.step = 2).unwrap();
+        let lint = pool.submit_lint(group, |_, cursor| cursor.step).unwrap();
+        let later = pool.submit_lint(ProofGroup::default(), |_, cursor| {
+            assert_eq!(cursor.step, 2);
+            cursor.step = 3;
+        }).unwrap();
+        let result = later.recv_timeout(std::time::Duration::from_secs(10));
+        release.send(()).unwrap();
+        result.unwrap();
+        assert_eq!(lint.recv().unwrap(), 1);
+    }
+
+    #[test]
     fn failed_bootstrap_disconnects_pending_jobs() {
         let mut pool = ProofPool::new(1);
         let (release, gate) = channel();
@@ -228,10 +310,10 @@ mod tests {
             gate.recv().unwrap();
             Err("bootstrap failed".into())
         }).unwrap();
-        let reply = pool.submit_stateful(|_, _| ()).unwrap();
+        let reply = pool.submit_lint(ProofGroup::default(), |_, _| ()).unwrap();
         release.send(()).unwrap();
         assert!(reply.recv().is_err());
-        assert_eq!(pool.submit_stateful(|_, _| ()).unwrap_err(), "bootstrap failed");
+        assert_eq!(pool.submit_lint(ProofGroup::default(), |_, _| ()).unwrap_err(), "bootstrap failed");
     }
 
     #[test]
