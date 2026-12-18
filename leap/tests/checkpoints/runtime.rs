@@ -1083,3 +1083,27 @@ run_meta do Lean.logInfo (toString (← Lean.mkAuxDeclName `match))
         "73:0-73:8: info: _private.CompPoly.0.match_68\n",
     ));
 }
+
+/// Two proof branches and the command thread each record the use once.
+/// A later proof sees the command's entry even if its worker ran a sibling.
+#[test]
+fn proof_pool_keeps_extra_module_uses_local_until_export() {
+    let mut source = proof_pool_module("public meta import Lean.Elab.Tactic.BuiltinTactic");
+    source.push_str(r#"
+theorem useFirst (n : Nat) (h : n < 1) : n = 0 := by omega
+run_meta pure ()
+theorem useSecond (n : Nat) (h : n < 1) : n = 0 := by omega
+private def useMain (n : Nat) (h : n < 1) : Nat := by
+  have hn : n = 0 := by omega
+  exact (⟨n, hn⟩ : { x : Nat // x = 0 }).val
+theorem useAfter (n : Nat) (h : n < 1) : n = 0 := by omega
+"#);
+    let module = "CompPoly.Data.Bytes.Bias";
+    let project = check_project(&[
+        (module, &source),
+        ("CompPoly", include_str!("../fixtures/proof_branch_mod_use_root.lean")),
+    ]);
+    check_pool_output(&project, module);
+    let messages = std::fs::read_to_string(project.0.join("out/CompPoly.messages")).unwrap();
+    assert!(messages.contains("private Init.Omega uses 3"), "{messages}");
+}

@@ -169,6 +169,9 @@ pub(crate) struct ProofPoolSession {
     captured_runtime: Option<ProofRuntime>,
     step_log_pruned: usize,
     pending_proofs: VecDeque<PendingProof>,
+    /// Each proof records dependencies against its own local environment. A
+    /// join publishes them for export, without seeding later local lookups.
+    proof_mod_uses: Vec<(Name, bool, bool)>,
     /// Owned by this command's linter, even when an attribute has already
     /// demanded its proof and joined the proof result.
     producers: ProofGroup,
@@ -229,6 +232,7 @@ impl ProofPoolSession {
             step_log_pruned: 0,
             pool: None,
             pending_proofs: VecDeque::new(),
+            proof_mod_uses: Vec::new(),
             producers: ProofGroup::default(),
             command_infos: Vec::new(),
             pending_lints: VecDeque::new(),
@@ -842,6 +846,7 @@ fn clear_branch_state(e: &mut Elab<NativeMeta>) {
     e.replace_ref(Syntax::missing());
     e.suppress_elab_errors = false;
     e.term_reader = Default::default();
+    e.proof_mod_uses.clear();
     e.realized_by.clear();
     e.realized_consts.clear();
     e.realizations_enabled.clear();
@@ -985,6 +990,13 @@ pub(crate) fn drain_all_and_flush_messages(
         }
         if let Some(pool) = session.pool.take() {
             pool.finish(e)?;
+        }
+        // extraModUses has asyncMode .sync, but recordExtraModUse checks
+        // membership in .local. Merge the proof entries only after the last
+        // command has finished recording its own dependencies.
+        for (module, exported, meta) in session.proof_mod_uses.drain(..) {
+            e.m.log_entry(&crate::record::Record::ExtraModUse { module, exported, meta });
+            e.m.meta_env_modified();
         }
         let mut first_err: Option<DeferredCommandError> = None;
         for b in session.buckets.drain(..) {
@@ -1227,7 +1239,9 @@ fn commit_one_proof(
                 if !fx.records_bytes.is_empty() {
                     let recs = crate::record_bin::decode(&mut e.m.st.names, &fx.records_bytes)?;
                     for rec in recs {
-                        if !e.module_records.contains(&rec) {
+                        if let crate::record::Record::ExtraModUse { module, exported, meta } = rec {
+                            session.proof_mod_uses.push((module, exported, meta));
+                        } else if !e.module_records.contains(&rec) {
                             e.m.add_entry(&rec);
                             e.module_records.push(rec);
                         }

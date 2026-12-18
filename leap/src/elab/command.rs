@@ -842,6 +842,7 @@ impl<C: Core> Elab<C> {
         self.realization_aux_lemma_skip = (0, 0);
         self.realization_snap.clear();
         self.extra_mod_uses_of.clear();
+        self.proof_mod_uses.clear();
         self.lean_handlers.clear();
         self.macro_candidates_of.clear();
         self.native_tactic_unhandled = false;

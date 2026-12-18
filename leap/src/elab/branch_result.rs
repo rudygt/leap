@@ -583,8 +583,12 @@ impl BranchModuleStep {
             }
         }
         let constants = BranchConsts::capture(&m.st, &consts);
+        // An inline proof can precede pool activation. Its private uses
+        // belong to the checked module, not a sibling proof's local view.
         let records: Vec<serde_json::Value> = e.module_records[wm.module_records..]
             .iter()
+            .filter(|r| !matches!(r, Record::ExtraModUse { module, exported, meta }
+                if e.proof_mod_uses.contains_key(&(*module, *exported, *meta))))
             .map(|r| r.to_json(&m.st.names))
             .collect();
 
