@@ -2609,10 +2609,7 @@ fn sync_go<C: Core>(rt: &mut Rt<MetaHost<C>>, mc: Ref<'_, lean::MetavarContext>)
             return trap(format!("assignment of unknown metavariable {}", key.to_string()));
         };
         let ctx = rt.elab().m.mdecl(j).lctx;
-        if !v.is_external() {
-            rt.host.hs.lean_assigned_values = true;
-            rt.host.hs.lean_assigned_names.insert(NameKey::of(key));
-        }
+        rt.host.hs.lean_assigned_values |= !v.is_external();
         let v = to_expr_moved(rt, ctx, v.erase(), &moved)?;
         rt.elab().m.set_assignment(j, v);
         open.remove(&j);
@@ -2851,7 +2848,8 @@ fn write_back_go<C: Core>(rt: &mut Rt<MetaHost<C>>, m: Obj<lean::MetavarContext>
         }
         if let Some(v) = rt.elab().m.assignment(i) {
             let name = mvar_name(&mut rt.host, i);
-            let v = super::boundary::lean_expr(&mut rt.host, v);
+            let v = rt.host.hs.conv_rev_expr(v)
+                .unwrap_or_else(|| super::boundary::lean_expr(&mut rt.host, v));
             m = assign_expr(m, name.borrow(), v);
         }
     }

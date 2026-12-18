@@ -1,6 +1,6 @@
 # leap
 
-Leap is a Lean 4 toolchain written from scratch in Rust, with its own independent type-checking kernel ([`leap-kernel`](kernel/)). It runs directly on existing Lean 4 projects without changing `lean-toolchain` or replacing your Lean installation.
+Leap is a Lean 4 toolchain written from scratch in Rust, built around [`leap-kernel`](kernel/), an independent safe-Rust kernel whose typed checking engine has a [machine-checked proof of soundness and consistency](kernel/verification/README.md). It runs directly on existing Lean 4 projects without changing `lean-toolchain` or replacing your Lean installation.
 
 ## Usage
 
@@ -31,8 +31,12 @@ Full Mathlib from-source build with leap 4.36-0.9 (measured at a611a785ca, which
 | --- | --- | ---: | ---: | ---: |
 | Mathlib from source (root workspace) | Wall time | 27m 56s | 14m 33s | 1.92× faster |
 | Mathlib from source (root workspace) | Peak memory (anon / PSS) | 4.93 / 6.44 GiB | 2.54 / 3.79 GiB | 0.51× / 0.59× |
-| Mathlib from source (project dependency) | Wall time | pending | pending | pending |
-| Mathlib from source (project dependency) | Peak memory (anon / PSS) | pending | pending | pending |
+| Mathlib from source (project dependency) | Wall time | 28m 05s | 14m 38s | 1.92× faster |
+| Mathlib from source (project dependency) | Peak memory (anon / PSS) | 4.70 / 7.03 GiB | 2.54 / 3.75 GiB | 0.54× / 0.53× |
+| Fresh Mathlib project, cache download + build (not from source) | Wall time | 28s | 1m 05s | 2.37× slower |
+| Fresh Mathlib project, cache download + build (not from source) | Peak memory (anon / PSS) | 0.53 / 7.21 GiB | 1.22 / 2.97 GiB | 2.30× / 0.41× |
+
+The cache rows build a fresh project that imports Mathlib with each tool's own cache, from an empty home: `lake exe cache get` then `lake build` against `leap cache get` then `leap build`.
 
 See the [project build comparison](bench/projects/README.md) for pinned revisions, diagnostic compatibility, build times and peak memory across Lean projects.
 
@@ -41,7 +45,7 @@ See the [project build comparison](bench/projects/README.md) for pinned revision
 | Path | Contents |
 | --- | --- |
 | [`leap/`](leap/) | Rust Lean 4 parser, elaborator, metaprogramming runtime, CLI, and language server |
-| [`kernel/`](kernel/) | `leap-kernel`, the independent Rust Lean 4 kernel, and its Lean soundness verification |
+| [`kernel/`](kernel/) | `leap-kernel`, the independent safe-Rust Lean 4 kernel, and the machine-checked soundness and consistency proof for its typed checking engine |
 | [`release/`](release/) | Release packaging and publishing scripts |
 | [`bench/`](bench/) | CI gates, validation lanes, benchmarks, and regressions |
 | [`lab/`](lab/) | Design notes, literature references, discussions, prototypes, and exploratory write-ups |

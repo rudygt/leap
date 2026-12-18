@@ -4054,7 +4054,7 @@ impl Workspace {
             let mut ws_covered_names: rustc_hash::FxHashSet<String> = Default::default();
             let mut ws_status_lines = String::new();
             let mut ws_messages: Vec<(String, String)> = Vec::new();
-            let mut ws_lease: Option<WsReaderLease> = None;
+            let mut ws_lease: Option<crate::build::deps::SetLock> = None;
             let mut build_base = base.to_path_buf();
             let targets: Vec<&str> = if let Some(ws) = ws_set {
                 let remaining: Vec<&str> = scheduled
@@ -6747,18 +6747,10 @@ fn ws_sets_root() -> PathBuf {
 
 /// Reader lease on a cached workspace-prefix dependency set; explicitly unlocks on drop so brief `fork`+`exec`
 /// children in the same process never pin the shared `flock` after the lease ends.
-struct WsReaderLease(std::fs::File);
-
-impl Drop for WsReaderLease {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-
 /// A reusable workspace-prefix dependency set selected for an incremental build.
 struct SelectedWsSet {
     dir: PathBuf,
-    lease: Option<WsReaderLease>,
+    lease: Option<crate::build::deps::SetLock>,
     covered: rustc_hash::FxHashSet<String>,
     stand_in: rustc_hash::FxHashMap<String, bool>,
 }
@@ -6905,7 +6897,7 @@ fn select_or_create_ws_prefix_set_in(
                     stand_in.insert(m.name.clone(), m.is_stand_in);
                     covered.insert(m.name);
                 }
-                best = Some((covered_count, mtime, SelectedWsSet { dir, lease: lease.map(WsReaderLease), covered, stand_in }));
+                best = Some((covered_count, mtime, SelectedWsSet { dir, lease, covered, stand_in }));
             }
         }
         if let Some((_, _, chosen)) = best {
@@ -6947,7 +6939,7 @@ fn select_or_create_ws_prefix_set_in(
             stand_in.insert(m.name.clone(), m.is_stand_in);
             covered.insert(m.name);
         }
-        return Some(SelectedWsSet { dir, lease: lease.map(WsReaderLease), covered, stand_in });
+        return Some(SelectedWsSet { dir, lease, covered, stand_in });
     }
 
     let stand_ins: Vec<bool> = crate::build::par::map(exact_hits, |&(_, entry)| {
@@ -6990,7 +6982,7 @@ fn select_or_create_ws_prefix_set_in(
         covered.insert(name.to_owned());
         stand_in.insert(name.to_owned(), is_stand_in);
     }
-    Some(SelectedWsSet { dir, lease: lease.map(WsReaderLease), covered, stand_in })
+    Some(SelectedWsSet { dir, lease, covered, stand_in })
 }
 
 fn prune_ws_sets(root: &Path, per_workspace: usize, global_max: usize, protected: Option<&Path>) {

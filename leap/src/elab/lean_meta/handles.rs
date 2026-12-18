@@ -270,6 +270,7 @@ pub struct Handles {
     /// by dependency class so metavariable restores and `map_fvar` switches drop only the affected entries while
     /// keeping pure and unaffected conversions intact.
     conv: FxHashMap<usize, (Expr, u8)>,
+    conv_rev: FxHashMap<Expr, Obj<lean_rt::views::Expr>>,
     conv_held: Vec<Obj>,
     conv_volatile: Vec<Obj>,
     conv_fvar: Vec<Obj>,
@@ -327,11 +328,9 @@ pub struct Handles {
     term_mvars: FxHashMap<Expr, std::rc::Rc<(Vec<u32>, Vec<u32>)>>,
     level_seen: Option<(Option<u64>, std::rc::Rc<FxHashSet<u32>>)>,
     scoped_aliases: Option<ScopedAliases>,
-    /// Whether the declaration's synchronizations took up a value Lean code assigned to a metavariable, and the
-    /// names of those metavariables: only those assignments carry a Lean-object identity to preserve across
-    /// `instantiateMVars` (grind's pointer-keyed tables).
+    /// Whether the declaration's synchronizations took up a value Lean code assigned to a metavariable: until one
+    /// has, no term Lean code instantiates can hold a value of its own whose identity Lean's `instantiateMVars` keeps.
     pub lean_assigned_values: bool,
-    pub lean_assigned_names: lean_rt::name::NameSet,
     pub lmvar_name: FxHashMap<u32, NameKey>,
     pub(super) named_levels: NamedLevels,
     /// Lean's constructors of `Expr` (by tag) and `Level`, which compute `data`.
@@ -573,10 +572,6 @@ impl Handles {
         crate::shared::clear_map(&mut self.term_mvars);
         self.level_seen = None;
         self.lean_assigned_values = false;
-        self.lean_assigned_names.clear();
-        if self.lean_assigned_names.capacity() > 64 {
-            self.lean_assigned_names = lean_rt::name::NameSet::default();
-        }
         crate::shared::clear_map(&mut self.lmvar_name);
         crate::shared::clear_name_map(&mut self.metavariable_names.levels);
         crate::shared::clear_vec(&mut self.named_levels.log);
@@ -681,6 +676,7 @@ impl Handles {
         self.conv_fvar_alt.clear();
         self.conv_mixed.clear();
         self.conv.clear();
+        self.conv_rev.clear();
         self.conv_collected = 0;
         self.alpha_shared.clear();
     }
@@ -695,8 +691,18 @@ impl Handles {
         for (o, _) in self.conv_mixed.drain(..) {
             self.conv.remove(&o.borrow().addr());
         }
+        self.conv_rev.clear();
         self.conv_collected = self.conv_collected.min(self.conv_tracked_len());
         self.alpha_shared.clear();
+    }
+
+    /// The most recent shared Lean `Expr` converted to native store term `e` (or its alpha-shared form),
+    /// preserving pointer identity for `Sym`'s maximal sharing when exporting metavariable assignments.
+    pub(super) fn conv_rev_expr(&self, e: Expr) -> Option<Obj<lean_rt::views::Expr>> {
+        if !self.fvar_alts.is_empty() {
+            return None;
+        }
+        self.conv_rev.get(&e).cloned()
     }
 
     /// Forget conversions that depend on a free variable in `fvar_alts`, keeping pure, non-alt fvar, and mvar-only entries.
@@ -714,6 +720,7 @@ impl Handles {
                 true
             }
         });
+        self.conv_rev.clear();
         self.conv_collected = self.conv_collected.min(self.conv_tracked_len());
     }
 
@@ -729,6 +736,7 @@ impl Handles {
         for (o, _) in self.conv_mixed.drain(..) {
             self.conv.remove(&o.borrow().addr());
         }
+        self.conv_rev.clear();
         self.conv_collected = self.conv_collected.min(self.conv_tracked_len());
     }
     /// The alpha-shared form recorded for term handle `handle`.
@@ -737,11 +745,15 @@ impl Handles {
     }
     /// Record `form` as the alpha-shared form of term handle `handle`.
     pub(super) fn set_alpha_shared(&mut self, handle: Obj, form: Obj<lean_rt::views::Expr>) {
+        if let Some((k, _)) = handle.borrow().external_word() && k & 0xff == K_EXPR && self.fvar_alts.is_empty() {
+            self.conv_rev.insert(Expr((k >> 32) as u32), form.clone());
+        }
         self.alpha_shared.insert(handle.borrow().addr(), (handle, form));
     }
     /// Children enter the memo before their parents. Walk backwards so releasing an unused parent also
     /// exposes children owned only by the memo, without traversing or rebuilding a live expression graph.
     fn collect_conversions(&mut self) {
+        self.conv_rev.clear();
         // Sweep dependency buckets from most dependent to pure so parents release children before children are checked.
         let before = self.conv_tracked_len();
         let conv = &mut self.conv;
@@ -2675,6 +2687,9 @@ fn to_expr_go<C: Core>(h: &mut MetaHost<C>, o: Ref) -> R<Expr> {
             h.hs.conv_mixed.push((o.to_owned(), deps));
         }
         h.hs.conv.insert(o.addr(), (e, deps));
+        if h.hs.fvar_alts.is_empty() && let Ok(typed) = o.downcast::<lean_rt::views::Expr>() {
+            h.hs.conv_rev.insert(e, typed.to_owned());
+        }
     }
     Ok(e)
 }

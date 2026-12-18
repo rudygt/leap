@@ -1150,3 +1150,16 @@ run_meta do
     ]);
     check_pool_output(&project, module);
 }
+
+/// `Nat.shiftLeft` with base `0` and `Nat.pow` with base `0`/`1` or exponent `0` take fast paths
+/// without overflowing `usize` on huge `BigInt` shift/exponent operands.
+#[test]
+fn nat_shift_left_and_pow_fast_paths() {
+    check_project(&[("Aeneas", include_str!("../fixtures/nat_shift_pow_fast_paths.lean"))]);
+}
+
+/// Dynamically added `@[extern]` IR declarations link against imported `@[export]` symbols.
+#[test]
+fn dynamic_extern_links_imported_export_symbol() {
+    check_project(&[("Aeneas", include_str!("../fixtures/export_extern_link.lean"))]);
+}
