@@ -901,6 +901,23 @@ mod tests {
     }
 
     #[test]
+    fn proof_worker_axiom_views_use_their_own_decoded_types() {
+        let mut st = Store::empty();
+        let prop = st.prop();
+        let c = Const { name: st.names.of("foo"), lparams: vec![], ty: prop,
+            kind: Kind::Thm { value: prop.into(), all: crate::env::Block::Alone }, unsafe_: false };
+        let mut modules = Modules::empty();
+        modules.axioms = Axioms::from_indices([0]);
+        let checkpoint = modules.clone();
+        let worker = modules.snapshot_for_proof_worker().install();
+
+        // A restored command checkpoint can decode the same import after the fork.
+        let local = Const { ty: crate::expr::Expr(99), ..c.clone() };
+        assert_eq!(checkpoint.axiom_form(0, &c).unwrap().ty, prop);
+        assert_eq!(worker.axiom_form(0, &local).unwrap().ty, local.ty);
+    }
+
+    #[test]
     fn lazy_axiom_cache_handles_sibling_reuse_and_lane_isolation() {
         let mut st = Store::empty();
         let a_mod = st.names.of("ModA");
@@ -2379,18 +2396,13 @@ pub(crate) struct ProofModulesBase {
     by_module: ModuleConstIndex,
     form: crate::shared::AppendVec<Exported>,
     axioms_base: crate::shared::Shared<FxHashMap<u32, Const>>,
-    axioms_deferred: Option<crate::shared::Shared<AxiomViews>>,
     adopted: crate::shared::Shared<FxHashMap<u32, Vec<(u32, Exported)>>>,
     adopted_bits: crate::shared::Shared<Vec<u64>>,
     state_gen: u64,
 }
 
 impl Modules {
-    pub(crate) fn snapshot_for_proof_worker(&mut self) -> ProofModulesBase {
-        // Ensure the command thread also routes axiom materializations to its private lane cache.
-        if self.axioms.lane.is_none() {
-            self.axioms.lane = Some(std::rc::Rc::new(AxiomCache::default()));
-        }
+    pub(crate) fn snapshot_for_proof_worker(&self) -> ProofModulesBase {
         ProofModulesBase {
             current: self.current,
             server: self.server.clone(),
@@ -2402,7 +2414,6 @@ impl Modules {
             by_module: self.by_module.clone(),
             form: self.form.clone(),
             axioms_base: self.axioms.base.clone(),
-            axioms_deferred: self.axioms.deferred.clone(),
             adopted: self.adopted.clone(),
             adopted_bits: self.adopted_bits.clone(),
             state_gen: self.state_gen,
@@ -2426,9 +2437,9 @@ impl ProofModulesBase {
             form: self.form.clone(),
             axioms: Axioms {
                 base: self.axioms_base.clone(),
-                deferred: self.axioms_deferred.clone(),
-                cache: std::rc::Rc::new(AxiomCache::default()),
-                lane: Some(std::rc::Rc::new(AxiomCache::default())),
+                // Lazy axiom views contain expression IDs from the store that
+                // decoded the constant. Only eager views predate the fork.
+                ..Default::default()
             },
             adopted: self.adopted.clone(),
             adopted_bits: self.adopted_bits.clone(),

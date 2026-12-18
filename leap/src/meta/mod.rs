@@ -5249,7 +5249,7 @@ impl Meta {
         let st = self.st.snapshot_for_proof_worker();
         let env = self.env.snapshot_for_proof_worker();
         let info = self.info.snapshot_for_proof_worker();
-        let modules = self.modules.as_mut().map(|m| m.snapshot_for_proof_worker());
+        let modules = self.modules.as_ref().map(|m| m.snapshot_for_proof_worker());
         ProofModuleBase {
             kernel: self.kernel.as_ref().and_then(|k| k.worker_pid()).map(|pid| (pid, self.root_kernels.sources.clone())),
             st,

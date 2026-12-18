@@ -1036,3 +1036,18 @@ theorem forceBoth : True := by
     let project = check_project(&[("CompPoly.Bivariate.Bytes", extension), ("CompPoly", &source)]);
     check_pool_output(&project, "CompPoly");
 }
+
+#[test]
+fn proof_pool_decodes_imported_types_in_the_receiving_store() {
+    let mut source = proof_pool_module("public meta import Lean.Elab.Tactic.BuiltinTactic");
+    source.push_str(r#"
+private theorem headerUse : (show Prop from by
+    run_tac Lean.recordExtraModUse `Init.Omega false
+    exact True) := by trivial
+theorem bodyUse : True := by
+  run_tac Lean.recordExtraModUse `Init.Data.Bool false
+  trivial
+"#);
+    let project = check_project(&[("CompPoly", &source)]);
+    check_pool_output(&project, "CompPoly");
+}
