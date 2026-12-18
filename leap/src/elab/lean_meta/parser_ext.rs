@@ -2,6 +2,7 @@
 //! and `TokenMap.insert`, matching Lean 4.35 bit-for-bit with in-place FBIP updates when exclusive.
 #![forbid(unsafe_code)]
 use super::MetaHost;
+use super::lend::Lend;
 use super::phm::{self, Keys};
 use super::terms::queries::{name_tree_prepend, name_tree_prepend_any};
 use crate::core::Core;
