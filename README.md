@@ -25,14 +25,14 @@ For the full CLI reference, flags, toolchains, caches, editor setup, platform de
 
 ## Benchmarks
 
-Full Mathlib from-source build (Lean 4.36.0, Mathlib v4.36.0, 8 cores on an AMD EPYC family 26 model 68 / 96 MiB L3 Linux VM, kernel 7.0.0-44):
+Full Mathlib from-source build with leap 4.36-0.9 (measured at a611a785ca, which differs from the tag only in tests and the changelog) against stock Lean 4.36.0, Mathlib fc4f59e577fe, on an Intel Core Ultra 5 235 (14 cores: 6 performance, 8 efficiency; 32 GB RAM; Linux 7.0.0), 2026-12-18. Medians of two ABBA rounds, from empty build outputs and caches:
 
 | Workload | Metric | Stock Lean | Leap | Speedup / ratio |
 | --- | --- | ---: | ---: | ---: |
-| Mathlib from source (root workspace) | Wall time | 50m 52s | 20m 39s | 2.46× faster |
-| Mathlib from source (root workspace) | Peak memory (anon / PSS) | 3.55 / 5.20 GiB | 3.31 / 4.51 GiB | 0.93× / 0.87× |
-| Mathlib from source (project dependency) | Wall time | 46m 55s | 20m 20s | 2.31× faster |
-| Mathlib from source (project dependency) | Peak memory (anon / PSS) | 3.26 / 7.35 GiB | 3.28 / 4.57 GiB | 1.01× / 0.62× |
+| Mathlib from source (root workspace) | Wall time | 27m 56s | 14m 33s | 1.92× faster |
+| Mathlib from source (root workspace) | Peak memory (anon / PSS) | 4.93 / 6.44 GiB | 2.54 / 3.79 GiB | 0.51× / 0.59× |
+| Mathlib from source (project dependency) | Wall time | pending | pending | pending |
+| Mathlib from source (project dependency) | Peak memory (anon / PSS) | pending | pending | pending |
 
 See the [project build comparison](bench/projects/README.md) for pinned revisions, diagnostic compatibility, build times and peak memory across Lean projects.
 

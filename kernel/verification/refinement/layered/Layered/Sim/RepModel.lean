@@ -525,6 +525,20 @@ theorem DenotesName.inj {s : parse.Input} (hnk : NameKeysOK s.env)
     cases num_bigint.biguint.BigUint.ext hkv
     exact hsame _ _ _ hk hk'
 
+/-- `DenotesName` carries `List.Nodup` from interned name handles to model names under
+`NameKeysOK s.env`. -/
+theorem DenotesName.nodup {s : parse.Input} (hnk : NameKeysOK s.env)
+    {xs : List U32} {ys : List Name}
+    (h : List.Forall₂ (DenotesName s) xs ys) (hnd : xs.Nodup) : ys.Nodup := by
+  induction h with
+  | nil => exact List.nodup_nil
+  | @cons a nm as_ ns ha tail ih =>
+    obtain ⟨hnot, hrest⟩ := List.nodup_cons.mp hnd
+    refine List.nodup_cons.mpr ⟨?_, ih hrest⟩
+    intro hmem
+    obtain ⟨w, hw, hnm⟩ := List.Forall₂.mem_right tail nm hmem
+    exact hnot (DenotesName.inj hnk ha hnm ▸ hw)
+
 /-- Proof idea: structural induction on `h`, using `NamesPrefix` cell preservation. -/
 theorem DenotesName.mono {s₀ s : parse.Input} (hext : ArenasExtend s₀ s)
     {n : U32} {nm : Name} (h : DenotesName s₀ n nm) : DenotesName s n nm := by

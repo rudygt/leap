@@ -375,10 +375,12 @@ pub(super) fn commit_command_aux<C: Core>(rt: &mut Rt<H<C>>, core_ctx: Ref<'_, l
     }
     let names: Vec<crate::name::Name> = made.iter().map(|d| d.name).collect();
     let queued = e.new_entries.len();
+    let aux_registrations = e.committable_aux_registrations();
     let committed = e.commit_aux_since(mark);
     e.command_aux_commits.push(crate::elab::CommandAuxCommit {
         mark,
         aux_decls: made,
+        aux_registrations,
         compile_queue: Vec::new(),
         inline_marks: Vec::new(),
         implemented_by: Vec::new(),
