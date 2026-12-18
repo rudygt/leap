@@ -2711,6 +2711,7 @@ fn run(input: Box<dyn Read>, output: Box<dyn Write>) -> Result<(), String> {
                     let host = HOST.lock().unwrap();
                     for &slot in &host.slots {
                         let _ = slot.queue.lock().unwrap().take();
+                        slot.checkers.drain_idle();
                     }
                 }
                 drop(frozen);
@@ -3503,9 +3504,10 @@ fn session_thread(host: &mut Host) -> Result<&'static Slot, String> {
                 eprintln!("kernel session {}: {e}", slot.index);
             }
             collect_pages();
-            if BASE_RETIRING.load(std::sync::atomic::Ordering::Acquire)
-                || SESSIONS_SINCE_IMAGE_TRIM.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % SESSION_TRIM_INTERVAL == SESSION_TRIM_INTERVAL - 1
-            {
+            if BASE_RETIRING.load(std::sync::atomic::Ordering::Acquire) {
+                slot.checkers.drain_idle();
+                trim_base_image();
+            } else if SESSIONS_SINCE_IMAGE_TRIM.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % SESSION_TRIM_INTERVAL == SESSION_TRIM_INTERVAL - 1 {
                 trim_base_image();
             }
             *slot.session.lock().unwrap() = (0, None);

@@ -2,8 +2,10 @@
 //! [`super::STACK_BYTES`] that runs one batch worker at a time and then waits
 //! for the next, so a thread and its allocator heap serve batch after batch.
 
-use std::sync::mpsc::{channel, Receiver, RecvError, Sender};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvError, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use crate::storage::page_cache::unlock;
 
@@ -28,6 +30,8 @@ enum Task {
     /// A checking worker's run, whose outcome goes to `sender`. The work is declared first, so a task dropped without
     /// being run drops the work's captures before its sender, and so before the receiver can see a disconnect.
     Check { work: super::Work, sender: Sender<super::Outcome> },
+    /// Stop an idle checking thread so its thread-local allocator heap is released to the OS.
+    Stop,
     /// A test's work and the channel its value goes to (`Checkers::run_test`).
     #[cfg(test)]
     Test(Box<dyn FnOnce(&Pool, &Thread) -> bool + Send>),
@@ -37,6 +41,7 @@ enum Task {
 fn deliver(task: Task, checkers: &Checkers, thread: &Thread) -> bool {
     match task {
         Task::Check { work, sender } => send(work.run(), sender, checkers.pool(), thread),
+        Task::Stop => false,
         #[cfg(test)]
         Task::Test(task) => task(checkers.pool(), thread),
     }
@@ -55,9 +60,14 @@ fn send<T>((value, reusable): (T, bool), sender: Sender<T>, pool: &Pool, thread:
     reusable
 }
 
-/// A checking thread, addressed by the channel of its tasks.
+static NEXT_THREAD_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Idle timeout before a sleeping checking thread exits and releases its allocator heap.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A checking thread, addressed by the channel of its tasks and a unique identifier.
 #[derive(Clone)]
-struct Thread(Sender<Task>);
+struct Thread(u64, Sender<Task>);
 
 /// Checking threads that serve one work after another.
 pub struct Pool {
@@ -95,6 +105,19 @@ impl Pool {
         idle.push(thread.clone());
         unlock(idle);
     }
+
+    /// Remove `id` from the idle list if still present, returning whether it was removed.
+    fn take_idle(&self, id: u64) -> bool {
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        let removed = if let Some(pos) = idle.iter().position(|t| t.0 == id) {
+            idle.remove(pos);
+            true
+        } else {
+            false
+        };
+        unlock(idle);
+        removed
+    }
 }
 
 impl Checkers {
@@ -114,6 +137,19 @@ impl Checkers {
     /// value is sent or the sender drops, and when the work is never run, before the sender drops. An error to
     /// start a thread is returned only after the work, never run, has been dropped. A capture `work` returns in its
     /// value lives on in it: the kernel's workers return none of their forks (`worker_run`, `recheck_run`).
+    /// Ask every currently idle checking thread in this pool to exit so its allocator heap is returned to the OS.
+    pub fn drain_idle(&self) {
+        let drained = {
+            let mut threads = self.pool().idle.lock().unwrap_or_else(PoisonError::into_inner);
+            let out = std::mem::take(&mut *threads);
+            unlock(threads);
+            out
+        };
+        for thread in drained {
+            let _ = thread.1.send(Task::Stop);
+        }
+    }
+
     pub(super) fn run(&self, work: super::Work) -> std::io::Result<Handle<super::Outcome>> {
         let (sender, receiver) = channel();
         self.start(Task::Check { work, sender })?;
@@ -146,31 +182,36 @@ impl Checkers {
             let Some(thread) = idle else { break };
             // An idle thread waits for tasks until the process ends. A send fails
             // only to a thread that has ended, and hands the task back, to be tried on the next.
-            match thread.0.send(task) {
+            match thread.1.send(task) {
                 Ok(()) => return Ok(()),
                 Err(returned) => task = returned.0,
             }
         }
         let (tasks, queue) = channel::<Task>();
-        let thread = Thread(tasks);
+        let thread = Thread(NEXT_THREAD_ID.fetch_add(1, Ordering::Relaxed), tasks);
         // The queue is alive, so the send succeeds.
-        let _ = thread.0.send(task);
+        let _ = thread.1.send(task);
         // A thread that does not start drops its closure, with the queue and the task in it, before the error returns.
         spawn(self.clone(), move |checkers| serve(queue, checkers, thread))
     }
 }
 
-/// Deliver the tasks `queue` receives on `thread` of `checkers`, one after another, until one may not be followed or
-/// the queue's senders are gone.
+/// Deliver the tasks `queue` receives on `thread` of `checkers`, one after another, until one may not be followed,
+/// the thread remains idle past [`IDLE_TIMEOUT`], or the queue's senders are gone.
 fn serve(queue: Receiver<Task>, checkers: Checkers, thread: Thread) {
     loop {
-        match queue.recv() {
+        match queue.recv_timeout(IDLE_TIMEOUT) {
             Ok(task) => {
                 if !deliver(task, &checkers, &thread) {
                     return;
                 }
             }
-            Err(_) => return,
+            Err(RecvTimeoutError::Timeout) => {
+                if checkers.pool().take_idle(thread.0) {
+                    return;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
         }
     }
 }
@@ -373,5 +414,14 @@ pub(super) mod tests {
         let process = super::Checkers::Process.run_test(move || (here(), true)).unwrap().wait().unwrap();
         assert_eq!(process.0.as_deref(), Some("check"));
         assert_ne!(process.1, served[0].1);
+    }
+
+    #[test]
+    fn drain_idle_exits_idle_threads_and_pool_recovers() {
+        let pool = super::pool("drain-test".into());
+        let first = pool.run_test(|| (std::thread::current().id(), true)).unwrap().wait().unwrap();
+        pool.drain_idle();
+        let second = pool.run_test(|| (std::thread::current().id(), true)).unwrap().wait().unwrap();
+        assert_ne!(first, second);
     }
 }

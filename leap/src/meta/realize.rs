@@ -201,7 +201,7 @@ impl Meta {
         let new = crate::kernel::worker::BuildKernel::from_sources(&self.root_kernels.sources, imported.clone())
             .unwrap_or_else(|e| panic!("restarting the build's kernel: {e}"));
         self.kernel.as_mut().expect("the build's kernel").replace_lost(new);
-        self.kernel_replayed = imported.into_iter().map(|(m, at)| (m, at, false)).collect();
+        self.kernel_replayed = imported.into_iter().map(|(m, at)| (crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..m }, at, false)).collect();
     }
 
     pub fn environment_checkpoint(&self) -> Checkpoint {

@@ -296,7 +296,7 @@ fn flush_deferred_kernel_in(meta: &mut crate::meta::Meta) {
             }
         }) {
             res.unwrap_or_else(|e| panic!("{}: installing deferred kernel section: {e}", native.name));
-            meta.kernel_replayed.push((native, at, from_cache));
+            meta.kernel_replayed.push((crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..native }, at, from_cache));
         }
     }
 }
@@ -550,7 +550,7 @@ fn install_prefetched_artifact_timed(
         debug_assert_eq!(new_k_hash, new_kernel_hash);
         let at = crate::kernel::worker::SectionAt { path: new_artifact.path.clone(), offset: new_k_off as u64, len: new_k_len as u64, hash: new_k_hash };
         if is_zygote {
-            meta.kernel_replayed.push((native.clone(), at.clone(), false));
+            meta.kernel_replayed.push((crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..native.clone() }, at.clone(), false));
         }
         meta.root_kernels.sources.imported.push((crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..native }, at));
         if meta.root_kernels.sources.partial_axioms.len() == prev_partial_axioms {
@@ -608,7 +608,7 @@ fn install_prefetched_artifact_timed(
                 panic!("{module}: installing its kernel section: {err}");
             }
             if is_zygote {
-                cx.e.m.kernel_replayed.push((native.clone(), at.clone(), from_user_cache));
+                cx.e.m.kernel_replayed.push((crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..native.clone() }, at.clone(), from_user_cache));
             }
         }
         if defer_commit_side_effects {
@@ -1468,23 +1468,24 @@ impl<'a> Zygote<'a> {
                 }
             }).expect("fallback imports use the kernel")
                 .unwrap_or_else(|e| panic!("{m}: fallback kernel import: {e}"));
-            self.cx.e.m.kernel_replayed.push((native.clone(), at.clone(), from_user_cache));
+            self.cx.e.m.kernel_replayed.push((crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..native.clone() }, at.clone(), from_user_cache));
             self.cx.e.m.root_kernels.sources.imported.push((crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..native }, at));
             self.cx.artifacts.set_kernel(j, k_hash);
         }
         // Replay any non-prefix modules settled since startup (e.g. root modules built in round 0) after the
         // downward-closed settled prefix, preserving their exact replay order.
         for (native, at, from_user_cache) in prior_replayed {
-            let name = native.name.clone();
+            let hydrated = self.hydrate_native(&native);
+            let name = hydrated.name.clone();
             self.cx.e.m.with_live_kernel(|kernel| {
                 if from_user_cache {
-                    kernel.import_cached_section_async(native.clone(), at.clone())
+                    kernel.import_cached_section_async(hydrated.clone(), at.clone())
                 } else {
-                    kernel.import_section_async(native.clone(), at.clone())
+                    kernel.import_section_async(hydrated.clone(), at.clone())
                 }
             }).expect("fallback non-prefix imports use the kernel")
                 .unwrap_or_else(|e| panic!("{name}: fallback non-prefix kernel import: {e}"));
-            self.cx.e.m.kernel_replayed.push((native.clone(), at.clone(), from_user_cache));
+            self.cx.e.m.kernel_replayed.push((crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..native.clone() }, at.clone(), from_user_cache));
             self.cx.e.m.root_kernels.sources.imported.push((crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..native }, at));
         }
     }
@@ -1911,6 +1912,17 @@ impl<'a> Zygote<'a> {
 
     /// Collect transitive kernel imports of `modules` in `kernel_replayed[frozen_count..] ∪ kernel_deferred`,
     /// preserving topological import order.
+    fn hydrate_native(&self, native: &crate::kernel::worker::NativeModule) -> crate::kernel::worker::NativeModule {
+        if !native.partial_axioms.is_empty() {
+            return native.clone();
+        }
+        let modules = self.cx.e.m.modules.as_ref().expect("the build's modules");
+        crate::kernel::worker::NativeModule {
+            partial_axioms: super::artifacts::module_partial_axioms(self.cx.artifacts.partial_axioms(), modules, native.index),
+            ..native.clone()
+        }
+    }
+
     fn extra_imports_for(&self, modules: &[usize], frozen_count: usize) -> Vec<(crate::kernel::worker::NativeModule, crate::kernel::worker::SectionAt, bool)> {
         let tail = &self.cx.e.m.kernel_replayed[frozen_count.min(self.cx.e.m.kernel_replayed.len())..];
         let deferred = &self.cx.e.m.kernel_deferred;
@@ -1940,7 +1952,7 @@ impl<'a> Zygote<'a> {
         let mut out = Vec::with_capacity(needed.len());
         for (native, at, from_cache) in tail.iter().chain(deferred.iter()) {
             if needed.contains(&native.index) {
-                out.push((native.clone(), at.clone(), *from_cache));
+                out.push((self.hydrate_native(native), at.clone(), *from_cache));
             }
         }
         out
@@ -2719,13 +2731,14 @@ impl<'a> Zygote<'a> {
                     deferred.cache_target = None;
                     self.pending_kernel_restage = Some(deferred);
                 } else if pending.swap_worker {
-                    let tail: Vec<_> = self.cx.e.m.kernel_replayed[pending.snapshot_replayed_len..].to_vec();
+                    let tail_raw: Vec<_> = self.cx.e.m.kernel_replayed[pending.snapshot_replayed_len..].to_vec();
+                    let tail: Vec<_> = tail_raw.iter().map(|(n, at, fc)| (self.hydrate_native(n), at.clone(), *fc)).collect();
                     let res = self.cx.e.m.kernel.as_mut()
                         .expect("live kernel worker during restage")
                         .restage(&pending.image, pending.snapshot_sections, &tail);
                     match res {
                         Ok(()) => {
-                            self.cx.e.m.kernel_replayed = tail;
+                            self.cx.e.m.kernel_replayed = tail_raw;
                             if let Some(trace) = &mut self.trace {
                                 let unit = serde_json::json!({"unit": format!("kernel-restage-{}", pending.number), "module": null, "stage": "restore",
                                     "instructions": crate::instr::count_with_workers() - pending.start.0, "cycles": crate::instr::cycles_with_workers() - pending.start.1,
@@ -3027,7 +3040,7 @@ impl<'a> Zygote<'a> {
                 }
             }) {
                 res.unwrap_or_else(|e| panic!("{}: installing deferred kernel section: {e}", native.name));
-                self.cx.e.m.kernel_replayed.push((native, at, from_cache));
+                self.cx.e.m.kernel_replayed.push((crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..native }, at, from_cache));
             }
         }
     }
@@ -3111,7 +3124,7 @@ impl<'a> Zygote<'a> {
             })
                 .expect("zygote kernel")
                 .map_err(|e| format!("{m}: {e}"))?;
-            self.cx.e.m.kernel_replayed.push((native.clone(), at.clone(), from_cache));
+            self.cx.e.m.kernel_replayed.push((crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..native.clone() }, at.clone(), from_cache));
             self.cx.e.m.root_kernels.sources.imported.push((crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..native }, at));
             if !self.settled[k] {
                 self.cx.e.m.kernel_preinstalled.insert(k as u32);
@@ -3794,11 +3807,11 @@ impl<'a> Zygote<'a> {
                 }
             }
             if !needed.is_empty() {
-                for (native, at, from_cache) in tail.iter().chain(deferred.iter()) {
-                    if needed.contains(&native.index) {
-                        self.cx.e.m.kernel_lane_extra.push((native.clone(), at.clone(), *from_cache));
-                    }
-                }
+                let extra: Vec<_> = tail.iter().chain(deferred.iter())
+                    .filter(|(native, _, _)| needed.contains(&native.index))
+                    .map(|(native, at, from_cache)| (self.hydrate_native(native), at.clone(), *from_cache))
+                    .collect();
+                self.cx.e.m.kernel_lane_extra.extend(extra);
             }
         }
         Ok(Some((name, session)))
