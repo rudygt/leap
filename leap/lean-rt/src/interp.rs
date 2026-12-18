@@ -76,7 +76,7 @@ enum Entry<H: Host> {
     Native(crate::native::NativeFn),
 }
 
-const ENTRY_CHUNK: usize = 256;
+const ENTRY_CHUNK: usize = 16;
 
 /// Two-level chunked entry dispatch table so untouched imported functions default to `Entry::Slow` without
 /// allocating dense per-function storage.
@@ -637,7 +637,9 @@ impl<H: Host> Clone for Fun<H> {
     }
 }
 
-const FN_CHUNK: usize = 256;
+// Startup calls initializers scattered through the imported directory. Decode their
+// immediate neighbors together without allocating a page of unrelated functions.
+const FN_CHUNK: usize = 8;
 
 enum ImportedStorage<H: Host> {
     Eager(Box<[Fun<H>]>),
@@ -1690,7 +1692,7 @@ impl<H: Host> Rt<H> {
         match entry {
             Entry::Const(value) => {
                 let head = self.fns[id].head.as_ref().expect("an initialized constant's declaration");
-                if head.ret.is_obj() && value & 1 == 0 {
+                if head.ret_is_obj() && value & 1 == 0 {
                     // SAFETY: `Entry::Const` for an object return type holds a persistent live Lean object.
                     assert!(unsafe { Ref::from_word(value) }.is_persistent(), "an initialized constant must be persistent");
                 }
@@ -2858,6 +2860,14 @@ impl<H: Host> Rt<H> {
         self.entry[f as usize] = Entry::Prim(p, owned);
     }
 
+    /// Release clean directory pages touched while resolving the startup functions.
+    pub fn release_directory_pages(&self) {
+        if let ImportedStorage::Mapped { src, .. } = &self.fns.imported.storage {
+            src.release_pages();
+        }
+        self.imported_names.release_pages();
+    }
+
     /// Resolve what the first call of each primitive would: its entry and its inline form. A process forks its lanes
     /// after this, so that their first calls read these instead of writing pages they share with it.
     pub fn resolve_primitives(&mut self) {
@@ -3219,8 +3229,8 @@ impl<H: Host> Rt<H> {
             }
             // The initializer's `IO α` boxes a scalar `α`; the declaration holds it unboxed, as EmitC's
             // initialization unboxes it.
-            let ret = &self.fns[f as usize].head.as_ref().unwrap().ret;
-            if ret.is_obj() { a.into_raw() as u64 } else { unbox_scalar_ref(ret, a.borrow()) }
+            let ret = self.fns[f as usize].head.as_ref().unwrap().return_type();
+            if ret.is_obj() { a.into_raw() as u64 } else { unbox_scalar_ref(&ret, a.borrow()) }
         } else if !self.trace
             && let Some(n) = self.fns[f as usize].native.or_else(|| self.resolve_image_native(f).map(|(n, _)| n))
         {
@@ -3231,7 +3241,7 @@ impl<H: Host> Rt<H> {
             let prog = self.code(f);
             self.enter(f, &prog, &[])?
         };
-        let ret_obj = self.fns[f as usize].head.as_ref().unwrap().ret.is_obj();
+        let ret_obj = self.fns[f as usize].head.as_ref().unwrap().ret_is_obj();
         let mut shared = false;
         if ret_obj && v != 0 && v & 1 == 0 {
             // SAFETY: the constant's non-scalar object value, owned until marked persistent below.

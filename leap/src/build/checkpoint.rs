@@ -823,8 +823,8 @@ pub(super) struct Zygote<'a> {
     learned: rustc_hash::FxHashSet<String>,
     /// Process-independent absorbed learned flags per encoded name: bit 0 = seen, bit 1 = computed, bit 2 = had addr.
     persisted_learned: rustc_hash::FxHashMap<Vec<u8>, u8>,
-    /// Functions prepared since the last `release_ir_pages` sweep in `absorb_learned`.
-    prepared_since_ir_release: usize,
+    /// New signatures since the last `release_ir_pages` sweep in `absorb_learned`.
+    learned_since_ir_release: usize,
     /// The modules whose processes' parser reports it read.
     parser_reports: rustc_hash::FxHashSet<String>,
     /// The module each lane's process builds, the modules whose processes ended since [`Zygote::absorb`] took what
@@ -1129,7 +1129,7 @@ impl<'a> Zygote<'a> {
         }
         Zygote { cx, layout, stripe, lane, held, settled: vec![false; n], trace, kernels: 0, root: lanes.root.clone(), restages: 0,
             simp_restages: 0, last_simp_file: None, inst_restages: 0, last_inst_file: None, installed_count: 0,
-            learned: Default::default(), persisted_learned: Default::default(), prepared_since_ir_release: 0, cache,
+            learned: Default::default(), persisted_learned: Default::default(), learned_since_ir_release: 0, cache,
             uncached: vec![false; n], unrecorded, module_keys, published: vec![None; n], parser_reports: Default::default(), lane_modules: vec![Vec::new(); lanes.count],
             olean_sizes: layout.oleans.iter().map(|o| o.as_ref().and_then(|p| fs::metadata(p).ok()).map_or(0, |m| m.len())).collect(),
             ended: Vec::new(), absorbed_directory: false, uncached_count: 0, install_stamp: (u64::MAX, 0), progress, reported: vec![false; n], needs_verify,
@@ -1566,7 +1566,11 @@ impl<'a> Zygote<'a> {
     pub(super) fn build_image_caches(&mut self) {
         crate::elab::lean_meta::build_image_caches(&mut self.cx.e);
         crate::elab::lean_meta::assert_initializers_pending(&mut self.cx.e);
+        // Resolving primitives reads their names from the IR images. Do it before the
+        // snapshot and release so those pages need not be inherited by every lane.
+        crate::elab::lean_meta::freeze_import_layers();
         super::startup_files::snapshot_before_release();
+        crate::elab::lean_meta::release_startup_pages(&mut self.cx.e);
         crate::elab::lean_meta::release_image_pages(&mut self.cx.e);
         self.cx.e.m.env.release_mapped_pages();
     }
@@ -2995,9 +2999,11 @@ impl<'a> Zygote<'a> {
             fresh_learned.push((name, addr, eff_computed));
         }
         let (added, prepared, resolved) = crate::elab::lean_meta::absorb_learned(&mut self.cx.e, &fresh_learned, &slots);
-        self.prepared_since_ir_release += prepared;
-        if self.prepared_since_ir_release >= 64 {
-            self.prepared_since_ir_release = 0;
+        // Every newly learned signature can fault in its image, including a function
+        // called through native code for which no interpreter code is prepared.
+        self.learned_since_ir_release += fresh_learned.len();
+        if self.learned_since_ir_release >= 64 {
+            self.learned_since_ir_release = 0;
             crate::elab::lean_meta::release_ir_pages(&mut self.cx.e);
         }
         if added > 0 || prepared > 0 || resolved > 0 {
@@ -3423,7 +3429,7 @@ impl<'a> Zygote<'a> {
     /// When this build completed a contiguous canonical-order dependency set (`layout.deps..dep_end`),
     /// finish any in-flight boundary capture or synchronously publish its `kernel.image` + `sections.bin`
     /// under the resulting dependency set's cache key so subsequent builds map it directly.
-    pub(super) fn save_dependency_kernel_image(&mut self, set: &super::deps::DependencySet, cache_source: &Path, dep_end: usize) {
+    pub(super) fn save_dependency_kernel_image(&mut self, set_hashes: &[crate::artifact::Hash], cache_source: &Path, dep_end: usize) {
         if self.finish_pending_dep_kernel_restage() || self.dep_kernel_boundary_done {
             return;
         }
@@ -3438,7 +3444,7 @@ impl<'a> Zygote<'a> {
             dep_hashes.push(hash);
         }
         let set_key = super::deps::DependencySet::key_of(
-            set.modules[..self.layout.deps].iter().map(|m| &m.hash).chain(dep_hashes.iter()),
+            set_hashes[..self.layout.deps].iter().chain(dep_hashes.iter()),
         );
         let abi = leap_kernel::snapshot::path(Path::new("")).to_string_lossy().trim_start_matches(".kernelbase-").to_string();
         let key = format!("{}-image-{abi}", crate::artifact::hex(&set_key));
@@ -3762,6 +3768,16 @@ impl<'a> Zygote<'a> {
     }
 
     pub(super) fn fork_kernel(&mut self, lane: usize, threads: usize) -> Result<Option<(String, crate::kernel::worker::EndpointId)>, String> {
+        // Each checker owns a separate term store. On short source files the batches
+        // are small, so budget one store per 32 KiB of input, up to the idle cores.
+        // Converting an olean checks whole batches independently of its source size.
+        let threads = if threads > 1 && let &[k] = self.lane_modules[lane].as_slice()
+            && !self.has_olean(k) && let Ok(file) = fs::metadata(&self.layout.files[k])
+        {
+            threads.min(file.len().div_ceil(32 << 10).max(1) as usize)
+        } else {
+            threads
+        };
         if self.pending_kernel_restage.is_some() && std::env::var_os("LEAP_KERNEL_RESTAGE_BYTES").is_some() {
             self.wait_pending_kernel_restage();
         }

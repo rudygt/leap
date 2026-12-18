@@ -545,22 +545,24 @@ fn build_with(
         crate::parse::cache::save_export(&plan_cache, &m.st.names, first_export_name, export)
     });
     drop(plan);
+    // The parser export is the last reader of artifact headers and section directories.
+    // Cache keys and kernel snapshots need only the ordered hashes. Keep the reader lease.
+    drop(set.modules);
     if lanes.is_none() {
-        set.modules = Vec::new();
-        set.modules.shrink_to_fit();
         set_digests.clear();
         set_digests.shrink_to_fit();
         crate::elab::return_freed_memory();
     }
     pexport.omit_empty_dependencies(&layout.names[..layout.deps]);
-    // For plan builds without parser bootstrap (`leap build`, `leap lean`), cache the pure-Rust
-    // dependency parser base BEFORE interning per-build module names so `lake serve` reuses it
-    // directly across every file in the workspace without rebuilding `Parsers::new` + `dependencies`.
-    let shared_base_ps = (matches!(inputs, super::Inputs::Plan { .. }) && bootstrap.is_none() && !toolchain).then(|| {
+    // The dependency base is shared with the language server. Its name delta must end
+    // before any workspace names are interned.
+    let shared_base_ps = if matches!(inputs, super::Inputs::Plan { .. }) && bootstrap.is_none() && !toolchain {
         let first_base_parser_name = m.st.names.len();
         let base_parser_key = super::cache::parsers(export_key.as_bytes(), b"plan-base-v1", &[]);
         let base_parser_cache = snap.join(format!("parsers-base-{base_parser_key}.bin"));
-        crate::parse::cache::load(&base_parser_cache, &mut m.st).unwrap_or_else(|| {
+        if let Some(ps) = crate::parse::cache::load(&base_parser_cache, &mut m.st) {
+            Some((ps, true))
+        } else {
             let mut tables = crate::parse::parsers::PlainStore {
                 st: &mut m.st,
                 env: &m.env,
@@ -569,9 +571,21 @@ fn build_with(
             let mut src = crate::parse::parsers::Src::new(&mut tables, None);
             let mut ps = crate::parse::parsers::Parsers::new(&mut src, &pexport);
             ps.dependencies(&pexport);
-            crate::parse::cache::save(&base_parser_cache, &m.st, first_base_parser_name, ps)
-        })
-    });
+            if *startup_only {
+                // Package the dependency graph in the mapped parser base. Use the same
+                // runtime as the zygote for Lean-written parsers and parser aliases.
+                m.modules = Some(modules);
+                let mut e = crate::elab::Elab::new(m);
+                let aliases = crate::elab::lean_meta::parser::registered_aliases(&mut e).expect("read startup parser aliases");
+                ps.import_aliases(aliases);
+                ps.compile_modules(&mut crate::parse::parsers::Src::new(&mut e, None), &pexport);
+                crate::elab::lean_meta::assert_initializers_pending(&mut e);
+                m = e.m;
+                modules = m.modules.take().expect("the dependency modules");
+            }
+            Some((crate::parse::cache::save(&base_parser_cache, &m.st, first_base_parser_name, ps), false))
+        }
+    } else { None };
     for k in layout.deps..layout.names.len() {
         // A module name as `Name.toString` writes it (`elab.«13407»`).
         let name = crate::meta::discr::parse_name(&mut m.st.names, &layout.names[k]);
@@ -658,9 +672,9 @@ fn build_with(
     // The import plan's readers are the modules a process builds: a sequential build's, in order; a lane's process
     // builds one module, and plans it before it does (below).
     if lanes.is_none() { crate::elab::lean_meta::plan_imports(&e, planned_modules.iter().copied()); }
-    let (parser_cache, restored, ps) = if let Some(ps) = shared_base_ps {
+    let (parser_cache, restored, ps) = if let Some((ps, restored)) = shared_base_ps {
         drop(runtime);
-        (None, false, ps)
+        (None, restored, ps)
     } else {
         let plan = bincode::serialize(&(&parser_prefixes, &boot_key)).expect("parser import plan");
         let parser_key = super::cache::parsers(export_key.as_bytes(), &plan, &runtime);
@@ -759,7 +773,7 @@ fn build_with(
             && cx.e.m.kernel.is_some()
             && (layout.deps..layout.dep_end).all(|k| selected[k]))
             .then(|| super::checkpoint::DepKernelCache {
-                base_hashes: set.modules[..layout.deps].iter().map(|m| m.hash).collect(),
+                base_hashes: set_hashes[..layout.deps].to_vec(),
                 cache_source: cache_source.to_path_buf(),
                 dep_end: layout.dep_end,
             });
@@ -789,9 +803,6 @@ fn build_with(
             zygote.build_image_caches();
         }
         crate::elab::return_freed_memory();
-        if zygote.remaining_unpublished() > 1 {
-            crate::elab::lean_meta::freeze_import_layers();
-        }
         super::startup_files::record(inputs, &started_list);
         let shared = (crate::instr::count_with_workers() - startup, crate::instr::cycles_with_workers() - startup_cycles);
         if *startup_only {
@@ -811,10 +822,9 @@ fn build_with(
         };
         if let Some(only_k) = single_k {
             if only_k >= layout.dep_end {
-                zygote.save_dependency_kernel_image(&set, cache_source, layout.dep_end);
+                zygote.save_dependency_kernel_image(&set_hashes, cache_source, layout.dep_end);
             }
             drop(zygote);
-            set.modules = Vec::new();
             let only_name = layout.names[only_k].clone();
             settings.retain(|k, _| k == &only_name);
             settings.shrink_to_fit();
@@ -850,16 +860,12 @@ fn build_with(
                 // The lanes handed the zygote what they prepared and resolved: it keeps them for later runs.
                 // Prefix sets share one learned table keyed by their underlying external dependency set so
                 // non-leaf workspace edits do not accumulate per-prefix `learned/*.bin` files.
-                let learned_key = if is_ws_set {
-                    super::deps::WsSetMeta::read(&set.dir)
-                        .map(|meta| crate::artifact::hex(&meta.base_key))
-                        .unwrap_or_else(|| crate::artifact::hex(&set.key()))
-                } else {
-                    crate::artifact::hex(&set.key())
-                };
-                zygote.save_persisted_learned(&learned_key);
+                let learned_key = is_ws_set.then(|| super::deps::WsSetMeta::read(&set.dir)).flatten()
+                    .map(|meta| meta.base_key)
+                    .unwrap_or_else(|| super::deps::DependencySet::key_of(&set_hashes));
+                zygote.save_persisted_learned(&crate::artifact::hex(&learned_key));
                 if code == 0 && matches!(inputs, super::Inputs::Plan { .. }) && !toolchain && parser_bootstrap.is_none() {
-                    zygote.save_dependency_kernel_image(&set, cache_source, layout.dep_end);
+                    zygote.save_dependency_kernel_image(&set_hashes, cache_source, layout.dep_end);
                 }
                 zygote.finish_pending_ws_kernel_restage();
                 crate::elab::lean_meta::finish_run::<crate::meta::Meta>();
@@ -941,7 +947,6 @@ fn build_with(
             && !toolchain
             && parser_bootstrap.is_none()
         {
-            set.modules = Vec::new();
             let only_name = layout.names[order[0]].clone();
             settings.retain(|k, _| k == &only_name);
             settings.shrink_to_fit();

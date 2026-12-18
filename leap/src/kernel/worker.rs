@@ -2821,7 +2821,7 @@ static LATEST_FROZEN: std::sync::Mutex<Option<(std::sync::Arc<leap_kernel::snaps
 static ROOT_IMAGE_CACHE: std::sync::Mutex<Option<(std::path::PathBuf, std::sync::Weak<memmap2::Mmap>)>> = std::sync::Mutex::new(None);
 
 /// Weak handle to the base worker's mapped `kernel-*.image` so session threads can trim clean file-backed PTEs
-/// when sessions finish (and immediately as each draining session exits while the worker is retiring).
+/// during checks and when sessions finish.
 static BASE_IMAGE: std::sync::Mutex<Option<std::sync::Weak<memmap2::Mmap>>> = std::sync::Mutex::new(None);
 static BASE_RETIRING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SESSIONS_SINCE_IMAGE_TRIM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -3657,6 +3657,11 @@ enum Stop {
 /// dropping cold file-backed pages touched by finished sessions while leaving hot pages in the OS page cache.
 const IMAGE_TRIM_IMPORTS: u32 = 8;
 
+/// A session can run many batches before a module finishes. The base image backs
+/// the whole process, so stagger trims across sessions with a shared counter.
+const IMAGE_TRIM_BATCHES: u32 = 8;
+static BATCHES_SINCE_IMAGE_TRIM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// Serve requests until `Quit`, `Retire` (answered), clean EOF between requests (`Closed`), or a `Fork`, whose socket
 /// name it answers.
 fn requests(
@@ -3701,6 +3706,8 @@ fn requests(
                 | Request::WriteImage(..)
                 | Request::Quit
         );
+        let checking = matches!(request, Request::Check(..) | Request::CheckStrict(..) | Request::Tentative(..)
+            | Request::Probe(..) | Request::KernelQuery(..) | Request::Inductive(..));
         let result = match request {
             Request::RegisterModule { index, name } => kernel.input.name_native_module(index, &name).map_err(|e| e.to_string()).and_then(|()| {
                 if !in_session() && module.0.is_none() {
@@ -3989,6 +3996,11 @@ fn requests(
         };
         let report = kernel.take_report().filter(|_| result.is_err());
         reset_request_terms(kernel, store.as_mut().unwrap());
+        if checking && in_session()
+            && BATCHES_SINCE_IMAGE_TRIM.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % IMAGE_TRIM_BATCHES == IMAGE_TRIM_BATCHES - 1
+        {
+            trim_base_image();
+        }
         if kernel.input.take_large_checking_release() {
             collect_pages();
         }

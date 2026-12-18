@@ -24,13 +24,34 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 type H<C> = MetaHost<C>;
 
-/// Image entries, by module and exported/private part. With the modules that have entries, in the directory's order.
-#[derive(Clone)]
-struct ImageEntryTable(std::rc::Rc<[[Option<Persistent>; 2]]>, std::rc::Rc<[usize]>);
+/// One extension's image entries, in module order. Most modules contribute nothing. A block
+/// stores the mask of contributing modules and the number of rows before the block.
+struct ImageEntryTable {
+    blocks: Vec<(u64, usize)>,
+    present: Vec<usize>,
+    rows: Vec<[Option<Persistent>; 2]>,
+}
 
 impl ImageEntryTable {
+    fn new(entries: impl ExactSizeIterator<Item = (usize, [Option<Persistent>; 2])>) -> Self {
+        let (present, rows): (Vec<_>, Vec<_>) = entries.unzip();
+        let mut blocks = vec![(0, 0); present.last().map_or(0, |m| m / 64 + 1)];
+        for (i, &module) in present.iter().enumerate() {
+            debug_assert!(i == 0 || present[i - 1] < module);
+            let (mask, base) = &mut blocks[module / 64];
+            if *mask == 0 { *base = i; }
+            *mask |= 1u64 << (module % 64);
+        }
+        Self { blocks, present, rows }
+    }
+
+    #[inline]
     fn get(&self, module: usize, private: bool) -> Option<Persistent> {
-        self.0[module][usize::from(private)]
+        let &(mask, base) = self.blocks.get(module / 64)?;
+        let bit = 1u64 << (module % 64);
+        if mask & bit == 0 { return None; }
+        let row = base + (mask & (bit - 1)).count_ones() as usize;
+        self.rows[row][usize::from(private)]
     }
 
     /// Whether the module's part has a nonempty entry array.
@@ -40,7 +61,7 @@ impl ImageEntryTable {
 
     /// The modules that have entries.
     fn present(&self) -> &[usize] {
-        &self.1
+        &self.present
     }
 }
 
@@ -1208,7 +1229,7 @@ pub struct Exts {
     class_extension: Option<Ref<'static>>,
     congr_kinds_ext: Option<Ref<'static>>,
     persistent_ext_names: FxHashMap<usize, std::rc::Rc<str>>,
-    image_entry_tables: FxHashMap<String, ImageEntryTable>,
+    image_entry_tables: FxHashMap<String, std::rc::Rc<ImageEntryTable>>,
     /// The `ModuleData` objects Lean code gets for artifact images ([`artifact_module_data`]): each view's image, level
     /// and fields made so far, and the object of each image and level.
     module_data_views: Vec<ModuleDataView>,
@@ -6463,18 +6484,13 @@ pub(super) fn module_const2modidx<C: Core>(rt: &mut Rt<H<C>>) -> R<State> {
 }
 
 /// Build the indexed public/private views of an extension from its immutable sparse directory.
-fn image_entry_table<C: Core>(rt: &mut Rt<H<C>>, name: &str) -> R<ImageEntryTable> {
+fn image_entry_table<C: Core>(rt: &mut Rt<H<C>>, name: &str) -> R<std::rc::Rc<ImageEntryTable>> {
     let slot = rt.host.exts.image_entry_tables.entry(name.to_string());
     match slot {
         std::collections::hash_map::Entry::Occupied(e) => Ok(e.get().clone()),
         std::collections::hash_map::Entry::Vacant(e) => {
-            let mut table = vec![[None; 2]; rt.host.im.modules().len()];
-            let mut present = Vec::new();
-            for (module, arrays) in rt.host.im.extension_entries(name).map_err(|e| lean_rt::interp::Trap(e.to_string()))? {
-                table[module] = arrays;
-                present.push(module);
-            }
-            Ok(e.insert(ImageEntryTable(table.into(), present.into())).clone())
+            let entries = rt.host.im.extension_entries(name).map_err(|e| lean_rt::interp::Trap(e.to_string()))?;
+            Ok(e.insert(std::rc::Rc::new(ImageEntryTable::new(entries))).clone())
         }
     }
 }
