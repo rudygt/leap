@@ -66,8 +66,8 @@ enum Entry<H: Host> {
     /// From its body.
     Ir(&'static Prog),
     /// A primitive, with the arguments it receives owned and the interpreter releases after it (bit `i` for argument
-    /// `i`).
-    Prim(Prim<H>, u64),
+    /// `i`), and whether it is a host callback. Dispatch needs no further lookup in the function directory.
+    Prim(Prim<H>, u64, bool),
     /// A constant's persistent value, once computed.
     Const(u64),
     /// A constant's shared value, kept alive by a permanent reference and retained for each caller.
@@ -1933,14 +1933,14 @@ impl<H: Host> Rt<H> {
     #[inline]
     pub(crate) fn call_from_native(&mut self, f: u32, args: &[u64]) -> R<u64> {
         #[cfg(not(feature = "rc-check"))]
-        if let Entry::Prim(pf, mut owned) = self.entry[f as usize]
+        if let Entry::Prim(pf, mut owned, host) = self.entry[f as usize]
             && !self.trace && self.profile.is_none()
         {
             self.frames.push(f);
             let result = if self.meter.is_none() {
                 pf(self, args)
             } else {
-                self.call_metered_native_primitive(f, pf, args)
+                self.call_metered_native_primitive(host, pf, args)
             };
             while owned != 0 {
                 // SAFETY: `owned` marks parameters passed owned to an `Own::Borrow` primitive.
@@ -1957,8 +1957,8 @@ impl<H: Host> Rt<H> {
     #[cfg(not(feature = "rc-check"))]
     #[cold]
     #[inline(never)]
-    fn call_metered_native_primitive(&mut self, f: u32, primitive: Prim<H>, args: &[u64]) -> R<u64> {
-        let metered = self.meter_switch(if self.fns[f as usize].host { 2 } else { 1 });
+    fn call_metered_native_primitive(&mut self, host: bool, primitive: Prim<H>, args: &[u64]) -> R<u64> {
+        let metered = self.meter_switch(if host { 2 } else { 1 });
         let result = primitive(self, args);
         self.meter_switch(metered);
         result
@@ -2511,12 +2511,12 @@ impl<H: Host> Rt<H> {
     pub fn call_borrowing(&mut self, f: u32, args: &[u64]) -> R<u64> {
         #[cfg(not(feature = "rc-check"))]
         if !self.trace && self.profile.is_none()
-            && let Kind::PrimBorrow(p) = self.fns[f as usize].kind
+            && let Fun { kind: Kind::PrimBorrow(p), host, .. } = self.fns[f as usize]
         {
             // The primitive borrows every argument. No owned IR argument crosses this boundary.
             let base = self.frames.len();
             self.frames.push(f);
-            let metered = self.meter_switch(if self.fns[f as usize].host { 2 } else { 1 });
+            let metered = self.meter_switch(if host { 2 } else { 1 });
             let result = p(self, args);
             self.meter_switch(metered);
             self.unwind_frames(base, result.is_err());
@@ -2535,8 +2535,10 @@ impl<H: Host> Rt<H> {
 
     /// Call function `f` with arguments as its declaration takes them (owned or borrowed).
     pub fn call(&mut self, f: u32, args: &[u64]) -> R<u64> {
-        let native = self.fns[f as usize].host && self.fns[f as usize].kind.is_prim();
-        let metered = self.meter_switch(if native { 2 } else { 1 });
+        let metered = if let Some(meter) = &mut self.meter {
+            let fun = &self.fns[f as usize];
+            meter.switch(if fun.host && fun.kind.is_prim() { 2 } else { 1 })
+        } else { 0 };
         let base = self.frames.len();
         if base == 0 && let Some(p) = &mut self.profile { p.reset(); }
         #[cfg(feature = "rc-check")]
@@ -2586,7 +2588,7 @@ impl<H: Host> Rt<H> {
                 }
             }
         }
-        self.entry[f as usize] = Entry::Prim(p, owned);
+        self.entry[f as usize] = Entry::Prim(p, owned, fun.host);
     }
 
     /// Release clean directory pages touched while resolving the startup functions.
@@ -2622,24 +2624,30 @@ impl<H: Host> Rt<H> {
 
     fn call_checked(&mut self, f: u32, args: &[u64]) -> R<u64> {
         if let Some(p) = &mut self.profile { p.call(&self.frames); }
+        // A resolved native entry has parameters and cannot be a constant or a host override.
+        // Replacing its declaration invalidates the entry along with the decoded IR.
+        if !self.trace && let Some(n) = self.entry_native(f) {
+            return self.call_native(n, args);
+        }
         let fun = &self.fns[f as usize];
         if let Some((p, own)) = fun.kind.as_prim() {
+            let host = fun.host;
             if self.trace {
                 eprintln!("[prim] {}", fun.name().to_string());
             }
             // A host function may run long without calls: charge what ran before it on entry, and it on return.
-            if self.fns[f as usize].host
+            if host
                 && let Some(p) = &mut self.profile
             {
                 p.enter_host(&self.frames, f);
             }
             self.resolve_primitive_entry(f);
             self.frames.push(f);
-            let metered = self.meter_switch(if self.fns[f as usize].host { 2 } else { 1 });
+            let metered = self.meter_switch(if host { 2 } else { 1 });
             let result = p(self, args);
             self.meter_switch(metered);
             if own == Own::Borrow {
-                if let Entry::Prim(_, mut owned) = self.entry[f as usize] {
+                if let Entry::Prim(_, mut owned, _) = self.entry[f as usize] {
                     while owned != 0 {
                         let i = owned.trailing_zeros() as usize;
                         // SAFETY: `owned` marks parameters passed owned to an `Own::Borrow` primitive.
@@ -2651,7 +2659,7 @@ impl<H: Host> Rt<H> {
                 }
             }
             let r = result?;
-            if self.fns[f as usize].host
+            if host
                 && let Some(p) = &mut self.profile
             {
                 p.sample(&self.frames);
@@ -3020,12 +3028,12 @@ impl<H: Host> Rt<H> {
                 self.unwind_frames(base, r.is_err());
                 return r;
             }
-            Entry::Prim(pf, owned) if !self.trace && self.profile.is_none() => {
+            Entry::Prim(pf, owned, host) if !self.trace && self.profile.is_none() => {
                 // SAFETY: every index in `a` lies within `fp`; `owned` marks owned arguments of an `Own::Borrow` primitive.
                 return unsafe {
                     with_vals(fp, a, |vs| {
                         self.frames.push(g);
-                        let metered = self.meter_switch(if self.fns[g as usize].host { 2 } else { 1 });
+                        let metered = self.meter_switch(if host { 2 } else { 1 });
                         let result = pf(self, vs);
                         self.meter_switch(metered);
                         let mut m = owned;
@@ -3709,10 +3717,10 @@ impl<H: Host> Rt<H> {
                     self.meter_switch(metered);
                     return result;
                 }
-                Entry::Prim(p, mut owned) => {
+                Entry::Prim(p, mut owned, host) => {
                     let base = self.frames.len();
                     self.frames.push(f);
-                    let metered = self.meter_switch(if self.fns[f as usize].host { 2 } else { 1 });
+                    let metered = self.meter_switch(if host { 2 } else { 1 });
                     let result = p(self, args);
                     self.meter_switch(metered);
                     self.unwind_frames(base, result.is_err());
