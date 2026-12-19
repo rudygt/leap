@@ -1,5 +1,6 @@
-//! Links libuv 1.48 as stock Lean links it: the static library of the pinned toolchain, copied alone into the build's
-//! output directory so that the toolchain's other libraries stay off the search path.
+//! Links stock Lean's CaDiCaL binding and libc++ from the pinned toolchain, each library copied alone into the build's
+//! output directory so that the toolchain's other libraries stay off the search path. libuv is linked by `leap-sys`,
+//! which declares its functions: a linker that reads archives once, in order (GNU ld), needs it after `leap-sys`.
 use std::path::PathBuf;
 
 fn main() {
@@ -7,9 +8,6 @@ fn main() {
     let home = std::env::var("HOME").unwrap();
     let tc = PathBuf::from(home).join(".elan/toolchains").join(elan);
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-
-    let uv = tc.join("lib/libuv.a");
-    std::fs::copy(&uv, out.join("libuv.a")).unwrap_or_else(|e| panic!("{}: {e}", uv.display()));
 
     // Link stock Lean's CaDiCaL C++ binding (`cadical.cpp.o` from `libleanrt.a`) and `libcadical.a`
     // against leap's C ABI (`capi.rs`), keeping `cadical.cpp.o` whole so `dlsym` resolves every `lean_cadical_*`.
@@ -35,13 +33,14 @@ fn main() {
     }
 
     println!("cargo:rustc-link-search=native={}", out.display());
-    println!("cargo:rustc-link-lib=static=uv");
-    println!("cargo:rustc-link-lib=static:+whole-archive=cadical_glue");
-    println!("cargo:rustc-link-lib=static=cadical");
-    println!("cargo:rustc-link-lib=static=c++");
-    println!("cargo:rustc-link-lib=static=c++abi");
+    // Not bundled into this crate's rlib: a dependent's link then names them after the rlib, in this order (the glue,
+    // then what it calls), which a linker that reads archives once (GNU ld) needs. Bundled, the glue's archive comes
+    // after the rlib that holds CaDiCaL and libc++, and its references to them stay undefined.
+    println!("cargo:rustc-link-lib=static:+whole-archive,-bundle=cadical_glue");
+    println!("cargo:rustc-link-lib=static:-bundle=cadical");
+    println!("cargo:rustc-link-lib=static:-bundle=c++");
+    println!("cargo:rustc-link-lib=static:-bundle=c++abi");
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed={}", uv.display());
     println!("cargo:rerun-if-changed={}", leanrt.display());
 }
 
