@@ -107,6 +107,18 @@ fn write_stderr(bytes: &[u8]) {
     unsafe { libc::write(libc::STDERR_FILENO, bytes.as_ptr() as *const c_void, bytes.len()) };
 }
 
+/// The faulting instruction's address, from the signal's saved context.
+#[cfg(target_arch = "x86_64")]
+fn fault_ip(context: *mut c_void) -> usize {
+    unsafe { (*(context as *const libc::ucontext_t)).uc_mcontext.gregs[libc::REG_RIP as usize] as usize }
+}
+
+/// The faulting instruction's address, from the signal's saved context.
+#[cfg(target_arch = "aarch64")]
+fn fault_ip(context: *mut c_void) -> usize {
+    unsafe { (*(context as *const libc::ucontext_t)).uc_mcontext.pc as usize }
+}
+
 extern "C" fn handler(_: libc::c_int, info: *mut libc::siginfo_t, context: *mut c_void) {
     use std::fmt::Write as _;
     let (code, addr) = unsafe { ((*info).si_code, (*info).si_addr() as usize) };
@@ -118,7 +130,7 @@ extern "C" fn handler(_: libc::c_int, info: *mut libc::siginfo_t, context: *mut 
         let mut line = Line::new();
         let _ = write!(line, "[segv] fault at {addr:#x} (si_code {code})");
         line.write();
-        let ip = unsafe { (*(context as *const libc::ucontext_t)).uc_mcontext.gregs[libc::REG_RIP as usize] as usize };
+        let ip = fault_ip(context);
         let mut found: libc::Dl_info = unsafe { std::mem::zeroed() };
         let mut line = Line::new();
         let _ = write!(line, "[segv] ip {ip:#x} = ");
