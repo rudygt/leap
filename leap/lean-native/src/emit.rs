@@ -2666,8 +2666,7 @@ const COLD: [(&str, u32, &str, &[&str]); 9] = [
 
 /// Native code never unwinds: the runtime's functions it calls are `extern "C"`, which abort on a panic, so every
 /// function is `nounwind` and has no unwind table.
-const PRELUDE: &str = r#"target triple = "x86_64-unknown-linux-gnu"
-
+const PRELUDE: &str = concat!("target triple = \"", triple!(), "\"\n", r#"
 declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64, i64)
 declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)
 declare i32 @memcmp(ptr, ptr, i64)
@@ -2733,7 +2732,7 @@ done:
   ret void
 }
 FREE_SMALL_DEF
-"#;
+"#);
 
 /// What a module's code is compiled from: its IR image (where it is mapped and its size), whose declarations and
 /// literal objects the code refers to by offset, or the declarations of a module the host built, which the code names.
@@ -3366,7 +3365,7 @@ ask:
 
 /// The LLVM IR of a library's index of the module descriptors `symbols` and deduplicated inline-primitive rules `prims`.
 pub fn emit_index(symbols: &[String], prims: &[(String, String)]) -> String {
-    let mut out = String::from("target triple = \"x86_64-unknown-linux-gnu\"\n");
+    let mut out = format!("target triple = \"{}\"\n", crate::TRIPLE);
     for s in symbols {
         let _ = writeln!(out, "@{s} = external hidden constant i8");
     }

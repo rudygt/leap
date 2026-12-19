@@ -2,6 +2,21 @@
 //! ([`emit`]), and the steps from LLVM IR to a library. LLVM is the Rust toolchain's (`llvm-tools`: `opt`, `llc`,
 //! `rust-lld`), pinned with it.
 #![forbid(unsafe_code)]
+
+// The target native code is built for, the one this binary runs on: its triple, and the CPU it may assume (x86-64-v3
+// needs AVX2; Neoverse N1 is ARMv8.2 with LSE atomics, which Graviton2 and later and Ampere's Altra have).
+#[cfg(target_arch = "x86_64")]
+macro_rules! triple { () => { "x86_64-unknown-linux-gnu" } }
+#[cfg(target_arch = "x86_64")]
+macro_rules! cpu { () => { "x86-64-v3" } }
+#[cfg(target_arch = "aarch64")]
+macro_rules! triple { () => { "aarch64-unknown-linux-gnu" } }
+#[cfg(target_arch = "aarch64")]
+macro_rules! cpu { () => { "neoverse-n1" } }
+
+/// The LLVM target triple of native code, and of the LLVM tools that build it: this binary's own.
+pub const TRIPLE: &str = triple!();
+
 pub mod emit;
 
 use lean_rt::images::Images;
@@ -231,11 +246,11 @@ pub fn compiler_id() -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
-const OPT: &[&str] = &["-O3", "-mtriple=x86_64-unknown-linux-gnu", "-mcpu=x86-64-v3"];
-const LLC: &[&str] = &["-O3", "-mtriple=x86_64-unknown-linux-gnu", "-mcpu=x86-64-v3", "-relocation-model=pic", "-filetype=obj"];
+const OPT: &[&str] = &["-O3", concat!("-mtriple=", triple!()), concat!("-mcpu=", cpu!())];
+const LLC: &[&str] = &["-O3", concat!("-mtriple=", triple!()), concat!("-mcpu=", cpu!()), "-relocation-model=pic", "-filetype=obj"];
 
 /// Where the toolchain's LLVM tools are, found once per process.
-/// A packaged release bundles `opt`, `llc` and `rust-lld` under `<release>/sysroot/lib/rustlib/x86_64-unknown-linux-gnu/bin`
+/// A packaged release bundles `opt`, `llc` and `rust-lld` under `<release>/sysroot/lib/rustlib/<TRIPLE>/bin`
 /// beside `bin/leap-elab`; development builds outside a release fall back to `rustc --print sysroot`.
 pub fn tools() -> PathBuf {
     static TOOLS: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -243,14 +258,14 @@ pub fn tools() -> PathBuf {
         if let Ok(exe) = std::env::current_exe()
             && let Some(root) = exe.parent().and_then(|p| p.parent())
         {
-            let bundled = root.join("sysroot/lib/rustlib/x86_64-unknown-linux-gnu/bin");
+            let bundled = root.join("sysroot/lib/rustlib").join(TRIPLE).join("bin");
             if bundled.join("opt").is_file() {
                 return bundled;
             }
         }
         let out = Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
         let sysroot = String::from_utf8(out.stdout).unwrap();
-        PathBuf::from(sysroot.trim()).join("lib/rustlib/x86_64-unknown-linux-gnu/bin")
+        PathBuf::from(sysroot.trim()).join("lib/rustlib").join(TRIPLE).join("bin")
     }).clone()
 }
 
