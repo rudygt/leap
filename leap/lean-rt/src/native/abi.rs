@@ -111,7 +111,14 @@ pub struct NativeCtx {
     pub file_name_observed: std::cell::Cell<u64>,
     /// `init_table(ctx, desc)`: initialize the module's per-thread table on first use and return its pointer.
     pub init_table: unsafe extern "C" fn(*mut NativeCtx, *const Desc) -> *mut u64,
+    /// The argument words of a native call beyond those it passes in registers, on a target where native code passes
+    /// no argument on the stack (`lean_native`'s `REG_WORDS`): the caller stores them just before the call and the
+    /// callee loads them first thing, so no other code runs between.
+    pub args: [std::cell::Cell<u64>; ARG_WORDS],
 }
+
+/// The words [`NativeCtx::args`] holds: the most argument words a native function takes beyond those in registers.
+pub const ARG_WORDS: usize = 1024;
 
 /// A function's native code: the entry native code calls (`tailcc`, the context then the arguments as words) and the
 /// adapter of its arity the interpreter calls it through (the context, that entry and a pointer to the argument words).

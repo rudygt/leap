@@ -17,7 +17,7 @@
 //! writes of a positive count stay plain, the owning thread's alone.
 use lean_rt::ir::*;
 use lean_rt::name::{NameKey, NameMap, NameRef, to_string as name_string};
-use lean_rt::native::{NativeCtx, SLOT_WORDS, encode_image_slot_name, encode_name, encode_slot_name_of, EXTERNAL_FIELDS, EXTERNAL_FIELD_COUNT};
+use lean_rt::native::{NativeCtx, ARG_WORDS, SLOT_WORDS, encode_image_slot_name, encode_name, encode_slot_name_of, EXTERNAL_FIELDS, EXTERNAL_FIELD_COUNT};
 use lean_rt::layout;
 use lean_rt::obj::*;
 use lean_rt::views::{IrDecl, Name};
@@ -56,6 +56,50 @@ const POP_CHECK: u32 = std::mem::offset_of!(NativeCtx, pop_check) as u32;
 const FILE_NAME_PTR: u32 = std::mem::offset_of!(NativeCtx, file_name_ptr) as u32;
 const FILE_NAME_OBSERVED: u32 = std::mem::offset_of!(NativeCtx, file_name_observed) as u32;
 const INIT_TABLE: u32 = std::mem::offset_of!(NativeCtx, init_table) as u32;
+const ARGS: u32 = std::mem::offset_of!(NativeCtx, args) as u32;
+
+/// The argument words after the context a `tailcc` call passes in registers; the rest go through the context's buffer
+/// (`NativeCtx::args`). On AArch64 no argument goes on the stack: LLVM's AArch64 backend miscompiles callee-pops
+/// calls (`tailcc`) with stack arguments. A spill or reload of the caller can land between the call and the caller
+/// putting back what the callee popped, and be addressed as if nothing were popped (llvm/llvm-project#247777); and a
+/// caller can keep a spill in the 8 bytes by which the callee rounds an odd number of stack words up. x0 holds the
+/// context and x1-x7 the first 7 words. Other targets pass the rest on the stack, as their convention says.
+const REG_WORDS: usize = if cfg!(target_arch = "aarch64") { 7 } else { usize::MAX };
+
+/// How many of `n` argument words after `fixed` leading ones (themselves in registers) a `tailcc` call passes in
+/// registers; the others go through the context's buffer.
+fn in_regs(fixed: usize, n: usize) -> usize {
+    let regs = n.min(REG_WORDS.saturating_sub(fixed));
+    assert!(n - regs <= ARG_WORDS, "a native function of {n} argument words passes {} through the context, more than its {ARG_WORDS}", n - regs);
+    regs
+}
+
+/// The register parameters `, i64 %{prefix}{i}` of a `tailcc` definition of `n` words after `fixed` leading ones.
+fn reg_params(fixed: usize, n: usize, prefix: &str) -> String {
+    (0..in_regs(fixed, n)).map(|i| format!(", i64 %{prefix}{i}")).collect()
+}
+
+/// The entry block's loads of the parameters `%{prefix}{i}` of a `tailcc` definition of `n` words after `fixed`
+/// leading ones that come through the context's buffer. They come first in the function: the caller stored them just
+/// before the call.
+fn load_extra_params(out: &mut String, fixed: usize, n: usize, prefix: &str) {
+    let regs = in_regs(fixed, n);
+    for i in regs..n {
+        let off = ARGS as usize + 8 * (i - regs);
+        let _ = writeln!(out, "  %{prefix}{i}.p = getelementptr i8, ptr %ctx, i64 {off}\n  %{prefix}{i} = load i64, ptr %{prefix}{i}.p");
+    }
+}
+
+/// The stores into the context's buffer of the argument words `vs` of a `tailcc` call, after `fixed` leading ones,
+/// that do not go in registers, named with `tag` and `k`; and the register arguments `, i64 v`. The stores go right
+/// before the call.
+fn store_extra_args(out: &mut String, fixed: usize, vs: &[String], tag: &str) -> String {
+    let regs = in_regs(fixed, vs.len());
+    for (j, v) in vs[regs..].iter().enumerate() {
+        let _ = writeln!(out, "  %{tag}.x{j} = getelementptr i8, ptr %ctx, i64 {}\n  store i64 {v}, ptr %{tag}.x{j}", ARGS as usize + 8 * j);
+    }
+    vs[..regs].iter().map(|v| format!(", i64 {v}")).collect()
+}
 
 /// Code for a runtime that checks reference counts (`rc-check`, [`lean_rt::native::CHECKED`]): the same code, inline
 /// forms, counting and allocation included, with an object's liveness checked before native code changes its count,
@@ -660,6 +704,17 @@ impl Fun<'_> {
         self.phi((&o_fast, &fast), (&o_slow, &slow))
     }
 
+    /// The register arguments of a `tailcc` call on the words `vs` whose result is `r`, after storing the others into the
+    /// context's buffer ([`store_extra_args`]), right before the call.
+    fn extra_args(&mut self, vs: &[String], r: &str) -> String {
+        let mut stores = String::new();
+        let args = store_extra_args(&mut stores, 0, vs, &format!("{}.a", r.trim_start_matches('%')));
+        for l in stores.lines() {
+            self.line(l.trim_start());
+        }
+        args
+    }
+
     /// A call of slot `k` on argument words `vs`, through the table.
     fn call_slot(&mut self, k: u32, vs: &[String], tail: bool) -> String {
         self.call_slot_as(k, vs, tail, false)
@@ -671,8 +726,8 @@ impl Fun<'_> {
             && *nparams == vs.len()
         {
             let r = self.t();
-            let args: Vec<String> = std::iter::once("ptr %ctx".to_string()).chain(vs.iter().map(|v| format!("i64 {v}"))).collect();
-            self.line(&format!("{r} = {}call tailcc i64 {sym}({})", if tail { "tail " } else { "" }, args.join(", ")));
+            let args = self.extra_args(vs, &r);
+            self.line(&format!("{r} = {}call tailcc i64 {sym}(ptr %ctx{args})", if tail { "tail " } else { "" }));
             if !tail {
                 self.check_result(&r, obj);
             }
@@ -713,8 +768,8 @@ impl Fun<'_> {
         let f = self.t();
         self.line(&format!("{f} = load ptr, ptr {p}"));
         let r = self.t();
-        let args: Vec<String> = std::iter::once("ptr %ctx".to_string()).chain(vs.iter().map(|v| format!("i64 {v}"))).collect();
-        self.line(&format!("{r} = {}call tailcc i64 {f}({})", if tail { "tail " } else { "" }, args.join(", ")));
+        let args = self.extra_args(vs, &r);
+        self.line(&format!("{r} = {}call tailcc i64 {f}(ptr %ctx{args})", if tail { "tail " } else { "" }));
         let Some(prim_end) = prim_end else { return r };
         self.check_result(&r, obj);
         let code_end = self.cur();
@@ -3113,7 +3168,7 @@ done:
     out.push_str(&PRELUDE.replace("FREE_CALL", &free_call).replace("FREE_SMALL_DEF", &free_small_def));
     out.push_str("@modidx = internal global i64 0, align 8\n\n");
     for (sym, arity) in &externs {
-        let _ = writeln!(out, "declare hidden tailcc i64 {sym}(ptr{})", ", i64".repeat(*arity));
+        let _ = writeln!(out, "declare hidden tailcc i64 {sym}(ptr{})", ", i64".repeat(in_regs(0, *arity)));
     }
     // The module's table: allocated lazily on first use in each runtime thread (`@modidx == 0` hits null slot 0).
     // Kept out-of-line with `preserve_mostcc` so callers emit a single 5-byte call in `entry:` with no extra blocks.
@@ -3223,7 +3278,7 @@ ask:
         let body = std::mem::take(&mut f.out);
         let buf = f.buf;
         let nparams = f.nparams;
-        let params: Vec<String> = (0..nparams).map(|i| format!("i64 %a{i}")).collect();
+        let params = reg_params(0, nparams, "a");
         // A module's IR can hold two declarations of one name (the last one compiled wins in Lean's map): each gets
         // a symbol of its own, and the runtime installs the one it runs (by the declaration's address).
         let sym_name = if seen.insert(fname.clone()) { fname.clone() } else { format!("{fname}#{fi}") };
@@ -3232,7 +3287,8 @@ ask:
         let sym = if exported { direct_symbol(&fname, layout) } else { symbol_of(&sym_name, "") };
         // A function only its module calls has no symbol, but in a profiling library, whose symbols name it for perf.
         let linkage = if exported { "hidden" } else if layout.profile { "internal" } else { "private" };
-        let _ = writeln!(out, "define {linkage} tailcc i64 {sym}(ptr %ctx{}{}) nounwind {{\nentry:", if params.is_empty() { "" } else { ", " }, params.join(", "));
+        let _ = writeln!(out, "define {linkage} tailcc i64 {sym}(ptr %ctx{params}) nounwind {{\nentry:");
+        load_extra_params(&mut out, 0, nparams, "a");
         if layout.profile {
             let _ = writeln!(out, "  %hit = getelementptr i8, ptr @hits, i64 {fi}\n  store i8 1, ptr %hit");
         }
@@ -3268,8 +3324,9 @@ ask:
     let arities: std::collections::BTreeSet<usize> = funs.iter().map(|f| f.3).collect();
     for n in arities {
         let loads: Vec<String> = (0..n).map(|i| format!("  %p{i} = getelementptr i64, ptr %args, i64 {i}\n  %a{i} = load i64, ptr %p{i}")).collect();
-        let args: String = (0..n).map(|i| format!(", i64 %a{i}")).collect();
-        let _ = writeln!(out, "define private i64 @entry.{n}(ptr %ctx, ptr %f, ptr %args) nounwind {{\n{}\n  %r = call tailcc i64 %f(ptr %ctx{args})\n  ret i64 %r\n}}\n", loads.join("\n"));
+        let mut stores = String::new();
+        let args = store_extra_args(&mut stores, 0, &(0..n).map(|i| format!("%a{i}")).collect::<Vec<_>>(), "r");
+        let _ = writeln!(out, "define private i64 @entry.{n}(ptr %ctx, ptr %f, ptr %args) nounwind {{\n{}\n{stores}  %r = call tailcc i64 %f(ptr %ctx{args})\n  ret i64 %r\n}}\n", loads.join("\n"));
     }
     // Stubs: a slot's callee through the runtime. Each slot's stub passes its slot and callee name to the module's
     // stub of its arity.
@@ -3277,13 +3334,16 @@ ask:
     for (k, s) in slots.slots.iter().enumerate() {
         let Some(n) = s.arity else { continue };
         arities.insert(n);
-        let params: String = (0..n).map(|i| format!(", i64 %a{i}")).collect();
-        let _ = writeln!(out, "define private tailcc i64 {}(ptr %ctx{params}) nounwind {{\n  %r = tail call tailcc i64 @stub.{n}(ptr %ctx{params}, i64 {}, ptr @slot.name.{k})\n  ret i64 %r\n}}\n",
-            symbol_of(&name_string(s.name.borrow()), "#stub"), SLOT_WORDS * k);
+        let mut body = String::new();
+        load_extra_params(&mut body, 0, n, "a");
+        let args = store_extra_args(&mut body, 2, &(0..n).map(|i| format!("%a{i}")).collect::<Vec<_>>(), "r");
+        let _ = writeln!(out, "define private tailcc i64 {}(ptr %ctx{}) nounwind {{\n{body}  %r = tail call tailcc i64 @stub.{n}(ptr %ctx, i64 {}, ptr @slot.name.{k}{args})\n  ret i64 %r\n}}\n",
+            symbol_of(&name_string(s.name.borrow()), "#stub"), reg_params(0, n, "a"), SLOT_WORDS * k);
     }
     for n in arities {
-        let params: String = (0..n).map(|i| format!(", i64 %a{i}")).collect();
-        let _ = writeln!(out, "define private tailcc i64 @stub.{n}(ptr %ctx{params}, i64 %k, ptr %name) nounwind {{\n  %buf = alloca [{} x i64]", n.max(1));
+        let _ = writeln!(out, "define private tailcc i64 @stub.{n}(ptr %ctx, i64 %k, ptr %name{}) nounwind {{", reg_params(2, n, "a"));
+        load_extra_params(&mut out, 2, n, "a");
+        let _ = writeln!(out, "  %buf = alloca [{} x i64]", n.max(1));
         for i in 0..n {
             let _ = writeln!(out, "  %p{i} = getelementptr i64, ptr %buf, i64 {i}\n  store i64 %a{i}, ptr %p{i}");
         }

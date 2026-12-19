@@ -254,6 +254,7 @@ impl State {
             file_name_ptr: std::cell::Cell::new(0),
             file_name_observed: std::cell::Cell::new(0),
             init_table: n_init_table::<H>,
+            args: [const { std::cell::Cell::new(0) }; ARG_WORDS],
         });
         Box::new(State {
             ctx,
